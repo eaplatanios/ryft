@@ -24,16 +24,19 @@ def validate(trial, backend, reverse, profiled):
         raise ValueError("expected two distinct GPUs")
     if trial["size"] != 4096 or trial["warmup"] != 6 or trial["samples"] != (6 if profiled else 36):
         raise ValueError("unexpected shape, warmup or sample count")
+
     operands, references = trial["input_sha256"], trial["oracle_sha256"]
     if (len(operands) != 4 or len(set(operands)) != 4 or [len(row) for row in references] != [2, 2]
             or any(not re.fullmatch("[0-9a-f]{64}", h) for h in operands + references[0] + references[1])):
         raise ValueError("missing or invalid operands or references")
+
     order = CASES[backend][::-1] if reverse else CASES[backend]
     rotations = [order[i:] + order[:i] for i in range(len(order))]
     if trial["order"] != rotations * (trial["samples"] // len(order)):
         raise ValueError("incorrect trial order")
     if set(trial["elapsed_ns"]) != set(order):
         raise ValueError("missing or unexpected variant")
+
     for times in trial["elapsed_ns"].values():
         if len(times) != trial["samples"] or any(type(t) is not int or t <= 0 for t in times):
             raise ValueError("missing or invalid host samples")
@@ -53,6 +56,7 @@ def summarize(directory, include_profiles):
             settings = validate(trial, backend, reverse, profiled)
             if summary.setdefault("settings", settings) != settings:
                 raise ValueError("incompatible devices, inputs or independent references")
+
             info = trial["details"]
             version = ((info["versions"], info["library_sha256"]) if backend == "native"
                        else (info["jax"], info["jaxlib"], info["devices"]))
@@ -63,6 +67,7 @@ def summarize(directory, include_profiles):
                 continue
             summary["processes"][name] = dict(setup_ns=trial["setup_ns"], first_call_ns=trial["first_call_ns"],
                                                first=trial["order"][0][0], close_ns=trial.get("close_ns"), details=info)
+
             for case, samples in trial["elapsed_ns"].items():
                 p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
                 row = dict(reverse=reverse, median_ns=median(samples), p95_ns=p95)

@@ -2,8 +2,8 @@
 //! used only in an inactive specialization. The actual predicate and body determine which values must cross the region
 //! boundary. Keeping unused references there would make them escape their original region.
 //!
-//! [Tile pipelines](KernelContextExtension::tile_pipeline) trace each iteration in the enclosing region.
-//! A [windowed loop](KernelContextExtension::tile_pipeline_loop) traces a fixed number of iterations in a nested region
+//! [Tile pipelines](KernelContextExtension::tile_pipeline) trace each iteration in the enclosing region. A
+//! [windowed loop](KernelContextExtension::tile_pipeline_loop) traces a fixed number of iterations in a nested region
 //! and drains all pending copies before the next window starts.
 
 use std::collections::VecDeque;
@@ -22,8 +22,8 @@ use super::{
     validate_kernel_tracer, validate_tile_shape,
 };
 
-/// Binds a traced loop over the state needed by either region, returning results in the original state order.
-/// An unchanged carry with no other use stays in the parent context. Tracing and its effects happen only once.
+/// Binds a traced loop over the state needed by either region, returning results in the original state order. An
+/// unchanged carry with no other use stays in the parent context. Tracing and its effects happen only once.
 pub(super) fn bind_loop<C>(
     context: &C,
     operation: WhileOperation<ArrayIrType>,
@@ -35,8 +35,8 @@ where
     C: StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>>,
     C::Operation: From<ArrayIrOperation<Array>>,
 {
-    // Validate the complete state first. An omitted slot still needs to belong to this trace, even though
-    // binding the compacted loop below will never see it.
+    // Validate the complete state first. An omitted slot still needs to belong to this trace, even though binding the
+    // compacted loop below will never see it.
     for input in &state {
         validate_kernel_tracer(context, input).map_err(|error| context.error(error))?;
     }
@@ -50,26 +50,30 @@ where
     let condition = condition.into_pruned()?;
     let body = body.into_pruned()?;
     let operation = ArrayIrOperation::<Array>::While(operation);
+
     let mut kept = body
         .input_ids()
         .iter()
         .zip(body.output_ids())
         .map(|(input, output)| input != output)
         .collect::<Vec<_>>();
+
     if kept.contains(&false) {
         // Start with the changed slots, whose incoming values are needed even if the body simply overwrites them,
         // because the loop can run zero times. Ask the program for the other inputs needed by their updates, the
-        // predicate, observable effects, deferred work and constant types. Counting forwarded outputs here would
-        // keep every unused carry alive.
+        // predicate, observable effects, deferred work and constant types. Counting forwarded outputs here would keep
+        // every unused carry alive.
         let updates = body
             .output_ids()
             .iter()
             .zip(&kept)
             .filter_map(|(&id, &keep)| keep.then_some(id))
             .collect::<Vec<_>>();
+
         let (_, body_inputs) = body.clone().into_filtered(body.input_ids(), &updates, &[])?;
         let (_, condition_inputs) =
             condition.clone().into_filtered(condition.input_ids(), condition.output_ids(), &[])?;
+
         for index in body_inputs.into_iter().chain(condition_inputs) {
             kept[index] = true;
         }
@@ -219,17 +223,20 @@ where
                         let add = ArrayIrOperation::from(AddOperation::new());
                         nested.bind(add, vec![], &[base.clone(), offset])?.remove(0)
                     };
+
                     let token = nested.async_copy(&source.clone().dynamic_index(0, &index)?, slot)?;
                     Ok((index, token))
                 },
                 |index, value| {
                     state = consume(index, value, std::mem::take(&mut state))?;
                     check_count!("output", state, types.len(), ProgramError);
+
                     for ((output, expected), identity) in state.iter().zip(&types).zip(&identities) {
                         validate_kernel_tracer(&nested, output)?;
                         if output.r#type().as_ref() != expected {
                             return Err(TypeError::invalid("kernel tile pipeline carry changed type").into());
                         }
+
                         if identity.is_some() && nested.reference_identity(output)? != *identity {
                             return Err(
                                 TypeError::invalid("kernel tile pipeline carry changed reference identity").into()
@@ -303,6 +310,7 @@ where
     let depth = stages.min(count);
     let slots = (0..depth).map(|_| bind_scratch(context, tile.clone(), 16)).collect::<Result<Vec<_>, _>>()?;
     let mut pending = VecDeque::with_capacity(depth);
+
     for (index, slot) in slots.into_iter().enumerate() {
         let (position, token) = issue(index, &slot)?;
         pending.push_back((slot, position, token));
@@ -341,8 +349,8 @@ mod tests {
 
     #[test]
     fn test_bind_loop() {
-        // Input 0 also supplies a different output, input 1 is wholly unused, input 2 is used only in
-        // the predicate and input 3 is overwritten in every iteration. Only input 1 can bypass the loop.
+        // Input 0 also supplies a different output, input 1 is wholly unused, input 2 is used only in the predicate and
+        // input 3 is overwritten in every iteration. Only input 1 can bypass the loop.
         let types = vec![ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)); 4];
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
@@ -357,12 +365,14 @@ mod tests {
                     },
                     types.clone(),
                 )?;
+
                 let operation = WhileOperation::new().with_iteration_bound(1)?;
                 bind_loop(&context, operation, inputs, condition, body)
             },
             types.clone(),
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -380,6 +390,7 @@ mod tests {
                 in (%4, %1, %5, %6)"
             },
         );
+
         let yes = ArrayIrValue::Array(Array::scalar(true).unwrap());
         let no = ArrayIrValue::Array(Array::scalar(false).unwrap());
         let initial = vec![yes.clone(), no.clone(), no.clone(), no.clone()];
@@ -404,6 +415,7 @@ mod tests {
             vec![ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)); 2],
         )
         .unwrap();
+
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -427,9 +439,11 @@ mod tests {
                 in (%4, %1)"#
             },
         );
+
         let yes = ArrayIrValue::Array(Array::scalar(true).unwrap());
         let no = ArrayIrValue::Array(Array::scalar(false).unwrap());
         assert_eq!(program.interpret(vec![yes.clone(), no.clone()]), Ok(vec![yes.clone(), no.clone()]));
+
         let error = program.interpret(vec![no, yes]).unwrap_err();
         assert_eq!(
             error.downcast_custom::<AssertionError>(),
@@ -473,6 +487,7 @@ mod tests {
                 .tile_pipeline(&references[0], 3, |index, tile| output.clone().index(0, index)?.write(&tile))
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -494,6 +509,7 @@ mod tests {
                 in ()"
             },
         );
+
         let input = Array::vector(vec![13i32, 17, 23]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -511,6 +527,7 @@ mod tests {
             vec![ArrayIrType::Reference(rows)],
         )
         .unwrap();
+
         // With one tile per window the original induction value selects the tile directly.
         let (id, copy) = program
             .entry_region_ref()
@@ -528,6 +545,7 @@ mod tests {
         let left = context.input(rows.clone().into());
         let right = context.input(rows.into());
         let mut calls = 0;
+
         let result = with_kernel_unroll_budget(|| {
             context.tile_pipeline_loop(&source, 2, 2, 2, vec![left, right], |_, _, mut state| {
                 calls += 1;
@@ -535,16 +553,19 @@ mod tests {
                 Ok(state)
             })
         });
+
         assert_eq!(calls, 1);
         assert_eq!(
             result,
             Err(ProgramError::Type(TypeError::invalid("kernel tile pipeline carry changed reference identity"))),
         );
+
         let initial = context.input(ArrayType::scalar(DataType::I32).into());
         let result = with_kernel_unroll_budget(|| {
             context.tile_pipeline_loop(&source, 2, 2, 1, vec![initial], |index, _, _| Ok(vec![index]))
         });
         assert_eq!(result, Err(ProgramError::Type(TypeError::invalid("kernel tile pipeline carry changed type"))));
+
         let empty = context.input(ReferenceType::new(ArrayType::new_static(DataType::I32, [0])).into());
         let foreign = TestContext::new().input(ArrayType::scalar(DataType::I32).into());
         assert_eq!(
@@ -572,11 +593,13 @@ mod tests {
                 context.tile_pipeline(&selected, 3, consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a static source view"))),
             );
+
             context.tile_pipeline(&input(&[0, 3]), 0, consume).unwrap();
             assert_eq!(
                 context.tile_pipeline_with_stages(&rows, 2, 0, consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a positive stage count"))),
             );
+
             // One enclosing unrolled iteration leaves fewer than 1,024 slots. Fail before the first allocation.
             kernel_unroll_iteration().unwrap();
             assert_eq!(
@@ -585,6 +608,7 @@ mod tests {
                     "kernel definition exceeds the limit of `1024` unrolled iterations",
                 ))),
             );
+
             kernel_unroll_iteration().unwrap();
         });
         assert!(context.builder().borrow().instructions().is_empty());
@@ -592,8 +616,8 @@ mod tests {
 
     #[test]
     fn test_tile_pipeline_pending_source() {
-        // An explicit tracer can retain another view of a read-write source. The current row is available after
-        // its wait. The next row still belongs to a pending copy, even when reached through a separate view.
+        // An explicit tracer can retain another view of a read-write source. The current row is available after its
+        // wait. The next row still belongs to a pending copy, even when reached through a separate view.
         let vector = ArrayType::new_static(DataType::I32, [3]);
         let state = KernelParameter::whole_array(vector, KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![state]).unwrap();
@@ -607,6 +631,7 @@ mod tests {
             })
             .unwrap()
         };
+
         let state = Array::vector(vec![11i32, 13, 17]).unwrap();
         assert_eq!(update(0).interpret(vec![state.clone()], 1), Ok(vec![state]));
         assert!(matches!(update(1).verify(), Err(KernelInitializationError::PendingCopyAccess { .. })));

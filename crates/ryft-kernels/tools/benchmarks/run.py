@@ -45,6 +45,7 @@ def snapshot(directory, baseline, exported):
     workspace.mkdir()
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
         shutil.copy(ROOT / name, workspace)
+
     # Keep the Ryft packages even when other workspace members are unavailable in a source export.
     root = workspace / "Cargo.toml"
     text = root.read_text()
@@ -56,20 +57,22 @@ def snapshot(directory, baseline, exported):
     for member in members:
         shutil.copytree(ROOT / member, workspace / member, ignore=IGNORE, copy_function=shutil.copy)
 
-    # Register an integration target only here. It can use every accelerator without changing
-    # feature resolution, package contents or development dependencies in the user's checkout.
+    # Register an integration target only here. It can use every accelerator without changing feature resolution,
+    # package contents or development dependencies in the user's checkout.
     package = workspace / "crates/ryft-kernels"
     manifest = package / "Cargo.toml"
     text = manifest.read_text()
     fixtures = package / "tools/benchmarks"
     target, sections = (fixtures / "benchmark.toml").read_text().split("[features]")
     features, dependencies = sections.split("[dev-dependencies]")
+
     for header, body in (("[features]", features), ("[dev-dependencies]", dependencies)):
         if text.count(header) != 1:
             raise ValueError(f"missing {header} in {manifest}")
         text = text.replace(header, header + body.rstrip())
     manifest.write_text(text + "\n" + target)
     tomllib.loads(manifest.read_text())
+
     for path in SOURCES:
         source = workspace / path
         (directory / "B" / path).parent.mkdir(parents=True)
@@ -79,6 +82,7 @@ def snapshot(directory, baseline, exported):
     if exported:
         for path in SOURCES:
             shutil.copytree(exported / path, earlier / path, ignore=IGNORE)
+
         reference = f"export:{exported.resolve().name}"
     else:
         reference = revision(baseline)
@@ -114,6 +118,7 @@ def build(directory, label, check, features):
         subprocess.run(args, cwd=workspace, check=True, timeout=600)
     else:
         messages = command(*args, "--release", "--no-run", "--message-format=json-render-diagnostics", cwd=workspace)
+
         artifacts = (json.loads(line) for line in messages.splitlines())
         (executable,) = (item["executable"] for item in artifacts if item.get("executable"))
         shutil.copy(executable, directory / f"test-{label}")
@@ -137,6 +142,7 @@ def visible_gpus():
     for ordinal in range(count.value):
         device = ctypes.c_int()
         check(cuda.cuDeviceGet, ctypes.byref(device), ordinal)
+
         # CUuuid holds 16 bytes. The v2 API distinguishes a MIG instance from its physical parent.
         identity = (ctypes.c_ubyte * 16)()
         check(cuda.cuDeviceGetUuid_v2, ctypes.byref(identity), device)
@@ -151,6 +157,7 @@ def machine(profile, gpu=None):
         raise ValueError("no CUDA devices are visible")
     if gpu is None and len(visible) > 1:
         raise ValueError("multiple CUDA devices are visible, select one with --gpu INDEX or --gpu GPU-UUID")
+
     devices = command("nvidia-smi", "--query-gpu=index,uuid,name,compute_cap,driver_version", "--format=csv,noheader")
     matches = []
     for index, uuid, name, capability, driver in csv.reader(devices.splitlines(), skipinitialspace=True):
@@ -158,6 +165,7 @@ def machine(profile, gpu=None):
             matches.append(dict(index=int(index), uuid=uuid, name=name, capability=capability, driver=driver))
     if len(matches) != 1:
         raise ValueError(f"expected one visible physical GPU matching {gpu or 'the CUDA device UUID'}")
+
     info = matches[0]
     info.update(compiler=command("rustc", "-Vv"), cargo=command("cargo", "-V"),
                 cpu_affinity=sorted(os.sched_getaffinity(0)), rustflags=os.getenv("RUSTFLAGS"))
@@ -173,6 +181,7 @@ def invoke(directory, output, job, device, profile):
     """Keep failed logs. Only a successful exit, including teardown, can publish a trial."""
     name = job["id"]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("RYFT_KERNEL_", "RYFT_PJRT_RUN_"))}
+
     # Nsight Systems and the test process it launches inherit the same physical device as ordinary trials.
     env.update(job["env"], CUDA_VISIBLE_DEVICES=device["uuid"])
     args = [directory / f"test-{job['build']}", "--exact", job["test"], "--nocapture", "--test-threads=1"]
@@ -181,10 +190,12 @@ def invoke(directory, output, job, device, profile):
     if profile:
         args = ["nsys", "profile", "--trace=cuda", "--cuda-graph-trace=node", "--cuda-memory-usage=true",
                 "--sample=none", "--cpuctxsw=none", "--export=sqlite", "-o", directory / name, *args]
+
     partial = output / f"{name}.partial"
     with partial.open("xb") as log:
         subprocess.run(args, env=env, cwd=directory / "workspace", stdout=log, stderr=subprocess.STDOUT,
                        check=True, timeout=600)
+
     files = {}
     if profile:
         trace = output / f"{name}.sqlite"
@@ -196,6 +207,7 @@ def invoke(directory, output, job, device, profile):
                 cuda.extract(db, source, invocations=job["workload"] == "tensor_memory")
             trace.write_bytes(db.serialize())
         files[trace.name] = analyze.digest(trace)
+
     log = partial.rename(output / f"{name}.log")
     files[log.name] = analyze.digest(log)
     return files
@@ -209,6 +221,7 @@ def measure(directory, metadata, selection):
     manifest = dict(**metadata, selection=selection, plan=plan, files={})
     pending = output / "pending.json"
     analyze.write(pending, manifest)
+
     for job in plan["jobs"]:
         print(f"Running {job['id']} {job['order']}", flush=True)
         try:
@@ -224,6 +237,7 @@ def measure(directory, metadata, selection):
         analyze.write(output / "failed.json", dict(status="failed", error=str(error)))
         raise
     analyze.write(pending, manifest)
+
     path = pending.rename(output / "run.json")
     (output / "run.sha256").write_text(analyze.digest(path) + "\n")
     analyze.write(output / "report.json", report)
@@ -242,6 +256,7 @@ def main():
     parser.add_argument("--gpu", help="physical nvidia-smi index or full GPU UUID (default the sole visible GPU)")
     parser.add_argument("--profile", action="store_true", help="also collect a separate pair of Nsight Systems traces")
     parser.add_argument("--check", action="store_true", help="type-check both sets of sources without a GPU")
+
     args = parser.parse_args()
     defaults = ["Mosaic"] if set(args.workloads) <= workloads.MOSAIC_ONLY else list(workloads.SWITCHES)
     adapters = args.adapters or defaults
@@ -250,6 +265,7 @@ def main():
     features = workloads.features(args.workloads, check=args.check)
     device = None if args.check else machine(args.profile, args.gpu)
     TARGET.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(prefix="ryft-kernels-") as temporary:
         directory = Path(temporary)
         inputs = snapshot(directory, args.baseline, args.baseline_dir)

@@ -14,6 +14,7 @@ M, K, N = 128, 16, 32
 WARMUP, SAMPLES = 4, 32
 XLA_FLAGS = "--xla_gpu_enable_command_buffer="
 CASES = {1: ("serial", "xla"), 2: ("serial", "pipeline", "warp", "xla")}
+
 # Pin both operand generations and their independently computed references to the Rust workload.
 DIGEST = {
     1: "f84950b1425918d98630ac2681c1293236a27074231b1928b3f996beb947a6e8",
@@ -33,6 +34,7 @@ def read_trials(path, reverse, profiled):
     settings, = [json.loads(line) for line in lines if line.startswith("{")]
     if settings["xla_flags"] != XLA_FLAGS or not all(settings[k] for k in ("jax", "jaxlib", "gpu")):
         raise ValueError("missing runtime versions or unexpected XLA settings")
+
     for line in lines:
         if not line.startswith("tensor_memory "):
             continue
@@ -43,12 +45,14 @@ def read_trials(path, reverse, profiled):
                 or trial["preserved_inputs"] is not True or trial["validated"] is not True
                 or shape != (M, K, N) or trial["samples_sha256"] != DIGEST[trial["products"]]):
             raise ValueError(f"unexpected trial or failed reference check for {key}")
+
         times = trial["host_ns"]
         if (len(times) != SAMPLES or any(type(t) is not int or t <= 0 for t in times)
                 or trial["median_ns"] != median(times) or trial["p95_ns"] != p95(times)
                 or min(trial["artifact_bytes"], trial["compile_ns"], trial["reload_ns"]) <= 0):
             raise ValueError(f"invalid measurements for {key}")
         trials[key] = trial
+
     order = [f"{p}/{v}" for p, names in CASES.items() for v in (names[::-1] if reverse else names)]
     if list(trials) != order:
         raise ValueError(f"missing or reordered trials in {path}")
@@ -71,6 +75,7 @@ def profile(path, trials, visible):
         ((gpu, uuid),) = db.execute("SELECT cudaId, uuid FROM TARGET_INFO_CUDA_DEVICE")
         if visible and visible.startswith("GPU-") and visible != f"GPU-{uuid}":
             raise ValueError("profiled GPU differs from CUDA_VISIBLE_DEVICES")
+
         windows = list(db.execute("""
             SELECT coalesce(n.text, s.value), n.start, n.end
             FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId
@@ -91,6 +96,7 @@ def profile(path, trials, visible):
                 for i in range(SAMPLES) for j in range(len(names))]
     if [r[0] for r in windows] != expected:
         raise ValueError("missing or reordered NVTX ranges")
+
     results = {}
     previous = 0
     for label, begin, end in windows:
@@ -98,6 +104,7 @@ def profile(path, trials, visible):
         if end is None or begin < previous or end - begin < trials[key]["host_ns"][int(index)]:
             raise ValueError(f"overlapping or short host window {label}")
         previous = end
+
         active = [k for k in kernels if k[0] < end and k[1] > begin]
         if not active or any(k[2] != gpu or k[3] or not begin <= k[0] < k[1] <= end for k in active):
             raise ValueError(f"invalid device, graph or kernel interval for {label}")
@@ -105,6 +112,7 @@ def profile(path, trials, visible):
             prefix = "mgpu_tcgen05_" + key.replace("/", "_")
             if len(active) != 1 or not active[0][4].startswith(prefix) or active[0][5:11] != (1, 1, 1, 128, 1, 1):
                 raise ValueError(f"unexpected Pallas kernel for {label}")
+
         signature = [k[4:] for k in active]
         record = results.setdefault(key, dict(kernels=signature, span_ns=[], busy_ns=[], copy_count=[]))
         if record["kernels"] != signature:
@@ -113,6 +121,7 @@ def profile(path, trials, visible):
         record["span_ns"].append(span)
         record["busy_ns"].append(busy)
         record["copy_count"].append(sum(a < end and b > begin for a, b in copies))
+
     for record in results.values():
         for field in ("span_ns", "busy_ns", "copy_count"):
             values = record[field]

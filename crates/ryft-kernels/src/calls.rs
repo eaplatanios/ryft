@@ -5,8 +5,8 @@
 //! signature, and the body sees only the window of each array that belongs to the current grid point. Each
 //! [`KernelParameter`] declares the full array type of one parameter, its [`KernelParameterAccess`], and the
 //! [`BlockMapping`] that selects its window for every grid point, and it derives the logical block reference type
-//! through which the body accesses that window. Compiler, launch, and schedule metadata are intentionally absent,
-//! so one definition serves every compiler and the interpreter.
+//! through which the body accesses that window. Compiler, launch, and schedule metadata are intentionally absent, so
+//! one definition serves every compiler and the interpreter.
 //!
 //! # Call Boundary
 //!
@@ -23,18 +23,18 @@
 //!
 //! # Definitions and Validation
 //!
-//! [`KernelDefinition`] pairs a call with an immutable body that it validated before retaining
-//! either. [`KernelDefinition::new`] and the tracing constructors [`KernelDefinition::trace`] and
+//! [`KernelDefinition`] pairs a call with an immutable body that it validated before retaining either.
+//! [`KernelDefinition::new`] and the tracing constructors [`KernelDefinition::trace`] and
 //! [`KernelDefinition::trace_with_prefetch`] reject a body whose interface does not match the call signature, a body
 //! that contains a [`shard_map`](ryft_core::ShardMapOperation) anywhere in its attached region closure, and a body
 //! whose reference accesses violate the parameter declarations. Each nested call must match its own body and pass
 //! [`RegionRefKernelValidationExtension::validate_kernel_body`] with its own access declarations, even when several
 //! calls share the same body.
 //!
-//! [`KernelDefinition::verify`] additionally checks initialization, bounds, complete output coverage,
-//! and whether concurrent grid points may access overlapping windows. This step rejects surviving nested kernel calls,
-//! which the execution backends do not support. [Interpretation](crate::interpretation) performs the same checks before
-//! it replays a body.
+//! [`KernelDefinition::verify`] additionally checks initialization, bounds, complete output coverage, and whether
+//! concurrent grid points may access overlapping windows. This step rejects surviving nested kernel calls, which the
+//! execution backends do not support. [Interpretation](crate::interpretation) performs the same checks before it
+//! replays a body.
 //!
 //! Dynamic grid extents and scalar prefetched values are specialized after tracing.
 //! [`KernelDefinition::specialize_grid`] and [`KernelDefinition::specialize_prefetch`] bind grid extents and scalar
@@ -45,13 +45,13 @@
 //! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
 //! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
 //! that has no observable consequence and whose results nothing uses is never part of a kernel. Validation,
-//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler therefore
-//! see the same instructions, and none of them depends on whether a caller simplified the body first.
+//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler therefore see the same
+//! instructions, and none of them depends on whether a caller simplified the body first.
 //!
 //! # Semantic Keys
 //!
-//! [`KernelDefinition::semantic_key`] encodes the call and body in a canonical format versioned
-//! by [`KERNEL_KEY_VERSION`](crate::KERNEL_KEY_VERSION). It reuses the wire records of the
+//! [`KernelDefinition::semantic_key`] encodes the call and body in a canonical format versioned by
+//! [`KERNEL_KEY_VERSION`](crate::KERNEL_KEY_VERSION). It reuses the wire records of the
 //! [`serialization`](crate::serialization) module where possible and uses separate records for operations outside the
 //! transport schema. The key numbers nominal dimension identities in occurrence order and retains exact constant bytes
 //! and floating-point bits. It omits diagnostic provenance, nominal dimension names, and grid axis names. Operations
@@ -130,8 +130,8 @@ pub enum KernelError {
     MappingInputBounds { parameter: usize, input: usize, expected: DimensionBounds, actual: DimensionBounds },
 }
 
-/// An array parameter of a [`KernelCallOperation`]. Its [`Typed`] implementation returns the full array type at
-/// the call boundary. At each grid point, the [`BlockMapping`] selects a window of that array. The body receives a
+/// An array parameter of a [`KernelCallOperation`]. Its [`Typed`] implementation returns the full array type at the
+/// call boundary. At each grid point, the [`BlockMapping`] selects a window of that array. The body receives a
 /// reference to the window with the access declared by [`Self::access`]. For example, if the full array has type
 /// `f32[1024]` and the mapping selects blocks of 128 elements, [`Self::body_type`] returns `ref<f32[128]>` and
 /// [`Self::referent_type`] returns `f32[128]`.
@@ -158,8 +158,8 @@ impl KernelParameter {
     /// tile storage has no required physical layout. Invalid elements are accessible only through masked memory
     /// operations with an explicit fallback, and padding does not initialize them.
     ///
-    /// The full array type is physical. It has a physical element data type (i.e., neither `token` nor `zero`),
-    /// a static addressable shape within [`MAX_DIMENSION_EXTENT`], and no sharding, because a kernel runs on one device
+    /// The full array type is physical. It has a physical element data type (i.e., neither `token` nor `zero`), a
+    /// static addressable shape within [`MAX_DIMENSION_EXTENT`], and no sharding, because a kernel runs on one device
     /// and every type in its body follows from its parameters. How an argument is placed is a property of the call,
     /// which accepts placed inputs of this type.
     ///
@@ -167,8 +167,8 @@ impl KernelParameter {
     ///
     /// Returns [`KernelError::Mapping`] with [`BlockMappingError::RankMismatch`] when the block rank of `mapping`
     /// differs from the rank of `type`. Returns [`KernelError::Type`] or [`KernelError::Program`] when `type` has a
-    /// non-physical element data type, a dynamic shape, an extent exceeding [`MAX_DIMENSION_EXTENT`], a sharding, or
-    /// an invalid layout or unrepresentable storage size, or when the slice, padding, or addressing rules reject the
+    /// non-physical element data type, a dynamic shape, an extent exceeding [`MAX_DIMENSION_EXTENT`], a sharding, or an
+    /// invalid layout or unrepresentable storage size, or when the slice, padding, or addressing rules reject the
     /// derived block.
     pub fn new(r#type: ArrayType, access: KernelParameterAccess, mapping: BlockMapping) -> Result<Self, KernelError> {
         let block_rank = mapping.rank();
@@ -195,6 +195,7 @@ impl KernelParameter {
         let shape = r#type
             .static_shape()
             .ok_or_else(|| TypeError::invalid("kernel windows require a static full array shape"))?;
+
         for &extent in shape.dimensions() {
             if extent > MAX_DIMENSION_EXTENT {
                 return Err(TypeError::from(DimensionError::ExtentExceedsBackendWidth {
@@ -218,6 +219,7 @@ impl KernelParameter {
                 axes: valid_shape.iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect(),
             };
             let valid_type = transform.output_type(&r#type)?;
+
             let padding = PadOperation::<ArrayType>::new(
                 vec![0; r#type.rank()],
                 mapping
@@ -228,6 +230,7 @@ impl KernelParameter {
                     .collect(),
                 vec![0; r#type.rank()],
             )?;
+
             padding
                 .infer_output_types(
                     &[valid_type, ArrayType::scalar(r#type.data_type()).with_memory(r#type.memory())],
@@ -236,8 +239,8 @@ impl KernelParameter {
                 .remove(0)
                 .with_layout(None)
         } else if shape.dimensions().contains(&0) && shape.dimensions() != mapping.block_shape() {
-            // An empty launch can use a nonempty block on an empty axis because it selects no windows. Validate
-            // all other axes with the slice rules, then give the body its declared block shape and memory.
+            // An empty launch can use a nonempty block on an empty axis because it selects no windows. Validate all
+            // other axes with the slice rules, then give the body its declared block shape and memory.
             let axes = mapping
                 .block_shape()
                 .iter()
@@ -253,16 +256,16 @@ impl KernelParameter {
             transform.output_type(&r#type)?
         };
 
-        // Check the block's layout and storage size separately. A masked block can be larger than the full array,
-        // and even an empty array can have a nonempty block.
+        // Check the block's layout and storage size separately. A masked block can be larger than the full array, and
+        // even an empty array can have a nonempty block.
         ArrayAddressing::new(referent.clone())?;
 
         Ok(Self { r#type, access, mapping, body_type: ReferenceType::new(referent) })
     }
 
-    /// Creates a parameter whose window covers the entire array. Its [`BlockMapping`] starts at zero along every
-    /// axis and uses [`BoundaryPolicy::InBounds`]. The mapping takes no inputs, so the call must have no grid axes
-    /// or scalar prefetch values. For calls with either, use [`KernelCallOperation::from_windows`] with
+    /// Creates a parameter whose window covers the entire array. Its [`BlockMapping`] starts at zero along every axis
+    /// and uses [`BoundaryPolicy::InBounds`]. The mapping takes no inputs, so the call must have no grid axes or scalar
+    /// prefetch values. For calls with either, use [`KernelCallOperation::from_windows`] with
     /// [`ParameterWindow::WholeArray`](crate::ParameterWindow::WholeArray).
     ///
     /// # Parameters
@@ -334,16 +337,16 @@ impl KernelParameter {
         &self.mapping
     }
 
-    /// Returns the [`ArrayIrType::Reference`] input that the kernel body receives for this parameter. Its referent
-    /// is the logical window described by [`Self::referent_type`].
+    /// Returns the [`ArrayIrType::Reference`] input that the kernel body receives for this parameter. Its referent is
+    /// the logical window described by [`Self::referent_type`].
     #[inline]
     pub fn body_type(&self) -> ArrayIrType {
         ArrayIrType::Reference(self.body_type.clone())
     }
 
-    /// Returns the [`ArrayType`] of the window accessed through [`Self::body_type`]. An in-bounds window covering
-    /// the whole array retains the full type returned by the [`Typed`] implementation. Partial windows derive their
-    /// layout and memory from the slice rules. Masked windows use a private padded tile with no required layout.
+    /// Returns the [`ArrayType`] of the window accessed through [`Self::body_type`]. An in-bounds window covering the
+    /// whole array retains the full type returned by the [`Typed`] implementation. Partial windows derive their layout
+    /// and memory from the slice rules. Masked windows use a private padded tile with no required layout.
     #[inline]
     pub fn referent_type(&self) -> &ArrayType {
         self.body_type.referent()
@@ -409,25 +412,25 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
 /// [`KernelCallContext::call_projected_kernel`](crate::KernelCallContext::call_projected_kernel) stage calls through
 /// [`KernelCallOperationFamily::stage_kernel_call`](crate::KernelCallOperationFamily::stage_kernel_call), which first
-/// calls [`KernelDefinition::validate_for_staging`] to reject static qualification failures (e.g., a write-only
-/// output that the body never writes). A builder that inserts a [`KernelCallOperation`] or [`KernelDefinition`]
-/// directly into a program must perform the same validation because the call declares no effect for such a failure.
-/// On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the
-/// following conditions may cause specialization, launch qualification, or window evaluation to fail:
+/// calls [`KernelDefinition::validate_for_staging`] to reject static qualification failures (e.g., a write-only output
+/// that the body never writes). A builder that inserts a [`KernelCallOperation`] or [`KernelDefinition`] directly into
+/// a program must perform the same validation because the call declares no effect for such a failure. On a verified
+/// definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the following
+/// conditions may cause specialization, launch qualification, or window evaluation to fail:
 ///
 ///   - A mapping program has an assertion effect (e.g., a division by a prefetched dimension that may be zero).
 ///   - A scalar prefetched value is converted to a dimension, which fails for a negative or out-of-bounds value even
 ///     when the call has no parameters.
 ///   - The grid retains an unspecialized dynamic extent, or an empty grid accompanies a non-empty write-only output.
-///   - A parameter's [`BlockMapping`] cannot prove from the grid extents, the mapping output bounds, and the full
-///     array shape that [`BlockMapping::evaluate`] succeeds for every grid point.
-///   - Static qualification may run out of [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], the budget that
-///     staging verifies with, because the grid has more points than that and qualifying a parameter enumerates them,
-///     or because the launch has more carry cases than that. The call alone decides this, so every read-write parameter
-///     counts as one that the body writes non-atomically, and a call may declare the assertion although the
-///     qualification of its definition finishes. Staging cannot decide such a call, and a consumer with a larger budget
-///     may still find that it fails. A consumer that verifies the definition discharges this assertion, so the effects
-///     of a [`VerifiedKernel`](crate::VerifiedKernel) exclude it.
+///   - A parameter's [`BlockMapping`] cannot prove from the grid extents, the mapping output bounds, and the full array
+///     shape that [`BlockMapping::evaluate`] succeeds for every grid point.
+///   - Static qualification may run out of [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], the budget that staging
+///     verifies with, because the grid has more points than that and qualifying a parameter enumerates them, or because
+///     the launch has more carry cases than that. The call alone decides this, so every read-write parameter counts as
+///     one that the body writes non-atomically, and a call may declare the assertion although the qualification of its
+///     definition finishes. Staging cannot decide such a call, and a consumer with a larger budget may still find that
+///     it fails. A consumer that verifies the definition discharges this assertion, so the effects of a
+///     [`VerifiedKernel`](crate::VerifiedKernel) exclude it.
 ///
 /// Such a failure is observable even when the results of the call are unused, so simplification retains the call and
 /// preserves its order relative to other ordered effects. A call whose mapping programs are total, that converts no
@@ -438,8 +441,8 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 ///
 /// Partial evaluation keeps the call residual even when all inputs are known, so the kernel body runs only when the
 /// residual program executes. It can [specialize](KernelDefinition::specialize_prefetch) concrete scalar prefetch
-/// inputs that do not vary across manual mesh axes when effect ordering permits and the specialized call passes
-/// the same staging checks with unchanged output types.
+/// inputs that do not vary across manual mesh axes when effect ordering permits and the specialized call passes the
+/// same staging checks with unchanged output types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelCallOperation {
     /// Logical execution grid, independent of native launch dimensions.
@@ -510,6 +513,7 @@ impl KernelCallOperation {
 
         let empty_grid = maximum_extents.contains(&0);
         let expected = grid.rank() + prefetch_types.len();
+
         for (parameter, metadata) in parameters.iter().enumerate() {
             let input_types = metadata.mapping.program().input_types();
             let actual = input_types.len();
@@ -538,9 +542,9 @@ impl KernelCallOperation {
                 }
             }
 
-            // Specialization binds each prefetched dimension to a constant. Even on an empty grid, it cannot
-            // preserve an equality with an unbound coordinate. Equalities among prefetched values are checked
-            // by `BlockMapping::specialize` when their values are known.
+            // Specialization binds each prefetched dimension to a constant. Even on an empty grid, it cannot preserve
+            // an equality with an unbound coordinate. Equalities among prefetched values are checked by
+            // `BlockMapping::specialize` when their values are known.
             for (offset, r#type) in prefetch.iter().enumerate() {
                 let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
                 if let Some(&first_input) = r#type.variable().and_then(|variable| first_coordinates.get(variable)) {
@@ -581,6 +585,7 @@ impl KernelCallOperation {
 
         let extents = operation.grid.axes().iter().filter_map(|axis| axis.extent().variable()).collect::<HashSet<_>>();
         let mut prefetch = HashSet::new();
+
         for parameter in &operation.parameters {
             for input in &parameter.mapping.program().input_types()[operation.grid.rank()..] {
                 let ArrayIrType::Dimension(r#type) = input else { unreachable!() };
@@ -643,8 +648,8 @@ impl KernelCallOperation {
         &self.parameters
     }
 
-    /// Returns the declared array types of read-only and read-write parameters in declaration order.
-    /// Use [`Self::input_types`] to include the prefetched scalars that follow these inputs.
+    /// Returns the declared array types of read-only and read-write parameters in declaration order. Use
+    /// [`Self::input_types`] to include the prefetched scalars that follow these inputs.
     #[inline]
     pub fn parameter_input_types(&self) -> impl Iterator<Item = &ArrayType> {
         self.parameters
@@ -653,8 +658,8 @@ impl KernelCallOperation {
             .map(|parameter| &parameter.r#type)
     }
 
-    /// Returns the declared array types of write-only and read-write parameters in declaration order.
-    /// Use [`Self::output_types_for`] for the result types of a call with placed inputs.
+    /// Returns the declared array types of write-only and read-write parameters in declaration order. Use
+    /// [`Self::output_types_for`] for the result types of a call with placed inputs.
     #[inline]
     pub fn parameter_output_types(&self) -> impl Iterator<Item = &ArrayType> {
         self.parameters
@@ -663,8 +668,8 @@ impl KernelCallOperation {
             .map(|parameter| &parameter.r#type)
     }
 
-    /// Returns each parameter's outer array input and output positions, in declaration order.
-    /// Read-write parameters occupy both slots. Scalar prefetch inputs follow the parameter inputs.
+    /// Returns each parameter's outer array input and output positions, in declaration order. Read-write parameters
+    /// occupy both slots. Scalar prefetch inputs follow the parameter inputs.
     pub fn parameter_slots(&self) -> impl ExactSizeIterator<Item = (Option<usize>, Option<usize>)> {
         let mut inputs = 0;
         let mut outputs = 0;
@@ -686,23 +691,23 @@ impl KernelCallOperation {
     }
 
     /// Returns coordinate types in logical grid axis order. Each identity belongs to this call definition and admits
-    /// every possible coordinate. Construction uses `[0, 1)` for an empty axis. [`Self::specialize_grid`] retains
-    /// the original bounds even when the specialized grid is smaller.
+    /// every possible coordinate. Construction uses `[0, 1)` for an empty axis. [`Self::specialize_grid`] retains the
+    /// original bounds even when the specialized grid is smaller.
     #[inline]
     pub fn coordinate_types(&self) -> &[DimensionType] {
         &self.coordinate_types
     }
 
-    /// Returns the types of the prefetched scalars in the order they appear in the call's inputs. Each scalar is
-    /// a rank-0 integer array. The block mappings receive its value as a dimension, and the kernel body receives
-    /// the original array.
+    /// Returns the types of the prefetched scalars in the order they appear in the call's inputs. Each scalar is a
+    /// rank-0 integer array. The block mappings receive its value as a dimension, and the kernel body receives the
+    /// original array.
     #[inline]
     pub fn prefetch_types(&self) -> &[ArrayType] {
         &self.prefetch_types
     }
 
-    /// Returns the body signature, which consists of the block references, then the dimension coordinates, and then
-    /// the scalar prefetched arrays.
+    /// Returns the body signature, which consists of the block references, then the dimension coordinates, and then the
+    /// scalar prefetched arrays.
     #[inline]
     pub fn body_input_types(&self) -> Vec<ArrayIrType> {
         self.parameters
@@ -720,8 +725,8 @@ impl KernelCallOperation {
         self.parameter_input_types().chain(&self.prefetch_types).cloned().map(ArrayIrType::Array).collect()
     }
 
-    /// Returns the declared result types in parameter order, which are the result types of a call on inputs without
-    /// a sharding. [`Self::output_types_for`] returns the result types for placed inputs.
+    /// Returns the declared result types in parameter order, which are the result types of a call on inputs without a
+    /// sharding. [`Self::output_types_for`] returns the result types for placed inputs.
     #[inline]
     pub fn output_types(&self) -> Vec<ArrayIrType> {
         self.parameter_output_types().cloned().map(ArrayIrType::Array).collect()
@@ -751,6 +756,7 @@ impl KernelCallOperation {
         let mut mesh = None::<&LogicalMesh>;
         let mut varying_axes = BTreeSet::new();
         let declared = self.parameter_input_types().chain(&self.prefetch_types);
+
         for (actual, declared) in input_types.iter().zip(declared) {
             let ArrayIrType::Array(actual) = actual else { return Err(mismatch()) };
             if actual.data_type() != declared.data_type()
@@ -786,6 +792,7 @@ impl KernelCallOperation {
 
         let mut inputs = input_types.iter();
         let mut outputs = Vec::new();
+
         for (index, parameter) in self.parameters.iter().enumerate() {
             match parameter.access {
                 KernelParameterAccess::ReadOnly => {
@@ -802,8 +809,8 @@ impl KernelCallOperation {
                     outputs.push(ArrayIrType::Array(parameter.r#type.clone().with_sharding(sharding)?));
                 }
                 KernelParameterAccess::ReadWrite => {
-                    // The result is the storage of the input, so it has the type of the input. The body may store
-                    // a value that differs on each device into that storage, which the input must therefore admit.
+                    // The result is the storage of the input, so it has the type of the input. The body may store a
+                    // value that differs on each device into that storage, which the input must therefore admit.
                     let Some(ArrayIrType::Array(input)) = inputs.next() else { return Err(mismatch()) };
                     let varies = |axis: &String| {
                         input.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis))
@@ -815,6 +822,7 @@ impl KernelCallOperation {
                              hold a value that differs on each device",
                         )));
                     }
+
                     outputs.push(ArrayIrType::Array(input.clone()));
                 }
             }
@@ -837,8 +845,8 @@ impl KernelCallOperation {
         )
     }
 
-    /// Specializes bounded grid extents while retaining the original coordinate identities and body signature.
-    /// Mapping programs and their bounds remain unchanged, and the concrete grid becomes part of semantic identity.
+    /// Specializes bounded grid extents while retaining the original coordinate identities and body signature. Mapping
+    /// programs and their bounds remain unchanged, and the concrete grid becomes part of semantic identity.
     ///
     /// # Errors
     ///
@@ -919,8 +927,8 @@ impl KernelCallOperation {
     /// [`shard_map`](ryft_core::ShardMapOperation) anywhere in the attached region closure fails first with
     /// [`KernelError::UnsupportedOperation`]. Each nested call is then checked against its actual input placements,
     /// output atoms, and attached body before this call's own boundary is checked.
-    /// [`RegionRefKernelValidationExtension::validate_kernel_body`] also rejects consumption of any body input,
-    /// as required by [`Self::allows_reference_access_through_region_input`].
+    /// [`RegionRefKernelValidationExtension::validate_kernel_body`] also rejects consumption of any body input, as
+    /// required by [`Self::allows_reference_access_through_region_input`].
     pub(crate) fn validate_body<Extension: KernelExtension>(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1009,10 +1017,10 @@ impl KernelCallOperation {
         // dimension, and launch qualification and window evaluation check the grid and every selected window against
         // its full array. A failure of any of these is observable even when the results of the call are unused, so
         // their assertions belong to the call itself. Static qualification failures need no assertion here, because
-        // `KernelDefinition::validate_for_staging` rejects them unless qualification exhausts the staging budget
-        // first. A consumer with a larger budget can then still find such a failure, so the call keeps an assertion
-        // until one verifies it. The body effects reach the call through its attached computation region, and a
-        // mapping has no references, so the reference state of the body stays the only state of the call.
+        // `KernelDefinition::validate_for_staging` rejects them unless qualification exhausts the staging budget first.
+        // A consumer with a larger budget can then still find such a failure, so the call keeps an assertion until one
+        // verifies it. The body effects reach the call through its attached computation region, and a mapping has no
+        // references, so the reference state of the body stays the only state of the call.
         let classes = self.mapping_program_effect_classes();
         let grid_extents = self.grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
         let has_dynamic_grid = grid_extents.iter().any(|extent| matches!(extent, Dimension::Dynamic(_)));
@@ -1025,6 +1033,7 @@ impl KernelCallOperation {
             .parameters
             .iter()
             .any(|parameter| !parameter.mapping.has_total_windows_for_grid(&grid_extents, parameter.r#type.shape()));
+
         if has_dynamic_grid
             || has_uncovered_empty_launch
             || has_partial_windows
@@ -1045,6 +1054,7 @@ impl KernelCallOperation {
         } else {
             EffectClasses::single(EffectClass::OrderedAssertion)
         };
+
         self.parameters
             .iter()
             .fold(initial, |classes, parameter| classes.union(parameter.mapping.program().effects().classes()))
@@ -1061,16 +1071,19 @@ impl KernelCallOperation {
             .iter()
             .map(|parameter| parameter.encode_key(encoder))
             .collect::<Result<Vec<_>, _>>()?;
+
         let coordinates = self
             .coordinate_types
             .iter()
             .map(|r#type| r#type.encode(encoder.encoder()))
             .collect::<Result<Vec<_>, _>>()?;
+
         let prefetch = self
             .prefetch_types
             .iter()
             .map(|r#type| r#type.encode(encoder.encoder()))
             .collect::<Result<Vec<_>, _>>()?;
+
         Ok(KernelCallOperationKey { grid, parameters, coordinates, prefetch })
     }
 
@@ -1090,6 +1103,7 @@ impl KernelCallOperation {
         encoder.reserve_records(self.prefetch_types.len())?;
         let prefetch =
             self.prefetch_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
+
         Ok(SerializedKernelCallOperation { grid, parameters, coordinates, prefetch })
     }
 
@@ -1103,21 +1117,25 @@ impl KernelCallOperation {
         decoder.reserve_records(wire.parameters.len())?;
         decoder.reserve_records(wire.coordinates.len())?;
         decoder.reserve_records(wire.prefetch.len())?;
+
         let parameters = wire
             .parameters
             .into_iter()
             .map(|parameter| KernelParameter::decode(parameter, decoder))
             .collect::<Result<Vec<_>, _>>()?;
+
         let coordinates = wire
             .coordinates
             .into_iter()
             .map(|coordinate| DimensionType::decode(coordinate, decoder))
             .collect::<Result<Vec<_>, _>>()?;
+
         let prefetch = wire
             .prefetch
             .into_iter()
             .map(|r#type| ArrayType::decode(r#type, decoder))
             .collect::<Result<Vec<_>, _>>()?;
+
         Ok(Self::from_parts(grid, parameters, coordinates, prefetch)?)
     }
 }
@@ -1174,6 +1192,7 @@ impl Operation for KernelCallOperation {
         if region_index != 0 {
             return InputRegionProvenance::None;
         }
+
         let local_count = self.parameters.len() + self.coordinate_types.len();
         if input_index < local_count {
             InputRegionProvenance::Local
@@ -1192,9 +1211,9 @@ impl Operation for KernelCallOperation {
 
     #[inline]
     fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
-        // Even a parallel grid may use ordinary accumulation. `validate_kernel_initialization` treats it as a
-        // mutation and rejects overlapping windows at unordered grid points with `OverlappingWindows`. Only
-        // parameters whose accesses are exclusively atomic accumulations qualify for the overlap exemption.
+        // Even a parallel grid may use ordinary accumulation. `validate_kernel_initialization` treats it as a mutation
+        // and rejects overlapping windows at unordered grid points with `OverlappingWindows`. Only parameters whose
+        // accesses are exclusively atomic accumulations qualify for the overlap exemption.
         region_index == 0 && !mode.is_consuming()
     }
 
@@ -1217,8 +1236,8 @@ impl Operation for KernelCallOperation {
                     let original = parameter.mapping.program();
                     let program = original.rename_type_identities(renaming).map_err(TypeError::custom)?;
 
-                    // A renaming from an enclosing program can leave this mapping intact. Mappings have no
-                    // nested regions, and only atoms and operation payloads can change under a renaming.
+                    // A renaming from an enclosing program can leave this mapping intact. Mappings have no nested
+                    // regions, and only atoms and operation payloads can change under a renaming.
                     if original.atoms() == program.atoms()
                         && original
                             .instructions()
@@ -1371,14 +1390,14 @@ where
 
         let residualize = || context.residualize(self.clone(), driver.region_programs(), inputs);
 
-        // Specialization executes prefetch conversions and mapping arithmetic. Residualization reports any
-        // retained binding error and preserves the order of earlier staged effects. The body stays residual.
+        // Specialization executes prefetch conversions and mapping arithmetic. Residualization reports any retained
+        // binding error and preserves the order of earlier staged effects. The body stays residual.
         if self.prefetch_types.is_empty() || !context.can_fold_effects(self.mapping_program_effect_classes()) {
             return residualize();
         }
 
-        // A single constant cannot represent values that vary across manual mesh axes, even when dropping the
-        // prefetch inputs would leave the output types unchanged (e.g., for a call without outputs).
+        // A single constant cannot represent values that vary across manual mesh axes, even when dropping the prefetch
+        // inputs would leave the output types unchanged (e.g., for a call without outputs).
         let remaining = inputs.len() - self.prefetch_types.len();
         if input_types[remaining..]
             .iter()
@@ -1403,6 +1422,7 @@ where
             .zip(&self.prefetch_types)
             .map(|(value, r#type)| Array::from_logical_bytes(r#type.clone(), &value.logical_bytes()))
             .collect::<Result<Vec<_>, _>>()?;
+
         let definition =
             KernelDefinition::new(self.clone(), driver.region(0)?.to_program()).map_err(ProgramError::custom)?;
         let specialized = match definition.specialize_prefetch(&values) {
@@ -1415,9 +1435,9 @@ where
         };
 
         // Dropping the prefetch inputs can change result placement and remove the only assertion that makes a
-        // qualification failure observable when the results are unused. Keep the original call in either case.
-        // Staging accepts dynamic grids and launches over the default qualification budget when the specialized
-        // call declares its own assertion for the qualification its consumer still performs.
+        // qualification failure observable when the results are unused. Keep the original call in either case. Staging
+        // accepts dynamic grids and launches over the default qualification budget when the specialized call declares
+        // its own assertion for the qualification its consumer still performs.
         if specialized
             .operation()
             .output_types_for(&input_types[..remaining])
@@ -1437,8 +1457,8 @@ where
 /// [`Self::verify`] checks initialization, output coverage, bounds, and parallel races. The body remains an ordinary
 /// Ryft program, with no compiler dependencies.
 ///
-/// Each definition uses a [`KernelExtension`] family, defaulting to [`NoKernelExtension`] for portable kernels.
-/// This bound gives construction and verification a common contract for reference accesses and memory semantics.
+/// Each definition uses a [`KernelExtension`] family, defaulting to [`NoKernelExtension`] for portable kernels. This
+/// bound gives construction and verification a common contract for reference accesses and memory semantics.
 /// Construction checks the body against the call boundary. It leaves launch checks to [`Self::verify`].
 ///
 /// ```rust
@@ -1448,8 +1468,8 @@ where
 /// }
 /// ```
 ///
-/// A generic function that only inspects the definition still needs the [`KernelExtension`] bound.
-/// Describing reference accesses alone is insufficient.
+/// A generic function that only inspects the definition still needs the [`KernelExtension`] bound. Describing reference
+/// accesses alone is insufficient.
 ///
 /// ```compile_fail,E0277
 /// # use ryft_core::{ArrayIrType, ArrayReferenceTransform, ReferenceAccessOperation};
@@ -1472,8 +1492,8 @@ pub struct KernelDefinition<Extension: KernelExtension = NoKernelExtension> {
 }
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
-    /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates
-    /// the result and its call interface before retaining either. Simplification removes dead work, which is every
+    /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates the
+    /// result and its call interface before retaining either. Simplification removes dead work, which is every
     /// instruction that has no observable consequence and whose results nothing uses, and it keeps observable effects
     /// and their relative order, including reference accesses whose results are unused. The definition holds only the
     /// simplified body, so dead work is neither validated nor reported. Reference constants, reference outputs,
@@ -1504,8 +1524,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         Ok(Self { operation, body, references })
     }
 
-    /// Traces a body through ordinary Ryft staging and validates the finalized program. The closure receives a tuple
-    /// of reference tracers in parameter order and dimension tracers in grid axis order. Stores publish the declared
+    /// Traces a body through ordinary Ryft staging and validates the finalized program. The closure receives a tuple of
+    /// reference tracers in parameter order and dimension tracers in grid axis order. Stores publish the declared
     /// outputs. The closure runs once during staging, and runtime branches and loops use canonical staged control flow
     /// capabilities. Prefetched scalars remain available to mappings. Use [`Self::trace_with_prefetch`] when the body
     /// also needs to read those scalars.
@@ -1565,6 +1585,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             },
             input_types,
         )?;
+
         Ok(body.into_flat_program())
     }
 
@@ -1575,8 +1596,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Type`] when `index` is not a parameter of the call and [`KernelError::Validation`]
-    /// when the body violates `access` (e.g., when it writes a parameter that becomes read-only).
+    /// Returns [`KernelError::Type`] when `index` is not a parameter of the call and [`KernelError::Validation`] when
+    /// the body violates `access` (e.g., when it writes a parameter that becomes read-only).
     pub fn with_parameter_access(&self, index: usize, access: KernelParameterAccess) -> Result<Self, KernelError> {
         let mut operation = self.operation.clone();
         let parameter = operation
@@ -1617,15 +1638,15 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// The reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without an
     /// explicit declaration, which lets a backend discharge that state when it replaces the kernel call. A consumer
     /// that holds a [`VerifiedKernel`](crate::VerifiedKernel) of this definition uses
-    /// [`VerifiedKernel::effects`](crate::VerifiedKernel::effects) instead, which
-    /// excludes the assertion that verification discharges.
+    /// [`VerifiedKernel::effects`](crate::VerifiedKernel::effects) instead, which excludes the assertion that
+    /// verification discharges.
     #[inline]
     pub fn effects(&self) -> EffectsSummary {
         self.operation.effects().summary().union(self.body.effects())
     }
 
-    /// Specializes a bounded grid without retracing the body. Existing coordinate identities and reference types
-    /// remain valid, and the resulting definition is checked against its specialized call. Execution still verifies
+    /// Specializes a bounded grid without retracing the body. Existing coordinate identities and reference types remain
+    /// valid, and the resulting definition is checked against its specialized call. Execution still verifies
     /// initialization and complete output coverage for the selected extents before allocating memory.
     ///
     /// # Errors
@@ -1726,8 +1747,8 @@ struct SerializedKernelParameter {
     boundary_policy: BoundaryPolicy,
 }
 
-/// Semantic key record of [`KernelCallOperation`], holding unnamed grid axis records and parameter key records in
-/// body input order alongside the grid coordinate and scalar prefetch types.
+/// Semantic key record of [`KernelCallOperation`], holding unnamed grid axis records and parameter key records in body
+/// input order alongside the grid coordinate and scalar prefetch types.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KernelCallOperationKey {
     grid: Vec<SerializedGridAxis>,
@@ -1830,6 +1851,7 @@ mod tests {
             vec![parameter(KernelParameterAccess::ReadOnly), parameter(KernelParameterAccess::WriteOnly)],
         )
         .unwrap();
+
         let mut builder = TestBuilder::new();
         let input = builder.add_input(operation.parameters()[0].body_type());
         let output = builder.add_input(operation.parameters()[1].body_type());
@@ -1865,6 +1887,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         let operation = KernelCallOperation::new_with_prefetch(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![
@@ -2009,6 +2032,7 @@ mod tests {
                 PartialTracer::new(context.clone(), value)
             })
             .collect::<Vec<_>>();
+
         let operation = KernelOperation::Call(definition.operation().clone());
         context.bind(operation, vec![definition.body().clone()], &inputs)
     }
@@ -2051,13 +2075,17 @@ mod tests {
     fn test_kernel_error_display() {
         let program = ProgramError::MalformedProgram("malformed body".to_owned());
         assert_eq!(KernelError::Program(program.clone()).to_string(), program.to_string());
+
         let r#type = TypeError::invalid("invalid body type");
         assert_eq!(KernelError::Type(r#type.clone()).to_string(), r#type.to_string());
+
         let grid = GridError::Axis(AxisError::EmptyAxisName);
         assert_eq!(KernelError::Grid(grid.clone()).to_string(), grid.to_string());
+
         let instruction = InstructionId::new(RegionId::new(0), 1);
         let mapping = BlockMappingError::UnsupportedOperation { operation: REFERENCE_READ_OPERATION_NAME, instruction };
         assert_eq!(KernelError::Mapping(mapping.clone()).to_string(), mapping.to_string());
+
         let validation = KernelValidationError::UndeclaredReferenceParameter { input_index: 0 };
         assert_eq!(KernelError::Validation(validation.clone()).to_string(), validation.to_string());
 
@@ -2076,6 +2104,7 @@ mod tests {
             KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 }.to_string(),
             "kernel parameter 0 mapping inputs 0 and 1 share a dimension identity but may differ",
         );
+
         let expected = DimensionBounds::non_negative(Some(2)).unwrap();
         let actual = DimensionBounds::non_negative(Some(1)).unwrap();
         assert_eq!(
@@ -2132,6 +2161,7 @@ mod tests {
         let mapping = origin_mapping(vec![2], BoundaryPolicy::InBounds);
         let parameter =
             KernelParameter::new(full_type.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
+
         assert_eq!(parameter.r#type().as_ref(), &full_type);
         assert_eq!(parameter.access(), KernelParameterAccess::ReadOnly);
         assert_eq!(parameter.mapping(), &mapping);
@@ -2148,6 +2178,7 @@ mod tests {
         let mapping = origin_mapping(vec![4], BoundaryPolicy::Masked);
         let memory = Memory::Host { pinned: true };
         let tile = ArrayType::new_static(DataType::F32, [4]).with_memory(memory);
+
         // Even a whole masked window uses a private tile without the full array's layout.
         for extent in [8, 4, 2, 0] {
             let full_type = ArrayType::new_static(DataType::F32, [extent])
@@ -2193,6 +2224,7 @@ mod tests {
             DataType::F32,
             Shape::new(vec![DimensionVariable::new("extent", DimensionBounds::unbounded()).into()]),
         );
+
         assert_eq!(
             KernelParameter::new(dynamic, KernelParameterAccess::ReadOnly, mapping.clone()),
             Err(KernelError::Type(TypeError::invalid("kernel windows require a static full array shape"))),
@@ -2269,6 +2301,7 @@ mod tests {
             .with_memory(memory)
             .with_layout(Layout::Tiled(TiledLayout::new(vec![0], vec![])));
         let parameter = KernelParameter::new(empty.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
+
         assert_eq!(parameter.r#type().as_ref(), &empty);
         assert_eq!(
             parameter.body_type(),
@@ -2289,6 +2322,7 @@ mod tests {
             two_axis_mapping.clone(),
         )
         .unwrap();
+
         assert_eq!(
             parameter.body_type(),
             ArrayIrType::Reference(ReferenceType::new(
@@ -2318,8 +2352,10 @@ mod tests {
 
         let whole = KernelParameter::new(empty.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
         assert_eq!(whole.referent_type(), &empty);
+
         let partial = KernelParameter::new(nonempty, KernelParameterAccess::ReadOnly, mapping.clone()).unwrap();
         assert_eq!(partial.referent_type(), &tile);
+
         let masked = KernelParameter::new(
             empty,
             KernelParameterAccess::ReadOnly,
@@ -2353,6 +2389,7 @@ mod tests {
             DataType::F32,
             Shape::new(vec![DimensionVariable::new("n", DimensionBounds::unbounded()).into()]),
         );
+
         assert_eq!(
             KernelParameter::whole_array(dynamic, KernelParameterAccess::ReadOnly),
             Err(KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape"))),
@@ -2367,6 +2404,7 @@ mod tests {
             origin_mapping(vec![2], BoundaryPolicy::InBounds),
         )
         .unwrap();
+
         let mut encoder = SerializationEncoder::new();
         let mut wire = parameter.encode(&mut encoder).unwrap();
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
@@ -2394,6 +2432,7 @@ mod tests {
             mapping.clone(),
         )
         .unwrap();
+
         let memory = Memory::Host { pinned: true };
         let updated_type = ArrayType::new_static(DataType::F32, [6]).with_memory(memory);
         let updated = original.clone().with_type(updated_type.clone()).unwrap();
@@ -2474,6 +2513,7 @@ mod tests {
             origin_mapping(vec![2, 3], BoundaryPolicy::InBounds),
         )
         .unwrap();
+
         assert_eq!(whole.body_type(), ArrayIrType::Reference(ReferenceType::new(full_type.clone())));
 
         let partial = KernelParameter::new(
@@ -2482,6 +2522,7 @@ mod tests {
             origin_mapping(vec![1, 3], BoundaryPolicy::InBounds),
         )
         .unwrap();
+
         assert_eq!(
             partial.body_type(),
             ArrayIrType::Reference(ReferenceType::new(
@@ -2501,6 +2542,7 @@ mod tests {
             origin_mapping(vec![4], BoundaryPolicy::Masked),
         )
         .unwrap();
+
         assert_eq!(masked.referent_type(), &ArrayType::new_static(DataType::F32, [4]));
         assert_eq!(masked.body_type(), ArrayIrType::Reference(ReferenceType::new(masked.referent_type().clone())));
     }
@@ -2531,6 +2573,7 @@ mod tests {
             origin_mapping(vec![2], BoundaryPolicy::InBounds),
         )
         .unwrap();
+
         assert_eq!(parameter.r#type(), Cow::Borrowed(&full_type));
     }
 
@@ -2539,6 +2582,7 @@ mod tests {
         let operation = copy_definition().operation().clone();
         let same_operation = KernelCallOperation::new(Grid::empty(), operation.parameters().to_vec()).unwrap();
         let empty = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+
         assert_eq!(operation.clone(), same_operation);
         assert_ne!(operation, empty);
         assert_eq!(
@@ -2584,6 +2628,7 @@ mod tests {
                     },
                 ]"},
         );
+
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         assert_eq!(
             KernelCallOperation::new(grid, vec![parameter(KernelParameterAccess::ReadOnly)]),
@@ -2605,6 +2650,7 @@ mod tests {
         let input = scalar_parameter(&[DimensionType::new("positive", positive)], KernelParameterAccess::ReadOnly);
         let empty = Grid::new(vec![GridAxis::parallel(0)]).unwrap();
         let call = KernelCallOperation::new(empty, vec![input.clone()]).unwrap();
+
         assert_eq!(call.coordinate_types()[0].bounds(), DimensionBounds::non_negative(Some(1)).unwrap());
         assert_eq!(
             KernelCallOperation::new(grid, vec![input]),
@@ -2616,6 +2662,7 @@ mod tests {
         let grid = Grid::new(vec![GridAxis::parallel(extent)]).unwrap();
         let narrow = DimensionBounds::non_negative(Some(1)).unwrap();
         let input = scalar_parameter(&[DimensionType::new("narrow", narrow)], KernelParameterAccess::ReadOnly);
+
         assert_eq!(
             KernelCallOperation::new(grid, vec![input]),
             Err(KernelError::MappingInputBounds { parameter: 0, input: 0, expected: bounds, actual: narrow }),
@@ -2647,6 +2694,7 @@ mod tests {
                 Err(KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 }),
             );
         }
+
         let grid = Grid::new(vec![GridAxis::parallel(1), GridAxis::parallel(1), GridAxis::parallel(2)]).unwrap();
         let input =
             scalar_parameter(&[coordinate.clone(), coordinate.clone(), coordinate], KernelParameterAccess::ReadOnly);
@@ -2725,6 +2773,7 @@ mod tests {
     fn test_kernel_call_operation_from_parts() {
         let operation = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         assert_eq!(KernelCallOperation::from_parts(Grid::empty(), vec![], vec![], vec![]), Ok(operation));
+
         let coordinate = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(1)).unwrap());
         assert_eq!(
             KernelCallOperation::from_parts(Grid::empty(), vec![], vec![coordinate], vec![]),
@@ -2749,6 +2798,7 @@ mod tests {
                 .map(|operation| operation.coordinate_types().to_vec()),
             Ok(vec![widest]),
         );
+
         for invalid_bounds in [
             DimensionBounds::unbounded(),
             DimensionBounds::non_negative(Some(1)).unwrap(),
@@ -2760,6 +2810,7 @@ mod tests {
                 Err(KernelError::Type(TypeError::invalid("kernel coordinate 0 bounds do not admit the grid"))),
             );
         }
+
         if let Some(overflow_upper) = MAX_DIMENSION_EXTENT.checked_add(2) {
             let oversized_coordinate =
                 DimensionType::new("coordinate", DimensionBounds::non_negative(Some(overflow_upper)).unwrap());
@@ -2791,6 +2842,7 @@ mod tests {
         let ArrayIrType::Dimension(prefetch_input) = &call.parameters()[0].mapping().program().input_types()[1] else {
             unreachable!()
         };
+
         assert_eq!(
             KernelCallOperation::from_parts(
                 call.grid().clone(),
@@ -2811,6 +2863,7 @@ mod tests {
         let wire = operation.encode(&mut encoder).unwrap();
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
         let decoded = KernelCallOperation::decode(wire.clone(), &decoder).unwrap();
+
         assert_eq!(decoded.to_string(), operation.to_string());
         assert_eq!(decoded.grid().axes()[0].name(), Some("row_axis"));
         assert_eq!(decoded.grid().axes()[0].extent().variable().unwrap().name(), "rows");
@@ -2832,6 +2885,7 @@ mod tests {
             KernelCallOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new())),
             Err(KernelSerializationError::Invalid { message: "dimension identity 0 is out of bounds".to_owned() }),
         );
+
         let mut malformed = wire;
         malformed.coordinates.clear();
         assert_eq!(
@@ -2956,6 +3010,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let scalar = ArrayType::scalar(DataType::I32);
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let sharding = Sharding::replicated(mesh, 0);
@@ -2985,6 +3040,7 @@ mod tests {
             operation.output_types_for(&[unplaced.clone(), varying.clone()]),
             Ok(vec![varying.clone(), varying.clone()]),
         );
+
         for input in [unplaced, replicated] {
             assert_eq!(
                 operation.output_types_for(&[varying.clone(), input.clone()]),
@@ -3006,6 +3062,7 @@ mod tests {
             "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
         ));
         assert_eq!(operation.output_types_for(&[]), Err(mismatch.clone()));
+
         for input in [
             ArrayIrType::Dimension(DimensionType::new("dim", DimensionBounds::unbounded())),
             ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
@@ -3029,6 +3086,7 @@ mod tests {
         let reduced = replicated.clone().with_reduced_axes(["x"]).unwrap();
         let unreduced = ArrayIrType::Array(scalar.clone().with_sharding(unreduced).unwrap());
         let reduced = ArrayIrType::Array(scalar.clone().with_sharding(reduced).unwrap());
+
         assert_eq!(
             operation.output_types_for(&[unreduced, unplaced.clone()]),
             Err(TypeError::invalid(format!(
@@ -3043,6 +3101,7 @@ mod tests {
                  `i32[][sharding={{mesh<['x'=2:manual]>, [], reduced={{'x'}}}}]` carries a pending reduction",
             ))),
         );
+
         let other_mesh = LogicalMesh::new(vec![MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let first = ArrayIrType::Array(scalar.clone().with_sharding(replicated).unwrap());
         let second = ArrayIrType::Array(scalar.with_sharding(Sharding::replicated(other_mesh, 0)).unwrap());
@@ -3062,6 +3121,7 @@ mod tests {
             vec![KernelParameter::whole_array(laid_out_vector.clone(), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
+
         let sharded_vector = laid_out_vector
             .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
             .unwrap();
@@ -3081,6 +3141,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let rank_mismatched_input = ArrayType::scalar(DataType::I32)
             .with_sharding(Sharding::replicated(mesh, 0))
             .unwrap()
@@ -3127,6 +3188,7 @@ mod tests {
         let definition = dynamic_definition("count", 4, true);
         let operation = definition.operation();
         let specialized = operation.specialize_grid(&[2, 2]).unwrap();
+
         assert_eq!(specialized.body_input_types(), operation.body_input_types());
         assert_eq!(specialized.coordinate_types(), operation.coordinate_types());
         assert_eq!(specialized.grid().axes()[0].extent(), &Dimension::Static(2));
@@ -3173,6 +3235,7 @@ mod tests {
                 "kernel scalar prefetch 0 expected type `i32[]` but received `i64[]`",
             )),
         );
+
         let ArrayIrType::Dimension(offset) = &operation.parameters()[0].mapping().program().input_types()[1] else {
             unreachable!()
         };
@@ -3181,6 +3244,7 @@ mod tests {
             let expected = array.to_dimension(offset.variable().unwrap().clone()).unwrap_err();
             assert_eq!(operation.specialize_prefetch(&[array]).unwrap_err(), KernelError::Program(expected));
         }
+
         assert_eq!(
             operation.specialize_prefetch(&[Array::scalar(0i32).unwrap()]).unwrap().prefetch_types(),
             &[] as &[ArrayType],
@@ -3194,6 +3258,7 @@ mod tests {
         let expected = negative
             .to_dimension(DimensionVariable::new("prefetch_0", DimensionBounds::unbounded()))
             .unwrap_err();
+
         assert_eq!(empty_signed.specialize_prefetch(&[negative]).unwrap_err(), KernelError::Program(expected));
         assert_eq!(
             empty_signed.specialize_prefetch(&[Array::scalar(3i32).unwrap()]).unwrap().prefetch_types(),
@@ -3207,6 +3272,7 @@ mod tests {
         let expected = overflow
             .to_dimension(DimensionVariable::new("prefetch_0", DimensionBounds::unbounded()))
             .unwrap_err();
+
         assert_eq!(empty_unsigned.specialize_prefetch(&[overflow]).unwrap_err(), KernelError::Program(expected));
     }
 
@@ -3221,6 +3287,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I64)],
         )
         .unwrap();
+
         let one = Array::scalar(1i32).unwrap();
         let specialized = call.specialize_prefetch(&[one.clone(), Array::scalar(1i64).unwrap()]).unwrap();
         assert_eq!(specialized.input_types(), vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]);
@@ -3237,6 +3304,7 @@ mod tests {
         let operation = masked_call("rows", "row_axis", "row", KernelParameterAccess::ReadWrite);
         let mut encoder = SerializationEncoder::new();
         let wire = operation.encode(&mut encoder).unwrap();
+
         assert_eq!(
             serde_json::to_value(&wire.grid).unwrap(),
             serde_json::json!([{ "extent": { "Dynamic": 0 }, "name": "row_axis", "execution": "Parallel" }]),
@@ -3308,6 +3376,7 @@ mod tests {
                 "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
             ))),
         );
+
         let empty_inputs = RegionInterface::new(vec![], vec![], EffectClasses::NONE);
         assert_eq!(
             operation.infer_output_types(&operation.input_types(), &[empty_inputs]),
@@ -3316,11 +3385,13 @@ mod tests {
                  coordinates",
             ))),
         );
+
         let non_empty_outputs = RegionInterface::new(
             operation.body_input_types(),
             vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))],
             EffectClasses::NONE,
         );
+
         assert_eq!(
             operation.infer_output_types(&operation.input_types(), &[non_empty_outputs]),
             Err(TypeError::invalid(format!(
@@ -3336,6 +3407,7 @@ mod tests {
         for input in 0..5 {
             assert_eq!(call.input_region_provenance(0, input), InputRegionProvenance::Local);
         }
+
         assert_eq!(call.input_region_provenance(0, 5), InputRegionProvenance::Input { index: 3 });
         assert_eq!(call.input_region_provenance(0, 6), InputRegionProvenance::Input { index: 4 });
         assert_eq!(call.input_region_provenance(0, 7), InputRegionProvenance::None);
@@ -3364,6 +3436,7 @@ mod tests {
             assert!(sequential.allows_reference_access_through_region_input(0, mode));
             assert!(!parallel.allows_reference_access_through_region_input(1, mode));
         }
+
         assert!(!sequential.allows_reference_access_through_region_input(0, ReferenceAccessMode::Consume));
     }
 
@@ -3376,15 +3449,18 @@ mod tests {
         assert_eq!(empty.effects().as_ref(), Effects::empty());
         assert_eq!(copy_definition().operation().effects().as_ref(), Effects::empty());
 
-        // Converting a scalar prefetched value, even without parameter mappings, and evaluating a mapping that may
-        // fail are both assertions until specialized.
+        // Converting a scalar prefetched value, even without parameter mappings, and evaluating a mapping that may fail
+        // are both assertions until specialized.
         let prefetch_types = vec![ArrayType::scalar(DataType::I32)];
         let unused_prefetch = KernelCallOperation::new_with_prefetch(Grid::empty(), vec![], prefetch_types).unwrap();
         assert_eq!(unused_prefetch.effects().as_ref(), &assertion);
+
         let division = prefetch_mapping_definition(MappingExpression::Constant(0) / MappingExpression::Prefetch(0));
         assert_eq!(division.operation().effects().as_ref(), &assertion);
+
         let offset = prefetch_mapping_definition(MappingExpression::Prefetch(0));
         assert_eq!(offset.operation().effects().as_ref(), &assertion);
+
         let coordinate = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![(
@@ -3405,8 +3481,10 @@ mod tests {
         let two = Array::scalar(2i32).unwrap();
         let specialized = unused_prefetch.specialize_prefetch(std::slice::from_ref(&two)).unwrap();
         assert_eq!(specialized.effects().as_ref(), Effects::empty());
+
         let specialized = division.specialize_prefetch(std::slice::from_ref(&two)).unwrap();
         assert_eq!(specialized.operation().effects().as_ref(), Effects::empty());
+
         let specialized = offset.specialize_prefetch(std::slice::from_ref(&two)).unwrap();
         assert_eq!(specialized.operation().effects().as_ref(), Effects::empty());
     }
@@ -3423,9 +3501,11 @@ mod tests {
         let violation = ProgramError::custom(DimensionError::RequirementViolation {
             message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
         });
+
         let expected = KernelError::Mapping(BlockMappingError::Program(violation));
         let direct = definition.interpret(vec![input.clone(), zero.clone()], 1);
         assert_eq!(direct, Err(ProgramError::custom(expected.clone())));
+
         let inputs = vec![TestValue::Array(input), TestValue::Array(zero.clone())];
         assert_eq!(program.interpret(inputs.clone()), Err(ProgramError::custom(expected.clone())));
         assert_eq!(simplified.interpret(inputs), Err(ProgramError::custom(expected.clone())));
@@ -3438,6 +3518,7 @@ mod tests {
         let program = unused_call_program(&definition);
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
+
         let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
         let negative = Array::scalar(-1i32).unwrap();
         let expected = KernelError::Program(ProgramError::custom(DimensionError::RequirementViolation {
@@ -3446,8 +3527,10 @@ mod tests {
                  declared bounds [0, ∞)",
             ),
         }));
+
         let direct = definition.interpret(vec![input.clone(), negative.clone()], 1);
         assert_eq!(direct, Err(ProgramError::custom(expected.clone())));
+
         let inputs = vec![TestValue::Array(input), TestValue::Array(negative.clone())];
         assert_eq!(program.interpret(inputs.clone()), Err(ProgramError::custom(expected.clone())));
         assert_eq!(simplified.interpret(inputs), Err(ProgramError::custom(expected.clone())));
@@ -3461,9 +3544,11 @@ mod tests {
         let program = unused_call_program(&definition);
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
+
         let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
         let two = Array::scalar(2i32).unwrap();
         assert_eq!(definition.interpret(vec![input.clone(), two.clone()], 1), Ok(vec![]));
+
         let inputs = vec![TestValue::Array(input.clone()), TestValue::Array(two.clone())];
         assert_eq!(program.interpret(inputs.clone()), Ok(vec![]));
         assert_eq!(simplified.interpret(inputs), Ok(vec![]));
@@ -3509,6 +3594,7 @@ mod tests {
             }
             builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 3], vec![]).unwrap()
         };
+
         let inputs = vec![
             TestValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap()),
             TestValue::Array(Array::scalar(0i32).unwrap()),
@@ -3525,6 +3611,7 @@ mod tests {
                 message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
             },
         ))));
+
         for (assertion_first, expected) in [(true, conversion), (false, division)] {
             let program = program(assertion_first);
             let simplified = program.clone().into_simplified().unwrap();
@@ -3561,14 +3648,18 @@ mod tests {
                 vec![],
             )
             .unwrap();
+
             assert_eq!(operation.parameters()[0].mapping().program().effects().classes(), EffectClasses::NONE);
             assert_eq!(operation.effects().as_ref(), &assertion);
+
             let definition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
             let program = unused_call_program(&definition);
             let simplified = program.clone().into_simplified().unwrap();
             assert_eq!(simplified.to_string(), program.to_string());
+
             let expected = ProgramError::custom(KernelInitializationError::Mapping(error));
             assert_eq!(definition.interpret(vec![input.clone()], 1), Err(expected.clone()));
+
             let inputs = vec![TestValue::Array(input.clone())];
             assert_eq!(program.interpret(inputs.clone()), Err(expected.clone()));
             assert_eq!(simplified.interpret(inputs), Err(expected));
@@ -3578,6 +3669,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_effects_tiled_windows() {
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
+
         // Three blocks of two elements exceed an `i32[4]` unless they are masked.
         let tiled = |extent: usize, boundary: BoundaryPolicy| {
             KernelCallOperation::from_windows(
@@ -3595,9 +3687,11 @@ mod tests {
             )
             .unwrap()
         };
+
         assert_eq!(tiled(2, BoundaryPolicy::InBounds).effects().as_ref(), Effects::empty());
         assert_eq!(tiled(3, BoundaryPolicy::InBounds).effects().as_ref(), &assertion);
         assert_eq!(tiled(3, BoundaryPolicy::Masked).effects().as_ref(), Effects::empty());
+
         let whole = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![(
@@ -3609,6 +3703,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(whole.effects().as_ref(), Effects::empty());
+
         let definition = KernelDefinition::trace(tiled(2, BoundaryPolicy::InBounds), |_| Ok(())).unwrap();
         assert_eq!(
             unused_call_program(&definition).into_simplified().unwrap().to_string(),
@@ -3625,6 +3720,7 @@ mod tests {
         // Unspecialized dynamic grids retain an assertion until specialized to static in-bounds extents.
         let dynamic = dynamic_definition("extent", 4, true);
         assert_eq!(dynamic.operation().effects().as_ref(), &assertion);
+
         let specialized = dynamic.specialize_grid(&[2, 2]).unwrap();
         assert_eq!(specialized.operation().effects().as_ref(), Effects::empty());
 
@@ -3643,6 +3739,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(dynamic_tiled.effects().as_ref(), &assertion);
         assert_eq!(dynamic_tiled.specialize_grid(&[2]).unwrap().effects().as_ref(), Effects::empty());
         assert_eq!(dynamic_tiled.specialize_grid(&[3]).unwrap().effects().as_ref(), &assertion);
@@ -3651,6 +3748,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_effects_empty_launch() {
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
+
         // An empty grid with a non-empty write-only output always fails launch qualification, so simplification must
         // retain the call, whereas an empty write-only output or a read-only input needs no assertion.
         let empty_grid = Grid::new(vec![GridAxis::parallel(0)]).unwrap();
@@ -3664,6 +3762,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(uncovered.effects().as_ref(), &assertion);
         let uncovered_definition = KernelDefinition::trace(uncovered, |_| Ok(())).unwrap();
         let program = unused_call_program(&uncovered_definition);
@@ -3691,6 +3790,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(read_only_empty.effects().as_ref(), Effects::empty());
     }
 
@@ -3716,6 +3816,7 @@ mod tests {
             )
             .unwrap()
         };
+
         let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let programs = maximum + 1;
         let unwritten = shifted(programs, KernelParameterAccess::WriteOnly);
@@ -3729,8 +3830,8 @@ mod tests {
         assert_eq!(shifted(programs, KernelParameterAccess::ReadWrite).effects().as_ref(), Effects::empty());
         assert_eq!(unwritten.effects().as_ref(), &assertion);
 
-        // The body never writes its output, which qualification reports once its budget covers the grid. Staging
-        // cannot tell, so the unused call survives simplification and fails where it is interpreted.
+        // The body never writes its output, which qualification reports once its budget covers the grid. Staging cannot
+        // tell, so the unused call survives simplification and fails where it is interpreted.
         let definition: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
         let limit = ProgramError::custom(KernelInitializationError::QualificationLimit { programs, maximum });
         assert_eq!(definition.interpret(vec![], maximum), Err(limit.clone()));
@@ -3738,6 +3839,7 @@ mod tests {
             definition.interpret(vec![], programs),
             Err(ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 })),
         );
+
         let program = unused_call_program(&definition);
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
@@ -3781,6 +3883,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         let operation = KernelCallOperation::new_with_prefetch(
             Grid::new(vec![GridAxis::parallel(grid_extent.clone())]).unwrap(),
             vec![
@@ -3839,6 +3942,7 @@ mod tests {
         narrow_coordinate_renaming
             .insert(original_coordinate.clone(), DimensionVariable::new("narrow_coordinate", narrow_bounds))
             .unwrap();
+
         assert_eq!(
             operation.rename_type_identities(&narrow_coordinate_renaming),
             Err(TypeError::invalid("kernel coordinate 0 bounds do not admit the grid")),
@@ -3848,6 +3952,7 @@ mod tests {
         narrow_mapping_renaming
             .insert(mapping_coordinate, DimensionVariable::new("narrow_mapping", narrow_bounds))
             .unwrap();
+
         assert_eq!(
             operation.rename_type_identities(&narrow_mapping_renaming),
             Err(TypeError::custom(KernelError::MappingInputBounds {
@@ -3862,6 +3967,7 @@ mod tests {
         let mut extent_collision_renaming = TypeIdentityRenaming::new();
         extent_collision_renaming.insert(grid_extent, shared_variable.clone()).unwrap();
         extent_collision_renaming.insert(original_coordinate.clone(), shared_variable.clone()).unwrap();
+
         assert_eq!(
             operation.rename_type_identities(&extent_collision_renaming),
             Err(TypeError::invalid("kernel coordinate 0 repeats a dynamic grid extent identity")),
@@ -3881,11 +3987,13 @@ mod tests {
         let merged_coordinate =
             DimensionVariable::new("merged_coordinate", DimensionBounds::non_negative(Some(2)).unwrap());
         let mut coordinate_collision_renaming = TypeIdentityRenaming::new();
+
         for coordinate_type in two_axis_call.coordinate_types() {
             coordinate_collision_renaming
                 .insert(coordinate_type.variable().unwrap().clone(), merged_coordinate.clone())
                 .unwrap();
         }
+
         assert_eq!(
             two_axis_call.rename_type_identities(&coordinate_collision_renaming),
             Err(TypeError::invalid("kernel coordinate 1 repeats an earlier coordinate identity")),
@@ -3917,6 +4025,7 @@ mod tests {
         renaming.insert(source.variable().unwrap().clone(), target.variable().unwrap().clone()).unwrap();
         let renamed = call.rename_type_identities(&renaming).unwrap();
         let program = renamed.parameters()[0].mapping().program();
+
         assert_eq!(program.atoms(), call.parameters()[0].mapping().program().atoms());
         let ArrayIrOperation::Dimension(DimensionOperation::Add(addition)) = program.instructions()[0].operation()
         else {
@@ -3952,6 +4061,7 @@ mod tests {
             BoundaryPolicy::Masked,
         )
         .unwrap();
+
         let operation = KernelCallOperation::new_with_prefetch(
             grid,
             vec![
@@ -4043,6 +4153,7 @@ mod tests {
         let program = call_program(&definition, definition.operation().input_types());
         let value = TestValue::Array(Array::scalar(7i32).unwrap());
         let evaluation = program.partially_evaluate(&[PartialValue::Known(value.clone())]).unwrap();
+
         assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
         assert_eq!(
             evaluation.program().to_string(),
@@ -4079,6 +4190,7 @@ mod tests {
         let program = call_program(&definition, definition.operation().input_types());
         let value = TestValue::Array(Array::scalar(2i32).unwrap());
         let evaluation = program.partially_evaluate(&[PartialValue::Known(value.clone())]).unwrap();
+
         assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
         assert_eq!(
             evaluation.program().to_string(),
@@ -4106,6 +4218,7 @@ mod tests {
         let unknown = program
             .partially_evaluate(&[PartialValue::Unknown(ArrayType::scalar(DataType::I32).into())])
             .unwrap();
+
         assert_eq!(
             unknown.program().to_string(),
             indoc! {"
@@ -4129,6 +4242,7 @@ mod tests {
                 ]
                 in (%1)"},
         );
+
         let result = unknown.interpret(&EagerContext::new(), std::slice::from_ref(&value));
         assert_eq!(result, Ok(vec![value]));
 
@@ -4149,6 +4263,7 @@ mod tests {
         let unknown = program
             .partially_evaluate(&[data.clone(), PartialValue::Unknown(ArrayType::scalar(DataType::I32).into())])
             .unwrap();
+
         assert_eq!(
             unknown.program().to_string(),
             indoc! {"
@@ -4190,6 +4305,7 @@ mod tests {
             .partially_evaluate_in_context(&staging, &[staged_data, PartialValue::Known(staged_zero)])
             .unwrap();
         assert_eq!(staged_evaluation.program().to_string(), unknown.program().to_string());
+
         let array = TestValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap());
         assert_eq!(staged_evaluation.program().interpret(vec![array, zero]), Err(error));
 
@@ -4217,6 +4333,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
         let program = unused_call_program(&definition);
 
@@ -4270,6 +4387,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
         let one = Array::scalar(1i32).unwrap();
         let specialized = definition.specialize_prefetch(std::slice::from_ref(&one)).unwrap();
@@ -4277,6 +4395,7 @@ mod tests {
             programs,
             maximum: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
         };
+
         assert_eq!(specialized.verify().unwrap_err(), limit);
         assert_eq!(
             specialized.verify_with_limit(programs).unwrap_err(),
@@ -4325,6 +4444,7 @@ mod tests {
         builder
             .add_instruction(AssertOperation::<ArrayIrType>::new("first"), vec![], vec![condition], None)
             .unwrap();
+
         let region = builder.import_region(definition.body().entry_region_ref());
         builder
             .add_instruction(
@@ -4334,6 +4454,7 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let program: TestProgram = builder.build(vec![], vec![Placeholder; 3], vec![]).unwrap();
         let predicate = TestValue::Array(Array::scalar(false).unwrap());
         let data = TestValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap());
@@ -4350,6 +4471,7 @@ mod tests {
                 PartialValue::Known(zero),
             ])
             .unwrap();
+
         assert_eq!(
             evaluation.program().to_string(),
             indoc! {r#"
@@ -4375,6 +4497,7 @@ mod tests {
                     ]
                 in ()"#},
         );
+
         let error = evaluation.interpret(&EagerContext::new(), &[predicate, data.clone()]).unwrap_err();
         assert_eq!(error.downcast_custom::<AssertionError>(), Some(&first));
 
@@ -4383,6 +4506,7 @@ mod tests {
         let violation = ProgramError::custom(DimensionError::RequirementViolation {
             message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
         });
+
         assert_eq!(
             evaluation.interpret(&EagerContext::new(), &[predicate, data]),
             Err(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation)))),
@@ -4402,6 +4526,7 @@ mod tests {
         let data = context.unknown_input(ArrayType::new_static(DataType::I32, [4]).into(), 0);
         let zero = context.known_value(TestValue::Array(Array::scalar(0i32).unwrap()));
         let error = context.inline_program(&program, vec![data, zero]).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<AssertionError>(),
             Some(&AssertionError::Failed { message: "first".to_owned(), observations: vec![] }),
@@ -4423,6 +4548,7 @@ mod tests {
         assert_eq!(bind_partial_call(&definition, &[]).unwrap_err(), mismatch);
         assert_eq!(bind_partial_call(&definition, std::slice::from_ref(&two)).unwrap_err(), mismatch);
         assert_eq!(bind_partial_call(&definition, &[prefetch]).unwrap_err(), mismatch);
+
         let array = TestValue::Array(Array::vector(vec![5i32, 6, 7, 8]).unwrap());
         assert_eq!(bind_partial_call(&definition, &[PartialValue::Known(array)]).unwrap_err(), mismatch);
         assert_eq!(bind_partial_call(&definition, &[data.clone(), data.clone(), two.clone()]).unwrap_err(), mismatch);
@@ -4430,6 +4556,7 @@ mod tests {
         // A wrong scalar type or reversed argument order also violates the original signature.
         let wrong = PartialValue::Known(TestValue::Array(Array::scalar(2i64).unwrap()));
         assert_eq!(bind_partial_call(&definition, &[data.clone(), wrong]).unwrap_err(), mismatch);
+
         let wrong = PartialValue::Unknown(ArrayType::scalar(DataType::I64).into());
         assert_eq!(bind_partial_call(&definition, &[data.clone(), wrong]).unwrap_err(), mismatch);
         assert_eq!(bind_partial_call(&definition, &[two, data]).unwrap_err(), mismatch);
@@ -4460,6 +4587,7 @@ mod tests {
             vec![prefetch_type.clone()],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace_with_prefetch(call, |(references, _, _)| {
             let value = references[0].read()?;
             references[1].write(&value)
@@ -4498,9 +4626,11 @@ mod tests {
                 },
             ]
             in (%1)"};
+
         let evaluation = program.partially_evaluate(&[unknown_data.clone(), PartialValue::Known(two.clone())]).unwrap();
         assert_eq!(evaluation.program().to_string(), specialized);
         assert_eq!(evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&data)), Ok(expected.clone()));
+
         let evaluation = program
             .partially_evaluate(&[PartialValue::Known(data.clone()), PartialValue::Known(two.clone())])
             .unwrap();
@@ -4556,6 +4686,7 @@ mod tests {
             vec![scalar.clone(); 2],
         )
         .unwrap();
+
         let definition =
             KernelDefinition::trace_with_prefetch(call, |(references, _, values)| references[0].write(&values[1]))
                 .unwrap();
@@ -4596,6 +4727,7 @@ mod tests {
                 ]
                 in (%2)"},
         );
+
         let result = evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&second));
         assert_eq!(result, Ok(vec![second]));
     }
@@ -4680,6 +4812,7 @@ mod tests {
         let evaluation = program
             .partially_evaluate(&[PartialValue::Unknown(data_type), PartialValue::Known(prefetch)])
             .unwrap();
+
         assert_eq!(
             evaluation.program().to_string(),
             indoc! {"
@@ -4706,8 +4839,8 @@ mod tests {
 
     #[test]
     fn test_kernel_call_operation_partial_evaluation_varying_data_and_prefetch() {
-        // The data already makes the result vary along the same axis. Preserving the result type alone
-        // cannot justify replacing the prefetch with one constant across devices.
+        // The data already makes the result vary along the same axis. Preserving the result type alone cannot justify
+        // replacing the prefetch with one constant across devices.
         let call = KernelCallOperation::from_windows(
             Grid::empty(),
             vec![
@@ -4717,6 +4850,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace_with_prefetch(call, |(references, _, values)| {
             let data = references[0].read()?;
             references[1].write(&data.add(&values[0])?)
@@ -4727,6 +4861,7 @@ mod tests {
         let evaluation =
             program.partially_evaluate(&[PartialValue::Unknown(r#type), PartialValue::Known(prefetch)]).unwrap();
         let varying = "i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]";
+
         assert_eq!(
             evaluation.program().to_string(),
             formatdoc! {"
@@ -4788,6 +4923,7 @@ mod tests {
             .unwrap()
             .encode_key(&mut SemanticKeyEncoder::new())
             .unwrap();
+
         assert_eq!(
             serde_json::to_value(&empty).unwrap(),
             serde_json::json!({
@@ -4804,6 +4940,7 @@ mod tests {
         let operation =
             KernelCallOperation::new(Grid::empty(), vec![parameter(KernelParameterAccess::WriteOnly)]).unwrap();
         let definition = KernelDefinition::new(operation.clone(), write_body()).unwrap();
+
         assert_eq!(definition.operation(), &operation);
         assert_eq!(definition.body().input_types(), operation.body_input_types());
         assert_eq!(
@@ -4827,6 +4964,7 @@ mod tests {
             KernelCallOperation::new(Grid::empty(), vec![parameter(KernelParameterAccess::ReadOnly)]).unwrap();
         let body = write_body();
         let entry = body.entry_region_ref().id();
+
         assert_eq!(
             KernelDefinition::new(operation, body).unwrap_err(),
             KernelError::Validation(KernelValidationError::DisallowedAccess {
@@ -4867,6 +5005,7 @@ mod tests {
                     %5:i32[] = add %4 %4
                 in ()"},
         );
+
         let definition = KernelDefinition::new(operation.clone(), body.clone()).unwrap();
         assert_eq!(
             definition.body().to_string(),
@@ -4899,6 +5038,7 @@ mod tests {
         )
         .unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+
         let mut builder = TestBuilder::new();
         let output = builder.add_input(operation.parameters()[0].body_type());
         let scratch = builder
@@ -4916,6 +5056,7 @@ mod tests {
         let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![scratch], None).unwrap()[0];
         builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap();
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, mask], None).unwrap();
+
         let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
         let definition = KernelDefinition::new(operation, body).unwrap();
         assert_eq!(
@@ -4943,6 +5084,7 @@ mod tests {
             ShardMapBoundary::new(mesh, vec![sharding.clone()], vec![sharding.clone()], vec!["x".to_owned()]).unwrap();
         let scalar = ArrayType::scalar(DataType::I32);
         let mut identity = TestBuilder::new();
+
         let input = identity.add_input(boundary.local_input_type(0, &scalar).unwrap().into());
         let identity: TestProgram = identity.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
         let map = ShardMapOperation::from_program(&identity, vec![scalar.clone().into()], boundary).unwrap();
@@ -4967,6 +5109,7 @@ mod tests {
         builder.add_instruction(PrintOperation::new("result"), vec![], vec![result], None).unwrap();
         let body = builder.build(vec![], vec![], vec![]).unwrap();
         let entry = body.entry_region_ref().id();
+
         assert_eq!(
             KernelDefinition::new(operation.clone(), body.clone()).unwrap_err(),
             KernelError::UnsupportedOperation {
@@ -4974,6 +5117,7 @@ mod tests {
                 instruction: InstructionId::new(entry, 0),
             },
         );
+
         let (body, branch) = body_with_unselected_branch(body);
         assert_eq!(
             KernelDefinition::new(operation, body).unwrap_err(),
@@ -4992,12 +5136,14 @@ mod tests {
         let inner = copy_definition();
         let mut builder = TestBuilder::new();
         let input = builder.add_input(operation.parameters()[0].body_type());
+
         let region = builder.import_region(inner.body().entry_region_ref());
         let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![input], None).unwrap()[0];
         builder
             .add_instruction(KernelOperation::Call(inner.operation().clone()), vec![region], vec![value], None)
             .unwrap();
         let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
+
         let definition = KernelDefinition::new(operation, body).unwrap();
         let input = definition.references().parameter(0).unwrap();
         assert_eq!(input.modes(), &BTreeSet::from([ReferenceAccessMode::Read]));
@@ -5041,6 +5187,7 @@ mod tests {
         let mut inner = TestBuilder::new();
         inner.add_input(ArrayType::scalar(DataType::I32).into());
         let inner: TestProgram = inner.build(vec![], vec![Placeholder], vec![]).unwrap();
+
         let mut builder = TestBuilder::new();
         let pure = builder.import_program(empty);
         let checked = builder.import_program(inner);
@@ -5104,6 +5251,7 @@ mod tests {
         let branch = builder.build(vec![], vec![], vec![]).unwrap();
         let (body, branch) = body_with_unselected_branch(branch);
         let nested = body.entry_region_ref().with_id(branch).unwrap().instructions()[0].regions()[0];
+
         let operation = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         assert_eq!(
             KernelDefinition::new(operation, body).unwrap_err(),
@@ -5126,6 +5274,7 @@ mod tests {
         let scalar = ArrayType::scalar(DataType::I32);
         let source = scalar.clone().with_sharding(Sharding::replicated(mesh_x, 0)).unwrap();
         let destination = scalar.with_sharding(Sharding::replicated(mesh_y, 0)).unwrap();
+
         let mut builder = TestBuilder::new();
         let region = builder.import_region(inner.body().entry_region_ref());
         let first = builder.add_constant(TestValue::Array(Array::from_elements(source, &[1i32]).unwrap()));
@@ -5162,6 +5311,7 @@ mod tests {
         missing.add_instruction_unchecked(Instruction::new(call.clone(), vec![value], vec![], vec![region]));
         let body = missing.build(vec![], vec![], vec![]).unwrap();
         let instruction = InstructionId::new(body.entry_region_ref().id(), 0);
+
         assert_eq!(
             KernelDefinition::new(operation.clone(), body).unwrap_err(),
             KernelError::Type(TypeError::invalid(format!(
@@ -5173,6 +5323,7 @@ mod tests {
         builder.add_instruction_unchecked(Instruction::new(call, vec![value], vec![wrong_type], vec![region]));
         let body = builder.build(vec![], vec![], vec![]).unwrap();
         let instruction = InstructionId::new(body.entry_region_ref().id(), 0);
+
         assert_eq!(
             KernelDefinition::new(operation, body).unwrap_err(),
             KernelError::Type(TypeError::invalid(format!(
@@ -5189,6 +5340,7 @@ mod tests {
             references[1].write(&references[0].read()?)
         })
         .unwrap();
+
         assert_eq!(
             traced.body().to_string(),
             indoc! {"
@@ -5234,6 +5386,7 @@ mod tests {
         assert_eq!(aliased.operation().input_types(), copy.operation().input_types());
         assert_eq!(aliased.operation().output_types(), vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32)); 2]);
         assert_eq!(aliased.body().entry_region().content_identity(), copy.body().entry_region().content_identity());
+
         let restored = aliased.with_parameter_access(0, KernelParameterAccess::ReadOnly).unwrap();
         assert_eq!(restored.operation(), copy.operation());
         assert_eq!(restored.semantic_key().unwrap(), copy.semantic_key().unwrap());
@@ -5285,6 +5438,7 @@ mod tests {
         let operation =
             KernelCallOperation::new(Grid::empty(), vec![parameter(KernelParameterAccess::WriteOnly)]).unwrap();
         let definition = KernelDefinition::new(operation, write_body()).unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -5300,9 +5454,11 @@ mod tests {
         let definition = prefetch_definition();
         let references = definition.references();
         assert_eq!(references.parameters().len(), 4);
+
         let input = references.parameter(0).unwrap();
         assert_eq!(input.access(), KernelParameterAccess::ReadOnly);
         assert_eq!(input.modes(), &BTreeSet::new());
+
         let output = references.parameter(1).unwrap();
         assert_eq!(output.access(), KernelParameterAccess::WriteOnly);
         assert_eq!(output.modes(), &BTreeSet::from([ReferenceAccessMode::Write]));
@@ -5323,6 +5479,7 @@ mod tests {
         let division = prefetch_mapping_definition(MappingExpression::Constant(0) / MappingExpression::Prefetch(0));
         assert_eq!(division.body().effects(), EffectsSummary::PURE);
         assert_eq!(division.effects(), Effects::explicit(assertion).summary());
+
         let prefetch = prefetch_definition();
         assert_eq!(prefetch.effects().classes(), assertion.union(EffectClasses::single(EffectClass::OrderedState)));
         assert!(prefetch.effects().is_retained_when_unused());
@@ -5343,6 +5500,7 @@ mod tests {
                 lambda %0:ref<i32[]>, %1:dimension<program_0 ∈ [0, 3)>, %2:dimension<program_1 ∈ [0, 3)> .
                 in ()"},
         );
+
         let body = definition.body().entry_region().content_identity();
         assert_eq!(specialized.body().entry_region().content_identity(), body);
         assert_ne!(specialized.semantic_key().unwrap(), definition.semantic_key().unwrap());
@@ -5366,6 +5524,7 @@ mod tests {
         let definition = prefetch_definition();
         let offset = Array::scalar(2i32).unwrap();
         let specialized = definition.specialize_prefetch(std::slice::from_ref(&offset)).unwrap();
+
         assert_eq!(specialized.body().input_types(), specialized.operation().body_input_types());
         assert_eq!(
             specialized.body().to_string(),
@@ -5375,6 +5534,7 @@ mod tests {
                     () = reference_write %1 %3
                 in ()"},
         );
+
         let input = Array::vector(vec![0i32; 8]).unwrap();
         let expected = Ok(vec![offset.clone()]);
         assert_eq!(definition.interpret(vec![input.clone(), offset.clone()], 1), expected);
@@ -5398,6 +5558,7 @@ mod tests {
                  declared bounds [0, 8)",
             ),
         }));
+
         assert_eq!(definition.specialize_prefetch(std::slice::from_ref(&invalid)).unwrap_err(), expected);
         assert_eq!(definition.interpret(vec![input, invalid], 1), Err(ProgramError::custom(expected)));
     }
@@ -5431,6 +5592,7 @@ mod tests {
             references[1].write(&references[0].read()?)
         })
         .unwrap();
+
         assert_eq!(
             definition.operation().parameters()[0].mapping().program().effects().classes(),
             EffectClasses::single(EffectClass::OrderedAssertion),
@@ -5483,8 +5645,8 @@ mod tests {
 
     #[test]
     fn test_trace_kernel() {
-        // Tracing the same branches with an unused capture should be indistinguishable from tracing only the
-        // inputs they need. A manual trace retains the precise region signatures provided by the caller.
+        // Tracing the same branches with an unused capture should be indistinguishable from tracing only the inputs
+        // they need. A manual trace retains the precise region signatures provided by the caller.
         let operation = copy_definition().operation().clone();
 
         let write = |mut references: Vec<KernelTracer>, extra: bool| {

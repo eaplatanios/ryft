@@ -1,5 +1,5 @@
-// Two ranks on one host. Every invocation completes before returning. All resident allocations
-// belong to the rank that creates them. NCCL alone has access to the peer's storage.
+// Two ranks on one host. Every invocation completes before returning. All resident allocations belong to the rank that
+// creates them. NCCL alone has access to the peer's storage.
 
 #include <cublas_v2.h>
 #include <cuda_runtime_api.h>
@@ -66,6 +66,7 @@ extern "C" void initialize(int size, int* versions) {
         std::fprintf(stderr, "expected two visible devices and a tile size in 1..8192\n");
         std::exit(1);
     }
+
     width = size;
     count = static_cast<size_t>(size) * size;
     for (int i = 0; i < 2; ++i) {
@@ -78,11 +79,13 @@ extern "C" void initialize(int size, int* versions) {
         CHECK(cudaEventCreateWithFlags(&rank.received, cudaEventDisableTiming));
         CHECK(cublasCreate(&rank.blas));
         CHECK(cublasSetStream(rank.blas, rank.compute));
+
         for (auto& input : rank.left) CHECK(cudaMalloc(&input, 2 * count));
         CHECK(cudaMalloc(&rank.right, 2 * count));
         CHECK(cudaMalloc(reinterpret_cast<void**>(&rank.gathered), 4 * count));
         CHECK(cudaMalloc(reinterpret_cast<void**>(&rank.product), 8 * count));
     }
+
     CHECK(ncclCommInitAll(communicators, 2, nullptr));
     CHECK(ncclGetVersion(&versions[0]));
     CHECK(cudaRuntimeGetVersion(&versions[1]));
@@ -120,11 +123,13 @@ extern "C" void execute(int mode, int generation) {
                             communicators[i], rank.communication));
     }
     CHECK(ncclGroupEnd());
+
     for (int i = 0; i < 2; ++i) {
         CHECK(cudaSetDevice(i));
         auto& rank = ranks[i];
         CHECK(cudaEventRecord(rank.received, rank.communication));
         if (mode != 2) CHECK(cudaStreamWaitEvent(rank.compute, rank.received, 0));
+
         if (mode == 0) {
             product(rank, rank.gathered, 2 * width, 0);
         } else {
@@ -135,8 +140,9 @@ extern "C" void execute(int mode, int generation) {
             product(rank, rank.gathered + remote, width, remote);
         }
     }
-    // Queue both ranks before synchronizing. Each compute stream has waited for its receive event,
-    // so successful completion covers the gather, both output tiles and every outstanding input read.
+
+    // Queue both ranks before synchronizing. Each compute stream has waited for its receive event, so successful
+    // completion covers the gather, both output tiles and every outstanding input read.
     for (int i = 0; i < 2; ++i) {
         CHECK(cudaSetDevice(i));
         CHECK(cudaStreamSynchronize(ranks[i].compute));
@@ -151,6 +157,7 @@ extern "C" long long download(int i, void* first, void* second, void* right, voi
     CHECK(cudaMemcpy(right, rank.right, 2 * count, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(gathered, rank.gathered, 4 * count, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(result, rank.product, 8 * count, cudaMemcpyDeviceToHost));
+
     size_t available, total;
     CHECK(cudaMemGetInfo(&available, &total));
     return static_cast<long long>(rank.initial_free) - static_cast<long long>(available);

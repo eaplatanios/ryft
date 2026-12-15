@@ -35,6 +35,7 @@ def devices():
     check(driver.cuDeviceGetCount, ct.byref(count))
     if count.value != 2:
         raise ValueError("select two peer GPUs with CUDA_VISIBLE_DEVICES")
+
     ranks = [ct.c_int(), ct.c_int()]
     for ordinal, rank in enumerate(ranks):
         check(driver.cuDeviceGet, ct.byref(rank), ordinal)
@@ -44,6 +45,7 @@ def devices():
         check(driver.cuDeviceCanAccessPeer, ct.byref(available), local, peer)
         if not available.value:
             raise ValueError("the selected devices lack bidirectional peer access")
+
         identity = (ct.c_ubyte * 16)()
         check(driver.cuDeviceGetUuid_v2, ct.byref(identity), local)
         uuids.append(str(UUID(bytes=bytes(identity))))
@@ -113,11 +115,13 @@ class Xla:
             start = clock()
             program = jax.jit(mapped).lower(*operands).compile()
             compile_ns = clock() - start
+
             hlo = program.as_text()
             with output.with_suffix(f".{name}.hlo").open("x") as file:
                 file.write(hlo)
             if name != "product" and "all-gather" not in hlo:
                 raise ValueError("missing explicit XLA all-gather")
+
             memory = program.memory_analysis()
             self.info["executables"][name] = dict(
                 compile_ns=compile_ns, hlo_sha256=hashlib.sha256(hlo.encode()).hexdigest(),
@@ -183,6 +187,7 @@ class Native:
             fn.argtypes = signature
             fn.restype = None
         lib.download.restype = ct.c_longlong
+
         versions = (integer * 4)()
         lib.initialize(size, versions)
         self.info = dict(library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
@@ -216,12 +221,14 @@ def validate(engine, name, generation, left, right, references):
         engine.lib.poison()
     size = right[0].shape[0]
     result = engine.run(name, generation)
+
     for rank in range(2):
         inputs, weight, gathered, product = engine.read(rank, result)
         for actual, original in zip(inputs, left, strict=True):
             check(actual, original[rank * size:(rank + 1) * size], "preserved input")
         check(weight, right[rank], "preserved right shard")
         check(gathered, left[generation], "gather")
+
         reference = references[generation][rank]
         if product.shape != (2 * size, size):
             raise ValueError("unexpected output shape")
@@ -241,6 +248,7 @@ def main():
     parser.add_argument("--samples", type=int, default=36)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--reverse", action="store_true")
+
     args = parser.parse_args()
     if (args.backend == "native") != bool(args.library):
         parser.error("only native comparisons require --library")
@@ -259,6 +267,7 @@ def main():
                     numpy=np.__version__, warmup=args.warmup, samples=args.samples, order=[],
                     input_sha256=[digest(a) for a in left + right],
                     oracle_sha256=[[digest(ref) for ref in generation] for generation in references])
+
     if args.profile:
         metadata["trace_id"] = secrets.token_hex(8)
     start = clock()
@@ -268,6 +277,7 @@ def main():
         engine = Native(left, right, args.library)
     else:
         engine = Xla(left, right, args.backend == "cpu", args.output)
+
     metadata["setup_ns"] = clock() - start
     names = engine.names[::-1] if args.reverse else engine.names
     timings = {name: [] for name in names}
@@ -277,12 +287,14 @@ def main():
         first = engine.run(names[0], 0)
         metadata["first_call_ns"] = clock() - start
         del first
+
         for name in names:
             for generation in (0, 1):
                 validate(engine, name, generation, left, right, references)
         for i in range(args.warmup):
             for name in names:
                 engine.run(name, i % 2)
+
         for i in range(args.samples):
             rotation = i % len(names)
             order = names[rotation:] + names[:rotation]
@@ -295,6 +307,7 @@ def main():
                     elapsed = clock() - start
                 timings[name].append(elapsed)
                 del result
+
         for name in names:
             for generation in (1, 0):
                 validate(engine, name, generation, left, right, references)

@@ -1,31 +1,31 @@
 //! Qualification, selection and lifetime of interchangeable implementations of a computation.
 //!
-//! A [`KernelContract`] identifies a versioned reference computation, its placed array types, environment,
-//! numerical policy and permitted input updates. Each candidate keeps its own definition, semantic key and compiler
+//! A [`KernelContract`] identifies a versioned reference computation, its placed array types, environment, numerical
+//! policy and permitted input updates. Each candidate keeps its own definition, semantic key and compiler
 //! configuration. Check a single kernel with [`KernelContract::validate_kernel`] or the public boundary of a region
 //! with [`KernelContract::validate_region`]. Compare results with [`KernelContract::validate_outputs`] on fresh copies
 //! of the same inputs before measuring a candidate. Agreement on one case does not establish equivalence on other
 //! inputs. Qualify batched or differentiated computations separately.
 //!
-//! [`KernelEffects`] classifies the observable effects at the kernel boundary. The contract permits confined
-//! reference accesses and ordered assertions. A compiler must preserve those assertions or reject the kernel.
+//! [`KernelEffects`] classifies the observable effects at the kernel boundary. The contract permits confined reference
+//! accesses and ordered assertions. A compiler must preserve those assertions or reject the kernel.
 //!
 //! A [`KernelCatalog`] holds warmed implementations for one weight generation. It matches the complete contract,
-//! including the reference version and permitted updates. A [`KernelVariant`] records the conditions under which
-//! its publisher qualified it and the measured cost. The publisher verifies numerical agreement, qualifies the
-//! actual launch path and accounts for resources before publication.
+//! including the reference version and permitted updates. A [`KernelVariant`] records the conditions under which its
+//! publisher qualified it and the measured cost. The publisher verifies numerical agreement, qualifies the actual
+//! launch path and accounts for resources before publication.
 //!
-//! Selection takes a [`KernelRequest`] describing live conditions. Occupancy counts active logical work items within
-//! a fixed physical capacity. Lengths, page numbers, request IDs and prefix contents stay in the input buffers.
-//! These values can change without a new contract or compilation. If a graph requires stable addresses, its owner
-//! must bind the buffers for the lifetime of the graph and check the actual addresses at launch. Type equality alone
-//! cannot establish that a binding is safe.
+//! Selection takes a [`KernelRequest`] describing live conditions. Occupancy counts active logical work items within a
+//! fixed physical capacity. Lengths, page numbers, request IDs and prefix contents stay in the input buffers. These
+//! values can change without a new contract or compilation. If a graph requires stable addresses, its owner must bind
+//! the buffers for the lifetime of the graph and check the actual addresses at launch. Type equality alone cannot
+//! establish that a binding is safe.
 //!
 //! A [`KernelSelection`] borrows its catalog until submission. A [`KernelSubmission`] retains the selected program
 //! independently through whole-invocation completion, even after replacement of the catalog. Include the weights,
 //! native modules and any reusable storage in the program owner. Use [`KernelSubmission::discard`] to cancel
-//! publication and observe any asynchronous error. Neither dropping a submission nor discarding its results
-//! rolls back mutations. Use private replacements for state that must survive cancellation.
+//! publication and observe any asynchronous error. Neither dropping a submission nor discarding its results rolls back
+//! mutations. Use private replacements for state that must survive cancellation.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -100,12 +100,12 @@ pub enum KernelContractError {
     Mismatch { index: usize, element: usize },
 }
 
-/// Effects visible at the boundary of a verified kernel or a region whose reference state is confined to its
-/// public array updates. Classify its [`EffectsSummary`] after verification so that checks discharged by the
-/// verifier no longer contribute assertions. The caller must establish reference confinement independently.
+/// Effects visible at the boundary of a verified kernel or a region whose reference state is confined to its public
+/// array updates. Classify its [`EffectsSummary`] after verification so that checks discharged by the verifier no
+/// longer contribute assertions. The caller must establish reference confinement independently.
 ///
-/// Deferred work takes precedence over runtime effects. Explicit state and other unsupported effects take
-/// precedence over assertions. Each backend decides how to preserve an ordered assertion or reject the call.
+/// Deferred work takes precedence over runtime effects. Explicit state and other unsupported effects take precedence
+/// over assertions. Each backend decides how to preserve an ordered assertion or reject the call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KernelEffects {
     /// The computation has no observable effects beyond its array results and confined reference accesses.
@@ -155,8 +155,8 @@ impl From<EffectsSummary> for KernelEffects {
 pub struct KernelExecutionKey(Arc<[u8]>);
 
 impl KernelExecutionKey {
-    /// Creates a key from a backend's stable encoding of its execution capabilities. The backend is responsible
-    /// for distinguishing incompatible environments and keeping the encoding consistent across processes.
+    /// Creates a key from a backend's stable encoding of its execution capabilities. The backend is responsible for
+    /// distinguishing incompatible environments and keeping the encoding consistent across processes.
     ///
     /// # Errors
     ///
@@ -190,9 +190,9 @@ impl<'de> Deserialize<'de> for KernelExecutionKey {
     }
 }
 
-/// Identifies the environment in which implementations of a [`KernelContract`] were qualified. All candidates
-/// competing under one contract share this environment, including an ordinary fallback. Each candidate can use
-/// its own compilation target, options and schedule.
+/// Identifies the environment in which implementations of a [`KernelContract`] were qualified. All candidates competing
+/// under one contract share this environment, including an ordinary fallback. Each candidate can use its own
+/// compilation target, options and schedule.
 ///
 /// A [`KernelCatalog`] matches both the ordered device mesh and the [`KernelExecutionKey`] when selecting a device
 /// program. With XLA, use `Session::kernel_environment` to derive both from the same session and mesh.
@@ -212,8 +212,8 @@ pub enum KernelEnvironment {
 }
 
 /// Required agreement with the publisher's reference results. The publisher checks the values before publishing a
-/// variant. Catalog selection compares policies by equality, without inferring that one tolerance implies another.
-/// Each compiler records its own settings, including the rounding mode, in its configuration.
+/// variant. Catalog selection compares policies by equality, without inferring that one tolerance implies another. Each
+/// compiler records its own settings, including the rounding mode, in its configuration.
 ///
 /// Serialization preserves output order and the exact bits of each floating-point tolerance so that measurement caches
 /// can distinguish policies without rounding their bounds.
@@ -249,8 +249,8 @@ pub enum KernelNumerics {
     /// per-output policies.
     PerOutput(Arc<[KernelNumerics]>),
 
-    /// Identify an application-defined comparison by a nonblank, stable identifier. Change the identifier whenever
-    /// the comparison changes. Validate the results before publishing them. The built-in comparison in
+    /// Identify an application-defined comparison by a nonblank, stable identifier. Change the identifier whenever the
+    /// comparison changes. Validate the results before publishing them. The built-in comparison in
     /// [`KernelContract::validate_outputs`] cannot apply custom policies.
     Custom(Arc<str>),
 }
@@ -282,10 +282,10 @@ impl Serialize for KernelNumerics {
 
 /// Defines what interchangeable implementations of one computation must agree on in a given environment.
 ///
-/// For example, a single fused attention kernel and a sequence of kernels that compute and merge partial results
-/// can satisfy the same contract. They may use different tile sizes, schedules or instructions. The contract fixes the
-/// environment, input and output types, placement and required numerical agreement. Each alias permits mutation of
-/// one input and makes the resulting state visible at the paired output. Every other input is read-only.
+/// For example, a single fused attention kernel and a sequence of kernels that compute and merge partial results can
+/// satisfy the same contract. They may use different tile sizes, schedules or instructions. The contract fixes the
+/// environment, input and output types, placement and required numerical agreement. Each alias permits mutation of one
+/// input and makes the resulting state visible at the paired output. Every other input is read-only.
 ///
 /// Supply the reference computation and candidates separately to the tuner. It can compare their results, measure
 /// eligible implementations and publish warmed programs in a [`KernelCatalog`]. Use a separate contract for each
@@ -315,8 +315,8 @@ pub struct KernelContract {
 }
 
 impl KernelContract {
-    /// Describes the public boundary of a computation. For a single verified kernel, see [`Self::from_kernel`].
-    /// The `contract` function of a generated kernel binder derives the placed types and aliases automatically.
+    /// Describes the public boundary of a computation. For a single verified kernel, see [`Self::from_kernel`]. The
+    /// `contract` function of a generated kernel binder derives the placed types and aliases automatically.
     ///
     /// # Parameters
     ///
@@ -400,6 +400,7 @@ impl KernelContract {
             let Some(result) = outputs.get(output) else {
                 return Err(KernelContractError::Alias { output, input, message: "output out of range" });
             };
+
             if source != result {
                 return Err(KernelContractError::Alias { output, input, message: "placed types differ" });
             }
@@ -422,8 +423,8 @@ impl KernelContract {
     }
 
     /// Uses the kernel's semantic key as the name and derives the placed outputs and aliases from the verified
-    /// definition. Supply the reference `version` independently of the weight generation. Scalar prefetch values
-    /// follow the read-only and read-write parameters in `inputs`.
+    /// definition. Supply the reference `version` independently of the weight generation. Scalar prefetch values follow
+    /// the read-only and read-write parameters in `inputs`.
     ///
     /// # Errors
     ///
@@ -515,9 +516,9 @@ impl KernelContract {
         Ok(())
     }
 
-    /// Checks one verified definition against the placed inputs of the reference. Specialize symbolic grid extents
-    /// and scalar prefetches before verification. The compiler must still support the definition on the target,
-    /// preserve ordered checks and enforce all schedule and resource limits.
+    /// Checks one verified definition against the placed inputs of the reference. Specialize symbolic grid extents and
+    /// scalar prefetches before verification. The compiler must still support the definition on the target, preserve
+    /// ordered checks and enforce all schedule and resource limits.
     ///
     /// # Errors
     ///
@@ -545,13 +546,13 @@ impl KernelContract {
         self.validate_region(&self.inputs, &outputs, &kernel.definition().operation().aliases())
     }
 
-    /// Checks the external boundary of a candidate. A region can have private intermediates and a different number
-    /// of launches. Its owner must ensure that all writes outside the region are represented in `aliases`.
+    /// Checks the external boundary of a candidate. A region can have private intermediates and a different number of
+    /// launches. Its owner must ensure that all writes outside the region are represented in `aliases`.
     ///
     /// # Errors
     ///
-    /// Rejects differences in array counts, types at each position, placement or alias pairs. Reordering the alias
-    /// list is allowed. Swapping inputs of the same type passes these checks. Compare the results with
+    /// Rejects differences in array counts, types at each position, placement or alias pairs. Reordering the alias list
+    /// is allowed. Swapping inputs of the same type passes these checks. Compare the results with
     /// [`Self::validate_outputs`] on inputs that distinguish their roles.
     pub fn validate_region(
         &self,
@@ -561,6 +562,7 @@ impl KernelContract {
     ) -> Result<(), KernelContractError> {
         self.validate_inputs(inputs)?;
         self.validate_output_count(outputs.len())?;
+
         for (index, (expected, actual)) in self.output_types().iter().zip(outputs).enumerate() {
             if expected != actual {
                 return Err(KernelContractError::OutputType {
@@ -570,6 +572,7 @@ impl KernelContract {
                 });
             }
         }
+
         if self.aliases.len() != aliases.len() || !self.aliases.iter().all(|alias| aliases.contains(alias)) {
             return Err(KernelContractError::Aliases { expected: self.aliases.to_vec(), actual: aliases.to_vec() });
         }
@@ -577,8 +580,8 @@ impl KernelContract {
         Ok(())
     }
 
-    /// Checks whether the built-in comparison can qualify this contract. A publisher with a custom validator
-    /// can still register its own qualified implementations in a [`KernelCatalog`].
+    /// Checks whether the built-in comparison can qualify this contract. A publisher with a custom validator can still
+    /// register its own qualified implementations in a [`KernelCatalog`].
     ///
     /// # Errors
     ///
@@ -588,6 +591,7 @@ impl KernelContract {
             KernelNumerics::PerOutput(policies) => policies.as_ref(),
             policy => std::slice::from_ref(policy),
         };
+
         if policies.iter().any(|policy| matches!(policy, KernelNumerics::Custom(_))) {
             return Err(KernelContractError::Invalid { message: "custom policies require a separate validator" });
         }
@@ -603,22 +607,23 @@ impl KernelContract {
         Ok(())
     }
 
-    /// Compares complete reference and candidate results in public output order, including every updated input.
-    /// Host readback can change the placement and layout. Compare logical elements in row-major order after
-    /// validating the physical storage. [`Self::validate_region`] checks placement separately before execution.
+    /// Compares complete reference and candidate results in public output order, including every updated input. Host
+    /// readback can change the placement and layout. Compare logical elements in row-major order after validating the
+    /// physical storage. [`Self::validate_region`] checks placement separately before execution.
     ///
-    /// Exact comparison preserves every bit, including signed zeros and NaN payloads. Approximate comparison
-    /// accepts finite values within the absolute, relative or ULP tolerance. Relative error uses the reference as
-    /// denominator and the ULP distance between signed zeros is zero. Non-finite values still require identical bits.
+    /// Exact comparison preserves every bit, including signed zeros and NaN payloads. Approximate comparison accepts
+    /// finite values within the absolute, relative or ULP tolerance. Relative error uses the reference as denominator
+    /// and the ULP distance between signed zeros is zero. Non-finite values still require identical bits.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::validate_comparison`]. Rejects an invalid result count, shape, element type
-    /// or storage on either side, or the first differing element.
+    /// Propagates errors from [`Self::validate_comparison`]. Rejects an invalid result count, shape, element type or
+    /// storage on either side, or the first differing element.
     pub fn validate_outputs(&self, expected: &[Array], actual: &[Array]) -> Result<(), KernelContractError> {
         self.validate_comparison()?;
         self.validate_output_count(expected.len())?;
         self.validate_output_count(actual.len())?;
+
         for (index, (reference, candidate)) in expected.iter().zip(actual).enumerate() {
             let output = &self.output_types()[index];
             for array in [reference, candidate] {
@@ -641,6 +646,7 @@ impl KernelContract {
             let data_type = output.data_type();
             let width = data_type.bit_width().div_ceil(8);
             let policy = result_policy(&self.numerics, index);
+
             for (element, (left, right)) in expected.chunks_exact(width).zip(actual.chunks_exact(width)).enumerate() {
                 if left == right {
                     continue;
@@ -716,6 +722,7 @@ fn within_tolerance(data_type: DataType, expected: &[u8], actual: &[u8], toleran
     if error <= tolerance.absolute() {
         return true;
     }
+
     // For opposite signs, the subtraction can overflow even when the relative error is small.
     if reference != 0.0 {
         let relative = if error.is_finite() { error / reference.abs() } else { 1.0 + (value / reference).abs() };
@@ -815,6 +822,7 @@ impl KernelVariant {
         if name.trim().is_empty() || occupancy.is_empty() || p95 < median {
             return Err(KernelContractError::Invalid { message: "invalid variant name, occupancy or latency" });
         }
+
         Ok(Self {
             name,
             occupancy,
@@ -986,8 +994,8 @@ impl KernelRequest {
 }
 
 /// Already warmed programs for a single weight generation. Use a common program type `P` for the competing
-/// implementations. It can be an enum or include owners of immutable bound weights. Mutation requires exclusive
-/// access, so selection and submission cannot span an invalidation.
+/// implementations. It can be an enum or include owners of immutable bound weights. Mutation requires exclusive access,
+/// so selection and submission cannot span an invalidation.
 #[derive(Debug)]
 pub struct KernelCatalog<P> {
     /// Generation shared by every published program.
@@ -1031,12 +1039,13 @@ impl<P> KernelCatalog<P> {
         if self.variants(contract).any(|published| published.name == variant.name) {
             return Err(KernelContractError::Duplicate { name: variant.name });
         }
+
         self.entries.push(Entry { contract: contract.clone(), variant, program: Arc::new(program) });
         Ok(())
     }
 
-    /// Removes every implementation of the given contract from future selection and returns the number removed.
-    /// Pending submissions keep their selected program alive.
+    /// Removes every implementation of the given contract from future selection and returns the number removed. Pending
+    /// submissions keep their selected program alive.
     pub fn invalidate(&mut self, contract: &KernelContract) -> usize {
         let count = self.entries.len();
         self.entries.retain(|entry| &entry.contract != contract);
@@ -1168,6 +1177,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     pub fn is_ready(&self) -> Result<bool, E> {
         let mut result = Ok(true);
         let previous = self.predecessors.iter().map(Execution::is_ready);
+
         for status in previous.chain(self.execution.iter().map(Execution::is_ready)) {
             if matches!(status, Ok(false)) {
                 return Ok(false);
@@ -1188,8 +1198,8 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     pub fn then<U>(mut self, submit: impl FnOnce(T) -> Execution<U, E>) -> KernelSubmission<P, U, E> {
         let mut output = None;
         if let Some(producer) = self.execution.take() {
-            // Retain the original completion and its error mapping, including on a reconstruction failure.
-            // Install it before invoking user code so unwinding also drains the producer.
+            // Retain the original completion and its error mapping, including on a reconstruction failure. Install it
+            // before invoking user code so unwinding also drains the producer.
             self.predecessors.push(producer.and_then(|value| {
                 output = Some(value);
                 Ok(())
@@ -1232,6 +1242,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// Always visit later stages, retaining the first failure.
     fn drain_predecessors(&mut self) -> Result<(), E> {
         let mut result = Ok(());
+
         for execution in self.predecessors.drain(..) {
             result = result.and(execution.r#await());
         }
@@ -1370,6 +1381,7 @@ mod tests {
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)).summary();
         let explicit = Effects::explicit(EffectClasses::single(EffectClass::OrderedState)).summary();
         assert_eq!(KernelEffects::from(local.union(assertion)), KernelEffects::OrderedAssertion);
+
         for effect in [EffectClass::OrderedIo, EffectClass::DeviceOrderedIo, EffectClass::UnorderedIo] {
             let effects = assertion.union(Effects::explicit(EffectClasses::single(effect)).summary());
             assert_eq!(KernelEffects::from(effects), KernelEffects::Unsupported(effect));
@@ -1378,6 +1390,7 @@ mod tests {
                 KernelEffects::Unsupported(EffectClass::OrderedState)
             );
         }
+
         assert_eq!(KernelEffects::from(explicit.union(EffectsSummary::DEFERRED_WORK)), KernelEffects::DeferredWork);
     }
 
@@ -1387,6 +1400,7 @@ mod tests {
             KernelExecutionKey::new(Vec::new()),
             Err(KernelContractError::Invalid { message: "empty execution key" })
         );
+
         let key = KernelExecutionKey::new(vec![0, 1, 255]).unwrap();
         assert_eq!(key, KernelExecutionKey::new(&[0, 1, 255][..]).unwrap());
         assert_ne!(key, KernelExecutionKey::new(vec![255, 1, 0]).unwrap());
@@ -1431,6 +1445,7 @@ mod tests {
             }],
             ["custom", "application"],
         ]]);
+
         assert_eq!(serde_json::to_vec(&policy).unwrap(), serde_json::to_vec(&expected).unwrap());
     }
 
@@ -1440,6 +1455,7 @@ mod tests {
             KernelContract::new(" ", 1, Interpreter, Exact, vec![], vec![], vec![]),
             Err(KernelContractError::Invalid { message: "empty computation name" }),
         );
+
         let rows = DimensionVariable::new("rows", DimensionBounds::unbounded());
         let dynamic = ArrayType::new(DataType::I32, Shape::new(vec![rows.into()]));
         assert_eq!(
@@ -1469,10 +1485,12 @@ mod tests {
                 Err(invalid.clone())
             );
         }
+
         assert_eq!(
             KernelContract::new("step", 1, Interpreter, PerOutput(Arc::new([])), vec![], outputs.clone(), vec![]),
             Err(KernelContractError::Invalid { message: "expected one numerical policy per output" }),
         );
+
         let nested = PerOutput(Arc::new([PerOutput(Arc::new([Exact]))]));
         assert_eq!(
             KernelContract::new("step", 1, Interpreter, nested, vec![], outputs, vec![]),
@@ -1490,14 +1508,17 @@ mod tests {
             KernelContract::new("step", 1, environment, policy, vec![], outputs.clone(), vec![]).unwrap()
         };
         let contract = make(environment.clone(), policy.clone());
+
         assert_eq!(contract.environment(), &environment);
         assert_eq!(contract.numerics(), &policy);
+
         let published = HashMap::from([(contract.clone(), 1)]);
         assert_eq!(published.get(&contract), Some(&1));
         assert_eq!(published.get(&make(device_environment(0, &[1]), policy.clone())), Some(&1));
         assert_eq!(published.get(&make(device_environment(1, &[1]), policy.clone())), None);
         assert_eq!(published.get(&make(device_environment(0, &[1, 2]), policy)), None);
         assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([tolerance, Exact])))), None);
+
         let tighter = Approximate(Tolerance::new(0.0, 1.0 / 256.0, 0).unwrap());
         assert_eq!(published.get(&make(environment.clone(), PerOutput(Arc::new([Exact, tighter])))), None);
         assert_ne!(make(environment.clone(), Exact), make(environment, Custom("exact".into())));
@@ -1528,16 +1549,19 @@ mod tests {
         let contract =
             KernelContract::new("step", 1, environment.clone(), Exact, vec![local.clone()], vec![], vec![]).unwrap();
         assert_eq!(contract.input_types(), std::slice::from_ref(&local));
+
         let unplaced = local.clone().with_sharding(None).unwrap();
         assert_eq!(
             contract.validate_inputs(std::slice::from_ref(&unplaced)),
             Err(KernelContractError::InputType { index: 0, expected: local, actual: unplaced.clone() }),
         );
+
         let error = unplaced.validate_layout().unwrap_err();
         assert_eq!(
             KernelContract::new("step", 1, environment.clone(), Exact, vec![], vec![unplaced], vec![]),
             Err(KernelContractError::Type(error)),
         );
+
         let stale = matrix.with_shape(Shape::new(vec![]));
         assert_eq!(
             KernelContract::new("step", 1, environment, Exact, vec![stale], vec![], vec![]),
@@ -1573,6 +1597,7 @@ mod tests {
             slots(1, Exact, vec![(0, 2)]),
             Err(KernelContractError::Alias { output: 0, input: 2, message: "input out of range" }),
         );
+
         let scalar = ArrayType::scalar(DataType::F32);
         let placed = scalar.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![], vec![])));
         assert_eq!(
@@ -1598,6 +1623,7 @@ mod tests {
         let (definition, binder) = double::specialize(&vector).unwrap();
         let verified = definition.verify().unwrap();
         let contract = KernelContract::from_kernel(&verified, 1, Interpreter, Exact, vec![vector.clone()]).unwrap();
+
         assert_eq!(contract.name(), definition.semantic_key().unwrap());
         assert_eq!(contract.environment(), &Interpreter);
         assert_eq!(contract.numerics(), &Exact);
@@ -1612,6 +1638,7 @@ mod tests {
                 "`kernel_call` input types do not match its logical signature"
             ))),
         );
+
         let mut catalog = KernelCatalog::new(4);
         catalog.publish(&contract, variant("host", 2, 3), definition).unwrap();
         for values in [[1i32, 3], [5, 4]] {
@@ -1622,6 +1649,7 @@ mod tests {
                 .submit(vec![input], |program, inputs| Execution::ready(program.interpret(inputs, 1)))
                 .unwrap();
             let result = finish(pending.r#await().unwrap());
+
             assert_eq!(result, Ok(Array::vector(values.map(|value| value * 2).to_vec()).unwrap()));
         }
     }
@@ -1670,6 +1698,7 @@ mod tests {
             contract.validate_inputs::<Array>(&[]),
             Err(KernelContractError::InputCount { expected: 1, actual: 0 }),
         );
+
         let expected = contract.input_types()[0].clone();
         let actual = expected.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         assert_eq!(
@@ -1690,6 +1719,7 @@ mod tests {
         let contract =
             KernelContract::new("copy", 1, Interpreter, Exact, vec![scalar.clone()], vec![scalar.clone()], vec![])
                 .unwrap();
+
         assert_eq!(contract.validate_kernel(&definition.verify().unwrap()), Ok(()));
         let update =
             KernelContract::new("copy", 1, Interpreter, Exact, vec![scalar.clone()], vec![scalar], vec![(0, 0)])
@@ -1706,6 +1736,7 @@ mod tests {
             references[1].write(&value)
         })
         .unwrap();
+
         let body = printing.body().entry_region_ref();
         assert_eq!(
             contract.validate_kernel(&printing.verify().unwrap()),
@@ -1740,6 +1771,7 @@ mod tests {
             contract.validate_region(types, &types[..1], &[]),
             Err(KernelContractError::OutputCount { expected: 2, actual: 1 }),
         );
+
         let mut placed = types.to_vec();
         placed[1] = placed[1].clone().with_layout(Layout::Tiled(TiledLayout::new(vec![], vec![])));
         assert_eq!(
@@ -1765,6 +1797,7 @@ mod tests {
             let mut catalog = KernelCatalog::new(1);
             catalog.publish(&contract, variant("external", 1, 1), ()).unwrap();
             assert!(catalog.select(&contract, KernelRequest::new(1, 1)).is_ok());
+
             let error = KernelContractError::Invalid { message: "custom policies require a separate validator" };
             assert_eq!(contract.validate_comparison(), Err(error.clone()));
             assert_eq!(contract.validate_outputs(&inputs, &inputs), Err(error));
@@ -1778,6 +1811,7 @@ mod tests {
         let expected = [Array::scalar(-0.0f32).unwrap(), Array::scalar(1.0f32).unwrap()];
         let mut actual = [expected[0].clone(), Array::scalar(1.0f32.next_up()).unwrap()];
         assert_eq!(contract.validate_outputs(&expected, &actual), Ok(()));
+
         actual[0] = Array::scalar(0.0f32).unwrap();
         assert_eq!(
             contract.validate_outputs(&expected, &actual),
@@ -1791,6 +1825,7 @@ mod tests {
             contract.validate_outputs(&[], &actual),
             Err(KernelContractError::OutputCount { expected: 2, actual: 0 })
         );
+
         actual[0] = Array::vector(vec![0.0f32]).unwrap();
         let error = KernelContractError::OutputType {
             index: 0,
@@ -1809,11 +1844,13 @@ mod tests {
         let expected = [Array::vector(vec![8i32, 4]).unwrap()];
         let mut actual = [Array::from_elements(padded, &[8i32, 4]).unwrap()];
         assert_eq!(contract.validate_outputs(&expected, &actual), Ok(()));
+
         actual[0].storage_bytes_mut()[8] = 5;
         assert_eq!(
             contract.validate_outputs(&expected, &actual),
             Err(KernelContractError::Mismatch { index: 0, element: 1 })
         );
+
         actual[0].storage_bytes_mut()[4] = 5;
         assert_eq!(
             contract.validate_outputs(&expected, &actual),
@@ -1832,6 +1869,7 @@ mod tests {
         let inside = [Array::vector(vec![0.25f64, 18.0, -14.0, f64::MAX]).unwrap()];
         let outside = [Array::vector(vec![0.25f64, 18.1, -14.0, f64::MAX]).unwrap()];
         let overflow = [Array::vector(vec![0.25f64, 18.0, -14.0, -f64::MAX]).unwrap()];
+
         assert_eq!(contract.validate_outputs(&expected, &inside), Ok(()));
         assert_eq!(
             contract.validate_outputs(&expected, &outside),
@@ -1841,6 +1879,7 @@ mod tests {
             contract.validate_outputs(&expected, &overflow),
             Err(KernelContractError::Mismatch { index: 0, element: 3 })
         );
+
         let relative = result(ArrayType::scalar(DataType::F32), Approximate(Tolerance::new(0.0, 0.125, 0).unwrap()));
         let zero = [Array::scalar(0.0f32).unwrap()];
         let tiny = [Array::scalar(f32::from_bits(1)).unwrap()];
@@ -1856,11 +1895,13 @@ mod tests {
         let policy = Approximate(Tolerance::new(0.0, 0.0, 1).unwrap());
         let half = result(ArrayType::scalar(DataType::F16), policy.clone());
         let expected = [Array::scalar(f16::from_bits(0x8001)).unwrap()];
+
         assert_eq!(half.validate_outputs(&expected, &[Array::scalar(f16::from_bits(0)).unwrap()]), Ok(()));
         assert_eq!(
             half.validate_outputs(&expected, &[Array::scalar(f16::from_bits(1)).unwrap()]),
             Err(KernelContractError::Mismatch { index: 0, element: 0 }),
         );
+
         let brain = result(ArrayType::scalar(DataType::BF16), policy);
         let expected = [Array::scalar(bf16::from_bits(0x3f80)).unwrap()];
         assert_eq!(brain.validate_outputs(&expected, &[Array::scalar(bf16::from_bits(0x3f81)).unwrap()]), Ok(()));
@@ -1878,6 +1919,7 @@ mod tests {
         let other = [Array::scalar(f32::from_bits(0x7fc00002)).unwrap()];
         let infinity = [Array::scalar(f32::INFINITY).unwrap()];
         let finite = [Array::scalar(f32::MAX).unwrap()];
+
         assert_eq!(contract.validate_outputs(&nan, &nan), Ok(()));
         assert_eq!(
             contract.validate_outputs(&nan, &other),
@@ -2027,6 +2069,7 @@ mod tests {
         catalog.publish(&contract, variant("x", 2, 3), ()).unwrap();
         catalog.publish(&other, variant("x", 3, 4), ()).unwrap();
         catalog.publish(&contract, variant("y", 1, 4), ()).unwrap();
+
         assert_eq!(catalog.variants(&contract).map(KernelVariant::name).collect::<Vec<_>>(), vec!["x", "y"]);
         assert_eq!(catalog.variants(&other).count(), 1);
     }
@@ -2051,6 +2094,7 @@ mod tests {
         catalog.publish(&contract, variant("x", 2, 3), ()).unwrap();
         catalog.publish(&contract, variant("y", 3, 4), ()).unwrap();
         catalog.publish(&other, variant("x", 3, 4), ()).unwrap();
+
         assert_eq!(catalog.invalidate(&contract), 2);
         assert_eq!(catalog.invalidate(&contract), 0);
         assert_eq!(catalog.variants(&other).count(), 1);
@@ -2063,6 +2107,7 @@ mod tests {
         let contract = contract();
         let request = KernelRequest::new(1, 2);
         catalog.publish(&contract, variant("x", 2, 3), 7).unwrap();
+
         for version in [0, 1] {
             assert_eq!(
                 catalog.replace(KernelCatalog::new(version)),
@@ -2070,6 +2115,7 @@ mod tests {
             );
             assert_eq!(*catalog.select(&contract, request).unwrap().program(), 7);
         }
+
         let mut next = KernelCatalog::new(2);
         next.publish(&contract, variant("x", 3, 4), 8).unwrap();
         assert_eq!(catalog.replace(next), Ok(()));
@@ -2092,6 +2138,7 @@ mod tests {
         catalog.publish(&contract, variant("second", 2, 6), 5).unwrap();
         let request = KernelRequest::new(2, 1);
         let select = |request| catalog.select(&contract, request).map(|selection| *selection.program());
+
         assert_eq!(select(request), Ok(4));
         assert_eq!(select(request.with_scratch_limit(15)), Ok(5));
         assert_eq!(select(request.with_latency_limit(Duration::from_micros(5))), Ok(2));
@@ -2115,6 +2162,7 @@ mod tests {
         precision.numerics = Approximate(Tolerance::new(0.0, 0.01, 0).unwrap());
         let mut signature = contract.clone();
         signature.outputs = Arc::new([]);
+
         for missing in [changed, precision, signature] {
             assert_eq!(catalog.select(&missing, KernelRequest::new(1, 2)).unwrap_err(), KernelContractError::Missing);
         }
@@ -2127,6 +2175,7 @@ mod tests {
         let request = KernelRequest::new(1, 1);
         catalog.publish(&contract, variant("first", 2, 3), 1).unwrap();
         catalog.publish(&contract, variant("second", 1, 2), 2).unwrap();
+
         assert_eq!(*catalog.select(&contract, request).unwrap().program(), 2);
         for environment in [device_environment(1, &[1]), device_environment(0, &[2])] {
             let other = KernelContract { environment, ..contract.clone() };
@@ -2143,11 +2192,13 @@ mod tests {
         let request = KernelRequest::new(7, 1);
         let mut catalog = KernelCatalog::new(7);
         catalog.publish(&original, variant("step", 1, 1), 1).unwrap();
+
         assert_eq!(*catalog.select(&reordered, request).unwrap().program(), 1);
         for other in [&revised, &different] {
             assert_eq!(catalog.select(other, request).unwrap_err(), KernelContractError::Missing);
             assert_eq!(catalog.variants(other).count(), 0);
         }
+
         catalog.publish(&revised, variant("step", 1, 1), 2).unwrap();
         catalog.publish(&different, variant("step", 1, 1), 3).unwrap();
         assert_eq!(catalog.invalidate(&reordered), 1);
@@ -2181,6 +2232,7 @@ mod tests {
         let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let result = selection.submit::<Array, (), ()>(vec![], |_, _| panic!("submitted an invalid signature"));
         assert_eq!(result.err(), Some(KernelContractError::InputCount { expected: 1, actual: 0 }));
+
         let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let actual = ArrayType::new_static(DataType::F32, [2]);
         let result = selection.submit::<_, (), ()>(vec![actual.clone()], |_, _| panic!("submitted a different type"));
@@ -2200,6 +2252,7 @@ mod tests {
             .submit(contract.input_types().to_vec(), |&value, _| Execution::ready(Ok::<_, ()>(value)))
             .unwrap();
         catalog.replace(KernelCatalog::new(2)).unwrap();
+
         assert_eq!(pending.generation(), 1);
         assert_eq!(pending.r#await(), Ok(7));
     }
@@ -2212,6 +2265,7 @@ mod tests {
         let selection = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
         let pending =
             selection.submit(contract.input_types().to_vec(), |_, _| Execution::ready(Ok::<_, ()>(()))).unwrap();
+
         assert_eq!(pending.is_ready(), Ok(true));
         assert_eq!(pending.r#await(), Ok(()));
     }
@@ -2231,6 +2285,7 @@ mod tests {
                     waited: Arc::new(AtomicBool::new(false)),
                 })
             });
+
             let pending = selection
                 .submit(contract.input_types().to_vec(), |_, _| {
                     Execution::pending(Ok(7), producer.clone(), |error| error)
@@ -2245,6 +2300,7 @@ mod tests {
                     Execution::pending(Ok([value]), readback.clone(), |error| error)
                 })
                 .then(|values| Execution::ready(Ok(values.to_vec())));
+
             assert!(queued);
             assert_eq!(pending.generation(), 1);
             assert_eq!(pending.is_ready(), Ok(false));
@@ -2278,6 +2334,7 @@ mod tests {
             .unwrap()
             .then::<()>(|_| panic!("submitted a readback without an output"))
             .then::<()>(|_| panic!("submitted work after a skipped readback"));
+
         assert!(!waited.load(Ordering::SeqCst));
         assert_eq!(pending.is_ready(), Ok(false));
         assert_eq!(pending.r#await(), Err("reconstruction failed".into()));
@@ -2300,6 +2357,7 @@ mod tests {
                     Execution::pending(Ok(7), ReferenceCompletion::new(wait), |error| error)
                 })
                 .unwrap();
+
             catalog.replace(KernelCatalog::new(2)).unwrap();
             assert_eq!(pending.is_ready(), Ok(false));
             assert!(previous.upgrade().is_some());
@@ -2308,6 +2366,7 @@ mod tests {
             } else {
                 assert_eq!(pending.r#await(), Ok(7));
             }
+
             assert!(waited.load(Ordering::SeqCst));
             assert!(previous.upgrade().is_none());
         }
@@ -2326,6 +2385,7 @@ mod tests {
                 Execution::<(), _>::ready(Err("submission failed"))
             })
             .unwrap();
+
         assert_eq!(pending.discard(), Err("submission failed"));
     }
 
@@ -2341,6 +2401,7 @@ mod tests {
                 Execution::<(), _>::pending(Err("reconstruction failed".into()), completion, |error| error)
             })
             .unwrap();
+
         assert_eq!(catalog.invalidate(&contract), 1);
         assert_eq!(pending.is_ready(), Err("device failed".into()));
         assert_eq!(pending.discard(), Err("device failed".into()));

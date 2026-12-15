@@ -1,5 +1,5 @@
-//! Stage the traffic workload with one transfer for the changing inputs. The policy and the resident KV
-//! buffers remain separate. Neither executable donates inputs, so discarded results need no rollback copy.
+//! Stage the traffic workload with one transfer for the changing inputs. The policy and the resident KV buffers remain
+//! separate. Neither executable donates inputs, so discarded results need no rollback copy.
 
 use pretty_assertions::assert_eq;
 
@@ -27,22 +27,25 @@ pub(super) fn batched(runner: &DeviceRunner, sample: &Sample) -> (Program, Kerne
         ArrayIrType::Array(batch.packed_type().clone()),
         ArrayIrType::Array(sample.inputs()[9].r#type().into_owned()),
     ];
+
     let program = runner
         .compile_inputs("traffic_batched", types, binding, |inputs| stage_pools(&append, &decode, &batch, inputs))
         .unwrap();
     (program, batch)
 }
 
-/// Specializes one program per active row mask. Each active row contributes its prefix and tail pairs
-/// in row order, followed by a single batch and the policy shared across all rows.
+/// Specializes one program per active row mask. Each active row contributes its prefix and tail pairs in row order,
+/// followed by a single batch and the policy shared across all rows.
 pub(super) fn paged(runner: &DeviceRunner, mask: usize, sample: &Sample) -> (Program, append_and_attend::Binder) {
     let (definitions, binder) = kernels(mask);
     let mut types = Vec::new();
     for definition in &definitions {
         types.extend(definition.operation().input_types().into_iter().take(4));
     }
+
     types.push(ArrayIrType::Array(binder.batch().packed_type().clone()));
     types.push(ArrayIrType::Array(sample.inputs()[9].r#type().into_owned()));
+
     let calls = definitions.iter().collect::<Vec<_>>();
     let binding = runner.binding_for(&calls, KernelSchedule::default()).unwrap();
     let program = runner
@@ -63,8 +66,10 @@ fn stage_pools(
     let [key, value, rows, offsets, queries, table, lengths] = batch.unpack(&packet)?.try_into().unwrap();
     let queries = queries.mul(&weights.broadcast_like(&queries, &[1])?)?;
     inputs.extend([key, value, rows, offsets].map(|field| field.into_value()));
+
     let context = inputs[0].context();
     let mut outputs = context.call_kernel(append, &inputs)?;
+
     let decode_inputs =
         [queries.into_value(), outputs[0].clone(), outputs[1].clone(), table.into_value(), lengths.into_value()];
     outputs.extend(context.call_kernel(decode, &decode_inputs)?);
@@ -104,6 +109,7 @@ fn stage_pages(
     let (pages, remainder) = inputs.as_chunks::<4>();
     assert!(remainder.is_empty());
     assert_eq!(pages.len(), definitions.len());
+
     for (definition, pages) in definitions.iter().zip(pages) {
         let mut arguments = pages.to_vec();
         arguments.extend_from_slice(&shared);
@@ -111,6 +117,7 @@ fn stage_pages(
         rows.push(ValueProjection::<ArrayType>::into_projected(results.pop().unwrap())?);
         outputs.extend(results);
     }
+
     if rows.len() == 1 {
         let inactive = if mask == 1 { 1 } else { 0 };
         rows.insert(inactive, rows[0].zero_like()?);

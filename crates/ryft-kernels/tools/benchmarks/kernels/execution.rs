@@ -108,6 +108,7 @@ impl DeviceRunner {
     ) -> Result<Program, Error> {
         let producer = self.session()?;
         let options = CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding);
+
         let start = Instant::now();
         let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs| Ok(function(inputs)?),
@@ -116,17 +117,21 @@ impl DeviceRunner {
             options,
         )?;
         let tracing = start.elapsed();
+
         let start = Instant::now();
         let lowered = staged.lower(&producer)?;
         let lowering = start.elapsed();
+
         let start = Instant::now();
         let compiled = lowered.compile(&producer)?;
         let compilation = start.elapsed();
+
         let start = Instant::now();
         let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
         let session = self.session()?;
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
         let reload = start.elapsed();
+
         let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
         eprintln!("{name} compiled memory {statistics:?}");
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
@@ -137,6 +142,7 @@ impl DeviceRunner {
             name,
             bytes.len(),
         );
+
         Ok(Program {
             session,
             mesh: self.mesh.clone(),
@@ -151,9 +157,9 @@ impl DeviceRunner {
     fn session(&self) -> Result<Session, Error> {
         let mut builder = Session::builder().client(self.client);
         if matches!(self.backend, Backend::Triton | Backend::CuTile) {
-            // SAFETY: Only verified local images and their matching buffer ABIs run on this client. The fixtures
-            // keep inputs live through completion, disable graph capture and reload only their own executables.
-            // The shared client and its device context outlive every session.
+            // SAFETY: Only verified local images and their matching buffer ABIs run on this client. The fixtures keep
+            // inputs live through completion, disable graph capture and reload only their own executables. The shared
+            // client and its device context outlive every session.
             let provider = unsafe { runtime_provider() };
             builder = builder.runtime_extensions(RuntimeExtensions::new().with_provider(provider)?);
         }
@@ -193,8 +199,8 @@ impl Program {
         executable.memory_statistics().unwrap().device_temporary_size_in_bytes as u64
     }
 
-    /// Uploads just the host inputs when a previous invocation already produced the device state.
-    /// This is also the serial control for the matrix comparison.
+    /// Uploads just the host inputs when a previous invocation already produced the device state. This is also the
+    /// serial control for the matrix comparison.
     pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
         let placed = self.session.with_device_mesh(self.mesh.clone());
         arrays
@@ -207,6 +213,7 @@ impl Program {
                 } else {
                     Cow::Owned(array.logical_bytes())
                 };
+
                 let input = XlaArray::from_host_buffer(&placed, r#type, None, None, bytes).unwrap();
                 input.block_until_ready().unwrap();
                 input
@@ -214,8 +221,8 @@ impl Program {
             .collect()
     }
 
-    /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference
-    /// to the bytes until its host transfer callback runs. The returned device array can still be pending.
+    /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference to the bytes
+    /// until its host transfer callback runs. The returned device array can still be pending.
     pub(super) fn upload_packet(&self, packet: Arc<[u8]>, r#type: &ArrayType) -> XlaArray {
         let [device] = self.mesh.devices() else { panic!("expected a single device") };
         XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, [(device.id(), packet)])
@@ -231,6 +238,7 @@ impl Program {
     pub(super) fn invoke(&self, inputs: &[XlaArray]) -> (Vec<XlaArray>, Duration) {
         let submitted = Instant::now();
         let inputs = inputs.iter().cloned().map(Value::Array).collect();
+
         let outputs = self.executable.execute(&self.session, inputs).unwrap();
         let outputs = outputs
             .into_iter()
@@ -255,12 +263,14 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
         return;
     }
     assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+
     let client = cuda_client();
     let devices = client.addressable_devices().unwrap();
     let [device] = devices.as_slice() else { panic!("expected one visible CUDA device") };
     let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else {
         panic!("the CUDA device must report its compute capability")
     };
+
     let (major, minor) = capability.split_once('.').unwrap();
     let capability = (major.parse().unwrap(), minor.parse().unwrap());
     let mesh = DeviceMesh::new(
@@ -269,6 +279,7 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
     )
     .unwrap();
     eprintln!("adapter {backend:?}, CUDA 13, compute capability {major}.{minor}");
+
     test(&DeviceRunner { backend, capability, client, mesh });
 }
 
@@ -317,6 +328,7 @@ where
 /// Identify the ordered inputs and independent reference results outside the measured interval.
 pub(super) fn sample_digest<'o>(samples: impl IntoIterator<Item = &'o Sample>) -> String {
     let mut hash = Sha256::new();
+
     for sample in samples {
         for arrays in [sample.inputs(), sample.expected()] {
             hash.update((arrays.len() as u64).to_le_bytes());

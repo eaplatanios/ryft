@@ -1,5 +1,5 @@
-//! A fixed arrival trace for two concurrent requests sharing cache prefixes. Each cohort starts
-//! with a new set of query weights. The host generates every expected output before timing begins.
+//! A fixed arrival trace for two concurrent requests sharing cache prefixes. Each cohort starts with a new set of query
+//! weights. The host generates every expected output before timing begins.
 
 use pretty_assertions::assert_eq;
 
@@ -36,8 +36,8 @@ impl Action {
 /// Arrival ticks of two interactive requests (0 and 3), rollout siblings (1 and 2) and the retry of 2 (4).
 const ARRIVALS: [usize; 5] = [0, 1, 2, 3, 9];
 
-/// The retry arrives after cancellation. Its first two inputs reproduce the abandoned attempt. The
-/// interactive stream for request 3 pauses at tick 10 while the retry continues in the other row.
+/// The retry arrives after cancellation. Its first two inputs reproduce the abandoned attempt. The interactive stream
+/// for request 3 pauses at tick 10 while the retry continues in the other row.
 const TICKS: [[Action; 2]; 13] = [
     [Prefill(0), Idle],
     [Prefill(0), Prefill(1)],
@@ -146,8 +146,8 @@ pub(super) struct Consumption {
 }
 
 impl Consumption {
-    /// Acknowledge each complete group once. The only allowed retry repeats the cancelled sibling's first
-    /// action. Check its contents as well as the action count before crediting any work.
+    /// Acknowledge each complete group once. The only allowed retry repeats the cancelled sibling's first action. Check
+    /// its contents as well as the action count before crediting any work.
     pub(super) fn consume(&mut self, sink: &StreamSink, lag: usize) {
         assert_eq!(sink.rows.each_ref().map(Vec::len), [3, 3, 1, 3, 3]);
         assert_eq!(sink.rows[2][0], sink.rows[4][0]);
@@ -167,12 +167,13 @@ impl Consumption {
     }
 }
 
-/// Generates the trace and the scalar oracle before timing. A released private tail starts again at offset
-/// zero. Unwritten slots retain the old request's bytes, making stale reads and incomplete overwrites visible.
+/// Generates the trace and the scalar oracle before timing. A released private tail starts again at offset zero.
+/// Unwritten slots retain the old request's bytes, making stale reads and incomplete overwrites visible.
 pub(super) fn trace() -> Vec<Frame> {
     let mut state = cache::initial_state();
     let mut frames = Vec::with_capacity(COHORTS * TICKS.len());
     let mut previous = [None; 2];
+
     for generation in 0..COHORTS {
         let weights = std::array::from_fn(|head| bf16::from_f32(1.0 + (generation + head % 2) as f32 * 0.25));
         let mut lengths = [16; 5];
@@ -202,6 +203,7 @@ pub(super) fn trace() -> Vec<Frame> {
                 for id in requests.into_iter().flatten() {
                     lengths[id] += 1;
                 }
+
                 state = std::array::from_fn(|index| frame.sample.expected()[index].clone());
             } else {
                 assert_eq!(requests[1], None);
@@ -229,8 +231,10 @@ pub(super) fn compile(runner: &DeviceRunner, sample: &Sample) -> Program {
             let weights = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
             let queries = ValueProjection::<ArrayType>::into_projected(inputs[6].clone())?;
             inputs[6] = queries.mul(&weights.broadcast_like(&queries, &[1])?)?.into_value();
+
             let context = inputs[0].context();
             let mut outputs = context.call_kernel(&append, &inputs[..6])?;
+
             let decode_inputs =
                 [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
             outputs.extend(context.call_kernel(&decode, &decode_inputs)?);
@@ -244,8 +248,8 @@ pub(super) fn types(arrays: &[DeviceArray]) -> Vec<ArrayType> {
     arrays.iter().map(|array| array.r#type().into_owned()).collect()
 }
 
-/// Check replacement bytes exactly and apply the BF16 tolerance only to the last output, attention.
-/// Every input stays live through the call, so the contract declares no output aliases.
+/// Check replacement bytes exactly and apply the BF16 tolerance only to the last output, attention. Every input stays
+/// live through the call, so the contract declares no output aliases.
 pub(super) fn attention_contract(
     name: impl Into<String>,
     inputs: &[DeviceArray],
@@ -256,6 +260,7 @@ pub(super) fn attention_contract(
     let mut policies = vec![KernelNumerics::Exact; outputs.len()];
     let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
     *policies.last_mut().unwrap() = KernelNumerics::Approximate(tolerance);
+
     KernelContract::new(
         name,
         1,

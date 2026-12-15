@@ -1,17 +1,17 @@
 //! Validation of the reference accesses of kernel bodies, independent of any backend.
 //!
 //! A kernel declares how its body may access each array parameter.
-//! [`RegionRefKernelValidationExtension::validate_kernel_body`] checks those declarations before the body is
-//! retained, interpreted, or lowered. It returns a [`KernelReferenceSummary`] so that initialization analysis,
-//! the host interpreter, and lowering can share access facts and swap classifications. Ordinary programs outside
-//! kernels do not need these checks.
+//! [`RegionRefKernelValidationExtension::validate_kernel_body`] checks those declarations before the body is retained,
+//! interpreted, or lowered. It returns a [`KernelReferenceSummary`] so that initialization analysis, the host
+//! interpreter, and lowering can share access facts and swap classifications. Ordinary programs outside kernels do not
+//! need these checks.
 //!
 //! # Preserved Reference Boundaries
 //!
-//! Array parameters enter the body as references. The body reads and updates them through ordinary reference
-//! operations and transforms, and the kernel publishes the updated arrays at its outer boundary. Validation reuses
-//! the [`ArrayReferenceAnalysis`] from the region's transform cache through [`RegionRef::reference_view_analysis`].
-//! A [`KernelBoundaryContract`] holds one entry per body input. Each reference input has a [`KernelParameterAccess`]
+//! Array parameters enter the body as references. The body reads and updates them through ordinary reference operations
+//! and transforms, and the kernel publishes the updated arrays at its outer boundary. Validation reuses the
+//! [`ArrayReferenceAnalysis`] from the region's transform cache through [`RegionRef::reference_view_analysis`]. A
+//! [`KernelBoundaryContract`] holds one entry per body input. Each reference input has a [`KernelParameterAccess`]
 //! declaration. All other inputs (e.g., grid coordinates and scalar prefetch values) have a [`None`] entry.
 //!
 //!   - A read-only input contains its entering value and publishes nothing, so the body may only read it.
@@ -22,20 +22,20 @@
 //! [`KernelOperation`] recognizes [`ReferenceSwapOperation`](ryft_core::ReferenceSwapOperation) and
 //! [`MaskedSwapOperation`](crate::MaskedSwapOperation) as swaps. Each swap returns the previous value of the selected
 //! view as its only output. Both operations declare a single read-write access at input `0`. Validation checks the
-//! instruction's output count and type because sealing a region does not repeat operation type inference.
-//! If the region neither uses nor returns the previous value, the swap can omit the read and lower to a
+//! instruction's output count and type because sealing a region does not repeat operation type inference. If the region
+//! neither uses nor returns the previous value, the swap can omit the read and lower to a
 //! [`store`](KernelSwapLowering::Store). Otherwise, it must read the previous value and lower to an
-//! [`exchange`](KernelSwapLowering::Exchange).
-//! [`KernelReferenceSummary::swap_lowering`] records this decision for each swap, including swaps of local references.
-//! An extension keeps its declared accesses even when it returns an unused value.
+//! [`exchange`](KernelSwapLowering::Exchange). [`KernelReferenceSummary::swap_lowering`] records this decision for each
+//! swap, including swaps of local references. An extension keeps its declared accesses even when it returns an
+//! unused value.
 //!
 //! A kernel body can neither capture references from outside its inputs nor return a reference. The generic reference
 //! analysis also prevents consumption of entering references. A nested call can bind captures explicitly through its
 //! own inputs. Validation attributes accesses in a shared computation to every kernel input that can supply the
 //! accessed reference. It classifies each swap in the region that contains it.
 //!
-//! Dormant [`RegionRole::Rule`] and [`RegionRole::DeferredRule`] regions contribute no accesses or swap lowerings.
-//! The array view analysis still checks the layout of each reference access in those regions and records its path.
+//! Dormant [`RegionRole::Rule`] and [`RegionRole::DeferredRule`] regions contribute no accesses or swap lowerings. The
+//! array view analysis still checks the layout of each reference access in those regions and records its path.
 //!
 //! # Local Storage and Initialization
 //!
@@ -43,23 +43,23 @@
 //! prevents allocations from escaping nested regions. At the kernel boundary this module rejects all reference outputs,
 //! including local allocations.
 //!
-//! [`ScratchOperation`](crate::ScratchOperation) allocates logically uninitialized storage.
-//! A valid access declaration alone cannot establish that a read sees initialized data. The
-//! [initialization analysis](crate::initialization) checks reads of scratch storage and write-only outputs,
-//! complete initialization of outputs, and the coverage and overlap of grid windows.
+//! [`ScratchOperation`](crate::ScratchOperation) allocates logically uninitialized storage. A valid access declaration
+//! alone cannot establish that a read sees initialized data. The [initialization analysis](crate::initialization)
+//! checks reads of scratch storage and write-only outputs, complete initialization of outputs, and the coverage and
+//! overlap of grid windows.
 //!
 //! # Entry Points
 //!
-//!   - [`KernelDefinition::new`](crate::KernelDefinition::new) validates every kernel body before retaining it.
-//!     The call operation derives the contract from its parameters through
+//!   - [`KernelDefinition::new`](crate::KernelDefinition::new) validates every kernel body before retaining it. The
+//!     call operation derives the contract from its parameters through
 //!     [`KernelCallOperation::boundary_contract`](crate::KernelCallOperation::boundary_contract) and validates the
 //!     attached body through its internal `validate_body` function. The definition keeps the resulting
 //!     [`KernelReferenceSummary`].
 //!   - [`RegionRefKernelValidationExtension::validate_kernel_body`] validates a body region against an explicit
-//!     [`KernelBoundaryContract`] and returns its [`KernelReferenceSummary`], whose [`KernelParameterSummary`]
-//!     entries report the access modes observed on each reference input.
-//!   - The [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization)
-//!     also verifies completion protocols, output coverage and race freedom for a concrete
+//!     [`KernelBoundaryContract`] and returns its [`KernelReferenceSummary`], whose [`KernelParameterSummary`] entries
+//!     report the access modes observed on each reference input.
+//!   - The [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization) also
+//!     verifies completion protocols, output coverage and race freedom for a concrete
 //!     [`KernelCallOperation`](crate::KernelCallOperation).
 
 use std::collections::btree_map::Entry;
@@ -173,8 +173,8 @@ impl KernelBoundaryContract {
         self.parameters.is_empty()
     }
 
-    /// Returns the declared access of the body input at `index`, or [`None`] when `index` is out of range.
-    /// A `Some(None)` entry for an index within bounds denotes an ordinary non-reference input.
+    /// Returns the declared access of the body input at `index`, or [`None`] when `index` is out of range. A
+    /// `Some(None)` entry for an index within bounds denotes an ordinary non-reference input.
     #[inline]
     pub fn parameter(&self, index: usize) -> Option<Option<KernelParameterAccess>> {
         self.parameters.get(index).copied()
@@ -225,8 +225,8 @@ impl KernelParameterSummary {
         self.access
     }
 
-    /// Returns every declared [`ReferenceAccessMode`] observed on the input, directly or inside nested regions,
-    /// in [`ReferenceAccessMode`] declaration order. Swaps record [`ReferenceAccessMode::ReadWrite`] even when
+    /// Returns every declared [`ReferenceAccessMode`] observed on the input, directly or inside nested regions, in
+    /// [`ReferenceAccessMode`] declaration order. Swaps record [`ReferenceAccessMode::ReadWrite`] even when
     /// [`KernelReferenceSummary::swap_lowering`] classifies their dead old value results as
     /// [`KernelSwapLowering::Store`].
     #[inline]
@@ -249,8 +249,8 @@ impl KernelParameterSummary {
     }
 
     /// Returns whether the input is mutated and every observed access to it is a
-    /// [`ReferenceAccessMode::AtomicAccumulate`]. Qualification waives the disjointness of parallel windows for such
-    /// an input, and in exchange the input admits no other access (e.g., a plain read).
+    /// [`ReferenceAccessMode::AtomicAccumulate`]. Qualification waives the disjointness of parallel windows for such an
+    /// input, and in exchange the input admits no other access (e.g., a plain read).
     #[inline]
     pub fn is_atomic_only(&self) -> bool {
         self.modes.len() == 1 && self.modes.contains(&ReferenceAccessMode::AtomicAccumulate)
@@ -294,8 +294,8 @@ impl KernelReferenceSummary {
 
     /// Returns the [`ArrayReferenceTransformPath`] selected by the reference access at `input_index` of `instruction`,
     /// or [`None`] when that input is not a reference access or the instruction is outside the body closure. Empty
-    /// paths select complete roots. [`ArrayReferenceAnalysis::path`] also records the paths of structurally
-    /// attached rule regions, even when those regions contribute no accesses to the kernel.
+    /// paths select complete roots. [`ArrayReferenceAnalysis::path`] also records the paths of structurally attached
+    /// rule regions, even when those regions contribute no accesses to the kernel.
     #[inline]
     pub fn path(&self, instruction: InstructionId, input_index: usize) -> Option<&ArrayReferenceTransformPath> {
         self.analysis.path(instruction, input_index)
@@ -318,14 +318,14 @@ pub trait RegionRefKernelValidationExtension {
     ///
     /// The region's cached [`ArrayReferenceAnalysis`] first checks roots, lifetimes, and access paths with no captures
     /// at the kernel boundary. Validation then checks swap outputs and uses of consumed references in the active
-    /// computation regions, visiting shared regions once. It classifies swaps using the instructions and outputs
-    /// of their own region. Dormant rule regions contribute no uses.
+    /// computation regions, visiting shared regions once. It classifies swaps using the instructions and outputs of
+    /// their own region. Dormant rule regions contribute no uses.
     ///
     /// Next, the contract must declare an access for every reference input and only those inputs. The body may return
     /// ordinary values but no references. Finally, reads are the only accesses permitted on read-only inputs. Both
     /// write-only and read-write inputs admit every non-consuming access. The
-    /// [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization)
-    /// verifies that each read of a write-only input follows a definite write of the elements it reads.
+    /// [initialization check](crate::RegionRefKernelInitializationExtension::validate_kernel_initialization) verifies
+    /// that each read of a write-only input follows a definite write of the elements it reads.
     ///
     /// # Errors
     ///
@@ -350,6 +350,7 @@ impl<V: Value<Type = ArrayIrType>, Extension: KernelExtension> RegionRefKernelVa
         let generic = analysis.analysis();
         let entry = self.id();
         let inputs = self.input_ids();
+
         if contract.len() != inputs.len() {
             return Err(KernelValidationError::ParameterCountMismatch {
                 expected: inputs.len(),
@@ -393,8 +394,8 @@ impl<V: Value<Type = ArrayIrType>, Extension: KernelExtension> RegionRefKernelVa
 }
 
 /// Checks swap outputs and reference uses that have no access effect (e.g., a window mask). Returns the
-/// [`KernelSwapLowering`] of every swap in the active computation regions. The generic analysis already checks
-/// the lifetimes of declared accesses and resolves all reference atoms to roots.
+/// [`KernelSwapLowering`] of every swap in the active computation regions. The generic analysis already checks the
+/// lifetimes of declared accesses and resolves all reference atoms to roots.
 fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
     region: RegionRef<'_, V, KernelOperation<Extension>>,
     analysis: &ArrayReferenceAnalysis,
@@ -403,6 +404,7 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtens
     let mut swap_lowerings = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut pending = vec![region.id()];
+
     while let Some(region_id) = pending.pop() {
         if !visited.insert(region_id) {
             continue;
@@ -413,16 +415,18 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtens
         let mut consumed = BTreeMap::new();
         let mut used_atoms = None;
         let first_child = pending.len();
+
         for (index, instruction) in current.instructions().iter().enumerate() {
             let id = InstructionId::new(region_id, index);
             let operation = instruction.operation();
             if operation.is_swap() {
                 let output = validate_swap_output(current, id, analysis)?;
 
-                // Compute use information once, and only for regions containing a swap. Every instruction input
-                // counts as a use, even when the consuming instruction's own outputs are dead.
+                // Compute use information once, and only for regions containing a swap. Every instruction input counts
+                // as a use, even when the consuming instruction's own outputs are dead.
                 let used = used_atoms.get_or_insert_with(|| {
                     let mut used = vec![false; current.atoms().len()];
+
                     for atom in current
                         .output_ids()
                         .iter()
@@ -432,6 +436,7 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtens
                     }
                     used
                 });
+
                 let lowering =
                     if used[output.index()] { KernelSwapLowering::Exchange } else { KernelSwapLowering::Store };
                 swap_lowerings.insert(id, lowering);
@@ -459,8 +464,8 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, Extension: KernelExtens
                     continue;
                 }
 
-                // The consuming input must be the only use of its root in this instruction, including aliases
-                // passed to inputs that do not declare an access. Input order does not establish a lifetime order.
+                // The consuming input must be the only use of its root in this instruction, including aliases passed to
+                // inputs that do not declare an access. Input order does not establish a lifetime order.
                 let root = generic.root_of(ValueId::new(region_id, instruction.inputs()[input_index])).unwrap();
                 if instruction.inputs().iter().enumerate().any(|(other_index, &atom)| {
                     other_index != input_index && generic.root_of(ValueId::new(region_id, atom)) == Some(root)
@@ -515,6 +520,7 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, Extension: KernelExtension
     } else {
         format!("swap requires exactly one output but has {}", instruction.outputs().len())
     };
+
     Err(ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::InvalidReferenceDeclaration {
         operation: instruction.operation().name(),
         instruction: id,
@@ -523,27 +529,29 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, Extension: KernelExtension
     .into())
 }
 
-/// Locates the first direct access that violates a read-only declaration. Only the error path needs the binding
-/// graph because the cached analysis already summarizes transitive modes for each input.
+/// Locates the first direct access that violates a read-only declaration. Only the error path needs the binding graph
+/// because the cached analysis already summarizes transitive modes for each input.
 fn disallowed_access<V: Value<Type = ArrayIrType>, Extension: KernelExtension>(
     region: RegionRef<'_, V, KernelOperation<Extension>>,
     analysis: &ReferenceAnalysis,
     parameters: &[Option<KernelParameterSummary>],
 ) -> KernelValidationError {
     let mut bindings = BTreeMap::<ReferenceRoot, Vec<ReferenceRoot>>::new();
+
     for binding in analysis.region_input_bindings() {
         let nested = analysis.root_of(binding.input()).unwrap();
         bindings.entry(binding.root()).or_default().push(nested);
     }
 
-    // A shared region can receive several body inputs at the same position. Propagate in input order so that
-    // the lowest read-only input index wins a tie, and expand each root only once even along a diamond.
+    // A shared region can receive several body inputs at the same position. Propagate in input order so that the lowest
+    // read-only input index wins a tie, and expand each root only once even along a diamond.
     let mut inputs = BTreeMap::new();
     for (input_index, parameter) in parameters.iter().enumerate() {
         let Some(parameter) = parameter else { continue };
         if parameter.access != KernelParameterAccess::ReadOnly {
             continue;
         }
+
         let mut pending = vec![parameter.root()];
         while let Some(root) = pending.pop() {
             if let Entry::Vacant(entry) = inputs.entry(root) {
@@ -644,14 +652,15 @@ mod tests {
         ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, dimensions)))
     }
 
-    /// Reads a slice of the first vector and writes the scalar input to one element of the second. The third
-    /// vector receives a read, an accumulation, and a swap whose previous value is unused.
+    /// Reads a slice of the first vector and writes the scalar input to one element of the second. The third vector
+    /// receives a read, an accumulation, and a swap whose previous value is unused.
     fn accepted_body() -> (TestProgram, KernelBoundaryContract) {
         let mut builder = TestBuilder::new();
         let read_only = builder.add_input(reference_type([2]));
         let write_only = builder.add_input(reference_type([2]));
         let read_write = builder.add_input(reference_type([2]));
         let scalar = builder.add_input(array_type([]));
+
         let snapshot = builder
             .add_instruction(
                 ReferenceReadOperation::new()
@@ -672,6 +681,7 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let current =
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![read_write], None).unwrap()[0];
         builder
@@ -680,6 +690,7 @@ mod tests {
         builder
             .add_instruction(ReferenceSwapOperation::new(), vec![], vec![read_write, current], None)
             .unwrap();
+
         let program = build(builder, vec![snapshot]);
         let contract = KernelBoundaryContract::new(vec![
             Some(KernelParameterAccess::ReadOnly),
@@ -703,6 +714,7 @@ mod tests {
             input_index: 0,
             message: "missing transform descriptor".to_owned(),
         });
+
         assert_eq!(analysis.to_string(), "invalid reference access at ^0[1] input 0: missing transform descriptor");
         assert_eq!(analysis.clone(), analysis);
         assert_eq!(
@@ -717,6 +729,7 @@ mod tests {
             "kernel boundary contract declares 2 parameters but the kernel body has 3 inputs",
         );
         assert_ne!(mismatch, analysis);
+
         let errors = HashMap::from([(mismatch.clone(), "mismatch")]);
         assert_eq!(errors.get(&mismatch), Some(&"mismatch"));
         assert_eq!(errors.get(&KernelValidationError::ReferenceOutput { output_index: 0 }), None);
@@ -762,6 +775,7 @@ mod tests {
             assert_eq!(serde_json::to_string(&access).unwrap(), serialized);
             assert_eq!(serde_json::from_str::<KernelParameterAccess>(serialized).unwrap(), access);
         }
+
         // Serde appends the allowed variants and the position in the input.
         let error = serde_json::from_str::<KernelParameterAccess>(r#""Unknown""#).unwrap_err();
         assert!(error.to_string().starts_with("unknown variant `Unknown`"));
@@ -769,6 +783,7 @@ mod tests {
         // The declaration order also determines the order of sorted access sets.
         assert!(KernelParameterAccess::ReadOnly < KernelParameterAccess::WriteOnly);
         assert!(KernelParameterAccess::WriteOnly < KernelParameterAccess::ReadWrite);
+
         let accesses = HashMap::from([(KernelParameterAccess::ReadOnly, 0usize)]);
         assert_eq!(accesses.get(&KernelParameterAccess::ReadOnly), Some(&0));
         assert_eq!(accesses.get(&KernelParameterAccess::WriteOnly), None);
@@ -781,6 +796,7 @@ mod tests {
         assert_eq!(contract, contract.clone());
         assert_ne!(contract, reversed);
         assert_eq!(format!("{contract:?}"), "KernelBoundaryContract { parameters: [Some(ReadOnly), None] }");
+
         let contracts = HashMap::from([(contract.clone(), "read-only input")]);
         assert_eq!(contracts.get(&contract), Some(&"read-only input"));
         assert_eq!(contracts.get(&reversed), None);
@@ -812,6 +828,7 @@ mod tests {
             None,
             Some(KernelParameterAccess::ReadWrite),
         ]);
+
         assert_eq!(contract.parameter(0), Some(Some(KernelParameterAccess::ReadOnly)));
         assert_eq!(contract.parameter(1), Some(None));
         assert_eq!(contract.parameter(2), Some(Some(KernelParameterAccess::ReadWrite)));
@@ -883,8 +900,8 @@ mod tests {
 
     #[test]
     fn test_kernel_parameter_summary_is_atomic_only() {
-        // Only the second parameter qualifies for overlapping parallel windows. A read or ordinary write to
-        // the same root invalidates the guarantee, even when all its other accesses are atomic.
+        // Only the second parameter qualifies for overlapping parallel windows. A read or ordinary write to the same
+        // root invalidates the guarantee, even when all its other accesses are atomic.
         let mut builder = TestBuilder::new();
         builder.add_input(reference_type([]));
         let atomic = builder.add_input(reference_type([]));
@@ -893,11 +910,13 @@ mod tests {
         let ordered = builder.add_input(reference_type([]));
         let read = builder.add_input(reference_type([]));
         let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(1.0f32).unwrap()));
+
         for reference in [atomic, observed, overwritten] {
             builder
                 .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![reference, update], None)
                 .unwrap();
         }
+
         let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![observed], None).unwrap()[0];
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![overwritten, value], None)
@@ -910,9 +929,11 @@ mod tests {
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite); 6]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
         let unused = summary.parameter(0).unwrap();
+
         assert!(unused.modes().is_empty());
         assert!(!unused.is_mutated());
         assert!(!unused.is_atomic_only());
+
         let atomic = summary.parameter(1).unwrap();
         assert_eq!(atomic.modes(), &BTreeSet::from([ReferenceAccessMode::AtomicAccumulate]));
         assert!(atomic.is_mutated());
@@ -1018,6 +1039,7 @@ mod tests {
         let summary = accepted_summary();
         let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
         let index = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
+
         assert_eq!(
             summary.path(instruction_id(0, 0), 0),
             Some(&ArrayReferenceTransformPath::root().with_transform(slice)),
@@ -1048,6 +1070,7 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let slice =
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1), ArraySliceAxis::new(1, 2, 1)] };
         builder
@@ -1062,6 +1085,7 @@ mod tests {
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly), None]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
         let region = program.entry();
+
         assert_eq!(
             summary.path(InstructionId::new(region, 0), 0),
             Some(&ArrayReferenceTransformPath::root().with_bound_transform(dynamic, vec![ValueId::new(region, index)])),
@@ -1097,8 +1121,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_body_lowers_swaps_by_result_liveness() {
-        // On a write-only input the first swap initializes the scalar. The next two observe its previous value,
-        // once through an instruction input and once through the region output.
+        // On a write-only input the first swap initializes the scalar. The next two observe its previous value, once
+        // through an instruction input and once through the region output.
         let mut builder = TestBuilder::new();
         let reference = builder.add_input(reference_type([]));
         let scalar = builder.add_input(array_type([]));
@@ -1114,6 +1138,7 @@ mod tests {
         let program = build(builder, vec![result]);
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::WriteOnly), None]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
+
         assert_eq!(summary.swap_lowering(instruction_id(0, 0)), Some(KernelSwapLowering::Store));
         assert_eq!(summary.swap_lowering(instruction_id(0, 1)), Some(KernelSwapLowering::Exchange));
         assert_eq!(summary.swap_lowering(instruction_id(0, 2)), Some(KernelSwapLowering::Exchange));
@@ -1130,6 +1155,7 @@ mod tests {
         let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
         let swap = ReferenceSwapOperation::new().with_transforms(vec![transform]);
         let previous = builder.add_instruction(swap, vec![], vec![reference, scalar, index], None).unwrap()[0];
+
         let program = build(builder, vec![previous]);
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None, None]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
@@ -1148,6 +1174,7 @@ mod tests {
         let write = build(builder, vec![]);
         let swap: TestProgram = write.map_operations(|_| Ok(ReferenceSwapOperation::new().into())).unwrap();
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None]);
+
         assert_eq!(
             swap.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
@@ -1206,6 +1233,7 @@ mod tests {
             vec![output],
             vec![],
         ));
+
         let body = build(builder, vec![]);
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None, None]);
         assert_eq!(
@@ -1264,6 +1292,7 @@ mod tests {
         let (program, contract) = accepted_body();
         let mut parameters = contract.parameters().to_vec();
         parameters[3] = Some(KernelParameterAccess::ReadOnly);
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&KernelBoundaryContract::new(parameters)),
             Err(KernelValidationError::NonReferenceParameter {
@@ -1304,6 +1333,7 @@ mod tests {
         let captured = builder.add_constant(CaptureReference::new(0, reference_type([])));
         let snapshot = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![captured], None).unwrap()[0];
         let program = build(builder, vec![snapshot]);
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
@@ -1326,6 +1356,7 @@ mod tests {
             builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![reference], None).unwrap()[0];
         let program = build(builder, vec![frozen]);
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite)]);
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
@@ -1369,12 +1400,14 @@ mod tests {
         let first = outer.import_region(program.entry_region_ref());
         let second = outer.import_region(program.entry_region_ref());
         assert_ne!(first, second);
+
         let empty = outer.import_region(empty_branch.entry_region_ref());
         let predicate = outer.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
         let condition = ConditionOperation::<ArrayIrType>::new();
         outer.add_instruction(condition, vec![first, empty], vec![predicate], None).unwrap();
         outer.add_instruction(condition, vec![second, empty], vec![predicate], None).unwrap();
         let program = build(outer, vec![]);
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&contract),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
@@ -1409,11 +1442,13 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         assert_ne!(alias, reference);
         builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![reference], None).unwrap();
         builder.add_instruction(WindowMaskOperation::new(), vec![], vec![alias], None).unwrap();
         let program = build(builder, vec![]);
         let entry = program.entry_region_ref().id();
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&KernelBoundaryContract::new(vec![])),
             Err(KernelValidationError::from(ReferenceViewAnalysisError::Analysis(
@@ -1503,6 +1538,7 @@ mod tests {
             same_root
                 .add_instruction(KernelOperation::Extension(operation), vec![], vec![first, first], None)
                 .unwrap();
+
             let program = build(same_root, vec![]);
             assert_eq!(
                 program.entry_region_ref().validate_kernel_body(&contract),
@@ -1526,6 +1562,7 @@ mod tests {
             .unwrap();
         let program = build(builder, vec![]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
+
         assert_eq!(summary.parameters(), &[]);
     }
 
@@ -1605,6 +1642,7 @@ mod tests {
             summary.parameter(1).unwrap().modes(),
             &BTreeSet::from([ReferenceAccessMode::Write, ReferenceAccessMode::ReadWrite]),
         );
+
         let write = InstructionId::new(true_branch, 0);
         let swap = InstructionId::new(false_branch, 0);
         assert_eq!(summary.swap_lowering(swap), Some(KernelSwapLowering::Store));
@@ -1662,8 +1700,10 @@ mod tests {
             summary.parameter(0).unwrap().modes(),
             &BTreeSet::from([ReferenceAccessMode::Read, ReferenceAccessMode::ReadWrite]),
         );
+
         let swap = InstructionId::new(body_region, 0);
         assert_eq!(summary.swap_lowering(swap), Some(KernelSwapLowering::Store));
+
         let read_only = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly), None]);
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&read_only),
@@ -1706,6 +1746,7 @@ mod tests {
         let write_only = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::WriteOnly), None]);
         let summary = program.entry_region_ref().validate_kernel_body(&write_only).unwrap();
         assert_eq!(summary.parameter(0).unwrap().modes(), &BTreeSet::from([ReferenceAccessMode::ReadWrite]));
+
         let swap = InstructionId::new(scan_region, 0);
         assert_eq!(summary.swap_lowering(swap), Some(KernelSwapLowering::Store));
         let path =
@@ -1752,11 +1793,13 @@ mod tests {
             Some(KernelParameterAccess::WriteOnly),
         ]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
+
         assert_eq!(summary.parameter(0).unwrap().modes(), &BTreeSet::from([ReferenceAccessMode::Read]));
         assert_eq!(
             summary.parameter(1).unwrap().modes(),
             &BTreeSet::from([ReferenceAccessMode::Write, ReferenceAccessMode::ReadWrite]),
         );
+
         let swap = InstructionId::new(callee_region, 1);
         assert_eq!(summary.swap_lowering(swap), Some(KernelSwapLowering::Store));
 
@@ -1801,6 +1844,7 @@ mod tests {
         let read_write = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadWrite), None]);
         let summary = program.entry_region_ref().validate_kernel_body(&read_write).unwrap();
         assert_eq!(summary.parameter(0).unwrap().modes(), &BTreeSet::from([ReferenceAccessMode::ReadWrite]));
+
         let swap = InstructionId::new(body_region, 0);
         assert_eq!(summary.swap_lowering(swap), Some(KernelSwapLowering::Exchange));
 
@@ -1829,6 +1873,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut body = TestBuilder::new();
         let source = body.add_input(call.parameters()[0].body_type());
         let target = body.add_input(call.parameters()[1].body_type());
@@ -1949,11 +1994,12 @@ mod tests {
             .unwrap()[0];
         let program = build(builder, vec![output]);
 
-        // The view overlay records structural paths for every region. Only computation regions contribute
-        // accesses and swap lowerings to the executable body.
+        // The view overlay records structural paths for every region. Only computation regions contribute accesses and
+        // swap lowerings to the executable body.
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly)]);
         let summary = program.entry_region_ref().validate_kernel_body(&contract).unwrap();
         assert_eq!(summary.parameter(0).unwrap().modes(), &BTreeSet::from([ReferenceAccessMode::Read]));
+
         let rule_swap = InstructionId::new(rule_region, 0);
         let deferred_swap = InstructionId::new(deferred_region, 0);
         assert_eq!(summary.path(rule_swap, 0), Some(&ArrayReferenceTransformPath::root()));
@@ -1971,8 +2017,8 @@ mod tests {
         leaf.add_instruction(ReferenceWriteOperation::new(), vec![], vec![target, scalar], None).unwrap();
         let mut program = build(leaf, vec![]);
 
-        // Each level binds the same child twice with opposite input orders. The leaf writes only its first
-        // reference, which reaches both entry inputs through exponentially many paths in a linear number of regions.
+        // Each level binds the same child twice with opposite input orders. The leaf writes only its first reference,
+        // which reaches both entry inputs through exponentially many paths in a linear number of regions.
         for _ in 0..32 {
             let mut level = TestBuilder::new();
             let left = level.add_input(reference_type([]));
@@ -1998,10 +2044,12 @@ mod tests {
                 (instruction.operation().name() == REFERENCE_WRITE_OPERATION_NAME).then_some(id)
             })
             .unwrap();
+
         let mixed = KernelBoundaryContract::new(vec![
             Some(KernelParameterAccess::WriteOnly),
             Some(KernelParameterAccess::ReadOnly),
         ]);
+
         assert_eq!(
             program.entry_region_ref().validate_kernel_body(&mixed),
             Err(KernelValidationError::DisallowedAccess {

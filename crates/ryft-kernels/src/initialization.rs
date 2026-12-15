@@ -3,16 +3,16 @@
 //! A kernel body may read only elements that are definitely initialized on every path that reaches the read, and it
 //! must definitely initialize the window of every write-only parameter. Its launch must give every write-only output
 //! windows that cover the full array and give every mutable parameter windows that are disjoint, ordered by the grid,
-//! or accessed only by atomic accumulations. The verifier checks these properties before any grid point executes.
-//! If it cannot prove them, it returns a [`KernelInitializationError`].
+//! or accessed only by atomic accumulations. The verifier checks these properties before any grid point executes. If it
+//! cannot prove them, it returns a [`KernelInitializationError`].
 //!
 //! # Entry Points
 //!
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against
-//! the [`KernelCallOperation`] that launches it. [`KernelDefinition::verify`](crate::KernelDefinition::verify) requires
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against the
+//! [`KernelCallOperation`] that launches it. [`KernelDefinition::verify`](crate::KernelDefinition::verify) requires
 //! this proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
-//! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same
-//! checks and reuse the returned [`KernelReferenceSummary`] when they replay the body.
+//! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same checks
+//! and reuse the returned [`KernelReferenceSummary`] when they replay the body.
 //!
 //! # Coverage State
 //!
@@ -34,20 +34,20 @@
 //!     element that it selects must be initialized. Reading an uninitialized element fails with
 //!     [`KernelInitializationError::UninitializedRead`]. Every read of an instruction is checked against the coverage
 //!     that enters that instruction, and its writes are added only once all of its accesses are checked, so an
-//!     instruction never reads an element that only it writes, whatever the order of its accesses.
-//!     A [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation) allocation starts complete, because it is created
+//!     instruction never reads an element that only it writes, whatever the order of its accesses. A
+//!     [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation) allocation starts complete, because it is created
 //!     from a value. A [`TileLoadOperation`](crate::TileLoadOperation) reads its whole source view and checks unmasked
 //!     window validity across it, whereas a [`TileStoreOperation`](crate::TileStoreOperation) checks liveness and
-//!     pending copy reservations across its destination view without establishing coverage because its tile
-//!     position is dynamic.
+//!     pending copy reservations across its destination view without establishing coverage because its tile position is
+//!     dynamic.
 //!   - **Masked Accesses:** A [`MaskedLoadOperation`](crate::MaskedLoadOperation),
-//!     [`MaskedStoreOperation`](crate::MaskedStoreOperation), [`MaskedSwapOperation`](crate::MaskedSwapOperation),
-//!     or [`MaskedAtomicAddUpdateOperation`](crate::MaskedAtomicAddUpdateOperation) whose mask is statically known
-//!     from boolean constants, [`ZeroOperation`](ryft_core::ZeroOperation), [`OneOperation`](ryft_core::OneOperation),
+//!     [`MaskedStoreOperation`](crate::MaskedStoreOperation), [`MaskedSwapOperation`](crate::MaskedSwapOperation), or
+//!     [`MaskedAtomicAddUpdateOperation`](crate::MaskedAtomicAddUpdateOperation) whose mask is statically known from
+//!     boolean constants, [`ZeroOperation`](ryft_core::ZeroOperation), [`OneOperation`](ryft_core::OneOperation),
 //!     scalar [`BroadcastOperation`](ryft_core::BroadcastOperation), or [`NotOperation`](ryft_core::NotOperation),
-//!     including across forwarded control flow inputs, reads and writes only the elements that its mask selects.
-//!     An unknown runtime mask may select any element, so a masked read requires its whole selection to be initialized
-//!     and a masked write establishes no coverage. The only exceptions are two forms of masked pure write (i.e., a
+//!     including across forwarded control flow inputs, reads and writes only the elements that its mask selects. An
+//!     unknown runtime mask may select any element, so a masked read requires its whole selection to be initialized and
+//!     a masked write establishes no coverage. The only exceptions are two forms of masked pure write (i.e., a
 //!     [`MaskedStoreOperation`](crate::MaskedStoreOperation) or a [`MaskedSwapOperation`](crate::MaskedSwapOperation)
 //!     whose old value is dead) that provably write every element of their selection, namely a write under the
 //!     [`WindowMaskOperation`](crate::WindowMaskOperation) validity mask of the same reference and transforms that it
@@ -55,8 +55,8 @@
 //!     logical negation, including when those masks are forwarded from an enclosing region. Taking a window mask
 //!     accesses no storage, provided its reference is live.
 //!   - **Dynamic Selections:** An access whose transform path is dynamic or otherwise unsupported may select any
-//!     element of its root, so it counts as an access of the whole root and its mask is ignored. A read through
-//!     such a selection requires the whole root to be initialized, and otherwise it fails with
+//!     element of its root, so it counts as an access of the whole root and its mask is ignored. A read through such a
+//!     selection requires the whole root to be initialized, and otherwise it fails with
 //!     [`KernelInitializationError::UnknownSelection`]. A write through it establishes no coverage.
 //!   - **Asynchronous Copies:** An [`AsyncCopyOperation`](crate::AsyncCopyOperation) requires its source selection to
 //!     be initialized when it starts, rejects source and destination selections that overlap within one root, and
@@ -69,10 +69,10 @@
 //!     while copies are pending, but any transitive access to a reserved root or pending token fails with
 //!     [`KernelInitializationError::CrossRegionCopy`]. Every copy that a region starts must complete in that region.
 //!   - **Scratch Allocations:** A [`ScratchOperation`](crate::ScratchOperation) allocation starts empty.
-//!   - **Extensions:** An extension operation declares its timing through [`KernelExtension::memory_semantics`].
-//!     A declaration that disagrees with the operation's canonical reference effects fails with
-//!     [`KernelInitializationError::InvalidExtension`]. The completion input of a commit or wait must
-//!     reference a scalar token with no reference transforms. An invalid completion input can fail with
+//!   - **Extensions:** An extension operation declares its timing through [`KernelExtension::memory_semantics`]. A
+//!     declaration that disagrees with the operation's canonical reference effects fails with
+//!     [`KernelInitializationError::InvalidExtension`]. The completion input of a commit or wait must reference a
+//!     scalar token with no reference transforms. An invalid completion input can fail with
 //!     [`KernelInitializationError::InvalidCopyToken`] or [`KernelInitializationError::InvalidExtension`]. Synchronous
 //!     reference aliases must pair physical non-token references with matching referent shapes. These checks are
 //!     structural, so they run once for every extension of the body, including in regions attached in several places,
@@ -85,38 +85,38 @@
 //!   - **Completion Protocols:** A portable async copy produces a token for a portable wait. An asynchronous extension
 //!     declares the token's protocol in [`KernelExtensionMemorySemantics::Asynchronous`]. A commit or wait must declare
 //!     a matching protocol, and a protocol that requires a commit admits exactly one before the wait. An incompatible
-//!     completion fails with [`KernelInitializationError::IncompatibleCompletion`] before any reservation is retired
-//!     or any deferred write is published.
+//!     completion fails with [`KernelInitializationError::IncompatibleCompletion`] before any reservation is retired or
+//!     any deferred write is published.
 //!
 //! # Control Flow
 //!
 //! Each branch of a [`ConditionOperation`](ryft_core::ConditionOperation) is analyzed from the state that enters the
 //! condition, and the coverage after the condition is the intersection of the coverage of its branches. A predicate
-//! that compares a grid coordinate that is known to be zero in the current analysis case with a dimension constant,
-//! or that negates or forwards such a predicate, has a known value, so coverage after the condition comes only from the
+//! that compares a grid coordinate that is known to be zero in the current analysis case with a dimension constant, or
+//! that negates or forwards such a predicate, has a known value, so coverage after the condition comes only from the
 //! selected branch while untaken branches are still checked with complete entering coverage to validate local scratch
 //! initialization and asynchronous copy and completion invariants. A [`WhileOperation`](ryft_core::WhileOperation) loop
 //! must have an iteration bound. Its condition region is analyzed from the entering state and its body region once from
 //! the state after the condition, while propagating loop-invariant inputs into both regions, and the loop leaves the
 //! state after its first condition, so writes that only the body performs are never credited after the loop, which may
 //! run no iteration. Entering roots never lose coverage and allocations of the body start anew at each region entry, so
-//! the analysis of one iteration covers every later iteration. Other portable operations with attached regions are
-//! unsupported.
+//! the analysis of one iteration covers every later iteration. Other portable operations with attached regions
+//! are unsupported.
 //!
 //! # Carry Axes
 //!
-//! A write-only parameter carries its window when its separable tiling leaves exactly one varying grid axis unused
-//! and that axis is sequential. This *carry axis* orders the points that share a window. The body can initialize
-//! the window at the first step (e.g., when `k == 0`) and accumulate into it at every step.
+//! A write-only parameter carries its window when its separable tiling leaves exactly one varying grid axis unused and
+//! that axis is sequential. This *carry axis* orders the points that share a window. The body can initialize the window
+//! at the first step (e.g., when `k == 0`) and accumulate into it at every step.
 //!
-//! The verifier checks every combination of first and later steps across the distinct carry axes. At the first step
-//! the coordinate is zero and all parameters carried along that axis start empty. At later steps they start complete
-//! because the preceding step left the same window complete. An axis of extent 1 always has coordinate zero.
-//! Every case must leave all write-only parameters complete or fail with [`KernelInitializationError::IncompleteBody`].
+//! The verifier checks every combination of first and later steps across the distinct carry axes. At the first step the
+//! coordinate is zero and all parameters carried along that axis start empty. At later steps they start complete
+//! because the preceding step left the same window complete. An axis of extent 1 always has coordinate zero. Every case
+//! must leave all write-only parameters complete or fail with [`KernelInitializationError::IncompleteBody`].
 //!
-//! Each carry axis has at least two coordinates, so a nonempty launch has at most as many cases as grid points.
-//! A single case is always allowed. When there are multiple cases, their count must fit `maximum_programs` even if
-//! no windows need enumeration. Exceeding this budget fails with [`KernelInitializationError::QualificationLimit`].
+//! Each carry axis has at least two coordinates, so a nonempty launch has at most as many cases as grid points. A
+//! single case is always allowed. When there are multiple cases, their count must fit `maximum_programs` even if no
+//! windows need enumeration. Exceeding this budget fails with [`KernelInitializationError::QualificationLimit`].
 //!
 //! # Launch Qualification
 //!
@@ -125,10 +125,10 @@
 //! structure of the body are validated before that check, because they depend on neither the prefetched values nor the
 //! grid extents. A launch is therefore deferred only for a body that satisfies them, and what remains undecided belongs
 //! to the reference accesses of the body and to the windows of the call, which simplification keeps. Qualification
-//! skips grid enumeration at every budget for a parameter when [`BlockMapping::tiling_axes`] recognizes its mapping
-//! and each grid coordinate is used by at most one block axis. Mutable windows may then repeat only along one
-//! sequential grid axis, which orders the grid points that share a window. Qualification also skips enumeration
-//! for a [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), which never repeats a window. In either case,
+//! skips grid enumeration at every budget for a parameter when [`BlockMapping::tiling_axes`] recognizes its mapping and
+//! each grid coordinate is used by at most one block axis. Mutable windows may then repeat only along one sequential
+//! grid axis, which orders the grid points that share a window. Qualification also skips enumeration for a
+//! [mixed-radix tiling](BlockMapping::has_mixed_radix_tiling), which never repeats a window. In either case,
 //! interpreting the mapping at the maximal grid point checks every window's bounds and the coverage of a write-only
 //! output. Qualification likewise skips grid enumeration for a read-only or read-write parameter whose mapping starts
 //! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions),
@@ -144,11 +144,11 @@
 //! body analysis recorded on a masked parameter must stay within the elements that are valid in the window of every
 //! grid point, and otherwise it fails with [`KernelMemoryError::UnmaskedWindowAccess`].
 //!
-//! An empty launch (i.e., a grid with an axis of extent 0) never runs its body. Its body still passes the validation
-//! of the call and the structural operation, loop bound, extension, and completion protocol checks of its closure, and
+//! An empty launch (i.e., a grid with an axis of extent 0) never runs its body. Its body still passes the validation of
+//! the call and the structural operation, loop bound, extension, and completion protocol checks of its closure, and
 //! every write-only output with an element still fails with [`KernelInitializationError::IncompleteOutput`], because no
-//! window covers it. The coverage of the body is not analyzed, so no carry case is enumerated and no read needs to be
-//! initialized.
+//! window covers it. The coverage of the body is not analyzed, so no carry case is enumerated and no read needs to
+//! be initialized.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,8 +253,8 @@ pub enum KernelInitializationError {
 }
 
 impl KernelInitializationError {
-    /// Returns whether launch specialization or a larger qualification budget could let verification proceed.
-    /// The call must retain its [ordered assertion](ryft_core::EffectClass::OrderedAssertion) until the deferred
+    /// Returns whether launch specialization or a larger qualification budget could let verification proceed. The call
+    /// must retain its [ordered assertion](ryft_core::EffectClass::OrderedAssertion) until the deferred
     /// verification succeeds.
     #[inline]
     pub fn is_deferrable(&self) -> bool {
@@ -262,39 +262,39 @@ impl KernelInitializationError {
     }
 }
 
-/// Default limit on the number of grid points to enumerate and, separately, the number of body cases to analyze
-/// during [`KernelDefinition::verify`](crate::KernelDefinition::verify). Staging, batching, partial evaluation,
-/// and ordinary host interpretation use the same budget. Use
+/// Default limit on the number of grid points to enumerate and, separately, the number of body cases to analyze during
+/// [`KernelDefinition::verify`](crate::KernelDefinition::verify). Staging, batching, partial evaluation, and ordinary
+/// host interpretation use the same budget. Use
 /// [`KernelDefinition::verify_with_limit`](crate::KernelDefinition::verify_with_limit) to choose a different budget.
 ///
 /// [`KernelDebugOptions`](crate::KernelDebugOptions) also uses this default as a hard cap on the number of grid points
 /// to replay. The limit affects neither the kernel's semantic identity nor its device launch limits.
 pub const DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS: usize = 10_000;
 
-/// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s.
-/// The analysis uses the concrete array constants and the memory semantics of each operation in the body.
+/// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s. The analysis
+/// uses the concrete array constants and the memory semantics of each operation in the body.
 pub trait RegionRefKernelInitializationExtension {
     /// Validates this body and the launch described by `call` before allocation or execution. Returns the
-    /// [`KernelReferenceSummary`] of the body so that replay can reuse its access facts and swap lowerings.
-    /// This check uses the attached region as given, so diagnostics refer to its instructions.
-    /// A [`KernelDefinition`](crate::KernelDefinition) already holds a simplified body.
+    /// [`KernelReferenceSummary`] of the body so that replay can reuse its access facts and swap lowerings. This check
+    /// uses the attached region as given, so diagnostics refer to its instructions. A
+    /// [`KernelDefinition`](crate::KernelDefinition) already holds a simplified body.
     ///
-    /// Read-only and read-write parameters start initialized. Each write-only parameter must be initialized before
-    /// a read and complete when the body returns. A sequential step may inherit the complete window written by its
+    /// Read-only and read-write parameters start initialized. Each write-only parameter must be initialized before a
+    /// read and complete when the body returns. A sequential step may inherit the complete window written by its
     /// predecessor. The launch must cover the full output, and unordered grid points may overlap on mutable storage
     /// only for exclusively atomic accumulation. See [`initialization`](crate::initialization) for the rules for masked
     /// windows, control flow, asynchronous copies and empty launches.
     ///
     /// `maximum_programs` limits the number of grid points to enumerate and, separately, the number of combinations of
     /// first and later steps to check when there is more than one. A zero budget still admits a single body analysis
-    /// and launches whose windows can be qualified without enumeration. The budget does not affect the semantic key
-    /// of a kernel.
+    /// and launches whose windows can be qualified without enumeration. The budget does not affect the semantic key of
+    /// a kernel.
     ///
     /// # Errors
     ///
     /// Returns [`KernelInitializationError`] if the body violates its signature, reference boundary or memory
-    /// protocols, if the launch needs specialization or exceeds the qualification budget, or if initialization,
-    /// bounds, output coverage or race freedom cannot be proved.
+    /// protocols, if the launch needs specialization or exceeds the qualification budget, or if initialization, bounds,
+    /// output coverage or race freedom cannot be proved.
     fn validate_kernel_initialization(
         self,
         call: &KernelCallOperation,
@@ -331,6 +331,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
         let mut windows = Vec::with_capacity(call.parameters().len());
         let mut carried_axes = BTreeSet::new();
+
         for (parameter, declaration) in call.parameters().iter().enumerate() {
             let summary = references.parameter(parameter).unwrap();
             let non_atomic_mutable = summary.is_mutated() && !summary.is_atomic_only();
@@ -341,6 +342,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                     maximum: maximum_programs,
                 });
             }
+
             if let Some(axis) = qualification.carry_axis(declaration.access()) {
                 carried_axes.insert(axis);
             }
@@ -349,8 +351,8 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
         // A write-only parameter carries its window when its separable mapping leaves exactly one varying grid axis
         // unused and that axis is sequential. Distinct coordinates on the used axes select disjoint windows, so all
-        // points sharing a window differ only in the carry coordinate. The sequential axis orders those points into
-        // a chain `k = 0, 1, 2, ...`.
+        // points sharing a window differ only in the carry coordinate. The sequential axis orders those points into a
+        // chain `k = 0, 1, 2, ...`.
         //
         // The body is analyzed once for every assignment of a first or a later case to each carry axis. In the first
         // case, the carry coordinate is zero and every parameter carried along that axis starts empty. In the later
@@ -371,8 +373,8 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
         let cases = if points.len() == 0 {
             0
         } else {
-            // Each distinct carry axis contributes one bit. The number of combinations fits in the grid point
-            // count checked by `Grid::points`, and the limit reports the number of body analyses.
+            // Each distinct carry axis contributes one bit. The number of combinations fits in the grid point count
+            // checked by `Grid::points`, and the limit reports the number of body analyses.
             let cases = 1usize << carried_axes.len();
             if cases > maximum_programs.max(1) {
                 return Err(KernelInitializationError::QualificationLimit {
@@ -408,6 +410,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
             let mut initialized_ranges_by_root = BTreeMap::new();
             let mut addressing_by_root = BTreeMap::new();
+
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
                 let addressing = body_addressing[parameter].clone();
@@ -448,6 +451,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
         let maximal_point = (points.len() != 0).then(|| extents.iter().map(|&extent| extent - 1).collect::<Vec<_>>());
         let mut valid_shapes = BTreeMap::new();
+
         for (parameter, declaration) in call.parameters().iter().enumerate() {
             let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
             let mapping = declaration.mapping();
@@ -500,6 +504,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
                 .then(|| mapping.block_shape().to_vec());
             let mut output_coverage = InitializedRanges::default();
             let mut previous_windows: Vec<(Vec<usize>, BlockWindow)> = Vec::new();
+
             for point in points.clone() {
                 let window = mapping.evaluate_window(&point, shape.dimensions())?;
                 if let Some(valid_shape) = &mut valid_shape {
@@ -600,8 +605,8 @@ impl KernelCallOperation {
 }
 
 impl BlockMapping {
-    /// Binds grid coordinates to the mapping's dimension inputs after scalar prefetch specialization.
-    /// Binding errors propagate directly so callers can distinguish them from errors evaluating the mapping.
+    /// Binds grid coordinates to the mapping's dimension inputs after scalar prefetch specialization. Binding errors
+    /// propagate directly so callers can distinguish them from errors evaluating the mapping.
     pub(crate) fn window_inputs(&self, coordinates: &[usize]) -> Result<Vec<DimensionValue>, ProgramError> {
         self.program()
             .input_types()
@@ -711,8 +716,8 @@ struct Initialization<'o> {
     /// Ancestor value origins for region inputs forwarded unchanged across enclosing conditions and loops.
     value_bindings: BTreeMap<ValueId, ValueId>,
 
-    /// Attachments checked independently of incoming coverage. Each pass has its own set, so protocol checks
-    /// never suppress the checks of local scratch reads in untaken branches.
+    /// Attachments checked independently of incoming coverage. Each pass has its own set, so protocol checks never
+    /// suppress the checks of local scratch reads in untaken branches.
     checked_attachments: BTreeSet<(RegionId, ReferenceBindings, BTreeMap<ValueId, ValueId>)>,
 
     /// Whether to check definite initialization and collect unmasked accesses in addition to copy protocols.
@@ -767,8 +772,8 @@ impl<'o> Initialization<'o> {
 
             if !self.pending_copies.is_empty() {
                 // An attached region can run while a copy is pending only if it leaves the token and the reserved
-                // storage alone. Transitive accesses identify whole roots. Direct accesses retain their selections,
-                // so `Self::analyze_accesses` can check just the elements they touch.
+                // storage alone. Transitive accesses identify whole roots. Direct accesses retain their selections, so
+                // `Self::analyze_accesses` can check just the elements they touch.
                 if !instruction.regions().is_empty()
                     && let Some(access) = analysis.transitive_access(instruction_id)
                     && access.roots().any(|root| {
@@ -781,8 +786,8 @@ impl<'o> Initialization<'o> {
                     return Err(KernelInitializationError::CrossRegionCopy { instruction: instruction_id });
                 }
 
-                // Only the designated completion input of a commit or wait may name a pending token.
-                // Check every other reference input, even if the operation declares no access to it.
+                // Only the designated completion input of a commit or wait may name a pending token. Check every other
+                // reference input, even if the operation declares no access to it.
                 let completion_input = match instruction.operation() {
                     KernelOperation::Wait(_) => Some(0),
                     KernelOperation::Extension(_) => match self.extensions[&instruction_id].0 {
@@ -814,9 +819,10 @@ impl<'o> Initialization<'o> {
             match instruction.operation() {
                 KernelOperation::Portable(operation) => {
                     if !instruction.regions().is_empty() {
-                        // Conditions and loops each attach two regions. Resolve both sets of inputs in one pass,
-                        // keyed by attachment position because even a shared region can have distinct arguments.
+                        // Conditions and loops each attach two regions. Resolve both sets of inputs in one pass, keyed
+                        // by attachment position because even a shared region can have distinct arguments.
                         let mut nested_bindings = [ReferenceBindings::new(), ReferenceBindings::new()];
+
                         for binding in
                             analysis.region_input_bindings().iter().filter(|b| b.instruction() == instruction_id)
                         {
@@ -908,8 +914,8 @@ impl<'o> Initialization<'o> {
                     self.analyze_accesses(region, instruction_id, bindings, Some(instruction.inputs()[2]), false)?;
                 }
                 KernelOperation::WindowMask(_) => {
-                    // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with
-                    // a pending copy, and is not an unmasked access of a padded window.
+                    // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with a
+                    // pending copy, and is not an unmasked access of a padded window.
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
                     let original = analysis.root_of(value).unwrap();
                     let root = bindings.get(&original).copied().unwrap_or(original);
@@ -929,8 +935,8 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Checks both branches in attachment order. A known predicate credits only its selected branch. Otherwise,
-    /// both branches start from the same coverage and only their intersection survives the condition.
+    /// Checks both branches in attachment order. A known predicate credits only its selected branch. Otherwise, both
+    /// branches start from the same coverage and only their intersection survives the condition.
     fn analyze_condition<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -946,6 +952,7 @@ impl<'o> Initialization<'o> {
             let branch = region.with_id(nested)?;
             let branch_bindings = &bindings[position];
             let mut values = self.value_bindings.clone();
+
             for (&input, &argument) in branch.input_ids().iter().zip(&instruction.inputs()[1..]) {
                 let argument = ValueId::new(region.id(), argument);
                 let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
@@ -961,8 +968,8 @@ impl<'o> Initialization<'o> {
 
             let saved_values = replace(&mut self.value_bindings, values);
             if untaken {
-                // Treat entering roots as initialized and forget the coordinates that ruled out this branch.
-                // Local allocations still start with their usual coverage. Discard the branch's writes and window
+                // Treat entering roots as initialized and forget the coordinates that ruled out this branch. Local
+                // allocations still start with their usual coverage. Discard the branch's writes and window
                 // requirements before returning to the path that actually executes.
                 let saved_ranges = take(&mut self.initialized_ranges_by_root);
                 let saved_zero_coordinates = take(&mut self.zero_coordinates);
@@ -1027,8 +1034,8 @@ impl<'o> Initialization<'o> {
             let body_output = body_region.output_ids()[input_index];
             let input_type = body_region.atoms()[body_input.index()].r#type();
 
-            // A reference keeps its identity and a static dimension keeps its extent. Every other carry must
-            // return its own input unchanged, including through any nested control flow.
+            // A reference keeps its identity and a static dimension keeps its extent. Every other carry must return its
+            // own input unchanged, including through any nested control flow.
             let is_invariant = body_output == body_input
                 || input_type.is_reference()
                 || matches!(input_type.as_ref(), ArrayIrType::Dimension(dimension) if dimension.extent().is_some())
@@ -1054,8 +1061,8 @@ impl<'o> Initialization<'o> {
     }
 
     /// Applies extension timing to canonical reference effects without redefining access windows.
-    /// [`RegionRefKernelStructureExtension::validate_kernel_structure`] validated the declarations before
-    /// the first analysis case.
+    /// [`RegionRefKernelStructureExtension::validate_kernel_structure`] validated the declarations before the first
+    /// analysis case.
     fn analyze_extension<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1073,6 +1080,7 @@ impl<'o> Initialization<'o> {
                 let r#type = region.atoms()[instruction.outputs()[output_index].index()].r#type();
                 let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
                 let root = ReferenceRoot::Allocation { instruction: instruction_id, output_index };
+
                 if let KernelExtensionMemorySemantics::Asynchronous { protocol, .. } = *semantics {
                     let reservations = accesses
                         .iter()
@@ -1086,6 +1094,7 @@ impl<'o> Initialization<'o> {
                             (root, axes, *mode)
                         })
                         .collect::<Vec<_>>();
+
                     self.validate_disjoint_reservations(instruction_id, &reservations)?;
                     self.analyze_accesses(region, instruction_id, bindings, None, true)?;
                     self.pending_copies.insert(
@@ -1093,6 +1102,7 @@ impl<'o> Initialization<'o> {
                         PendingCopy { accesses: reservations, protocol: Some(protocol), committed: false },
                     );
                 }
+
                 self.addressing_by_root.insert(root, ArrayAddressing::new(reference.referent().clone())?);
                 self.initialized_ranges_by_root.insert(root, InitializedRanges::default());
             }
@@ -1112,10 +1122,12 @@ impl<'o> Initialization<'o> {
                         message: "release requires a physical non-token allocation".to_owned(),
                     });
                 }
+
                 self.validate_unreserved_root(root, instruction_id)?;
                 self.initialized_ranges_by_root.remove(&root);
             }
         }
+
         Ok(())
     }
 
@@ -1145,6 +1157,7 @@ impl<'o> Initialization<'o> {
 
         let mut writes = Vec::new();
         let mut consumed_roots = Vec::new();
+
         for access in analysis.access_modes().iter().filter(|access| access.instruction() == instruction_id) {
             let value = ValueId::new(region.id(), instruction.inputs()[access.input_index()]);
             let (root, selection) = self.reference_selection(instruction_id, access.input_index(), value, bindings);
@@ -1159,8 +1172,8 @@ impl<'o> Initialization<'o> {
             let addressing = &self.addressing_by_root[&root];
             let unmasked_read = self.check_coverage && mask.is_none() && !writes_only;
             let Some(axes) = selection else {
-                // A dynamic selection can touch any element of the root. Its mask cannot identify which
-                // elements are read or written, so reads require complete coverage and writes add none.
+                // A dynamic selection can touch any element of the root. Its mask cannot identify which elements are
+                // read or written, so reads require complete coverage and writes add none.
                 if unmasked_read {
                     // Only the launch check needs explicit slice axes. The root has a checked static shape.
                     let shape = addressing.r#type().static_shape().unwrap();
@@ -1192,8 +1205,8 @@ impl<'o> Initialization<'o> {
                 && known_mask.is_none()
                 && let Some(mask) = mask
             {
-                // A masked store or a swap lowered to a store can cover a whole selection even when the mask
-                // is unknown. Compare forwarded inputs by their origins in this particular invocation.
+                // A masked store or a swap lowered to a store can cover a whole selection even when the mask is
+                // unknown. Compare forwarded inputs by their origins in this particular invocation.
                 let origin = |region, atom| {
                     let value = ValueId::new(region, atom);
                     self.value_bindings.get(&value).copied().unwrap_or(value)
@@ -1221,6 +1234,7 @@ impl<'o> Initialization<'o> {
                     let Some(store) = instruction.operation().reference_access_descriptor(access.input_index()) else {
                         return false;
                     };
+
                     let store_inputs = &instruction.inputs()[store.bindings()];
                     window.transforms() == store.transforms()
                         && origin(mask.region(), producer.inputs()[0]) == origin(region.id(), instruction.inputs()[0])
@@ -1279,6 +1293,7 @@ impl<'o> Initialization<'o> {
                 if self.check_coverage && !writes_only && !self.initialized_ranges_by_root[&root].covers(&range) {
                     return Err(KernelInitializationError::UninitializedRead { instruction: instruction_id, root });
                 }
+
                 if establishes_write {
                     writes.push((root, range));
                 }
@@ -1292,6 +1307,7 @@ impl<'o> Initialization<'o> {
                     let mut remaining = mask.as_slice();
                     for range in ranges {
                         let (selected, rest) = remaining.split_at(range.len());
+
                         // The mask is packed in selection order. Translate each run of true entries to the
                         // corresponding interval of the root, restarting at every gap in the selection.
                         let mut indices = 0..selected.len();
@@ -1320,12 +1336,12 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for
-    /// the portable wait), to the pending copy of `token` named by the completion input `value` of instruction
-    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes.
-    /// A commit only records that it observed the token. A wait retires the token and its reservations and publishes
-    /// the deferred writes of the copy, where a write whose selection is not statically known may select any element,
-    /// so it establishes no coverage.
+    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for the
+    /// portable wait), to the pending copy of `token` named by the completion input `value` of instruction
+    /// `instruction_id`. Both must follow the protocol of the producer, which is checked before anything changes. A
+    /// commit only records that it observed the token. A wait retires the token and its reservations and publishes the
+    /// deferred writes of the copy, where a write whose selection is not statically known may select any element, so it
+    /// establishes no coverage.
     fn complete_copy(
         &mut self,
         instruction_id: InstructionId,
@@ -1389,6 +1405,7 @@ impl<'o> Initialization<'o> {
         let target_region = region.with_id(resolved.region()).unwrap();
         let instruction =
             target_region.instructions().iter().find(|instruction| instruction.outputs() == [resolved.atom()])?;
+
         match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))) => {
                 let [input] = *instruction.inputs() else {
@@ -1414,6 +1431,7 @@ impl<'o> Initialization<'o> {
                     {
                         return Some(value.extent());
                     }
+
                     let producer = constant_region
                         .instructions()
                         .iter()
@@ -1569,13 +1587,14 @@ impl<'o> Initialization<'o> {
                     continue;
                 }
 
-                // An unknown selection can touch any element of its root. It cannot overlap an empty view,
-                // and two unknown selections cannot overlap if their shared root has no elements.
+                // An unknown selection can touch any element of its root. It cannot overlap an empty view, and two
+                // unknown selections cannot overlap if their shared root has no elements.
                 let overlap = match (first_axes, second_axes) {
                     (Some(first), Some(second)) => slice_axes_overlap(first, second),
                     (Some(axes), None) | (None, Some(axes)) => axes.iter().all(|axis| axis.size() != 0),
                     (None, None) => self.addressing_by_root[first_root].element_count() != 0,
                 };
+
                 if overlap {
                     return Err(KernelInitializationError::OverlappingCopy { instruction: instruction_id });
                 }
@@ -1602,8 +1621,8 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views.
-    /// A reservation whose selection is not statically known reserves its whole root.
+    /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views. A
+    /// reservation whose selection is not statically known reserves its whole root.
     fn validate_access_against_reservations(
         &self,
         root: ReferenceRoot,
@@ -1612,6 +1631,7 @@ impl<'o> Initialization<'o> {
         instruction_id: InstructionId,
     ) -> Result<(), KernelInitializationError> {
         let addressing = &self.addressing_by_root[&root];
+
         for (&token, copy) in &self.pending_copies {
             for (reserved_root, axes, reserved_mode) in &copy.accesses {
                 if *reserved_root != root
@@ -1626,6 +1646,7 @@ impl<'o> Initialization<'o> {
                         .any(|reserved| range.start < reserved.end && reserved.start < range.end),
                     None => !range.is_empty(),
                 };
+
                 if overlap {
                     return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
                 }
@@ -1639,8 +1660,8 @@ impl<'o> Initialization<'o> {
 /// Set of initialized elements in the logical row-major order of an array. The default set is empty.
 #[derive(Clone, Default)]
 struct InitializedRanges {
-    /// Nonempty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive
-    /// pair is separated by at least one uninitialized element.
+    /// Nonempty ranges in increasing order. Overlapping and adjacent ranges are merged, so each consecutive pair is
+    /// separated by at least one uninitialized element.
     ranges: Vec<Range<usize>>,
 }
 
@@ -1690,6 +1711,7 @@ impl InitializedRanges {
         let mut first = self.ranges.iter().peekable();
         let mut second = other.ranges.iter().peekable();
         let mut intersection = Vec::new();
+
         while let (Some(&left), Some(&right)) = (first.peek(), second.peek()) {
             let start = left.start.max(right.start);
             let end = left.end.min(right.end);
@@ -1697,8 +1719,8 @@ impl InitializedRanges {
                 intersection.push(start..end);
             }
 
-            // The range that ends first cannot overlap any later range in the other set. Advance both
-            // iterators when the ranges end together.
+            // The range that ends first cannot overlap any later range in the other set. Advance both iterators when
+            // the ranges end together.
             if left.end <= right.end {
                 first.next();
             }
@@ -1722,8 +1744,8 @@ enum KnownBooleanMask {
 
 /// Reference accesses reserved by an asynchronous copy until a wait consumes its completion token.
 struct PendingCopy {
-    /// Each access records its root, the slice axes in root coordinates, and the declared access mode.
-    /// [`None`] for the axes reserves the entire root because the selection is unknown.
+    /// Each access records its root, the slice axes in root coordinates, and the declared access mode. [`None`] for the
+    /// axes reserves the entire root because the selection is unknown.
     accesses: Vec<(ReferenceRoot, Option<Vec<ArraySliceAxis>>, ReferenceAccessMode)>,
 
     /// Completion protocol of the producer, which is [`None`] for a portable async copy.
@@ -1747,8 +1769,8 @@ enum WindowQualification {
 }
 
 impl WindowQualification {
-    /// Chooses how to check the windows of `declaration` on the static `grid`. Only non-atomic mutations
-    /// require a proof that overlapping windows execute in order.
+    /// Chooses how to check the windows of `declaration` on the static `grid`. Only non-atomic mutations require a
+    /// proof that overlapping windows execute in order.
     fn new(grid: &Grid, declaration: &KernelParameter, non_atomic_mutable: bool) -> Self {
         let mapping = declaration.mapping();
         let mut used_axes = BTreeSet::new();
@@ -1843,8 +1865,8 @@ trait RegionRefKernelStructureExtension {
     type Extension: KernelExtension;
 
     /// Validates this region and its descendants before checking the launch, even if the grid is empty or needs
-    /// specialization. Returns the extension declarations shared by all initialization cases. Completion protocols
-    /// are checked with the actual aliases and masks of each attachment.
+    /// specialization. Returns the extension declarations shared by all initialization cases. Completion protocols are
+    /// checked with the actual aliases and masks of each attachment.
     fn validate_kernel_structure(
         self,
         references: &KernelReferenceSummary,
@@ -1866,8 +1888,8 @@ trait RegionRefKernelStructureExtension {
     /// # Errors
     ///
     /// Returns [`KernelInitializationError::InvalidCopyToken`] for a mistyped completion input and
-    /// [`KernelInitializationError::InvalidExtension`] for inconsistent declarations. Propagates errors from
-    /// validating the storage of an allocated reference.
+    /// [`KernelInitializationError::InvalidExtension`] for inconsistent declarations. Propagates errors from validating
+    /// the storage of an allocated reference.
     fn validate_extension_declarations(
         self,
         instruction_id: InstructionId,
@@ -1896,10 +1918,11 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         let mut extensions = BTreeMap::new();
         self.validate_kernel_instructions(&mut BTreeSet::from([self.id()]), &mut extensions)?;
 
-        // A shared region can receive two different roots at one call site and the same root twice at another.
-        // Starting at the entry also lets a statically false mask suppress a conflicting access in a nested region.
+        // A shared region can receive two different roots at one call site and the same root twice at another. Starting
+        // at the entry also lets a statically false mask suppress a conflicting access in a nested region.
         let mut initialized_ranges_by_root = BTreeMap::new();
         let mut addressing_by_root = BTreeMap::new();
+
         for (input_index, &input) in self.input_ids().iter().enumerate() {
             let r#type = self.atoms()[input.index()].r#type();
             if let ArrayIrType::Reference(reference) = r#type.as_ref() {
@@ -1959,8 +1982,8 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                 _ => {}
             }
 
-            // Check each attachment before the next instruction in the parent. A traversal over the entire
-            // closure leaves the order between regions unspecified and can report a later error first.
+            // Check each attachment before the next instruction in the parent. A traversal over the entire closure
+            // leaves the order between regions unspecified and can report a later error first.
             for &nested in instruction.regions() {
                 if visited.insert(nested) {
                     self.with_id(nested)?.validate_kernel_instructions(visited, extensions)?;
@@ -2155,8 +2178,8 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
 
         let index = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
-                // Resolve each branch input at the call site before comparing them. Two different branch
-                // positions can receive the same argument. The predicate occupies the first instruction input.
+                // Resolve each branch input at the call site before comparing them. Two different branch positions can
+                // receive the same argument. The predicate occupies the first instruction input.
                 let mut source = |branch_id| -> Result<_, ProgramError> {
                     let branch = self.with_id(branch_id)?;
                     let output = branch.output_ids()[output_index];
@@ -2171,9 +2194,10 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
                 if first == source(instruction.regions()[1])? { first } else { None }
             }
             KernelOperation::Portable(ArrayIrOperation::While(_)) => {
-                // A loop can run zero times. Its result forwards the initial argument only if every iteration
-                // returns the corresponding carry unchanged.
+                // A loop can run zero times. Its result forwards the initial argument only if every iteration returns
+                // the corresponding carry unchanged.
                 let body = self.with_id(instruction.regions()[1])?;
+
                 let output = body.output_ids()[output_index];
                 if body.forwarded_input_index(output, forwarded_inputs)? == Some(output_index) {
                     self.forwarded_input_index(instruction.inputs()[output_index], forwarded_inputs)?
@@ -2485,6 +2509,7 @@ mod tests {
         let coordinate = mapping.add_input(coordinate_type.clone().into());
         let size = DimensionValue::constant(block).unwrap();
         let constant = mapping.add_constant(TestValue::Dimension(size.clone()));
+
         let start = mapping
             .add_instruction(
                 DimensionMulOperation::new(&coordinate_type, size.r#type().as_ref()).unwrap(),
@@ -2493,6 +2518,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let mapping = BlockMapping::new(
             mapping.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
             vec![block],
@@ -2559,6 +2585,7 @@ mod tests {
                     .unwrap();
             }
         }
+
         let mapping = BlockMapping::new(
             mapping.build(vec![], vec![Placeholder; executions.len()], vec![]).unwrap(),
             vec![],
@@ -2591,6 +2618,7 @@ mod tests {
                     }
                     _ => panic!("unsupported repeated scalar fixture access"),
                 };
+
                 let arguments =
                     if *mode == ReferenceAccessMode::Read { vec![reference] } else { vec![reference, update] };
                 builder.add_instruction(operation, vec![], arguments, None).unwrap();
@@ -2650,8 +2678,8 @@ mod tests {
         })
     }
 
-    /// Starts a copy from an initialized local reference into the output. Passes the source, destination and
-    /// pending token to `finish` so each test can specify any intervening accesses and how the token is consumed.
+    /// Starts a copy from an initialized local reference into the output. Passes the source, destination and pending
+    /// token to `finish` so each test can specify any intervening accesses and how the token is consumed.
     fn copy_body<Extension: KernelExtension>(
         call: &KernelCallOperation,
         finish: impl FnOnce(&mut TestBuilder<Extension>, AtomId, AtomId, AtomId),
@@ -2705,6 +2733,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let coordinates =
                 coordinate_types.iter().map(|r#type| mapping.add_input(r#type.clone().into())).collect::<Vec<_>>();
+
             let start = if input {
                 let size = DimensionValue::constant(2).unwrap();
                 let size_id = mapping.add_constant(TestValue::Dimension(size.clone()));
@@ -2726,6 +2755,7 @@ mod tests {
             )
             .unwrap()
         });
+
         let [output, input] = mappings;
         let mut grid = vec![GridAxis::parallel(2)];
         grid.extend(axes.iter().map(|&(extent, execution)| GridAxis::new(Dimension::Static(extent), execution)));
@@ -2929,8 +2959,8 @@ mod tests {
         builder.build(vec![], vec![], vec![]).unwrap()
     }
 
-    /// Starts a portable copy and passes its pending token to `operation`. Only a non-consuming operation can
-    /// leave the token available for the ordinary wait.
+    /// Starts a portable copy and passes its pending token to `operation`. Only a non-consuming operation can leave the
+    /// token available for the ordinary wait.
     fn pending_token_body<Extension: KernelExtension>(
         call: &KernelCallOperation,
         operation: Extension,
@@ -2966,8 +2996,8 @@ mod tests {
         })
     }
 
-    /// Starts an asynchronous update that reads the same source twice. Runs `before_wait` on the source and
-    /// destination after committing, then waits, publishes the destination and releases it.
+    /// Starts an asynchronous update that reads the same source twice. Runs `before_wait` on the source and destination
+    /// after committing, then waits, publishes the destination and releases it.
     fn async_update_body(
         call: &KernelCallOperation,
         initialize_source: bool,
@@ -2982,6 +3012,7 @@ mod tests {
                 let value = builder.add_constant(contents(call));
                 builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![source, value], None).unwrap();
             }
+
             let update = KernelOperation::Extension(TestExtension::Update { strict: false });
             let token = builder.add_instruction(update, vec![], vec![source, source, destination], None).unwrap()[0];
             let commit = KernelOperation::Extension(TestExtension::Commit { strict: false });
@@ -3040,8 +3071,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Places a loop with a false condition around a complete write. Only a write in the condition can initialize
-    /// the output when the loop body executes zero times.
+    /// Places a loop with a false condition around a complete write. Only a write in the condition can initialize the
+    /// output when the loop body executes zero times.
     fn zero_iteration_loop(
         call: &KernelCallOperation,
         condition_writes: bool,
@@ -3057,6 +3088,7 @@ mod tests {
             }
             vec![builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()))]
         });
+
         let body = control_flow_region(&inputs, |builder, inputs| {
             let value = builder.add_constant(contents(call));
             builder
@@ -3072,8 +3104,8 @@ mod tests {
         })
     }
 
-    /// Initializes the two outputs on the first step of their respective axes before accumulating into both.
-    /// The caller chooses which coordinate guards each write so the same body can test a mismatched pair.
+    /// Initializes the two outputs on the first step of their respective axes before accumulating into both. The caller
+    /// chooses which coordinate guards each write so the same body can test a mismatched pair.
     fn two_axis_accumulation(call: &KernelCallOperation, axes: [usize; 2]) -> TestProgram {
         let [write, skip] = write_and_skip_regions(&call.parameters()[0]);
         build_body(call, |builder, inputs| {
@@ -3081,6 +3113,7 @@ mod tests {
             let zero = builder.add_constant(TestValue::Dimension(DimensionValue::constant(0).unwrap()));
             let write = builder.import_region(write.entry_region_ref());
             let skip = builder.import_region(skip.entry_region_ref());
+
             for (&output, axis) in outputs.iter().zip(axes) {
                 let predicate = builder
                     .add_instruction(
@@ -3094,6 +3127,7 @@ mod tests {
                     .add_instruction(ConditionOperation::new(), vec![write, skip], vec![predicate, output], None)
                     .unwrap();
             }
+
             let update = builder.add_constant(TestValue::Array(Array::vector(vec![1i32]).unwrap()));
             for &output in outputs {
                 builder
@@ -3119,8 +3153,8 @@ mod tests {
         })
     }
 
-    /// Checks the first-step predicate with the write on either branch. Exactly the branch selected at zero
-    /// must establish the initialization required by the accumulation.
+    /// Checks the first-step predicate with the write on either branch. Exactly the branch selected at zero must
+    /// establish the initialization required by the accumulation.
     fn check_first_step_predicate(
         call: &KernelCallOperation,
         expected: bool,
@@ -3149,8 +3183,8 @@ mod tests {
         }
     }
 
-    /// Guards the write in a loop condition with a predicate computed outside the loop. The loop body returns
-    /// the predicate through a chain of conditions or negates it, depending on `mutate`.
+    /// Guards the write in a loop condition with a predicate computed outside the loop. The loop body returns the
+    /// predicate through a chain of conditions or negates it, depending on `mutate`.
     fn loop_with_carried_predicate(call: &KernelCallOperation, mutate: bool) -> TestProgram {
         let boolean: ArrayIrType = ArrayType::scalar(DataType::Boolean).into();
         let inputs = [call.parameters()[0].body_type(), boolean.clone()];
@@ -3159,6 +3193,7 @@ mod tests {
             add_reference_condition(builder, inputs[1], inputs[0], [&write, &skip]);
             vec![inputs[1]]
         });
+
         let body = control_flow_region(&inputs, |builder, inputs| {
             let mut predicate = inputs[1];
             if mutate {
@@ -3166,8 +3201,8 @@ mod tests {
                     .add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![predicate], None)
                     .unwrap()[0];
             } else {
-                // Both branches forward the same value. A traversal that repeats the proof for each branch
-                // would visit the first predicate 2^64 times.
+                // Both branches forward the same value. A traversal that repeats the proof for each branch would visit
+                // the first predicate 2^64 times.
                 let identity = control_flow_region(&[boolean], |_, inputs| inputs.to_vec());
                 let branch = builder.import_region(identity.entry_region_ref());
                 for _ in 0..64 {
@@ -3181,6 +3216,7 @@ mod tests {
                         .unwrap()[0];
                 }
             }
+
             vec![inputs[0], predicate]
         });
         accumulation_body(call, |builder, output, coordinate| {
@@ -3208,6 +3244,7 @@ mod tests {
             builder.add_instruction(operation, vec![], inputs, None).unwrap();
         });
         let entry = body.entry_region_ref();
+
         assert_eq!(
             entry.validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::UnsupportedOperation {
@@ -3217,8 +3254,8 @@ mod tests {
         );
     }
 
-    /// Writes the output of a [`carried_call`] on the first step and passes both references to `build_untaken` on
-    /// later steps. A singleton last axis makes the second branch unreachable.
+    /// Writes the output of a [`carried_call`] on the first step and passes both references to `build_untaken` on later
+    /// steps. A singleton last axis makes the second branch unreachable.
     fn body_with_untaken_branch(
         call: &KernelCallOperation,
         build_untaken: impl FnOnce(&mut TestBuilder<TestExtension>, AtomId, AtomId),
@@ -3246,6 +3283,7 @@ mod tests {
                     None,
                 )
                 .unwrap()[0];
+
             let write = builder.import_program(write);
             let untaken = builder.import_program(untaken);
             builder
@@ -3301,10 +3339,13 @@ mod tests {
         // Wrapped errors render their sources unchanged.
         let memory = KernelMemoryError::UnmaskedWindowAccess { operation: REFERENCE_READ_OPERATION_NAME };
         assert_eq!(KernelInitializationError::Memory(memory.clone()).to_string(), memory.to_string());
+
         let call = KernelError::Grid(GridError::ProgramCountOverflow);
         assert_eq!(KernelInitializationError::Call(call.clone()).to_string(), call.to_string());
+
         let program = ProgramError::MalformedProgram("malformed kernel body".to_owned());
         assert_eq!(KernelInitializationError::Program(program.clone()).to_string(), program.to_string());
+
         let mapping = BlockMappingError::OutOfBounds { axis: 0, start: 2, limit: 4, extent: 3 };
         assert_eq!(KernelInitializationError::Mapping(mapping.clone()).to_string(), mapping.to_string());
 
@@ -3312,6 +3353,7 @@ mod tests {
         let incomplete_output = KernelInitializationError::IncompleteOutput { parameter: 0 };
         assert_eq!(invalid_token, invalid_token.clone());
         assert_ne!(invalid_token, incomplete_output);
+
         let lookup = HashMap::from([(invalid_token.clone(), "token"), (incomplete_output.clone(), "output")]);
         assert_eq!(lookup.get(&invalid_token), Some(&"token"));
         assert_eq!(lookup.get(&incomplete_output), Some(&"output"));
@@ -3407,6 +3449,7 @@ mod tests {
         assert!(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" }.is_deferrable());
         assert!(KernelInitializationError::QualificationLimit { programs: 4, maximum: 3 }.is_deferrable());
         assert!(!KernelInitializationError::IncompleteBody { parameter: 0 }.is_deferrable());
+
         let unsupported = KernelInitializationError::UnsupportedOperation {
             operation: SCAN_OPERATION_NAME,
             instruction: InstructionId::new(RegionId::new(0), 0),
@@ -3443,6 +3486,7 @@ mod tests {
                 )
                 .unwrap();
         });
+
         let region = valid_body.entry_region_ref();
         let summary = region.validate_kernel_initialization(&call, 0).unwrap();
         assert_eq!(summary, call.validate_body(region).unwrap());
@@ -3465,6 +3509,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], zero], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         region.validate_kernel_initialization(&call, 0).unwrap();
 
@@ -3499,6 +3544,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
         let dynamic =
             KernelCallOperation::from_windows(Grid::new(vec![GridAxis::parallel(tiles)]).unwrap(), parameters, vec![])
@@ -3511,6 +3557,7 @@ mod tests {
                     .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], zeros], None)
                     .unwrap();
             });
+
             assert_eq!(
                 disallowed.entry_region_ref().validate_kernel_initialization(&call, 64),
                 Err(KernelInitializationError::Call(KernelError::Validation(
@@ -3523,6 +3570,7 @@ mod tests {
                     },
                 ))),
             );
+
             let looping = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let types = [ArrayType::scalar(DataType::I32).into()];
                 let condition = control_flow_region(&types, |builder, _| {
@@ -3531,24 +3579,28 @@ mod tests {
                 let step = control_flow_region(&types, |_, inputs| inputs.to_vec());
                 let regions = vec![builder.import_program(condition), builder.import_program(step)];
                 let zero = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
+
                 let operation = ArrayIrOperation::While(WhileOperation::new());
                 let value = builder.add_instruction(operation, regions, vec![zero], None).unwrap()[0];
                 builder
                     .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], value], None)
                     .unwrap();
             });
+
             assert_eq!(
                 looping.entry_region_ref().validate_kernel_initialization(&call, 64),
                 Err(KernelInitializationError::UnboundedLoop {
                     instruction: InstructionId::new(looping.entry_region_ref().id(), 0),
                 }),
             );
+
             let direct = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let zero = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
                 builder
                     .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], zero], None)
                     .unwrap();
             });
+
             assert_eq!(
                 direct.entry_region_ref().validate_kernel_initialization(&call, 64),
                 Err(KernelInitializationError::UnsupportedLaunch { boundary }),
@@ -3566,6 +3618,7 @@ mod tests {
             let value = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
             builder.add_instruction(write, vec![], vec![inputs[0], value], None).unwrap();
         });
+
         let error = KernelInitializationError::IncompleteBody { parameter: 0 };
         assert_eq!(missing.entry_region_ref().validate_kernel_initialization(&call, 64), Err(error.clone()));
         assert_eq!(partial.entry_region_ref().validate_kernel_initialization(&call, 64), Err(error));
@@ -3617,6 +3670,7 @@ mod tests {
                         )
                         .unwrap();
                 }
+
                 let reads = matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_)));
                 let arguments = if reads { vec![reference] } else { vec![reference, value] };
                 let swap = matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)));
@@ -3628,6 +3682,7 @@ mod tests {
                         .unwrap();
                 }
             });
+
             let region = body.entry_region_ref().id();
             assert_eq!(
                 body.entry_region_ref().validate_kernel_initialization(&call, 64),
@@ -3667,6 +3722,7 @@ mod tests {
             let store = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap();
             builder.add_instruction(store, vec![], vec![inputs[0], start, tile], None).unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -3705,6 +3761,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
+
         let region = whole.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -3763,6 +3820,7 @@ mod tests {
                 root: ReferenceRoot::Allocation { instruction: InstructionId::new(region.id(), 0), output_index: 0 },
             }),
         );
+
         let written = masked_slice_body(&call, 1);
         written.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
@@ -3784,6 +3842,7 @@ mod tests {
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
                     .unwrap();
             });
+
             assert_eq!(store.entry_region_ref().validate_kernel_initialization(&call, 0).map(drop), expected);
 
             let swap = build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -3793,6 +3852,7 @@ mod tests {
                     .add_instruction(MaskedSwapOperation::new(), vec![], vec![inputs[0], value, mask, value], None)
                     .unwrap();
             });
+
             assert_eq!(swap.entry_region_ref().validate_kernel_initialization(&call, 0).map(drop), expected);
         }
     }
@@ -3817,6 +3877,7 @@ mod tests {
         first.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let both = swap(vec![true, true]);
         let region = both.entry_region_ref();
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::UninitializedRead {
@@ -3847,6 +3908,7 @@ mod tests {
         first.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let both = update(vec![true, true]);
         let region = both.entry_region_ref();
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::UninitializedRead {
@@ -3872,6 +3934,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], update], None)
                 .unwrap();
         });
+
         let region = partial.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 0),
@@ -3909,6 +3972,7 @@ mod tests {
                     if with_read {
                         builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None).unwrap();
                     }
+
                     let update = builder.add_constant(TestValue::Array(Array::scalar(1i32).unwrap()));
                     let mask = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
                     builder
@@ -3948,6 +4012,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let mask = runtime_mask(builder, inputs[1], 2);
             let update = builder.add_constant(TestValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
@@ -3978,6 +4043,7 @@ mod tests {
                 .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![inputs[0], update], None)
                 .unwrap();
         });
+
         assert_eq!(
             unmasked.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -3989,15 +4055,18 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_constant_masks() {
         let call = call(2, 2, 1);
+
         // Keep the constant as an instruction so the analysis must resolve its producer.
         let partial = store_with_mask(&call, |builder| {
             let mask = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![true, false]).unwrap()));
             builder.add_instruction(mask, vec![], vec![], None).unwrap()[0]
         });
+
         assert_eq!(
             partial.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let full = store_with_mask(&call, |builder| {
             let mask = ArrayOperation::Constant(ConstantOperation::new(Array::vector(vec![true, true]).unwrap()));
             builder.add_instruction(mask, vec![], vec![], None).unwrap()[0]
@@ -4035,6 +4104,7 @@ mod tests {
             zero_store.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let zero_load = load_with_mask(&call, zero);
         zero_load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let one_store = store_with_mask(&call, one);
@@ -4051,10 +4121,12 @@ mod tests {
             builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0]
         };
         let store = store_with_mask(&call, negated_one);
+
         assert_eq!(
             store.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let load = load_with_mask(&call, negated_one);
         load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
@@ -4063,6 +4135,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_broadcast_masks() {
         let call = call(2, 2, 1);
         let mask_type = ArrayType::new_static(DataType::Boolean, [2]);
+
         // The broadcast source can itself be a uniform mask or an explicit scalar constant.
         let full = store_with_mask(&call, |builder| {
             let one = OneOperation::new(ArrayType::scalar(DataType::Boolean));
@@ -4076,6 +4149,7 @@ mod tests {
             empty.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let load = load_with_mask(&call, |builder| broadcast_mask(builder, false, mask_type.clone()));
         load.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let negated = store_with_mask(&call, |builder| {
@@ -4090,6 +4164,7 @@ mod tests {
             let broadcast = ArrayOperation::Broadcast(BroadcastOperation::new(mask_type, vec![0]));
             builder.add_instruction(broadcast, vec![], vec![vector], None).unwrap()[0]
         });
+
         assert_eq!(
             vector.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4115,6 +4190,7 @@ mod tests {
                 ],
             )
             .unwrap();
+
             let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let value =
                     builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -4137,6 +4213,7 @@ mod tests {
                 .unwrap();
             vec![]
         });
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let zeros = ZeroOperation::new(ArrayType::new_static(DataType::Boolean, [2]));
             let zeros = builder.add_instruction(zeros, vec![], vec![], None).unwrap()[0];
@@ -4169,6 +4246,7 @@ mod tests {
                 .unwrap();
             vec![builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()))]
         });
+
         let masked_loop = |change_mask: bool, load_scratch: bool| {
             let body = control_flow_region(&types, |builder, inputs| {
                 let (output, mask, value) = (inputs[0], inputs[1], inputs[2]);
@@ -4184,6 +4262,7 @@ mod tests {
                         .add_instruction(MaskedLoadOperation::new(), vec![], vec![scratch, complement, value], None)
                         .unwrap();
                 }
+
                 let next = if change_mask { complement } else { mask };
                 vec![output, next, value]
             });
@@ -4208,6 +4287,7 @@ mod tests {
             changing.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let load = masked_loop(true, true);
         let entry = load.entry_region_ref();
         let region = entry.instructions()[2].regions()[1];
@@ -4230,6 +4310,7 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4239,6 +4320,7 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_unknown_mask_requires_full_read_initialization() {
         let call = call(4, 2, 2);
+
         // A runtime mask can select either element, so the initial store must cover both.
         let masked_body = |initialized: Vec<bool>| {
             build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -4258,6 +4340,7 @@ mod tests {
                     .unwrap();
             })
         };
+
         let partial = masked_body(vec![true, false]);
         let region = partial.entry_region_ref().id();
         assert_eq!(
@@ -4267,6 +4350,7 @@ mod tests {
                 root: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 0), output_index: 0 },
             }),
         );
+
         let complete = masked_body(vec![true, true]);
         complete.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
@@ -4301,6 +4385,7 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![output, value, mask], None)
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4325,6 +4410,7 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![second, value, mask], None)
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4350,6 +4436,7 @@ mod tests {
                 )
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4362,6 +4449,7 @@ mod tests {
         let call = masked_call(3, 4, 1, KernelParameterAccess::WriteOnly);
         let first_slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] }];
         let second_slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(2, 2, 1)] }];
+
         let view_body = |second_mask_slice: Vec<ArrayReferenceTransform>| {
             build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let output = inputs[0];
@@ -4382,6 +4470,7 @@ mod tests {
                         None,
                     )
                     .unwrap()[0];
+
                 builder
                     .add_instruction(
                         MaskedStoreOperation::new().with_transforms(first_slice.clone()),
@@ -4400,6 +4489,7 @@ mod tests {
                     .unwrap();
             })
         };
+
         let matching = view_body(second_slice.clone());
         matching.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let mismatched = view_body(first_slice.clone());
@@ -4431,6 +4521,7 @@ mod tests {
         dead.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let live = swap(true);
         let region = live.entry_region_ref().id();
+
         assert_eq!(
             live.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::UninitializedRead {
@@ -4451,6 +4542,7 @@ mod tests {
                     .add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None)
                     .unwrap()[0];
                 let masks = if complement_first { [complement, mask] } else { [mask, complement] };
+
                 for mask in masks {
                     builder
                         .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
@@ -4476,6 +4568,7 @@ mod tests {
                 let complement = builder
                     .add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None)
                     .unwrap()[0];
+
                 for (swap, mask) in [(first_swap, mask), (second_swap, complement)] {
                     if swap {
                         builder
@@ -4504,6 +4597,7 @@ mod tests {
                     .unwrap();
             }
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4528,6 +4622,7 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, complement], None)
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4542,6 +4637,7 @@ mod tests {
             let mask = runtime_mask(builder, inputs[1], 2);
             let complement =
                 builder.add_instruction(ArrayOperation::Not(NotOperation::new()), vec![], vec![mask], None).unwrap()[0];
+
             // Cover the first half independently. A mistaken pairing would then credit the entire second half.
             let first = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] };
             let initialize = ReferenceWriteOperation::new().with_transforms(vec![first]);
@@ -4552,6 +4648,7 @@ mod tests {
                 builder.add_instruction(store, vec![], vec![inputs[0], value, mask], None).unwrap();
             }
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4571,6 +4668,7 @@ mod tests {
                 .unwrap();
             vec![]
         });
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let output = inputs[0];
             let value = builder.add_constant(contents(&call));
@@ -4589,6 +4687,7 @@ mod tests {
                 )
                 .unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4607,6 +4706,7 @@ mod tests {
                 .unwrap();
             vec![]
         });
+
         let swap = control_flow_region(&types, |builder, inputs| {
             let (output, mask, value) = (inputs[0], inputs[1], inputs[2]);
             builder
@@ -4614,6 +4714,7 @@ mod tests {
                 .unwrap();
             vec![]
         });
+
         let forwarded = |mask_parameter: usize| {
             build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let mask = builder
@@ -4629,6 +4730,7 @@ mod tests {
                         None,
                     )
                     .unwrap()[0];
+
                 let first = builder.import_region(store.entry_region_ref());
                 let second = builder.import_region(swap.entry_region_ref());
                 builder
@@ -4667,6 +4769,7 @@ mod tests {
             }
             vec![]
         });
+
         let swaps = control_flow_region(&types, |builder, inputs| {
             let (output, value) = (inputs[0], inputs[3]);
             for &mask in inputs[1..3].iter().rev() {
@@ -4712,6 +4815,7 @@ mod tests {
                 .unwrap();
             vec![builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()))]
         });
+
         let masked_loop = |change_mask: bool| {
             let body = control_flow_region(&types, |builder, inputs| {
                 let mut outputs = inputs.to_vec();
@@ -4752,6 +4856,7 @@ mod tests {
             }
             vec![builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()))]
         });
+
         let masked_loop = |change_complement: bool| {
             let body = control_flow_region(&types, |builder, inputs| {
                 let (mask, complement, value) = (inputs[1], inputs[2], inputs[3]);
@@ -4764,6 +4869,7 @@ mod tests {
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![scratch, value, complement], None)
                     .unwrap();
                 builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![scratch], None).unwrap();
+
                 let mut outputs = inputs.to_vec();
                 if change_complement {
                     outputs[2] = builder
@@ -4788,6 +4894,7 @@ mod tests {
         let changing = masked_loop(true);
         let entry = changing.entry_region_ref();
         let region = entry.instructions()[3].regions()[1];
+
         assert_eq!(
             entry.validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::UninitializedRead {
@@ -4815,12 +4922,14 @@ mod tests {
                         }]);
                     builder.add_instruction(operation, vec![], vec![reference, value], None).unwrap();
                 }
+
                 let operation = ReferenceWriteOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
                     axis: 0,
                     index: ArrayReferenceTransformIndex::Dynamic,
                 }]);
                 builder.add_instruction(operation, vec![], vec![reference, value, index], None).unwrap();
             });
+
             assert_eq!(
                 body.entry_region_ref().validate_kernel_initialization(&call, 64),
                 Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -4844,6 +4953,7 @@ mod tests {
             let allocation = ScratchOperation::new(call.parameters()[0].referent_type().clone(), 4).unwrap();
             let scratch = builder.add_instruction(allocation, vec![], vec![], None).unwrap()[0];
             builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![scratch, value], None).unwrap();
+
             for reference in [input, scratch] {
                 builder
                     .add_instruction(
@@ -4854,6 +4964,7 @@ mod tests {
                     )
                     .unwrap();
             }
+
             builder
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
@@ -4878,6 +4989,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -4918,6 +5030,7 @@ mod tests {
                 .unwrap();
         });
         let region = body.entry_region_ref();
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::PendingCopyAccess {
@@ -4946,6 +5059,7 @@ mod tests {
             builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
         });
         let region = body.entry_region_ref();
+
         // The reservation takes precedence over the destination's missing coverage.
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -4968,6 +5082,7 @@ mod tests {
                     .unwrap();
                 builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
             });
+
             let region = body.entry_region_ref();
             assert_eq!(
                 region.validate_kernel_initialization(&call, 64),
@@ -5001,6 +5116,7 @@ mod tests {
                     None,
                 )
                 .unwrap()[0];
+
             let update = builder.add_constant(TestValue::Array(Array::vector(vec![7i32, 8]).unwrap()));
             builder
                 .add_instruction(
@@ -5038,6 +5154,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], contents], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -5065,6 +5182,7 @@ mod tests {
                         None,
                     )
                     .unwrap()[0];
+
                 let first_slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] }];
                 let token = builder
                     .add_instruction(
@@ -5090,6 +5208,7 @@ mod tests {
         };
         partial_copy(0).entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         let uncopied = partial_copy(1);
+
         let region = uncopied.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -5127,6 +5246,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], contents], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
@@ -5136,8 +5256,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_async_copy_rejects_possible_overlap() {
-        // A dynamic index reserves the whole root even when its input happens to be a constant. Neither
-        // a static nor a dynamic destination index can prove that the copy leaves its source untouched.
+        // A dynamic index reserves the whole root even when its input happens to be a constant. Neither a static nor a
+        // dynamic destination index can prove that the copy leaves its source untouched.
         let call = call(2, 2, 1);
         for destination in [ArrayReferenceTransformIndex::Static(1), ArrayReferenceTransformIndex::Dynamic] {
             let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -5163,6 +5283,7 @@ mod tests {
                     .unwrap();
             });
             let region = body.entry_region_ref();
+
             assert_eq!(
                 region.validate_kernel_initialization(&call, 64),
                 Err(KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region.id(), 1) }),
@@ -5177,6 +5298,7 @@ mod tests {
             builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![token], None).unwrap();
         });
         let region = body.entry_region_ref();
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::InvalidCopyTokenAccess {
@@ -5200,6 +5322,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         let value = ValueId::new(region.id(), region.instructions()[0].outputs()[0]);
         assert_eq!(
@@ -5237,6 +5360,7 @@ mod tests {
                 add_reference_condition(builder, predicate, reference, [branch, &skip]);
                 builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
             });
+
             let region = body.entry_region_ref();
             assert_eq!(
                 region.validate_kernel_initialization(&call, 64),
@@ -5247,8 +5371,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_async_copy_across_independent_regions() {
-        // A branch can copy into independent storage while the outer copy is pending, but the branch must wait
-        // for its own copy before returning.
+        // A branch can copy into independent storage while the outer copy is pending, but the branch must wait for its
+        // own copy before returning.
         let call = call(2, 2, 1);
         let branch_body = |nested_wait: bool| {
             let branch = control_flow_region(&[call.parameters()[0].body_type()], |builder, inputs| {
@@ -5274,11 +5398,13 @@ mod tests {
                 builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
             })
         };
+
         let waited = branch_body(true);
         waited.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
         let unwaited = branch_body(false);
         let region = unwaited.entry_region_ref();
         let branch = region.instructions()[3].regions()[0];
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::UnwaitedCopy {
@@ -5325,12 +5451,13 @@ mod tests {
         let inactive = body(&launch, false);
         inactive.entry_region_ref().validate_kernel_initialization(&launch, 1).unwrap();
 
-        // An empty launch checks only the copy protocol. Reusing the first attachment's result for the second
-        // would hide the conflicting store when no coverage analysis runs.
+        // An empty launch checks only the copy protocol. Reusing the first attachment's result for the second would
+        // hide the conflicting store when no coverage analysis runs.
         for call in [launch, call(0, 2, 0)] {
             let active = body(&call, true);
             let region = active.entry_region_ref();
             let branch = region.instructions()[1].regions()[0];
+
             assert_eq!(
                 region.validate_kernel_initialization(&call, 1),
                 Err(KernelInitializationError::PendingCopyAccess {
@@ -5365,6 +5492,7 @@ mod tests {
                 .add_instruction(ConditionOperation::new(), vec![branch, branch], vec![predicate, first, first], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         let branch = region.instructions()[3].regions()[0];
         assert_eq!(
@@ -5386,6 +5514,7 @@ mod tests {
                         .add_instruction(ReferenceWriteOperation::new(), vec![], vec![scratch, value], None)
                         .unwrap();
                 }
+
                 let value =
                     builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap()[0];
                 builder
@@ -5407,12 +5536,14 @@ mod tests {
                     let allocation = ScratchOperation::new(call.parameters()[0].referent_type().clone(), 4).unwrap();
                     builder.add_instruction(allocation, vec![], vec![], None).unwrap()[0]
                 };
+
                 let value =
                     builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap()[0];
                 builder
                     .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                     .unwrap();
             });
+
             let region = body.entry_region_ref();
             assert_eq!(
                 region.validate_kernel_initialization(&call, 64),
@@ -5452,6 +5583,7 @@ mod tests {
             let operation = KernelOperation::Extension(DeclarationExtension::WithNestedRegion);
             builder.add_instruction(operation, vec![region], vec![], None).unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::InvalidExtension {
@@ -5579,6 +5711,7 @@ mod tests {
                 }),
             );
         }
+
         for referent in [ArrayType::scalar(DataType::I32), ArrayType::new_static(DataType::Token, [1])] {
             let body = extension_body(DeclarationExtension::AsynchronousOutput(referent), None);
             assert_eq!(
@@ -5650,6 +5783,7 @@ mod tests {
         let call = call(2, 2, 1);
         let pending = pending_token_body(&call, DeclarationExtension::SynchronousNonAccess);
         let region = pending.entry_region_ref().id();
+
         assert_eq!(
             pending.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::InvalidCopyTokenAccess {
@@ -5678,6 +5812,7 @@ mod tests {
             let body = extension_body(completion, Some(token));
             let region = body.entry_region_ref();
             let value = ValueId::new(region.id(), region.instructions()[0].outputs()[0]);
+
             assert_eq!(
                 region.validate_kernel_initialization(&call, 1),
                 Err(KernelInitializationError::InvalidCopyToken { value }),
@@ -5709,6 +5844,7 @@ mod tests {
             let wait = KernelOperation::Extension(TestExtension::Wait { strict: false });
             builder.add_instruction(wait, vec![], vec![token], None).unwrap();
         });
+
         let region = body.entry_region_ref();
         assert_eq!(
             region.validate_kernel_initialization(&call, 1),
@@ -5781,6 +5917,7 @@ mod tests {
         let call = KernelCallOperation::new(grid, vec![]).unwrap();
         let inner = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let mut body = extension_body(CountingExtension, None);
+
         for level in 1..=8 {
             let signature = if level == 8 { &call } else { &inner };
             body = build_body(signature, |builder, _| {
@@ -5793,6 +5930,7 @@ mod tests {
         }
         COUNTED_SEMANTICS.with(|count| count.set(0));
         body.entry_region_ref().validate_kernel_initialization(&call, 1).unwrap();
+
         assert_eq!(COUNTED_SEMANTICS.with(Cell::get), 1);
     }
 
@@ -5809,6 +5947,7 @@ mod tests {
                     let operation = KernelOperation::Extension(completion);
                     builder.add_instruction(operation, vec![], vec![reference], None).unwrap();
                 });
+
                 let region = body.entry_region_ref();
                 let value = ValueId::new(region.id(), region.instructions()[0].outputs()[0]);
                 assert_eq!(
@@ -5825,11 +5964,13 @@ mod tests {
         let parameter =
             KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+
         for source_first in [false, true] {
             let body = build_body(&call, |builder, inputs| {
                 add_copy_into(builder, source_first, (inputs[0], None), (inputs[0], None));
             });
             let region = body.entry_region_ref().id();
+
             assert_eq!(
                 body.entry_region_ref().validate_kernel_initialization(&call, 1),
                 Err(KernelInitializationError::UninitializedRead {
@@ -5877,12 +6018,13 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_completion_protocols() {
-        // Every token follows the protocol of its producer. The portable protocol admits no commits, the relaxed
-        // test protocol admits any number, and the strict test protocol requires exactly one commit before the wait.
+        // Every token follows the protocol of its producer. The portable protocol admits no commits, the relaxed test
+        // protocol admits any number, and the strict test protocol requires exactly one commit before the wait.
         let call = call(2, 2, 1);
         let wait = KernelOperation::<TestExtension>::Wait(WaitOperation);
         let commit = |strict| KernelOperation::Extension(TestExtension::Commit { strict });
         let extension_wait = |strict| KernelOperation::Extension(TestExtension::Wait { strict });
+
         // Each row gives the producer, the completion sequence and the first incompatible instruction, if any.
         let portable = None;
         let relaxed = Some(false);
@@ -5904,6 +6046,7 @@ mod tests {
             (strict, vec![commit(false), extension_wait(false)], Some(2)),
             (strict, vec![commit(true), extension_wait(false)], Some(3)),
         ];
+
         for (producer, completions, incompatible_at) in cases {
             let body = build_body(&call, |builder, inputs| {
                 let output = inputs[0];
@@ -5922,6 +6065,7 @@ mod tests {
                 }
             });
             let region = body.entry_region_ref().id();
+
             let expected = match incompatible_at {
                 None => Ok(()),
                 Some(index) => Err(KernelInitializationError::IncompatibleCompletion {
@@ -5959,6 +6103,7 @@ mod tests {
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![destination], None).unwrap();
         });
         let region = read.entry_region_ref().id();
+
         assert_eq!(
             read.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::PendingCopyAccess {
@@ -5972,6 +6117,7 @@ mod tests {
                 .add_instruction(KernelOperation::Extension(TestExtension::Release), vec![], vec![source], None)
                 .unwrap();
         });
+
         let region = release.entry_region_ref().id();
         assert_eq!(
             release.entry_region_ref().validate_kernel_initialization(&call, 1),
@@ -6000,6 +6146,7 @@ mod tests {
                 let wait = KernelOperation::Extension(TestExtension::Wait { strict: false });
                 builder.add_instruction(wait, vec![], vec![token], None).unwrap();
             });
+
             let region = body.entry_region_ref().id();
             assert_eq!(
                 body.entry_region_ref().validate_kernel_initialization(&call, 1),
@@ -6012,6 +6159,7 @@ mod tests {
     fn test_region_ref_validate_kernel_initialization_intersects_condition_branches() {
         let call = call(2, 2, 1);
         let [write, skip] = write_and_skip_regions(&call.parameters()[0]);
+
         // The analysis specializes coordinate comparisons only. A literal predicate still joins both branches.
         let incomplete = Err(KernelInitializationError::IncompleteBody { parameter: 0 });
         for (branches, expected) in
@@ -6056,6 +6204,7 @@ mod tests {
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
                     .unwrap();
             });
+
             let expected =
                 if covered { Ok(()) } else { Err(KernelInitializationError::IncompleteBody { parameter: 0 }) };
             assert_eq!(body.entry_region_ref().validate_kernel_initialization(&call, 64).map(drop), expected);
@@ -6072,6 +6221,7 @@ mod tests {
             builder.add_instruction(write, vec![], inputs.to_vec(), None).unwrap();
             vec![]
         });
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let value = builder.add_constant(TestValue::Array(Array::vector(vec![3i32, 7]).unwrap()));
             let first_half = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] };
@@ -6140,6 +6290,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
+
         let entry = body.entry_region_ref();
         let condition = entry.instructions()[0].regions()[0];
         assert_eq!(
@@ -6159,6 +6310,7 @@ mod tests {
             body_writes.entry_region_ref().validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+
         let condition_writes = zero_iteration_loop(&call, true, Some(1));
         condition_writes.entry_region_ref().validate_kernel_initialization(&call, 64).unwrap();
     }
@@ -6190,6 +6342,7 @@ mod tests {
             builder.add_instruction(write, vec![], vec![inputs[0], update], None).unwrap();
             inputs.to_vec()
         });
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let scratch = ScratchOperation::new(call.parameters()[0].referent_type().clone(), 4).unwrap();
             let scratch = builder.add_instruction(scratch, vec![], vec![], None).unwrap()[0];
@@ -6202,6 +6355,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], update], None)
                 .unwrap();
         });
+
         let region = body.entry_region_ref();
         let loop_body = region.instructions()[1].regions()[1];
         assert_eq!(
@@ -6225,6 +6379,7 @@ mod tests {
                 .unwrap()[0];
             add_reference_condition(builder, predicate, inputs[0], [&write, &skip]);
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
@@ -6250,8 +6405,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_combines_carry_axes() {
-        // The first output follows the second axis and the second output follows the first. Each therefore needs
-        // its own first-step guard, and the two independent guards produce four combinations of first and later steps.
+        // The first output follows the second axis and the second output follows the first. Each therefore needs its
+        // own first-step guard, and the two independent guards produce four combinations of first and later steps.
         let grid = Grid::new(vec![GridAxis::sequential(2); 2]).unwrap();
         let parameters = [1, 0].map(|axis| {
             (
@@ -6264,6 +6419,7 @@ mod tests {
                 },
             )
         });
+
         let call = KernelCallOperation::from_windows(grid, parameters.to_vec(), vec![]).unwrap();
         let carry_axes = two_axis_accumulation(&call, [0, 1]);
         carry_axes.entry_region_ref().validate_kernel_initialization(&call, 4).unwrap();
@@ -6296,6 +6452,7 @@ mod tests {
                 starts: vec![MappingExpression::GridCoordinate(0)],
             },
         );
+
         let call = KernelCallOperation::from_windows(grid, vec![parameter; 2], vec![]).unwrap();
         let body = two_axis_accumulation(&call, [1, 1]);
         body.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
@@ -6310,6 +6467,7 @@ mod tests {
         let call = carried_call(&[(3, GridExecution::Sequential)]);
         let late = carried_body(&call, 1, false);
         let partial = carried_body(&call, 0, true);
+
         for body in [late, partial] {
             let region = body.entry_region_ref();
             assert_eq!(
@@ -6332,6 +6490,7 @@ mod tests {
             let call = carried_call(&axes);
             let body = carried_body(&call, 0, false);
             let region = body.entry_region_ref().id();
+
             assert_eq!(
                 body.entry_region_ref().validate_kernel_initialization(&call, 0),
                 Err(KernelInitializationError::UninitializedRead {
@@ -6345,8 +6504,9 @@ mod tests {
     #[test]
     fn test_region_ref_validate_kernel_initialization_first_step_comparisons() {
         let call = carried_call(&[(3, GridExecution::Sequential)]);
-        // At the first step the coordinate is zero. The three columns give the expected results for equal,
-        // increasing, and decreasing input pairs, respectively.
+
+        // At the first step the coordinate is zero. The three columns give the expected results for equal, increasing,
+        // and decreasing input pairs, respectively.
         for (direction, equal, less, greater) in [
             (ComparisonDirection::Equal, true, false, false),
             (ComparisonDirection::NotEqual, false, true, true),
@@ -6410,6 +6570,7 @@ mod tests {
             add_reference_condition(builder, predicate, inputs[0], [&write, &skip]);
             vec![]
         });
+
         let body = accumulation_body(&call, |builder, output, coordinate| {
             let zero = builder.add_instruction(ConstantOperation::new(zero), vec![], vec![], None).unwrap()[0];
             let predicate = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
@@ -6437,14 +6598,15 @@ mod tests {
             zero.r#type().into_owned().into(),
         ];
 
-        // Both regions need the invariant inputs. The condition initializes the output used after the loop,
-        // and the body separately initializes scratch storage before reading it.
+        // Both regions need the invariant inputs. The condition initializes the output used after the loop, and the
+        // body separately initializes scratch storage before reading it.
         let condition = control_flow_region(&types, |builder, inputs| {
             let equal = CompareOperation::new(ComparisonDirection::Equal);
             let predicate = builder.add_instruction(equal, vec![], vec![inputs[1], inputs[2]], None).unwrap()[0];
             add_reference_condition(builder, predicate, inputs[0], [&write, &skip]);
             vec![builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()))]
         });
+
         let loop_body = control_flow_region(&types, |builder, inputs| {
             let scratch = ScratchOperation::new(call.parameters()[0].referent_type().clone(), 4).unwrap();
             let scratch = builder.add_instruction(scratch, vec![], vec![], None).unwrap()[0];
@@ -6454,6 +6616,7 @@ mod tests {
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![scratch], None).unwrap();
             inputs.to_vec()
         });
+
         let body = accumulation_body(&call, |builder, output, coordinate| {
             let zero = builder.add_instruction(ConstantOperation::new(zero), vec![], vec![], None).unwrap()[0];
             let condition = builder.import_region(condition.entry_region_ref());
@@ -6492,8 +6655,8 @@ mod tests {
             vec![]
         });
 
-        // Updating the step to one preserves its symbolic type. The initial zero coordinate therefore cannot
-        // rule out the read guarded by `step == 1` on the next iteration.
+        // Updating the step to one preserves its symbolic type. The initial zero coordinate therefore cannot rule out
+        // the read guarded by `step == 1` on the next iteration.
         let bounds = call.coordinate_types().last().unwrap().bounds();
         let step_type = DimensionType::from(DimensionVariable::new("step", bounds));
         let types = [call.parameters()[0].body_type(), step_type.clone().into()];
@@ -6507,6 +6670,7 @@ mod tests {
             let compare = CompareOperation::new(ComparisonDirection::LessThan);
             builder.add_instruction(compare, vec![], vec![inputs[1], two], None).unwrap().to_vec()
         });
+
         let loop_body = control_flow_region(&types, |builder, inputs| {
             let one = builder.add_constant(TestValue::Dimension(DimensionValue::constant(1).unwrap()));
             let equal = CompareOperation::new(ComparisonDirection::Equal);
@@ -6524,6 +6688,7 @@ mod tests {
                 .unwrap()[0];
             vec![inputs[0], next]
         });
+
         let body = accumulation_body(&call, |builder, output, coordinate| {
             let condition = builder.import_region(condition.entry_region_ref());
             let loop_body = builder.import_region(loop_body.entry_region_ref());
@@ -6541,6 +6706,7 @@ mod tests {
         let region = body.entry_region_ref();
         let loop_body = region.with_id(region.instructions()[0].regions()[1]).unwrap();
         let read = loop_body.instructions()[1].regions()[0];
+
         assert_eq!(
             region.validate_kernel_initialization(&call, 2),
             Err(KernelInitializationError::UninitializedRead {
@@ -6558,6 +6724,7 @@ mod tests {
         early.entry_region_ref().validate_kernel_initialization(&non_empty, 2).unwrap();
         let late = carried_body(&non_empty, 1, false);
         let region = late.entry_region_ref().id();
+
         assert_eq!(
             late.entry_region_ref().validate_kernel_initialization(&non_empty, 2),
             Err(KernelInitializationError::UninitializedRead {
@@ -6589,6 +6756,7 @@ mod tests {
         let active = call(0, 0, 1);
         let body = freeze_scratch(&active);
         let region = body.entry_region_ref().id();
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&active, 64),
             Err(KernelInitializationError::UninitializedRead {
@@ -6625,6 +6793,7 @@ mod tests {
             CollectiveOptions::default(),
             ParallelAllGatherOutputVariance::Invariant,
         );
+
         assert_unsupported_operation(
             ArrayIrOperation::Array(ArrayOperation::ParallelAllGather(all_gather.clone())),
             vec![scalar.clone()],
@@ -6669,6 +6838,7 @@ mod tests {
         let scalar_type = ArrayType::scalar(DataType::I32);
         let member_rules =
             CustomRuleRegistration::new(CustomRuleDefinition::<Array, ArrayOperation<Array>>::new("member"));
+
         assert_unsupported_operation(
             ArrayIrOperation::Array(ArrayOperation::CompositeTranspose(CompositeTransposeOperation::new(
                 member_rules.reference(),
@@ -6703,6 +6873,7 @@ mod tests {
             builder.add_instruction(KernelOperation::Call(call.clone()), vec![region], vec![], None).unwrap();
         });
         let entry = outer.entry_region_ref();
+
         assert_eq!(
             entry.validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::UnsupportedOperation {
@@ -6717,8 +6888,8 @@ mod tests {
         let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let primal = build_body::<TestExtension>(&call, |_, _| {});
         let rule = build_body::<TestExtension>(&call, |builder, _| {
-            // Omit the allocation result deliberately. Body validation skips dormant rules, so initialization
-            // must reject the enclosing composite before relying on validation of this instruction.
+            // Omit the allocation result deliberately. Body validation skips dormant rules, so initialization must
+            // reject the enclosing composite before relying on validation of this instruction.
             builder.add_instruction_unchecked(Instruction::new(
                 KernelOperation::Extension(TestExtension::Allocate(ArrayType::scalar(DataType::I32))),
                 vec![],
@@ -6726,6 +6897,7 @@ mod tests {
                 vec![],
             ));
         });
+
         let composite = CompositeOperation::<TestValue, ArrayIrOperation<Array>>::from_rule_regions(
             CompositeJvpRule::Explicit,
             false,
@@ -6737,6 +6909,7 @@ mod tests {
             builder.add_instruction(composite, vec![primal, rule], vec![], None).unwrap();
         });
         let entry = body.entry_region_ref();
+
         assert_eq!(
             entry.validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::UnsupportedOperation {
@@ -6748,13 +6921,14 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_reports_first_invalid_attachment() {
-        // Each branch and the parent have an invalid extension. Visit the first attachment before either
-        // the other branch or the next instruction in the parent, regardless of the order of import.
+        // Each branch and the parent have an invalid extension. Visit the first attachment before either the other
+        // branch or the next instruction in the parent, regardless of the order of import.
         let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let operation = KernelOperation::Extension(TestExtension::MisclassifiedAllocation);
         let branch = build_body::<TestExtension>(&call, |builder, _| {
             builder.add_instruction(operation.clone(), vec![], vec![], None).unwrap();
         });
+
         let body = build_body::<TestExtension>(&call, |builder, _| {
             let second = builder.import_region(branch.entry_region_ref());
             let first = builder.import_program(branch);
@@ -6897,6 +7071,7 @@ mod tests {
                 .add_instruction(ReferenceAddUpdateOperation::new(), vec![], vec![output, step], None)
                 .unwrap();
         });
+
         let entry = body.entry_region_ref();
         let untaken = entry.instructions()[1].regions()[1];
         assert_eq!(
@@ -6959,6 +7134,7 @@ mod tests {
                 let coordinate = inputs[1];
                 let predicate = builder.add_constant(TestValue::Array(Array::scalar(true).unwrap()));
                 let shared = builder.import_region(intermediate.entry_region_ref());
+
                 for base in [first_base, second_base] {
                     let mask = builder.add_constant(TestValue::Array(Array::vector(vec![base; 2]).unwrap()));
                     builder
@@ -6970,6 +7146,7 @@ mod tests {
                         )
                         .unwrap();
                 }
+
                 let value = builder.add_constant(contents(&call));
                 builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
             })
@@ -6983,6 +7160,7 @@ mod tests {
             let entry = rejected.entry_region_ref();
             let shared_region = entry.instructions()[0].regions()[0];
             let untaken_region = entry.with_id(shared_region).unwrap().instructions()[2].regions()[1];
+
             assert_eq!(
                 entry.validate_kernel_initialization(&call, 0),
                 Err(KernelInitializationError::UninitializedRead {
@@ -6998,8 +7176,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_empty_launch_carry_axes() {
-        // The leading empty axis leaves the grid with no points. Each output uses every sequential coordinate
-        // except its own carry axis, so enumerating the carry cases would require `2^(usize::BITS - 1)` analyses.
+        // The leading empty axis leaves the grid with no points. Each output uses every sequential coordinate except
+        // its own carry axis, so enumerating the carry cases would require `2^(usize::BITS - 1)` analyses.
         let carried = usize::BITS as usize - 1;
         let mut axes = vec![GridAxis::parallel(0)];
         axes.extend((0..carried).map(|_| GridAxis::sequential(2)));
@@ -7056,6 +7234,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(non_empty.parameters()[0].mapping().tiling_axes(), None);
         let non_empty_body = write_body(&non_empty);
         assert_eq!(
@@ -7112,6 +7291,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
+
             let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let value = builder.add_constant(TestValue::Array(Array::matrix(1, 1, vec![0i32]).unwrap()));
                 builder
@@ -7179,6 +7359,7 @@ mod tests {
                 .unwrap();
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&masked, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -7190,6 +7371,7 @@ mod tests {
         let empty = worker_call(grid.clone(), 3, 0, BoundaryPolicy::Masked);
         write_body(&empty).entry_region_ref().validate_kernel_initialization(&empty, 0).unwrap();
         let missing = worker_call(grid, 3, 1, BoundaryPolicy::Masked);
+
         assert_eq!(
             write_body(&missing).entry_region_ref().validate_kernel_initialization(&missing, 0),
             Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
@@ -7201,6 +7383,7 @@ mod tests {
         let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(2)]).unwrap();
         let hole = worker_call(grid.clone(), 4, 28, BoundaryPolicy::InBounds);
         assert!(hole.may_exceed_qualification_limit(5));
+
         let body = write_body(&hole);
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&hole, 5),
@@ -7239,6 +7422,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let body = write_body(&call);
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 3),
@@ -7267,8 +7451,8 @@ mod tests {
         )
         .unwrap();
 
-        // The logical windows overlap, but clipping leaves `[1, 2)` and an empty window. A store needs enumeration
-        // to prove that the parallel writes are disjoint.
+        // The logical windows overlap, but clipping leaves `[1, 2)` and an empty window. A store needs enumeration to
+        // prove that the parallel writes are disjoint.
         let store = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
             let value = builder.add_constant(contents(&call));
@@ -7276,14 +7460,15 @@ mod tests {
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![inputs[0], value, mask], None)
                 .unwrap();
         });
+
         assert_eq!(
             store.entry_region_ref().validate_kernel_initialization(&call, 1),
             Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
         );
         store.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
 
-        // The first element exists in the first window only. The empty second window rules out even this
-        // one-element read, although it contributes nothing to the overlap check.
+        // The first element exists in the first window only. The empty second window rules out even this one-element
+        // read, although it contributes nothing to the overlap check.
         let read_and_write = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             let first = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
             let read = ReferenceReadOperation::new().with_transforms(vec![first]);
@@ -7293,6 +7478,7 @@ mod tests {
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], value], None)
                 .unwrap();
         });
+
         assert_eq!(
             read_and_write.entry_region_ref().validate_kernel_initialization(&call, 2),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -7312,6 +7498,7 @@ mod tests {
         let unmasked = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
         });
+
         assert_eq!(
             unmasked.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -7322,8 +7509,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_affine_windows_separated_writes() {
-        // Neighboring parallel points may read overlapping halos. Their writes are separated by a stride of four,
-        // and the sequential axis orders writes to the same window.
+        // Neighboring parallel points may read overlapping halos. Their writes are separated by a stride of four, and
+        // the sequential axis orders writes to the same window.
         let programs = 100_000;
         let call = KernelCallOperation::from_windows(
             Grid::new(vec![GridAxis::parallel(programs), GridAxis::sequential(2)]).unwrap(),
@@ -7353,6 +7540,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap();
             let update = builder.add_constant(TestValue::Array(Array::vector(vec![0i32, 0]).unwrap()));
@@ -7384,6 +7572,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
+
             let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
                 let value =
                     builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -7431,6 +7620,7 @@ mod tests {
             uncovered_body.entry_region_ref().validate_kernel_initialization(&uncovered, 64),
             Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
         );
+
         let empty = call(0, 1, 0);
         assert_eq!(empty.parameters()[0].mapping().tiling_axes(), Some(vec![Some(0)]));
         let empty_body = build_body::<NoKernelExtension>(&empty, |_, _| {});
@@ -7467,8 +7657,10 @@ mod tests {
             let call = repeated_call(&[GridExecution::Sequential], separable);
             let writes = repeated_body(&call, &[ReferenceAccessMode::Write, ReferenceAccessMode::Write]);
             writes.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
+
             let accumulation = repeated_body(&call, &[ReferenceAccessMode::Accumulate]);
             accumulation.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
+
             let parallel = repeated_call(&[GridExecution::Parallel], separable);
             let writes = repeated_body(&parallel, &[ReferenceAccessMode::Write]);
             assert_eq!(
@@ -7485,10 +7677,12 @@ mod tests {
             let atomic = repeated_body(&call, &[ReferenceAccessMode::AtomicAccumulate]);
             atomic.entry_region_ref().validate_kernel_initialization(&call, 2).unwrap();
             let mixed = repeated_body(&call, &[ReferenceAccessMode::Read, ReferenceAccessMode::AtomicAccumulate]);
+
             assert_eq!(
                 mixed.entry_region_ref().validate_kernel_initialization(&call, 2),
                 Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
             );
+
             let non_atomic = repeated_body(&call, &[ReferenceAccessMode::Accumulate]);
             assert_eq!(
                 non_atomic.entry_region_ref().validate_kernel_initialization(&call, 2),
@@ -7545,6 +7739,7 @@ mod tests {
                 operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
+
         let valid_read = read(element(0));
         valid_read.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let padding_read = read(element(1));
@@ -7571,6 +7766,7 @@ mod tests {
                 }
             })
         };
+
         let dead_swap = swap(vec![], false);
         dead_swap.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
         let live_swap = swap(vec![], true);
@@ -7580,14 +7776,15 @@ mod tests {
                 operation: REFERENCE_SWAP_OPERATION_NAME,
             })),
         );
+
         let valid_swap = swap(element(0), true);
         valid_swap.entry_region_ref().validate_kernel_initialization(&call, 0).unwrap();
     }
 
     #[test]
     fn test_region_ref_validate_kernel_initialization_edge_windows_reject_dynamic_reads() {
-        // An unmasked dynamic read may select any element of its tile. Extent 3 leaves padding in the last tile,
-        // while extent 4 fills both tiles.
+        // An unmasked dynamic read may select any element of its tile. Extent 3 leaves padding in the last tile, while
+        // extent 4 fills both tiles.
         let dynamic_read = |extent: usize| {
             let call = masked_call(extent, 2, 2, KernelParameterAccess::ReadWrite);
             let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
@@ -7607,6 +7804,7 @@ mod tests {
             });
             (call, body)
         };
+
         let (padded_call, padded) = dynamic_read(3);
         assert_eq!(
             padded.entry_region_ref().validate_kernel_initialization(&padded_call, 0),
@@ -7614,6 +7812,7 @@ mod tests {
                 operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
+
         let (exact_call, exact) = dynamic_read(4);
         exact.entry_region_ref().validate_kernel_initialization(&exact_call, 0).unwrap();
     }
@@ -7631,6 +7830,7 @@ mod tests {
                 .unwrap();
             builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None).unwrap();
         });
+
         assert_eq!(
             body.entry_region_ref().validate_kernel_initialization(&call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -7677,6 +7877,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert!(non_separable_write_only.may_exceed_qualification_limit(0));
         assert!(non_separable_write_only.may_exceed_qualification_limit(1));
         assert!(!non_separable_write_only.may_exceed_qualification_limit(2));
@@ -7718,6 +7919,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert!(!empty_call.may_exceed_qualification_limit(0));
     }
 
@@ -7773,6 +7975,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert!(unordered_affine_read_write.may_exceed_qualification_limit(3));
         assert!(!unordered_affine_read_write.may_exceed_qualification_limit(4));
 
@@ -7831,6 +8034,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert!(two_carries.may_exceed_qualification_limit(3));
         assert!(!two_carries.may_exceed_qualification_limit(4));
     }
@@ -7853,6 +8057,7 @@ mod tests {
             CollectiveOptions::default(),
             ParallelAllGatherOutputVariance::Invariant,
         );
+
         let sum_scatter = ParallelSumScatterOperation::new("x", 2, 0, CollectiveOptions::default());
         let all_to_all = ParallelAllToAllOperation::new("x", 2, 0, 0, CollectiveOptions::default());
         let ragged_all_to_all = ParallelRaggedAllToAllOperation::new("x".to_owned(), 2);
@@ -7935,6 +8140,7 @@ mod tests {
                 vec![scalar_type.clone().into()],
             )),
         ];
+
         for operation in &rejected {
             assert!(is_unsupported_portable_operation(operation), "expected `{operation:?}` to be rejected");
         }
@@ -7959,6 +8165,7 @@ mod tests {
             ArrayIrOperation::Condition(ConditionOperation::new()),
             ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(Some(2)).unwrap()),
         ];
+
         for operation in &admitted {
             assert!(!is_unsupported_portable_operation(operation), "expected `{operation:?}` to be admitted");
         }
@@ -8054,6 +8261,7 @@ mod tests {
                     .to_vec()
             });
         }
+
         let region = program.entry_region_ref();
         let output = region.output_ids()[0];
         let mut forwarded_inputs = BTreeMap::new();
@@ -8063,8 +8271,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_forwarded_input_index_condition_arguments() {
-        // The same branches forward different input positions at both call sites. Only the second call
-        // passes the same argument in both positions.
+        // The same branches forward different input positions at both call sites. Only the second call passes the same
+        // argument in both positions.
         let types = [
             ArrayType::scalar(DataType::I32).into(),
             ArrayType::scalar(DataType::I32).into(),
@@ -8072,6 +8280,7 @@ mod tests {
         ];
         let first = control_flow_region(&types[..2], |_, inputs| vec![inputs[0]]);
         let second = control_flow_region(&types[..2], |_, inputs| vec![inputs[1]]);
+
         let program = control_flow_region(&types, |builder, inputs| {
             let predicate = inputs[2];
             let branches = vec![builder.import_program(first), builder.import_program(second)];
@@ -8083,6 +8292,7 @@ mod tests {
                     None,
                 )
                 .unwrap()[0];
+
             let same = builder
                 .add_instruction(ConditionOperation::new(), branches, vec![predicate, inputs[1], inputs[1]], None)
                 .unwrap()[0];
@@ -8097,8 +8307,8 @@ mod tests {
 
     #[test]
     fn test_region_ref_forwarded_input_index_while() {
-        // The first carry preserves its initial value. The second carry receives the first only after an
-        // iteration, so the zero-iteration and positive-iteration paths disagree on its source.
+        // The first carry preserves its initial value. The second carry receives the first only after an iteration, so
+        // the zero-iteration and positive-iteration paths disagree on its source.
         let types = [
             ArrayType::scalar(DataType::I32).into(),
             ArrayType::scalar(DataType::I32).into(),
@@ -8109,6 +8319,7 @@ mod tests {
             let done = builder.add_constant(TestValue::Array(Array::scalar(false).unwrap()));
             vec![inputs[0], inputs[0], done]
         });
+
         let program = control_flow_region(&types, |builder, inputs| {
             let regions = vec![builder.import_program(condition), builder.import_program(body)];
             let operation = WhileOperation::new().with_iteration_bound(2).unwrap();

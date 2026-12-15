@@ -94,11 +94,11 @@ admission; selecting Triton does not add a new transform policy or silently sele
 ## Native compiler and selection
 
 Enable the `triton` feature of `ryft` to use the compiler and its XLA integration. On Linux, also enable `cuda-12`,
-`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive. For the CUDA target below, run
-`cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply another compatible build.
-See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support. CPU-only archives report
-compilation unavailable. GPU archives retain CPU PJRT support.
-`Compiler::new()` requires no executable path and does not initialize a GPU runtime.
+`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive, PJRT plugin and GPU launcher.
+For the CUDA target below, run `cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can
+supply another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support.
+CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires
+no executable path and does not initialize a GPU runtime.
 
 Compilation borrows the typed MLIR module under its context's exclusive guard and lowers a native clone, preserving
 the caller's module. Owned native outputs are released after success, failure or cancellation. Artifact and diagnostic
@@ -121,12 +121,11 @@ let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 
 For XLA, pass these choices with `ryft::triton::xla::TritonCustomCallAdapter` to `KernelCompilerBinding::new`, then
-select the binding through `CompilationOptions::with_kernel_compiler_binding`. To execute the artifact, also enable
-the `cuda` or `rocm` feature of `ryft` and add the corresponding provider to the session's `RuntimeExtensions` with
-`unsafe { ryft::cuda::xla::runtime_provider() }` or `unsafe { ryft::rocm::xla::runtime_provider() }`. The installer
-vouches for each submitted kernel and its buffer ABI, including restored executables, and coordinates graph capture
-across shared contexts until teardown. `ryft::kernels` has no Triton or AMD operation family, and the macro-authored
-portable definition is unchanged.
+select the binding through `CompilationOptions::with_kernel_compiler_binding`. To execute the artifact, add the
+launcher's provider to the session's `RuntimeExtensions` with `unsafe { ryft::cuda::xla::runtime_provider() }` or
+`unsafe { ryft::rocm::xla::runtime_provider() }`. The installer vouches for each submitted kernel and its buffer ABI,
+including restored executables, and coordinates graph capture across shared contexts until teardown. `ryft::kernels`
+has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
 
 ## Persistence and deployment
 

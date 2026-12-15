@@ -40,10 +40,10 @@ impl<B: 'static + Send> KernelReadback<B> {
     ///
     ///   - `event`: Owns the destination. The transport must protect it until the last write completes, even if the
     ///     execution is dropped.
-    ///   - `is_ready`: Checks without blocking. Return `true` only when `wait` can immediately collect the buffer or
-    ///     a terminal error. Return `false` if readiness cannot be established.
-    ///   - `wait`: Consumes the event exactly once on completion, including when a poll first observes readiness.
-    ///     It must drain the transfer on failure as well as on success.
+    ///   - `is_ready`: Checks without blocking. Return `true` only when `wait` can immediately collect the buffer or a
+    ///     terminal error. Return `false` if readiness cannot be established.
+    ///   - `wait`: Consumes the event exactly once on completion, including when a poll first observes readiness. It
+    ///     must drain the transfer on failure as well as on success.
     ///   - `error`: Converts a terminal transfer failure into the submission's error type.
     pub fn pending<T: 'static + Send, E>(
         event: T,
@@ -62,8 +62,8 @@ impl<B: 'static + Send> KernelReadback<B> {
         Execution::pending(Ok(Self { buffer }), ReferenceCompletion::new(completion), error)
     }
 
-    /// Recovers the original destination after a successful wait. Returns [`None`] if the handle was extracted
-    /// from a pending or failed execution before a successful transfer was observed.
+    /// Recovers the original destination after a successful wait. Returns [`None`] if the handle was extracted from a
+    /// pending or failed execution before a successful transfer was observed.
     #[inline]
     pub fn into_buffer(self) -> Option<B> {
         self.buffer.lock().expect("readback buffer mutex poisoned").take()
@@ -82,10 +82,12 @@ impl<B: 'static + Send> KernelReadback<B> {
 /// let buffers = KernelReadbackBuffers::new(4, 1)?;
 /// let mut destination = buffers.try_acquire().unwrap();
 /// destination.as_mut().copy_from_slice(&42u32.to_ne_bytes());
+///
 /// let transfer = KernelReadback::pending(destination, |_| true, Ok, |reason| reason);
 /// let result = transfer.r#await().unwrap().into_buffer().unwrap();
 /// assert_eq!(result.as_ref(), 42u32.to_ne_bytes());
 /// assert!(buffers.try_acquire().is_none());
+///
 /// drop(result);
 /// assert!(buffers.try_acquire().is_some());
 /// # Ok(())
@@ -132,8 +134,8 @@ impl KernelReadbackBuffers {
     }
 }
 
-/// An exclusively owned readback destination. Its storage remains stable when moved, including across threads.
-/// Dropping the originating [pool](KernelReadbackBuffers) does not invalidate a pending transfer.
+/// An exclusively owned readback destination. Its storage remains stable when moved, including across threads. Dropping
+/// the originating [pool](KernelReadbackBuffers) does not invalidate a pending transfer.
 pub struct KernelReadbackBuffer {
     /// The transfer may write directly into this allocation.
     bytes: Box<[u8]>,
@@ -165,8 +167,8 @@ impl Drop for KernelReadbackBuffer {
     }
 }
 
-/// Only one observer can consume the event. All observers see the same terminal status.
-/// The event itself only needs to be movable between threads.
+/// Only one observer can consume the event. All observers see the same terminal status. The event itself only needs to
+/// be movable between threads.
 struct CopyCompletion<T, B> {
     event: Mutex<Option<T>>,
     is_ready: fn(&T) -> bool,
@@ -258,10 +260,12 @@ mod tests {
             },
             |reason| reason,
         );
+
         assert_eq!(copy.is_ready(), Ok(false));
         ready.store(true, Ordering::Release);
         assert_eq!(copy.is_ready(), Ok(true));
         assert_eq!(copy.is_ready(), Ok(true));
+
         let bytes = copy.r#await().unwrap().into_buffer().unwrap();
         assert_eq!(bytes.as_ptr(), destination);
         assert_eq!(bytes, [4, 7, 9]);
@@ -269,8 +273,8 @@ mod tests {
 
     #[test]
     fn test_kernel_readback_pending_dropped_destination() {
-        // The transfer must retain the destination while pending. After a caller discards its output, retaining
-        // the terminal status for later error checks must not silently hold the destination too.
+        // The transfer must retain the destination while pending. After a caller discards its output, retaining the
+        // terminal status for later error checks must not silently hold the destination too.
         let bytes = Arc::new([3u8, 5]);
         let held = Arc::downgrade(&bytes);
         let copy = KernelReadback::pending(bytes, |_| true, Ok, |reason| reason).and_then(|_| Ok(()));
@@ -325,6 +329,7 @@ mod tests {
         assert!(matches!(KernelReadbackBuffers::new(1, 0), Err(ProgramError::InvalidArgument { .. })));
         assert!(matches!(KernelReadbackBuffers::new(usize::MAX, 1), Err(ProgramError::InvalidArgument { .. })));
         assert!(matches!(KernelReadbackBuffers::new(1, usize::MAX), Err(ProgramError::InvalidArgument { .. })));
+
         let pool = KernelReadbackBuffers::new(0, 1).unwrap();
         let empty = pool.try_acquire().unwrap();
         assert!(empty.as_ref().is_empty());
@@ -341,13 +346,16 @@ mod tests {
         let destination = first.as_ref().as_ptr();
         let pending = KernelReadback::pending(first, |_| true, Ok, |reason| reason);
         assert!(pool.try_acquire().is_none());
+
         let result = pending.r#await().unwrap().into_buffer().unwrap();
         assert_eq!(result.as_ref(), [1, 2, 3]);
         assert!(pool.try_acquire().is_none());
+
         std::thread::spawn(move || drop(result)).join().unwrap();
         let next = pool.try_acquire().unwrap();
         assert_eq!(next.as_ref().as_ptr(), destination);
         assert_eq!(next.as_ref(), [0; 3]);
+
         drop(pool);
         assert_eq!(second.as_ref(), [4, 5, 6]);
     }
@@ -359,6 +367,7 @@ mod tests {
         let pending = KernelReadback::pending(first, |_| true, Ok, |reason| reason).and_then(|_| Ok(()));
         assert!(pool.try_acquire().is_none());
         assert_eq!(pending.is_ready(), Ok(true));
+
         let next = pool.try_acquire().unwrap();
         let failed = KernelReadback::<()>::pending(next, |_| false, |_| Err(Arc::from("failure")), |reason| reason);
         assert!(pool.try_acquire().is_none());

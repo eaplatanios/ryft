@@ -41,6 +41,7 @@ def protocol(workloads, adapters, profile):
         raise ValueError("matrix and tensor_memory require Mosaic and run on that adapter only")
     if type(profile) is not bool:
         raise ValueError("invalid profile selection")
+
     cases = {}
     for name in workloads:
         if name == "matrix":
@@ -59,6 +60,7 @@ def protocol(workloads, adapters, profile):
                                modes=list(pages.UPLOADS if name == "pages" else pages.PAGE_MODES),
                                output="BF16[2,32,128]", reference="exact KV and zeros, attention rtol 1/128",
                                warmup="each executable and one full validation trace", samples=len(MASKS))
+
     jobs = []
     for i, (pair, order) in enumerate([("AB", "forward")] if profile else PAIRS):
         for name in workloads:
@@ -98,6 +100,7 @@ def validate(job, case, capability, text, db=None, uuid=None):
             for row in group:
                 rows.append(dict(adapter="Mosaic", variant=row["variant"], tiles=row["tiles"], status="passed",
                                  samples_sha256=row.pop("samples_sha256"), metrics=row))
+
         for limit in limits:
             rows.append(dict(adapter="Mosaic", variant=limit["variant"], tiles=limit["tiles"],
                              status="unsupported", required=limit["required"], maximum=limit["maximum"]))
@@ -111,6 +114,7 @@ def validate(job, case, capability, text, db=None, uuid=None):
                              samples_sha256=row.pop("samples_sha256"), metrics=row))
     else:
         records = pages.trials(text, case, reverse)
+
         metrics, _ = pages.analyze(records, db)
         for record, row in zip(records, metrics, strict=True):
             rows.append(dict(adapter=row["backend"], variant=row["mode"], tiles=None, status="passed",

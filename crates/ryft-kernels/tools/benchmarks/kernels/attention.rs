@@ -1,13 +1,13 @@
-//! The two-row page workloads compare whole-pool attention with a fused update of one private tail.
-//! Both paths use the same masked page update and F32 softmax accumulators.
+//! The two-row page workloads compare whole-pool attention with a fused update of one private tail. Both paths use the
+//! same masked page update and F32 softmax accumulators.
 
 use ryft::{
     Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce, ReductionKind,
     Reshape, Sub, kernel,
 };
 
-/// A worker owns the four queries of one key/value head. Each of the two splits holds two page indices.
-/// The host checks every live index and length before submission. Empty splits contribute nothing.
+/// A worker owns the four queries of one key/value head. Each of the two splits holds two page indices. The host checks
+/// every live index and length before submission. Empty splits contribute nothing.
 #[kernel(
     grid(row = queries.shape()[0], head = keys.shape()[0]),
     requires = queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128
@@ -42,6 +42,7 @@ pub(super) fn fused_paged_decode(
     let pages = table.tiles([1, 1, 1]).pad(0);
     let key_pages = keys.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
     let value_pages = values.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
+
     let mut merged_maximum = full::<f32>([4, 1], -3.4028235e38);
     let mut merged_normalizer = zeros::<f32>([4, 1]);
     let mut merged_weighted = zeros::<f32>([4, 128]);
@@ -86,8 +87,8 @@ pub(super) fn attend_page(
     normalizer: &Array,
     weighted: &Array,
 ) -> (Array, Array, Array) {
-    // Zeroing a padded key would still give it a softmax weight. Exclude it before taking the maximum
-    // and mask padded values too, since multiplying a NaN by a zero weight still gives a NaN.
+    // Zeroing a padded key would still give it a softmax weight. Exclude it before taking the maximum and mask padded
+    // values too, since multiplying a NaN by a zero weight still gives a NaN.
     let logits = query.dot::<f32>(key.transpose([1, 0])) * score_scale;
     let scores = select(live.broadcast([4, key.shape()[0]], [1]), logits, -3.4028235e38);
     let valid_values = select(live.broadcast([key.shape()[0], 128], [0]), value, 0.0);
@@ -95,8 +96,8 @@ pub(super) fn attend_page(
     (next, sum, partial)
 }
 
-/// Brings two contributions onto a common F32 scale only after their page dots. Using a previous split's
-/// maximum when rounding a page's weights to BF16 would change the result.
+/// Brings two contributions onto a common F32 scale only after their page dots. Using a previous split's maximum when
+/// rounding a page's weights to BF16 would change the result.
 #[kernel(inline)]
 fn merge_split(
     merged_maximum: &Array,
@@ -114,8 +115,8 @@ fn merge_split(
     (next, denominator, numerator)
 }
 
-/// Incorporates one masked page into the softmax of four queries. The kernel borrows the old accumulator values
-/// and replaces all three together.
+/// Incorporates one masked page into the softmax of four queries. The kernel borrows the old accumulator values and
+/// replaces all three together.
 fn online_softmax_update<V>(
     maximum: &V,
     normalizer: &V,
@@ -126,8 +127,8 @@ fn online_softmax_update<V>(
 where
     V: Max + Reduce + Reshape + Sub + Exp + Mul + ConvertElementType + Dot + Add,
 {
-    // When the maximum rises, both old sums must use the new scale. This is what makes the update
-    // equivalent to a single softmax over every page seen so far.
+    // When the maximum rises, both old sums must use the new scale. This is what makes the update equivalent to a
+    // single softmax over every page seen so far.
     let next = maximum.max(&scores.reduce(&[1], ReductionKind::Max)?.reshape([4, 1])?)?;
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;

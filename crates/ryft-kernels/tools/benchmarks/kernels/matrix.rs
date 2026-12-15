@@ -1,5 +1,5 @@
-//! Measures how the reduction length affects a tiled matrix product. Each program multiplies one pair
-//! of matrices. Only the left operand is prefetched. The right operand and accumulation order are fixed.
+//! Measures how the reduction length affects a tiled matrix product. Each program multiplies one pair of matrices. Only
+//! the left operand is prefetched. The right operand and accumulation order are fixed.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -47,8 +47,8 @@ impl Variant {
     }
 }
 
-/// Reduces a sequence of 8 by 16 and 16 by 16 blocks. A full-length window unrolls the entire product.
-/// A shorter window drains the copies before the next step uses the same storage for different tiles.
+/// Reduces a sequence of 8 by 16 and 16 by 16 blocks. A full-length window unrolls the entire product. A shorter window
+/// drains the copies before the next step uses the same storage for different tiles.
 #[kernel(
     grid(batch = left.shape()[0], step = sequential(left.shape()[1].div_ceil(WINDOW))),
     requires = left.shape()[1] == right.shape()[1] && left.shape()[1] % WINDOW == 0,
@@ -79,8 +79,8 @@ fn product<const WINDOW: usize, const STAGES: usize>(
     output.index(0, 0).store(total);
 }
 
-/// Keep the accumulator inside the loop. Unlike the grid version, the body can use the absolute
-/// contracting tile index and a final window can contain fewer than `WINDOW` complete tiles.
+/// Keep the accumulator inside the loop. Unlike the grid version, the body can use the absolute contracting tile index
+/// and a final window can contain fewer than `WINDOW` complete tiles.
 #[kernel(grid(batch = left.shape()[0]), requires = left.shape()[1] == right.shape()[1])]
 fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
     #[input(data_type = BF16, rank = 4, block = [1, TILES, 8, 16], index = [batch, 0, 0, 0])] left: &Array,
@@ -104,13 +104,14 @@ fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
     output.index(0, 0).store(total);
 }
 
-/// Small signed integers keep every partial product and sum exact in F32. The second sample changes both
-/// operands and pads the last five contracting positions with zeroes in the left matrix only.
+/// Small signed integers keep every partial product and sum exact in F32. The second sample changes both operands and
+/// pads the last five contracting positions with zeroes in the left matrix only.
 fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
     let seed = usize::from(tail);
     let mut left = Vec::with_capacity(batches * tiles * 128);
     let mut right = Vec::with_capacity(batches * tiles * 256);
     let mut expected = vec![0.0f32; batches * 128];
+
     for batch in 0..batches {
         for tile in 0..tiles {
             for i in 0..128 {
@@ -121,10 +122,12 @@ fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
                 };
                 left.push(bf16::from_f32(value));
             }
+
             for i in 0..256 {
                 let value = ((batch * 5 + tile * 11 + i * 7 + seed) % 37) as f32 - 18.0;
                 right.push(bf16::from_f32(value));
             }
+
             let index = batch * tiles + tile;
             for row in 0..8 {
                 for k in 0..16 {
@@ -137,6 +140,7 @@ fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
             }
         }
     }
+
     let left = Array::from_elements(ArrayType::new_static(DataType::BF16, [batches, tiles, 8, 16]), &left).unwrap();
     let right = Array::from_elements(ArrayType::new_static(DataType::BF16, [batches, tiles, 16, 16]), &right).unwrap();
     let output = Array::from_elements(ArrayType::new_static(DataType::F32, [batches, 8, 16]), &expected).unwrap();
@@ -207,6 +211,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
         .filter_map(|Variant { name, definition, window, stages, schedule }| {
             let kernel = definition.verify().unwrap();
             let requested_depth = schedule.buffering_depth().map_or(0, NonZeroUsize::get);
+
             let compiled = match Compiler.compile(&kernel, &target, &Options::default(), &schedule) {
                 Err(KernelCompilationError::Compiler(Error::SharedMemory { required, maximum }))
                     if window == TILES && TILES >= 32 && required > maximum =>
@@ -253,8 +258,8 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     measure_products("matrix_scale", programs, &samples);
 }
 
-/// Alternate the first resident program in each round. Check each result before and after timing, then
-/// replace every input and check the same reloaded executable again before reporting its measurements.
+/// Alternate the first resident program in each round. Check each result before and after timing, then replace every
+/// input and check the same reloaded executable again before reporting its measurements.
 pub(super) fn measure_products(name: &str, programs: Vec<(Program, Vec<DeviceArray>, Value)>, samples: &[Sample; 2]) {
     assert!(!programs.is_empty());
     for (program, inputs, _) in &programs {
@@ -293,6 +298,7 @@ fn test_scaling_on_cuda() {
         "reverse" => true,
         _ => panic!("expected `forward` or `reverse`"),
     };
+
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
         measure::<2>(runner, reverse);

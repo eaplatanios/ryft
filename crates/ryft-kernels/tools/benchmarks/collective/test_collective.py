@@ -17,6 +17,7 @@ def trial(backend, reverse=False, profile=False):
     names = summarize.CASES[backend]
     if reverse:
         names = names[::-1]
+
     count = 6 if profile else 36
     order = [names[i:] + names[:i] for i in range(len(names))] * (count // len(names))
     details = (dict(versions={"nccl": 23207}, library_sha256="9" * 64, resident_bytes_per_rank=18 * 4096**2)
@@ -40,6 +41,7 @@ def populate(db, record):
             deviceId, start, end, streamId, shortName, gridX, gridY, gridZ, blockX, blockY, blockZ, graphNodeId
         );
     """)
+
     base = 0
     for i, order in enumerate(record["order"]):
         for name in order:
@@ -66,11 +68,13 @@ class CollectiveTest(unittest.TestCase):
                 for suffix in ("", "-reverse"):
                     row = trial(backend, reverse=bool(suffix))
                     (root / f"{backend}{suffix}.json").write_text(json.dumps(row))
+
                 row = trial(backend, profile=True)
                 (root / f"trace-{backend}.json").write_text(json.dumps(row))
                 with closing(sqlite3.connect(root / f"trace-{backend}.sqlite")) as db:
                     populate(db, row)
                     db.commit()
+
             report = summarize.summarize(root, False)
             self.assertEqual(report["calls"]["overlap"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
             profiled = summarize.summarize(root, True)
@@ -78,6 +82,7 @@ class CollectiveTest(unittest.TestCase):
             self.assertEqual(profiled, report)
             self.assertEqual(profiles["native"]["cases"]["overlap"]["cross_stream_fraction"], 2 / 3)
             self.assertEqual(profiles["xla"]["cases"]["xla"]["cross_stream_fraction"], 0)
+
             row = trial("native", reverse=True)
             row["input_sha256"][0] = "a" * 64
             (root / "native-reverse.json").write_text(json.dumps(row))
@@ -120,6 +125,7 @@ class CollectiveTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
                 db = sqlite3.connect(":memory:")
                 self.addCleanup(db.close)
+
                 record = trial("native", profile=True)
                 populate(db, record)
                 db.execute(change)

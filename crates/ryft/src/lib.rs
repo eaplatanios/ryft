@@ -9,9 +9,12 @@
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir` and
-//! `ryft::pjrt` and adds the XLA adapters for the enabled launchers. The `cutile` feature enables both `cuda` and
-//! `xla` and adds the cuTile compiler. The `mosaic` and `triton` features expose their compilers and XLA integrations
-//! through `ryft::mosaic` and `ryft::triton`, respectively.
+//! `ryft::pjrt` and adds the XLA adapters for the enabled launchers.
+//!
+//! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
+//! The `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables
+//! `cuda` and `xla` and adds the cuTile compiler. The `mosaic` and `triton` features expose their compilers and XLA
+//! integrations through `ryft::mosaic` and `ryft::triton`, respectively.
 
 pub use ryft_core as core;
 pub use ryft_kernels as kernels;

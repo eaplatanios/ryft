@@ -94,17 +94,20 @@ ownership is uncertain. The same retention applies if the launcher cannot safely
 
 ## XLA integration
 
-Enable `rocm` and `xla` on `ryft` to use `ryft::rocm::xla`. Its `RocmKernelCustomCallAdapter` accepts non-empty, static,
-dense row-major `F32` device arrays, a static parallel grid and local effects. Inputs and outputs are separate.
+Enable `rocm-10` on `ryft` to select the ROCm PJRT plugin. This feature enables `rocm` and `xla`, even with default
+features disabled. To build the adapter without selecting a plugin, enable `rocm` and `xla` directly.
+
+`ryft::rocm::xla::RocmKernelCustomCallAdapter` accepts non-empty, static, dense row-major `F32` device arrays, a
+static parallel grid and local effects. Inputs and outputs are separate.
 Specialize scalar prefetch before constructing the call. The JSON payload and the raw image each have a 64 MiB limit.
 Decimal encoding of the image can exceed the payload limit even if the image fits.
 
-For the built-in `ryft.kernel.rocm` target, enable `rocm-10` alongside `rocm` to select the ROCm PJRT plugin and
-include `xla`. Add `unsafe { ryft::rocm::xla::runtime_provider() }` with `RuntimeExtensions::with_provider` as shown in
-the [session example][session]. The plugin must support the FFI and typed GPU custom call extensions and share the
-launcher's HIP runtime. A conflicting handler registration fails during initialization. Every submitting session,
-including one restoring an executable, must trust the code and ABI. Each invocation retains the launcher through its
-completion fence. Keep external resources alive through actual device completion even if execution returns an error.
+For the built-in `ryft.kernel.rocm` target, add `unsafe { ryft::rocm::xla::runtime_provider() }` to the session
+with `RuntimeExtensions::with_provider` as shown in the [session example][session]. The plugin must support the FFI
+and typed GPU custom call extensions and share the launcher's HIP runtime. A conflicting handler registration fails
+during initialization. Every submitting session, including one restoring an executable, must trust the code and ABI.
+Each invocation retains the launcher through its completion fence. Keep external resources alive through actual
+device completion even if execution returns an error.
 
 A session retains its modules until teardown. Keep the working set within the default cache limits. To switch to another
 set, finish outstanding work and release the session and its clones before creating a fresh session. During

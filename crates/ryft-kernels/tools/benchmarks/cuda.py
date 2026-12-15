@@ -28,6 +28,7 @@ def extract(db: sqlite3.Connection, source: Path, *, invocations: bool = False) 
             LEFT JOIN raw.CUPTI_ACTIVITY_KIND_KERNEL k USING(correlationId)
             WHERE a.globalTid IS NOT NULL AND (s.value LIKE 'cuLaunchKernel%' OR s.value LIKE 'cuLaunchHostFunc%')
         """)
+
     symbols = []
     for table in API_TABLES:
         if table in tables:
@@ -52,6 +53,7 @@ def extract(db: sqlite3.Connection, source: Path, *, invocations: bool = False) 
         else:
             db.execute(f"CREATE TABLE {table}({columns})")
     symbols.append("SELECT shortName FROM CUPTI_ACTIVITY_KIND_KERNEL")
+
     db.execute(f"CREATE TABLE StringIds AS SELECT id,value FROM raw.StringIds WHERE id IN ({' UNION '.join(symbols)})")
     db.execute("CREATE UNIQUE INDEX symbols ON StringIds(id)")
     db.execute("DETACH DATABASE raw")
@@ -83,6 +85,7 @@ def activities(db: sqlite3.Connection) -> tuple[list[dict], list[dict], list[dic
             """):
                 api.append(dict(row))
     api.sort(key=lambda a: a["start"])
+
     columns = {r[1] for r in db.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
     graph = "graphId" if "graphId" in columns else "NULL"
     kernels = [dict(row) for row in db.execute(f"""
@@ -91,6 +94,7 @@ def activities(db: sqlite3.Connection) -> tuple[list[dict], list[dict], list[dic
                k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ
         FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName = s.id ORDER BY k.start
     """)]
+
     moves = [dict(row) for row in db.execute("""
         SELECT start, end, deviceId AS device, copyKind AS kind, bytes, correlationId AS correlation
         FROM CUPTI_ACTIVITY_KIND_MEMCPY

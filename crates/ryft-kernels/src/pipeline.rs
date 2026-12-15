@@ -15,10 +15,10 @@
 //! binder still packs the host inputs on the calling thread. Measure the effect on the intended backend. Concurrent
 //! dispatch can also increase contention or the time a single request spends in service.
 //!
-//! For repeated dispatch, [prepare](KernelPipeline::prepared) the pipeline to allocate a result channel
-//! for each slot once. Validate each arrived request with the batch binder's `prepare_inputs`, then use
-//! [`KernelPipeline::try_prepare`] and [`KernelPacket::try_dispatch`] to separate packing from handoff.
-//! Keep the borrowed inputs for another attempt if the queue is full.
+//! For repeated dispatch, [prepare](KernelPipeline::prepared) the pipeline to allocate a result channel for each slot
+//! once. Validate each arrived request with the batch binder's `prepare_inputs`, then use
+//! [`KernelPipeline::try_prepare`] and [`KernelPacket::try_dispatch`] to separate packing from handoff. Keep the
+//! borrowed inputs for another attempt if the queue is full.
 //!
 //! # Example
 //!
@@ -176,12 +176,12 @@ impl<'o, V, const N: usize, P, T, E> KernelPending for KernelPageSubmission<'o, 
     }
 }
 
-/// A fixed number of upload slots and outstanding submissions. Keys must be unique among outstanding requests.
-/// A key becomes available when its result is collected or cancelled. A packet becomes writable independently,
-/// once the transport releases all its handles.
+/// A fixed number of upload slots and outstanding submissions. Keys must be unique among outstanding requests. A key
+/// becomes available when its result is collected or cancelled. A packet becomes writable independently, once the
+/// transport releases all its handles.
 ///
-/// Dropping the pipeline waits for outstanding work and discards results and errors. Call [`Self::complete`]
-/// until it returns [`None`] to observe every outcome.
+/// Dropping the pipeline waits for outstanding work and discards results and errors. Call [`Self::complete`] until it
+/// returns [`None`] to observe every outcome.
 pub struct KernelPipeline<K, S: KernelPending> {
     /// The logical limit is independent of the allocator's queue capacity.
     capacity: usize,
@@ -276,8 +276,8 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     }
 
     /// Collects the first ready request, polling the queue for up to `budget` before falling back to
-    /// [`Self::complete`]. A later request can finish during that interval while the oldest is still pending.
-    /// Returns immediately for an empty queue. A zero budget calls [`Self::complete`] directly.
+    /// [`Self::complete`]. A later request can finish during that interval while the oldest is still pending. Returns
+    /// immediately for an empty queue. A zero budget calls [`Self::complete`] directly.
     ///
     /// As with [`KernelPending::await_with_polling`], the budget limits active polling, which can occupy a CPU core.
     /// The subsequent blocking wait has no timeout. Each poll checks at most the queue capacity.
@@ -289,8 +289,8 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
         poll_for(budget, || self.try_complete()).or_else(|| self.complete())
     }
 
-    /// Drains only the named submission and discards the output and any publication rights. Returns [`None`]
-    /// if the key is absent.
+    /// Drains only the named submission and discards the output and any publication rights. Returns [`None`] if the key
+    /// is absent.
     ///
     /// # Errors
     ///
@@ -311,12 +311,12 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, KernelDispatch<S>>
 where
     S::Error: From<ProgramError>,
 {
-    /// Allocates the upload buffers and one reusable worker result channel per outstanding request. The pipeline
-    /// can reuse a channel once it collects the callback's result. The transport can retain its upload buffer
-    /// independently until its last read.
+    /// Allocates the upload buffers and one reusable worker result channel per outstanding request. The pipeline can
+    /// reuse a channel once it collects the callback's result. The transport can retain its upload buffer independently
+    /// until its last read.
     ///
-    /// This constructor also works with inline dispatch, which skips the channels. Like [`Self::new`], it allocates
-    /// no device resources. A worker dispatch still boxes its callback and a backend can allocate its own state.
+    /// This constructor also works with inline dispatch, which skips the channels. Like [`Self::new`], it allocates no
+    /// device resources. A worker dispatch still boxes its callback and a backend can allocate its own state.
     ///
     /// # Errors
     ///
@@ -358,6 +358,7 @@ where
 
         let (jobs, receiver) = mpsc::sync_channel::<Job<'t>>(self.capacity);
         let receiver = Arc::new(Mutex::new(receiver));
+
         for _ in 0..workers {
             let receiver = Arc::clone(&receiver);
             thread::Builder::new()
@@ -392,6 +393,7 @@ where
         if !self.available(&key) {
             return Ok(None);
         }
+
         Ok(batch.try_pack(&mut self.buffers, inputs)?.map(|bytes| KernelPacket { pipeline: self, key, bytes }))
     }
 
@@ -400,8 +402,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] if the prepared signature differs from this pipeline's batch once a key and
-    /// queue slot are available.
+    /// Returns a [`ProgramError`] if the prepared signature differs from this pipeline's batch once a key and queue
+    /// slot are available.
     pub fn try_prepare<const N: usize>(
         &mut self,
         key: K,
@@ -410,13 +412,14 @@ where
         if !self.available(&key) {
             return Ok(None);
         }
+
         Ok(inputs.try_pack(&mut self.buffers)?.map(|bytes| KernelPacket { pipeline: self, key, bytes }))
     }
 
-    /// Packs the inputs on this thread and hands the packet to a [`KernelDispatcher`]. As with [`Self::try_submit`],
-    /// an unavailable slot or outstanding key returns `Ok(false)` without invoking the callback. A shared dispatcher
-    /// can also have a full waiting queue. Rejection drops the closure and its captures. Reserve retryable resources
-    /// inside the callback.
+    /// Packs the inputs on this thread and hands the packet to a [`KernelDispatcher`]. As with [`Self::try_submit`], an
+    /// unavailable slot or outstanding key returns `Ok(false)` without invoking the callback. A shared dispatcher can
+    /// also have a full waiting queue. Rejection drops the closure and its captures. Reserve retryable resources inside
+    /// the callback.
     ///
     /// Callbacks can start in any order. Bind the intended program generation and use independent inputs or explicit
     /// reservations. A callback must drain any work it has enqueued before returning an error. Both callback and device
@@ -451,8 +454,8 @@ impl<K, S: KernelPending> Drop for KernelPipeline<K, S> {
     }
 }
 
-/// An admitted packet that has not yet been handed to a worker. It borrows the pipeline exclusively until handoff
-/// or drop, so the key and queue position remain available without reserving any device work or pages.
+/// An admitted packet that has not yet been handed to a worker. It borrows the pipeline exclusively until handoff or
+/// drop, so the key and queue position remain available without reserving any device work or pages.
 #[must_use = "dispatch the packet or drop it to abandon this attempt"]
 pub struct KernelPacket<'o, K, S: KernelPending>
 where
@@ -494,6 +497,7 @@ where
             Some(jobs) if pipeline.slots.is_empty() => {
                 let (sender, receiver) = mpsc::channel();
                 let job = Box::new(move || drop(sender.send(submit(bytes))));
+
                 match jobs.try_send(job) {
                     Ok(()) => Request::Submitted(KernelDispatch { receiver: Some(receiver), result: OnceCell::new() }),
                     Err(mpsc::TrySendError::Full(_)) => return Ok(false),
@@ -506,6 +510,7 @@ where
                 let slot = &mut pipeline.slots[index];
                 let reply = Reply(Some(slot.sender.clone()));
                 let job = Box::new(move || reply.send(submit(bytes)));
+
                 if let Err(rejected) = jobs.try_send(job) {
                     let full = matches!(rejected, mpsc::TrySendError::Full(_));
 
@@ -537,8 +542,8 @@ pub struct KernelDispatcher<'t> {
 /// A pipeline entry that covers host dispatch and the resulting device submission. The pipeline drains both stages even
 /// on cancellation. A queued cancellation still runs the callback and discards its results.
 pub struct KernelDispatch<S: KernelPending> {
-    /// Absent for inline dispatch, a prepared reply and after collection. An absent receiver with no result
-    /// indicates that a prepared worker disconnected.
+    /// Absent for inline dispatch, a prepared reply and after collection. An absent receiver with no result indicates
+    /// that a prepared worker disconnected.
     receiver: Option<mpsc::Receiver<Result<S, S::Error>>>,
 
     /// Polling must keep the submission until its final wait, including when the callback failed.
@@ -570,6 +575,7 @@ where
                 Err(mpsc::TryRecvError::Disconnected) => return Err(dispatch_failure().into()),
             }
         }
+
         match self.result.get().unwrap() {
             Ok(submission) => submission.is_ready(),
             Err(_) => {
@@ -598,8 +604,8 @@ struct DispatchSlot<S> {
     /// The worker receives a clone for the duration of one callback.
     sender: mpsc::SyncSender<S>,
 
-    /// A receiver alone would prevent sharing ordinary pipelines across threads. Exclusive pipeline access
-    /// lets the collector borrow it without locking.
+    /// A receiver alone would prevent sharing ordinary pipelines across threads. Exclusive pipeline access lets the
+    /// collector borrow it without locking.
     receiver: Mutex<mpsc::Receiver<S>>,
 
     /// Exactly one queued request holds the slot index until it collects the reply.
@@ -619,8 +625,8 @@ impl<S> DispatchSlot<S> {
     }
 }
 
-/// A prepared worker returns a submission through a reusable slot. A collected submission owns all subsequent
-/// device work independently of that slot.
+/// A prepared worker returns a submission through a reusable slot. A collected submission owns all subsequent device
+/// work independently of that slot.
 enum Request<S> {
     Submitted(S),
     Worker(usize),
@@ -653,8 +659,8 @@ impl<S: KernelPending> Request<S> {
     }
 }
 
-/// Delivers a disconnect marker if a worker unwinds or its queue drops a job without invoking it. A reusable
-/// channel retains a sender across jobs, so disconnection alone cannot wake a blocked collector.
+/// Delivers a disconnect marker if a worker unwinds or its queue drops a job without invoking it. A reusable channel
+/// retains a sender across jobs, so disconnection alone cannot wake a blocked collector.
 struct Reply<S: KernelPending>(Option<mpsc::SyncSender<KernelDispatch<S>>>);
 
 impl<S: KernelPending> Reply<S> {
@@ -794,6 +800,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let variant = KernelVariant::new("step", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
         let mut catalog = KernelCatalog::new(1);
         catalog.publish(&contract, variant, ()).unwrap();
@@ -846,6 +853,7 @@ mod tests {
 
         let error = Err::<u8, Arc<str>>("reconstruction failed".into());
         assert_eq!(Execution::ready(error.clone()).await_with_polling(budget), error);
+
         let failure = ReferenceCompletion::ready(Err("device failed".into()));
         let execution = Execution::pending(error, failure, |error| error);
         assert_eq!(execution.await_with_polling(budget), Err("device failed".into()));
@@ -911,6 +919,7 @@ mod tests {
         let (batch, input) = batch();
         let mut pipeline = Pipeline::new(&batch, 2).unwrap();
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], ready), Ok(true));
+
         // Invalid inputs distinguish queue admission from packing, even when the backend already finished.
         assert_eq!(pipeline.try_submit::<ProgramError>(&batch, 1, &[], |_| panic!("duplicate key")), Ok(false));
         assert_eq!(pipeline.try_submit(&batch, 2, &[&input], ready), Ok(true));
@@ -929,6 +938,7 @@ mod tests {
             pipeline.try_submit::<ProgramError>(&batch, 1, &[], |_| panic!("missing input")),
             Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
         );
+
         let error = ProgramError::InvalidArgument { message: "upload failed".into() };
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |_| Err(error.clone())), Err(error));
         assert!(pipeline.is_empty());
@@ -944,8 +954,10 @@ mod tests {
             retained = Some(Arc::clone(&packet));
             ready(packet)
         });
+
         assert_eq!(accepted, Ok(true));
         assert_eq!(pipeline.complete(), Some((1, Ok(7))));
+
         let next = Array::scalar(9u8).unwrap();
         assert_eq!(
             pipeline.try_submit::<ProgramError>(&batch, 1, &[], |_| panic!("missing input")),
@@ -955,8 +967,10 @@ mod tests {
             pipeline.try_submit::<ProgramError>(&batch, 1, &[&next], |_| panic!("packet still in use")),
             Ok(false),
         );
+
         let retained = retained.unwrap();
         assert_eq!(&*retained, &[7]);
+
         let address = retained.as_ptr();
         drop(retained);
         let accepted = pipeline.try_submit(&batch, 1, &[&next], |packet| {
@@ -974,13 +988,16 @@ mod tests {
         let first = ReferenceCompletion::new(Delayed::default());
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |packet| submit(packet, first.clone())), Ok(true));
         assert_eq!(pipeline.try_complete(), None);
+
         let failure = ReferenceCompletion::ready(Err("device failed".into()));
         assert_eq!(pipeline.try_submit(&batch, 2, &[&input], |packet| submit(packet, failure)), Ok(true));
+
         let next = Array::scalar(8u8).unwrap();
         assert_eq!(pipeline.try_submit(&batch, 3, &[&next], ready), Ok(true));
         assert_eq!(pipeline.try_complete(), Some((2, Err("device failed".into()))));
         assert_eq!(pipeline.try_complete(), Some((3, Ok(8))));
         assert_eq!(first.is_ready(), Ok(false));
+
         first.r#await().unwrap();
         assert_eq!(pipeline.try_complete(), Some((1, Ok(7))));
         assert_eq!(pipeline.try_complete(), None);
@@ -991,6 +1008,7 @@ mod tests {
         let (batch, input) = batch();
         let mut pipeline = Pipeline::new(&batch, 3).unwrap();
         let [first, second] = [(); 2].map(|()| ReferenceCompletion::new(Delayed::default()));
+
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |packet| submit(packet, first.clone())), Ok(true));
         assert_eq!(pipeline.try_submit(&batch, 2, &[&input], |packet| submit(packet, second.clone())), Ok(true));
         assert_eq!(pipeline.try_submit(&batch, 3, &[&input], ready), Ok(true));
@@ -1009,6 +1027,7 @@ mod tests {
         let mut pipeline = KernelPipeline::new(&batch, 2).unwrap();
         let budget = Duration::from_secs(1);
         assert_eq!(pipeline.complete_with_polling(budget), None);
+
         for (key, ready_after) in [(1, usize::MAX), (2, 2)] {
             let submit = |_| Ok::<_, ProgramError>(Counted { ready_after, ..Counted::default() });
             assert_eq!(pipeline.try_submit(&batch, key, &[&input], submit), Ok(true));
@@ -1026,6 +1045,7 @@ mod tests {
         let mut pipeline = Pipeline::new(&batch, 2).unwrap();
         let pending = ReferenceCompletion::new(Delayed::default());
         let failed = ReferenceCompletion::ready(Err("copy failed".into()));
+
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |packet| submit(packet, pending.clone())), Ok(true));
         assert_eq!(pipeline.try_submit(&batch, 2, &[&input], |packet| submit(packet, failed)), Ok(true));
         assert_eq!(pipeline.cancel(&2), Some(Err("copy failed".into())));
@@ -1042,6 +1062,7 @@ mod tests {
         let mut pipeline = KernelPipeline::new(&batch, 2).unwrap();
         let failed = ReferenceCompletion::ready(Err("first failed".into()));
         assert_eq!(pipeline.try_submit(&batch, Arc::new(1u8), &[&input], |packet| submit(packet, failed)), Ok(true));
+
         let key = Arc::new(2u8);
         let owner = Arc::downgrade(&key);
         let pending = ReferenceCompletion::new(Delayed { waited: AtomicBool::new(false), owner: Some(owner.clone()) });
@@ -1067,25 +1088,31 @@ mod tests {
             })
             .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })
         };
+
         let mut pipeline = KernelPipeline::new(&batch, 2).unwrap();
         let first = ReferenceCompletion::new(Delayed::default());
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |packet| write(1, packet, first.clone())), Ok(true));
+
         let second = ReferenceCompletion::ready(Ok(()));
         assert_eq!(
             pipeline.try_submit(&batch, 2, &[&input], |packet| write(1, packet, second.clone())),
             Err(ProgramError::InvalidArgument { message: "page 1 has a conflicting reservation".into() }),
         );
         assert_eq!(pipeline.try_submit(&batch, 2, &[&input], |packet| write(2, packet, second)), Ok(true));
+
         let (key, output) = pipeline.try_complete().unwrap();
         assert_eq!(key, 2);
+
         let (replacement, update) = output.unwrap();
         assert_eq!(update.commit(vec![[replacement]]), Ok(()));
         assert_eq!(first.is_ready(), Ok(false));
         assert_eq!(pipeline.cancel(&1), Some(Ok(())));
         assert_eq!(first.is_ready(), Ok(true));
+
         // Cancellation releases both the key and its tail at the original generation.
         let retry = ReferenceCompletion::ready(Ok(()));
         assert_eq!(pipeline.try_submit(&batch, 1, &[&input], |packet| write(1, packet, retry)), Ok(true));
+
         drop(pipeline);
         assert_eq!(pool.page(0), Ok((0, Arc::new([Array::scalar(1u8).unwrap()]))));
         assert_eq!(pool.page(1), Ok((0, Arc::new([Array::scalar(2u8).unwrap()]))));
@@ -1100,11 +1127,13 @@ mod tests {
             Err(ProgramError::InvalidArgument { message })
                 if message == "kernel input buffer capacity must be positive",
         ));
+
         thread::scope(|scope| {
             let mut pipeline = Dispatched::prepared(&batch, 1).unwrap();
             let workers = pipeline.dispatcher(scope, 1).unwrap();
             let slots = pipeline.slots.as_ptr();
             assert_eq!(pipeline.slots.len(), 1);
+
             let enqueue = |packet| dispatch(packet, ReferenceCompletion::ready(Ok(())));
             for key in 0..8 {
                 assert_eq!(pipeline.try_dispatch(&workers, &batch, key, &[&input], enqueue), Ok(true));
@@ -1125,12 +1154,14 @@ mod tests {
             let mut pipeline = Dispatched::new(&batch, 1).unwrap();
             assert!(matches!(pipeline.dispatcher(scope, 2), Err(ProgramError::InvalidArgument { message })
                 if message == "kernel worker count exceeds pipeline capacity"));
+
             let inline = pipeline.dispatcher(scope, 0).unwrap();
             let caller = thread::current().id();
             let enqueue = move |packet| {
                 assert_eq!(thread::current().id(), caller);
                 dispatch(packet, ReferenceCompletion::ready(Ok(())))
             };
+
             assert_eq!(pipeline.try_dispatch(&inline, &batch, 1, &[&input], enqueue), Ok(true));
             assert_eq!(pipeline.try_complete(), Some((1, Ok(7))));
             assert_eq!(pipeline.try_dispatch(&inline, &batch, 2, &[&input], |_| Err(error.clone())), Ok(true));
@@ -1146,8 +1177,10 @@ mod tests {
             pipeline.try_pack(&batch, 3, &[]).err(),
             Some(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
         );
+
         drop(pipeline.try_pack(&batch, 3, &[&input]).unwrap().unwrap());
         assert!(pipeline.is_empty());
+
         thread::scope(|scope| {
             let inline = pipeline.dispatcher(scope, 0).unwrap();
             let packet = pipeline.try_pack(&batch, 3, &[&input]).unwrap().unwrap();
@@ -1164,10 +1197,12 @@ mod tests {
         let prepared = batch.prepare_inputs([&input]).unwrap();
         let wrong = KernelInputBatch::new(vec![ArrayType::scalar(DataType::I8)]).unwrap();
         let mut incompatible = Dispatched::prepared(&wrong, 1).unwrap();
+
         assert_eq!(
             incompatible.try_prepare(3, &prepared).err(),
             Some(ProgramError::Type(TypeError::invalid("kernel input buffers belong to a different input batch"))),
         );
+
         thread::scope(|scope| {
             let mut pipeline = Dispatched::prepared(&batch, 1).unwrap();
             let workers = pipeline.dispatcher(scope, 1).unwrap();
@@ -1177,6 +1212,7 @@ mod tests {
                 sender.send(Arc::clone(&packet)).unwrap();
                 dispatch(packet, ReferenceCompletion::ready(Ok(())))
             };
+
             assert_eq!(packet.try_dispatch(&workers, enqueue), Ok(true));
             assert!(pipeline.try_prepare(4, &prepared).unwrap().is_none());
             assert_eq!(pipeline.complete(), Some((3, Ok(7))));
@@ -1185,6 +1221,7 @@ mod tests {
             let held = retained.recv_timeout(Duration::from_secs(5)).unwrap();
             let address = held.as_ptr();
             assert!(pipeline.try_prepare(3, &prepared).unwrap().is_none());
+
             drop(held);
             let packet = pipeline.try_prepare(3, &prepared).unwrap().unwrap();
             assert_eq!(packet.bytes.as_ptr(), address);
@@ -1206,13 +1243,16 @@ mod tests {
                 held.recv_timeout(timeout).unwrap();
                 dispatch(packet, ReferenceCompletion::ready(Ok(())))
             };
+
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 1, &[&input], first), Ok(true));
             running.recv_timeout(timeout).unwrap();
             assert_eq!(pipeline.try_complete(), None);
+
             let second = |packet| dispatch(packet, ReferenceCompletion::ready(Ok(())));
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 2, &[&other], second), Ok(true));
-            // The receiver lock must be released before entering a callback. Otherwise the second
-            // submission cannot pass the first, even with two workers.
+
+            // The receiver lock must be released before entering a callback. Otherwise the second submission cannot
+            // pass the first, even with two workers.
             let start = std::time::Instant::now();
             let finished = loop {
                 if let Some(result) = pipeline.try_complete() {
@@ -1222,6 +1262,7 @@ mod tests {
                 thread::yield_now();
             };
             assert_eq!(finished, (2, Ok(9)));
+
             release.send(()).unwrap();
             assert_eq!(pipeline.complete(), Some((1, Ok(7))));
         });
@@ -1241,19 +1282,23 @@ mod tests {
                 held.recv_timeout(Duration::from_secs(10)).unwrap();
                 dispatch(packet, ReferenceCompletion::ready(Ok(())))
             };
+
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 0, &[&input], first), Ok(true));
             running.recv_timeout(Duration::from_secs(10)).unwrap();
             let enqueue = |packet| dispatch(packet, ReferenceCompletion::ready(Ok(())));
             for key in 1..3 {
                 assert_eq!(pipeline.try_dispatch(&workers, &batch, key, &[&input], enqueue), Ok(true));
             }
+
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 3, &[], |_| panic!()), Ok(false));
             assert_eq!(other.try_dispatch(&workers, &batch, 3, &[&input], enqueue), Ok(true));
             assert_eq!(other.try_dispatch(&workers, &batch, 4, &[&input], |_| panic!()), Ok(false));
             assert_eq!(other.len(), 1);
+
             release.send(()).unwrap();
             assert_eq!(other.complete(), Some((3, Ok(7))));
             assert_eq!(other.try_dispatch(&workers, &batch, 4, &[&input], enqueue), Ok(true));
+
             drop(workers);
             assert_eq!(other.complete(), Some((4, Ok(7))));
             for key in 0..3 {
@@ -1272,16 +1317,20 @@ mod tests {
             let workers = pipeline.dispatcher(scope, 1).unwrap();
             let enqueue = |packet| dispatch(packet, pending.clone());
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 1, &[&input], enqueue), Ok(true));
+
             let failed = |packet| dispatch(packet, ReferenceCompletion::ready(Err("copy failed".into())));
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 2, &[&input], failed), Ok(true));
+
             let last = |packet| dispatch(packet, cancelled.clone());
             assert_eq!(pipeline.try_dispatch(&workers, &batch, 3, &[&input], last), Ok(true));
+
             // With one worker, draining the last key also establishes the return of the two earlier callbacks.
             assert_eq!(pipeline.cancel(&3), Some(Ok(())));
             assert_eq!(cancelled.is_ready(), Ok(true));
             assert_eq!(pipeline.try_complete(), Some((2, Err(ProgramError::MalformedProgram("copy failed".into())))));
             assert_eq!(pipeline.try_complete(), None);
             assert_eq!(pending.is_ready(), Ok(false));
+
             drop(pipeline);
             assert_eq!(pending.is_ready(), Ok(true));
         });
@@ -1317,8 +1366,10 @@ mod tests {
             let packet = pipeline.try_prepare(1, &prepared).unwrap().unwrap();
             assert_eq!(packet.try_dispatch(&workers, |bytes| dispatch(bytes, pending.clone())), Ok(true));
             assert!(pipeline.try_prepare(1, &prepared).unwrap().is_none());
+
             let packet = pipeline.try_prepare(2, &prepared).unwrap().unwrap();
             assert_eq!(packet.try_dispatch(&workers, |_| Err(failure.clone())), Ok(true));
+
             let packet = pipeline.try_prepare(3, &prepared).unwrap().unwrap();
             assert_eq!(packet.try_dispatch(&workers, |bytes| dispatch(bytes, cancelled.clone())), Ok(true));
             assert_eq!(pipeline.cancel(&3), Some(Ok(())));
@@ -1328,11 +1379,13 @@ mod tests {
 
             // Release the completed callback slots before the device drains. Neither key can observe a stale reply.
             assert!(pipeline.slots.iter().all(|slot| !slot.busy));
+
             let packet = pipeline.try_prepare(2, &prepared).unwrap().unwrap();
             let enqueue = |bytes| dispatch(bytes, ReferenceCompletion::ready(Err("copy failed".into())));
             assert_eq!(packet.try_dispatch(&workers, enqueue), Ok(true));
             assert_eq!(pipeline.cancel(&2), Some(Err(ProgramError::MalformedProgram("copy failed".into()))));
             assert_eq!(pending.is_ready(), Ok(false));
+
             drop(pipeline);
             assert_eq!(pending.is_ready(), Ok(true));
         });
@@ -1363,15 +1416,18 @@ mod tests {
                 held.recv_timeout(Duration::from_secs(10)).unwrap();
                 dispatch(bytes, ReferenceCompletion::ready(Ok(())))
             };
+
             assert_eq!(packet.try_dispatch(&workers, blocked), Ok(true));
             running.recv_timeout(Duration::from_secs(10)).unwrap();
             let enqueue = |bytes| dispatch(bytes, ReferenceCompletion::ready(Ok(())));
             let packet = other.try_prepare(1, &prepared).unwrap().unwrap();
             assert_eq!(packet.try_dispatch(&workers, enqueue), Ok(true));
+
             let rejected = other.try_prepare(2, &prepared).unwrap().unwrap();
             assert_eq!(rejected.try_dispatch(&workers, |_| panic!("queue full")), Ok(false));
             assert_eq!(other.len(), 1);
             assert_eq!(other.slots[1].receiver().try_recv().err(), Some(mpsc::TryRecvError::Empty));
+
             let rejected = other.try_prepare(2, &prepared).unwrap().unwrap();
             let capture = FailingDrop;
             let failed = catch_unwind(AssertUnwindSafe(|| {
@@ -1380,11 +1436,14 @@ mod tests {
                     enqueue(bytes)
                 })
             }));
+
             assert!(failed.is_err());
             assert_eq!(other.slots[1].receiver().try_recv().err(), Some(mpsc::TryRecvError::Empty));
+
             release.send(()).unwrap();
             assert_eq!(first.complete(), Some((0, Ok(7))));
             assert_eq!(other.complete(), Some((1, Ok(7))));
+
             let retry = other.try_prepare(2, &prepared).unwrap().unwrap();
             assert_eq!(retry.try_dispatch(&workers, enqueue), Ok(true));
             drop(workers);
@@ -1409,6 +1468,7 @@ mod tests {
                 held.recv_timeout(Duration::from_secs(10)).unwrap();
                 dispatch(bytes, completion)
             };
+
             assert_eq!(pipeline.try_dispatch(&workers, &batch, key, &[&input], enqueue), Ok(true));
             running.recv_timeout(Duration::from_secs(10)).unwrap();
             drop(workers);
@@ -1416,6 +1476,7 @@ mod tests {
             assert!(!drain.is_finished());
             assert!(owner.upgrade().is_some());
             assert_eq!(pending.is_ready(), Ok(false));
+
             release.send(()).unwrap();
             drain.join().unwrap();
             assert_eq!(pending.is_ready(), Ok(true));
@@ -1438,11 +1499,13 @@ mod tests {
                     held.recv_timeout(Duration::from_secs(10)).unwrap();
                     panic!("worker failed");
                 };
+
                 assert_eq!(pipeline.try_dispatch(&workers, &batch, 1, &[&input], blocked), Ok(true));
                 running.recv_timeout(Duration::from_secs(10)).unwrap();
                 let skipped = |_| panic!("worker already terminated");
                 assert_eq!(pipeline.try_dispatch(&workers, &batch, 2, &[&input], skipped), Ok(true));
                 release.send(()).unwrap();
+
                 // Dropping the last receiver also disconnects the queued request. Both keys must drain.
                 let active = pipeline.cancel(&1);
                 let queued = pipeline.cancel(&2);
@@ -1451,6 +1514,7 @@ mod tests {
             });
         });
         assert!(result.is_err());
+
         let failed = Some(Err(dispatch_failure()));
         assert_eq!(receiver.try_recv(), Ok((failed.clone(), failed, Err(dispatch_failure()), true)));
     }

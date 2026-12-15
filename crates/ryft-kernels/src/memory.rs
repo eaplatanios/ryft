@@ -43,8 +43,8 @@
 //!
 //! # Kernel Calls
 //!
-//! Scratch storage, window validity, and asynchronous copies depend on the kernel invocation that owns them
-//! (i.e., its region scope, grid point, and pending copies). [`ScratchOperation`], [`WindowMaskOperation`],
+//! Scratch storage, window validity, and asynchronous copies depend on the kernel invocation that owns them (i.e., its
+//! region scope, grid point, and pending copies). [`ScratchOperation`], [`WindowMaskOperation`],
 //! [`AsyncCopyOperation`], and [`WaitOperation`] must therefore run inside a kernel call. Ordinary interpretation of
 //! these operations fails with [`KernelMemoryError::RequiresKernelInvocation`], so partial evaluation keeps them
 //! residual even when every input is known. Masked accesses have an ordinary eager interpretation over
@@ -919,12 +919,14 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         reference.update(|current| {
             let sum_bytes = current.add(&updated)?.logical_bytes();
             let mut blended = current.logical_bytes();
+
             for (element, &active) in masks.iter().enumerate() {
                 if active {
                     let range = element * width..(element + 1) * width;
                     blended[range.clone()].copy_from_slice(&sum_bytes[range]);
                 }
             }
+
             Ok((Array::from_logical_bytes(view_referent, &blended)?, ()))
         })?;
 
@@ -940,22 +942,22 @@ impl<C: Context<Type = ArrayIrType, Operation: From<MaskedAtomicAddUpdateOperati
 /// Canonical operation name for [`WindowMaskOperation`].
 pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 
-/// Returns which elements of a selected reference view are valid for the current grid point. The base input is an
-/// array reference, followed by the dynamic index bindings of [`Self::transforms`]. The selected referent view must
-/// have a physical element data type and a static shape, and the output is a dense Boolean array with the shape,
-/// memory placement, dimension sharding, reduced axes, and manual variation of that selected referent view, without
-/// any pending reduction state, which is true exactly at the valid elements. A parameter window with
+/// Returns which elements of a selected reference view are valid for the current grid point. The base input is an array
+/// reference, followed by the dynamic index bindings of [`Self::transforms`]. The selected referent view must have a
+/// physical element data type and a static shape, and the output is a dense Boolean array with the shape, memory
+/// placement, dimension sharding, reduced axes, and manual variation of that selected referent view, without any
+/// pending reduction state, which is true exactly at the valid elements. A parameter window with
 /// [`BoundaryPolicy::Masked`](crate::BoundaryPolicy::Masked) is a fixed size tile whose elements beyond the edge of the
 /// full array are invalid padding at edge grid points, so its mask is `false` at those elements. Every element of every
 /// other reference (e.g., an in-bounds parameter window or scratch storage) is valid, so its mask is `true` everywhere.
 ///
 /// This operation reads and writes no storage, so it declares no reference effects and its reference input is not a
-/// reference access. It is therefore legal before anything is written to a write-only output, it never conflicts with
-/// a pending [`AsyncCopyOperation`], and it is not an unmasked access of a padded window. Its output is the canonical
+/// reference access. It is therefore legal before anything is written to a write-only output, it never conflicts with a
+/// pending [`AsyncCopyOperation`], and it is not an unmasked access of a padded window. Its output is the canonical
 /// mask of a [`MaskedStoreOperation`] that initializes a whole masked window, which is the Triton idiom
-/// `tl.store(pointer, value, mask=in_bounds_mask)`. The [initialization analysis](crate::initialization) credits
-/// such a store as a definite write of the whole reference. This operation must run inside a kernel call because
-/// window validity depends on the grid point.
+/// `tl.store(pointer, value, mask=in_bounds_mask)`. The [initialization analysis](crate::initialization) credits such a
+/// store as a definite write of the whole reference. This operation must run inside a kernel call because window
+/// validity depends on the grid point.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowMaskOperation {
@@ -1239,10 +1241,12 @@ impl Operation for AsyncCopyOperation {
         if self.source_transforms.is_empty() && self.destination_transforms.is_empty() {
             return Ok(());
         }
+
         operation.bracketed(|operation| {
             if !self.source_transforms.is_empty() {
                 operation.list("source_transforms", &self.source_transforms)?;
             }
+
             if !self.destination_transforms.is_empty() {
                 operation.list("destination_transforms", &self.destination_transforms)?;
             }
@@ -1264,6 +1268,7 @@ impl ReferenceAccessOperation for AsyncCopyOperation {
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
         let source_end = 2 + self.source_transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
         match input_index {
             0 => Some(ReferenceAccessDescriptor::new(&self.source_transforms, 2..source_end)),
             1 => Some(ReferenceAccessDescriptor::new(
@@ -1339,6 +1344,7 @@ impl Operation for WaitOperation {
                 WAIT_OPERATION_NAME, input_types[0], expected,
             )));
         }
+
         Ok(vec![])
     }
 
@@ -1496,13 +1502,12 @@ fn validate_masked_types(
 /// Interprets a masked load, store, or swap over one resolved reference view. When every mask element is inactive,
 /// `reference` is not accessed at all, so a completely inactive access never touches frozen or uninitialized storage.
 /// When at least one mask element is active, the selected view is read or written as a whole view in a single
-/// transaction and blended elementwise in logical byte order, returning an [`Array`] typed with `output_type`
-/// so manual variation inferred from dynamic transform indices is preserved.
+/// transaction and blended elementwise in logical byte order, returning an [`Array`] typed with `output_type` so manual
+/// variation inferred from dynamic transform indices is preserved.
 ///
-/// The two optional arrays select the kind of access. A `replacement` makes the access write its active elements,
-/// and an `other` value makes the access return a result whose inactive elements come from `other`. A load therefore
-/// passes only `other`, a store passes only `replacement`, and a swap passes both. The caller has validated all input
-/// types.
+/// The two optional arrays select the kind of access. A `replacement` makes the access write its active elements, and
+/// an `other` value makes the access return a result whose inactive elements come from `other`. A load therefore passes
+/// only `other`, a store passes only `replacement`, and a swap passes both. The caller has validated all input types.
 fn interpret_masked_memory(
     reference: &ArrayReference<Array>,
     mask: &Array,
@@ -1534,14 +1539,17 @@ fn interpret_masked_memory(
         }
         (Some(replacement), _, false) => Some(reference.update(|current| {
             let previous = current.logical_bytes();
+
             let mut blended = previous.clone();
             let replacement_bytes = replacement.logical_bytes();
+
             for (element, &active) in masks.iter().enumerate() {
                 if active {
                     let range = element * width..(element + 1) * width;
                     blended[range.clone()].copy_from_slice(&replacement_bytes[range]);
                 }
             }
+
             Ok((Array::from_logical_bytes(view_referent, &blended)?, previous))
         })?),
     };
@@ -1552,6 +1560,7 @@ fn interpret_masked_memory(
 
     let current = current.unwrap();
     let mut output_bytes = other.logical_bytes();
+
     for (element, active) in masks.into_iter().enumerate() {
         if active {
             let range = element * width..(element + 1) * width;
@@ -1678,6 +1687,7 @@ mod tests {
             referent: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
             alignment: 3,
         };
+
         assert_eq!(
             ScratchOperation::decode(wire, &SerializationDecoder::new(Vec::new())),
             Err(SerializationError::Program(ProgramError::custom(KernelMemoryError::InvalidAlignment {
@@ -1689,6 +1699,7 @@ mod tests {
     #[test]
     fn test_scratch_operation_type_inference() {
         let referent = ArrayType::new_static(DataType::I32, vec![2]);
+
         check_operation_type_inference!(
             operation = ScratchOperation::new(referent.clone(), 4).unwrap(),
             cases = [{
@@ -1702,10 +1713,12 @@ mod tests {
     fn test_scratch_operation_type_inference_rejects_nonzero_arity() {
         let referent = ArrayType::new_static(DataType::I32, vec![2]);
         let operation = ScratchOperation::new(referent.clone(), 4).unwrap();
+
         check_operation_type_inference!(
             operation = operation.clone(),
             cases = [{ input_types = [ArrayIrType::Array(referent)], error = "expected 0 inputs but got 1" }],
         );
+
         assert_eq!(
             operation.infer_output_types(&[], &[RegionInterface::new(vec![], vec![], EffectClasses::NONE)]),
             Err(TypeError::invalid("expected 0 regions but got 1")),
@@ -1802,6 +1815,7 @@ mod tests {
         let reference = ArrayIrType::Reference(ReferenceType::new(referent.clone()));
         let mask = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, vec![2]));
         let other = ArrayIrType::Array(referent.clone());
+
         check_operation_type_inference!(
             operation = MaskedLoadOperation::new(),
             cases = [
@@ -1835,6 +1849,7 @@ mod tests {
         // The transforms select the referent view that the mask and the fill must match.
         let matrix = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![3, 2])));
         let index = ArrayIrType::Array(ArrayType::scalar(DataType::I64));
+
         check_operation_type_inference!(
             operation = MaskedLoadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
                 axis: 0,
@@ -1868,6 +1883,7 @@ mod tests {
     #[test]
     fn test_masked_load_operation_render() {
         assert_eq!(MaskedLoadOperation::new().to_string(), "masked_load");
+
         let operation = MaskedLoadOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
@@ -1909,6 +1925,7 @@ mod tests {
         let reference = ArrayReference::new(Array::vector(vec![10i32, 20]).unwrap());
         let mask = ArrayIrValue::Array(Array::vector(vec![true, false]).unwrap());
         let other = ArrayIrValue::Array(Array::vector(vec![-1i32, -2]).unwrap());
+
         assert_eq!(
             context.bind(MaskedLoadOperation::new(), vec![], &[ArrayIrValue::Reference(reference), mask, other]),
             Ok(vec![ArrayIrValue::Array(Array::vector(vec![10i32, -2]).unwrap())]),
@@ -1923,6 +1940,7 @@ mod tests {
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
         ]);
+
         assert_eq!(
             context.bind(
                 operation,
@@ -1949,10 +1967,12 @@ mod tests {
         let other = Array::from_elements(other_type.clone(), &[-1i32, -2]).unwrap();
         let index_type = ArrayType::scalar(DataType::I64).with_sharding(varying_scalar).unwrap();
         let index = Array::from_elements(index_type, &[1i64]).unwrap();
+
         let operation = MaskedLoadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
             axis: 0,
             index: ArrayReferenceTransformIndex::Dynamic,
         }]);
+
         for (mask_elements, expected_elements) in [([true, false], [30i32, -2]), ([false, false], [-1i32, -2])] {
             let outputs = context
                 .bind(
@@ -1978,6 +1998,7 @@ mod tests {
         let reference = ArrayReference::new(Array::vector(vec![10i32, 20]).unwrap());
         reference.freeze().unwrap();
         let other = ArrayIrValue::Array(Array::vector(vec![-1i32, -2]).unwrap());
+
         assert_eq!(
             context.bind(
                 MaskedLoadOperation::new(),
@@ -2025,6 +2046,7 @@ mod tests {
         let reference = ArrayIrType::Reference(ReferenceType::new(referent.clone()));
         let mask = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, vec![2]));
         let value = ArrayIrType::Array(referent);
+
         check_operation_type_inference!(
             operation = MaskedStoreOperation::new(),
             cases = [
@@ -2104,6 +2126,7 @@ mod tests {
         let root = ArrayReference::new(Array::vector(vec![1i32, 2, 3]).unwrap());
         let operation = MaskedStoreOperation::new()
             .with_transforms(vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }]);
+
         assert_eq!(
             context.bind(
                 operation,
@@ -2141,6 +2164,7 @@ mod tests {
         let mask = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, vec![2]));
         let value = ArrayIrType::Array(referent);
         let wide = ArrayIrType::Array(ArrayType::new_static(DataType::I64, vec![2]));
+
         check_operation_type_inference!(
             operation = MaskedSwapOperation::new(),
             cases = [
@@ -2246,6 +2270,7 @@ mod tests {
             axis: 0,
             index: ArrayReferenceTransformIndex::Dynamic,
         }]);
+
         assert_eq!(
             context.bind(
                 operation,
@@ -2278,6 +2303,7 @@ mod tests {
         let sharded_mask = Array::from_elements(sharded_mask_type, &[true, false, false, true]).unwrap();
         let replacement = Array::from_elements(sharded_type.clone(), &[10i32, 20, 30, 40]).unwrap();
         let fallback = Array::from_elements(sharded_type.clone(), &[-1i32, -2, -3, -4]).unwrap();
+
         assert_eq!(
             context.bind(
                 MaskedSwapOperation::new(),
@@ -2331,7 +2357,9 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+
         let replicated_mask = ArrayIrType::Array(mask_type.with_sharding(Sharding::replicated(mesh, 1)).unwrap());
+
         check_operation_type_inference!(
             operation = MaskedAtomicAddUpdateOperation::new(),
             cases = [
@@ -2386,6 +2414,7 @@ mod tests {
         // Transforms select the referent view that the update and mask must match.
         let matrix = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![3, 2])));
         let index = ArrayIrType::Array(ArrayType::scalar(DataType::I64));
+
         check_operation_type_inference!(
             operation = MaskedAtomicAddUpdateOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
                 axis: 0,
@@ -2419,6 +2448,7 @@ mod tests {
     #[test]
     fn test_masked_atomic_add_update_operation_render() {
         assert_eq!(MaskedAtomicAddUpdateOperation::new().to_string(), "masked_atomic_add_update");
+
         let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
@@ -2464,6 +2494,7 @@ mod tests {
             .with_layout(Layout::Strided(StridedLayout::new(vec![4, 8])));
         let reference = ArrayReference::new(Array::from_elements(strided_type.clone(), &[1i32, 2, 3, 4]).unwrap());
         let update = Array::from_elements(strided_type.clone(), &[10i32, 20, 30, 40]).unwrap();
+
         assert_eq!(
             context.bind(
                 MaskedAtomicAddUpdateOperation::new(),
@@ -2529,6 +2560,7 @@ mod tests {
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
         ]);
+
         assert_eq!(
             context.bind(
                 operation,
@@ -2548,8 +2580,8 @@ mod tests {
     #[test]
     fn test_masked_atomic_add_update_operation_interpretation_is_atomic() {
         // Partially masked atomic adds into the first element race with plain `add_update` calls into the second
-        // element of the same storage. A partially masked add rewrites its whole view, so it must read and write in
-        // one transaction of the allocation, or it would overwrite concurrent updates of its inactive elements.
+        // element of the same storage. A partially masked add rewrites its whole view, so it must read and write in one
+        // transaction of the allocation, or it would overwrite concurrent updates of its inactive elements.
         let reference = ArrayReference::new(Array::vector(vec![0i32, 0]).unwrap());
         std::thread::scope(|scope| {
             for _ in 0..2 {
@@ -2564,6 +2596,7 @@ mod tests {
                         assert_eq!(context.bind(MaskedAtomicAddUpdateOperation::new(), vec![], &inputs), Ok(vec![]));
                     }
                 });
+
                 scope.spawn(|| {
                     let update = Array::vector(vec![0i32, 1]).unwrap();
                     for _ in 0..1000 {
@@ -2572,6 +2605,7 @@ mod tests {
                 });
             }
         });
+
         assert_eq!(reference.read(), Ok(Array::vector(vec![2000i32, 2000]).unwrap()));
     }
 
@@ -2598,6 +2632,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&empty).unwrap(), r#"{"transforms":[]}"#);
         assert_eq!(serde_json::from_str::<WindowMaskOperation>(r#"{"transforms":[]}"#).unwrap(), empty);
         assert!(serde_json::from_str::<WindowMaskOperation>("{}").is_err());
+
         let viewed = WindowMaskOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
@@ -2610,10 +2645,12 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 3).unwrap();
         let wire = <KernelOperation>::WindowMask(viewed.clone()).encode(&[], &mut encoder).unwrap();
+
         assert_eq!(
             encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
+
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 3).unwrap();
         assert_eq!(<KernelOperation>::decode(wire, &[], &decoder), Ok(<KernelOperation>::WindowMask(viewed)));
@@ -2629,6 +2666,7 @@ mod tests {
         let dimension =
             Dimension::Dynamic(DimensionVariable::new("size", DimensionBounds::non_negative(Some(4)).unwrap()));
         let dynamic = ArrayType::new(DataType::I32, Shape::new(vec![dimension]));
+
         check_operation_type_inference!(
             operation = WindowMaskOperation::new(),
             cases = [
@@ -2664,6 +2702,7 @@ mod tests {
                 },
             ],
         );
+
         assert_eq!(
             WindowMaskOperation::new().infer_output_types(
                 std::slice::from_ref(&reference),
@@ -2672,8 +2711,8 @@ mod tests {
             Err(TypeError::invalid("expected 0 regions but got 1")),
         );
 
-        // Transforms, memory placement, dimension sharding, reduced axes, and manual variation propagate to the
-        // Boolean output while explicit layouts and pending reduction state are cleared.
+        // Transforms, memory placement, dimension sharding, reduced axes, and manual variation propagate to the Boolean
+        // output while explicit layouts and pending reduction state are cleared.
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("r", 2, MeshAxisType::Explicit).unwrap(),
@@ -2681,6 +2720,7 @@ mod tests {
             MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
         ])
         .unwrap();
+
         let referent_sharding =
             Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])])
                 .unwrap()
@@ -2698,6 +2738,7 @@ mod tests {
             .with_memory(Memory::Host { pinned: true })
             .with_sharding(index_sharding)
             .unwrap();
+
         let expected_sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])])
             .unwrap()
             .with_reduced_axes(["r"])
@@ -2708,6 +2749,7 @@ mod tests {
             .with_memory(Memory::Host { pinned: true })
             .with_sharding(expected_sharding)
             .unwrap();
+
         check_operation_type_inference!(
             operation = WindowMaskOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
                 axis: 0,
@@ -2732,6 +2774,7 @@ mod tests {
     #[test]
     fn test_window_mask_operation_render() {
         assert_eq!(WindowMaskOperation::new().to_string(), "window_mask");
+
         let operation = WindowMaskOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
@@ -2800,6 +2843,7 @@ mod tests {
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         let zero = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Zero)));
         let different = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![3])));
+
         check_operation_type_inference!(
             operation = AsyncCopyOperation::new(),
             cases = [
@@ -2834,6 +2878,7 @@ mod tests {
     fn test_async_copy_operation_type_inference_transforms() {
         let source = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [2, 3])));
         let destination = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [5])));
+
         check_operation_type_inference!(
             operation = AsyncCopyOperation::new()
                 .with_source_transforms(vec![ArrayReferenceTransform::Index {
@@ -2886,6 +2931,7 @@ mod tests {
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] },
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(2) },
         ];
+
         assert_eq!(
             AsyncCopyOperation::new().with_source_transforms(source.clone()).to_string(),
             "async_copy [source_transforms=[index(axis=0, index=dynamic)]]",
@@ -2939,6 +2985,7 @@ mod tests {
             .with_source_transforms(transforms.clone())
             .with_destination_transforms(transforms.clone());
         let replaced = operation.with_reference_access_transforms(0, vec![]).unwrap();
+
         assert_eq!(replaced, AsyncCopyOperation::new().with_destination_transforms(transforms.clone()));
         assert_eq!(replaced.reference_access_descriptor(1).unwrap().bindings(), 2..3);
         assert_eq!(
@@ -2978,6 +3025,7 @@ mod tests {
     fn test_wait_operation_type_inference() {
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         let invalid = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::I32)));
+
         check_operation_type_inference!(
             operation = WaitOperation::new(),
             cases = [
@@ -2995,6 +3043,7 @@ mod tests {
                 },
             ],
         );
+
         assert_eq!(
             WaitOperation::new().infer_output_types(
                 std::slice::from_ref(&token),
@@ -3033,6 +3082,7 @@ mod tests {
     #[test]
     fn test_wait_operation_with_reference_access_transforms() {
         assert_eq!(WaitOperation::new().with_reference_access_transforms(0, vec![]), Ok(WaitOperation::new()));
+
         let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
         assert_eq!(
             WaitOperation::new().with_reference_access_transforms(0, vec![transform]),
@@ -3054,6 +3104,7 @@ mod tests {
         let token = ArrayIrValue::Reference(ArrayReference::new(
             Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap(),
         ));
+
         assert_eq!(
             context.bind(WaitOperation::new(), vec![], &[token]),
             Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: WAIT_OPERATION_NAME })),
@@ -3080,6 +3131,7 @@ mod tests {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let varying = Sharding::replicated(mesh, 1).with_varying_manual_axes(["m"]).unwrap();
         let varying_referent = referent.with_sharding(varying.clone()).unwrap();
+
         for mask in [mask.clone().with_sharding(varying).unwrap(), mask] {
             assert_eq!(
                 validate_masked_types(
@@ -3106,6 +3158,7 @@ mod tests {
             validate_masked_types(&[], &[], 3, 1, &[], ReferenceAccessMode::Read),
             Err(TypeError::invalid("expected 3 inputs but got 0")),
         );
+
         let referent = ArrayType::new_static(DataType::I32, vec![2]);
         let mask = ArrayType::new_static(DataType::Boolean, vec![2]);
         assert_eq!(
@@ -3206,6 +3259,7 @@ mod tests {
             .clone()
             .with_sharding(Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap())
             .unwrap();
+
         assert_eq!(
             validate_masked_types(
                 &[ReferenceType::new(referent.clone()).into(), unreduced_mask.clone().into(), referent.clone().into()],
@@ -3252,6 +3306,7 @@ mod tests {
             .clone()
             .with_sharding(Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["m"]).unwrap())
             .unwrap();
+
         assert_eq!(
             validate_masked_types(
                 &[
@@ -3289,6 +3344,7 @@ mod tests {
             .clone()
             .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
             .unwrap();
+
         assert_eq!(
             validate_masked_types(
                 &[
@@ -3307,6 +3363,7 @@ mod tests {
                 referent.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap(),
             ))),
         );
+
         let replicated_mask = mask_base.with_sharding(Sharding::replicated(mesh, 1)).unwrap();
         assert_eq!(
             validate_masked_types(
@@ -3360,6 +3417,7 @@ mod tests {
         let replacement = Array::vector(vec![10i32, 20]).unwrap();
         let partial = Array::vector(vec![false, true]).unwrap();
         let full = Array::vector(vec![true, true]).unwrap();
+
         assert_eq!(interpret_masked_memory(&reference, &partial, Some(&replacement), None, &referent), Ok(None));
         assert_eq!(reference.read(), Ok(Array::vector(vec![1i32, 20]).unwrap()));
         assert_eq!(interpret_masked_memory(&reference, &full, Some(&replacement), None, &referent), Ok(None));
@@ -3382,6 +3440,7 @@ mod tests {
         let replacement = Array::from_elements(strided_type.clone(), &[10i32, 20, 30, 40]).unwrap();
         let fallback = Array::from_elements(strided_type.clone(), &[-1i32, -2, -3, -4]).unwrap();
         let mask = Array::matrix(2, 2, vec![true, false, false, true]).unwrap();
+
         assert_eq!(
             interpret_masked_memory(&strided_reference, &mask, Some(&replacement), Some(&fallback), &strided_type),
             Ok(Some(Array::from_elements(strided_type.clone(), &[1i32, -2, -3, 4]).unwrap())),

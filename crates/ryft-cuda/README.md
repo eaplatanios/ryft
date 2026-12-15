@@ -160,11 +160,14 @@ failures during drop.
 
 ### XLA Integration
 
-Enable `cuda` and `xla` on `ryft` to use `ryft::cuda::xla`. Use `CudaKernelCustomCallAdapter`
-to describe an artifact as an XLA custom call. Install the handler in a Ryft session through `RuntimeExtensions` using
-`unsafe { ryft::cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`. The `cuda-12` and `cuda-13`
-features include `xla` and select the corresponding PJRT plugin. The [cuTile example][example] shows how to compile and
-execute a kernel in a session.
+Enable `cuda-12` or `cuda-13` on `ryft` to select the corresponding CUDA PJRT plugin. Either feature enables `cuda`
+and `xla`, even with default features disabled. To build the adapter without selecting a plugin, enable `cuda` and
+`xla` directly.
+
+Use `ryft::cuda::xla::CudaKernelCustomCallAdapter` to describe an artifact as an XLA custom call. Install the handler
+in a Ryft session through `RuntimeExtensions` using `unsafe { ryft::cuda::xla::runtime_provider() }` or
+`runtime_provider_with_cache_limits`. The [cuTile example][example] shows how to compile and execute a kernel in a
+session.
 
 For direct execution of an extracted artifact, pass `KernelCustomCall::operation()` to
 `CudaKernelCustomCallAdapter::from_custom_call`. Its semantic digest identifies the inputs that a subdivided map reads.

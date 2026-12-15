@@ -45,6 +45,7 @@ def log(job):
                 lines.append("matrix_limit " + json.dumps(dict(tiles=32, batches=1024, variant="direct",
                                                               window=32, stages=0, requested_depth=0,
                                                               required=50000, maximum=49152, reverse=reverse)))
+
             for variant in list(workloads.matrix.schedules(tiles))[::(-1 if reverse else 1)]:
                 if tiles == 32 and variant == "direct":
                     continue
@@ -63,6 +64,7 @@ def log(job):
                 lines.append("tensor_memory " + json.dumps(row))
     else:
         modes = list(workloads.pages.UPLOADS if name == "pages" else workloads.pages.PAGE_MODES)
+
         for mode in modes[::-1] if reverse else modes:
             row = {field: [2] * 39 for field in workloads.pages.TIMINGS}
             scratch = [8] if mode in ("Direct", "Batched") else [8, 8, 8]
@@ -102,6 +104,7 @@ def trace(db):
         for tick, mask in enumerate(workloads.MASKS):
             start = base + 100 + 100 * tick
             transfers.extend((start + index, 1, size) for index, size in enumerate(sizes))
+
             if tick in (12, 25):
                 transfers.append((start + 20, 1, 64))
             if tick % 13 != 8:
@@ -179,6 +182,7 @@ class BenchmarkTest(unittest.TestCase):
             path = self.output / (job["id"] + ".log")
             path.write_text(log(job))
             manifest["files"][path.name] = analyze.digest(path)
+
             if profile:
                 db = path.with_suffix(".sqlite")
                 raw = self.output / "profile"
@@ -190,6 +194,7 @@ class BenchmarkTest(unittest.TestCase):
                     db.write_bytes(reduced.serialize())
                 raw.unlink()
                 manifest["files"][db.name] = analyze.digest(db)
+
         path = self.output / "run.json"
         analyze.write(path, manifest)
         (self.output / "run.sha256").write_text(analyze.digest(path))
@@ -220,6 +225,7 @@ class BenchmarkTest(unittest.TestCase):
         case = plan["cases"]["pages"]
         text = log(job)
         rows = text.splitlines()
+
         for bad in (text.replace("adapter CuTile", "adapter Mosaic"), text.replace("12.1", "12.0"),
                     text.replace(SUCCESS, "FAILED"), text + "\npanicked at failed reference check",
                     text.replace("false", "true"), text.replace("[1, 3", "[3, 1"),
@@ -229,6 +235,7 @@ class BenchmarkTest(unittest.TestCase):
                     "\n".join([rows[0], SUCCESS]), text.replace('"step_ns": [10, ', '"step_ns": [', 1)):
             with self.subTest(text=bad[:80]), self.assertRaises(ValueError):
                 workloads.validate(job, case, "12.1", bad)
+
         # A valid one-adapter log must fail a request for two, even when the test exits successfully.
         extra = dict(case, adapters=["CuTile", "Mosaic"])
         with self.assertRaisesRegex(ValueError, "CUDA adapter"):
@@ -243,6 +250,7 @@ class BenchmarkTest(unittest.TestCase):
             dict(workload="matrix", adapter="Mosaic", tiles=32, variant="direct", status="unsupported")
         ])
         self.assertEqual(report["trials"]["0-matrix-0-A"][0]["metrics"]["host_median_ns"], 16.5)
+
         job = manifest["plan"]["jobs"][0]
         text = log(job)
         finite = [line for line in text.splitlines() if '"loop' not in line and '"window_pair"' not in line]
@@ -274,9 +282,11 @@ class BenchmarkTest(unittest.TestCase):
             "sum_of_products/specialized", "sum_of_products/xla",
         ])
         self.assertEqual({row["metric"] for row in report["comparisons"]}, {"host_median_ns"})
+
         job = manifest["plan"]["jobs"][0]
         self.assertEqual(job["env"]["RYFT_KERNEL_TENSOR_MEMORY"], "forward")
         self.assertEqual(report["trials"][job["id"]][0]["metrics"]["host_median_ns"], 16.5)
+
         text = log(job)
         lines = text.splitlines()
         for bad in ("\n".join(lines[0:1] + lines[2:]), "\n".join([lines[0], lines[2], lines[1], *lines[3:]]),
@@ -299,6 +309,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(report["comparisons"], [])
         job = manifest["plan"]["jobs"][0]
         rows = report["trials"][job["id"]]
+
         # The XLA sum spans both launches, including the gap between them.
         self.assertEqual([row["metrics"]["device_p95_ns"] for row in rows], [10, 11, 10, 11, 12, 113])
         with closing(sqlite3.connect(self.output / (job["id"] + ".sqlite"))) as db:
@@ -345,6 +356,7 @@ class BenchmarkTest(unittest.TestCase):
                 CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start, end, deviceId, gridX, gridY, gridZ, shortName,
                     graphNodeId, registersPerThread, staticSharedMemory, dynamicSharedMemory);
             """)
+
             for invocation, first in enumerate([0, *range(36), 0, 0]):
                 for offset in range(2):
                     index = (first + offset) % 2
@@ -353,10 +365,12 @@ class BenchmarkTest(unittest.TestCase):
                     db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 0, 1024, 1, 1, 1, 0, 32, 0, ?)",
                                (start, start + duration, rows[index]["shared_bytes"]))
             db.commit()
+
         with closing(sqlite3.connect(":memory:", uri=True)) as db:
             workloads.matrix.extract(db, trace)
             workloads.matrix.attach(db, [rows])
             self.assertEqual([row["device_median_ns"] for row in rows], [20, 30])
+
             db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET dynamicSharedMemory = 0 WHERE start = 0")
             with self.assertRaisesRegex(ValueError, "inconsistent matrix launch resources"):
                 workloads.matrix.attach(db, [rows])
@@ -399,12 +413,14 @@ class BenchmarkTest(unittest.TestCase):
         (root / "Cargo.toml").write_text(f'[workspace]\nmembers = {json.dumps([*members, "crates/other"])}\n')
         package = Path("crates/ryft-kernels")
         (root / package / "Cargo.toml").write_text("[features]\n[dev-dependencies]\n")
+
         tools = root / package / "tools/benchmarks"
         (tools / "kernels").mkdir(parents=True)
         (tools / "kernels/attention.rs").write_text("// local fixture")
         (tools / "benchmark.toml").write_text(
             '[[test]]\nname = "bench"\n[features]\ngpu = []\n[dev-dependencies]\nadapter.workspace = true\n'
         )
+
         original = analyze.tree_digest(root)
         with patch.object(run, "ROOT", root):
             inputs = run.snapshot(self.output, None, baseline)
@@ -412,6 +428,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(inputs["attention"], analyze.digest(tools / "kernels/attention.rs"))
         self.assertEqual(inputs["sources"]["A"], analyze.tree_digest(baseline))
         self.assertNotEqual(inputs["sources"]["A"], inputs["sources"]["B"])
+
         workspace = self.output / "workspace"
         self.assertEqual(tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]["members"], members)
         manifest = tomllib.loads((workspace / package / "Cargo.toml").read_text())
@@ -424,6 +441,7 @@ class BenchmarkTest(unittest.TestCase):
         commands = {"nvidia-smi": devices, "rustc": "rustc", "cargo": "cargo", "nsys": "nsys"}
         expected = dict(index=4, uuid="GPU-def", name="NVIDIA B200", capability="10.0", driver="600",
                         compiler="rustc", cargo="cargo", cpu_affinity=[1, 2], rustflags=None)
+
         with (patch.dict(run.os.environ, {"CUDA_VISIBLE_DEVICES": "4"}, clear=True),
               patch.object(run.os, "sched_getaffinity", create=True, return_value={2, 1}),
               patch.object(run, "command", side_effect=lambda name, *args: commands[name]),
@@ -432,11 +450,13 @@ class BenchmarkTest(unittest.TestCase):
             for hidden in ("0", "GPU-abc", "GPU-d", "8"):
                 with self.subTest(gpu=hidden), self.assertRaisesRegex(ValueError, "visible physical GPU"):
                     run.machine(False, hidden)
+
             visible.return_value = {"GPU-def", "GPU-abc"}
             with self.assertRaisesRegex(ValueError, "--gpu"):
                 run.machine(False)
             self.assertEqual(run.machine(False, "4"), expected)
             self.assertEqual(run.machine(True, "GPU-def"), dict(expected, nsys="nsys"))
+
             visible.return_value = set()
             with self.assertRaisesRegex(ValueError, "no CUDA devices"):
                 run.machine(False)
@@ -451,12 +471,14 @@ class BenchmarkTest(unittest.TestCase):
         profiler = self.output / "nsys"
         profiler.write_text('#!/bin/sh\necho "$CUDA_VISIBLE_DEVICES"\nexec ../test-A\n')
         profiler.chmod(0o700)
+
         with patch.dict(run.os.environ, {"CUDA_VISIBLE_DEVICES": "1,2", "PATH": str(self.output)}):
             for profile in (False, True):
                 output = self.output / ("profile" if profile else "ordinary")
                 output.mkdir()
                 with self.assertRaises(subprocess.CalledProcessError):
                     run.invoke(self.output, output, job, manifest["device"], profile)
+
                 expected = ["GPU-1", "GPU-1", SUCCESS] if profile else ["GPU-1", SUCCESS]
                 self.assertEqual((output / "0-pages-0-A.partial").read_text().splitlines(), expected)
                 self.assertFalse((output / "0-pages-0-A.log").exists())

@@ -65,6 +65,7 @@ def provenance(manifest):
     if (manifest["schema"] != 2 or not re.fullmatch(r"\d+\.\d+", info["capability"])
             or not all(info[k] for k in ("uuid", "name", "driver", "compiler", "cargo"))):
         raise ValueError("unknown schema or incomplete machine details")
+
     inputs = manifest["inputs"]
     hashes = [inputs[key] for key in ("shared", "fixtures", "attention", "lock", "resolved_lock")]
     for group in (inputs["sources"], manifest["binaries"]):
@@ -76,6 +77,7 @@ def provenance(manifest):
         raise ValueError("invalid build digest or baseline")
     if manifest["tools"].keys() != tool_digests().keys():
         raise ValueError("missing or unexpected benchmark tools")
+
     plan = workloads.protocol(**manifest["selection"])
     if plan != manifest["plan"]:
         raise ValueError("unexpected case manifest or trial order")
@@ -88,6 +90,7 @@ def compare(key, trials):
     identity = dict(workload=workload, adapter=adapter, tiles=tiles, variant=variant)
     if any(row["status"] == "unsupported" for row in trials):
         return dict(**identity, status="unsupported")
+
     metric = "host_median_ns" if workload in workloads.MOSAIC_ONLY else "elapsed_ns"
     values = [row["metrics"][metric] for row in trials]
     ratios, controls = [], []
@@ -96,6 +99,7 @@ def compare(key, trials):
             controls.append(left / right)
         else:
             ratios.append(left / right if pair == "AB" else right / left)
+
     return dict(**identity, status="passed", metric=metric, baseline_over_working=ratios, median_ratio=median(ratios),
                 baseline_over_baseline=controls, control_spread=max(max(c, 1 / c) for c in controls))
 
@@ -110,9 +114,11 @@ def evaluate(output, manifest):
               if p.suffix in (".log", ".sqlite", ".partial") or p.name == "failed.json"}
     if set(manifest["files"]) != expected or actual != expected:
         raise ValueError("incomplete or unexpected result files")
+
     trials = {}
     groups = defaultdict(list)
     samples, schedules, eligibility = {}, {}, {}
+
     for job in plan["jobs"]:
         name = job["workload"]
         rows = read_trial(output, manifest, job)
@@ -124,6 +130,7 @@ def evaluate(output, manifest):
                 raise ValueError(f"inconsistent shared-memory rejection for {key}")
             if row["status"] == "unsupported":
                 continue
+
             # Page and transfer policies share one trace. Matrix shapes and product counts have separate inputs.
             sample = (name, row["metrics"]["products"]) if name == "tensor_memory" else row["tiles"]
             fingerprint = row["samples_sha256"]
@@ -144,6 +151,7 @@ def replay(output):
         raise ValueError("changed run manifest")
     manifest = json.loads(path.read_text())
     report = evaluate(output, manifest)
+
     # A newer checkout can replay an older run only if it still reconstructs the same results.
     if manifest["tools"] != tool_digests() and report != json.loads((output / "report.json").read_text()):
         raise ValueError("benchmark tools changed and the reconstructed report differs")

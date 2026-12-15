@@ -15,10 +15,12 @@ def windows(db, trial):
         FROM NVTX_EVENTS e LEFT JOIN StringIds s ON s.id = e.textId
         WHERE coalesce(e.text, s.value) LIKE 'ag/%' ORDER BY e.start
     """))
+
     expected = [(f"ag/{trial['trace_id']}/{name}/{i}", name, i)
                 for i, order in enumerate(trial["order"]) for name in order]
     if not marked or [label for label, _, _ in marked] != [label for label, _, _ in expected]:
         raise ValueError("missing, stale or reordered NVTX ranges")
+
     previous = 0
     for (_, start, end), (_, name, index) in zip(marked, expected, strict=True):
         if end is None or start < previous or end - start < trial["elapsed_ns"][name][index]:
@@ -35,6 +37,7 @@ def intervals(name, kernels):
     if len(collective) != 1 or len(products) != (2 if tiled else 1) or len(kernels) != len(products) + 1:
         raise ValueError(f"unexpected CUDA launches for {name}: {[k[3] for k in kernels]}")
     ((start, end, stream, *_),) = collective
+
     compute = products[0][2]
     if any(k[2] != compute for k in products) or (name in ("serial", "overlap", "whole") and stream == compute):
         raise ValueError("unexpected stream assignment")
@@ -42,8 +45,9 @@ def intervals(name, kernels):
         raise ValueError(f"{name} product started before communication completed")
     if tiled and products[1][0] < end:
         raise ValueError("remote tile used before receipt")
-    # Successive kernels in one stream can have slightly intersecting activity intervals. Report their
-    # union and distinguish this effect from separate streams making progress at the same time.
+
+    # Successive kernels in one stream can have slightly intersecting activity intervals. Report their union and
+    # distinguish this effect from separate streams making progress at the same time.
     product_ns = sum(k[1] - k[0] for k in products)
     if tiled:
         product_ns -= max(0, min(products[0][1], products[1][1]) - products[1][0])
@@ -59,6 +63,7 @@ def validate(db, trial):
     devices = db.execute("SELECT cudaId, uuid FROM TARGET_INFO_CUDA_DEVICE ORDER BY cudaId").fetchall()
     if devices != list(enumerate(trial["devices"])):
         raise ValueError("trace participants differ from the measured ranks")
+
     launches = list(db.execute("""
         SELECT k.deviceId, k.start, k.end, k.streamId, s.value,
                k.gridX, k.gridY, k.gridZ, k.blockX, k.blockY, k.blockZ, k.graphNodeId
@@ -68,6 +73,7 @@ def validate(db, trial):
     for table in ("CUPTI_ACTIVITY_KIND_MEMCPY", "CUPTI_ACTIVITY_KIND_MEMCPY2", "CUPTI_ACTIVITY_KIND_MEMSET"):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             transfers.extend(db.execute(f"SELECT start,end FROM {table}"))
+
     results = defaultdict(list)
     signatures = {}
     for name, start, end in windows(db, trial):
@@ -76,9 +82,11 @@ def validate(db, trial):
             raise ValueError("unexpected CUDA transfer or fill in resident call")
         if any(k[-1] or not start <= k[1] < k[2] <= end or k[0] not in (0, 1) for k in active):
             raise ValueError("unexpected graph, device or activity crossing host boundary")
+
         for rank in range(2):
             kernels = [k[1:-1] for k in active if k[0] == rank]
             row = intervals(name, kernels)
+
             # Start order can differ under overlap. The same kernels must run with the same grids.
             key = "tiled" if name in ("serial", "overlap") else name
             signature = sorted(k[3:] for k in kernels)

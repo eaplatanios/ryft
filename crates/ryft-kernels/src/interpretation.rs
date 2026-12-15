@@ -39,8 +39,8 @@
 //!     private padding is never published.
 //!
 //! The body then receives these windows followed by the grid point's coordinates. Masked loads, stores, swaps, and
-//! atomic additive updates on a masked window intersect their explicit mask with the validity of the elements that
-//! they select. Any other access that reads a selection of a masked window containing invalid elements fails with
+//! atomic additive updates on a masked window intersect their explicit mask with the validity of the elements that they
+//! select. Any other access that reads a selection of a masked window containing invalid elements fails with
 //! [`KernelMemoryError::UnmaskedWindowAccess`]. A swap whose old value is never used is lowered to a store by
 //! qualification, so replay executes it as the equivalent [`ReferenceWriteOperation`] or [`MaskedStoreOperation`],
 //! which reads nothing. Its trace entry records a write, and its unused output is uninitialized storage that the
@@ -68,8 +68,8 @@
 //!
 //! Ordinary host interpretation runs grid points one at a time. When parallel grid points update the same value
 //! atomically, different interleavings of their instructions can produce different floating-point outputs.
-//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] explore
-//! these interleavings for supported kernels.
+//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] explore these
+//! interleavings for supported kernels.
 //!
 //! All bindings, including those issued by rules, run through a private context that records the optional trace,
 //! charges a step, and applies numerical and memory checks. Canonical eager rules enter nested regions through
@@ -81,11 +81,11 @@
 //!     enumeration and analysis of first and later cases for carried windows. Replay has no step limit. Ordinary
 //!     [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` uses the same path with
 //!     [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`].
-//!   - [`KernelDefinition::interpret_with_options`] applies the grid point limit, optional step limit, and
-//!     numerical checks of [`KernelDebugOptions`] without recording a trace. Exceeding the grid point limit produces
+//!   - [`KernelDefinition::interpret_with_options`] applies the grid point limit, optional step limit, and numerical
+//!     checks of [`KernelDebugOptions`] without recording a trace. Exceeding the grid point limit produces
 //!     [`KernelInterpretationError::ProgramLimit`] before qualification, even for a grid that needs no enumeration.
-//!   - [`KernelDefinition::interpret_with_trace`] applies the same [`KernelDebugOptions`] and additionally records
-//!     a [`KernelTraceEntry`] for every attempted operation binding, restricted to the grid point selected by
+//!   - [`KernelDefinition::interpret_with_trace`] applies the same [`KernelDebugOptions`] and additionally records a
+//!     [`KernelTraceEntry`] for every attempted operation binding, restricted to the grid point selected by
 //!     [`KernelDebugOptions::with_coordinate_filter`] when configured, with a [`KernelTraceAccess`] for each of its
 //!     reference accesses.
 //!
@@ -107,9 +107,11 @@
 //! let options = KernelDebugOptions::new().with_maximum_steps(10_000).with_nan_checks(true);
 //! let mut trace = Vec::new();
 //! let result = definition.interpret_with_trace(inputs, &options, &mut trace);
+//!
 //! for entry in trace {
 //!     eprintln!("{entry}");
 //! }
+//!
 //! let outputs = result?;
 //! # Ok(())
 //! # }
@@ -148,9 +150,9 @@ use crate::validation::{KernelParameterAccess, KernelParameterSummary, KernelRef
 
 /// Failure of the host interpreter while it replays a qualified kernel body. The replay fails when an enabled numerical
 /// check finds a NaN or infinity, when the asynchronous copy protocol or definite initialization contract is violated
-/// at runtime, or when a debug entry point exceeds its grid point or replay step limit. Qualification
-/// failures are reported separately as [`KernelInitializationError`]s. The debugging limits and checks
-/// never alter the device semantics of the kernel.
+/// at runtime, or when a debug entry point exceeds its grid point or replay step limit. Qualification failures are
+/// reported separately as [`KernelInitializationError`]s. The debugging limits and checks never alter the device
+/// semantics of the kernel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelInterpretationError {
     #[error(
@@ -208,11 +210,10 @@ pub enum KernelInterpretationError {
 /// Default host replay budget of [`KernelDebugOptions`], counting operation bindings and region entries across the
 /// entire grid. Counting region entries also bounds loops with constant conditions and empty bodies. Only the debug
 /// entry points [`KernelDefinition::interpret_with_options`], [`KernelDefinition::interpret_with_trace`],
-/// [`KernelDefinition::interpret_interleavings`], and [`KernelDefinition::interpret_random_interleavings`] apply
-/// a step limit when [`KernelDebugOptions::maximum_steps`] is [`Some`]. [`KernelDefinition::interpret`],
-/// [`KernelCall`](crate::authoring::KernelCall) for host arrays, and ordinary program interpretation of a
-/// `kernel_call` replay without one, because kernel bodies admit only bounded loops. This limit is
-/// excluded from semantic identity.
+/// [`KernelDefinition::interpret_interleavings`], and [`KernelDefinition::interpret_random_interleavings`] apply a step
+/// limit when [`KernelDebugOptions::maximum_steps`] is [`Some`]. [`KernelDefinition::interpret`],
+/// [`KernelCall`](crate::authoring::KernelCall) for host arrays, and ordinary program interpretation of a `kernel_call`
+/// replay without one, because kernel bodies admit only bounded loops. This limit is excluded from semantic identity.
 pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS: usize = 1_000_000;
 
 /// Debugging choices that affect only host interpretation through [`KernelDefinition::interpret_with_options`],
@@ -233,8 +234,8 @@ pub struct KernelDebugOptions {
     /// in-place additive reference accumulations.
     nan_checks: bool,
 
-    /// Rejects infinities in ordinary floating-point or complex operation inputs and outputs and in updated elements
-    /// of in-place additive reference accumulations.
+    /// Rejects infinities in ordinary floating-point or complex operation inputs and outputs and in updated elements of
+    /// in-place additive reference accumulations.
     infinity_checks: bool,
 
     /// Optional logical grid coordinate to which trace entry collection is restricted.
@@ -255,19 +256,18 @@ impl KernelDebugOptions {
         }
     }
 
-    /// Returns these options with `maximum_programs` as the maximum logical grid size admitted before qualification
-    /// or storage allocation. A launch with more grid points fails with [`KernelInterpretationError::ProgramLimit`],
-    /// even when qualification would not enumerate them. The default is
-    /// [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`].
+    /// Returns these options with `maximum_programs` as the maximum logical grid size admitted before qualification or
+    /// storage allocation. A launch with more grid points fails with [`KernelInterpretationError::ProgramLimit`], even
+    /// when qualification would not enumerate them. The default is [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`].
     #[inline]
     pub const fn with_maximum_programs(mut self, maximum_programs: usize) -> Self {
         self.maximum_programs = maximum_programs;
         self
     }
 
-    /// Returns these options with `maximum_steps` as the maximum number of operation bindings and region entries
-    /// across the invocation. Zero permits an empty grid but rejects the first body entry of a non-empty launch. The
-    /// default is [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS`].
+    /// Returns these options with `maximum_steps` as the maximum number of operation bindings and region entries across
+    /// the invocation. Zero permits an empty grid but rejects the first body entry of a non-empty launch. The default
+    /// is [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS`].
     #[inline]
     pub const fn with_maximum_steps(mut self, maximum_steps: usize) -> Self {
         self.maximum_steps = Some(maximum_steps);
@@ -282,12 +282,12 @@ impl KernelDebugOptions {
         self
     }
 
-    /// Returns these options with NaN checking enabled when `nan_checks` is `true` and disabled otherwise. While it
-    /// is enabled, every operation binding inspects its ordinary floating-point and complex array inputs before the
+    /// Returns these options with NaN checking enabled when `nan_checks` is `true` and disabled otherwise. While it is
+    /// enabled, every operation binding inspects its ordinary floating-point and complex array inputs before the
     /// operation runs and its array outputs and any updated elements of an in-place additive reference accumulation
-    /// after it, and the interpretation fails with [`KernelInterpretationError::NaN`] at the first element that is
-    /// NaN, or whose real or imaginary component is NaN. Infinities are allowed unless [`Self::with_infinity_checks`]
-    /// is also enabled. Other reference storage is never read for this check, and the check never changes data types,
+    /// after it, and the interpretation fails with [`KernelInterpretationError::NaN`] at the first element that is NaN,
+    /// or whose real or imaginary component is NaN. Infinities are allowed unless [`Self::with_infinity_checks`] is
+    /// also enabled. Other reference storage is never read for this check, and the check never changes data types,
     /// rounding, or accumulation. NaN checking is disabled by default.
     #[inline]
     pub const fn with_nan_checks(mut self, nan_checks: bool) -> Self {
@@ -299,9 +299,9 @@ impl KernelDebugOptions {
     /// While it is enabled, every operation binding inspects its ordinary floating-point and complex array inputs
     /// before the operation runs and its array outputs and any updated elements of an in-place additive reference
     /// accumulation after it, and the interpretation fails with [`KernelInterpretationError::Infinity`] at the first
-    /// element that is positive or negative infinity, or whose real or imaginary component is infinite. Other
-    /// reference storage is never read for this check, and the check never changes data types, rounding, or
-    /// accumulation. Infinity checking is disabled by default.
+    /// element that is positive or negative infinity, or whose real or imaginary component is infinite. Other reference
+    /// storage is never read for this check, and the check never changes data types, rounding, or accumulation.
+    /// Infinity checking is disabled by default.
     #[inline]
     pub const fn with_infinity_checks(mut self, infinity_checks: bool) -> Self {
         self.infinity_checks = infinity_checks;
@@ -369,11 +369,11 @@ impl Default for KernelDebugOptions {
 }
 
 /// One attempted operation binding during host replay, which [`KernelDefinition::interpret_with_trace`],
-/// [`KernelDefinition::interpret_interleavings`], and [`KernelDefinition::interpret_random_interleavings`] record.
-/// Each entry precedes the operation's effects. If reference selection fails, the trace retains the attempted binding
-/// and the accesses whose views were resolved before the failure. The trace numbers storage roots in the order they
-/// first appear in recorded entries, starting at zero. Accesses and pending completion tokens share these numbers
-/// across grid points. Budget checks for region entries do not create operation entries.
+/// [`KernelDefinition::interpret_interleavings`], and [`KernelDefinition::interpret_random_interleavings`] record. Each
+/// entry precedes the operation's effects. If reference selection fails, the trace retains the attempted binding and
+/// the accesses whose views were resolved before the failure. The trace numbers storage roots in the order they first
+/// appear in recorded entries, starting at zero. Accesses and pending completion tokens share these numbers across grid
+/// points. Budget checks for region entries do not create operation entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelTraceEntry {
     /// Logical program coordinate in the declared grid order.
@@ -417,9 +417,9 @@ impl KernelTraceEntry {
         &self.accesses
     }
 
-    /// Returns the root numbers of the completion tokens pending at this grid point before the operation starts,
-    /// in ascending order. For a successful wait, [`KernelTraceAccess::root`] on the consuming access identifies
-    /// the token that the wait removes from this list.
+    /// Returns the root numbers of the completion tokens pending at this grid point before the operation starts, in
+    /// ascending order. For a successful wait, [`KernelTraceAccess::root`] on the consuming access identifies the token
+    /// that the wait removes from this list.
     #[inline]
     pub fn pending_copies(&self) -> &[usize] {
         &self.pending_copies
@@ -429,6 +429,7 @@ impl KernelTraceEntry {
 impl Display for KernelTraceEntry {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{:?} {}", self.coordinate, self.operation)?;
+
         for access in &self.accesses {
             write!(formatter, " {access}")?;
         }
@@ -453,8 +454,8 @@ pub struct KernelTraceAccess {
     /// Allocation number assigned when this root first appears in the trace.
     root: usize,
 
-    /// Canonical transform path from this allocation to the selected elements, rendered as the [`Display`] form of
-    /// each [`ArrayReferenceTransform`] prefixed with `/` (e.g., `/slice(axes=[0:2])`). An empty path selects the
+    /// Canonical transform path from this allocation to the selected elements, rendered as the [`Display`] form of each
+    /// [`ArrayReferenceTransform`] prefixed with `/` (e.g., `/slice(axes=[0:2])`). An empty path selects the
     /// complete allocation.
     path: String,
 }
@@ -507,14 +508,14 @@ where
     /// and outputs follow the functional signature, so [`KernelParameterAccess::WriteOnly`] parameters consume no input
     /// and [`KernelParameterAccess::ReadOnly`] parameters produce no output. A failure never publishes a partially
     /// updated array or mutates an input. After scalar prefetch specialization,
-    /// [launch qualification](crate::initialization) skips enumeration for separable tilings using each grid
-    /// coordinate at most once, for [mixed-radix tilings](crate::BlockMapping::has_mixed_radix_tiling) and for certain
-    /// read-only and read-write parameters whose starts are affine in at most one input. For example, with unit blocks
-    /// and diagonal element starts `(i, i)`, both block axes use `i`. A read-only parameter with that mapping qualifies
+    /// [launch qualification](crate::initialization) skips enumeration for separable tilings using each grid coordinate
+    /// at most once, for [mixed-radix tilings](crate::BlockMapping::has_mixed_radix_tiling) and for certain read-only
+    /// and read-write parameters whose starts are affine in at most one input. For example, with unit blocks and
+    /// diagonal element starts `(i, i)`, both block axes use `i`. A read-only parameter with that mapping qualifies
     /// with any `maximum_programs`, while a write-only one requires enumerating the grid, because the union of its
-    /// windows must cover the output. Grid points are not capped when no parameter requires enumeration, and replay
-    /// has no step limit because kernel bodies admit only bounded loops. Use [`Self::interpret_with_options`]
-    /// to bound both.
+    /// windows must cover the output. Grid points are not capped when no parameter requires enumeration, and replay has
+    /// no step limit because kernel bodies admit only bounded loops. Use [`Self::interpret_with_options`] to
+    /// bound both.
     ///
     /// # Parameters
     ///
@@ -528,14 +529,14 @@ where
     /// # Errors
     ///
     /// Returns a [`ProgramError`] when the inputs do not match the functional signature, when scalar prefetch
-    /// specialization or qualification fails (e.g., with a [`KernelInitializationError`] for an uninitialized read,
-    /// a dynamic grid extent, a grid larger than `maximum_programs` that must be enumerated, or more first and later
+    /// specialization or qualification fails (e.g., with a [`KernelInitializationError`] for an uninitialized read, a
+    /// dynamic grid extent, a grid larger than `maximum_programs` that must be enumerated, or more first and later
     /// cases than `maximum_programs`), or when replay fails. Replay fails when a canonical operation fails, when an
     /// access reads the padding of a masked window (i.e., [`KernelMemoryError::UnmaskedWindowAccess`]), when a dynamic
     /// binding reads uninitialized storage (i.e., [`KernelInterpretationError::UninitializedRead`]), or when the
     /// asynchronous copy protocol is violated (e.g., [`KernelInterpretationError::UnknownCopyToken`],
-    /// [`KernelInterpretationError::PendingCopyAccess`], or [`KernelInterpretationError::PendingCopies`]).
-    /// Errors that this crate defines are wrapped with [`ProgramError::custom`] and recovered with
+    /// [`KernelInterpretationError::PendingCopyAccess`], or [`KernelInterpretationError::PendingCopies`]). Errors that
+    /// this crate defines are wrapped with [`ProgramError::custom`] and recovered with
     /// [`ProgramError::downcast_custom`].
     #[inline]
     pub fn interpret(&self, inputs: Vec<Array>, maximum_programs: usize) -> Result<Vec<Array>, ProgramError> {
@@ -546,8 +547,8 @@ where
     /// `options` without allocating or formatting operation trace entries. A replay step is an operation binding or
     /// region entry, so empty loop bodies still consume the budget when [`KernelDebugOptions::maximum_steps`] is
     /// [`Some`]. All grid points share one step counter, and nested region replay preserves the original instruction
-    /// [`Provenance`]. Limit failures discard private output storage. Any [`KernelDebugOptions::coordinate_filter`]
-    /// on `options` affects only trace collection and does not restrict replay or numerical checks.
+    /// [`Provenance`]. Limit failures discard private output storage. Any [`KernelDebugOptions::coordinate_filter`] on
+    /// `options` affects only trace collection and does not restrict replay or numerical checks.
     ///
     /// # Parameters
     ///
@@ -556,11 +557,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::interpret`], a [`KernelInterpretationError::ProgramLimit`] when the grid has
-    /// more than [`KernelDebugOptions::maximum_programs`] points, a [`KernelInterpretationError::StepLimit`] when
+    /// Returns the errors of [`Self::interpret`], a [`KernelInterpretationError::ProgramLimit`] when the grid has more
+    /// than [`KernelDebugOptions::maximum_programs`] points, a [`KernelInterpretationError::StepLimit`] when
     /// [`KernelDebugOptions::maximum_steps`] is [`Some`] and replay exceeds it, a [`KernelInterpretationError::NaN`]
-    /// when NaN checks are enabled and an inspected value or in-place additive reference update contains a NaN, and
-    /// a [`KernelInterpretationError::Infinity`] when infinity checks are enabled and an inspected value or in-place
+    /// when NaN checks are enabled and an inspected value or in-place additive reference update contains a NaN, and a
+    /// [`KernelInterpretationError::Infinity`] when infinity checks are enabled and an inspected value or in-place
     /// additive reference update contains positive or negative infinity.
     #[inline]
     pub fn interpret_with_options(
@@ -574,8 +575,8 @@ where
     /// Interprets this definition with an operation trace retained on success or failure. Existing entries are cleared
     /// before qualification, so a grid point limit or qualification failure leaves an empty trace. The trace records
     /// attempted bindings, exact reference accesses, pending copy tokens, and original source [`Provenance`],
-    /// restricted to [`KernelDebugOptions::coordinate_filter`] when set. No array contents are recorded.
-    /// Host limits and numerical checks have the same meaning as in [`Self::interpret_with_options`].
+    /// restricted to [`KernelDebugOptions::coordinate_filter`] when set. No array contents are recorded. Host limits
+    /// and numerical checks have the same meaning as in [`Self::interpret_with_options`].
     ///
     /// # Parameters
     ///
@@ -597,8 +598,8 @@ where
         self.specialize_for_execution(inputs)?.replay_with_trace(options, None, trace)
     }
 
-    /// Validates the inputs and infers output placement before specializing away scalar prefetch inputs.
-    /// The returned invocation retains any manual axis variation contributed by the prefetch inputs.
+    /// Validates the inputs and infers output placement before specializing away scalar prefetch inputs. The returned
+    /// invocation retains any manual axis variation contributed by the prefetch inputs.
     pub(crate) fn specialize_for_execution(
         &self,
         mut inputs: Vec<Array>,
@@ -619,6 +620,7 @@ where
             .zip(self.operation().prefetch_types())
             .map(|(array, r#type)| with_sharding_of(array, r#type))
             .collect::<Result<Vec<_>, _>>()?;
+
         let specialized = self.specialize_prefetch(&prefetched).map_err(ProgramError::custom)?;
         Ok(KernelInvocation { definition: Cow::Owned(specialized), inputs, output_types })
     }
@@ -652,6 +654,7 @@ impl KernelCallOperation {
                 .iter()
                 .map(|parameter| parameter.window_transform(coordinate))
                 .collect::<Result<Vec<_>, _>>()?;
+
             transforms.push(point_transforms);
             coordinates.push(self.coordinate_inputs(coordinate)?);
         }
@@ -758,6 +761,7 @@ impl KernelCallOperation {
                 Ok(ParameterRootAccess::new(parameter.access(), summary))
             })
             .collect::<Result<Vec<_>, ProgramError>>()?;
+
         let seen_roots = Rc::new(RefCell::new(roots.iter().map(ArrayReference::id).collect::<BTreeSet<_>>()));
         let remaining_steps = Rc::new(Cell::new(options.maximum_steps.unwrap_or(0)));
         let provenance = Rc::new(ProvenanceState::new());
@@ -770,6 +774,7 @@ impl KernelCallOperation {
             let mut validity = BTreeMap::new();
             let mut publications = Vec::new();
             let mut parameter_roots = BTreeMap::new();
+
             let mut windows = self
                 .parameters()
                 .iter()
@@ -781,6 +786,7 @@ impl KernelCallOperation {
                         None => parameter.window_transform(&coordinate)?,
                     };
                     let source = root.with_transform(transform)?;
+
                     let reference = if parameter.mapping().boundary_policy() == BoundaryPolicy::Masked {
                         let tile_type = parameter.referent_type();
                         let tile = ArrayReference::new(Array::uninitialized(tile_type.clone())?);
@@ -876,6 +882,7 @@ impl KernelCallOperation {
             context.charge_step(self.name())?;
             context.replay_region(body, windows, true)?;
             context.validate_no_pending_copies(None)?;
+
             for (source, destination) in publications {
                 copy_window(&source, &destination, &mut initialization.borrow_mut())?;
                 initialization.borrow_mut().remove(&source.id());
@@ -913,6 +920,7 @@ impl KernelCallOperation {
                         if *position == 0 {
                             context.charge_step(self.name())?;
                         }
+
                         context.validate_no_pending_copies(None)?;
                         interpreter.finish()?;
                         context.release_region_allocations(0, None)?;
@@ -979,8 +987,8 @@ where
                 .map(|outputs| outputs.into_iter().map(ArrayIrValue::Array).collect());
         }
 
-        // The body of a staged call is replayed in the simplified form that a definition of it holds,
-        // so the interpretation of a program does not depend on whether that program was simplified first.
+        // The body of a staged call is replayed in the simplified form that a definition of it holds, so the
+        // interpretation of a program does not depend on whether that program was simplified first.
         let body = driver.region(0)?.to_program().into_simplified()?;
         self.replay(
             context,
@@ -1033,8 +1041,8 @@ where
         )
     }
 
-    /// Records attempted bindings even when replay fails. Only the scheduler supplies a [`ScheduledReplay`],
-    /// after checking the flat body and preparing all windows for the selected interleavings.
+    /// Records attempted bindings even when replay fails. Only the scheduler supplies a [`ScheduledReplay`], after
+    /// checking the flat body and preparing all windows for the selected interleavings.
     pub(crate) fn replay_with_trace(
         &self,
         options: &KernelDebugOptions,
@@ -1069,8 +1077,8 @@ pub(crate) struct ScheduledWindows {
     coordinates: Vec<Vec<ArrayIrValue<Array>>>,
 }
 
-/// One interleaving selected by the [scheduler](crate::scheduling), together with the validated reference summary
-/// and precomputed parameter windows shared by all interleavings of the same launch.
+/// One interleaving selected by the [scheduler](crate::scheduling), together with the validated reference summary and
+/// precomputed parameter windows shared by all interleavings of the same launch.
 #[derive(Copy, Clone)]
 pub(crate) struct ScheduledReplay<'o> {
     /// The sequence of row-major grid point indices returned by [`crate::KernelInterleaving::order`]. Each index
@@ -1097,8 +1105,8 @@ impl<'o> ScheduledReplay<'o> {
 
 /// Internal configuration for one host kernel execution after scalar prefetch specialization.
 struct KernelExecutionOptions<'o> {
-    /// Qualification budget passed to [`RegionRefKernelInitializationExtension::validate_kernel_initialization`]
-    /// when `scheduled` is [`None`].
+    /// Qualification budget passed to [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] when
+    /// `scheduled` is [`None`].
     qualification_budget: usize,
 
     /// Optional hard cap on total grid points enforced before qualification with
@@ -1179,6 +1187,7 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         let Some(maximum_steps) = self.state.maximum_steps else {
             return Ok(());
         };
+
         let remaining = self.state.remaining_steps.get();
         if remaining == 0 {
             return Err(ProgramError::custom(KernelInterpretationError::StepLimit {
@@ -1188,6 +1197,7 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
                 provenance: self.state.provenance.current(),
             }));
         }
+
         self.state.remaining_steps.set(remaining - 1);
         Ok(())
     }
@@ -1256,8 +1266,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         Ok(())
     }
 
-    /// Validates that none of the reference accesses in `effects` consume a kernel parameter reference or violate
-    /// the [`ParameterRootAccess`] allowance of a read-only, statically unmutated, or statically atomic-only kernel
+    /// Validates that none of the reference accesses in `effects` consume a kernel parameter reference or violate the
+    /// [`ParameterRootAccess`] allowance of a read-only, statically unmutated, or statically atomic-only kernel
     /// parameter reference.
     fn validate_parameter_accesses(
         &self,
@@ -1310,8 +1320,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         Ok(())
     }
 
-    /// Enforces the scheduled interpreter's scalar atomic restriction, including operations bound by rules.
-    /// An asynchronous extension cannot defer an access to a parameter qualified for atomic updates only.
+    /// Enforces the scheduled interpreter's scalar atomic restriction, including operations bound by rules. An
+    /// asynchronous extension cannot defer an access to a parameter qualified for atomic updates only.
     fn validate_scheduled_accesses(
         &self,
         effects: &Effects,
@@ -1355,6 +1365,7 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
             if mode.is_consuming() {
                 self.validate_consumption_scope(reported_name, reference.id())?;
             }
+
             if mode != ReferenceAccessMode::Write {
                 self.validate_initialized(reported_name, reference, None)?;
             }
@@ -1362,8 +1373,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         Ok(())
     }
 
-    /// Validates that no unmasked reading or read-modify-write access in `effects` touches invalid padding elements
-    /// of a masked parameter tile. Pure writes may fill private padding because only valid coordinates are published.
+    /// Validates that no unmasked reading or read-modify-write access in `effects` touches invalid padding elements of
+    /// a masked parameter tile. Pure writes may fill private padding because only valid coordinates are published.
     fn validate_unmasked_window_accesses(
         &self,
         effects: &Effects,
@@ -1382,13 +1393,13 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         Ok(())
     }
 
-    /// Checks the allocation scope for dynamically bound operations, which can enter regions that were absent
-    /// during static reference analysis. A nested region can borrow its parent's storage but cannot consume it.
+    /// Checks the allocation scope for dynamically bound operations, which can enter regions that were absent during
+    /// static reference analysis. A nested region can borrow its parent's storage but cannot consume it.
     fn validate_consumption_scope(&self, operation: &'static str, id: ReferenceId) -> Result<(), ProgramError> {
         let scope = self.state.region_scope.get();
 
-        // Scheduled replay steps the body directly at scope zero. Like a region entered through `replay_region`,
-        // it owns only its local allocations, even when a rule supplies a previously unseen handle.
+        // Scheduled replay steps the body directly at scope zero. Like a region entered through `replay_region`, it
+        // owns only its local allocations, even when a rule supplies a previously unseen handle.
         if (scope != 0 || self.state.scheduled)
             && !self
                 .state
@@ -1426,6 +1437,7 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
 
         let axes = reference.root_slice_axes().ok_or_else(|| TypeError::invalid(INVALID_ROOT_SLICE))?;
         let mut offset = 0;
+
         for range in mask.addressing.logical_element_ranges(&axes)? {
             let initialized = &mask.initialized[range];
             let valid = match active_mask {
@@ -1553,8 +1565,8 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
         Ok(())
     }
 
-    /// Checks that `token` is a live root token issued in the active region and that its producer accepts
-    /// the requested commit or wait. A portable wait has no extension protocol.
+    /// Checks that `token` is a live root token issued in the active region and that its producer accepts the requested
+    /// commit or wait. A portable wait has no extension protocol.
     fn validate_completion(
         &self,
         operation: &'static str,
@@ -1592,6 +1604,7 @@ impl<Extension: KernelExtension> KernelContext<Extension> {
             Some(scope) => pending.values().filter(|copy| copy.region_scope == scope).count(),
             None => pending.len(),
         };
+
         if count != 0 {
             return Err(ProgramError::custom(KernelInterpretationError::PendingCopies {
                 count,
@@ -1862,6 +1875,7 @@ where
                     None,
                     Some(&effective_mask),
                 )?;
+
                 if !matches!(operation, KernelOperation::MaskedStore(_)) {
                     self.validate_initialized(reported_name, reference, Some(&effective_mask))?;
                 }
@@ -1887,8 +1901,8 @@ where
                 Ok(outputs)
             }
             KernelOperation::WindowMask(window_mask) => {
-                // The mask is the recorded validity of the tile that the reference views, restricted to that view,
-                // and every element of a live reference without recorded validity is valid.
+                // The mask is the recorded validity of the tile that the reference views, restricted to that view, and
+                // every element of a live reference without recorded validity is valid.
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, None, None)?;
 
                 let output_types = window_mask.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
@@ -2238,6 +2252,7 @@ where
                 let outputs = extension.interpret(&self.eager, driver, inputs)?;
                 let outputs =
                     self.validate_extension_outputs(reported_name, outputs, &expected_output_types, live_inputs, None)?;
+
                 for (output_index, output) in outputs.iter().enumerate() {
                     let Some(input_index) = extension.reference_output_identity_input(output_index) else {
                         continue;
@@ -2557,9 +2572,9 @@ where
         Ok(outputs)
     }
 
-    /// Replays the instructions in the active scope and checks that all copies started there have completed.
-    /// For a verified region, [`Context::bind`] uses the original instruction identity to find its validated swap
-    /// lowering even when replay renames type identities into a fresh arena.
+    /// Replays the instructions in the active scope and checks that all copies started there have completed. For a
+    /// verified region, [`Context::bind`] uses the original instruction identity to find its validated swap lowering
+    /// even when replay renames type identities into a fresh arena.
     fn replay_instructions(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -2567,10 +2582,12 @@ where
         verified: bool,
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
         let mut interpreter = RegionInterpreter::new(self.clone(), region, inputs)?;
+
         for index in 0..region.instructions().len() {
             self.state.instruction.set(verified.then(|| InstructionId::new(region.id(), index)));
             interpreter = interpreter.step()?;
         }
+
         let outputs = interpreter.finish()?;
         self.validate_no_pending_copies(Some(self.state.region_scope.get()))?;
         Ok(outputs)
@@ -2691,8 +2708,8 @@ where
         // Qualification and diagnostics inspect the same selection that ordinary access interpretation will apply. Keep
         // the original inputs for that interpretation so paths are never applied twice. Resolving a selection can fail
         // (e.g., for a dynamic index into an empty axis, or for a binding that a rule attempts with a malformed
-        // reference access layout), and that failure is reported only after the attempted binding is traced
-        // with the selections resolved before it and charged one replay step.
+        // reference access layout), and that failure is reported only after the attempted binding is traced with the
+        // selections resolved before it and charged one replay step.
         let mut selected_references = BTreeMap::new();
         let (descriptors, mut selection) = match validated_reference_access_descriptors(&operation, inputs.len()) {
             Ok(descriptors) => (descriptors, Ok(())),
@@ -2727,6 +2744,7 @@ where
             let mut trace = trace.borrow_mut();
             if trace.coordinate_filter.as_deref().is_none_or(|filter| filter == self.state.coordinate.as_slice()) {
                 let mut accesses = Vec::new();
+
                 for (input, mode) in operation.effects().reference_accesses() {
                     if let Some(reference) = selected_references.get(&input) {
                         let next = trace.roots.len();
@@ -2788,6 +2806,7 @@ where
             KernelOperation::MaskedSwap(swap) => {
                 // The store takes the inputs of the swap without its `other` input.
                 let store = MaskedStoreOperation::new().with_transforms(swap.transforms().to_vec());
+
                 let inputs = inputs[..3].iter().chain(&inputs[4..]).cloned().collect::<Vec<_>>();
                 self.execute(&store.into(), reported_name, &regions, &inputs, &selected_references, false)?;
             }
@@ -2854,13 +2873,13 @@ struct KernelContextState {
     /// atomic-only.
     parameter_roots: BTreeMap<ReferenceId, ParameterRootAccess>,
 
-    /// Storage root identities observed as parameter roots, parameter windows, operation reference inputs, or
-    /// allocated reference outputs across this invocation, which [`KernelExtensionMemorySemantics::Allocation`] and
+    /// Storage root identities observed as parameter roots, parameter windows, operation reference inputs, or allocated
+    /// reference outputs across this invocation, which [`KernelExtensionMemorySemantics::Allocation`] and
     /// [`KernelExtensionMemorySemantics::Asynchronous`] outputs may never reuse.
     seen_roots: Rc<RefCell<BTreeSet<ReferenceId>>>,
 
-    /// Element initialization bitmaps for write-only parameter roots, masked
-    /// write-only tiles, [`ScratchOperation`](crate::memory::ScratchOperation) allocations, and
+    /// Element initialization bitmaps for write-only parameter roots, masked write-only tiles,
+    /// [`ScratchOperation`](crate::memory::ScratchOperation) allocations, and
     /// [`KernelExtensionMemorySemantics::Allocation`] outputs, shared across grid points so sequential carry windows
     /// preserve published initialization.
     initialization: Rc<RefCell<HashMap<ReferenceId, InitializationMask>>>,
@@ -2879,8 +2898,8 @@ struct KernelContextState {
     /// Last region scope identifier assigned so nested and sibling regions each receive a distinct scope.
     next_region_scope: Cell<usize>,
 
-    /// Weak handles to portable references, scratch storage, and extension allocations, paired with their
-    /// owning region scope and whether replay may forget the root identity on exit.
+    /// Weak handles to portable references, scratch storage, and extension allocations, paired with their owning region
+    /// scope and whether replay may forget the root identity on exit.
     region_allocations: RefCell<Vec<(usize, WeakReference<Array>, bool)>>,
 
     /// Logical grid point coordinate being replayed for diagnostics and trace filtering.
@@ -2898,8 +2917,7 @@ struct KernelContextState {
     /// Whether NaN checking is enabled across bound ordinary values and in-place additive reference accumulations.
     nan_checks: bool,
 
-    /// Whether infinity checking is enabled across bound ordinary values and in-place additive reference
-    /// accumulations.
+    /// Whether infinity checking is enabled across bound ordinary values and in-place additive reference accumulations.
     infinity_checks: bool,
 
     /// Canonical [`Provenance`] composition during host program replay, which restores the enclosing provenance even
@@ -2921,8 +2939,8 @@ enum ParameterRootAccess {
     /// Declared [`KernelParameterAccess::ReadOnly`], which admits only [`ReferenceAccessMode::Read`] accesses.
     ReadOnly,
 
-    /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary observes no mutating accesses,
-    /// so qualification waived parallel disjointness and dynamic bindings may only read it.
+    /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary observes no mutating accesses, so
+    /// qualification waived parallel disjointness and dynamic bindings may only read it.
     Unmutated,
 
     /// Declared [`KernelParameterAccess::ReadWrite`] whose static body summary mutates it exclusively through
@@ -2975,8 +2993,8 @@ struct PendingCopy {
     copy: Option<(Array, ArrayReference<Array>)>,
 }
 
-/// Runs nested regions and operation bindings requested by eager interpretation rules in the same [`KernelContext`]
-/// as the enclosing instruction.
+/// Runs nested regions and operation bindings requested by eager interpretation rules in the same [`KernelContext`] as
+/// the enclosing instruction.
 struct KernelDriver<'r, Extension: KernelExtension> {
     /// Context that enforces the kernel's replay limits and reference checks for this grid point.
     context: &'r KernelContext<Extension>,
@@ -3075,6 +3093,7 @@ impl InitializationMask {
     /// Marks the selected elements as initialized. An inactive element retains its previous state.
     fn mark_initialized(&mut self, axes: &[ArraySliceAxis], active_mask: Option<&[bool]>) -> Result<(), ProgramError> {
         let mut offset = 0;
+
         for range in self.addressing.logical_element_ranges(axes)? {
             let initialized = &mut self.initialized[range];
             if let Some(active) = active_mask {
@@ -3096,6 +3115,7 @@ fn with_sharding_of(array: Array, r#type: &ArrayType) -> Result<Array, ProgramEr
     if array.r#type().sharding() == r#type.sharding() {
         return Ok(array);
     }
+
     let r#type = array
         .r#type()
         .into_owned()
@@ -3122,14 +3142,15 @@ fn copy_window(
 
     destination.write(Array::from_logical_bytes(destination_type, &value.logical_bytes())?)?;
 
-    // A private tile and its full array are distinct roots. Only write-only parameters need initialization
-    // tracking. Their equally shaped selections have the same logical order even when their strides differ.
+    // A private tile and its full array are distinct roots. Only write-only parameters need initialization tracking.
+    // Their equally shaped selections have the same logical order even when their strides differ.
     let [source_mask, destination_mask] = initialization.get_disjoint_mut([&source.id(), &destination.id()]);
     if let (Some(source_mask), Some(destination_mask)) = (source_mask, destination_mask) {
         let source_axes = source.root_slice_axes().ok_or_else(|| TypeError::invalid(INVALID_ROOT_SLICE))?;
         let destination_axes = destination.root_slice_axes().ok_or_else(|| TypeError::invalid(INVALID_ROOT_SLICE))?;
         let from = source_mask.addressing.logical_element_ranges(&source_axes)?.flatten();
         let to = destination_mask.addressing.logical_element_ranges(&destination_axes)?.flatten();
+
         for (from, to) in from.zip(to) {
             destination_mask.initialized[to] = source_mask.initialized[from];
         }
@@ -3138,8 +3159,8 @@ fn copy_window(
     Ok(())
 }
 
-/// Rejects asynchronous reservations of a single `operation` whose views of the same root overlap unless
-/// both are reads.
+/// Rejects asynchronous reservations of a single `operation` whose views of the same root overlap unless both
+/// are reads.
 fn validate_disjoint_reservations(
     operation: &'static str,
     reservations: &[(ReferenceId, Vec<ArraySliceAxis>, ReferenceAccessMode)],
@@ -3160,8 +3181,8 @@ fn validate_disjoint_reservations(
 /// Checks liveness by locking the root. For a view, only the selected elements can be read to check liveness.
 fn validate_live_reference(base: &ArrayReference<Array>, selected: &ArrayReference<Array>) -> Result<(), ProgramError> {
     if base.is_storage_root() {
-        // Acquiring the lock checks liveness without reading storage. Release it immediately because a rule may
-        // access the same root through an alias and the storage lock is not reentrant.
+        // Acquiring the lock checks liveness without reading storage. Release it immediately because a rule may access
+        // the same root through an alias and the storage lock is not reentrant.
         drop(base.lock_storage()?);
     } else {
         let _ = selected.read()?;
@@ -3337,6 +3358,7 @@ mod tests {
                         .to_vec();
                     let branch =
                         branch.build::<Vec<TestValue>, Vec<TestValue>>(old, vec![Placeholder], vec![Placeholder])?;
+
                     let inputs = [
                         TestValue::Array(Array::scalar(true)?),
                         TestValue::Reference(ArrayReference::new(Array::scalar(99i32)?)),
@@ -3370,6 +3392,7 @@ mod tests {
             for handles in [&self.outer, &self.branch] {
                 let handles = handles.borrow();
                 assert_eq!(handles.len(), allocations);
+
                 for reference in handles.iter() {
                     assert_eq!(reference.lock_storage().err(), Some(ProgramError::custom(ReferenceError::Frozen)));
                     assert_eq!(reference.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
@@ -3495,6 +3518,7 @@ mod tests {
                         }
                         ArrayReference::new(Array::scalar(0i32)?)
                     };
+
                     let source = TestValue::Reference(ArrayReference::new(Array::scalar(1i32)?));
                     let mut outputs = driver.bind(
                         context,
@@ -3502,6 +3526,7 @@ mod tests {
                         AttachedRegions::Empty,
                         &[source, TestValue::Reference(destination)],
                     )?;
+
                     if let Self::CapturedCopy { token, .. } = self {
                         *token.borrow_mut() = Some(outputs.remove(0));
                     }
@@ -3515,13 +3540,14 @@ mod tests {
                         });
                     }
 
-                    // A condition can only return a reference that it received. Pass the outer allocation through
-                    // the branch, which also allocates a separate scratch reference of its own.
+                    // A condition can only return a reference that it received. Pass the outer allocation through the
+                    // branch, which also allocates a separate scratch reference of its own.
                     let scratch = driver.bind(context, scratch, AttachedRegions::Empty, &[])?.remove(0);
                     let TestValue::Reference(reference) = &scratch else { unreachable!() };
                     state.outer.borrow_mut().push(reference.clone());
                     let mut branch = TestBuilder::<Self>::new();
                     let target = branch.add_input(scratch.r#type().into_owned());
+
                     let value = branch.add_instruction(
                         KernelOperation::Extension(Self::BranchScratch(state.clone())),
                         vec![],
@@ -3534,6 +3560,7 @@ mod tests {
                         vec![Placeholder],
                         vec![Placeholder],
                     )?;
+
                     let returned = driver
                         .bind(
                             context,
@@ -4000,6 +4027,7 @@ mod tests {
                         let TestValue::Reference(extra) = &inputs[0] else { unreachable!() };
                         extra.freeze()?;
                     }
+
                     let reference = ArrayReference::new(Array::uninitialized(ArrayType::scalar(DataType::I32))?);
                     *allocated.borrow_mut() = Some(reference.id());
                     return Ok(vec![TestValue::Reference(reference)]);
@@ -4016,6 +4044,7 @@ mod tests {
                             {
                                 return Ok(vec![TestValue::Reference(token.clone())]);
                             }
+
                             let token = completion_token();
                             *slot = Some(token.clone());
                             token
@@ -4028,6 +4057,7 @@ mod tests {
                                 AttachedRegions::Empty,
                                 &[TestValue::Reference(source), inputs[0].clone()],
                             )?;
+
                             let [TestValue::Reference(token)] = outputs.as_slice() else { unreachable!() };
                             *slot.borrow_mut() = Some(token.clone());
                             completion_token()
@@ -4050,6 +4080,7 @@ mod tests {
                             &[TestValue::Reference(destination.clone()), TestValue::Array(Array::scalar(*value)?)],
                         )?;
                     }
+
                     match action {
                         CompletionAction::KeepLive => {}
                         CompletionAction::Freeze => {
@@ -4088,8 +4119,8 @@ mod tests {
         }
     }
 
-    /// Synchronous rules that bind another operation through the driver. Only the outer rule's declarations
-    /// are visible to static parameter validation and schedule planning.
+    /// Synchronous rules that bind another operation through the driver. Only the outer rule's declarations are visible
+    /// to static parameter validation and schedule planning.
     #[derive(Copy, Clone, Debug)]
     enum BindingExtension {
         /// Declares a read so the parameter remains [`ParameterRootAccess::Unmutated`].
@@ -4448,6 +4479,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         let r#type = if vector { ArrayType::new_static(DataType::I32, [4]) } else { ArrayType::scalar(DataType::I32) };
         let mut parameters =
             vec![KernelParameter::new(r#type.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap()];
@@ -4455,6 +4487,7 @@ mod tests {
             parameters
                 .push(KernelParameter::new(r#type.clone(), KernelParameterAccess::ReadOnly, mapping.clone()).unwrap());
         }
+
         parameters.push(KernelParameter::new(r#type, KernelParameterAccess::WriteOnly, mapping).unwrap());
         let operation = KernelCallOperation::new(
             Grid::new(if vector { vec![GridAxis::new(Dimension::Static(4), GridExecution::Parallel)] } else { vec![] })
@@ -4471,6 +4504,7 @@ mod tests {
                     .bind(ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new())), vec![], &[value, second])?
                     .remove(0);
             }
+
             references.last().unwrap().write(&value)
         })
         .unwrap()
@@ -4519,6 +4553,7 @@ mod tests {
                 .into_iter()
                 .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap()),
         );
+
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _coordinates)| {
             let inputs = references[..input_types.len()]
@@ -4568,6 +4603,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let zeros = Array::matrix(block, block, vec![0f32; block * block]).unwrap();
         let branches = [true, false].map(|write| {
             let mut branch = TestBuilder::new();
@@ -4590,13 +4626,15 @@ mod tests {
                     &[coordinates[2].clone(), zero],
                 )?
                 .remove(0);
+
             context.bind(
                 ArrayIrOperation::Condition(ConditionOperation::new()),
                 branches.to_vec(),
                 &[first, references[2].clone()],
             )?;
-            // Masked tiles read their output tile through a masked load as well, because an ordinary accumulation
-            // would read the padding of edge tiles.
+
+            // Masked tiles read their output tile through a masked load as well, because an ordinary accumulation would
+            // read the padding of edge tiles.
             let masked = policy == BoundaryPolicy::Masked;
             let mask = context.lift(TestValue::Array(Array::matrix(block, block, vec![true; block * block])?))?;
             let other = context.lift(TestValue::Array(zeros.clone()))?;
@@ -4611,6 +4649,7 @@ mod tests {
                     }
                 })
                 .collect::<Result<Vec<_>, ProgramError>>()?;
+
             let product = context
                 .bind(ArrayIrOperation::from(ArrayOperation::Dot(DotOperation::matmul())), vec![], &tiles[..2])?
                 .remove(0);
@@ -4758,6 +4797,7 @@ mod tests {
                 &KernelDebugOptions::new().with_nan_checks(true),
             )
             .unwrap_err();
+
         assert_eq!(
             nan.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -4777,6 +4817,7 @@ mod tests {
                 &KernelDebugOptions::new().with_infinity_checks(true),
             )
             .unwrap_err();
+
         assert_eq!(
             infinity.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::Infinity {
@@ -4838,6 +4879,7 @@ mod tests {
         if live {
             parameters.push((r#type, KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds));
         }
+
         let operation = parallel_vector_call(2, 1, parameters);
         KernelDefinition::<NoKernelExtension>::trace(operation, |(references, _)| {
             let context = references[0].context();
@@ -4907,6 +4949,7 @@ mod tests {
                     &[coordinates[0].clone(), two_value],
                 )?
                 .remove(0);
+
             let padding = context.lift(TestValue::Array(Array::scalar(-1i32)?))?;
             let load_inputs = [references[0].clone(), start.clone(), padding];
             let load_types = load_inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
@@ -4931,6 +4974,7 @@ mod tests {
             .clone()
             .with_memory(Memory::Host { pinned: false })
             .with_layout(Layout::Strided(StridedLayout::new(vec![8])));
+
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -4939,6 +4983,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let token = context
@@ -4964,6 +5009,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let branches = [5i32, 7].map(|value| {
             let mut branch: TestBuilder = TestBuilder::new();
             let reference = branch.add_input(operation.parameters()[2].body_type());
@@ -4999,6 +5045,7 @@ mod tests {
                 (r#type, KernelParameterAccess::ReadWrite, BoundaryPolicy::Masked),
             ],
         );
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let mask = context.lift(TestValue::Array(Array::vector(mask.to_vec())?))?;
@@ -5010,6 +5057,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let input = Array::vector(source.to_vec()).unwrap();
         let destination = Array::vector(initial.to_vec()).unwrap();
         assert_eq!(
@@ -5031,6 +5079,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         let scalar = ArrayType::scalar(data_type);
         let call = KernelCallOperation::new_with_prefetch(
             Grid::empty(),
@@ -5065,6 +5114,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition = KernelDefinition::<ReplayExtension>::trace(call, |(references, _)| {
             let value = references[0]
                 .context()
@@ -5089,6 +5139,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(TestValue::Array(Array::vector(vec![5i32])?))?;
@@ -5102,6 +5153,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let instruction = InstructionId::new(definition.body().entry_region_ref().id(), 0);
         assert_eq!(definition.references().swap_lowering(instruction), Some(KernelSwapLowering::Store));
         (context_with_references(definition.references()), instruction)
@@ -5142,6 +5194,7 @@ mod tests {
         let value = TestValue::Array(Array::vector(vec![42i32]).unwrap());
         let store = TileStoreOperation::new(vec![1], BoundaryPolicy::InBounds).unwrap();
         assert_eq!(context.bind(store, vec![], &[scratch.clone(), start, value]), Ok(vec![]));
+
         scratch
     }
 
@@ -5191,6 +5244,7 @@ mod tests {
         if wait {
             builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
         }
+
         let program = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder; 2], vec![]).unwrap();
         context.replay_region(
             program.entry_region_ref(),
@@ -5238,6 +5292,7 @@ mod tests {
         let TestValue::Reference(reference) = token else { unreachable!() };
         let name = operation.name();
         let committed = context.state.pending_copies.borrow()[&reference.id()].committed;
+
         assert_eq!(
             context.bind(operation, vec![], std::slice::from_ref(token)),
             Err(ProgramError::custom(KernelInterpretationError::IncompatibleCompletion {
@@ -5317,6 +5372,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let mut builder = TestBuilder::<BindingExtension>::new();
         let parameter = builder.add_input(call.parameters()[0].body_type());
         builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
@@ -5328,10 +5384,12 @@ mod tests {
 
         let initial = Array::scalar(3i32).unwrap();
         assert_eq!(definition.interpret(vec![initial.clone()], 2), expected);
+
         let executions = definition.interpret_interleavings(vec![initial], &KernelDebugOptions::new(), 2).unwrap();
         assert_eq!(executions.len(), 2);
         assert_eq!(executions[0].order(), &[0, 1]);
         assert_eq!(executions[1].order(), &[1, 0]);
+
         for execution in executions {
             assert_eq!(execution.result(), &expected);
         }
@@ -5348,6 +5406,7 @@ mod tests {
         let definition = KernelDefinition::new(call, body).unwrap();
 
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![]));
+
         let executions = definition.interpret_interleavings(vec![], &KernelDebugOptions::new(), 1).unwrap();
         assert_eq!(executions.len(), 1);
         assert_eq!(executions[0].order(), &[0]);
@@ -5395,6 +5454,7 @@ mod tests {
             .to_string(),
             format!("infinity in `{ADD_OPERATION_NAME}` output 0 element 3 of type `f32` at grid point [2]"),
         );
+
         let token = ArrayReference::new(Array::scalar(0i32).unwrap()).id();
         assert_eq!(
             KernelInterpretationError::UnknownCopyToken { token }.to_string(),
@@ -5458,6 +5518,7 @@ mod tests {
             coordinate: vec![2],
             provenance: Provenance::unknown(),
         };
+
         let unknown_token = KernelInterpretationError::UnknownCopyToken { token };
         let incompatible_completion =
             KernelInterpretationError::IncompatibleCompletion { operation: "test_wait", token };
@@ -5531,6 +5592,7 @@ mod tests {
         for (index, error) in errors.iter().enumerate() {
             assert_eq!(indices.get(error), Some(&index));
         }
+
         assert_eq!(indices.get(&other_token), None);
     }
 
@@ -5628,8 +5690,10 @@ mod tests {
     #[test]
     fn test_kernel_debug_options_coordinate_filter() {
         assert_eq!(KernelDebugOptions::new().coordinate_filter(), None);
+
         let scalar = KernelDebugOptions::new().with_coordinate_filter(vec![]);
         assert_eq!(scalar.coordinate_filter(), Some(&[] as &[usize]));
+
         let filtered = scalar.with_coordinate_filter(vec![1, 3]);
         assert_eq!(filtered.coordinate_filter(), Some([1, 3].as_slice()));
         assert_eq!(filtered.without_coordinate_filter().coordinate_filter(), None);
@@ -5700,6 +5764,7 @@ mod tests {
                  at layer",
             ),
         );
+
         let unknown = KernelTraceEntry { provenance: Provenance::unknown(), ..scoped };
         assert_eq!(
             unknown.to_string(),
@@ -5805,14 +5870,15 @@ mod tests {
             "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
         ))));
         assert_eq!(definition.interpret(vec![], 1), mismatch);
+
         let vector = Array::vector(vec![17i32]).unwrap();
         assert_eq!(definition.interpret(vec![vector], 1), mismatch);
     }
 
     #[test]
     fn test_kernel_definition_interpret_rejects_oversized_output_storage() {
-        // Two one-byte elements separated by the largest positive byte stride need one more byte than a host
-        // buffer can hold. The masked window keeps the body tile dense, so only the output root needs that span.
+        // Two one-byte elements separated by the largest positive byte stride need one more byte than a host buffer can
+        // hold. The masked window keeps the body tile dense, so only the output root needs that span.
         let output =
             ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
         let parameter = KernelParameter::new(
@@ -5821,6 +5887,7 @@ mod tests {
             tiled_mapping(1, &[0], 2, BoundaryPolicy::Masked),
         )
         .unwrap();
+
         let operation =
             KernelCallOperation::new(Grid::new(vec![GridAxis::parallel(1)]).unwrap(), vec![parameter]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
@@ -5854,6 +5921,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let zero = references[0].context().zeros::<i32>([1])?;
             references[0].write(&zero)
@@ -5862,6 +5930,7 @@ mod tests {
         let expected =
             Err(ProgramError::custom(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" }));
         let options = KernelDebugOptions::new();
+
         let mut trace = vec![];
         assert_eq!(definition.interpret(vec![], 4), expected);
         assert_eq!(definition.interpret_with_options(vec![], &options), expected);
@@ -5887,6 +5956,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(operation.parameters()[0].mapping().tiling_axes(), None);
         let definition: KernelDefinition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
@@ -5919,6 +5989,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![MappingExpression::GridCoordinate(0), MappingExpression::Constant(0)],
         };
+
         let read = KernelCallOperation::from_windows(
             grid.clone(),
             vec![
@@ -5928,8 +5999,10 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         assert_eq!(read.parameters()[0].mapping().tiling_axes(), Some(vec![Some(0), Some(0)]));
         assert_eq!(read.parameters()[1].mapping().tiling_axes(), Some(vec![Some(0), None]));
+
         let read: KernelDefinition =
             KernelDefinition::trace(read, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
         let input = Array::matrix(3, 3, vec![1i32, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
@@ -5944,6 +6017,7 @@ mod tests {
             references[0].write(&zero)
         })
         .unwrap();
+
         assert_eq!(
             write.interpret(vec![], 2),
             Err(ProgramError::custom(KernelInitializationError::QualificationLimit { programs: 3, maximum: 2 })),
@@ -5959,6 +6033,7 @@ mod tests {
         let definition = definition(false, false);
         let input = Array::scalar(17i32).unwrap();
         let options = KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(2);
+
         assert_eq!(
             definition.interpret_with_options(vec![input.clone()], &options),
             Err(ProgramError::custom(KernelInterpretationError::StepLimit {
@@ -5989,6 +6064,7 @@ mod tests {
             Array::matrix(1, 2, vec![2.0f32, 4.0]).unwrap(),
             Array::matrix(2, 1, vec![1.0f32, 2.0]).unwrap(),
         ];
+
         let definition = value_definition(
             ArrayOperation::ScaledDot(ScaledDotOperation::new(
                 ScaledDotOperation::default_dimensions(2).unwrap(),
@@ -5999,6 +6075,7 @@ mod tests {
             &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
         );
         let expected = vec![Array::matrix(1, 1, vec![62.0f32]).unwrap()];
+
         assert_eq!(definition.interpret(inputs, 1), Ok(expected));
     }
 
@@ -6025,6 +6102,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3, 4]).unwrap()], 4),
             Ok(vec![Array::vector(vec![11i32, 12, 13, 14]).unwrap()]),
@@ -6046,6 +6124,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         assert_eq!(definition.interpret(vec![left, right], 8), Ok(vec![expected]));
 
         // With a single step along `k`, its coordinate is always zero.
@@ -6086,6 +6165,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(definition.interpret(vec![], 4), Ok(vec![Array::vector(vec![0i64, 1, 2, 3]).unwrap()]));
     }
 
@@ -6106,6 +6186,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let index = references[1].read()?;
             let value = references[0]
@@ -6122,6 +6203,7 @@ mod tests {
             references[2].write(&value)
         })
         .unwrap();
+
         let inputs = vec![Array::vector(vec![10i32, 20, 30, 40]).unwrap(), Array::scalar(2i64).unwrap()];
         assert_eq!(definition.interpret(inputs, 1), Ok(vec![Array::scalar(30i32).unwrap()]));
     }
@@ -6158,6 +6240,7 @@ mod tests {
         let condition = body.import_program(condition);
         let loop_body = body.import_program(loop_body);
         let zero = body.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
+
         let operation = WhileOperation::new().with_iteration_bound(4).unwrap();
         let sum = body.add_instruction(operation, vec![condition, loop_body], vec![zero, zero], None).unwrap()[1];
         body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, sum], None).unwrap();
@@ -6184,6 +6267,7 @@ mod tests {
         let scanned =
             body.add_instruction(ScanOperation::new(1, 3usize), vec![scan_region], vec![initial], None).unwrap()[0];
         body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, scanned], None).unwrap();
+
         let definition = KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let region = definition.body().entry_region_ref().id();
         assert_eq!(
@@ -6197,8 +6281,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_write_only_read_back() {
-        // Copy the first output into the second, then update only the first. Distinct values expose swapped outputs
-        // and any aliasing between the write and the subsequent accumulation.
+        // Copy the first output into the second, then update only the first. Distinct values expose swapped outputs and
+        // any aliasing between the write and the subsequent accumulation.
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -6211,6 +6295,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let zero = context.lift(TestValue::Array(Array::scalar(0i32)?))?;
@@ -6222,6 +6307,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::scalar(7i32).unwrap()], 1),
             Ok(vec![Array::scalar(14i32).unwrap(), Array::scalar(7i32).unwrap()]),
@@ -6250,6 +6336,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::scalar(31i32).unwrap()], 1),
             Ok(vec![Array::scalar(31i32).unwrap()]),
@@ -6279,6 +6366,7 @@ mod tests {
             references[1].write(&scratch.read()?)
         })
         .unwrap();
+
         let region = definition.body().entry_region_ref().id();
         assert_eq!(
             definition.interpret(vec![input], 1),
@@ -6329,6 +6417,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let mask = context.lift(TestValue::Array(Array::matrix(2, 2, vec![true; 4])?))?;
@@ -6340,6 +6429,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let input = Array::from_elements(r#type, &(0..15i32).collect::<Vec<_>>()).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 6), Ok(vec![input.clone()]));
         assert_eq!(input.elements::<i32>().unwrap(), (0..15i32).collect::<Vec<_>>());
@@ -6376,6 +6466,7 @@ mod tests {
                 (padded_type.clone(), KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
             ],
         );
+
         let tile_type = ArrayType::new_static(DataType::F8E8M0FNU, [2]);
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
@@ -6388,6 +6479,7 @@ mod tests {
             references[2].write(&value)
         })
         .unwrap();
+
         let input = Array::new(r#type, vec![0x7f, 0x80, 0x83]).unwrap();
         assert_eq!(
             definition.interpret(vec![input.clone()], 2),
@@ -6408,6 +6500,7 @@ mod tests {
                 (output_type, KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds),
             ],
         );
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let masked = context.bind(WindowMaskOperation::new(), vec![], &[references[0].clone()])?.remove(0);
@@ -6416,6 +6509,7 @@ mod tests {
             references[2].write(&in_bounds)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2, 3]).unwrap()], 2),
             Ok(vec![
@@ -6427,8 +6521,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_transformed_window_mask_placement() {
-        // Selecting a row projects tile validity and clears physical layout. The output retains the host memory
-        // and the manual variation introduced by the actual input.
+        // Selecting a row projects tile validity and clears physical layout. The output retains the host memory and the
+        // manual variation introduced by the actual input.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let sharding = Sharding::replicated(mesh.clone(), 2).with_varying_manual_axes(["x"]).unwrap();
         let placed_type = ArrayType::new_static(DataType::I32, [2, 3])
@@ -6436,11 +6530,13 @@ mod tests {
             .with_layout(Layout::Strided(StridedLayout::new(vec![12, 4])))
             .with_sharding(Some(sharding))
             .unwrap();
+
         let mask_row_sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
         let mask_output_type = ArrayType::new_static(DataType::Boolean, [4])
             .with_memory(Memory::Host { pinned: true })
             .with_sharding(Some(mask_row_sharding))
             .unwrap();
+
         let unsharded_placed_type = placed_type.clone().with_sharding(None).unwrap();
         let unsharded_mask_output_type = mask_output_type.clone().with_sharding(None).unwrap();
         let placed_call = KernelCallOperation::from_windows(
@@ -6468,6 +6564,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(placed_call, |(references, _)| {
             let row_mask = references[0]
                 .context()
@@ -6487,6 +6584,7 @@ mod tests {
         })
         .unwrap();
         let placed_input = Array::from_elements(placed_type, &[1i32, 2, 3, 4, 5, 6]).unwrap();
+
         assert_eq!(
             definition.interpret(vec![placed_input], 2),
             Ok(vec![Array::from_elements(mask_output_type, &[true, true, true, false]).unwrap()]),
@@ -6507,6 +6605,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(definition.interpret(vec![], 2), Ok(vec![Array::vector(vec![5i32, 7, 5]).unwrap()]));
     }
 
@@ -6515,6 +6614,7 @@ mod tests {
         let output = ArrayType::new_static(DataType::I32, [4]);
         let operation =
             parallel_vector_call(2, 2, vec![(output, KernelParameterAccess::WriteOnly, BoundaryPolicy::InBounds)]);
+
         // Keep the negations in the body so that qualification must recognize the complementary masks.
         for complement_first in [false, true] {
             let mut builder: TestBuilder = TestBuilder::new();
@@ -6531,6 +6631,7 @@ mod tests {
             } else {
                 [(first, mask), (second, complement)]
             };
+
             for (value, mask) in stores {
                 builder
                     .add_instruction(MaskedStoreOperation::new(), vec![], vec![output, value, mask], None)
@@ -6552,6 +6653,7 @@ mod tests {
                 (ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly, BoundaryPolicy::Masked),
             ],
         );
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let mask = context.lift(TestValue::Array(Array::vector(vec![true, false, true, true])?))?;
@@ -6561,6 +6663,7 @@ mod tests {
             references[1].write(&value)
         })
         .unwrap();
+
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2]).unwrap()], 1),
             Ok(vec![Array::vector(vec![1i32, 7, 8, 9]).unwrap()]),
@@ -6578,6 +6681,7 @@ mod tests {
                 (r#type, KernelParameterAccess::WriteOnly, BoundaryPolicy::Masked),
             ],
         );
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let mask = context.lift(TestValue::Array(Array::vector(vec![true, false, true, true])?))?;
@@ -6589,6 +6693,7 @@ mod tests {
             references[1].write(&old)
         })
         .unwrap();
+
         let input = Array::vector(vec![1i32, 2, 3, 4, 5]).unwrap();
         let expected =
             vec![Array::vector(vec![9i32, 2, 11, 12, 9]).unwrap(), Array::vector(vec![1i32, -1, 3, 4, 5]).unwrap()];
@@ -6613,6 +6718,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let update = context.lift(TestValue::Array(Array::vector(vec![10i32, 20, 30])?))?;
@@ -6622,8 +6728,9 @@ mod tests {
         })
         .unwrap();
         let input = Array::vector(vec![1i32, 2, 3]).unwrap();
-        // The first point adds 10 and 30 at indices 0 and 2. The second adds only 10 at index 1 because the
-        // final active lane falls in padding.
+
+        // The first point adds 10 and 30 at indices 0 and 2. The second adds only 10 at index 1 because the final
+        // active lane falls in padding.
         assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![Array::vector(vec![11i32, 12, 33]).unwrap()]));
         assert_eq!(input, Array::vector(vec![1i32, 2, 3]).unwrap());
     }
@@ -6644,6 +6751,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(definition.interpret(vec![], 2), Ok(vec![Array::vector(vec![5i32, 7, 5]).unwrap()]));
 
         // Using the old value requires an unmasked read even on the partial edge tile.
@@ -6655,6 +6763,7 @@ mod tests {
                 (r#type, KernelParameterAccess::WriteOnly, BoundaryPolicy::Masked),
             ],
         );
+
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(TestValue::Array(Array::vector(vec![5i32, 7])?))?;
@@ -6662,6 +6771,7 @@ mod tests {
             references[1].write(&old)
         })
         .unwrap();
+
         let input = Array::vector(vec![1i32, 2, 3]).unwrap();
         assert_eq!(
             definition.interpret(vec![input], 2),
@@ -6681,6 +6791,7 @@ mod tests {
             .with_nan_checks(true)
             .with_infinity_checks(true)
             .with_coordinate_filter(vec![99]);
+
         assert_eq!(
             definition.interpret_with_options(finite_inputs.clone(), &strict),
             Ok(vec![Array::scalar(4.0f32).unwrap()]),
@@ -6690,10 +6801,12 @@ mod tests {
         let program_error = definition
             .interpret_with_options(finite_inputs.clone(), &strict.clone().with_maximum_programs(0))
             .unwrap_err();
+
         assert_eq!(
             program_error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::ProgramLimit { programs: 1, maximum: 0 }),
         );
+
         let step_error = definition
             .interpret_with_options(finite_inputs.clone(), &strict.clone().with_maximum_steps(3))
             .unwrap_err();
@@ -6723,6 +6836,7 @@ mod tests {
         let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
         let options = KernelDebugOptions::new().with_maximum_steps(1).without_maximum_steps();
         assert_eq!(copy.interpret_with_options(vec![input.clone()], &options), Ok(vec![input.clone()]));
+
         let limited = options.with_maximum_programs(3);
         let error = copy.interpret_with_options(vec![input], &limited).unwrap_err();
         assert_eq!(
@@ -6739,6 +6853,7 @@ mod tests {
                 &KernelDebugOptions::new().with_maximum_programs(4).with_maximum_steps(5),
             )
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -6759,12 +6874,14 @@ mod tests {
             references[1].context().invoke_with_provenance_scope(scope.clone(), || references[1].write(&value))
         })
         .unwrap();
+
         let error = definition
             .interpret_with_options(
                 vec![Array::scalar(3i32).unwrap()],
                 &KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(2),
             )
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -6791,6 +6908,7 @@ mod tests {
         let loop_body = loop_body
             .build::<Vec<TestValue>, Vec<TestValue>>(vec![carry], vec![Placeholder], vec![Placeholder])
             .unwrap();
+
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -6799,6 +6917,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut body = TestBuilder::new();
         let output = body.add_input(call.parameters()[0].body_type());
         let condition = body.import_program(condition);
@@ -6819,6 +6938,7 @@ mod tests {
         let error = definition
             .interpret_with_options(vec![], &KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(4))
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -6838,6 +6958,7 @@ mod tests {
         let nan_error = definition
             .interpret_with_options(nan_inputs, &KernelDebugOptions::new().with_nan_checks(true))
             .unwrap_err();
+
         assert_eq!(
             nan_error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -6850,10 +6971,12 @@ mod tests {
                 provenance: Provenance::unknown(),
             }),
         );
+
         let infinite_inputs = vec![Array::scalar(f32::MAX).unwrap(); 2];
         let infinity_error = definition
             .interpret_with_options(infinite_inputs, &KernelDebugOptions::new().with_infinity_checks(true))
             .unwrap_err();
+
         assert_eq!(
             infinity_error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::Infinity {
@@ -6881,6 +7004,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         check_update_diagnostics(&add_update, REFERENCE_ADD_UPDATE_OPERATION_NAME, 1.0);
 
         let atomic_add_update: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -6893,6 +7017,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         check_update_diagnostics(&atomic_add_update, REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME, 1.0);
     }
 
@@ -6924,6 +7049,7 @@ mod tests {
         let options = KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(3);
         let mut trace = Vec::new();
         assert_eq!(copy.interpret_with_trace(vec![input.clone()], &options, &mut trace), Ok(vec![input.clone()]));
+
         let expected = vec![
             scalar_access(REFERENCE_READ_OPERATION_NAME, ReferenceAccessMode::Read, 0),
             scalar_access(REFERENCE_WRITE_OPERATION_NAME, ReferenceAccessMode::Write, 1),
@@ -6949,6 +7075,7 @@ mod tests {
                 &mut trace,
             )
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -6990,6 +7117,7 @@ mod tests {
         let options = KernelDebugOptions::new().with_maximum_programs(4);
         let mut trace = Vec::new();
         assert_eq!(copy.interpret_with_trace(vec![input.clone()], &options, &mut trace), Ok(vec![input.clone()]));
+
         let error = copy.interpret_with_trace(vec![input], &options.with_maximum_programs(3), &mut trace).unwrap_err();
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
@@ -7006,6 +7134,7 @@ mod tests {
         let mut trace = vec![scoped_read_entry()];
         let options = KernelDebugOptions::new().with_maximum_programs(0);
         let error = definition.interpret_with_trace(vec![input.clone()], &options, &mut trace).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::ProgramLimit { programs: 1, maximum: 0 }),
@@ -7039,11 +7168,13 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let empty_definition: KernelDefinition = KernelDefinition::trace(empty_call, |(references, _)| {
             let zero = references[0].context().zeros::<i32>([1])?;
             references[0].write(&zero)
         })
         .unwrap();
+
         assert_eq!(
             empty_definition.interpret_with_trace(vec![], &zero_steps, &mut trace),
             Ok(vec![Array::vector(Vec::<i32>::new()).unwrap()]),
@@ -7055,6 +7186,7 @@ mod tests {
         let input = Array::scalar(17i32).unwrap();
         trace.push(scoped_read_entry());
         let zero_step_error = definition.interpret_with_trace(vec![input], &zero_steps, &mut trace).unwrap_err();
+
         assert_eq!(
             zero_step_error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -7123,6 +7255,7 @@ mod tests {
                 &mut trace,
             )
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -7145,6 +7278,7 @@ mod tests {
         let mut trace = Vec::new();
         let options = KernelDebugOptions::new().with_nan_checks(true);
         let error = definition.interpret_with_trace(inputs.clone(), &options, &mut trace).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -7161,6 +7295,7 @@ mod tests {
             error.to_string(),
             format!("nan in `{ADD_OPERATION_NAME}` output 0 element 0 of type `f32` at grid point []"),
         );
+
         let mut expected = vec![
             scalar_access(REFERENCE_READ_OPERATION_NAME, ReferenceAccessMode::Read, 0),
             scalar_access(REFERENCE_READ_OPERATION_NAME, ReferenceAccessMode::Read, 1),
@@ -7182,6 +7317,7 @@ mod tests {
         let inputs = vec![Array::scalar(f32::MAX).unwrap(); 2];
         let mut trace = Vec::new();
         let error = definition.interpret_with_trace(inputs.clone(), &options, &mut trace).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::Infinity {
@@ -7252,6 +7388,7 @@ mod tests {
         let mut trace = Vec::new();
         let options = KernelDebugOptions::new().with_infinity_checks(true);
         let error = definition.interpret_with_trace(vec![input; 2], &options, &mut trace).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::Infinity {
@@ -7275,10 +7412,12 @@ mod tests {
             scalar_access(REFERENCE_READ_OPERATION_NAME, ReferenceAccessMode::Read, 0),
             scalar_binding(ADD_OPERATION_NAME),
         ];
+
         let input = Array::scalar(1f32).unwrap();
         let nan = addition_with_constant(f32::NAN)
             .interpret_with_trace(vec![input.clone()], &options, &mut trace)
             .unwrap_err();
+
         assert_eq!(
             nan.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -7296,6 +7435,7 @@ mod tests {
         let infinity = addition_with_constant(f32::NEG_INFINITY)
             .interpret_with_trace(vec![input], &options, &mut trace)
             .unwrap_err();
+
         assert_eq!(
             infinity.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::Infinity {
@@ -7323,11 +7463,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let mut trace = Vec::new();
         let options = KernelDebugOptions::new().with_nan_checks(true);
         let outputs = definition
             .interpret_with_trace(vec![Array::scalar(f32::NAN).unwrap()], &options, &mut trace)
             .unwrap();
+
         assert_eq!(outputs[0].elements::<f32>().unwrap()[0].to_bits(), f32::NAN.to_bits());
         assert_eq!(
             trace,
@@ -7372,6 +7514,7 @@ mod tests {
             // A dead swap only writes, so the NaN in the old storage stays unobserved.
             let definition = swap_definition(masked, false);
             assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![updated.clone()]));
+
             let mut trace = Vec::new();
             assert_eq!(
                 definition.interpret_with_trace(vec![input.clone()], &options, &mut trace),
@@ -7390,6 +7533,7 @@ mod tests {
                     (vec![1], operation, vec![ReferenceAccessMode::Write]),
                 ],
             );
+
             let executions = definition.interpret_interleavings(vec![input.clone()], &options, 2).unwrap();
             assert_eq!(executions.len(), 2);
             for execution in executions {
@@ -7405,6 +7549,7 @@ mod tests {
                 outputs[1].elements::<f32>().unwrap().iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
                 vec![f32::NAN.to_bits(), 1.0f32.to_bits()],
             );
+
             let error = definition.interpret_with_trace(vec![input.clone()], &options, &mut trace).unwrap_err();
             assert_eq!(
                 error.downcast_custom::<KernelInterpretationError>(),
@@ -7452,6 +7597,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let scope = ProvenanceScope::new("select element");
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
@@ -7466,9 +7612,11 @@ mod tests {
             references[2].write(&value)
         })
         .unwrap();
+
         let inputs = vec![Array::vector(Vec::<f32>::new()).unwrap(), Array::scalar(0i64).unwrap()];
         let expected = ProgramError::from(TypeError::invalid("cannot dynamically index an empty reference axis"));
         assert_eq!(definition.interpret(inputs.clone(), 1), Err(expected.clone()));
+
         let mut trace = Vec::new();
         assert_eq!(
             definition.interpret_with_trace(inputs.clone(), &KernelDebugOptions::new(), &mut trace),
@@ -7489,6 +7637,7 @@ mod tests {
         let error = definition
             .interpret_with_options(inputs, &KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(2))
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -7513,6 +7662,7 @@ mod tests {
             references[1].write(&output)
         })
         .unwrap();
+
         let mut trace = Vec::new();
         let options = KernelDebugOptions::new();
         assert_eq!(
@@ -7536,6 +7686,7 @@ mod tests {
                 &KernelDebugOptions::new().with_maximum_programs(1).with_maximum_steps(3),
             )
             .unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::StepLimit {
@@ -7550,6 +7701,7 @@ mod tests {
         let options = KernelDebugOptions::new().with_nan_checks(true);
         let inputs = vec![Array::scalar(f32::INFINITY).unwrap()];
         let error = definition.interpret_with_trace(inputs, &options, &mut trace).unwrap_err();
+
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
             Some(&KernelInterpretationError::NaN {
@@ -7579,6 +7731,7 @@ mod tests {
         let malformed = KernelOperation::Extension(TraceExtension::MalformedRead);
         builder.add_instruction(malformed, vec![], vec![], None).unwrap();
         let body = builder.build(vec![], vec![], vec![]).unwrap();
+
         let definition = KernelDefinition::new(call, body).unwrap();
         let mut trace = Vec::new();
         assert_eq!(
@@ -7593,8 +7746,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_with_trace_rule_region_swaps() {
-        // The private swap and the first body instruction share an index but belong to different arenas.
-        // Lowering a dead body swap must leave the private swap live.
+        // The private swap and the first body instruction share an index but belong to different arenas. Lowering a
+        // dead body swap must leave the private swap live.
         let call = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -7605,6 +7758,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         for dead_swap in [false, true] {
             let definition = KernelDefinition::<TraceExtension>::trace(call.clone(), |(references, _)| {
                 let context = references[0].context();
@@ -7614,6 +7768,7 @@ mod tests {
                 } else {
                     references[0].write(&value)?;
                 }
+
                 let swap = KernelOperation::Extension(TraceExtension::PrivateSwap);
                 let old = context.bind(swap, vec![], &[])?.remove(0);
                 references[1].write(&old)
@@ -7621,6 +7776,7 @@ mod tests {
             .unwrap();
             let expected = vec![Array::scalar(5i32).unwrap(), Array::scalar(99i32).unwrap()];
             assert_eq!(definition.interpret(vec![], 1), Ok(expected.clone()));
+
             let mut trace = Vec::new();
             assert_eq!(definition.interpret_with_trace(vec![], &KernelDebugOptions::new(), &mut trace), Ok(expected));
             assert_eq!(
@@ -7647,8 +7803,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_with_trace_renamed_region_swaps() {
-        // Dimension arithmetic forces type identity renaming to clone the branches into another arena.
-        // These branches still belong to the verified body, so their dead swaps must still lower to stores.
+        // Dimension arithmetic forces type identity renaming to clone the branches into another arena. These branches
+        // still belong to the verified body, so their dead swaps must still lower to stores.
         let mapping = tiled_mapping(1, &[0], 2, BoundaryPolicy::Masked);
         let r#type = ArrayType::new_static(DataType::I32, [3]);
         let call = KernelCallOperation::new(
@@ -7656,6 +7812,7 @@ mod tests {
             vec![KernelParameter::new(r#type, KernelParameterAccess::WriteOnly, mapping).unwrap()],
         )
         .unwrap();
+
         let branches = [[5i32, 7], [11, 13]].map(|values| {
             let mut branch: TestBuilder = TestBuilder::new();
             let reference = branch.add_input(call.parameters()[0].body_type());
@@ -7665,6 +7822,7 @@ mod tests {
                 .unwrap();
             branch.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder], vec![]).unwrap()
         });
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, coordinates)| {
             let context = references[0].context();
             let coordinate_type = <&DimensionType>::try_from(coordinates[0].r#type().as_ref()).unwrap().clone();
@@ -7687,6 +7845,7 @@ mod tests {
 
         let expected = vec![Array::vector(vec![5i32, 7, 11]).unwrap()];
         assert_eq!(definition.interpret(vec![], 2), Ok(expected.clone()));
+
         let mut trace = Vec::new();
         assert_eq!(definition.interpret_with_trace(vec![], &KernelDebugOptions::new(), &mut trace), Ok(expected));
         assert_eq!(
@@ -7716,6 +7875,7 @@ mod tests {
         let definition = scratch_copy_definition(r#type.clone(), 1);
         let input = Array::new(r#type, vec![0x7f, 0x83]).unwrap();
         let mut trace = vec![];
+
         assert_eq!(
             definition.interpret_with_trace(vec![input.clone()], &KernelDebugOptions::new(), &mut trace),
             Ok(vec![input]),
@@ -7740,6 +7900,7 @@ mod tests {
         let initial = Array::vector(vec![0i32; 5]).unwrap();
         let expected = Array::vector(vec![11i32, 12, 13, 14, 15]).unwrap();
         let options = KernelDebugOptions::new().with_coordinate_filter(vec![2]);
+
         let mut trace = vec![];
         assert_eq!(definition.interpret_with_trace(vec![source, initial], &options, &mut trace), Ok(vec![expected]));
         assert_eq!(
@@ -7759,6 +7920,7 @@ mod tests {
         let input = Array::vector(vec![17i32, 29]).unwrap();
         let expected = Array::from_elements(output_type, &[17i32, 29]).unwrap();
         let mut trace = vec![];
+
         assert_eq!(
             definition.interpret_with_trace(vec![input.clone()], &KernelDebugOptions::new(), &mut trace),
             Ok(vec![expected]),
@@ -7814,6 +7976,7 @@ mod tests {
         let mut trace = Vec::new();
         let expected =
             Err(ProgramError::custom(KernelInterpretationError::PendingCopies { count: 1, coordinate: vec![0] }));
+
         assert_eq!(definition.interpret_with_trace(vec![], &options, &mut trace), expected);
         assert_eq!(
             trace.iter().map(|entry| (entry.coordinate(), entry.operation())).collect::<Vec<_>>(),
@@ -7842,6 +8005,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let parameter = &call.parameters()[0];
         assert_eq!(
             parameter.window_transform(&[1]),
@@ -7854,6 +8018,7 @@ mod tests {
             window.downcast_custom::<BlockMappingError>(),
             Some(&BlockMappingError::OutOfBounds { axis: 0, start: 2, limit: 3, extent: 2 }),
         );
+
         let coordinate = parameter.window_transform(&[3]).unwrap_err();
         assert_eq!(
             coordinate.downcast_custom::<DimensionError>(),
@@ -7875,6 +8040,7 @@ mod tests {
             definition.operation().input_types(),
         )
         .unwrap();
+
         let expected_program = indoc! {"
             lambda %0:i32[4], %1:i32[4] .
             let %2:i32[4] = kernel_call [
@@ -7908,6 +8074,7 @@ mod tests {
                 },
             ]
             in (%2)"};
+
         assert_eq!(program.to_string(), expected_program);
         let inputs = vec![
             TestValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap()),
@@ -7915,6 +8082,7 @@ mod tests {
         ];
         let expected = vec![TestValue::Array(Array::vector(vec![6i32, 8, 10, 12]).unwrap())];
         assert_eq!(program.interpret(inputs.clone()), Ok(expected.clone()));
+
         let (_, replayed) = TracingContext::<TestValue, KernelOperation>::trace(
             |inputs: Vec<_>| {
                 let context = inputs[0].context().clone();
@@ -7923,6 +8091,7 @@ mod tests {
             definition.operation().input_types(),
         )
         .unwrap();
+
         assert_eq!(replayed.to_string(), expected_program);
         assert_eq!(replayed.interpret(inputs), Ok(expected));
     }
@@ -7935,6 +8104,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh, 0).with_varying_manual_axes(["x"]).unwrap();
         let input_type = ArrayType::scalar(DataType::I32).with_sharding(Some(sharding)).unwrap();
         let input = TestValue::Array(Array::from_elements(input_type.clone(), &[3i32]).unwrap());
+
         let expected = vec![input.clone()];
         let input_type = ArrayIrType::Array(input_type);
         assert_eq!(
@@ -7956,6 +8126,7 @@ mod tests {
             .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![argument], None)
             .unwrap()
             .to_vec();
+
         let program = builder
             .build::<Vec<TestValue>, Vec<TestValue>>(outputs, vec![Placeholder], vec![Placeholder])
             .unwrap();
@@ -8009,6 +8180,7 @@ mod tests {
                 definition.operation().input_types(),
             )
             .unwrap();
+
             let expected = ProgramError::custom(KernelError::Program(ProgramError::from(error)));
             assert_eq!(definition.interpret(vec![input.clone()], 1), Err(expected.clone()));
             assert_eq!(program.interpret(vec![TestValue::Array(input)]), Err(expected));
@@ -8031,6 +8203,7 @@ mod tests {
             Complex::new(f32::INFINITY, 0.0),
             Complex::new(4.0, 0.0),
         ];
+
         let values = [TestValue::Array(Array::from_elements(r#type, &elements).unwrap())];
         assert_eq!(
             context.validate_numerics(REFERENCE_READ_OPERATION_NAME, "output", &values, None),
@@ -8044,6 +8217,7 @@ mod tests {
                 provenance: Provenance::unknown(),
             })),
         );
+
         let mask = [true, false, true, false];
         assert_eq!(
             context.validate_numerics(MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME, "output", &values, Some(&mask)),
@@ -8162,6 +8336,7 @@ mod tests {
         let instruction = InstructionId::new(outer.body().entry_region_ref().id(), 0);
         context.state.instruction.set(Some(instruction));
         let child_destination = ArrayReference::new(Array::scalar(0i32).unwrap());
+
         assert_eq!(
             replay_copy_region(&context, source, child_destination.clone(), false),
             Err(ProgramError::custom(KernelInterpretationError::PendingCopies { count: 1, coordinate: vec![] })),
@@ -8186,12 +8361,14 @@ mod tests {
         let mut builder = TestBuilder::<ReplayExtension>::new();
         builder.add_instruction(KernelOperation::Extension(copy), vec![], vec![], None).unwrap();
         let first = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![], vec![]).unwrap();
+
         assert_eq!(
             context.replay_region(first.entry_region_ref(), vec![], false),
             Err(ProgramError::custom(KernelInterpretationError::PendingCopies { count: 1, coordinate: vec![] })),
         );
         assert_eq!(context.state.region_scope.get(), 0);
         assert_eq!(context.state.next_region_scope.get(), 1);
+
         let token = captured.borrow_mut().take().unwrap();
         let TestValue::Reference(reference) = &token else { unreachable!() };
         let id = reference.id();
@@ -8213,6 +8390,7 @@ mod tests {
         let read = builder
             .build::<Vec<TestValue>, Vec<TestValue>>(vec![value], vec![Placeholder], vec![Placeholder])
             .unwrap();
+
         assert_eq!(
             context.replay_region(read.entry_region_ref(), vec![TestValue::Reference(destination)], false),
             Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
@@ -8266,6 +8444,7 @@ mod tests {
         let error = ProgramError::MalformedProgram(format!(
             "`{REFERENCE_FREEZE_OPERATION_NAME}` cannot consume a reference allocated in an enclosing region",
         ));
+
         assert_eq!(
             context.replay_region(region.entry_region_ref(), vec![reference.clone()], false),
             Err(error.clone()),
@@ -8300,6 +8479,7 @@ mod tests {
                 "`test_release` cannot consume a reference allocated in an enclosing region".to_owned(),
             )),
         );
+
         let value = TestValue::Array(Array::scalar(7i32).unwrap());
         assert_eq!(
             context.bind(ReferenceWriteOperation::new(), vec![], &[reference.clone(), value.clone()]),
@@ -8317,6 +8497,7 @@ mod tests {
             let mut builder = TestBuilder::<AllocationExtension>::new();
             let allocate = KernelOperation::Extension(AllocationExtension::Allocate(Some(reference.clone())));
             let local = builder.add_instruction(allocate, vec![], vec![], None).unwrap()[0];
+
             let expected = if read_uninitialized {
                 builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![local], None).unwrap();
                 Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
@@ -8371,6 +8552,7 @@ mod tests {
         let view = reference
             .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] })
             .unwrap();
+
         assert!(reference.lock_storage().is_ok());
         assert!(context.state.initialization.borrow().contains_key(&reference.id()));
         assert!(context.state.seen_roots.borrow().contains(&reference.id()));
@@ -8424,10 +8606,12 @@ mod tests {
         let (definition, state) = scheduled_scratch_definition(false);
         let interleavings = definition.interpret_interleavings(vec![], &KernelDebugOptions::new(), 10).unwrap();
         assert_eq!(interleavings.len(), 6);
+
         let expected = Ok(vec![Array::vector(vec![42i32, 42]).unwrap()]);
         for execution in &interleavings {
             assert_eq!(execution.result(), &expected);
         }
+
         // Each interleaving executes both grid points and both of their nested branches.
         assert_eq!(state.invocations.get(), 12);
         state.assert_released(12);
@@ -8438,10 +8622,12 @@ mod tests {
         let (definition, state) = scheduled_scratch_definition(true);
         let interleavings = definition.interpret_interleavings(vec![], &KernelDebugOptions::new(), 10).unwrap();
         assert_eq!(interleavings.len(), 6);
+
         let expected = Err(ProgramError::UnsupportedOperation { message: "injected scheduled failure".to_owned() });
         for execution in &interleavings {
             assert_eq!(execution.result(), &expected);
         }
+
         // The second point to start fails before allocating. The first point may still be mid-execution.
         assert_eq!(state.invocations.get(), 12);
         state.assert_released(6);
@@ -8449,14 +8635,15 @@ mod tests {
 
     #[test]
     fn test_kernel_context_bind() {
-        // Bind a read while a dead swap is the active body instruction. Even a read must clear that instruction
-        // so a later, dynamically bound swap returns its old value instead of inheriting the store lowering.
+        // Bind a read while a dead swap is the active body instruction. Even a read must clear that instruction so a
+        // later, dynamically bound swap returns its old value instead of inheriting the store lowering.
         let (context, instruction) = dead_swap_context(false);
         context.state.instruction.set(Some(instruction));
         let initial = Array::vector(vec![99i32]).unwrap();
         let replacement = Array::vector(vec![7i32]).unwrap();
         let target = ArrayReference::new(initial.clone());
         let reference = TestValue::Reference(target.clone());
+
         assert_eq!(
             context.bind(ReferenceReadOperation::new(), vec![], std::slice::from_ref(&reference)),
             Ok(vec![TestValue::Array(initial.clone())]),
@@ -8474,6 +8661,7 @@ mod tests {
         let replacement = TestValue::Array(Array::vector(vec![7i32]).unwrap());
         let mask = TestValue::Array(Array::vector(vec![true]).unwrap());
         let other = TestValue::Array(Array::vector(vec![0i32]).unwrap());
+
         for (operation, tail_inputs, expected_name) in [
             (
                 KernelOperation::<NoKernelExtension>::from(ReferenceSwapOperation::new()),
@@ -8511,6 +8699,7 @@ mod tests {
             let mut inputs = vec![TestValue::Reference(destination.clone())];
             inputs.extend(tail_inputs);
             context.state.instruction.set(Some(instruction));
+
             assert_eq!(
                 context.bind(operation.clone(), vec![], &inputs),
                 Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
@@ -8535,6 +8724,7 @@ mod tests {
 
             let trace = trace.borrow();
             assert_eq!(trace.entries.len(), 4);
+
             for (entry, root) in [(&trace.entries[1], destination.id()), (&trace.entries[2], read_only.id())] {
                 assert_eq!(entry.operation(), expected_name);
                 assert_eq!(
@@ -8588,6 +8778,7 @@ mod tests {
         let scan_body = scan_body
             .build::<Vec<TestValue>, Vec<TestValue>>(vec![carry], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
+
         assert_eq!(
             context.bind(
                 ScanOperation::new(1, 3usize),
@@ -8614,6 +8805,7 @@ mod tests {
         let while_body = while_body
             .build::<Vec<TestValue>, Vec<TestValue>>(vec![state], vec![Placeholder], vec![Placeholder])
             .unwrap();
+
         assert_eq!(
             context.bind(
                 WhileOperation::new(),
@@ -8688,6 +8880,7 @@ mod tests {
         let context = storage_parameter_context(&parameter, None);
         context.register_uninitialized(parameter.id(), &r#type).unwrap();
         let input = TestValue::Reference(parameter);
+
         assert_eq!(
             context.bind(ReferenceReadOperation::new(), vec![], std::slice::from_ref(&input)),
             Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
@@ -8708,6 +8901,7 @@ mod tests {
         let first = TestValue::Dimension(DimensionValue::constant(0).unwrap());
         let second = TestValue::Dimension(DimensionValue::constant(1).unwrap());
         let pad = TestValue::Array(Array::scalar(0i32).unwrap());
+
         assert_eq!(
             context.bind(load.clone(), vec![], &[scratch.clone(), first, pad.clone()]),
             Ok(vec![TestValue::Array(Array::vector(vec![42i32]).unwrap())]),
@@ -8741,6 +8935,7 @@ mod tests {
         let scratch = partially_written_scratch(&context);
         let first = TestValue::Array(Array::vector(vec![true, false]).unwrap());
         let fallback = TestValue::Array(Array::vector(vec![-1i32, -2]).unwrap());
+
         assert_eq!(
             context.bind(MaskedLoadOperation::new(), vec![], &[scratch.clone(), first, fallback.clone()]),
             Ok(vec![TestValue::Array(Array::vector(vec![42i32, -2]).unwrap())]),
@@ -8772,6 +8967,7 @@ mod tests {
         let both = TestValue::Array(Array::vector(vec![true, true]).unwrap());
         let update = TestValue::Array(Array::vector(vec![3i32, 4]).unwrap());
         let fallback = TestValue::Array(Array::vector(vec![-1i32, -2]).unwrap());
+
         assert_eq!(
             context.bind(
                 MaskedAtomicAddUpdateOperation::new(),
@@ -8849,6 +9045,7 @@ mod tests {
                 context.bind(WindowMaskOperation::new(), vec![], std::slice::from_ref(&target)),
                 Err(ProgramError::custom(ReferenceError::Frozen)),
             );
+
             let start = TestValue::Dimension(DimensionValue::constant(start).unwrap());
             assert_eq!(
                 context.bind(store.clone(), vec![], &[target, start, tile.clone()]),
@@ -8863,6 +9060,7 @@ mod tests {
         let validity = Array::vector(vec![true, false]).unwrap();
         let context = storage_parameter_context(&parameter, Some(validity.clone()));
         let view = storage_prefix(&parameter, 1);
+
         assert_eq!(
             context.bind(WindowMaskOperation::new(), vec![], &[TestValue::Reference(parameter.clone())]),
             Ok(vec![TestValue::Array(validity)]),
@@ -8883,6 +9081,7 @@ mod tests {
         let context = test_context::<AllocationExtension>();
         let backing = ArrayReference::new(Array::uninitialized(ArrayType::new_static(DataType::I32, [3])).unwrap());
         let allocation = AllocationExtension::Allocate(Some(storage_prefix(&backing, 2)));
+
         assert_eq!(
             context.bind(KernelOperation::Extension(allocation), vec![], &[]),
             Err(ProgramError::MalformedProgram(
@@ -8901,6 +9100,7 @@ mod tests {
         let frozen = ArrayReference::new(values.clone());
         frozen.freeze().unwrap();
         let allocation = AllocationExtension::Allocate(Some(frozen));
+
         assert_eq!(
             context.bind(KernelOperation::Extension(allocation), vec![], &[]),
             Err(ProgramError::MalformedProgram(
@@ -8929,6 +9129,7 @@ mod tests {
             let allocated = context.bind(allocate, vec![], &[]).unwrap().remove(0);
             let TestValue::Reference(reference) = &allocated else { unreachable!() };
             let input = std::slice::from_ref(&allocated);
+
             assert_eq!(
                 context.bind(ReferenceReadOperation::new(), vec![], input),
                 Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
@@ -8965,6 +9166,7 @@ mod tests {
         let TestValue::Reference(reference) = &allocated else { unreachable!() };
         let view = TestValue::Reference(storage_prefix(reference, 1));
         let release = KernelOperation::Extension(AllocationExtension::Release { freeze: true });
+
         assert_eq!(
             context.bind(release.clone(), vec![], std::slice::from_ref(&view)),
             Err(ProgramError::MalformedProgram(
@@ -8974,6 +9176,7 @@ mod tests {
 
         // Only releasing the root invalidates both handles.
         assert_eq!(context.bind(release, vec![], std::slice::from_ref(&allocated)), Ok(vec![]));
+
         for target in [allocated, view] {
             assert_eq!(
                 context.bind(WindowMaskOperation::new(), vec![], &[target]),
@@ -8997,6 +9200,7 @@ mod tests {
                 )),
             );
         }
+
         assert_eq!(parameter.read(), Ok(Array::vector(vec![10i32, 20]).unwrap()));
     }
 
@@ -9012,6 +9216,7 @@ mod tests {
             .remove(0);
         let TestValue::Reference(reference) = &token else { unreachable!() };
         let release = KernelOperation::Extension(AllocationExtension::Release { freeze: true });
+
         for target in [&source, &destination, &token] {
             assert_eq!(
                 context.bind(release.clone(), vec![], std::slice::from_ref(target)),
@@ -9041,6 +9246,7 @@ mod tests {
         let result = context.bind(release, vec![], std::slice::from_ref(&allocated));
         let token = token.borrow_mut().take().unwrap();
         let TestValue::Reference(reference) = &token else { unreachable!() };
+
         assert_eq!(
             result,
             Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
@@ -9078,6 +9284,7 @@ mod tests {
         let nested = TestBuilder::<AllocationExtension>::new()
             .build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![], vec![])
             .unwrap();
+
         assert_eq!(
             context.bind(KernelOperation::Extension(AllocationExtension::WithNestedRegion), vec![nested], &[]),
             Err(ProgramError::MalformedProgram(
@@ -9091,6 +9298,7 @@ mod tests {
         let context = test_context::<AllocationExtension>();
         let reference = TestValue::Reference(ArrayReference::new(Array::vector(vec![1i32, 2]).unwrap()));
         let input = std::slice::from_ref(&reference);
+
         assert_eq!(
             context.bind(KernelOperation::Extension(AllocationExtension::SynchronousConsume), vec![], input),
             Err(ProgramError::MalformedProgram(
@@ -9131,6 +9339,7 @@ mod tests {
         let token = Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap();
         let token = TestValue::Reference(ArrayReference::new(token));
         let input = std::slice::from_ref(&token);
+
         assert_eq!(
             context.bind(KernelOperation::Extension(AllocationExtension::SynchronousTokenAlias), vec![], input),
             Err(ProgramError::MalformedProgram(
@@ -9139,6 +9348,7 @@ mod tests {
                     .to_owned(),
             )),
         );
+
         let commit = AllocationExtension::TransformedCommit(vec![ArrayReferenceTransform::Slice { axes: vec![] }]);
         assert_eq!(
             context.bind(KernelOperation::Extension(commit), vec![], input),
@@ -9176,6 +9386,7 @@ mod tests {
         let destination = ArrayReference::new(Array::vector(vec![0i32, 0]).unwrap());
         let view = storage_prefix(&destination, 2);
         destination.freeze().unwrap();
+
         for target in [destination, view] {
             assert_eq!(
                 context.bind(AsyncCopyOperation::new(), vec![], &[source.clone(), TestValue::Reference(target)]),
@@ -9191,6 +9402,7 @@ mod tests {
         let source = partially_written_scratch(&context);
         let TestValue::Reference(destination) = scratch_vector(&context) else { unreachable!() };
         let inputs = [source, TestValue::Reference(destination.clone())];
+
         assert_eq!(
             context.bind(AsyncCopyOperation::new(), vec![], &inputs),
             Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
@@ -9204,9 +9416,11 @@ mod tests {
             .with_source_transforms(vector_slice(0, 1))
             .with_destination_transforms(vector_slice(1, 1));
         let token = start_copy(&context, copy, &inputs);
+
         assert_eq!(context.state.initialization.borrow()[&destination.id()].initialized, vec![false, false]);
         assert_eq!(context.bind(WaitOperation, vec![], &[TestValue::Reference(token)]), Ok(vec![]));
         assert_eq!(context.state.initialization.borrow()[&destination.id()].initialized, vec![false, true]);
+
         let read = ReferenceReadOperation::new().with_transforms(vector_slice(1, 1));
         assert_eq!(
             context.bind(read, vec![], &[TestValue::Reference(destination)]),
@@ -9221,6 +9435,7 @@ mod tests {
         let destination = ArrayReference::new(initial.clone());
         let token = pending_vector_copy(&context, &destination);
         let view = token.with_transform(ArrayReferenceTransform::Slice { axes: vec![] }).unwrap();
+
         assert_eq!(
             context.bind(WaitOperation, vec![], &[TestValue::Reference(view)]),
             Err(ProgramError::MalformedProgram(format!(
@@ -9262,6 +9477,7 @@ mod tests {
         let TestValue::Reference(destination) = partially_written_scratch(&context) else { unreachable!() };
         let token = pending_vector_copy(&context, &destination);
         token.freeze().unwrap();
+
         assert_eq!(
             context.bind(WaitOperation, vec![], &[TestValue::Reference(token.clone())]),
             Err(ProgramError::custom(ReferenceError::Frozen)),
@@ -9283,6 +9499,7 @@ mod tests {
         let copy = AsyncCopyOperation::new()
             .with_source_transforms(vec![row.clone()])
             .with_destination_transforms(vec![row]);
+
         let inputs = [
             TestValue::Reference(source),
             TestValue::Reference(destination.clone()),
@@ -9290,6 +9507,7 @@ mod tests {
             TestValue::Array(Array::scalar(2i64).unwrap()),
         ];
         let token = start_copy(&context, copy, &inputs);
+
         assert_eq!(destination.read(), Ok(initial));
         assert_eq!(context.bind(WaitOperation, vec![], &[TestValue::Reference(token)]), Ok(vec![]));
         assert_eq!(destination.read(), Ok(Array::matrix(3, 2, vec![0i32, 0, 0, 0, 11, 13]).unwrap()));
@@ -9307,9 +9525,11 @@ mod tests {
             context.bind(read_source, vec![], input),
             Ok(vec![TestValue::Array(Array::vector(vec![10i32, 20]).unwrap())]),
         );
+
         let values = TestValue::Array(Array::vector(vec![70i32, 80]).unwrap());
         let write_suffix = ReferenceWriteOperation::new().with_transforms(vector_slice(4, 2));
         assert_eq!(context.bind(write_suffix, vec![], &[root.clone(), values.clone()]), Ok(vec![]));
+
         let write_source = ReferenceWriteOperation::new().with_transforms(vector_slice(1, 1));
         let value = TestValue::Array(Array::vector(vec![99i32]).unwrap());
         assert_eq!(
@@ -9329,6 +9549,7 @@ mod tests {
                 token: token.id(),
             })),
         );
+
         let write_destination = ReferenceWriteOperation::new().with_transforms(vector_slice(2, 2));
         assert_eq!(
             context.bind(write_destination, vec![], &[root.clone(), values]),
@@ -9364,6 +9585,7 @@ mod tests {
         // No elements overlap, but consuming the root would invalidate the pending destination.
         let value = TestValue::Array(Array::vector(vec![3i32, 4]).unwrap());
         assert_eq!(context.bind(ReferenceWriteOperation::new(), vec![], &[root.clone(), value.clone()]), Ok(vec![]));
+
         let inputs = [root];
         assert_eq!(
             context.bind(ReferenceFreezeOperation::new(), vec![], &inputs),
@@ -9383,6 +9605,7 @@ mod tests {
         let copy = AsyncCopyOperation::new()
             .with_source_transforms(vector_slice(0, 3))
             .with_destination_transforms(vector_slice(2, 3));
+
         assert_eq!(
             context.bind(copy, vec![], &[root.clone(), root]),
             Err(ProgramError::custom(KernelInterpretationError::OverlappingCopy {
@@ -9399,6 +9622,7 @@ mod tests {
         let token = pending_vector_copy(&context, &destination);
         let id = token.id();
         let token = TestValue::Reference(token);
+
         let input = std::slice::from_ref(&token);
         assert_eq!(
             context.bind(ReferenceFreezeOperation::new(), vec![], input),
@@ -9416,10 +9640,12 @@ mod tests {
                 token: id,
             })),
         );
+
         let mut builder = TestBuilder::new();
         builder.add_input(token.r#type().into_owned());
         let branch = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![Placeholder], vec![]).unwrap();
         let predicate = TestValue::Array(Array::scalar(true).unwrap());
+
         assert_eq!(
             context.bind(
                 ArrayIrOperation::Condition(ConditionOperation::new()),
@@ -9450,6 +9676,7 @@ mod tests {
         let values = TestValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap());
         let inactive = TestValue::Array(Array::vector(vec![false; 4]).unwrap());
         assert_eq!(context.bind(reserved.clone(), vec![], &[root.clone(), values.clone(), inactive]), Ok(vec![]));
+
         let source = TestValue::Array(Array::vector(vec![false, true, false, false]).unwrap());
         assert_eq!(
             context.bind(reserved, vec![], &[root.clone(), values, source]),
@@ -9480,8 +9707,8 @@ mod tests {
             }]);
         let token = start_copy(&context, copy, &[root.clone(), root.clone()]);
 
-        // The same column in the next row falls outside the destination. Decode both axes of the mask
-        // relative to the slice before comparing them with the reservation in root coordinates.
+        // The same column in the next row falls outside the destination. Decode both axes of the mask relative to the
+        // slice before comparing them with the reservation in root coordinates.
         let slice =
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1), ArraySliceAxis::new(0, 3, 1)] };
         let store = MaskedStoreOperation::new().with_transforms(vec![slice.clone()]);
@@ -9497,6 +9724,7 @@ mod tests {
         let values = TestValue::Array(Array::vector(vec![40i32, 50, 60]).unwrap());
         let first = TestValue::Array(Array::vector(vec![true, false, false]).unwrap());
         assert_eq!(context.bind(store.clone(), vec![], &[root.clone(), values.clone(), first]), Ok(vec![]));
+
         let second = TestValue::Array(Array::vector(vec![false, true, false]).unwrap());
         assert_eq!(
             context.bind(store, vec![], &[root.clone(), values, second]),
@@ -9634,6 +9862,7 @@ mod tests {
         let token = completion_token();
         let view = token.with_transform(ArrayReferenceTransform::Slice { axes: vec![] }).unwrap();
         let operation = InvariantExtension::Asynchronous(TokenSource::Existing(view));
+
         assert_eq!(
             bind_invariant(&context, operation, &[]),
             Err(ProgramError::MalformedProgram(
@@ -9649,6 +9878,7 @@ mod tests {
         let context = test_context::<InvariantExtension>();
         let (pending, destination) = pending_extension_write(&context);
         let reuse = InvariantExtension::Asynchronous(TokenSource::Input);
+
         assert_eq!(
             bind_invariant(&context, reuse.clone(), &[&pending]),
             Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
@@ -9663,6 +9893,7 @@ mod tests {
             "`test_invariant_async` completion output 0 must be a fresh token reference".to_owned(),
         );
         assert_eq!(bind_invariant(&context, reuse, &[&idle]), Err(error.clone()));
+
         let value = TestValue::Array(Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap());
         let outputs = context.bind(ReferenceNewOperation::new(), vec![], &[value]).unwrap();
         let [TestValue::Reference(portable)] = outputs.as_slice() else { unreachable!() };
@@ -9685,6 +9916,7 @@ mod tests {
         let operation = InvariantExtension::Asynchronous(TokenSource::NestedCopy(inner.clone()));
         let result = bind_invariant(&context, operation, &[&destination]);
         let token = inner.borrow_mut().take().unwrap();
+
         assert_eq!(
             result,
             Err(ProgramError::custom(KernelInterpretationError::PendingCopyAccess {
@@ -9726,6 +9958,7 @@ mod tests {
                 );
             }
         }
+
         assert_eq!(*allocated.borrow(), None);
         assert!(context.state.initialization.borrow().is_empty());
         assert!(context.state.pending_copies.borrow().is_empty());
@@ -9739,6 +9972,7 @@ mod tests {
             let input = ArrayReference::new(Array::uninitialized(scalar.clone()).unwrap());
             context.register_uninitialized(input.id(), &scalar).unwrap();
             let operation = InvariantExtension::Synchronous { access_mode, freeze_input: true };
+
             assert_eq!(
                 bind_invariant(&context, operation, &[&input]),
                 Err(ProgramError::MalformedProgram(
@@ -9752,12 +9986,14 @@ mod tests {
         let allocated = Rc::new(RefCell::new(None));
         let input = ArrayReference::new(Array::scalar(5i32).unwrap());
         let operation = InvariantExtension::Allocation { allocated: allocated.clone(), freeze_input: true };
+
         assert_eq!(
             bind_invariant(&context, operation, &[&input]),
             Err(ProgramError::MalformedProgram(
                 "`test_invariant_allocate` cannot consume reference input 0".to_owned(),
             )),
         );
+
         let id = allocated.borrow().unwrap();
         assert!(!context.state.seen_roots.borrow().contains(&id));
         assert!(!context.state.initialization.borrow().contains_key(&id));
@@ -9779,6 +10015,7 @@ mod tests {
         let (token, destination) = pending_extension_write(&context);
         let view = token.with_transform(ArrayReferenceTransform::Slice { axes: vec![] }).unwrap();
         let commit = InvariantExtension::Commit(CompletionAction::KeepLive);
+
         assert_eq!(
             bind_invariant(&context, commit.clone(), &[&view]),
             Err(ProgramError::MalformedProgram(
@@ -9812,6 +10049,7 @@ mod tests {
             inferred: vec![],
             actual: vec![TestValue::Array(Array::scalar(1i32).unwrap())],
         });
+
         assert_eq!(
             bind_invariant(&context, unexpected, &[&token]),
             Err(ProgramError::MalformedProgram(
@@ -9832,6 +10070,7 @@ mod tests {
             inferred: vec![ArrayType::scalar(DataType::F32).into()],
             actual: vec![TestValue::Array(Array::scalar(f32::NAN).unwrap())],
         });
+
         assert_eq!(
             bind_invariant(&context, commit, &[&token]),
             Err(ProgramError::custom(KernelInterpretationError::NaN {
@@ -9846,6 +10085,7 @@ mod tests {
         );
         assert_pending_extension_write(&context, &token, &destination, false);
         assert!(token.lock_storage().is_ok());
+
         let retry = InvariantExtension::Commit(CompletionAction::KeepLive);
         assert_eq!(bind_invariant(&context, retry, &[&token]), Ok(vec![]));
         assert_pending_extension_write(&context, &token, &destination, true);
@@ -9858,6 +10098,7 @@ mod tests {
         let (token, destination) = pending_extension_write(&context);
         let commit = InvariantExtension::Commit(CompletionAction::KeepLive);
         assert_eq!(bind_invariant(&context, commit, &[&token]), Ok(vec![]));
+
         let wait = InvariantExtension::Wait {
             action: CompletionAction::Return {
                 inferred: vec![ArrayType::scalar(DataType::F32).into()],
@@ -9865,6 +10106,7 @@ mod tests {
             },
             publish: None,
         };
+
         assert_eq!(
             bind_invariant(&context, wait, &[&token]),
             Err(ProgramError::custom(KernelInterpretationError::NaN {
@@ -9879,6 +10121,7 @@ mod tests {
         );
         assert_pending_extension_write(&context, &token, &destination, true);
         assert!(token.lock_storage().is_ok());
+
         let retry =
             InvariantExtension::Wait { action: CompletionAction::Freeze, publish: Some((destination.clone(), 3)) };
         assert_eq!(bind_invariant(&context, retry, &[&token]), Ok(vec![]));
@@ -9920,6 +10163,7 @@ mod tests {
                 token: token.id(),
             })),
         );
+
         let retry = InvariantExtension::Wait { action: CompletionAction::Freeze, publish: Some((destination, 77)) };
         assert_eq!(bind_invariant(&context, retry, &[&token]), Ok(vec![]));
         assert!(context.state.pending_copies.borrow().is_empty());
@@ -9950,6 +10194,7 @@ mod tests {
             inferred: vec![ArrayType::scalar(DataType::I32).into()],
             actual: vec![TestValue::Array(Array::scalar(1.0f32).unwrap())],
         };
+
         assert_eq!(
             bind_invariant(&context, InvariantExtension::Wait { action: wrong_type, publish: None }, &[&token]),
             Err(ProgramError::MalformedProgram(
@@ -9969,6 +10214,7 @@ mod tests {
         let error = ProgramError::MalformedProgram(
             "`test_invariant_async` completion output 0 must be a live token reference".to_owned(),
         );
+
         assert_eq!(bind_invariant(&context, invalid, &[]), Err(error.clone()));
 
         // The context must consume the token even when the wait rule leaves it live.
@@ -9989,6 +10235,7 @@ mod tests {
                 context.bind(ReferenceFreezeOperation::new(), vec![], &inputs),
                 Err(ProgramError::custom(ReferenceError::Frozen)),
             );
+
             let reuse = InvariantExtension::Asynchronous(TokenSource::Existing(token));
             assert_eq!(bind_invariant(&context, reuse, &[]), Err(error.clone()));
         }
@@ -9999,6 +10246,7 @@ mod tests {
         let context = test_context::<InvariantExtension>();
         let token = pending_extension_token(&context);
         let freeze = InvariantExtension::Commit(CompletionAction::Freeze);
+
         assert_eq!(
             bind_invariant(&context, freeze, &[&token]),
             Err(ProgramError::MalformedProgram(
@@ -10006,6 +10254,7 @@ mod tests {
             )),
         );
         assert!(!context.state.pending_copies.borrow()[&token.id()].committed);
+
         let retry = InvariantExtension::Commit(CompletionAction::KeepLive);
         assert_eq!(bind_invariant(&context, retry, &[&token]), Err(ProgramError::custom(ReferenceError::Frozen)));
         assert!(!context.state.pending_copies.borrow()[&token.id()].committed);
@@ -10029,6 +10278,7 @@ mod tests {
         let (token, destination) = pending_extension_write(&context);
         let commit = InvariantExtension::Commit(CompletionAction::KeepLive);
         assert_eq!(bind_invariant(&context, commit, &[&token]), Ok(vec![]));
+
         let wait = InvariantExtension::Wait { action: CompletionAction::Poison, publish: None };
         assert_eq!(
             bind_invariant(&context, wait, &[&token]),
@@ -10044,6 +10294,7 @@ mod tests {
         let frozen = ArrayReference::new(Array::scalar(3i32).unwrap());
         frozen.freeze().unwrap();
         let commit = InvariantExtension::Commit(CompletionAction::FreezeExtraInput);
+
         assert_eq!(
             bind_invariant(&context, commit.clone(), &[&token, &frozen]),
             Err(ProgramError::custom(ReferenceError::Frozen)),
@@ -10056,6 +10307,7 @@ mod tests {
             Err(ProgramError::MalformedProgram("`test_invariant_commit` cannot consume reference input 1".to_owned())),
         );
         assert_pending_extension_write(&context, &token, &destination, false);
+
         let retry = InvariantExtension::Commit(CompletionAction::KeepLive);
         assert_eq!(bind_invariant(&context, retry, &[&token]), Ok(vec![]));
     }
@@ -10074,6 +10326,7 @@ mod tests {
             action: CompletionAction::FreezeExtraInput,
             publish: Some((destination.clone(), 91)),
         };
+
         assert_eq!(
             bind_invariant(&context, wait, &[&token, &frozen]),
             Err(ProgramError::custom(ReferenceError::Frozen)),
@@ -10106,6 +10359,7 @@ mod tests {
         let allocate = InvariantExtension::Allocation { allocated: allocated.clone(), freeze_input: false };
         let outputs = bind_invariant(&context, allocate, &[&input]).unwrap();
         let [TestValue::Reference(allocation)] = outputs.as_slice() else { unreachable!() };
+
         assert_eq!(*allocated.borrow(), Some(allocation.id()));
         assert_eq!(input.read(), Ok(Array::scalar(8i32).unwrap()));
 
@@ -10149,8 +10403,8 @@ mod tests {
 
     #[test]
     fn test_kernel_context_bind_rejects_shared_completion_tokens_across_grid_points() {
-        // Serial grid points retire their tokens before the next producer runs. Overlapping executions see a
-        // shared live token, which the second producer must reject even when it belongs to another grid point.
+        // Serial grid points retire their tokens before the next producer runs. Overlapping executions see a shared
+        // live token, which the second producer must reject even when it belongs to another grid point.
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
         let call = KernelCallOperation::new(grid, vec![]).unwrap();
         let mut builder = TestBuilder::<InvariantExtension>::new();
@@ -10169,8 +10423,10 @@ mod tests {
 
         let executions = definition.interpret_interleavings(vec![], &KernelDebugOptions::new(), 20).unwrap();
         assert_eq!(executions.len(), 20);
+
         let orders = executions.iter().map(|execution| execution.order()).collect::<BTreeSet<_>>();
         assert_eq!(orders.len(), 20);
+
         for execution in executions {
             if matches!(execution.order(), [0, 0, 0, 1, 1, 1] | [1, 1, 1, 0, 0, 0]) {
                 assert_eq!(execution.result(), &Ok(vec![]));
@@ -10271,6 +10527,7 @@ mod tests {
             let view = root
                 .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] })
                 .unwrap();
+
             for reference in [root.clone(), view] {
                 assert_eq!(
                     context.bind(ReferenceFreezeOperation::new(), vec![], &[TestValue::Reference(reference)]),
@@ -10279,6 +10536,7 @@ mod tests {
                     ))),
                 );
             }
+
             assert_eq!(root.read(), Ok(Array::vector(vec![1i32, 2]).unwrap()));
         }
     }
@@ -10288,6 +10546,7 @@ mod tests {
         let replacement = TestValue::Array(Array::vector(vec![99i32, 100]).unwrap());
         let mask = TestValue::Array(Array::vector(vec![true, false]).unwrap());
         let source = TestValue::Reference(ArrayReference::new(Array::vector(vec![50i32, 60]).unwrap()));
+
         for (access, reason) in [
             (ParameterRootAccess::ReadOnly, "cannot mutate a read-only"),
             (ParameterRootAccess::Unmutated, "cannot mutate an unmutated"),
@@ -10302,6 +10561,7 @@ mod tests {
                 TestValue::Array(Array::vector(vec![99i32]).unwrap()),
             ];
             let masked = [parameter.clone(), replacement.clone(), mask.clone(), replacement.clone()];
+
             // Copies access the parameter through the destination slot, including in extension rules.
             let copy_inputs = [source.clone(), parameter];
             let copy = TestExtension::CopyInto { source_first: true, transforms: [vec![], vec![]] };
@@ -10324,6 +10584,7 @@ mod tests {
                     Err(ProgramError::MalformedProgram(format!("`{name}` {reason} kernel parameter reference"))),
                 );
             }
+
             assert!(context.state.pending_copies.borrow().is_empty());
             assert_eq!(root.read(), Ok(Array::vector(vec![1i32, 2]).unwrap()));
         }
@@ -10365,6 +10626,7 @@ mod tests {
             TestValue::Array(Array::vector(vec![10i32, 20]).unwrap()),
             TestValue::Array(Array::vector(vec![true, false]).unwrap()),
         ];
+
         assert_eq!(context.bind(ReferenceAtomicAddUpdateOperation::new(), vec![], &inputs[..2]), Ok(vec![]));
         assert_eq!(parameter.read(), Ok(Array::vector(vec![11i32, 22]).unwrap()));
         assert_eq!(context.bind(MaskedAtomicAddUpdateOperation::new(), vec![], &inputs), Ok(vec![]));
@@ -10423,6 +10685,7 @@ mod tests {
         let view = root
             .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] })
             .unwrap();
+
         for reference in [root.clone(), view] {
             let input = TestValue::Reference(reference);
             assert_eq!(
@@ -10467,6 +10730,7 @@ mod tests {
         let outputs = context.bind(KernelOperation::Extension(DeclarationExtension::Allocate), vec![], &[]).unwrap();
         let [TestValue::Reference(allocated)] = outputs.as_slice() else { panic!("expected one allocation") };
         let referent = ArrayType::new_static(DataType::I32, [2]);
+
         assert!(allocated.is_storage_root());
         assert_eq!(allocated.r#type().into_owned(), ReferenceType::new(referent.clone()));
         assert_eq!(
@@ -10517,6 +10781,7 @@ mod tests {
             &[zero],
             "extension `test_invalid_alias` cannot alias zero references with synchronous memory semantics",
         );
+
         let shorter = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, [1])));
         assert_invalid_declaration(
             DeclarationExtension::InvalidAlias { input: 0, output: shorter },
@@ -10532,6 +10797,7 @@ mod tests {
             &[],
             "extension `test_unaccounted_sync_output` reference output 0 must declare an allocation or input alias",
         );
+
         let token = Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap();
         assert_invalid_declaration(
             DeclarationExtension::UnaccountedCommitOutput,
@@ -10613,6 +10879,7 @@ mod tests {
         Rc::get_mut(&mut context.state).unwrap().scheduled = true;
         let array = Array::scalar(7i32).unwrap();
         let supplied = ArrayReference::new(array.clone());
+
         assert_eq!(
             context.bind(ReferenceFreezeOperation::new(), vec![], &[TestValue::Reference(supplied.clone())]),
             Err(ProgramError::MalformedProgram(format!(
@@ -10636,6 +10903,7 @@ mod tests {
                 Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason })),
             );
         }
+
         assert_eq!(context.bind(KernelOperation::Extension(BindingExtension::Inner(Some(1))), vec![], &[]), Ok(vec![]));
     }
 

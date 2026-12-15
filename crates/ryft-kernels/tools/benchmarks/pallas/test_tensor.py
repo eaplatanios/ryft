@@ -37,6 +37,7 @@ def trace(db):
             staticSharedMemory, dynamicSharedMemory, registersPerThread, streamId
         );
     """)
+
     base = 0
     for p, names in tensor.CASES.items():
         for i in range(32):
@@ -78,6 +79,7 @@ class TensorTest(unittest.TestCase):
             host = tensor.summarize(root, False)
             self.assertEqual(host["reverse"]["2/warp"]["median_ns"], 115.5)
             process(root / "profile.log", profile=True)
+
             path = root / "trace.sqlite"
             with closing(sqlite3.connect(path)) as db, db:
                 trace(db)
@@ -86,6 +88,7 @@ class TensorTest(unittest.TestCase):
             self.assertEqual(report, host)
             self.assertEqual(device["cases"]["2/xla"]["span_ns"]["median"], 90)
             self.assertEqual(device["cases"]["2/xla"]["busy_ns"]["median"], 80)
+
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET blockX=64 WHERE start=20")
             with self.assertRaisesRegex(ValueError, "Pallas kernel"):

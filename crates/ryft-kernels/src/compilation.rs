@@ -10,18 +10,18 @@
 //! Compilation requires a [`VerifiedKernel`]. [`KernelDefinition::verify`] calls
 //! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to check reference accesses, definite
 //! initialization, window bounds, full output coverage and races between grid points. The returned [`VerifiedKernel`]
-//! borrows its definition immutably. Its body and call metadata cannot change while a compiler holds it, and a
-//! semantic rewrite requires a new definition and verification. Support for a kernel on a particular compiler,
-//! target or device remains a separate check.
+//! borrows its definition immutably. Its body and call metadata cannot change while a compiler holds it, and a semantic
+//! rewrite requires a new definition and verification. Support for a kernel on a particular compiler, target or device
+//! remains a separate check.
 //!
 //! # Compiler Contract
 //!
-//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target
-//! compatibility, the compiler installation, and the options and schedule. Each compiler converts its errors into
+//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target compatibility,
+//! the compiler installation, and the options and schedule. Each compiler converts its errors into
 //! [`KernelCompilationError`]. For unsupported operations, [`KernelCompilationError::unsupported`] records which
-//! compiler or target capability the operation requires. A compiler rejecting a specific instruction should include
-//! its [location](KernelInstructionLocation) and underlying cause in [`KernelCompilationError::Unsupported`]. Preserve
-//! the innermost failing instruction when unwinding through control flow, since its enclosing operation and other
+//! compiler or target capability the operation requires. A compiler rejecting a specific instruction should include its
+//! [location](KernelInstructionLocation) and underlying cause in [`KernelCompilationError::Unsupported`]. Preserve the
+//! innermost failing instruction when unwinding through control flow, since its enclosing operation and other
 //! instructions with the same name may have different source locations.
 //!
 //! To identify reusable artifacts, execution integrations combine [`KernelDefinition::semantic_key`],
@@ -70,9 +70,8 @@ use crate::validation::KernelParameterAccess;
 
 /// Hexadecimal SHA-256 digest of the production sources for the shared kernel analyses. It covers
 /// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::counted_loop`], [block mapping proofs](crate::BlockMapping)
-/// and the indexing, grid, call, memory, reference and initialization contracts they depend on. Compilers should
-/// record this digest and their lowering revision in the
-/// [configuration key](KernelCompilerConfiguration::configuration_key).
+/// and the indexing, grid, call, memory, reference and initialization contracts they depend on. Compilers should record
+/// this digest and their lowering revision in the [configuration key](KernelCompilerConfiguration::configuration_key).
 pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
     include_str!("compilation.rs"),
     include_str!("memory.rs"),
@@ -188,8 +187,8 @@ impl Display for KernelInstructionLocation {
 /// operations and cannot be erased with a schedule. Compilers may ignore a performance hint or reject an unavailable
 /// resource budget, but must not change kernel results. Layouts specific to a target belong to compiler options.
 /// Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
-/// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout
-/// descriptor is introduced. Those type constraints retain their ordinary meaning when hints are erased.
+/// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout descriptor
+/// is introduced. Those type constraints retain their ordinary meaning when hints are erased.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelSchedule {
@@ -275,8 +274,8 @@ impl KernelSchedule {
     }
 }
 
-/// How a compiler handles one requested setting, conditional on successful [admission](KernelCompiler::admit).
-/// Values describe compiler choices. They do not certify a particular machine instruction or measured overlap.
+/// How a compiler handles one requested setting, conditional on successful [admission](KernelCompiler::admit). Values
+/// describe compiler choices. They do not certify a particular machine instruction or measured overlap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KernelSetting {
     /// Uses the specified value, including a compiler default if the caller omitted it.
@@ -323,9 +322,9 @@ pub struct KernelTuningKey {
     maximum_scratch_bytes: Option<usize>,
 }
 
-/// Decisions from [`KernelCompiler::report`] for one verified kernel, target, set of options and schedule.
-/// Check [admission](KernelCompiler::admit) separately for target availability, resource limits and support for
-/// the full body. A report alone never authorizes compilation or artifact reuse.
+/// Decisions from [`KernelCompiler::report`] for one verified kernel, target, set of options and schedule. Check
+/// [admission](KernelCompiler::admit) separately for target availability, resource limits and support for the full
+/// body. A report alone never authorizes compilation or artifact reuse.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelCompilerReport {
@@ -340,10 +339,11 @@ pub struct KernelCompilerReport {
 }
 
 impl KernelCompilerReport {
-    /// Compares the caller's schedule with the one the compiler uses. A missing effective hint is ignored.
-    /// Compilers use [`Self::with_setting`] to record unsupported requirements and additional settings.
+    /// Compares the caller's schedule with the one the compiler uses. A missing effective hint is ignored. Compilers
+    /// use [`Self::with_setting`] to record unsupported requirements and additional settings.
     pub fn new(requested: KernelSchedule, effective: KernelSchedule) -> Self {
         let mut settings = BTreeMap::new();
+
         for (name, request, value) in [
             (
                 "pipeline_stages",
@@ -370,6 +370,7 @@ impl KernelCompilerReport {
                 }
                 (_, Some(value)) => KernelSetting::Applied(value.to_string()),
             };
+
             settings.insert(name.to_owned(), setting);
         }
         Self { requested, effective, settings }
@@ -392,6 +393,7 @@ impl KernelCompilerReport {
         mut instruction: impl FnMut(InstructionId, &KernelOperation<Extension>) -> Option<KernelSetting>,
     ) -> Self {
         let call = kernel.definition().operation();
+
         for (index, array) in call.parameter_input_types().chain(call.parameter_output_types()).enumerate() {
             let layout = array.layout().map_or_else(|| "row-major".to_owned(), ToString::to_string);
             let decision = if array.has_contiguous_row_major_layout() {
@@ -399,6 +401,7 @@ impl KernelCompilerReport {
             } else {
                 KernelSetting::Rejected { requested: layout, reason: "requires contiguous row-major layout".into() }
             };
+
             self.settings.insert(format!("layout[{index}]"), decision);
             self.settings
                 .insert(format!("element_type[{index}]"), KernelSetting::Applied(array.data_type().to_string()));
@@ -449,10 +452,10 @@ impl KernelCompilerReport {
         self.effective
     }
 
-    /// Combines this report with its [code generation key](KernelCompilerConfiguration::code_generation_key).
-    /// For the same verified kernel and execution environment, requests with equal [`KernelTuningKey`] values can
-    /// share one trial. Ignored hints can produce equal keys, but an explicit scratch limit of zero always differs
-    /// from an unspecified limit.
+    /// Combines this report with its [code generation key](KernelCompilerConfiguration::code_generation_key). For the
+    /// same verified kernel and execution environment, requests with equal [`KernelTuningKey`] values can share one
+    /// trial. Ignored hints can produce equal keys, but an explicit scratch limit of zero always differs from an
+    /// unspecified limit.
     ///
     /// Returns [`None`] if the compiler rejected a setting or left its treatment unreported. Check each such request
     /// independently, even when both reports return [`None`].
@@ -472,9 +475,9 @@ impl KernelCompilerReport {
         })
     }
 
-    /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to
-    /// the compiler. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and
-    /// `precision[i]` and `instruction[i]` for body instructions.
+    /// Returns decisions by name. Schedule names match the [`KernelSchedule`] accessors. Other names belong to the
+    /// compiler. [`Self::with_dense_body`] uses `layout[i]` and `element_type[i]` for ABI slots and `precision[i]` and
+    /// `instruction[i]` for body instructions.
     #[inline]
     pub fn settings(&self) -> &BTreeMap<String, KernelSetting> {
         &self.settings
@@ -498,8 +501,8 @@ impl KernelCompilerReport {
 }
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
-    /// Verifies the body and static launch before compiler admission and returns a [`VerifiedKernel`] that borrows
-    /// this definition. Specialize dynamic grid extents and scalar prefetch values first. Verification checks reference
+    /// Verifies the body and static launch before compiler admission and returns a [`VerifiedKernel`] that borrows this
+    /// definition. Specialize dynamic grid extents and scalar prefetch values first. Verification checks reference
     /// accesses, initialization, bounds, and full output coverage. Overlapping mutable windows require grid ordering or
     /// exclusively atomic accumulation.
     ///
@@ -542,13 +545,13 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-/// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`].
-/// The borrow prevents replacing its body or call metadata while a compiler holds this proof. Semantic rewrites require
-/// a new definition and a new validation. This is a core proof only, so compiler admission must still check the exact
+/// Immutable kernel borrow returned by [`KernelDefinition::verify`] or [`KernelDefinition::verify_with_limit`]. The
+/// borrow prevents replacing its body or call metadata while a compiler holds this proof. Semantic rewrites require a
+/// new definition and a new validation. This is a core proof only, so compiler admission must still check the exact
 /// target and options before artifact lookup or compilation. No hardware capability is implied.
 ///
-/// Verification uses [`KernelExtension::memory_semantics`] to check when extension operations read or write memory.
-/// A verified kernel retains the [`KernelExtension`] bound of the definition it borrows. An
+/// Verification uses [`KernelExtension::memory_semantics`] to check when extension operations read or write memory. A
+/// verified kernel retains the [`KernelExtension`] bound of the definition it borrows. An
 /// [`Operation`](ryft_core::Operation) bound alone is insufficient even for callers that only inspect the proof.
 ///
 /// ```compile_fail,E0277
@@ -568,13 +571,13 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         self.definition
     }
 
-    /// Returns the effect classes of the verified [`KernelCallOperation`](crate::KernelCallOperation) itself,
-    /// excluding the effects of its body. These classes cover the effects of the mapping programs and any grid
-    /// or window checks that can still fail after verification.
+    /// Returns the effect classes of the verified [`KernelCallOperation`](crate::KernelCallOperation) itself, excluding
+    /// the effects of its body. These classes cover the effects of the mapping programs and any grid or window checks
+    /// that can still fail after verification.
     ///
-    /// Use this function to check whether a compiler can preserve the call's effects independently of
-    /// the body. For example, a compiler that cannot enforce a required window check must reject the call even
-    /// if it supports assertions in the body. Use [`Self::effects`] for the complete kernel.
+    /// Use this function to check whether a compiler can preserve the call's effects independently of the body. For
+    /// example, a compiler that cannot enforce a required window check must reject the call even if it supports
+    /// assertions in the body. Use [`Self::effects`] for the complete kernel.
     #[inline]
     pub fn call_effect_classes(&self) -> EffectClasses {
         self.definition.operation().effect_classes(true)
@@ -584,26 +587,26 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// returned by [`Self::call_effect_classes`] with all effects of the body, including its assertions, and
     /// distinguishes local reference state from explicitly declared state.
     ///
-    /// Use this summary in place of [`KernelDefinition::effects`] when deciding whether to eliminate, replace,
-    /// or reorder a verified kernel call. Verification removes only the assertion that the call declares when
-    /// qualification might exceed the staging budget. Use [`KernelEffects::from`](crate::KernelEffects::from)
-    /// to classify the remaining effects at the call boundary.
+    /// Use this summary in place of [`KernelDefinition::effects`] when deciding whether to eliminate, replace, or
+    /// reorder a verified kernel call. Verification removes only the assertion that the call declares when
+    /// qualification might exceed the staging budget. Use [`KernelEffects::from`](crate::KernelEffects::from) to
+    /// classify the remaining effects at the call boundary.
     #[inline]
     pub fn effects(&self) -> EffectsSummary {
         Effects::explicit(self.call_effect_classes()).summary().union(self.definition.body().effects())
     }
 
-    /// Returns the allocation at `instruction` if a single program can represent its contents as a local value.
-    /// The scratch must be statically shaped and used directly in the entry region through whole reads, writes,
-    /// or copies from in-bounds read-only parameter windows. A copy may drop singleton axes by selecting index zero
-    /// on the source. The compiler must apply those selections to the mapped window before publishing its contents
-    /// at the matching wait. The snapshot is taken at issue. The verifier already rules out conflicting accesses
-    /// and repeated waits.
+    /// Returns the allocation at `instruction` if a single program can represent its contents as a local value. The
+    /// scratch must be statically shaped and used directly in the entry region through whole reads, writes, or copies
+    /// from in-bounds read-only parameter windows. A copy may drop singleton axes by selecting index zero on the
+    /// source. The compiler must apply those selections to the mapped window before publishing its contents at the
+    /// matching wait. The snapshot is taken at issue. The verifier already rules out conflicting accesses and
+    /// repeated waits.
     ///
     /// Returns [`None`] for other instructions, unproved initialization, aliases, partial accesses, or uses across
-    /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must
-    /// still check the actual type, alignment, resource budget and target support before promoting the allocation.
-    /// Include [`KERNEL_ANALYSIS_SHA256`] in its configuration key when relying on this result.
+    /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must still
+    /// check the actual type, alignment, resource budget and target support before promoting the allocation. Include
+    /// [`KERNEL_ANALYSIS_SHA256`] in its configuration key when relying on this result.
     pub fn private_scratch(&self, instruction: InstructionId) -> Option<&'o ScratchOperation> {
         let body = self.definition.body().entry_region_ref();
         if instruction.region() != body.id() {
@@ -626,6 +629,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         let slot = allocation.outputs()[0];
         let mut initialized = false;
         let mut pending = None;
+
         for (index, access) in body.instructions().iter().enumerate().skip(instruction.index() + 1) {
             let inputs = access.inputs();
             if pending.is_some_and(|token| inputs.contains(&token)) {
@@ -666,6 +670,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
                     // Follow successive projections in the current window's coordinates. The global parameter can have
                     // many items on that axis, each at a different offset.
                     let path = references.path(id, 0)?;
+
                     if !path.is_root() {
                         let mut shape = parameter.mapping().block_shape().to_vec();
                         for transform in path.transforms() {
@@ -685,6 +690,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
                 }
                 _ => return None,
             };
+
             if !references.path(id, position)?.is_root() {
                 return None;
             }
@@ -693,8 +699,8 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         (initialized && pending.is_none()).then_some(scratch)
     }
 
-    /// Returns the zero-based position of a counted loop's induction variable and the exact range it visits.
-    /// The exclusive end is also the final value of that carry, including for an empty range or a loop shortened by its
+    /// Returns the zero-based position of a counted loop's induction variable and the exact range it visits. The
+    /// exclusive end is also the final value of that carry, including for an empty range or a loop shortened by its
     /// iteration bound. Compilers must preserve the other carries and all body effects.
     ///
     /// Recognizes the form emitted by [`for_loop`](crate::KernelContextExtension::for_loop). The selected carry starts
@@ -733,6 +739,7 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
                     constant.value()
                 }
             };
+
             if array.r#type().data_type() != DataType::I64 || array.r#type().rank() != 0 {
                 return None;
             }
@@ -752,8 +759,8 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
         // A bounded while loop can capture references or other values before its induction variable.
         let position = condition.input_ids().iter().position(|input| input == index)?;
 
-        // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only
-        // the comparison and the instruction for the limit when it is not already a constant atom.
+        // A compiler can omit the entire predicate. Even an unused instruction might trap, so accept only the
+        // comparison and the instruction for the limit when it is not already a constant atom.
         let limit = ValueId::new(condition.id(), *limit);
         let limit_instructions = usize::from(condition.atoms()[limit.atom().index()].is_variable());
         if condition.instructions().len() != 1 + limit_instructions {
@@ -812,8 +819,8 @@ impl<Extension: KernelExtension> Clone for VerifiedKernel<'_, Extension> {
 /// identify a request before compilation. To compare tuning candidates, obtain a [report](KernelCompiler::report) for
 /// each kernel and schedule and pass it to [`Self::code_generation_key`].
 ///
-/// Both queries can fail while validating options or probing a tool version. Since callers can query
-/// either key without selecting an extension, the [error type](Self::Error) must be independent of the extension.
+/// Both queries can fail while validating options or probing a tool version. Since callers can query either key without
+/// selecting an extension, the [error type](Self::Error) must be independent of the extension.
 /// [Admission](KernelCompiler::admit) and [compilation](KernelCompiler::compile) use the same type so callers can
 /// propagate [`KernelCompilationError`] from any of these steps without converting compiler errors.
 pub trait KernelCompilerConfiguration {
@@ -828,13 +835,13 @@ pub trait KernelCompilerConfiguration {
 
     /// Returns the deterministic compiler configuration key used to check artifact compatibility. It covers the
     /// compiler, target, options and schedule independently of any kernel body. Record the lowering and schema
-    /// versions, native compiler versions even when selected by default, and every setting that can affect
-    /// admission or compilation.
+    /// versions, native compiler versions even when selected by default, and every setting that can affect admission
+    /// or compilation.
     ///
     /// After [admission](KernelCompiler::admit), combine this key with the kernel's
-    /// [semantic key](KernelDefinition::semantic_key) and the execution environment's ABI and plugin requirements
-    /// when looking up a compiled artifact. Different configurations can generate equivalent code for a particular
-    /// body. To compare tuning candidates, pass the result of [`Self::code_generation_key`] to
+    /// [semantic key](KernelDefinition::semantic_key) and the execution environment's ABI and plugin requirements when
+    /// looking up a compiled artifact. Different configurations can generate equivalent code for a particular body. To
+    /// compare tuning candidates, pass the result of [`Self::code_generation_key`] to
     /// [`KernelCompilerReport::tuning_key`] for the same request.
     ///
     /// # Errors
@@ -854,9 +861,9 @@ pub trait KernelCompilerConfiguration {
     /// For example, a kernel without asynchronous copies can ignore the copy depth. The default implementation uses
     /// [`Self::configuration_key`] with the [original schedule](KernelCompilerReport::requested_schedule).
     ///
-    /// Equal keys alone do not establish that two requests can share a trial. For example, two scratch budgets may
-    /// lead to the same code while only one permits it. Pass the result to [`KernelCompilerReport::tuning_key`] on
-    /// the same report to compare candidates. Use [`Self::configuration_key`] for artifact compatibility.
+    /// Equal keys alone do not establish that two requests can share a trial. For example, two scratch budgets may lead
+    /// to the same code while only one permits it. Pass the result to [`KernelCompilerReport::tuning_key`] on the same
+    /// report to compare candidates. Use [`Self::configuration_key`] for artifact compatibility.
     ///
     /// # Errors
     ///
@@ -875,20 +882,20 @@ pub trait KernelCompilerConfiguration {
 
 /// A compiler that checks support for a [`VerifiedKernel`] and compiles it for a specific target.
 ///
-/// The [`KernelExtension`] bound matches the contract that verification requires. Making `Extension`
-/// a trait parameter lets each compiler choose which extensions it accepts. For example, Mosaic GPU implements
-/// `KernelCompiler<Extension>` for `Extension: KernelExtension + Into<GpuOperation>`. This covers both portable
-/// kernels using [`NoKernelExtension`] and kernels using `ryft_mosaic::kernels::gpu::GpuOperation`. If each method
-/// were generic over `Extension`, every implementation would have to accept all extensions allowed by the method's
-/// bounds. Mosaic GPU could then no longer add its own `Into<GpuOperation>` bound.
+/// The [`KernelExtension`] bound matches the contract that verification requires. Making `Extension` a trait parameter
+/// lets each compiler choose which extensions it accepts. For example, Mosaic GPU implements
+/// `KernelCompiler<Extension>` for `Extension: KernelExtension + Into<GpuOperation>`. This covers both portable kernels
+/// using [`NoKernelExtension`] and kernels using `ryft_mosaic::kernels::gpu::GpuOperation`. If each method were generic
+/// over `Extension`, every implementation would have to accept all extensions allowed by the method's bounds. Mosaic
+/// GPU could then no longer add its own `Into<GpuOperation>` bound.
 ///
 /// Implementations are trusted compiler code. Before looking up a cached artifact, callers must invoke [`Self::admit`]
 /// to check that the compiler supports every operation in the kernel, including the exact semantics of any extensions.
 /// Compilation never falls back to another compiler implicitly.
 ///
 /// A compiler shares its [configuration](KernelCompilerConfiguration), including its
-/// [error type](KernelCompilerConfiguration::Error), across all supported extensions. Only [`Self::compile`]
-/// produces an [output](Self::Output). The verified kernel's `Extension` selects the compiler implementation, so each
+/// [error type](KernelCompilerConfiguration::Error), across all supported extensions. Only [`Self::compile`] produces
+/// an [output](Self::Output). The verified kernel's `Extension` selects the compiler implementation, so each
 /// implementation can choose its output type. For example, a compiler can return the same ready-to-load artifact type
 /// for every extension or preserve extension-specific operations in versioned input for a later compilation step.
 ///
@@ -918,6 +925,7 @@ pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: Kernel
     ) -> KernelCompilerReport {
         let _ = (kernel, target, options);
         let mut report = KernelCompilerReport::new(*schedule, KernelSchedule::new());
+
         for setting in report.settings.values_mut() {
             if let KernelSetting::Ignored(requested) = setting {
                 *setting = KernelSetting::Unreported(std::mem::take(requested));
@@ -926,8 +934,8 @@ pub trait KernelCompiler<Extension: KernelExtension = NoKernelExtension>: Kernel
         report
     }
 
-    /// Checks semantic support, target compatibility, installation, and the requested options and schedule.
-    /// Use this before a cache lookup or to check support without compiling.
+    /// Checks semantic support, target compatibility, installation, and the requested options and schedule. Use this
+    /// before a cache lookup or to check support without compiling.
     ///
     /// # Errors
     ///
@@ -1069,8 +1077,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The start `i * (1 - i)` is zero at both grid points. Enumeration verifies the windows, but the inferred
-    /// bounds of the mapping alone still require a launch assertion.
+    /// The start `i * (1 - i)` is zero at both grid points. Enumeration verifies the windows, but the inferred bounds
+    /// of the mapping alone still require a launch assertion.
     fn checked_definition() -> KernelDefinition {
         let coordinate = MappingExpression::GridCoordinate(0);
         let call = KernelCallOperation::from_windows(
@@ -1104,6 +1112,7 @@ mod tests {
             location: None,
             source: None,
         };
+
         assert_eq!(
             unsupported.to_string(),
             format!(
@@ -1111,8 +1120,10 @@ mod tests {
                  contract `scalar arrays`: missing array support",
             ),
         );
+
         let unavailable = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
         assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
+
         let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
         assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
         assert_eq!(KernelCompilationError::Compiler(ToolError(1)).to_string(), "tool exited with status 1");
@@ -1132,6 +1143,7 @@ mod tests {
         let location = KernelInstructionLocation::new(instruction, nested.clone());
         assert_eq!(location.provenance(), &nested);
         assert_eq!(location.to_string(), r#"^3[2] ("helper.rs:19:8"::fused[first, second])"#);
+
         let error = KernelCompilationError::Unsupported {
             owner: "fixture".to_owned(),
             operation: "add",
@@ -1140,6 +1152,7 @@ mod tests {
             location: Some(Box::new(location)),
             source: Some(Box::new(ToolError(7))),
         };
+
         assert_eq!(
             error.to_string(),
             "kernel compiler `fixture` cannot implement `add` contract `precision`: missing f64 at ^3[2] \
@@ -1157,6 +1170,7 @@ mod tests {
 
         let error = KernelCompilationError::Compiler(InvocationError(io::Error::other("tool missing")));
         assert_eq!(error.to_string(), "tool invocation failed");
+
         let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
         assert_eq!(source.to_string(), "tool missing");
         assert!(KernelCompilationError::Compiler(ToolError(1)).source().is_none());
@@ -1201,9 +1215,11 @@ mod tests {
             "KernelSchedule { pipeline_stages: Some(2), buffering_depth: Some(3), producer_warps: Some(1), \
              maximum_scratch_bytes: Some(0) }",
         );
+
         let copied = SCHEDULE;
         assert_eq!(copied, SCHEDULE);
         assert_ne!(copied, KernelSchedule::default());
+
         let schedules = HashMap::from([(SCHEDULE, 1)]);
         assert_eq!(schedules.get(&copied), Some(&1));
         assert_eq!(schedules.get(&SCHEDULE.without_maximum_scratch_bytes()), None);
@@ -1216,6 +1232,7 @@ mod tests {
             r#"{"pipeline_stages":null,"buffering_depth":null,"producer_warps":null,"#,
             r#""maximum_scratch_bytes":null}"#,
         );
+
         assert_eq!(serde_json::to_string(&KernelSchedule::new()).unwrap(), complete);
         assert_eq!(serde_json::from_str::<KernelSchedule>(empty).unwrap(), KernelSchedule::new());
         assert_eq!(serde_json::from_str::<KernelSchedule>("{}").unwrap(), KernelSchedule::new());
@@ -1229,12 +1246,16 @@ mod tests {
     fn test_kernel_schedule_deserialization_rejects_invalid_hints() {
         let unknown = serde_json::from_str::<KernelSchedule>(r#"{"extra":1}"#).unwrap_err();
         assert_eq!(unknown.classify(), Category::Data);
+
         let stages = serde_json::from_str::<KernelSchedule>(r#"{"pipeline_stages":0}"#).unwrap_err();
         assert_eq!(stages.classify(), Category::Data);
+
         let depth = serde_json::from_str::<KernelSchedule>(r#"{"buffering_depth":0}"#).unwrap_err();
         assert_eq!(depth.classify(), Category::Data);
+
         let warps = serde_json::from_str::<KernelSchedule>(r#"{"producer_warps":0}"#).unwrap_err();
         assert_eq!(warps.classify(), Category::Data);
+
         let scratch = serde_json::from_str::<KernelSchedule>(r#"{"maximum_scratch_bytes":-1}"#).unwrap_err();
         assert_eq!(scratch.classify(), Category::Data);
     }
@@ -1337,6 +1358,7 @@ mod tests {
                 ("maximum_scratch_bytes".into(), KernelSetting::Applied("0".into())),
             ]),
         );
+
         let bytes = serde_json::to_vec(&report).unwrap();
         assert_eq!(serde_json::from_slice::<KernelCompilerReport>(&bytes).unwrap(), report);
         assert_eq!(
@@ -1367,6 +1389,7 @@ mod tests {
 
         let unknown = ignored.clone().with_setting("layout", KernelSetting::Unreported("packed".into()));
         assert_eq!(unknown.tuning_key(vec![1]), None);
+
         let rejected = ignored.with_setting(
             "precision",
             KernelSetting::Rejected { requested: "fast".into(), reason: "requires exact arithmetic".into() },
@@ -1380,6 +1403,7 @@ mod tests {
             .with_setting("copy", KernelSetting::Emulated { requested: "async".into(), effective: "snapshot".into() })
             .with_setting("mma", KernelSetting::Rejected { requested: "native".into(), reason: "target".into() })
             .with_setting("warp_count", KernelSetting::Unreported("4".into()));
+
         assert_eq!(report.require_applied("pipeline_stages"), Ok(()));
         assert_eq!(report.require_applied("producer_warps"), Ok(()));
         for name in ["buffering_depth", "copy", "mma", "warp_count", "missing"] {
@@ -1407,10 +1431,12 @@ mod tests {
             KernelCallOperation::new_with_prefetch(Grid::empty(), vec![], vec![ArrayType::scalar(DataType::I32)])
                 .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+
         assert_eq!(
             definition.verify().unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
+
         let specialized = definition.specialize_prefetch(&[Array::scalar(2i32).unwrap()]).unwrap();
         assert_eq!(specialized.verify().unwrap().effects(), EffectsSummary::PURE);
     }
@@ -1427,6 +1453,7 @@ mod tests {
             definition.verify_with_limit(1).unwrap_err(),
             KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 },
         );
+
         let verified = definition.verify_with_limit(2).unwrap();
         assert!(ptr::eq(verified.definition(), &definition));
     }
@@ -1445,6 +1472,7 @@ mod tests {
     fn test_verified_kernel_call_effect_classes() {
         let copy = copy_definition();
         assert_eq!(copy.verify().unwrap().call_effect_classes(), EffectClasses::NONE);
+
         let checked = checked_definition();
         let verified = checked.verify().unwrap();
         assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
@@ -1463,8 +1491,8 @@ mod tests {
 
     #[test]
     fn test_verified_kernel_effects_discharges_qualification_limit() {
-        // Reversing the windows requires enumeration, even for a read-only input. Staging retains an assertion
-        // until verification with a larger budget can rule out a qualification failure.
+        // Reversing the windows requires enumeration, even for a read-only input. Staging retains an assertion until
+        // verification with a larger budget can rule out a qualification failure.
         let maximum = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
         let programs = maximum + 1;
         let call = KernelCallOperation::from_windows(
@@ -1481,6 +1509,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             references[0].read()?;
             Ok(())
@@ -1488,11 +1517,13 @@ mod tests {
         .unwrap();
         let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
         let state = EffectClasses::single(EffectClass::OrderedState);
+
         assert_eq!(definition.effects().classes(), assertion.union(state));
         assert_eq!(
             definition.verify().unwrap_err(),
             KernelInitializationError::QualificationLimit { programs, maximum },
         );
+
         let verified = definition.verify_with_limit(programs).unwrap();
         assert_eq!(verified.call_effect_classes(), EffectClasses::NONE);
         assert_eq!(verified.effects().classes(), state);
@@ -1508,12 +1539,14 @@ mod tests {
             references[1].write(&scratch.read()?)
         })
         .unwrap();
+
         let kernel = definition.verify().unwrap();
         let region = definition.body().entry_region_ref();
         let allocation = InstructionId::new(region.id(), 0);
         assert_eq!(kernel.private_scratch(allocation), Some(&ScratchOperation::new(vector, 4).unwrap()));
         assert_eq!(kernel.private_scratch(InstructionId::new(region.id(), 1)), None);
         assert_eq!(kernel.private_scratch(InstructionId::new(region.id(), region.instructions().len())), None);
+
         let input = Array::vector((0..67).map(|index| index as f32).collect()).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -1536,6 +1569,7 @@ mod tests {
             references[1].write(&other.read()?)
         })
         .unwrap();
+
         let kernel = definition.verify().unwrap();
         let region = definition.body().entry_region_ref().id();
         let staging = InstructionId::new(region, 0);
@@ -1543,6 +1577,7 @@ mod tests {
         assert_eq!(kernel.private_scratch(staging), Some(&ScratchOperation::new(vector.clone(), 16).unwrap()));
         assert_eq!(kernel.private_scratch(other), Some(&ScratchOperation::new(vector, 4).unwrap()));
         assert_eq!(kernel.private_scratch(InstructionId::new(region, 2)), None);
+
         let input = Array::vector(vec![3.5f32; 67]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
 
@@ -1562,16 +1597,19 @@ mod tests {
             references[1].write(&staging.read()?)
         })
         .unwrap();
+
         let expected = ScratchOperation::new(vector, 16).unwrap();
         let leading = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
         let interior = definition.batched(2, &[Some(1), Some(1)], 10).unwrap();
         let nested = leading.batched(3, &[Some(1), Some(1)], 10).unwrap();
         let empty = definition.batched(0, &[Some(0), Some(0)], 10).unwrap();
+
         for (batched, shape) in
             [(&leading, vec![2, 3]), (&interior, vec![3, 2]), (&nested, vec![2, 3, 3]), (&empty, vec![0, 3])]
         {
             let slot = InstructionId::new(batched.body().entry_region_ref().id(), 0);
             assert_eq!(batched.verify().unwrap().private_scratch(slot), Some(&expected));
+
             let values = (0..shape.iter().product::<usize>()).map(|index| index as f32).collect::<Vec<_>>();
             let input = Array::from_elements(ArrayType::new_static(DataType::F32, shape), &values).unwrap();
             assert_eq!(batched.interpret(vec![input.clone()], 10), Ok(vec![input]));
@@ -1581,6 +1619,7 @@ mod tests {
         let shared = definition.batched(2, &[None, Some(0)], 10).unwrap();
         let slot = InstructionId::new(shared.body().entry_region_ref().id(), 0);
         assert_eq!(shared.verify().unwrap().private_scratch(slot), Some(&expected));
+
         let input = Array::vector(vec![1f32, 3., 5.]).unwrap();
         let output = Array::matrix(2, 3, vec![1f32, 3., 5., 1., 3., 5.]).unwrap();
         assert_eq!(shared.interpret(vec![input], 10), Ok(vec![output]));
@@ -1594,6 +1633,7 @@ mod tests {
         let output =
             KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [3]), KernelParameterAccess::WriteOnly)
                 .unwrap();
+
         let call = KernelCallOperation::new(Grid::empty(), vec![source, output]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
@@ -1604,6 +1644,7 @@ mod tests {
             references[1].write(&staging.read()?)
         })
         .unwrap();
+
         let slot = InstructionId::new(definition.body().entry_region_ref().id(), 0);
         assert_eq!(definition.verify().unwrap().private_scratch(slot), None);
         let batched = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
@@ -1639,10 +1680,12 @@ mod tests {
             references[1].write(&destination.read()?)
         })
         .unwrap();
+
         for definition in [sliced, source_view, destination_view] {
             let region = definition.body().entry_region_ref().id();
             let kernel = definition.verify().unwrap();
             assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)), None);
+
             let input = Array::vector(vec![1.0f32, 2.0]).unwrap();
             assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
         }
@@ -1665,6 +1708,7 @@ mod tests {
             references[1].write(&outer.read()?)
         })
         .unwrap();
+
         let kernel = definition.verify().unwrap();
         let body = definition.body().entry_region_ref();
         let slots = body
@@ -1672,6 +1716,7 @@ mod tests {
             .filter(|(_, instruction)| matches!(instruction.operation(), KernelOperation::Scratch(_)))
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
+
         assert_eq!(slots.len(), 2);
         assert_ne!(slots[0].region(), slots[1].region());
         assert_eq!(kernel.private_scratch(slots[0]), None);
@@ -1690,8 +1735,10 @@ mod tests {
             references[1].write(&snapshot)
         })
         .unwrap();
+
         let kernel = definition.verify().unwrap();
         assert!(kernel.effects().classes().contains(EffectClass::OrderedIo));
+
         let region = definition.body().entry_region_ref().id();
         assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)), None);
     }
@@ -1704,6 +1751,7 @@ mod tests {
             references[1].write(&scratch.read()?)
         })
         .unwrap();
+
         let region = uninitialized.body().entry_region_ref().id();
         assert_eq!(
             uninitialized.verify().unwrap_err(),
@@ -1712,6 +1760,7 @@ mod tests {
                 root: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 0), output_index: 0 },
             },
         );
+
         let pending: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let scratch = context.scratch::<i32>([], 4)?;
@@ -1720,6 +1769,7 @@ mod tests {
             context.wait(&token)
         })
         .unwrap();
+
         let region = pending.body().entry_region_ref().id();
         assert_eq!(
             pending.verify().unwrap_err(),
@@ -1741,6 +1791,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let region = definition.body().entry_region_ref();
         assert!(matches!(region.instructions()[0].operation(), KernelOperation::Scratch(_)));
         assert_eq!(definition.verify().unwrap().private_scratch(InstructionId::new(region.id(), 0)), None);
@@ -1756,6 +1807,7 @@ mod tests {
             references[1].write(&references[0].read()?)
         })
         .unwrap();
+
         let region = missing.body().entry_region_ref().id();
         assert_eq!(
             missing.verify().unwrap_err(),
@@ -1772,6 +1824,7 @@ mod tests {
             context.wait(&token)?;
             references[1].write(&scratch.read()?)
         });
+
         assert_eq!(
             repeated.unwrap_err(),
             KernelError::Program(ProgramError::MalformedProgram(format!(
@@ -1792,6 +1845,7 @@ mod tests {
                 references[1].write(&values[0])
             })
             .unwrap();
+
             let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
             for definition in [&definition, &restored] {
                 let kernel = definition.verify().unwrap();
@@ -1830,6 +1884,7 @@ mod tests {
                         let step = body.lift(ArrayIrValue::Array(Array::scalar(step)?))?;
                         let next =
                             body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[inputs[1].clone(), step])?;
+
                         // Use the first carry so that tracing retains it before the induction variable.
                         let total = body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &inputs)?;
                         Ok(vec![total[0].clone(), next[0].clone()])
@@ -1838,6 +1893,7 @@ mod tests {
                 references[1].write(&values[0])
             })
             .unwrap();
+
             let kernel = definition.verify().unwrap();
             let entry = definition.body().entry_region_ref();
             let (id, _) = entry
@@ -1851,12 +1907,14 @@ mod tests {
                 range
             })
         };
+
         let less = ComparisonDirection::LessThan;
         assert_eq!(analyze(Some(2), 12, 1, less, false), Some(2..5));
         assert_eq!(analyze(Some(4), 2, 1, less, false), Some(4..4));
         if let Ok(end) = usize::try_from(i64::MAX) {
             assert_eq!(analyze(Some(i64::MAX - 1), i64::MAX, 1, less, false), Some(end - 1..end));
         }
+
         assert_eq!(analyze(None, 3, 1, less, false), None);
         assert_eq!(analyze(Some(-1), 3, 1, less, false), None);
         assert_eq!(analyze(Some(0), -1, 1, less, false), None);
@@ -1870,6 +1928,7 @@ mod tests {
         let definition = copy_definition();
         let verified = definition.verify().unwrap();
         let compiler = Compiler::default();
+
         assert_eq!(
             verified.compile(&compiler, &true, &9, &SCHEDULE),
             Ok((9, SCHEDULE, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
@@ -1911,6 +1970,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let compiler = Compiler::default();
         let report = compiler.report(&kernel, &true, &1, &SCHEDULE);
+
         assert_eq!(report.requested_schedule(), SCHEDULE);
         assert_eq!(report.effective_schedule(), KernelSchedule::new());
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));

@@ -1,10 +1,10 @@
-//! Isolates input submission and page replacement on the existing two-row traffic trace. Direct and
-//! batched execute the same whole-pool kernels. The paged variant binds only active rows and fuses
-//! the append with attention, so a change in its latency cannot be attributed to ownership alone.
+//! Isolates input submission and page replacement on the existing two-row traffic trace. Direct and batched execute the
+//! same whole-pool kernels. The paged variant binds only active rows and fuses the append with attention, so a change
+//! in its latency cannot be attributed to ownership alone.
 //!
-//! A second comparison uses the same warmed paged executables for all three transfer policies. Each
-//! step depends on the previous publication. Overlap is limited to the current call and the two policy
-//! replacements. No upload or readback for a future request moves outside the measured interval.
+//! A second comparison uses the same warmed paged executables for all three transfer policies. Each step depends on the
+//! previous publication. Overlap is limited to the current call and the two policy replacements. No upload or readback
+//! for a future request moves outside the measured interval.
 
 use std::env;
 use std::sync::Arc;
@@ -56,8 +56,8 @@ impl<'o> Pending<'o> {
         }
     }
 
-    /// Resolve the old policy's call even when a replacement has already been published. Cancellation
-    /// waits for completion without reading the attention output or exposing the reserved pages.
+    /// Resolve the old policy's call even when a replacement has already been published. Cancellation waits for
+    /// completion without reading the attention output or exposing the reserved pages.
     fn finish(self, generation: u64, cancelled: bool) -> Option<Completed<'o>> {
         match self {
             Self::Whole(call) => {
@@ -66,6 +66,7 @@ impl<'o> Pending<'o> {
                     call.discard().unwrap();
                     return None;
                 }
+
                 Some(Completed { values: call.r#await().unwrap(), update: None, attention: None })
             }
             Self::Paged(call) => {
@@ -74,6 +75,7 @@ impl<'o> Pending<'o> {
                     call.discard().unwrap();
                     return None;
                 }
+
                 let (values, update) = call.r#await().unwrap();
                 Some(Completed { values, update: Some(update), attention: None })
             }
@@ -121,8 +123,8 @@ enum Transfer {
     Readback,
 }
 
-/// Storage allocated once per trial. The transport can retain the two immutable packets independently.
-/// One output allocation suffices because the consumer finishes each tick before the next arrival.
+/// Storage allocated once per trial. The transport can retain the two immutable packets independently. One output
+/// allocation suffices because the consumer finishes each tick before the next arrival.
 struct Buffers {
     uploads: KernelInputBuffers,
     upload_addresses: Vec<usize>,
@@ -179,16 +181,18 @@ struct Times {
     pending_calls: usize,
 }
 
-/// Resolve the same physical page table used by the whole-pool call. An active row must have
-/// exactly one full prefix and a token in its private tail.
+/// Resolve the same physical page table used by the whole-pool call. An active row must have exactly one full prefix
+/// and a token in its private tail.
 fn accesses(sample: &Sample, mask: usize, generations: &[u64; 4]) -> Vec<KernelPageAccess> {
     let table = sample.inputs()[7].elements::<u32>().unwrap();
     let lengths = sample.inputs()[8].elements::<u32>().unwrap();
     let mut accesses = Vec::with_capacity(4);
+
     for row in 0..2 {
         if mask & (1 << row) == 0 {
             continue;
         }
+
         assert!((17..=32).contains(&lengths[row * 2]) && lengths[row * 2 + 1] == 0);
         let prefix = table[row * 4] as usize;
         let tail = table[row * 4 + 1] as usize;
@@ -216,17 +220,19 @@ fn host_inputs(inputs: &Inputs, mask: usize, sample: &Sample) -> Vec<Array> {
     } else {
         host.extend_from_slice(&sample.inputs()[..2]);
     }
+
     if let Some(batch) = inputs.pack(sample.inputs()) {
         host.push(batch);
     } else {
         host.extend_from_slice(&sample.inputs()[2..9]);
     }
+
     host.push(sample.inputs()[9].clone());
     host
 }
 
-/// Run each signature before admitting it, including the second-row-only specialization absent
-/// from the trace. Warm both one-row masks on a two-row sample and verify exact masked zeros.
+/// Run each signature before admitting it, including the second-row-only specialization absent from the trace. Warm
+/// both one-row masks on a two-row sample and verify exact masked zeros.
 fn warm(runner: &DeviceRunner, mode: Mode, mask: usize, sample: &Sample) -> Warm {
     let start = Instant::now();
     let (program, inputs) = match mode {
@@ -290,6 +296,7 @@ fn warm(runner: &DeviceRunner, mode: Mode, mask: usize, sample: &Sample) -> Warm
 fn publish(programs: &[Warm], generation: usize, frame: &Frame) -> KernelCatalog<Owner> {
     let mut catalog = KernelCatalog::new(generation as u64);
     let weights = Arc::new(programs[0].program.upload_inputs(&frame.sample().inputs()[9..]).pop().unwrap());
+
     for warm in programs {
         catalog
             .publish(&warm.contract, warm.variant.clone(), (warm.program.clone(), weights.clone()))
@@ -301,6 +308,7 @@ fn publish(programs: &[Warm], generation: usize, frame: &Frame) -> KernelCatalog
 /// Check all written and unwritten bytes in the new tails, including speculative results.
 fn check_replacements(replacements: &[DeviceArray], sample: &Sample, mask: usize) {
     let mut replacements = replacements.iter();
+
     for row in 0..2 {
         if mask & (1 << row) != 0 {
             for expected in pair(sample.expected(), row + 1) {
@@ -316,6 +324,7 @@ fn check_pages(pool: &KernelPagePool<DeviceArray, 2>, generations: &[u64; 4], ex
     for (number, &generation) in generations.iter().enumerate() {
         let (actual, arrays) = pool.page(number).unwrap();
         assert_eq!(actual, generation);
+
         for (array, reference) in arrays.iter().zip(pair(expected, number)) {
             check_bytes(&array.copy_to_host_bytes().unwrap(), &reference);
         }
@@ -327,8 +336,8 @@ fn snapshots(pool: &KernelPagePool<DeviceArray, 2>) -> [Arc<[DeviceArray; 2]>; 4
     std::array::from_fn(|page| pool.page(page).unwrap().1)
 }
 
-/// Both prefixes and every inactive or rolled back tail must retain their device addresses.
-/// Also verify that the old pages survived intact even after publication.
+/// Both prefixes and every inactive or rolled back tail must retain their device addresses. Also verify that the old
+/// pages survived intact even after publication.
 fn check_snapshots(pool: &KernelPagePool<DeviceArray, 2>, old: &[Arc<[DeviceArray; 2]>; 4], frame: &Frame) {
     let published = snapshots(pool);
     for (number, previous) in old.iter().enumerate() {
@@ -370,13 +379,14 @@ fn commit(
     let replacements = (0..frame.occupancy()).map(|_| [arrays.next().unwrap(), arrays.next().unwrap()]).collect();
     assert!(arrays.next().is_none());
     update.commit(replacements).unwrap();
+
     for row in 0..2 {
         generations[row + 1] += ((frame.mask() >> row) & 1) as u64;
     }
 }
 
-/// Run once with full state readbacks, then repeat without retaining input snapshots. Distinctive
-/// readback sizes bracket only the measured trace. The weight uploads remain inside that interval.
+/// Run once with full state readbacks, then repeat without retaining input snapshots. Distinctive readback sizes
+/// bracket only the measured trace. The weight uploads remain inside that interval.
 fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: bool) -> (Times, Duration) {
     let paged = matches!(programs[0].inputs, Inputs::Paged(_));
 
@@ -421,6 +431,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
             .with_scratch_limit(warm.variant.scratch_bytes());
         let selected = catalog.select(&warm.contract, request).unwrap();
         let (program, weights) = selected.program();
+
         let previous = Arc::downgrade(weights);
         let sample = frame.sample();
         let retained = validate.then(|| pools.clone());
@@ -449,6 +460,7 @@ fn exercise(programs: &[Warm], frames: &[Frame], transfer: Transfer, validate: b
         let pending = if let Some(pool) = &pages {
             let accesses = accesses(sample, mask, &generations);
             let call = pool.submit(selected, &accesses, inputs, |(program, _), inputs| program.submit(inputs)).unwrap();
+
             if transfer == Transfer::Readback && !frame.cancelled() {
                 let destination = buffers.as_mut().unwrap().output.take().unwrap();
                 Pending::Readback(call.then(|values| readback(values, destination)))
@@ -594,6 +606,7 @@ fn run_trace(switch: &str, trial: impl Fn(&DeviceRunner, bool, &[Frame])) {
         "reverse" => true,
         _ => panic!("expected forward or reverse"),
     };
+
     let frames = traffic::trace();
     let mut launched = false;
     for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
@@ -612,6 +625,7 @@ fn test_pages_on_cuda() {
         if reverse {
             modes.reverse();
         }
+
         for mode in modes {
             let masks = if mode == Mode::Paged { 1..=3 } else { 3..=3 };
             let programs = masks.map(|mask| warm(runner, mode, mask, frames[1].sample())).collect::<Vec<_>>();
@@ -628,6 +642,7 @@ fn test_transfers_on_cuda() {
         if reverse {
             transfers.reverse();
         }
+
         let programs = (1..=3).map(|mask| warm(runner, Mode::Paged, mask, frames[1].sample())).collect::<Vec<_>>();
         for transfer in transfers {
             let result = benchmark(runner, Mode::Paged, transfer, reverse, frames, &programs);

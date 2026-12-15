@@ -6,8 +6,8 @@
 //! Portable kernels independent of any backend, which express a computation over blocks of arrays as an ordinary Ryft
 //! program that runs once per point of a logical grid.
 //!
-//! This crate defines what a kernel means, checks that a kernel is well formed, and interprets kernels on the host.
-//! It compiles nothing itself. Compilers (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`) implement
+//! This crate defines what a kernel means, checks that a kernel is well formed, and interprets kernels on the host. It
+//! compiles nothing itself. Compilers (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`) implement
 //! [`KernelCompiler`], and execution integrations (e.g., the `kernels` module of `ryft-xla`) embed the outputs of those
 //! compilers into executable programs. Using this crate therefore requires no XLA, CUDA, PJRT, or Python installation.
 //! Compiler APIs and extensions specific to a target remain experimental, and this documentation promises neither a
@@ -15,21 +15,21 @@
 //!
 //! # Kernels
 //!
-//! A kernel call is a [`KernelCallOperation`], which consists of a [`Grid`] and a list of [`KernelParameter`]s.
-//! Each point of the grid runs one program of the kernel. Each parameter is a full array with a declared
+//! A kernel call is a [`KernelCallOperation`], which consists of a [`Grid`] and a list of [`KernelParameter`]s. Each
+//! point of the grid runs one program of the kernel. Each parameter is a full array with a declared
 //! [`KernelParameterAccess`] (i.e., read-only, write-only, or read-write) and a [`BlockMapping`], which maps the grid
 //! coordinates of a program to the window of that array that the program accesses. The [`BoundaryPolicy`] of a mapping
 //! states whether every window must lie within its array or whether windows may extend past it, in which case the
-//! program must mask the invalid elements. A call may also take scalar prefetch values, which are rank-0 integer
-//! arrays that its mappings receive as dimensions after the grid coordinates. At its outer boundary, a call takes the
-//! read-only and read-write arrays followed by the scalar prefetch values, and it returns the write-only and read-write
-//! arrays.
+//! program must mask the invalid elements. A call may also take scalar prefetch values, which are rank-0 integer arrays
+//! that its mappings receive as dimensions after the grid coordinates. At its outer boundary, a call takes the
+//! read-only and read-write arrays followed by the scalar prefetch values, and it returns the write-only and
+//! read-write arrays.
 //!
 //! The body of a kernel is an ordinary Ryft program over [`KernelOperation`], which extends the canonical array,
 //! dimension, reference, and control flow operations of `ryft-core` with operations specific to kernels. The body
-//! receives one block reference per parameter, the grid coordinates of its program, and the scalar prefetch values,
-//! and it returns nothing, because its stores into the block references of the write-only and read-write parameters
-//! produce the results of the call.
+//! receives one block reference per parameter, the grid coordinates of its program, and the scalar prefetch values, and
+//! it returns nothing, because its stores into the block references of the write-only and read-write parameters produce
+//! the results of the call.
 //!
 //! # Lifecycle
 //!
@@ -74,8 +74,8 @@
 //! ```
 //!
 //! By default, the [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same
-//! name and a module with `definition`, `specialize` and `prepare`. The callable accepts any [`KernelCall`] type.
-//! It interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
+//! name and a module with `definition`, `specialize` and `prepare`. The callable accepts any [`KernelCall`] type. It
+//! interprets concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
 //! tracers in `ryft-xla`, where the compilation options of the XLA session select the kernel compiler). Use
@@ -88,9 +88,9 @@
 //! execute a definition while retaining its signature checks.
 //!
 //! To reuse an executable, call `specialize` once with the placed argument types in declaration order. Keep the
-//! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again.
-//! It checks the exact input types and returns the inputs in binding order and a new result checker for each call.
-//! A [`KernelContract`] describes a versioned computation, its [`KernelEnvironment`], placed input and output types,
+//! returned binder with the executable. Its `bind` method accepts fresh values without tracing the kernel again. It
+//! checks the exact input types and returns the inputs in binding order and a new result checker for each call. A
+//! [`KernelContract`] describes a versioned computation, its [`KernelEnvironment`], placed input and output types,
 //! permitted updates and required [`KernelNumerics`]. A [`KernelCatalog`] matches the full contract and selects a
 //! warmed implementation for the current occupancy, weight generation, scratch budget and replay mode. See
 //! [`contracts`] for selection, cancellation and retirement.
@@ -98,42 +98,42 @@
 //! Use `#[kernel(batch(...))]` to declare read-only arguments that travel together. The binder's [`KernelInputBatch`]
 //! packs dense host arrays into one byte vector. Unpack that vector in the staged program to recover the original typed
 //! arguments. Use [`KernelPagePool`] to bind independently versioned pages before those inputs. Read shared pages
-//! directly and return private replacement pages as outputs. The caller can publish them together after completion
-//! or reject the entire update.
+//! directly and return private replacement pages as outputs. The caller can publish them together after completion or
+//! reject the entire update.
 //!
 //! To reuse host storage, pass an exact byte slice to `binder.pack_into` or provide [`KernelInputBuffers`] to
-//! `binder.try_pack`. The latter returns a shared packet that the transport can retain until its upload completes.
-//! When all buffers are busy it returns `Ok(None)`. Queue work such as asynchronous readback with
-//! [`KernelSubmission::then`] or [`KernelPageSubmission::then`]. The resulting submission keeps the program and any
-//! page reservations alive until every stage completes. Use [`KernelReadback`] to recover a reusable destination from
-//! a single-use transfer event. [`KernelReadbackBuffers`] bounds the number of simultaneous destinations.
+//! `binder.try_pack`. The latter returns a shared packet that the transport can retain until its upload completes. When
+//! all buffers are busy it returns `Ok(None)`. Queue work such as asynchronous readback with [`KernelSubmission::then`]
+//! or [`KernelPageSubmission::then`]. The resulting submission keeps the program and any page reservations alive until
+//! every stage completes. Use [`KernelReadback`] to recover a reusable destination from a single-use transfer event.
+//! [`KernelReadbackBuffers`] bounds the number of simultaneous destinations.
 //!
 //! To overlap work across independent requests, pass a [`KernelPipeline`] to `binder.try_submit` and give each request
 //! a key. The pipeline limits outstanding submissions and upload buffers. Collect results by key, since independent
 //! requests can finish out of order. Use a shared [`KernelPagePool`] for conflicting page accesses. For concurrent host
-//! submission, use [`KernelPipeline::dispatcher`] with `binder.try_dispatch`. See the [pipeline example](pipeline)
-//! for a complete scoped call.
+//! submission, use [`KernelPipeline::dispatcher`] with `binder.try_dispatch`. See the [pipeline example](pipeline) for
+//! a complete scoped call.
 //!
 //! To submit several compatible requests together, use a [group](KernelInputBatch::group) and a program specialized for
 //! that many requests. [Submit the group](KernelPagePool::submit_group) with one set of page accesses per request and a
 //! shared packet. A [single wait](KernelPageSubmission::await_group) returns independent updates, so the caller can
 //! publish one result even if another request was canceled.
 //!
-//! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable.
-//! To bind a [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
-//! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent.
-//! Kernel calls have no implicit differentiation rule. In XLA, the `ryft_xla::KernelStagingContext` functions
-//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback`
-//! attach explicit derivative rules or a pure fallback program.
+//! A [`composite`](ryft_core::composite) can supply derivative or batching rules for the ordinary callable. To bind a
+//! [`KernelDefinition`] directly, use [`KernelCallContext::call_kernel`] or, for projected arrays,
+//! [`KernelCallContext::call_projected_kernel`]. Both support any extension family the context can represent. Kernel
+//! calls have no implicit differentiation rule. In XLA, the `ryft_xla::KernelStagingContext` functions
+//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach
+//! explicit derivative rules or a pure fallback program.
 //!
 //! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
 //! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path
 //! `::ryft::kernels` by default, so `#[ryft::kernel]` needs no arguments. Crates that depend on `ryft-kernels`
-//! directly, as the example above does, pass `crate = "ryft_kernels"`, and other paths are passed the same way, as
-//! in `#[ryft_macros::kernel(crate = "kernels_alias")]` for a renamed dependency. The macro cannot infer this path
-//! because a procedural attribute cannot see the paths through which its caller reaches other crates. The override
-//! always names this kernel namespace and never `ryft-core`, because generated code reaches core items through a
-//! hidden macro support re-export of this crate.
+//! directly, as the example above does, pass `crate = "ryft_kernels"`, and other paths are passed the same way, as in
+//! `#[ryft_macros::kernel(crate = "kernels_alias")]` for a renamed dependency. The macro cannot infer this path because
+//! a procedural attribute cannot see the paths through which its caller reaches other crates. The override always names
+//! this kernel namespace and never `ryft-core`, because generated code reaches core items through a hidden macro
+//! support re-export of this crate.
 //!
 //! # Authoring
 //!
@@ -147,21 +147,21 @@
 //! conditions binds the coordinates of the current tile. A tile view is declared as a `let` initializer such as
 //! `let tiles = input.tiles([width]).pad(0.0);` and loaded with `tiles.load([index])`, where the index counts tiles.
 //! Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding value. For a writable
-//! view, `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`]
-//! that clips the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate
-//! on a subarray. Dynamic stores can update an initialized `inout` array but cannot establish output coverage.
+//! view, `let tiles = state.tiles([width]);` and `tiles.store([index], value);` stage a [`TileStoreOperation`] that
+//! clips the tile at the edge. Compose `slice`, `index` and `dynamic_index` before selecting tiles to operate on a
+//! subarray. Dynamic stores can update an initialized `inout` array but cannot establish output coverage.
 //! `output.store(value)` writes the window of the current program. Use `window_mask()` on a reference or view to
 //! identify its valid elements. The functions `load_where`, `store_where`, `swap_where` and `atomic_accumulate_where`
 //! take explicit masks. Allocate local storage with `scratch` or `scratch_aligned`. To copy between views, write
-//! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region
-//! before accessing the destination or modifying the source. The [initialization analysis](initialization) tracks
-//! the selected storage through aliases. A compiler can impose further restrictions on copies.
+//! `let token = input.slice([0..2]).copy_to(buffer.slice([2..4]));` and call `token.wait();` in the same region before
+//! accessing the destination or modifying the source. The [initialization analysis](initialization) tracks the selected
+//! storage through aliases. A compiler can impose further restrictions on copies.
 //!
 //! `left.dot(right)` uses [`Dot`](ryft_core::Dot) with
 //! [`DotDimensionNumbers::matmul`](ryft_core::DotDimensionNumbers::matmul). It contracts axis 1 of `left` with axis 0
 //! of `right`, preserving all other axes in input order. For example, `[M, K, B] × [K, N]` produces `[M, B, N]`. Use
-//! `left.dot::<T>(right)` to specify the accumulation and result element type (e.g., `f32` for `bf16` inputs).
-//! For a batch of matrix products, `left.dot(right, contracting = ([2], [1]), batch = ([0], [0]))` maps
+//! `left.dot::<T>(right)` to specify the accumulation and result element type (e.g., `f32` for `bf16` inputs). For a
+//! batch of matrix products, `left.dot(right, contracting = ([2], [1]), batch = ([0], [0]))` maps
 //! `[B, M, K] × [B, K, N]` to `[B, M, N]`. The optional `precision` argument selects a
 //! [`DotPrecision`](ryft_core::DotPrecision) independently of the result type, as in
 //! [`Dot::dot_with_configuration`](ryft_core::Dot::dot_with_configuration).
@@ -182,8 +182,8 @@
 //!
 //! ## Specializing a Kernel
 //!
-//! A kernel can specialize on a Rust [`ArrayElement`](ryft_core::ArrayElement) type and a constant tile width.
-//! Supply both arguments to the callable and to `definition`. The callable takes one additional type argument for the
+//! A kernel can specialize on a Rust [`ArrayElement`](ryft_core::ArrayElement) type and a constant tile width. Supply
+//! both arguments to the callable and to `definition`. The callable takes one additional type argument for the
 //! [`KernelCall`] value, inferred here with `_`. With 5 elements and a tile width of 2, the last of the 3 programs
 //! loads one padding element from each input and publishes only the first element of its output tile.
 //!
@@ -222,6 +222,7 @@
 //! let vector = ArrayType::new_static(DataType::F32, [5]);
 //! let definition = tiled_add::definition::<f32, 2>(&vector, &vector).unwrap();
 //! assert_eq!(definition.operation().grid().axes()[0].extent(), &Dimension::Static(3));
+//!
 //! let wider = tiled_add::definition::<f32, 4>(&vector, &vector).unwrap();
 //! assert_eq!(wider.operation().grid().axes()[0].extent(), &Dimension::Static(2));
 //! assert_ne!(definition.semantic_key().unwrap(), wider.semantic_key().unwrap());
@@ -248,12 +249,12 @@
 //! parallel workers in sequential rounds. Each parameter then declares its window with `block` and either `index`,
 //! whose entries are block indices over the grid axes, or `start`, whose entries are element starts, and optionally
 //! with `boundary = masked`. Inside the body, the axis names are the grid coordinates of the current program. The
-//! programs along a sequential axis run in order and may carry a write-only output window from one step to the next,
-//! so a body that initializes its window when the coordinate of that axis is zero (e.g., `if k == 0`) and accumulates
-//! into it at every step computes a sequentially carried reduction. A masked window is loaded with `load_or(fill)`,
-//! which fills its padding elements, and `accumulate` publishes only its valid elements. The following kernel
-//! multiplies a 3 by 3 matrix with a 3 by 2 matrix in blocks of 2 by 2 elements, so both the output blocks and
-//! the blocks of the contraction axis are partial at the edges.
+//! programs along a sequential axis run in order and may carry a write-only output window from one step to the next, so
+//! a body that initializes its window when the coordinate of that axis is zero (e.g., `if k == 0`) and accumulates into
+//! it at every step computes a sequentially carried reduction. A masked window is loaded with `load_or(fill)`, which
+//! fills its padding elements, and `accumulate` publishes only its valid elements. The following kernel multiplies a 3
+//! by 3 matrix with a 3 by 2 matrix in blocks of 2 by 2 elements, so both the output blocks and the blocks of the
+//! contraction axis are partial at the edges.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
@@ -297,6 +298,7 @@
 //!     &ArrayType::new_static(DataType::F32, [3, 2]),
 //! )
 //! .unwrap();
+//!
 //! let executions = definition.operation().grid().axes().iter().map(|axis| axis.execution()).collect::<Vec<_>>();
 //! assert_eq!(executions, [GridExecution::Parallel, GridExecution::Parallel, GridExecution::Sequential]);
 //! ```
@@ -346,18 +348,18 @@
 //! [`ProjectedValue`](ryft_core::ProjectedValue). A helper can return one or several arrays and propagate
 //! [`ProgramError`](ryft_core::ProgramError)s. Use generic capability bounds to call the same helper inside and outside
 //! a loop or condition. The Rust code runs while tracing, including in both branches of a staged condition. The
-//! operations it stages run when the corresponding branch executes. A helper used as a statement can return unit
-//! or one array inside the `Result`. The macro checks even discarded arrays against the current trace.
+//! operations it stages run when the corresponding branch executes. A helper used as a statement can return unit or one
+//! array inside the `Result`. The macro checks even discarded arrays against the current trace.
 //!
-//! Use `#[kernel(inline)]` for computations over staged arrays expressed in kernel syntax, as in `double` above.
-//! The helper takes one or more borrowed arrays and returns an array or a flat tuple of arrays. It shares the caller's
+//! Use `#[kernel(inline)]` for computations over staged arrays expressed in kernel syntax, as in `double` above. The
+//! helper takes one or more borrowed arrays and returns an array or a flat tuple of arrays. It shares the caller's
 //! staging context and operation family. Calling another kernel would stage a separate launch, which verification
 //! rejects inside a kernel.
 //!
 //! To let a helper read or write a view, pass it by reference. Here `mean` receives a row selected at runtime through
 //! [`KernelRead`], a scalar destination through [`KernelWrite`], and an array containing the row length.
-//! `scalar::<f32>` converts the static length into the rank-0 array used in the division.
-//! An index of `-1` selects the final row.
+//! `scalar::<f32>` converts the static length into the rank-0 array used in the division. An index of `-1` selects the
+//! final row.
 //!
 //! ```rust
 //! # use ryft_core::{Array, Div, ProgramError, Reduce, ReductionKind};
@@ -401,23 +403,23 @@
 //!
 //! [`KernelDefinition::trace`] gives explicit control over the [`Grid`], the [`KernelParameter`]s, and their
 //! [`BlockMapping`]s, and [`KernelContextExtension`] stages the same operations that the macro uses.
-//! [`KernelCallOperation::from_windows`] constructs a call from a grid and one [`ParameterWindow`] per parameter.
-//! It builds the mapping programs from block indices or element starts expressed as [`MappingExpression`]s over
-//! the grid coordinates and scalar prefetch values. For read-only inputs and a single tiled output,
-//! [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape.
-//! Each grid point can read the full input arrays and writes one output tile.
+//! [`KernelCallOperation::from_windows`] constructs a call from a grid and one [`ParameterWindow`] per parameter. It
+//! builds the mapping programs from block indices or element starts expressed as [`MappingExpression`]s over the grid
+//! coordinates and scalar prefetch values. For read-only inputs and a single tiled output,
+//! [`KernelCallOperation::from_tiled_output`] derives a parallel grid from the output shape and tile shape. Each grid
+//! point can read the full input arrays and writes one output tile.
 //!
 //! Within a body, [`WindowMaskOperation`] identifies the valid elements of a window. A [`MaskedStoreOperation`] under
 //! that mask initializes a masked output window completely. The [`indexing`] and [`memory`] modules also provide
-//! dynamically positioned tile loads and stores, scratch storage, masked loads, swaps, atomic updates, and
-//! asynchronous copies. The tile and memory functions of [`KernelContextExtension`] accept both root references and
+//! dynamically positioned tile loads and stores, scratch storage, masked loads, swaps, atomic updates, and asynchronous
+//! copies. The tile and memory functions of [`KernelContextExtension`] accept both root references and
 //! [`ReferenceView`](ryft_core::ReferenceView)s. [`KernelReferenceTarget::slice_ranges`] selects a static subwindow
 //! of either.
 //!
-//! A compiler can use [`VerifiedKernel::private_scratch`] to identify whole scratch allocations whose values
-//! can stay local to one program. It must still check target support, alignment and the scratch budget.
-//! Include [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this or other shared
-//! kernel analyses, such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
+//! A compiler can use [`VerifiedKernel::private_scratch`] to identify whole scratch allocations whose values can stay
+//! local to one program. It must still check target support, alignment and the scratch budget. Include
+//! [`KERNEL_ANALYSIS_SHA256`] in the compiler's configuration key when relying on this or other shared kernel analyses,
+//! such as [`VerifiedKernel::counted_loop`] and the [block mapping proofs](BlockMapping).
 //!
 //! A [`KernelExtension`] adds target-specific operations whose semantics a compiler owns. The family `E` in
 //! [`KernelOperation<E>`](KernelOperation) must implement this trait and defaults to [`NoKernelExtension`]. An inline
@@ -439,10 +441,10 @@
 //! `maximum_programs` for one verification. It limits grid enumeration and the number of carry axis cases, and is
 //! independent of kernel identity.
 //!
-//! After prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes
-//! its mapping and each grid coordinate supplies at most one block axis. [`BlockMapping::has_mixed_radix_tiling`]
-//! also qualifies disjoint blocks indexed by multiple coordinates, such as `worker + workers * step`. A read-only
-//! or read-write parameter qualifies when its starts are each affine in at most one input (i.e., built from `Constant`,
+//! After prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes its
+//! mapping and each grid coordinate supplies at most one block axis. [`BlockMapping::has_mixed_radix_tiling`] also
+//! qualifies disjoint blocks indexed by multiple coordinates, such as `worker + workers * step`. A read-only or
+//! read-write parameter qualifies when its starts are each affine in at most one input (i.e., built from `Constant`,
 //! `Add`, and `Mul` without dead instructions) and its non-atomic mutations leave at most one varying grid axis
 //! unseparated, which must then be sequential. For example, diagonal element starts `(i, i)` yield
 //! `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input at every budget,
@@ -453,23 +455,23 @@
 //! sequential grid axes that carry a window (refer to [`initialization`]), and a launch with more than one such case
 //! and more cases than `maximum_programs` raises the same error, whatever the size of its grid.
 //!
-//! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`](ryft_macros::kernel)
-//! callable uses for host arrays and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a
-//! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], replays every grid point
-//! without a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_options`]
-//! and [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
+//! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`](ryft_macros::kernel) callable
+//! uses for host arrays and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a
+//! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS`], replays every grid point without
+//! a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_options`] and
+//! [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
 //! parameter is enumerated, and optionally cap the replay steps (i.e., operation bindings and region entries) of the
 //! whole invocation. The schedule explorers [`KernelDefinition::interpret_interleavings`] and
-//! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points and check an upper bound
-//! on replay steps per interleaving against any step cap before replay. They either bound the exhaustive count of
+//! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points and check an upper bound on
+//! replay steps per interleaving against any step cap before replay. They either bound the exhaustive count of
 //! interleavings or sample a requested number of schedules deterministically. Under the same limits,
 //! [`KernelDefinition::interpret_interleaving`] validates and replays a specific [`KernelInterleaving::order`].
 //!
 //! # Transforms, Identity, and Debugging
 //!
-//!   - [`KernelDefinition::batched`] adds a parallel grid axis for a batch and maps each batched parameter along
-//!     it, supporting conditional and loop regions, window masks, shared read-only inputs, and shared read-write
-//!     parameters whose mutations are exclusively atomic updates.
+//!   - [`KernelDefinition::batched`] adds a parallel grid axis for a batch and maps each batched parameter along it,
+//!     supporting conditional and loop regions, window masks, shared read-only inputs, and shared read-write parameters
+//!     whose mutations are exclusively atomic updates.
 //!   - [`KernelDefinition::specialize_grid`] replaces dynamic grid extents with static ones, and
 //!     [`KernelDefinition::specialize_prefetch`] binds scalar prefetch values to constants. Transforms never read
 //!     device buffers back to the host, so prefetch values must be specialized explicitly (e.g., before batching).

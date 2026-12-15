@@ -37,12 +37,14 @@ def samples(products):
             args.extend([a.astype(jnp.bfloat16), b.astype(jnp.bfloat16)])
         expected = expected.astype(np.float32)
         cases.append((args, expected))
+
         for arrays, dtype in ((args, "bf16"), ([expected], "f32")):
             digest.update(len(arrays).to_bytes(8, "little"))
             for x in arrays:
                 for payload in ((dtype + str(list(x.shape))).encode(), x.tobytes()):
                     digest.update(len(payload).to_bytes(8, "little"))
                     digest.update(payload)
+
     if digest.hexdigest() != DIGEST[products]:
         raise ValueError(f"Inputs or integer reference differ from Ryft: {digest.hexdigest()}")
     return cases
@@ -71,8 +73,9 @@ def pallas(products, mode):
 
         def issue(i):
             gpu.barrier_wait(ready.at[i])
-            # The serial case waits after each MMA. The other cases have disjoint operand slots
-            # and can overlap the second transfer with the first MMA.
+
+            # The serial case waits after each MMA. The other cases have disjoint operand slots and can overlap the
+            # second transfer with the first MMA.
             last = i == products - 1
             barrier = done if last or mode == "serial" else None
             gpu.tcgen05_mma(acc, left.at[i], right.at[i], barrier, accumulate=i != 0)
@@ -135,12 +138,14 @@ def measure(options):
     if not options.lower:
         if len(devices := jax.devices("gpu")) != 1:
             raise ValueError("select a single GPU using CUDA_VISIBLE_DEVICES")
+
         device, = devices
         flags = os.environ.get("XLA_FLAGS")
         if flags != XLA_FLAGS:
             raise ValueError(f"expected XLA_FLAGS={XLA_FLAGS}")
         print(json.dumps(dict(jax=jax.__version__, jaxlib=jaxlib.__version__, gpu=device.device_kind,
                               visible=os.environ.get("CUDA_VISIBLE_DEVICES"), xla_flags=flags)))
+
     for products, names in CASES.items():
         cases = samples(products)
         variants = names[::-1] if options.reverse else names
@@ -151,14 +156,17 @@ def measure(options):
             if options.lower:
                 print(len(f.trace(*cases[0][0]).lower(lowering_platforms=("cuda",)).as_text()), "MLIR chars")
                 continue
+
             start = clock()
             compiled = f.lower(*[jax.ShapeDtypeStruct(x.shape, x.dtype) for x in cases[0][0]]).compile()
             compile_ns = clock() - start
+
             start = clock()
             serialized = serialize_executable.serialize(compiled)
             artifact_bytes = len(serialized[0])
             compiled = serialize_executable.deserialize_and_load(*serialized)
             reload_ns = clock() - start
+
             values = jax.block_until_ready(jax.device_put(cases[0][0], may_alias=False))
             record = dict(variant=name, products=products, reverse=options.reverse, profile=options.profile,
                           samples_sha256=DIGEST[products], artifact_bytes=artifact_bytes, reload_ns=reload_ns,
@@ -168,6 +176,7 @@ def measure(options):
 
         if options.lower:
             continue
+
         for compiled, values, record in programs:
             print("Checking", record["variant"], flush=True)
             check(compiled, values, cases[0])
@@ -182,6 +191,7 @@ def measure(options):
                 if i >= WARMUP:
                     record["host_ns"].append(elapsed)
                 del result
+
         for compiled, values, _ in programs:
             check(compiled, values, cases[0])
         for compiled, _, record in programs:

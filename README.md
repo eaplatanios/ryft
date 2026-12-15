@@ -150,11 +150,19 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
   [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
   for device access and execution.
-- **`cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding
-  device plugins. Check the [platform requirements][xla-sys-dependencies] and
-  [device selection rules][xla-accelerators].
-- **`cutile`** enables XLA and exposes the cuTile kernel compiler and its XLA integration through `ryft::cuda`.
-  Select a CUDA plugin separately to run the resulting kernels through XLA.
+- **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
+  Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
+- **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
+- **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
+- **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
+- **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
+- **`mosaic` and `triton`** enable XLA and expose the kernel compilers and their XLA integrations through
+  [`ryft::mosaic`][ryft-mosaic] and [`ryft::triton`][ryft-triton].
+
+To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For
+example, `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA
+launcher, XLA and CUDA 13 PJRT plugin. Check the [platform requirements][xla-sys-dependencies] and
+[device selection rules][xla-accelerators].
 
 ## Extending Ryft
 

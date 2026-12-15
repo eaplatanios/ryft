@@ -1,14 +1,14 @@
-//! Append one token and attend to an immutable prefix and a private tail. The host selects both pages
-//! and submits only active rows, each with a post-append length in `17..=32`. No page table crosses the
-//! device boundary. Rejection can discard the explicit outputs while readers retain both original pages.
+//! Append one token and attend to an immutable prefix and a private tail. The host selects both pages and submits only
+//! active rows, each with a post-append length in `17..=32`. No page table crosses the device boundary. Rejection can
+//! discard the explicit outputs while readers retain both original pages.
 
 use ryft::kernels::KernelDefinition;
 use ryft::{Array, ArrayType, DataType, Reshape, Slice, kernel};
 
 use super::attention::attend_page;
 
-/// One worker owns a complete key/value head and its four query heads. The selected row is static so
-/// both row specializations can read the same token, weighted query and length arrays.
+/// One worker owns a complete key/value head and its four query heads. The selected row is static so both row
+/// specializations can read the same token, weighted query and length arrays.
 #[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2)]
 pub(super) fn append_and_attend<const ROW: usize>(
     #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_keys: &Array,
@@ -28,11 +28,12 @@ pub(super) fn append_and_attend<const ROW: usize>(
     let positions = iota::<u32>(16);
     let scale = 128.0f32.rsqrt();
 
-    // Read-only regions let Mosaic consume each tile at its use instead of retaining all intermediate
-    // page views in shared memory. Keep all output stores outside the regions.
+    // Read-only regions let Mosaic consume each tile at its use instead of retaining all intermediate page views in
+    // shared memory. Keep all output stores outside the regions.
     let mut maximum = full::<f32>([4, 1], -3.4028235e38);
     let mut normalizer = zeros::<f32>([4, 1]);
     let mut weighted = zeros::<f32>([4, 128]);
+
     if length > 0u32 {
         let key_page = prefix_keys.tiles([1, 16, 128]).pad(0.0);
         let value_page = prefix_values.tiles([1, 16, 128]).pad(0.0);
@@ -45,9 +46,10 @@ pub(super) fn append_and_attend<const ROW: usize>(
     let mut next_keys = (0.0f32 as bf16).broadcast([16, 128], []);
     let mut next_values = next_keys;
     if length > 16u32 {
-        // The first new token gives length 17. Select its replacement lane without changing any stale or
-        // poisoned values after the live range. Attention masks those lanes before the reductions.
+        // The first new token gives length 17. Select its replacement lane without changing any stale or poisoned
+        // values after the live range. Attention masks those lanes before the reductions.
         let tail_lengths = positions + 17u32;
+
         let append = (tail_lengths == length).broadcast([16, 128], [0]);
         let key_token = key.tiles([1, 1, 128]).pad(0.0);
         let value_token = value.tiles([1, 1, 128]).pad(0.0);

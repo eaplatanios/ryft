@@ -44,6 +44,7 @@ def trials(text, reverse):
     for tiles, group in groupby(records, lambda r: r[1]["tiles"]):
         if len(groups) >= len(TILES) or tiles != TILES[len(groups)]:
             raise ValueError("unexpected matrix contraction length")
+
         expected = schedules(tiles)
         rejected, rows = [], []
         for limited, row in group:
@@ -51,6 +52,7 @@ def trials(text, reverse):
             for field in fields if limited else COUNTS:
                 if type(row.get(field)) is not int or row[field] < 0:
                     raise ValueError(f"invalid {field}")
+
             name = row["variant"]
             schedule = [row["window"], row["stages"], row["requested_depth"]]
             if row["reverse"] is not reverse or row["batches"] != 1024 or expected.get(name) != schedule:
@@ -66,6 +68,7 @@ def trials(text, reverse):
                     raise ValueError("unexpected matrix polling or compilation time")
                 host_samples(row)
                 rows.append(row)
+
         names = list(reversed(expected)) if reverse else list(expected)
         if (rejected != [n for n in names if n in rejected]
                 or [row["variant"] for row in rows] != [n for n in names if n not in rejected]):
@@ -81,11 +84,13 @@ def tensor_memory_trials(text, case, reverse):
     rows = [json.loads(line.removeprefix("tensor_memory ")) for line in text.splitlines()
             if line.startswith("tensor_memory ")]
     direction = -1 if reverse else 1
+
     expected = [(count, variant) for count in case["products"] for variant in case["variants"][str(count)][::direction]]
     dimensions = ("rows", "contraction", "columns")
     counts = (*dimensions, "products", "artifact_bytes", "compile_ns", "reload_ns", "temporary_bytes")
     fields = {*counts, "variant", "reverse", "samples_sha256", "host_ns"}
     samples = {}
+
     for row, (count, variant) in zip(rows, expected, strict=True):
         if not isinstance(row, dict) or row.keys() != fields or not isinstance(row["samples_sha256"], str):
             raise ValueError("invalid tensor memory record")
@@ -97,6 +102,7 @@ def tensor_memory_trials(text, case, reverse):
         if samples.setdefault(count, row["samples_sha256"]) != row["samples_sha256"]:
             raise ValueError("tensor memory and XLA used different samples")
         host_samples(row)
+
     if len(set(samples.values())) != len(samples):
         raise ValueError("single and accumulated products used identical samples")
     return rows
@@ -144,6 +150,7 @@ def check_tensor_memory_call(row, call):
         if (not kernel["name"] or min(kernel[key] for key in shape) < 1
                 or any(type(kernel[key]) is not int or kernel[key] < 0 for key in ("registers", "shared"))):
             raise ValueError("invalid kernel, launch dimensions or resources")
+
     signature = [{key: k[key] for key in ("name", *shape, "registers", "shared")} for k in call]
     if row.setdefault("kernels", signature) != signature or len({k["stream"] for k in call}) != 1:
         raise ValueError("changed tensor memory launch sequence or resources")
@@ -166,8 +173,9 @@ def attach_tensor_memory(db, records, uuid):
     for count, group in groupby(records, lambda row: row["products"]):
         rows = list(group)
         n = len(rows)
-        # Compilation can run unrelated kernels before each shape. Every activity from the first invocation
-        # through the final changed-input check must belong to this shape's invocation or validation loops.
+
+        # Compilation can run unrelated kernels before each shape. Every activity from the first invocation through the
+        # final changed-input check must belong to this shape's invocation or validation loops.
         position = events.index(calls[offset][0])
         inputs = [4096, 1024] * count
         times = [[] for _ in rows]
@@ -177,6 +185,7 @@ def attach_tensor_memory(db, records, uuid):
                 row = rows[variant]
                 call = calls[offset]
                 offset += 1
+
                 uploads = [(1, size) for size in inputs] if iteration == rounds + 2 else []
                 checks = [(2, size) for size in [16384, *inputs]] if iteration == 0 or iteration > rounds else []
                 stop = position + len(uploads) + len(call) + len(checks)
@@ -187,10 +196,12 @@ def attach_tensor_memory(db, records, uuid):
                         or active[0]["start"] < previous_end
                         or any(e["device"] != 0 or e["end"] <= e["start"] for e in active)):
                     raise ValueError("unexpected activity or missing tensor memory validation copy")
+
                 previous_end = active[-1]["end"]
                 check_tensor_memory_call(row, call)
                 if WARMUP < iteration <= rounds:
                     times[variant].append(call[-1]["end"] - call[0]["start"])
+
         for row, spans in zip(rows, times, strict=True):
             row.update(device_median_ns=median(spans), device_p95_ns=sorted(spans)[(95 * SAMPLES - 1) // 100])
 
@@ -202,6 +213,7 @@ def attach(db, groups):
                k.registersPerThread, k.staticSharedMemory + k.dynamicSharedMemory
         FROM CUPTI_ACTIVITY_KIND_KERNEL k LEFT JOIN StringIds s ON s.id = k.shortName ORDER BY k.start
     """))
+
     # One initial validation, then warmup and sampling, then two validations with different inputs.
     rounds = WARMUP + SAMPLES
     if len(kernels) != (rounds + 3) * sum(map(len, groups)):
@@ -210,6 +222,7 @@ def attach(db, groups):
         a[1] > b[0] for a, b in zip(kernels, kernels[1:])
     ):
         raise ValueError("expected serialized calls on one device")
+
     offset = 0
     for rows in groups:
         n = len(rows)
@@ -221,6 +234,7 @@ def attach(db, groups):
                 raise ValueError("unexpected matrix kernel, grid or graph")
             if len({k[8:] for k in issued}) != 1 or issued[0][9] != row["shared_bytes"]:
                 raise ValueError("inconsistent matrix launch resources")
+
             times = sorted(k[1] - k[0] for k in issued[1 + WARMUP:-2])
             row.update(device_median_ns=median(times), device_p95_ns=times[(95 * SAMPLES - 1) // 100],
                        registers=issued[0][8], device_shared_bytes=issued[0][9])

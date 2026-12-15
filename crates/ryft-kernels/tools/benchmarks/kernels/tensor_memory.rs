@@ -1,5 +1,5 @@
-//! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device.
-//! Both paths use identical BF16 matrices, F32 accumulation and an independently computed integer reference.
+//! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
+//! use identical BF16 matrices, F32 accumulation and an independently computed integer reference.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -75,8 +75,8 @@ fn pipelined(
     output.store(tmem_matmul_sum([&left, &next_left], [&right, &next_right]));
 }
 
-/// A two-by-three grid checks nonzero row and column offsets. Seven products exercise both alternating
-/// buffers with different contents on reuse and an odd tail.
+/// A two-by-three grid checks nonzero row and column offsets. Seven products exercise both alternating buffers with
+/// different contents on reuse and an odd tail.
 #[kernel(extension = GpuOperation, grid(row = a.shape()[0].div_ceil(128), column = b.shape()[1].div_ceil(32)))]
 fn series<T: ArrayElement>(
     #[input(data_type = T, rank = 2, block = [128, 16], index = [row, 0])] a: &Array,
@@ -89,17 +89,19 @@ fn series<T: ArrayElement>(
     output.store(tmem_matmul_sum([&a, &c, &c, &a, &a, &c, &a], [&b, &d, &d, &b, &b, &d, &b]));
 }
 
-/// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most
-/// 7 × 16 × 125², well inside the exact F32 integer range.
+/// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most 7 × 16 × 125²,
+/// well inside the exact F32 integer range.
 fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
     let [rows, columns] = shape;
     let mut inputs = Vec::with_capacity(counts.len() * 2);
     let mut expected = vec![0i32; rows * columns];
+
     for (pair, count) in counts.iter().enumerate() {
         let offset = seed * 2 + pair;
         let left = (0..rows * CONTRACTION).map(|i| ((73 * i + 37 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
         let right =
             (0..CONTRACTION * columns).map(|i| ((131 * i + 97 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
+
         for row in 0..rows {
             for column in 0..columns {
                 for k in 0..CONTRACTION {
@@ -108,16 +110,18 @@ fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, conve
                 }
             }
         }
+
         let encode = |values: Vec<i32>| values.into_iter().map(|v| convert(v as f32)).collect();
         inputs.push(Array::matrix(rows, CONTRACTION, encode(left)).unwrap());
         inputs.push(Array::matrix(CONTRACTION, columns, encode(right)).unwrap());
     }
+
     let expected = Array::matrix(rows, columns, expected.into_iter().map(|v| v as f32).collect()).unwrap();
     Sample::new(inputs, vec![expected])
 }
 
-/// Keep the compilation, reload, upload and synchronization paths identical. Only the native program
-/// stages a kernel call. The control stages ordinary array operations for XLA to optimize.
+/// Keep the compilation, reload, upload and synchronization paths identical. Only the native program stages a kernel
+/// call. The control stages ordinary array operations for XLA to optimize.
 fn measure(runner: &DeviceRunner, reverse: bool) {
     let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
     let left = ArrayType::new_static(DataType::BF16, [ROWS, CONTRACTION]);
@@ -125,9 +129,11 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     let single = product::definition(&left, &right).unwrap();
     let pair = sum_of_products::definition(&left, &right, &left, &right).unwrap();
     let pipeline = pipelined::definition(&left, &right, &left, &right).unwrap();
+
     let serial = KernelSchedule::default();
     let shared = serial.with_buffering_depth(NonZeroUsize::new(2).unwrap());
     let specialized = shared.with_producer_warps(NonZeroUsize::new(3).unwrap());
+
     let options = Options::default();
     let report = Compiler.report(&pipeline.verify().unwrap(), &target, &options, &specialized);
     report.require_applied("producer_warps").unwrap();
@@ -148,9 +154,11 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
         if reverse {
             variants.reverse();
         }
+
         let samples = [0, 1].map(|seed| sample([ROWS, COLUMNS], &[1, 1][..products], seed, bf16::from_f32));
         let digest = sample_digest(&samples);
         let mut programs = Vec::new();
+
         for (variant, definition, schedule) in variants {
             let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
                 Compiler,
@@ -161,11 +169,13 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
                 1024,
             )
             .unwrap();
+
             let program = runner
                 .compile_inputs(variant, definition.operation().input_types(), binding, |inputs| {
                     if variant != "xla" {
                         return inputs[0].context().call_kernel(definition, &inputs);
                     }
+
                     let inputs = inputs.project_parameters::<ArrayType>()?;
                     let dimensions = DotDimensionNumbers::matmul();
                     let mut total = inputs[0].dot_with_accumulation_type(&inputs[1], &dimensions, DataType::F32)?;
@@ -176,6 +186,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
                     Ok(vec![total.into_value()])
                 })
                 .unwrap();
+
             let inputs = program.upload_inputs(samples[0].inputs());
             let record = json!({
                 "variant": variant, "products": products, "reverse": reverse, "samples_sha256": digest,
@@ -185,6 +196,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
             });
             programs.push((program, inputs, record));
         }
+
         measure_products("tensor_memory", programs, &samples);
     }
 }
@@ -197,6 +209,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     let left = ArrayType::new_static(T::data_type(), [rows, CONTRACTION]);
     let right = ArrayType::new_static(T::data_type(), [CONTRACTION, columns]);
     let definition = series::definition::<T>(&left, &right, &left, &right).unwrap();
+
     for warps in 1..=3 {
         let schedule = KernelSchedule::new()
             .with_producer_warps(NonZeroUsize::new(warps).unwrap())
@@ -211,11 +224,13 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             1024,
         )
         .unwrap();
+
         let program = runner
             .compile_inputs("series", definition.operation().input_types(), binding, |inputs| {
                 inputs[0].context().call_kernel(&definition, &inputs)
             })
             .unwrap();
+
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
             check_product(&program, &program.upload_inputs(sample.inputs()), &sample);

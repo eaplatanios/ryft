@@ -174,12 +174,15 @@ synchronization later fails. Without that entry point the callback reports `Unav
 
 ### Native Kernels
 
-The session starts without a platform kernel runtime. For a custom kernel that needs one, enable the platform crate's
-`xla` feature and add its `xla::runtime_provider()` through [`RuntimeExtensions::with_provider`][runtimes]. The
-[CUDA][cuda-xla] and [ROCm][rocm-xla] providers are unsafe to install. The caller must control every program submitted
-through the provider, including restored executables and programs submitted through session clones. Check each kernel's
-calling convention, buffer bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes.
-Exclude graph capture in shared contexts during launch and module cleanup, including session teardown.
+The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher, and `rocm-10` includes the
+[ROCm][rocm-xla] launcher. The session starts without a platform kernel runtime. For a custom kernel that needs one,
+add `ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
+[`RuntimeExtensions::with_provider`][runtimes].
+
+Both providers are unsafe to install. The caller must control every program submitted through the provider, including
+restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer
+bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude graph capture in
+shared contexts during launch and module cleanup, including session teardown.
 
 ## Kernel Rules
 

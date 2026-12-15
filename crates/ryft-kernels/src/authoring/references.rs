@@ -15,8 +15,8 @@
 //!
 //! Shared reads can overlap. Two handles to the same root, at least one of them mutable, must select provably disjoint
 //! static views. The permission applies to the whole view even if the function only loads or stores one tile.
-//! [`KernelDefinition::verify`](crate::KernelDefinition::verify) still checks initialization, outstanding
-//! copies, and conflicting writes in the staged program.
+//! [`KernelDefinition::verify`](crate::KernelDefinition::verify) still checks initialization, outstanding copies, and
+//! conflicting writes in the staged program.
 
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformPath, ArraySliceAxis, ArrayType,
@@ -33,10 +33,10 @@ use super::{
     validate_kernel_tracer,
 };
 
-/// Read access to an array reference or view in a kernel helper. A load returns an immutable snapshot at the point
-/// of the access. Reads from scratch and output windows require prior initialization. All functions propagate
-/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_load`] for a tile view
-/// and the other functions for whole references and their indexed or sliced views.
+/// Read access to an array reference or view in a kernel helper. A load returns an immutable snapshot at the point of
+/// the access. Reads from scratch and output windows require prior initialization. All functions propagate
+/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_load`] for a tile view and
+/// the other functions for whole references and their indexed or sliced views.
 pub trait KernelRead<V> {
     /// Loads the selected array. A masked window requires [`Self::load_or`] or [`Self::load_where`] instead.
     fn load(&self) -> Result<V, ProgramError>;
@@ -57,8 +57,8 @@ pub trait KernelRead<V> {
 
 /// Exclusive access to a reference or view in a kernel helper. A function receives this handle by mutable borrow.
 /// Writes become visible to subsequent reads through the handle in program order. All functions propagate
-/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`] for a
-/// tile view and the other functions for whole references and their indexed or sliced views.
+/// [`ProgramError`]s from checking the selection and staging the access. Use [`Self::tile_store`] for a tile view and
+/// the other functions for whole references and their indexed or sliced views.
 pub trait KernelWrite<V>: KernelRead<V> {
     /// Replaces the selected array with `value`. Only elements in the full array are published.
     fn store(&mut self, value: &V) -> Result<(), ProgramError>;
@@ -66,8 +66,8 @@ pub trait KernelWrite<V>: KernelRead<V> {
     /// Replaces valid elements selected by the Boolean `mask` with the corresponding elements of `value`.
     fn store_where(&mut self, value: &V, mask: &V) -> Result<(), ProgramError>;
 
-    /// Replaces the selected array and returns its previous value. An unused result permits lowering the swap
-    /// to a [store](crate::KernelSwapLowering::Store). Use [`Self::swap_where`] if the result could expose padding.
+    /// Replaces the selected array and returns its previous value. An unused result permits lowering the swap to a
+    /// [store](crate::KernelSwapLowering::Store). Use [`Self::swap_where`] if the result could expose padding.
     fn swap(&mut self, value: &V) -> Result<V, ProgramError>;
 
     /// Replaces valid elements selected by `mask` and returns their previous values, filling the rest with `other`.
@@ -82,8 +82,8 @@ pub trait KernelWrite<V>: KernelRead<V> {
     /// Atomically adds `value` to the valid elements selected by the Boolean `mask`.
     fn atomic_accumulate_where(&mut self, value: &V, mask: &V) -> Result<(), ProgramError>;
 
-    /// Writes a tile of the shape declared by the caller, clipping at the boundary. Each index is a non-negative
-    /// rank-0 integer array counting tiles along one axis.
+    /// Writes a tile of the shape declared by the caller, clipping at the boundary. Each index is a non-negative rank-0
+    /// integer array counting tiles along one axis.
     fn tile_store(&mut self, indices: &[V], value: &V) -> Result<(), ProgramError>;
 }
 
@@ -153,6 +153,7 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
         if shape.len() != referent.rank() {
             return Err(TypeError::invalid("kernel helper tile shape must match the reference rank").into());
         }
+
         let padding = padding.map(|fill| fill.into_scalar(referent.data_type())).transpose()?;
         self.tile = Some((shape, padding));
         Ok(self)
@@ -170,6 +171,7 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
                 {
                     continue;
                 }
+
                 if let (Some(left), Some(right)) = (first.slice_axes(), second.slice_axes())
                     && !slice_axes_overlap(&left, &right)
                 {
@@ -187,10 +189,12 @@ impl<'o, C: StagingContext<Type = ArrayIrType>> KernelReference<'o, C> {
     /// Composes static slices and indices into the root coordinates used by initialization analysis.
     fn slice_axes(&self) -> Option<Vec<ArraySliceAxis>> {
         let mut path = ArrayReferenceTransformPath::root();
+
         for bound in self.view.path().bound_transforms() {
             if !bound.bindings().is_empty() {
                 return None;
             }
+
             path.push_transform(bound.transform().clone());
         }
         path.root_slice_axes(self.view.root().r#type().referent()?)
@@ -235,6 +239,7 @@ where
         if self.boundary == BoundaryPolicy::Masked {
             return Err(TypeError::invalid("kernel helper cannot read a masked window without a fill").into());
         }
+
         kernel_input(self.context, self.view.read()?)
     }
 
@@ -423,6 +428,7 @@ mod tests {
         let row = ReferenceView::new(root.clone()).unwrap().dynamic_index(0, &index).unwrap();
         let selected = row.slice_ranges(&[Some(1..3)]).unwrap();
         let handle = KernelReference::new(&context, &selected, BoundaryPolicy::InBounds, true).unwrap();
+
         assert_eq!(handle.view.root(), &root);
         assert_eq!(handle.view, selected);
         assert!(context.builder().borrow().instructions().is_empty());
@@ -436,6 +442,7 @@ mod tests {
             KernelReference::new(&context, &array, BoundaryPolicy::InBounds, false).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid("kernel memory access requires a reference but got `i32[]`"))),
         );
+
         let target = context.input(ReferenceType::new(ArrayType::scalar(DataType::I32)).into());
         let scratch = context.scratch::<i32>([], 4).unwrap();
         let token = context.async_copy(&target, &scratch).unwrap();
@@ -453,6 +460,7 @@ mod tests {
         let root = context.input(vector.clone().into());
         let index = foreign.input(ArrayType::scalar(DataType::I32).into());
         let selected = ReferenceView::new(root.clone()).unwrap().dynamic_index(0, &index).unwrap();
+
         assert_eq!(
             KernelReference::new(&foreign, &root, BoundaryPolicy::InBounds, false).map(|_| ()),
             Err(ProgramError::MismatchedProgramBuilders),
@@ -461,6 +469,7 @@ mod tests {
             KernelReference::new(&context, &selected, BoundaryPolicy::InBounds, false).map(|_| ()),
             Err(ProgramError::MismatchedProgramBuilders),
         );
+
         let poison = Tracer::new(context.clone(), TracerState::Poison, vector.into());
         assert_eq!(
             KernelReference::new(&context, &poison, BoundaryPolicy::InBounds, false).map(|_| ()),
@@ -493,16 +502,19 @@ mod tests {
         let context = TestContext::new();
         let vector = context.input(ReferenceType::new(ArrayType::new_static(DataType::I32, [3])).into());
         let handle = KernelReference::new(&context, &vector, BoundaryPolicy::InBounds, true).unwrap();
+
         assert_eq!(
             handle.tiles([1, 2], None::<i32>).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile shape must match the reference rank"))),
         );
+
         let mut handle = KernelReference::new(&context, &vector, BoundaryPolicy::InBounds, true).unwrap();
         let value = kernel_input(&context, context.input(ArrayType::new_static(DataType::I32, [3]).into())).unwrap();
         assert_eq!(
             handle.tile_store(&[], &value),
             Err(ProgramError::Type(TypeError::invalid("kernel helper tile stores require a tile view"))),
         );
+
         let mut tiles = handle.tiles([3], None::<i32>).unwrap();
         let expected = Err(ProgramError::Type(TypeError::invalid("kernel helper tile views require a tile access")));
         assert_eq!(tiles.load().map(|_| ()), expected);
@@ -525,6 +537,7 @@ mod tests {
         let shared = KernelReference::new(&context, &left, BoundaryPolicy::InBounds, false).unwrap();
         let first = KernelReference::new(&context, &left, BoundaryPolicy::InBounds, true).unwrap();
         let second = KernelReference::new(&context, &right, BoundaryPolicy::InBounds, true).unwrap();
+
         assert_eq!(KernelReference::validate_aliases(&[&read, &shared]), Ok(()));
         assert_eq!(KernelReference::validate_aliases(&[&first, &second]), Ok(()));
         assert_eq!(KernelReference::validate_aliases(&[&second, &shared]), Ok(()));
@@ -534,6 +547,7 @@ mod tests {
         )));
         assert_eq!(KernelReference::validate_aliases(&[&first, &second, &shared]), overlap);
         assert_eq!(KernelReference::validate_aliases(&[&read, &second]), overlap);
+
         let index = context.input(ArrayType::scalar(DataType::I32).into());
         let row = ReferenceView::new(matrix).unwrap().dynamic_index(0, &index).unwrap();
         let dynamic = KernelReference::new(&context, &row, BoundaryPolicy::InBounds, false).unwrap();
@@ -554,6 +568,7 @@ mod tests {
             destination.store(&temporary.load()?)
         })
         .unwrap();
+
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
@@ -566,6 +581,7 @@ mod tests {
                 in ()"
             },
         );
+
         let value = Array::scalar(23i32).unwrap();
         assert_eq!(definition.interpret(vec![value.clone()], 1), Ok(vec![value]));
     }
@@ -601,6 +617,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let source = KernelReference::new(context, &references[0], BoundaryPolicy::Masked, false)?;
@@ -640,6 +657,7 @@ mod tests {
             references[1].write(source.tile_load(&[zero])?.value())
         })
         .unwrap();
+
         let input = Array::vector(vec![4i32, 6]).unwrap();
         assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, -3]).unwrap()]));
     }
@@ -665,10 +683,12 @@ mod tests {
         let root = context.input(ReferenceType::new(ArrayType::scalar(DataType::I32)).into());
         let mut shared = KernelReference::new(&context, &root, BoundaryPolicy::InBounds, false).unwrap();
         let value = kernel_input(&context, context.input(ArrayType::scalar(DataType::I32).into())).unwrap();
+
         assert_eq!(
             shared.store(&value),
             Err(ProgramError::Type(TypeError::invalid("kernel helper cannot write through a shared reference"))),
         );
+
         let mut target = KernelReference::new(&context, &root, BoundaryPolicy::InBounds, true).unwrap();
         let forged = ProjectedValue::new(value.into_value(), ArrayType::scalar(DataType::F32));
         assert_eq!(
@@ -705,6 +725,7 @@ mod tests {
             let previous = target.swap(value)?;
             target.store(&previous)
         });
+
         assert_eq!(
             read.verify().unwrap_err(),
             KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
@@ -756,6 +777,7 @@ mod tests {
             tiles.tile_store(&[index], &value)
         })
         .unwrap();
+
         assert_update(definition, [2, 3, 10]);
     }
 }

@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers and their XLA integrations
   through `ryft::mosaic` and `ryft::triton`.
 
+### Changed
+
+- The `cuda-12` and `cuda-13` features now enable `cuda`, and `rocm-10` enables `rocm`. Each includes the matching
+  launcher and its XLA adapter alongside the PJRT plugin.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added
