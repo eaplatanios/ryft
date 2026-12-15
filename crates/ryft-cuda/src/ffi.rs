@@ -770,6 +770,7 @@ fn procedure_address_status_description(status: i32) -> String {
 }
 
 /// Validates a CUDA result code using the supplied diagnostic lookup functions.
+#[inline]
 fn validate_driver_status(
     code: i32,
     operation: &str,

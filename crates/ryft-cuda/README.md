@@ -79,8 +79,7 @@ The artifact describes the computation. To execute it, the framework supplies th
    shared memory size exceeds the device's default per-block limit.
 3. **Supply arguments and launch.** Borrow an existing non-default stream and device allocations using `CudaStream` and
    `CudaDevicePointer`, then build a `CudaKernelLaunch` using `From` conversions for device pointers and typed
-   `CudaScalarValue` arguments. Call `preload` to warm the module cache ahead of time or call the launcher's unsafe
-   `launch` function with the artifact and launch frame.
+   `CudaScalarValue` arguments. Call the launcher's unsafe `launch` function with the artifact and launch frame.
 4. **Wait for completion.** Synchronize through the framework that owns the stream before accessing results or releasing
    allocations. Call `clear_context`, `clear_current_context`, or `clear` before retiring a context, or `shutdown`
    before destroying all context owners. The [crate documentation][lib] includes an integration example showing
@@ -107,9 +106,16 @@ could repeat its writes. Supported arguments are non-null device pointers and th
 Default streams, optional null pointers, by-value aggregates, cooperative launches, and runtime cluster configuration
 are outside this API.
 
-A launch rejects a capturing stream before changing the cache. Callers must exclude capture on other streams in the
-context during module loading and unloading, including cleanup from a destructor. Keep modules owned by the
-launcher out of caller-owned graphs. These requirements apply across host threads.
+To reduce first-launch latency when you have a launch frame, call `unsafe { launcher.prepare(&artifact, &launch) }?`
+once during initialization. It warms the module cache, validates the arguments and uploads the private graph
+for eligible shifted inputs. If you only have the artifact and stream, `preload` warms the module cache alone.
+Neither method runs kernels or copies device data. Upload is ordered on the stream, so you can launch immediately
+or synchronize once to finish setup before timing. Later launches on that stream can use different arguments.
+Keep the allocations live through any pending upload, even on error.
+
+Preloading, preparation and launch reject a capturing stream before changing the cache. Exclude capture
+on other streams in the context during module loading and unloading, including cleanup from a destructor. Keep
+modules owned by the launcher out of caller-owned graphs. These requirements apply across host threads.
 
 The launcher caches modules by context, device, image, symbol and dynamic shared memory size. It bounds their
 count and total image bytes per context and device. An optional trailing NUL in PTX affects neither cache identity

@@ -227,35 +227,40 @@ same name.
   instance, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
   checks the result. Use [projected composites][rules] to specify differentiation or batching rules for ordinary calls
   with XLA tracers.
-- `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. For each new vector,
-  `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding, and returns
-  the input and result checker without tracing again. Keep the binder with its definition or compiled executable.
+- `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. Keep the binder with its
+  definition or compiled executable.
 - `binder.contract("square", 1, environment, numerics)?` describes a versioned reference computation with the binder's
   signature and updates. [Check each implementation][kernel-contracts] against that reference before measuring it.
+- For each new vector, `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding
+  and returns the input and result checker without tracing again.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
 
 To send several read-only arguments together, list them in the attribute (e.g., `#[kernel(batch(samples, offsets))]`).
-After specialization, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. Use
-`let (samples, offsets) = binder.unpack(&packed)?;` in the staged program and pass the values to `bind` as usual.
-The list sets the packing order. Ordinary calls still take separate arguments. To reuse storage, call
-`binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
-`KernelInputBuffers` for transfers that retain the bytes. For independent requests, use
-`binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded `KernelPipeline`. The callback
-receives the packed bytes and returns a pending submission. Match completed results by key. For concurrent host
-dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope` and call
-`binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
-[overlapping independent requests][overlap] for callback lifetimes and cancellation.
+After specialization, `binder.batch()` describes the fields in the order listed. Ordinary calls still take separate
+arguments.
 
-When two independent requests can share an invocation, specialize once with `let group = binder.group::<2>(1)?;`.
-The argument sets the byte alignment of each field offset. Use `1` for dense packing or the device kernel's
-required alignment when it can read slices directly. Use the same layout on the host and in the staged program.
-Allocate `KernelInputBuffers` for `group.batch()`. For each arrival, `binder.prepare_inputs(&samples, &offsets)?`
-checks the arrays and borrows their bytes. When both are available, `group.try_pack(&mut buffers, &[first, second])?`
-copies them into one slot or returns `None` if all slots are busy. In the staged program,
-`let [first, second] = group.unpack(&packed)?;` recovers two vectors of fields, each in the declared batch order.
-The caller chooses when to group work and which results to publish.
+When two independent requests can share an invocation, create `let group = binder.group::<2>(1)?;`. The argument sets
+the byte alignment of each field offset. Use `1` for dense packing or the device kernel's required alignment when it
+can read slices directly. Use the same layout on the host and in the staged program.
+
+For one request, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. To reuse storage,
+call `binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
+`KernelInputBuffers` for transfers that retain the bytes. In the staged program, recover the values with
+`let (samples, offsets) = binder.unpack(&packed)?;` and pass them to `bind` in declaration order.
+
+For a group, allocate `KernelInputBuffers` for `group.batch()`. As each request arrives,
+`binder.prepare_inputs(&samples, &offsets)?` checks the arrays and borrows their bytes. When both requests are ready,
+`group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy.
+In the staged program, `let [first, second] = group.unpack(&packed)?;` recovers two vectors of fields, each in the
+declared batch order. The caller chooses when to group work and which results to publish.
+
+For independent requests, use `binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded
+`KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results
+by key. For concurrent host dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope`
+and call `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
+[overlapping independent requests][overlap] for callback lifetimes and cancellation.
 
 ### Calling a Rust Helper
 

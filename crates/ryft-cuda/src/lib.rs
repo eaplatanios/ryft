@@ -26,9 +26,10 @@
 //!   arguments own [`CudaScalarValue`] storage bits.
 //! - [`CudaKernelLauncher`] is configured with a required [`CudaVersion`] and optional [`CudaKernelCacheLimits`], loads
 //!   a compatible NVIDIA driver API, validates artifacts and launch frames, checks the artifact target against the
-//!   [`CudaComputeCapability`] of the current device on every [`CudaKernelLauncher::preload`] and
-//!   [`CudaKernelLauncher::launch`], caches loaded modules per context and device, and exposes cumulative
-//!   [`CudaKernelCacheStatistics`]. It never owns external CUDA contexts, streams, or device allocations.
+//!   [`CudaComputeCapability`] of the current device on every [`CudaKernelLauncher::preload`],
+//!   [`CudaKernelLauncher::prepare`] and [`CudaKernelLauncher::launch`], caches loaded modules per context and device,
+//!   and exposes cumulative [`CudaKernelCacheStatistics`]. It never owns external CUDA contexts, streams, or device
+//!   allocations.
 //! - [`CudaKernelGraph`] records a sequence of commands on one stream. It privately owns the loaded modules,
 //!   source graph, uploaded executable and any temporary storage used to preserve overlapping inputs.
 //!   Device addresses and scalar values are fixed for its lifetime. The integration retains the context,

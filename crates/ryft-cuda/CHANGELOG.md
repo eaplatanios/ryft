@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   buffer addresses change. Allocating scratch inside the graph lets CUDA reuse memory across stream waits
   without changing the application's memory pool settings. CUDA custom calls record `snapshot_inputs` explicitly
   so extracted artifacts retain their input overlap policy.
+- Added `CudaKernelLauncher::prepare` to load a module and upload eligible private graphs before the first launch
+  without running kernels or copying device data.
 - Preserved the failing instruction and its source scopes in cuTile diagnostics when available.
 - Report ignored cuTile pipeline hints, rejected scratch budgets, layout and precision choices, and copies
   implemented with private snapshots.
