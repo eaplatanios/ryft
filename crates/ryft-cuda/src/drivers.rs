@@ -572,6 +572,25 @@ impl CudaDriver {
         Ok(CudaContext::new(current_context, id, device))
     }
 
+    /// Restores the calling thread's context even if a library changes it internally.
+    #[cfg(feature = "collectives")]
+    pub(super) fn with_saved_context<T>(&self, operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let mut previous = std::ptr::null_mut();
+
+        // SAFETY: The output slot is live and the operation keeps the calling context alive.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_current())(&mut previous) }, "cuCtxGetCurrent")?;
+
+        let guard = CudaCurrentContextGuard { driver: self, previous, restore: true };
+        let result = operation();
+
+        match (result, guard.finish()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(restore)) => Err(Error::Multiple { errors: vec![error, restore] }),
+        }
+    }
+
     /// Selects a context while retaining the previous context for restoration.
     fn make_context_current(&self, context: *mut ffi::CUctx_st) -> Result<CudaCurrentContextGuard<'_>, Error> {
         let mut previous = std::ptr::null_mut();

@@ -31,9 +31,8 @@ If CUDA exposes only physical GPU 4 as local device 0, omit `--gpu` or use `--gp
 instance cannot be selected. The runner records the physical index and UUID in `run.json` and sets
 `CUDA_VISIBLE_DEVICES` to the full UUID for each benchmark and Nsight Systems process.
 
-For CuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the
-[Tile IR assembler](../../../ryft-cuda/README.md#installation-and-identity). The runner records its version,
-sets the adapter switches and disables XLA command buffers for each invocation.
+For cuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the [Tile IR assembler][tileiras]. The runner
+records its version, sets the adapter switches and disables XLA command buffers for each invocation.
 
 The runner builds two versions of `crates/ryft-kernels/src` and `crates/ryft-macros/src` for comparison:
 
@@ -139,3 +138,5 @@ cmp RUN/report.json replay.json
 Add new native fixtures and independent checks in [kernels](kernels). Register the test and expected cases
 in [workloads.py](workloads.py). Keep offline decoding independent of Cargo and GPU libraries. Test both complete
 and malformed logs before using the results for comparisons.
+
+[tileiras]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity

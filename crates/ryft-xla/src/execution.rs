@@ -41,7 +41,8 @@ use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, BoundaryMapping, BoundaryPosition, BoundarySide, ClientKernelExtension,
-    CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, Type, Value,
+    CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, ToPjrt, Type,
+    Value,
 };
 
 /// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
@@ -1151,13 +1152,37 @@ impl Session {
             self.reshard_inputs_if_needed(mesh, program.invocation().executable_input_shardings(), executable_inputs)?;
 
         // A logical input without a layout constraint admits any physical representation. Match the compiled signature
-        // before handing buffers to PJRT, which otherwise reads their storage in its expected order.
+        // before handing buffers to PJRT, which otherwise reads their storage in its expected order. A declared layout
+        // that differs from the expected one always needs a conversion, and an input without a declared layout needs
+        // one only when the buffer of one of its shards has another layout, which requires observing the buffers.
         for (input, physical_type) in executable_inputs.iter_mut().zip(&metadata.executable_input_types) {
             if input.data_type().is_zero() {
                 continue;
             }
 
-            if let Some(expected) = input.layout_conversion(physical_type)? {
+            // The executable of a plugin without the layouts extension reports no layout to match.
+            let Some(expected) = physical_type.layout() else {
+                continue;
+            };
+
+            let needs_conversion = match input.layout() {
+                Some(actual) => actual != expected,
+                None => {
+                    let expected_buffer_layout = expected.to_pjrt()?;
+                    let mut needs_conversion = false;
+                    for shard in input.addressable_shards() {
+                        if let Some(buffer) = shard.buffer()
+                            && buffer.specification()?.layout != expected_buffer_layout
+                        {
+                            needs_conversion = true;
+                            break;
+                        }
+                    }
+                    needs_conversion
+                }
+            };
+
+            if needs_conversion {
                 // Keep the mesh and sharding so placement only converts shard storage. This preserves splits over
                 // auto mesh axes and contributions along unreduced axes, even when the input type omits them. The
                 // resulting fence covers the producer and any background copies. Restore the input's commitment
@@ -2655,7 +2680,7 @@ pub(crate) mod tests {
         ArrayCompilationTracer, CompilationOptions, Constant, KernelCallError, KernelExecutionFacts,
         LogicalMeshExtension, LoweredProgram, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference,
         RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement,
-        SessionError, ShardingExtension, StatefulCompiledFunction, ToPjrt, compile, compile_statefully, stage,
+        SessionError, ShardingExtension, StatefulCompiledFunction, compile, compile_statefully, stage,
     };
 
     use super::*;

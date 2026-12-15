@@ -1,4 +1,4 @@
-**Pinned GPU surface review**
+**Pinned GPU Surface Review**
 
 ---
 
@@ -6,7 +6,13 @@ _Checking for Changes to Mosaic GPU in JAX and XLA_
 
 ---
 
-`check_surface.py` is a local, read-only upgrade gate. It hashes every tracked file in these explicit scopes:
+Use [`check_surface.py`](check_surface.py) to compare the pinned JAX and XLA sources before and after an upgrade.
+The tool runs locally, reads the sources without modifying them and checks that you recorded a decision for every
+changed file in scope.
+
+## Review Scope
+
+The tool hashes every tracked file in the following directories.
 
 - JAX `jax/experimental/mosaic/gpu`: authoring semantics and native lowering references.
 - JAX `jaxlib/mosaic/dialect/gpu`: dialect types, operations, verification and serialization.
@@ -14,10 +20,11 @@ _Checking for Changes to Mosaic GPU in JAX and XLA_
 - XLA `xla/ffi/api`: custom-call ABI used by the runtime.
 - XLA `xla/backends/gpu/runtime`: execution-side GPU integration.
 
-The scope is deliberately conservative: a comment or implementation change still requires review. Files outside these
-scopes are ignored, so this gate does not replace whole-upstream release review, LLVM/PTX compatibility checks, or
-Ryft wrapper tests. Scope changes require reviewing the checker itself; snapshots with a different scope fail closed.
-No network access, compiler invocation, source edits or CI publication occurs.
+Even a comment change requires review. The tool ignores files outside these directories, so you still need to review
+the upstream releases, check LLVM and PTX compatibility and test the Ryft wrappers. The tool rejects snapshots with
+a different scope. Review the checker itself when changing the scope.
+
+## Compare Upstream Revisions
 
 Use clean upstream Git checkouts at the exact commits in `crates/ryft-xla-sys/MODULE.bazel`. For revisions that
 predate the Bazel module, read the pins from `WORKSPACE`. Archive the old pin file and snapshot before changing pins.
@@ -31,18 +38,25 @@ python3 crates/ryft-mosaic/tools/check_surface.py snapshot \
 python3 crates/ryft-mosaic/tools/check_surface.py diff before.json after.json > changes.json
 ```
 
-Review each addition (`before: null`), removal (`after: null`) and content change. Write a decisions JSON object with
-exact `before_pins` and `after_pins` copied from the snapshots, an overall `reason`, and a `files` object containing
-exactly the changed paths. Each file entry contains the exact `before` and `after` hashes from the diff plus its own
-nonempty `reason`, describing the compatibility decision and necessary wrapper/ABI/test changes. A changed pin with
-an unchanged surface still needs an overall review reason. The tool does not create reasons or accept changes for you.
+## Record and Validate Decisions
+
+Review each addition (`before: null`), removal (`after: null`) and content change in `changes.json`. Create
+`decisions.json` with the following four fields.
+
+- `before_pins` copies the `pins` object from `before.json`.
+- `after_pins` copies the `pins` object from `after.json`.
+- `reason` explains the upgrade, even when all files in scope are unchanged.
+- `files` contains exactly the changed paths. For each path, copy the `before` and `after` values from the diff and
+  add a nonempty `reason` explaining the compatibility decision and any required wrapper, ABI or test changes.
+
+The tool checks your decisions without accessing the network, invoking a compiler or publishing results to CI.
 
 ```sh
 python3 crates/ryft-mosaic/tools/check_surface.py check before.json after.json decisions.json
 timeout 300 python3 -m unittest discover -s crates/ryft-mosaic/tools -p 'check_surface_test.py' -v
 ```
 
-Missing, extra, duplicate, stale or noncanonical paths and digests fail validation. Snapshots and decisions are review
-artifacts, not authenticated proof that an arbitrary file came from a trusted reviewer. Keep them with immutable source
-hashes and the existing native/serialization/sanitizer evidence. A passing diff decision is not an ABI compatibility
-proof: rerun affected wrappers, source roundtrips, target assembly and actual device qualification.
+The checker rejects missing, extra, duplicate, stale or noncanonical paths and digests. It cannot authenticate the
+reviewer or establish ABI compatibility. Keep the snapshots and decisions with immutable source hashes and the
+existing native, serialization and sanitizer results. Rerun the affected wrapper tests, source round trips, target
+assembly and device qualification.

@@ -10,6 +10,9 @@
 //! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling a
 //! new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
 //!
+//! On 64-bit Linux, `collectives` enables a two-device BF16 all-gather and matrix product. Both `cutile` and `xla`
+//! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.
+//!
 //! The `xla` feature adds the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session
 //! runtime, and adapts PJRT clients and XLA FFI resources to [`CudaKernelLauncher`]. The `cuda-12` and `cuda-13`
 //! features include `xla` and select its PJRT plugin.
@@ -115,6 +118,9 @@ pub mod kernels;
 pub mod launchers;
 pub mod launches;
 pub mod versions;
+
+#[cfg(feature = "collectives")]
+pub mod collectives;
 
 #[cfg(feature = "xla")]
 pub mod xla;

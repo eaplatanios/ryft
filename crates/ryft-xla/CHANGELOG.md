@@ -42,8 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   lowerings. The tuner measures the alternatives again on first use.
 - `PreparedKernel::upload` and `PreparedKernel::submit_host` now queue independent input transfers together.
   Both still wait for every upload before the kernel can run.
-- Repeated submissions reuse the physical layout verified across local input buffers when the array declares no
-  layout. A different executable layout still triggers conversion.
 
 ## [0.0.1] - 2026-12-14
 

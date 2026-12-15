@@ -38,7 +38,7 @@ compiled HLO, the native library, version information and `summary.json` in the 
 Profiling adds NVTX-tagged runs, raw Nsight reports and SQLite exports. Inspect raw reports for local
 paths and process details before sharing them.
 
-### Run the Ryft provider
+### Run the Ryft Provider
 
 With the same two devices visible in the same order, run the Rust provider against those saved controls.
 Keep the Python environment active, make `libnccl.so.2` and `libcublas.so.13` visible to the dynamic loader
@@ -62,7 +62,7 @@ The second command replays `provider.json` and the controls offline with only th
 Add `--profile` if the original controls included traces. Traces in that report cover the controls.
 Use a fresh output directory for a repeat. The runner refuses to overwrite `provider.json`.
 
-## Compare the schedules
+## Compare the Schedules
 
 [Each process](compare.py) starts with a resident `BF16` row shard of A and a distinct `BF16` column shard of B
 on each GPU. Both shards have shape `[4096, 4096]`. Each rank returns the complete `[8192, 4096]`
@@ -87,7 +87,7 @@ exact in `FP32`. Each right shard repeats a distinct 251-column pattern to reduc
 Before and after timing, each variant checks both generations, both gathered arrays, every product element
 against independent NumPy results and all preserved inputs. Native validation first fills destinations with NaNs.
 
-## Interpret saved results
+## Interpret Saved Results
 
 [Offline analysis](summarize.py) and the [tests](test_collective.py) use only the Python standard library.
 Keep all process JSON and, for `--profile`, the matching SQLite exports. Replay with the same profile flag.

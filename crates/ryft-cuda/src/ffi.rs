@@ -381,11 +381,11 @@ pub(crate) type CuGetErrorString = unsafe extern "C" fn(error: i32, message: *mu
 
 /// Declares typed CUDA driver tables and their version-pinned resolution from lists of entry points.
 macro_rules! driver_api {
-    // Resolve an optional group of graph functions on demand from the same library.
+    // Resolve an optional group of functions on demand from the same library.
     (@optional $table:ident, $load:ident,
         $(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?
     ) => {
-        /// Additional CUDA functions for direct graph execution. The owning [`Api`] keeps the driver loaded.
+        /// Additional CUDA functions. The owning [`Api`] keeps the driver loaded.
         pub(crate) struct $table {
             $(
                 #[doc = $description]
@@ -403,11 +403,11 @@ macro_rules! driver_api {
         }
 
         impl Api {
-            /// Resolves the graph functions. Ordinary launches and the XLA provider do not require these symbols.
+            /// Resolves a group of optional functions. Ordinary launches do not require these symbols.
             pub(crate) fn $load(&self) -> Result<$table, Error> {
                 Ok($table {
                     $(
-                        // SAFETY: Each signature matches its CUDA 12.0 symbol. The graph retains this API and library.
+                        // SAFETY: Each signature matches its CUDA 12.0 symbol. The caller retains this API and library.
                         $field: unsafe { self.bootstrap.resolve($name)? },
                     )+
                 })
@@ -626,6 +626,44 @@ driver_api! {
 
     /// Rebinds a kernel for subsequent launches.
     graph_update_kernel: CuGraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams",
+}
+
+#[cfg(feature = "collectives")]
+driver_api! {
+    @optional CollectiveApi, collective_api,
+
+    /// Checks whether a device can access another device's memory.
+    can_access_peer: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 = "cuDeviceCanAccessPeer",
+
+    /// Retains the primary context for a device.
+    retain: unsafe extern "C" fn(*mut *mut CUctx_st, i32) -> i32 = "cuDevicePrimaryCtxRetain",
+
+    /// Drops a reference to a primary context.
+    release: unsafe extern "C" fn(i32) -> i32 = "cuDevicePrimaryCtxRelease",
+
+    /// Creates a private stream.
+    stream_create: unsafe extern "C" fn(*mut *mut CUstream_st, u32) -> i32 = "cuStreamCreate",
+
+    /// Makes subsequent work depend on an event.
+    stream_wait: unsafe extern "C" fn(*mut CUstream_st, *mut CUevent_st, u32) -> i32 = "cuStreamWaitEvent",
+
+    /// Waits for staged host transfers on the default stream.
+    stream_synchronize: CuStreamSynchronize = "cuStreamSynchronize",
+
+    /// Destroys a private stream.
+    stream_destroy: unsafe extern "C" fn(*mut CUstream_st) -> i32 = "cuStreamDestroy",
+
+    /// Reserves device storage.
+    allocate: unsafe extern "C" fn(*mut u64, usize) -> i32 = "cuMemAlloc",
+
+    /// Releases device storage.
+    free: unsafe extern "C" fn(u64) -> i32 = "cuMemFree",
+
+    /// Copies a host slice to device storage.
+    upload: unsafe extern "C" fn(u64, *const c_void, usize) -> i32 = "cuMemcpyHtoD",
+
+    /// Copies device storage into a host slice.
+    download: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32 = "cuMemcpyDtoH",
 }
 
 impl Api {

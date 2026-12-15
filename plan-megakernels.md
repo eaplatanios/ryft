@@ -36,7 +36,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 5     | Rotating tile loop and warp roles          | Bounded warp roles tested on B200    |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
-| 8     | Native device communication                | Two-rank B200 provider qualified     |
+| 8     | Native device communication                | Two-rank provider, then Phases 8A–D |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
@@ -334,6 +334,43 @@ add a device-side collective to `#[kernel]`, extend local-mesh admission, or cov
 **Exit.** Verify peer activity, overlap, received values and end-to-end gains including communication,
 initialization and retained storage. Require a real multi-GPU run. Single-device Spark results cannot
 close this phase.
+
+### Phase 8A — Immutable peer inputs in cuTile
+
+- [ ] Give a kernel a checked read-only view of an input on the other rank of a local pair. Bind the
+      two ranks and their local inputs together. Keep normal local calls and dispatch independent.
+      Reject aliases with writable parameters, stale bindings and unsupported targets before launch.
+- [ ] Use [Tile IR 13.5 unicast views](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication)
+      for peer loads. Preserve 13.3 for ordinary kernels. Validate peer placement on artifact reload.
+      Keep physical addresses and CUDA resources out of the definition and serialized artifacts.
+- [ ] Map the inputs on two NVLink peers, complete both uploads before issue and retain storage through
+      both completions. Check reversed device order, distinct shards, reuse, host interpretation and
+      failure paths. Verify direct reads on B200 without a host gather or a separate communication kernel.
+
+### Phase 8B — Remote writes and synchronization
+
+- [ ] Prove disjoint destinations and model publication, visibility, consumption and slot reuse across
+      ranks. Start with one writer per slot and no concurrent readers. Require an explicit protocol for
+      consumption within a launch. Keep local completion tokens distinct from cross-device signals.
+- [ ] Add system-scoped release and acquire operations with alias fences where needed. Establish forward
+      progress before admitting waits. Reject divergent participants, stale signals, circular waits and
+      schedules that can strand a producer. Test skew, cancellation and partial issue on a bounded protocol.
+
+### Phase 8C — Fused collective computation
+
+- [ ] Express a two-rank gather and matrix product inside `#[kernel]`. Check gathered values and F32
+      products independently for both ranks and generations. Measure remote traffic and repeated loads.
+- [ ] Compare with the [qualified provider](#b200-qualification) and ordinary XLA using matched work,
+      resident inputs, both execution orders, startup, completion, teardown and retained memory.
+      Keep the explicit provider available when the fused path loses.
+
+### Phase 8D — Broader communication support
+
+- [ ] Extend peer operations to Mosaic and integrate collective ordering, placement, buffer lifetime
+      and replay with XLA. Check transforms and fallback before relaxing local kernel admission.
+- [ ] Qualify larger groups, multicast and hardware reductions separately. Check the actual fabric,
+      resources, numerical policy and supported targets. Multi-process operation needs an independent
+      rendezvous and failure contract.
 
 ## Phase 9 — Conservative automatic outlining
 
@@ -1293,9 +1330,11 @@ optional. A lower device span alone does not justify switching the caller to the
 
 **Host completion follow-up.** A [PJRT fence](crates/ryft-pjrt/src/programs.rs) now publishes one
 immutable result after the last dependency and native cleanup. Polling no longer takes the callback
-lock. This change alone did not reliably shorten device calls. [XLA arrays](crates/ryft-xla/src/arrays/mod.rs)
-now remember an executable layout only after every local input buffer has matched it. This saves a layout
-conversion and buffer queries on repeated submissions. Output readiness, donation and failure checks remain.
+lock. This change alone did not reliably shorten device calls. The measurements below combined the fence
+change with an experimental cache of input layouts verified across local buffers. The small combined
+gain did not justify keeping extra state on every array. [Execution](crates/ryft-xla/src/execution.rs)
+again checks local buffers on each submission when an input has no declared layout and the executable
+requires one.
 
 Twelve before/after process pairs alternated build order and program order on one B200. Each used the
 same 256-column test, 96 calls per policy after warmup and the same reference checks as above.
@@ -1312,7 +1351,7 @@ Medians and p95s below are medians across processes in µs. Compare within each 
 
 Shared polling submission fell from 23.62 to 22.85 µs in the aggregate and improved in every pair.
 Waiting moved from 46.72 to 46.59 µs and improved in seven pairs. Keep the polling budget optional.
-These results support layout reuse and leave the device-to-host notification cost open.
+The device-to-host notification cost remains open.
 
 **Physical counters.** Nsight Compute replayed validation launches with cold caches and unmodified clocks.
 Use the separate unprofiled calls for timing. For page size 16 the two complete length cases gave the

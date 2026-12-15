@@ -161,11 +161,14 @@ failures during drop.
 
 ### Two-GPU Collectives
 
-Run `cargo add ryft-cuda --features collectives` for a single-process all-gather and matrix product. The example
-also uses `ryft` with `default-features = false` for `bf16` and `KernelPending`. The provider loads CUDA 13, cuBLAS 13
-and NCCL 2.10.3 or newer in the 2.x series at runtime on 64-bit Linux. Each GPU needs compute capability 8.0 or newer
-and peer access to the other. The provider retains both primary contexts and owns the streams, communication handles
-and buffers. Run outside other NCCL groups and stream capture. Do not reset either device while the provider is live.
+Run `cargo add ryft --no-default-features --features cuda` to use `ryft::cuda::collectives` for a single-process
+all-gather and matrix product. If you depend on `ryft-cuda` directly, enable `collectives` on its own or through
+either `cutile` or `xla`.
+
+The provider requires 64-bit Linux and loads CUDA 13, cuBLAS 13 and NCCL 2.10.3 or newer in the 2.x series on first
+use. Each GPU needs compute capability 8.0 or newer and peer access to the other. The provider retains both primary
+contexts and owns the streams, communication handles and buffers. Run outside other NCCL groups and stream capture.
+Do not reset either device while the provider is live.
 
 Each rank supplies a square `BF16` row shard of A and a square `BF16` column shard of B. Both GPUs gather the rows
 in device-list order and compute their column shard of A × B in `F32`. With `Overlapped`, each GPU multiplies its
@@ -174,8 +177,8 @@ before either product.
 
 ```rust,no_run
 use ryft::bf16;
+use ryft::cuda::collectives::{CudaAllGatherMatmul, CudaCollectiveSchedule};
 use ryft::kernels::KernelPending;
-use ryft_cuda::collectives::{CudaAllGatherMatmul, CudaCollectiveSchedule};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = vec![bf16::ONE; 128 * 128];

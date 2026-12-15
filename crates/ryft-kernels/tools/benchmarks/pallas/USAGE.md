@@ -43,7 +43,7 @@ python3 -B "$tools/analyze_tensor.py" "$out" --profile > "$out/summary.json"
 python3 -B "$tools/test_tensor.py"
 ```
 
-## Interpret the comparison
+## Interpret the Comparison
 
 Each case computes one `[128, 16] × [16, 32]` product or the sum of two products with distinct operands.
 The host computes an independent integer reference. Even the largest possible partial sum, bounded by
