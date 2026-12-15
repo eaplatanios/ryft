@@ -17,11 +17,13 @@
 //! ```
 //!
 //! [`CheckpointableSaver::save`](crate::handlers::CheckpointableSaver::save) receives the role of the calling process.
-//! By default, only the primary writes the values and metadata. With `XlaLeafHandler`, processes that share a
-//! primary stage one copy of each distinct tile on shared storage. They synchronize before streaming those tiles
-//! into the final files and again before the primary removes the temporary data. The processes must agree on the
-//! format options, parameter order and shard assignments. Loading is independent of this protocol. Each process
-//! reads the ranges that its devices need.
+//! By default, only the primary writes the values and metadata. With `XlaLeafHandler`, each distinct tile has one
+//! writer. Processes agree on the format options, parameter order, shard assignments, and writing strategy before
+//! filling the final files. They write disjoint ranges directly on shared file systems. On object stores, a process
+//! can write a Zarr array's chunks directly when each chunk belongs to one tile. For other arrays the processes
+//! stage tiles during preparation and stream them into the final files. The primary removes the temporary files
+//! after every writer finishes. Loading is independent of this protocol. Each process reads the ranges that its
+//! devices need.
 //!
 //! A [`training::Checkpointer`](crate::training::Checkpointer) evaluates its save policy independently in each process.
 //! When processes save together, each waits for the previous asynchronous save before deciding whether to start the

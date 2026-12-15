@@ -3,6 +3,10 @@
 Read this reference when adding, changing, or reviewing documentation, including module/API rustdoc and explanatory
 code comments. Preserve the documented contract, technical rationale, and links when improving prose.
 
+- Use title case for Markdown headings, including those in plans, guides, and READMEs (e.g., "Check a Routed Kernel
+  on the Host"). Preserve the spelling and capitalization of identifiers, crate names, acronyms, and product names.
+- Keep Markdown files within 120 columns, including README and USAGE files. Reflow each edited paragraph to use the
+  available width, preserving deliberate breaks, indentation, and code examples. Use reference links for long URLs.
 - Every struct, enum, trait, module, and function should have a documentation string. Enum variants should have
   documentation unless their name is self-explanatory. If an enum variant requires a documentation string, then you must
   add documentation for all variants in that enum. Test functions and `tests` modules are exceptions. Omit `//!`

@@ -10,7 +10,7 @@ that a learner can replay. A reduced model closes the training loop alongside ch
 
 [Milestones](#17-first-milestone-and-execution-plan) · [Benchmarks](#18-benchmark-and-acceptance-strategy) ·
 [Size estimate](#21-implementation-size-estimate) · [Model inventory](plan-inkling-2-mini.md) ·
-[Megakernels](plan-megakernels.md)
+[Kernel comparison](#service-qualification-for-the-kernel-comparison)
 
 ## 1. Architecture decision
 
@@ -228,8 +228,8 @@ numerical tests. These sources motivate two implementation gates.
 
 - **Megakernels ship for small-batch decode.** Cohere runs a whole decode step of a 30B MoE as one persistent kernel
   on one H100 and reports 1.25x to 1.41x end to end over vLLM. It covers decode only, batches of at most eight and
-  one GPU, and it pauses when batch membership changes. The Mirage persistent kernel appeared at OSDI 2026. The
-  [megakernel plan](plan-megakernels.md) treats a megakernel as a provider-owned region with declared limits.
+  one GPU, and it pauses when batch membership changes. The Mirage persistent kernel appeared at OSDI 2026.
+  Treat a megakernel as a provider-owned region with declared limits.
   [Cohere megakernels](https://cohere.com/blog/megakernels) · [Mirage at OSDI](https://www.usenix.org/conference/osdi26/presentation/cheng)
 - **Low-bit state is ordinary.** vLLM 0.32 to 0.34 shipped NVFP4 and FP8 KV and ties the draft KV dtype to the
   target's. SGLang's HiSparse keeps the full KV of sparse-attention models in host memory with a hot buffer on
@@ -281,9 +281,9 @@ numerical tests. These sources motivate two implementation gates.
 
 The repository holds the full-sequence Inkling 2 decoder, a bounded incremental text step, its release
 importer, tokenizer and renderer, and a resumable trainer.
-The [Spark experiment](plan-megakernels.md#kernel-prerequisites-for-phase-7) ran bounded greedy text decoding
-on the pinned Mini checkpoint with floating expert projections and contiguous caches. Serving still needs
-the vision tower and image processor, a paged model adapter and the
+A DGX Spark experiment ran bounded greedy text decoding on the pinned Mini checkpoint with floating
+expert projections and contiguous caches. Serving still needs the vision tower and image processor,
+a paged model adapter and the
 [embedded engine](#single-worker-service-prerequisites).
 
 | Reusable today | Where it helps | Evidence |
@@ -917,7 +917,7 @@ path including custom calls, collectives, cache mutation and sampling. Compare u
 replay around unsupported calls and whole-step replay where supported. Verify emitted commands, module ownership,
 workspace stability and teardown. Charge retained graph memory and idle gaps to the profile.
 
-A [megakernel](plan-megakernels.md) region is one more warmed variant of a decode profile. Shipped megakernels win
+A megakernel region is one more warmed variant of a decode profile. Shipped megakernels win
 at small batches and are limited to decode, a small batch cap and one device, so the variant declares those limits
 and the scheduler selects it only inside them. On membership changes choose a compatible ordinary profile until
 the region proves it supports dynamic membership.
@@ -1616,8 +1616,8 @@ Deliverables:
       concurrency, with explicit verification/rollback for KV, conv state and feature taps. Add adaptive width only
       after a calibrated fixed-width baseline preserves the declared sampling distribution. Measure acceptance
       against policy lag after weight updates.
-- [ ] Qualify one megakernel decode variant under the [megakernel plan](plan-megakernels.md) if its Stage 0 profile
-      shows launch or memory-traffic gaps at small batches. Select it by profile inside its declared envelope.
+- [ ] Qualify a megakernel decode variant in the [service comparison](#service-qualification-for-the-kernel-comparison)
+      if profiling shows launch or memory-traffic gaps at small batches. Select it inside its declared envelope.
 - [ ] Expand the adapter registry and evaluate quantized KV independently of the released expert formats. Batch
       requests with different adapters over shared base weights, with the policy revision pinned per rollout window.
 
@@ -2007,8 +2007,7 @@ Production lands between about 120k and 225k lines. M1 lands between about 32k a
 ### Not included
 
 - The training workstream and training kernels in the [model and training plan](plan-inkling-2-mini.md).
-- The megakernels themselves ([megakernel plan](plan-megakernels.md)). Only the decode-profile variant that hosts
-  one is counted.
+- Megakernel implementation. Count the decode-profile integration and service comparison here.
 - Upstream XLA patches, Python benchmark scripts and generated fixtures.
 - A MAX backend ([optional extension](#optional-future-extension--max-backend-evaluation)).
 
@@ -2018,9 +2017,8 @@ Replace the ratios with measured counts at the Phase 0 exit and revise the later
 
 This plan owns the embedded engine, including all future work in `ryft-inference`. Implement it under the
 [crate boundaries](#6-crate-boundaries) and [milestones](#17-first-milestone-and-execution-plan) above.
-The [kernel plan](plan-megakernels.md#phase-7--qualify-the-selected-region-in-service) supplies the kernel
-comparison once the engine and measurement harness are available. A benchmark invocation alone does not
-qualify a serving implementation.
+After S1 through S3, run the [service comparison](#service-qualification-for-the-kernel-comparison)
+with the engine and measurement harness. A kernel benchmark alone cannot qualify a serving implementation.
 
 - [ ] **S1.** Implement the backend-neutral request lifecycle, virtual-clock executor, admission,
       scheduling, page leases, prefix reuse, transactions, sampling and streaming. Demonstrate cancellation,
@@ -2033,7 +2031,7 @@ qualify a serving implementation.
 - [ ] **S3.** Integrate real updates and the learner with bounded retention, credit accounting, action
       provenance, replay and deduplication. Build a measured client transport, trace driver, grading and
       retry fixtures, external baseline adapters and independent accounting. Require real acknowledgments,
-      timeout handling and a held-out cohort before using the results for Phase 7.
+      timeout handling and a held-out cohort before comparing service performance.
 
 These are projected paths and allowances for one measured deployment, including a benchmark client. They
 exclude a general public serving API, fleet routing, multi-node fault tolerance, additional models and
@@ -2061,9 +2059,18 @@ the same contracts. Add only the missing portion of the shared estimate in that 
 
 #### Service qualification for the kernel comparison
 
-- [ ] Bind a selected variant and the ordinary fallback to the same service profile. Start with direct
-      gate/up and ordinary down where the compiler and precision match. Revalidate exact outputs, routing,
-      cache state, aliases and cancellation across several contexts, mixed batches and weight generations.
+- [ ] After S1 through S3, bind the selected kernel and the ordinary fallback to one contract and decode
+      profile. Start with direct gate/up and ordinary down where compiler and precision match. Keep failed
+      or unqualified signatures on the ordinary path. Make the choice before dispatch.
+- [ ] Revalidate both paths after reload. Compare routing, clipped routes, exact outputs, aliases, page
+      bytes and generations at every step across contexts, changing batch membership, independent cancellation
+      and weight changes. Check two-row BF16 append against serial decoding and independently replay reduced
+      F32 predictions. Require exact token IDs and cache bytes and at most `2e-5` absolute log probability
+      error. Record operand precision.
+- [ ] Replay paired service traces on the pinned checkpoint with only the implementation changed. Hold
+      inputs, policy generations, hardware, scheduling, precision and resource limits fixed. Record fallback
+      frequency and attribute any changes in latency, throughput and memory to the kernel before comparing
+      against other engines.
 - [ ] Run the full pinned checkpoint on the same hardware as supported, tuned SGLang and vLLM configurations
       and the strongest eligible rollout baseline. Freeze resources, quality, traces, lag and SLOs in advance.
       Separate controlled numerical and optimized quality tracks. Report unsupported scenarios explicitly.
@@ -2080,7 +2087,7 @@ Report competitiveness at 95% of the best validated session goodput. Assess lead
 higher session goodput or 20% less time to consume K groups. Enforce quality, memory, lag and the 5%
 control regression guardrail. Report host-induced steady-state gaps against 5% and extra dense rows against
 10%. Require no per-token compilation, implicit shape synchronization, full-logit readback or pool-sized
-copies in steady state. Keep the Stage 4 service gate open for any unmet required criterion.
+copies in steady state. Keep service qualification open for any unmet required criterion.
 
 #### Scope and estimates
 

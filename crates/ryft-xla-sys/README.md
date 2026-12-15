@@ -372,10 +372,12 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 [bazel-module]: https://docs.rs/crate/ryft-xla-sys/latest/source/MODULE.bazel
 [bazel-version]: https://docs.rs/crate/ryft-xla-sys/latest/source/.bazelversion
 [bazelrc]: https://docs.rs/crate/ryft-xla-sys/latest/source/.bazelrc
-[binding-audit]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/.agents/skills/upgrade-xla/references/bindings.md
+[binding-audit]:
+  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a/.agents/skills/upgrade-xla/references/bindings.md
 [bindings]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/bindings.rs
 [build]: https://docs.rs/crate/ryft-xla-sys/latest/source/build.rs
-[build-workflow]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/.github/workflows/build_ryft_xla_sys.yaml
+[build-workflow]:
+  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a/.github/workflows/build_ryft_xla_sys.yaml
 [distributed]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/distributed.rs
 [lib]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/lib.rs
 [manifest]: https://docs.rs/crate/ryft-xla-sys/latest/source/Cargo.toml.orig

@@ -30,8 +30,8 @@ the DGX Spark provides manual aarch64 CUDA 13 execution qualification. Neither s
 builds. The remaining platform matrix is deferred during kernel development under the approved local qualification
 exception in `plan-pallas.md`.
 
-The workflow builds the CUDA plugin from the current source and uses the same plugin for probes and an ordinary
-PJRT compilation control. CUDA memcheck with full leak checking retains complete logs; `tools/compare_sanitizer_leaks.py`
+The workflow builds the CUDA plugin from the current source and uses the same plugin for probes and an ordinary PJRT
+compilation control. CUDA memcheck with full leak checking retains complete logs; `tools/compare_sanitizer_leaks.py`
 requires identical cuDNN initialization allocations in the control and probe, with no other sanitizer errors. Matching
 retained allocations do not establish a leak-free process. Racecheck, synccheck, and initcheck run separately, and the
 generic CUDA launcher suite covers its concurrent cache contract. These CUDA tools do not establish host ASan/TSan
@@ -861,25 +861,25 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 cargo test -p ryft-experimental \
 ```
 
 On Hopper, `test_native_products_on_cuda` checks five WGMMA schedules, including explicit and compiler-selected
-products, BF16 scale rounding and a partial wait. The attention test also runs a 64 × 16 × 16 tile with WGMMA
-enabled. Both compare with independent references and check inputs before and after executable reload.
-Set `RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS=1` as well to time 32 cached calls including host readback.
+products, `BF16` scale rounding and a partial wait. The attention test also runs a 64 × 16 × 16 tile with WGMMA enabled.
+Both compare with independent references and check inputs before and after executable reload. Set
+`RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS=1` as well to time 32 cached calls including host readback.
 
-The TMA test issues copies from two different inputs, waits in reverse order and subtracts the results.
-Other adapter cases cover dense and pair-wise sparse `NVFP4`, attention, and explicit
-two-CTA cluster execution. The `NVFP4` cases require compute capability 12.0 or 12.1 and use packed bytes with
-independent scalar decoding; sparse metadata covers all six ordered pair selections. Sparse scales span 32 logical
-contraction elements, while dense scales span 16. The cluster case compares one and two CTAs for successive read-write
-increments and checks partial-tile vector addition. Targets come from the actual device capability and explicit test
-settings.
-Unsupported requested features fail rather than selecting another instruction family.
+The TMA test issues copies from two different inputs, waits in reverse order and subtracts the results. On compute
+capability 12.0 and 12.1, the dense and pairwise sparse `NVFP4` tests decode packed bytes independently and check the
+inputs and results before and after executable reload. Sparse metadata uses all six ordered pair selections and
+distinguishes the four lanes supplying each fragment. Sparse scales span 32 logical contraction elements and dense
+scales span 16. Other targets check that compilation rejects these instructions.
+
+The cluster case compares one and two CTAs for successive read-write increments and checks partial-tile vector addition.
+Targets come from the actual device capability and explicit test settings.
 
 The copy benchmark is separately enabled with `RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS=1` and the native kernel gate. It
 compares ordinary asynchronous copies with TMA over 4096 elements, using one warmup and 32 cached invocations. Reported
 times exclude compilation and upload but include dispatch and awaited host readback; they are not GPU-only timings.
 
-Sparse invalid-metadata qualification also deliberately traps the device. Run its exact test in a separate process
-after positive checks, with the existing `RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1` gate:
+The sparse metadata test deliberately traps the device and requires compute capability 12.0 or 12.1. Run it in a
+separate process after the positive checks.
 
 ```sh
 RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 \
@@ -887,8 +887,7 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 \
   kernels::gpu::test_nvfp4_sparse_invalid_metadata_on_cuda -- --exact --ignored
 ```
 
-- [ ] For JAX-level support we need to be able to load the MLIR dialects and passes that are listed
-  [here](https://github.com/jax-ml/jax/blob/d13a4754e3a8e265008ac3ab23c27d4cb244b8b9/jax/_src/interpreters/mlir.py#L601).
+- [ ] For JAX-level support we need to be able to load the MLIR dialects and passes that are listed [here][jax-mlir].
 - [ ] We want to be able to instantiate a model (potentially with a sharding config) doing all necessary allocations.
   Then, we also want to be able to run initializers for the model parameters or load from files, making sure that
   only the relevant/appropriate shard is loaded on each device.
@@ -950,6 +949,8 @@ Verify the conversion and precision checks with
 [cuda-test]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#verification
 [inkling]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
+[jax-mlir]:
+  https://github.com/jax-ml/jax/blob/d13a4754e3a8e265008ac3ab23c27d4cb244b8b9/jax/_src/interpreters/mlir.py#L601
 [tileiras]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity
 
 #### License

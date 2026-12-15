@@ -16,7 +16,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_buffer, validate_range};
+use crate::filesystems::{FileSystem, FileWriter, SharedFileWriter, buffer_range, read_buffer, validate_range};
 
 // TODO(eaplatanios): Review this module.
 
@@ -28,6 +28,11 @@ pub struct LocalFileSystem;
 impl FileSystem for LocalFileSystem {
     #[inline]
     fn supports_atomic_rename(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn supports_shared_writes(&self) -> bool {
         true
     }
 
@@ -113,6 +118,16 @@ impl FileSystem for LocalFileSystem {
         let file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
         Ok(Box::new(LocalFileWriter { path: path.display().to_string(), writer: BufWriter::new(file) }))
     }
+
+    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| CheckpointError::from_io_error(path, error))?;
+        Ok(Box::new(LocalFileWriter { path: path.display().to_string(), writer: BufWriter::new(file) }))
+    }
 }
 
 /// [`FileWriter`] of a local file, which buffers writes, and flushes and synchronizes them to durable storage when it
@@ -132,6 +147,12 @@ impl Write for LocalFileWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
+    }
+}
+
+impl Seek for LocalFileWriter {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.writer.seek(position)
     }
 }
 
@@ -269,5 +290,24 @@ mod tests {
         writer.write_all(b"abc").unwrap();
         assert_eq!(writer.finish(), Ok(()));
         assert_eq!(fs::read(&path).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn test_local_file_system_shared_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path().join("shared"));
+        assert!(path.filesystem().supports_shared_writes());
+
+        // Opening a second writer must preserve earlier writes. The two cursors advance independently.
+        let mut first = path.shared_writer().unwrap();
+        first.write_all(b"a").unwrap();
+        first.flush().unwrap();
+        let mut second = path.shared_writer().unwrap();
+        second.seek(SeekFrom::Start(2)).unwrap();
+        second.write_all(b"cd").unwrap();
+        first.write_all(b"b").unwrap();
+        assert_eq!(second.finish(), Ok(()));
+        assert_eq!(first.finish(), Ok(()));
+        assert_eq!(path.read(), Ok(b"abcd".to_vec()));
     }
 }

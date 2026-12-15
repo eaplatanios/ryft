@@ -244,7 +244,7 @@ This crate owns the contract between the code object, the launch arguments and t
 [hip-package]:
   https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/pool/main/amdrocm-runtime-dev10.2_10.2.0-2_amd64.deb
 [hip-source]:
-  https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/hip/include/hip/hip_runtime_api.h
+  https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1/projects/hip/include/hip/hip_runtime_api.h
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md

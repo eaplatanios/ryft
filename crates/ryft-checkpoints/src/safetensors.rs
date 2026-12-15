@@ -24,10 +24,10 @@ use serde::de::{Error as DeserializationError, MapAccess, Visitor};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
 use crate::filesystems::read_buffer;
-use crate::formats::write_array_range;
+use crate::formats::{read_array_range, validate_shard_write};
 use crate::{
     ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, FileReader,
-    MultiprocessingOptions,
+    MultiprocessingOptions, ShardWriter, SharedFileWriter,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -321,7 +321,7 @@ pub fn stream_safetensors<'o, W: Write, F: FnMut(usize) -> Result<Cow<'o, Array>
 
 /// [`ArrayFormat`] that stores all arrays of a checkpointable in one safetensors file named [`Self::FILE_NAME`], which
 /// is written through a [`FileWriter`](crate::FileWriter) and read with [`SafetensorsCheckpoint::from_checkpoint_path`]
-/// on any file system. When several processes save together, the primary streams the file from the staged shards.
+/// on any file system. On a shared file system, processes can fill disjoint ranges after the header independently.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SafetensorsFormat;
 
@@ -334,6 +334,44 @@ impl ArrayFormat for SafetensorsFormat {
     #[inline]
     fn name(&self) -> &'static str {
         "safetensors"
+    }
+
+    fn shard_writer(
+        &self,
+        directory: &CheckpointPath,
+        arrays: &[ArrayDescriptor],
+        shard_byte_size: &dyn Fn(usize) -> Option<u64>,
+        primary: bool,
+    ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
+        let _ = shard_byte_size;
+        if !directory.filesystem().supports_shared_writes() {
+            return Ok(None);
+        }
+
+        let path = directory.join(Self::FILE_NAME);
+        // The source may use different offsets. The header packs the arrays in specification order.
+        let mut start = 0u64;
+        let mut ranges = Vec::with_capacity(arrays.len());
+        for array in arrays {
+            let invalid = |message| CheckpointError::InvalidArray { name: array.name().to_string(), message };
+            array.validate_byte_range().map_err(invalid)?;
+            let end =
+                start.checked_add(array.byte_count()).ok_or_else(|| invalid("file size overflows".to_string()))?;
+            ranges.push(start..end);
+            start = end;
+        }
+
+        let data_offset = if primary {
+            let mut header = path.shared_writer()?;
+            let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+            let offset = write_header(&mut header, &specifications, &BTreeMap::new())?;
+            header.finish()?;
+            Some(offset)
+        } else {
+            None
+        };
+        let writer = path.shared_writer()?;
+        Ok(Some(Box::new(SafetensorsShardWriter { path, writer, data_offset, ranges })))
     }
 
     fn write<'o>(
@@ -363,7 +401,11 @@ impl ArrayFormat for SafetensorsFormat {
         let mut writer = directory.join(Self::FILE_NAME).writer()?;
         write_header(&mut writer, &specifications, &BTreeMap::new())?;
         for array in checkpoint.arrays() {
-            write_array_range(writer.as_mut(), checkpoint, array, 0..array.byte_count(), 0, chunk_byte_size)?;
+            read_array_range(checkpoint, array, 0..array.byte_count(), chunk_byte_size, |_, bytes| {
+                writer
+                    .write_all(bytes)
+                    .map_err(|error| CheckpointError::Io { path: array.name().to_string(), message: error.to_string() })
+            })?;
         }
         writer.finish()
     }
@@ -418,6 +460,49 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
+/// One process's handle to the shared file.
+struct SafetensorsShardWriter {
+    /// Destination of the file.
+    path: CheckpointPath,
+
+    /// Writer with its own cursor.
+    writer: Box<dyn SharedFileWriter>,
+
+    /// Position of the first byte after the header. Peers read it on their first write.
+    data_offset: Option<u64>,
+
+    /// Range of each array relative to the data section, in specification order.
+    ranges: Vec<Range<u64>>,
+}
+
+impl ShardWriter for SafetensorsShardWriter {
+    fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError> {
+        validate_shard_write(index, offset, bytes, self.ranges.get(index).map(|range| range.end - range.start))?;
+
+        // After preparation, peers need only the eight-byte length field, even for a large JSON header.
+        let data_offset = if let Some(offset) = self.data_offset {
+            offset
+        } else {
+            let mut length = [0; 8];
+            self.path.read_range_into(0, &mut length)?;
+            let length = u64::from_le_bytes(length);
+            validate_header_size(length)?;
+            *self.data_offset.insert(8 + length)
+        };
+        let position = data_offset.checked_add(self.ranges[index].start + offset).ok_or_else(|| {
+            CheckpointError::InvalidArgument { message: "safetensors file offset overflows".to_string() }
+        })?;
+        self.writer
+            .seek(SeekFrom::Start(position))
+            .and_then(|_| self.writer.write_all(bytes))
+            .map_err(|error| CheckpointError::from_io_error(self.path.path(), error))
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
+        self.writer.finish()
+    }
+}
+
 /// Description of one array in a safetensors header.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -432,12 +517,12 @@ struct HeaderEntry {
     data_offsets: [u64; 2],
 }
 
-/// Validates the specifications and writes the header shared by whole-array and range-based writes.
+/// Validates the specifications, writes the header and returns the file offset of the data section.
 fn write_header(
     writer: &mut dyn Write,
     specifications: &[ArraySpecification],
     metadata: &BTreeMap<String, String>,
-) -> Result<(), CheckpointError> {
+) -> Result<u64, CheckpointError> {
     let mut header = serde_json::Map::new();
     if !metadata.is_empty() {
         header.insert(METADATA_KEY.to_string(), serde_json::json!(metadata));
@@ -477,7 +562,8 @@ fn write_header(
     let io_error =
         |error: std::io::Error| CheckpointError::Io { path: "writer".to_string(), message: error.to_string() };
     writer.write_all(&(header_bytes.len() as u64).to_le_bytes()).map_err(io_error)?;
-    writer.write_all(&header_bytes).map_err(io_error)
+    writer.write_all(&header_bytes).map_err(io_error)?;
+    Ok(8 + header_byte_count as u64)
 }
 
 /// Enforces the same limit on the stored header size when writing and reading a file.
@@ -809,6 +895,37 @@ mod tests {
             Err(CheckpointError::InvalidArray { name: "b".to_string(), message: "byte count overflows".to_string() }),
         );
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn test_safetensors_format_shard_writer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let arrays =
+            [ArrayDescriptor::new("x", DataType::U8, [3], 5..8), ArrayDescriptor::new("y", DataType::U8, [], 8..9)];
+
+        // The source offsets include an unrelated prefix. The two writers fill the packed output out of order.
+        let mut peer = SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
+        let mut primary = SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(peer.write_at(1, 0, &[4]), Ok(()));
+        assert_eq!(peer.write_at(0, 1, &[2, 3]), Ok(()));
+        assert_eq!(peer.finish(), Ok(()));
+        assert_eq!(primary.write_at(0, 0, &[1]), Ok(()));
+        assert_eq!(
+            primary.write_at(0, 3, &[5]),
+            Err(CheckpointError::InvalidArgument {
+                message: "write of length 1 at byte offset 3 exceeds array 0 of size 3".to_string(),
+            }),
+        );
+        assert_eq!(primary.finish(), Ok(()));
+
+        let mut expected = Vec::new();
+        let values = [
+            ("x".to_string(), Array::vector(vec![1u8, 2, 3]).unwrap()),
+            ("y".to_string(), Array::scalar(4u8).unwrap()),
+        ];
+        write_safetensors(&mut expected, &values, &BTreeMap::new()).unwrap();
+        assert_eq!(directory.join(SafetensorsFormat::FILE_NAME).read(), Ok(expected));
     }
 
     #[test]

@@ -264,7 +264,7 @@ and completed numerical samples. Its timings include host readback and cannot ra
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [loop]:
-  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md

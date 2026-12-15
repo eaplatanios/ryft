@@ -1,6 +1,6 @@
-//! Distributed saves stage one dense file per distinct tile. Each process derives the same file names and slices
-//! from the global shard descriptors. The format then reads the staged files as a single logical [`Checkpoint`],
-//! so the published arrays have no dependency on the mesh that wrote them.
+//! Each process derives the same disjoint tiles from the global shard descriptors. A shared writer can put each
+//! tile directly into the final files. A sequential writer can do so when each tile spans whole chunks. For other
+//! arrays the processes stage their tiles and read them as a single logical [`Checkpoint`].
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -12,13 +12,15 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::{array_byte_count, convert_byte_order};
 use crate::filesystems::read_buffer;
+use crate::formats::{validate_chunk, write_chunks};
 use crate::{
     ArrayDescriptor, ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, LeafMetadata, MultiprocessingOptions,
+    ShardWriter,
 };
 
 use super::leaf_error;
 
-/// Stages the local tiles, streams the final files and removes the temporary tiles before publication.
+/// Agrees on ownership before writing disjoint ranges, then waits for every writer before publication.
 pub(super) fn save(
     directory: &CheckpointPath,
     format: &dyn ArrayFormat,
@@ -36,11 +38,26 @@ pub(super) fn save(
     let mut digest = Sha256::new();
     digest.update((multiprocessing.primary_process().unwrap() as u64).to_le_bytes());
     digest.update(format.distributed_write_key());
-    let staged = StagedCheckpoint::write(&staging, leaves, chunk_byte_size, multiprocessing, &mut digest);
+    let prepared = ShardedCheckpoint::new(&staging, leaves, chunk_byte_size, multiprocessing, &mut digest).and_then(
+        |checkpoint| {
+            let writer = format.shard_writer(
+                directory,
+                &checkpoint.arrays,
+                &|index| checkpoint.shard_byte_size(index),
+                multiprocessing.is_primary(),
+            )?;
+            digest.update([u8::from(writer.is_some())]);
+            checkpoint.stage_tiles(leaves, chunk_byte_size, writer.as_deref(), &mut digest)?;
+            Ok((checkpoint, writer))
+        },
+    );
     let agreement = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let checkpoint = complete(&staging, "staged", &agreement, multiprocessing, staged)?;
+    let (checkpoint, writer) = complete(&staging, "prepared", &agreement, multiprocessing, prepared)?;
 
-    let written = format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing);
+    let written = match writer {
+        Some(writer) => checkpoint.write_tiles(leaves, chunk_byte_size, writer, multiprocessing),
+        None => format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing),
+    };
     complete(&staging, "written", &agreement, multiprocessing, written)?;
 
     // All peers must finish checking the last set of markers before the primary removes them.
@@ -51,8 +68,8 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Logical arrays assembled on demand from the files that the processes wrote.
-struct StagedCheckpoint<'o> {
+/// Logical arrays and their tiles in checkpoint order. Staged tiles can be read from temporary files.
+struct ShardedCheckpoint<'o> {
     /// Descriptors in parameter order, with the same logical offsets as a dense checkpoint.
     arrays: Vec<ArrayDescriptor>,
 
@@ -60,9 +77,9 @@ struct StagedCheckpoint<'o> {
     tiles: HashMap<String, (usize, Vec<Tile<'o>>)>,
 }
 
-impl<'o> StagedCheckpoint<'o> {
-    /// Derives all tile locations, but copies only tiles assigned to this process.
-    fn write(
+impl<'o> ShardedCheckpoint<'o> {
+    /// Derives all tile locations and selects one local replica of every tile assigned to this process.
+    fn new(
         directory: &CheckpointPath,
         leaves: &[(LeafMetadata, &'o Array)],
         chunk_byte_size: usize,
@@ -123,25 +140,114 @@ impl<'o> StagedCheckpoint<'o> {
                 let file = directory.join(format!("{index}-{}-{owner}", parts.len()));
                 let (_, block) =
                     shard.descriptor().contiguous_inner_block(&shape).map_err(|error| leaf_error(path, error))?;
-                if owner == process {
-                    let local = if shard.is_addressable() {
-                        shard
-                    } else {
-                        array.addressable_shards().find(|local| local.slice() == shard.slice()).ok_or_else(|| {
-                            leaf_error(path, format!("process {process} has no local copy of shard {}", shard.index()))
-                        })?
-                    };
-                    write_tile(&file, local, metadata, data_type, chunk_byte_size)?;
-                }
-                parts.push(Tile { file, slice: shard.slice(), block_bytes: block * width });
+                let local = if owner != process {
+                    None
+                } else if shard.is_addressable() {
+                    Some(shard)
+                } else {
+                    Some(array.addressable_shards().find(|local| local.slice() == shard.slice()).ok_or_else(|| {
+                        leaf_error(path, format!("process {process} has no local copy of shard {}", shard.index()))
+                    })?)
+                };
+                parts.push(Tile { file, local, slice: shard.slice(), block_bytes: block * width });
             }
             tiles.insert(name, (index, parts));
         }
         Ok(Self { arrays, tiles })
     }
+
+    /// Returns the size of a regular chunk spanning one tile along the leading dimension. Smaller common divisors
+    /// could turn an uneven split into one object per row.
+    fn shard_byte_size(&self, index: usize) -> Option<u64> {
+        let array = &self.arrays[index];
+        let count = self.tiles[array.name()].1.len();
+        if count <= 1 {
+            return None;
+        }
+
+        let rows = *array.shape().first()? as u64;
+        let size = rows.div_ceil(count as u64) * (array.byte_count() / rows);
+        self.aligned(index, size).then_some(size)
+    }
+
+    /// A sequential writer needs each tile to be a contiguous sequence of whole chunks. The tiles partition the
+    /// array, so checking every start also checks every end except the last, which may require padding.
+    fn aligned(&self, index: usize, size: u64) -> bool {
+        let array = &self.arrays[index];
+        let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+        self.tiles[array.name()].1.iter().all(|tile| {
+            tile.slice.iter().map(Range::len).product::<usize>() * width == tile.block_bytes
+                && (tile.global_offset(array.shape(), width, 0) as u64).is_multiple_of(size)
+        })
+    }
+
+    /// Stages only arrays that cannot be written directly. A staged file holds one tile in dense logical order.
+    fn stage_tiles(
+        &self,
+        leaves: &[(LeafMetadata, &Array)],
+        chunk_byte_size: usize,
+        writer: Option<&dyn ShardWriter>,
+        digest: &mut Sha256,
+    ) -> Result<(), CheckpointError> {
+        for (index, array) in self.arrays.iter().enumerate() {
+            if let Some(writer) = writer {
+                let Some(size) = writer.chunk_byte_count(index) else { continue };
+                digest.update((index as u64).to_le_bytes());
+                digest.update(size.get().to_le_bytes());
+                if self.aligned(index, size.get()) {
+                    continue;
+                }
+            }
+
+            for tile in &self.tiles[array.name()].1 {
+                let Some(shard) = tile.local else { continue };
+                let mut file = tile.file.writer()?;
+                read_tile(shard, &leaves[index].0, array.data_type(), chunk_byte_size, |_, bytes| {
+                    file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(tile.file.path(), error))
+                })?;
+                file.finish()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams local tiles to their final ranges and distributes the chunks of staged arrays among the processes.
+    fn write_tiles(
+        &self,
+        leaves: &[(LeafMetadata, &Array)],
+        chunk_byte_size: usize,
+        mut writer: Box<dyn ShardWriter>,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        let process = multiprocessing.process_index();
+        let mut owners = (0..multiprocessing.process_count()).cycle();
+        for (index, array) in self.arrays.iter().enumerate() {
+            if writer.chunk_byte_count(index).is_some_and(|size| !self.aligned(index, size.get())) {
+                write_chunks(writer.as_mut(), self, index, chunk_byte_size, process, &mut owners)?;
+                continue;
+            }
+
+            let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
+            for tile in &self.tiles[array.name()].1 {
+                let Some(shard) = tile.local else { continue };
+                read_tile(shard, &leaves[index].0, array.data_type(), chunk_byte_size, |mut start, mut bytes| {
+                    validate_chunk(array.data_type(), bytes)?;
+                    while !bytes.is_empty() {
+                        let offset = tile.global_offset(array.shape(), width, start);
+                        let count = bytes.len().min(tile.block_bytes - start % tile.block_bytes);
+                        writer.write_at(index, offset as u64, &bytes[..count])?;
+                        bytes = &bytes[count..];
+                        start += count;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        writer.finish()
+    }
 }
 
-impl Checkpoint for StagedCheckpoint<'_> {
+impl Checkpoint for ShardedCheckpoint<'_> {
     fn arrays(&self) -> &[ArrayDescriptor] {
         &self.arrays
     }
@@ -193,6 +299,9 @@ impl Checkpoint for StagedCheckpoint<'_> {
 struct Tile<'o> {
     /// Dense row-major bytes, in little-endian order.
     file: CheckpointPath,
+
+    /// Selected device buffer on the owning process.
+    local: Option<&'o ArrayShard>,
 
     /// Global bounds of the tile along each dimension.
     slice: &'o [Range<usize>],
@@ -269,12 +378,12 @@ fn complete<T>(
 }
 
 /// Copies a tile in dense logical order, converting each chunk to the checkpoint byte order.
-fn write_tile(
-    file: &CheckpointPath,
+fn read_tile(
     shard: &ArrayShard,
     metadata: &LeafMetadata,
     data_type: DataType,
     chunk_byte_size: usize,
+    mut consume: impl FnMut(usize, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     let path = metadata.path();
     let shape = shard.shape();
@@ -282,18 +391,15 @@ fn write_tile(
     let length = array_byte_count(data_type, shape.as_slice())
         .and_then(|count| usize::try_from(count).ok())
         .ok_or_else(|| leaf_error(path, "shard byte count overflows"))?;
-    let mut writer = file.writer()?;
-    let mut write = |bytes: Vec<u8>, expected: usize| -> Result<(), CheckpointError> {
+    let mut write = |start: usize, bytes: Vec<u8>, expected: usize| -> Result<(), CheckpointError> {
         if bytes.len() != expected {
             return Err(leaf_error(path, format!("expected {expected} bytes from the device, got {}", bytes.len())));
         }
-        writer
-            .write_all(&convert_byte_order(bytes, data_type))
-            .map_err(|error| CheckpointError::from_io_error(file.path(), error))
+        consume(start, &convert_byte_order(bytes, data_type))
     };
 
     if length <= chunk_byte_size {
-        write(shard.copy_to_host_bytes().map_err(|error| leaf_error(path, error))?, length)?;
+        write(0, shard.copy_to_host_bytes().map_err(|error| leaf_error(path, error))?, length)?;
     } else {
         // A partial read copies raw bytes. A packed, transposed or padded buffer needs a layout conversion that
         // PJRT only provides for whole-buffer copies.
@@ -312,10 +418,10 @@ fn write_tile(
                 .copy_raw_to_host(start, count)
                 .and_then(|event| event.r#await())
                 .map_err(|error| leaf_error(path, error))?;
-            write(bytes, count)?;
+            write(start, bytes, count)?;
         }
     }
-    writer.finish()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,7 +433,8 @@ mod tests {
     #[test]
     fn test_tile_offsets() {
         let array = ArrayDescriptor::new("weights", DataType::U16, [2, 3, 4], 0..48);
-        let tile = Tile { file: CheckpointPath::local("tile"), slice: &[0..2, 1..3, 1..3], block_bytes: 4 };
+        let tile =
+            Tile { file: CheckpointPath::local("tile"), local: None, slice: &[0..2, 1..3, 1..3], block_bytes: 4 };
 
         // Each of the two planes contributes two rows of two elements. Include boundaries inside an element
         // and in the gaps between the rows and planes.

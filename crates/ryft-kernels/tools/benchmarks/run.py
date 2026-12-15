@@ -284,18 +284,27 @@ def main():
         inputs["resolved_lock"] = analyze.digest(directory / "workspace/Cargo.lock")
         if args.check:
             return
+
+        # Keep host qualification and repeated device buffer reuse outside both timing traces.
+        checks = []
+        if {"pages", "transfers"}.intersection(args.workloads):
+            checks.append(("kernels::profile::test_routed_profile", None))
+
         if "tensor_memory" in args.workloads:
-            # Check repeated buffer reuse separately so these kernels cannot enter either timing trace.
-            test = "kernels::tensor_memory::test_tensor_memory_reuse_on_cuda"
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=device["uuid"], XLA_FLAGS=workloads.FLAGS,
                        RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS="1")
+            checks.append(("kernels::tensor_memory::test_tensor_memory_reuse_on_cuda", env))
+
+        for test, env in checks:
             for label in "AB":
-                result = subprocess.run([directory / f"test-{label}", "--ignored", "--exact", test], env=env,
+                result = subprocess.run([directory / f"test-{label}", "--include-ignored", "--exact", test], env=env,
                                         cwd=directory / "workspace", stdout=subprocess.PIPE, text=True, timeout=600)
                 if result.returncode or f"test {test} ... ok" not in result.stdout:
-                    raise ValueError(f"tensor memory reuse failed on build {label}\n{result.stdout}")
+                    raise ValueError(f"{test} failed on build {label}\n{result.stdout}")
+
         metadata = dict(schema=2, inputs=inputs, device=dict(device, features=features), tools=analyze.tool_digests(),
                         binaries={label: analyze.digest(directory / f"test-{label}") for label in "AB"})
+
         measure(directory, metadata, selection)
         if args.profile:
             measure(directory, metadata, dict(selection, profile=True))

@@ -2,7 +2,7 @@
 //!
 //! Pass an [`XlaLeafHandler`] to a [`Context`](crate::Context) to restore the leaves of a parameter structure on a
 //! device mesh. Each process reads only the ranges that its local shards need, using the same [`Checkpoint`] as a
-//! host restore. Processes saving together stage their local tiles in the checkpoint directory. The handler borrows
+//! host restore. Processes saving together write their local tiles to a shared checkpoint. The handler borrows
 //! its session, so it supports synchronous saves and loads only.
 //!
 //! [`XlaProcessBarrier`] synchronizes the processes of a distributed XLA runtime while they save one checkpoint
@@ -42,9 +42,11 @@ mod shards;
 /// elements of its addressable shards in logical row-major order, converting and uploading them in bounded chunks.
 /// A layout in the requested type is a device layout and must be supported by the backend.
 ///
-/// When multiple processes share a primary, each distinct tile is written once to temporary shared storage. The
-/// primary streams the safetensors file, or all processes write disjoint Zarr chunks. This requires space for one
-/// extra copy of the payload until the files are complete. The sharding must describe one value per slice (refer to
+/// When multiple processes share a primary, each distinct tile has one writer. With [`ArrayFormat::shard_writer`]
+/// and [shared writes](crate::FileSystem::supports_shared_writes), each process writes directly to disjoint ranges
+/// of the safetensors file or Zarr chunks. On object stores, processes can write an array directly if each tile
+/// spans whole Zarr chunks, including a possibly padded last chunk. Other arrays require space for one temporary
+/// copy on shared storage. The sharding must describe one value per slice (refer to
 /// [`Sharding::holds_one_value_per_slice`]).
 ///
 /// Independent saves use [`Array::copy_to_host`] for one complete leaf at a time. Both paths store the same dense
@@ -320,6 +322,38 @@ mod tests {
 
     use super::*;
 
+    /// Counts staged payload bytes after all processes have prepared their writes and before cleanup.
+    #[cfg(all(feature = "object-store", feature = "zarr"))]
+    #[derive(Debug)]
+    struct RecordingBarrier {
+        /// Barrier of the distributed CPU job.
+        barrier: Arc<dyn ProcessBarrier>,
+
+        /// Temporary directory of the parameter structure.
+        staging: CheckpointPath,
+
+        /// Total size of the temporary tiles, excluding coordination markers.
+        bytes: Mutex<Option<u64>>,
+    }
+
+    #[cfg(all(feature = "object-store", feature = "zarr"))]
+    impl ProcessBarrier for RecordingBarrier {
+        fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+            self.barrier.wait(key, timeout)?;
+            if key.starts_with("prepared:") {
+                let mut bytes = 0;
+                for name in self.staging.list()? {
+                    let path = self.staging.join(name);
+                    if !path.is_directory()? {
+                        bytes += path.size()?;
+                    }
+                }
+                *self.bytes.lock().unwrap() = Some(bytes);
+            }
+            Ok(())
+        }
+    }
+
     /// Runs the two participants of a distributed CPU job on separate threads when loopback is available.
     fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
@@ -434,14 +468,31 @@ mod tests {
             )
             .unwrap();
 
-            // Each process supplies only its own columns. Both hold the scalar and the empty vector.
+            // Each process supplies its own columns and rows. Both hold the scalar and the empty vector.
             let columns: &[u8] = if index == 0 { &[0, 1, 2, 5, 6, 7, 10, 11, 12] } else { &[3, 4, 8, 9, 13, 14] };
-            let shard = [(session.addressable_devices().unwrap()[0].id(), columns)];
+            let device = session.addressable_devices().unwrap()[0].id();
+            let rows = if index == 0 { 0u16..6 } else { 6u16..10 };
+            let bytes = rows.flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
+            let split = Sharding::new(
+                mesh.logical_mesh().clone(),
+                vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+            )
+            .unwrap();
             let matrix = ArrayType::new_static(DataType::U8, [3, 5]);
+            let weights = ArrayType::new_static(DataType::U16, [5, 2]);
             let scalar = ArrayType::scalar(DataType::U8);
             let empty = ArrayType::new_static(DataType::U8, [0]);
             let state = (
-                Array::from_host_shards(&session, matrix.clone(), mesh.clone(), Some(sharding), shard).unwrap(),
+                Array::from_host_shards(&session, matrix.clone(), mesh.clone(), Some(sharding), [(device, columns)])
+                    .unwrap(),
+                Array::from_host_shards(
+                    &session,
+                    weights.clone(),
+                    mesh.clone(),
+                    Some(split),
+                    [(device, bytes.as_slice())],
+                )
+                .unwrap(),
                 Array::from_host_buffer(&session, scalar.clone(), mesh.clone(), None, [42]).unwrap(),
                 Array::from_host_buffer(&session, empty.clone(), mesh.clone(), None, []).unwrap(),
             );
@@ -460,27 +511,37 @@ mod tests {
             ];
             for format in formats {
                 let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
-                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(2);
+                // A single six-byte readback may span rows, or straddle the boundary of two eight-byte chunks.
+                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
                     Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
                 assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
 
-                // The staged data contains one copy of each element.
+                // Each process writes its columns directly, even where they share a file or a Zarr chunk.
                 if multiprocessing.is_primary() {
                     let reads = filesystem.take_reads();
-                    assert!(reads.iter().all(|(_, range)| range.end - range.start <= 2));
-                    assert_eq!(reads.iter().map(|(_, range)| range.end - range.start).sum::<u64>(), 16);
+                    #[cfg(feature = "safetensors")]
+                    if format.name() == crate::SafetensorsFormat.name() {
+                        assert_eq!(reads.len(), 1);
+                        assert!(reads[0].0.ends_with(crate::SafetensorsFormat::FILE_NAME));
+                        assert_eq!(reads[0].1, 0..8);
+                    } else {
+                        assert!(reads.is_empty());
+                    }
+                    #[cfg(not(feature = "safetensors"))]
+                    assert!(reads.is_empty());
                 }
 
                 // The published files need no device mesh, with either atomic renames or commit files.
                 let check = |path: &CheckpointPath| {
                     assert_eq!(path.join("state/_shards").exists(), Ok(false));
                     let host = Context::new(ArrayLeafHandler, format.clone());
-                    let types = (matrix.clone(), scalar.clone(), empty.clone());
+                    let types = (matrix.clone(), weights.clone(), scalar.clone(), empty.clone());
                     assert_eq!(
                         load(path, types, &host),
                         Ok((
                             HostArray::matrix(3, 5, (0u8..15).collect()).unwrap(),
+                            HostArray::matrix(5, 2, (0u16..10).collect()).unwrap(),
                             HostArray::scalar(42u8).unwrap(),
                             HostArray::vector(Vec::<u8>::new()).unwrap(),
                         )),
@@ -496,6 +557,32 @@ mod tests {
                     if multiprocessing.is_primary() {
                         check(&path);
                     }
+                }
+            }
+
+            // The row split is after byte 12. A five-byte budget fits one four-byte row per chunk. Eight-byte
+            // chunks cross the split, while twelve-byte chunks align and need four bytes of padding at the end.
+            #[cfg(all(feature = "object-store", feature = "zarr"))]
+            for (size, staged) in [(5, 0), (8, 20), (12, 0)] {
+                let path = storage.join(format!("rows-{size}"));
+                let barrier = Arc::new(RecordingBarrier {
+                    barrier: multiprocessing.barrier().unwrap().clone(),
+                    staging: path.join("state/_shards"),
+                    bytes: Mutex::new(None),
+                });
+                let format = Arc::new(crate::ZarrFormat::new().with_chunk_byte_size(Some(size)));
+                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
+                let context = Context::new(handler, format.clone())
+                    .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
+                let values = (state.1.clone(), state.2.clone(), state.3.clone());
+                assert_eq!(save(&path, &values, &SaveOptions::default(), &context), Ok(()));
+                assert_eq!(*barrier.bytes.lock().unwrap(), Some(staged));
+                if multiprocessing.is_primary() {
+                    let host = Context::new(ArrayLeafHandler, format);
+                    let types = (weights.clone(), scalar.clone(), empty.clone());
+                    let restored = load(&path, types, &host).unwrap();
+                    assert_eq!(restored.0, HostArray::matrix(5, 2, (0u16..10).collect()).unwrap());
+                    assert_eq!(restored.1, HostArray::scalar(42u8).unwrap());
                 }
             }
 
@@ -562,7 +649,7 @@ mod tests {
                 primary.join().unwrap(),
                 Err(CheckpointError::InvalidArgument {
                     message: format!(
-                        "processes did not complete `staged` with the same shards and layout for `{staging}`"
+                        "processes did not complete `prepared` with the same shards and layout for `{staging}`"
                     ),
                 }),
             );

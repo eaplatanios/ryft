@@ -119,8 +119,9 @@
 //! such as [`training::BestN`] can select a metric by name.
 //!
 //! Processes saving together must agree on the steps, global arrays and format options. With `XlaLeafHandler`, they
-//! can save their own shards through temporary files on shared storage. A failed save can leave the processes out
-//! of sync, so end the job after such a failure. See [`multiprocessing`] for the coordination protocol.
+//! write disjoint ranges directly on shared file systems. On object stores they stream aligned Zarr chunks directly
+//! and stage the other arrays. A failed save can leave the processes out of sync, so end the job after such a failure.
+//! See [`multiprocessing`] for the coordination protocol.
 //!
 //! [`Path`]: std::path::Path
 //! [`PathBuf`]: std::path::PathBuf
@@ -157,8 +158,8 @@ pub use contexts::{Context, ParameterizedOptions};
 pub use errors::CheckpointError;
 #[cfg(feature = "object-store")]
 pub use filesystems::ObjectStoreFileSystem;
-pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem};
-pub use formats::ArrayFormat;
+pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SharedFileWriter};
+pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
     ArrayLeafHandler, CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, JsonHandler, LeafHandler,
     ParameterizedHandler, StatefulCheckpointable, StatefulHandler,
@@ -238,6 +239,10 @@ mod tests {
             true
         }
 
+        fn supports_shared_writes(&self) -> bool {
+            true
+        }
+
         fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
             LocalFileSystem.exists(path)
         }
@@ -298,6 +303,10 @@ mod tests {
 
         fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
             LocalFileSystem.writer(path)
+        }
+
+        fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+            LocalFileSystem.shared_writer(path)
         }
     }
 }

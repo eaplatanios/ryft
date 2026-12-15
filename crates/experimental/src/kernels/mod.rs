@@ -1501,7 +1501,7 @@ mod gpu {
             .collect::<Vec<_>>();
         let output = ArrayType::new_static(DataType::F32, [rows, columns]);
         parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             let (output, inputs) = references.split_last().unwrap();
             let values = inputs.iter().map(|input| input.read()).collect::<Result<Vec<_>, _>>()?;
@@ -1519,6 +1519,10 @@ mod gpu {
         require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
+                let target = device_target(client);
+                let supported = matches!(target.compute_capability(), (12, 0 | 1));
+                assert!(!invalid_metadata || supported, "the metadata trap requires compute capability 12.0 or 12.1");
+
                 for (rows, columns, contraction, tensor_scale, nan_scale) in [
                     (16, 8, 64, true, false),
                     (32, 16, 128, true, false),
@@ -1530,6 +1534,7 @@ mod gpu {
                     {
                         continue;
                     }
+
                     let contraction = if sparse { contraction * 2 } else { contraction };
                     let scale_span = if sparse { 32 } else { 16 };
                     let mut input_types = vec![
@@ -1551,6 +1556,7 @@ mod gpu {
                         GpuOperation::Nvfp4 { tensor_scale }
                     };
                     let definition = matrix_product(&input_types, rows, columns, KernelOperation::Extension(operation));
+
                     let pack = |count: usize, row_factor: usize, contraction_factor: usize, bias: usize| {
                         (0..count)
                             .flat_map(|row| {
@@ -1569,6 +1575,7 @@ mod gpu {
                     };
                     let left = pack(rows, 3, 5, 0);
                     let right = pack(columns, 7, 3, 1);
+
                     let left_encodings = [0x30u8, 0xb8, 0x40, 0xc4];
                     let right_encodings = [0x38u8, 0xb0, 0x44, 0xc0];
                     let mut left_scales = (0..rows)
@@ -1583,16 +1590,20 @@ mod gpu {
                                 .map(move |group| right_encodings[(row * 3 + row / 4 + group * 3 + group / 4) % 4])
                         })
                         .collect::<Vec<_>>();
+
                     let accumulator = (0..rows * columns).map(|index| (index % 5) as f32 - 2.0).collect::<Vec<_>>();
                     let decode = |bytes: &[u8], row: usize, column: usize| {
                         let nibble = (bytes[row * contraction / 2 + column / 2] >> (column % 2 * 4)) & 15;
                         let magnitude = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(nibble & 7) as usize];
                         if nibble & 8 == 0 { magnitude } else { -magnitude }
                     };
+
+                    // The four lanes supply metadata for rows eight apart and for both halves of the contraction.
+                    // Give each lane a distinct sequence of selectors so exchanging any two changes the product.
                     let mut metadata = (0..rows)
                         .flat_map(|row| {
                             (0..contraction / 8)
-                                .map(move |chunk| [0x4u8, 0x8, 0x9, 0xc, 0xd, 0xe][(row * 3 + chunk) % 6])
+                                .map(move |chunk| [0x4u8, 0x8, 0x9, 0xc, 0xd, 0xe][(row + row / 8 + chunk) % 6])
                         })
                         .collect::<Vec<_>>();
                     let mut compressed = Vec::new();
@@ -1606,6 +1617,7 @@ mod gpu {
                             }
                         }
                     }
+
                     let mut expected = accumulator.clone();
                     let decode_scale = |byte: u8| {
                         let exponent = (byte >> 3) & 15;
@@ -1640,8 +1652,10 @@ mod gpu {
                         }
                     }
                     if nan_scale {
-                        left_scales[0] = 0x7f;
+                        // Folding a negative scale into the packed signs must preserve the NaN magnitude.
+                        left_scales[0] = 0xff;
                     }
+
                     let mut input_bytes = vec![
                         if sparse { compressed } else { left },
                         right,
@@ -1658,15 +1672,16 @@ mod gpu {
                     if tensor_scale {
                         input_bytes.push(0.5f32.to_ne_bytes().to_vec());
                     }
-                    let target = device_target(client);
-                    let supported = matches!(target.compute_capability(), (12, 0) | (12, 1));
+
+                    let execution =
+                        if invalid_metadata { Execution::Once } else { Execution::Reload(KernelSchedule::default()) };
                     let result = execute_definition(
                         client,
                         &definition,
                         input_bytes,
-                        target,
+                        target.clone(),
                         MosaicOptions::default(),
-                        Execution::Once,
+                        execution,
                     );
                     if !supported {
                         let error = result.unwrap_err().to_string();
@@ -2071,8 +2086,8 @@ mod gpu {
 
     #[test]
     fn test_native_products() {
-        for major in [9, 10, 11, 12] {
-            check_native_products(Target::new(major, u32::from(major == 12)).unwrap(), None);
+        for (major, minor) in [(9, 0), (10, 0), (10, 1), (11, 0), (12, 1)] {
+            check_native_products(Target::new(major, minor).unwrap(), None);
         }
     }
 

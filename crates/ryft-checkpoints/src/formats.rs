@@ -5,23 +5,21 @@
 //! [`Context::array_format`](crate::Context::array_format).
 //!
 //! The writer receives all names and types first so it can write a header. [`ArrayFormat::write`] then requests one
-//! host [`Array`] at a time. [`ArrayFormat::write_from_checkpoint`] can stream ranges of an array assembled from
-//! shards. The default `safetensors` feature provides `SafetensorsFormat`, which writes a single file. The `zarr`
-//! feature provides `ZarrFormat`, which writes one Zarr version 3 group with an array per leaf.
+//! host [`Array`] at a time. Distributed saves write disjoint ranges with [`ArrayFormat::shard_writer`] or stream
+//! staged tiles with [`ArrayFormat::write_from_checkpoint`]. The default `safetensors` feature provides
+//! `SafetensorsFormat`, which writes a single file. The `zarr` feature provides `ZarrFormat`, which writes one Zarr
+//! version 3 group with an array per leaf.
 
 use std::borrow::Cow;
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
-use std::io::{Read, Write};
-#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+use std::num::NonZeroU64;
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
 
 use ryft_core::Array;
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
-#[cfg(any(feature = "safetensors", feature = "zarr"))]
-use crate::ArrayDescriptor;
-use crate::{ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions};
+use crate::{ArrayDescriptor, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
 
@@ -37,6 +35,29 @@ pub trait ArrayFormat: Send + Sync {
     /// how files are laid out or which process writes them must include those options in the key.
     fn distributed_write_key(&self) -> String {
         self.name().to_string()
+    }
+
+    /// Opens a writer for the disjoint ranges owned by this process in a new checkpoint. Every process sees the
+    /// same dense `arrays` in order. Only the primary writes the headers and metadata. All processes must finish
+    /// opening their writers before any of them calls [`ShardWriter::write_at`]. On sequential storage, a writer can
+    /// require whole chunks with [`ShardWriter::chunk_byte_count`]. For each array index, `shard_byte_size` suggests
+    /// a chunk size that gives each distinct shard its own chunk along the leading dimension, or [`None`] when
+    /// there is no such split. The last shard can be shorter.
+    ///
+    /// Returning [`None`] without writing anything selects staging followed by [`Self::write_from_checkpoint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if the arrays cannot be stored or preparing the files fails.
+    fn shard_writer(
+        &self,
+        directory: &CheckpointPath,
+        arrays: &[ArrayDescriptor],
+        shard_byte_size: &dyn Fn(usize) -> Option<u64>,
+        primary: bool,
+    ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
+        let _ = (directory, arrays, shard_byte_size, primary);
+        Ok(None)
     }
 
     /// Writes the arrays that `specifications` describe into `directory`, in order. Implementations may use the names
@@ -101,22 +122,94 @@ pub trait ArrayFormat: Send + Sync {
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError>;
 }
 
-/// Copies a logical byte range into a file, followed by `padding` zero bytes for a partial storage chunk.
+/// Writes disjoint ranges of the arrays passed to [`ArrayFormat::shard_writer`]. Across all
+/// processes, the writes must cover every byte of each array exactly once.
+pub trait ShardWriter {
+    /// Returns the fixed size of the chunks of array `index` that must each be written by one process, or [`None`]
+    /// for arbitrary ranges.
+    /// When a size is specified, each chunk must be streamed in order from its first byte to its last before
+    /// starting another chunk. The last chunk of an array can be shorter and the writer handles any padding.
+    fn chunk_byte_count(&self, index: usize) -> Option<NonZeroU64> {
+        let _ = index;
+        None
+    }
+
+    /// Writes logical row-major, little-endian `bytes` at byte `offset` within array `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] if the index or range is out of bounds or a sequential write
+    /// is out of order, or the error of the file system if the write fails.
+    fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError>;
+
+    /// Completes this process's writes before the checkpoint can be published.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if finishing a file fails.
+    fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
+}
+
+/// Checks the entire range before the first byte is written, even if it spans several files.
 #[cfg(any(feature = "safetensors", feature = "zarr"))]
-pub(crate) fn write_array_range(
-    writer: &mut dyn Write,
+pub(crate) fn validate_shard_write(
+    index: usize,
+    offset: u64,
+    bytes: &[u8],
+    size: Option<u64>,
+) -> Result<(), CheckpointError> {
+    let size = size
+        .ok_or_else(|| CheckpointError::InvalidArgument { message: format!("array index {index} is out of bounds") })?;
+    if offset > size || bytes.len() as u64 > size - offset {
+        return Err(CheckpointError::InvalidArgument {
+            message: format!(
+                "write of length {} at byte offset {offset} exceeds array {index} of size {size}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Streams assigned chunks from an existing checkpoint in bounded reads. The caller can continue the assignment
+/// across arrays by reusing the same iterator of process indices.
+#[cfg(any(feature = "zarr", feature = "xla"))]
+pub(crate) fn write_chunks(
+    writer: &mut dyn ShardWriter,
+    checkpoint: &dyn Checkpoint,
+    index: usize,
+    chunk_byte_size: usize,
+    process: usize,
+    owners: &mut impl Iterator<Item = usize>,
+) -> Result<(), CheckpointError> {
+    let array = &checkpoint.arrays()[index];
+    let size = writer.chunk_byte_count(index).unwrap().get();
+    for (chunk, owner) in (0..array.byte_count().div_ceil(size)).zip(owners) {
+        if owner == process {
+            let start = chunk * size;
+            let end = start.saturating_add(size).min(array.byte_count());
+            read_array_range(checkpoint, array, start..end, chunk_byte_size, |offset, bytes| {
+                writer.write_at(index, offset, bytes)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads a logical byte range, validating each piece before handing it to the writer.
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
+pub(crate) fn read_array_range(
     checkpoint: &dyn Checkpoint,
     array: &ArrayDescriptor,
     byte_range: Range<u64>,
-    padding: u64,
     chunk_byte_size: usize,
+    mut write: impl FnMut(u64, &[u8]) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     if chunk_byte_size == 0 {
         return Err(CheckpointError::InvalidArgument { message: "chunk byte size must be positive".to_string() });
     }
 
     let name = array.name();
-    let io_error = |error: std::io::Error| CheckpointError::Io { path: name.to_string(), message: error.to_string() };
     let mut start = byte_range.start;
     while start < byte_range.end {
         let end = start.saturating_add(chunk_byte_size as u64).min(byte_range.end);
@@ -128,19 +221,21 @@ pub(crate) fn write_array_range(
             });
         }
 
-        // Raw range reads bypass the element checks of `Checkpoint::read`. Only booleans and sub-byte types
-        // have invalid byte encodings, and each of their elements occupies a full byte in the checkpoint.
-        let data_type = array.data_type();
-        if data_type == DataType::Boolean || data_type.bit_width() < 8 {
-            let r#type = ArrayType::new_static(data_type, [bytes.len()]);
-            ArrayAddressing::new(r#type)?.validate_storage_bytes(&bytes)?;
-        }
-        writer.write_all(&bytes).map_err(io_error)?;
+        validate_chunk(array.data_type(), &bytes)?;
+        write(start, &bytes)?;
         start = end;
     }
 
-    if padding > 0 {
-        std::io::copy(&mut std::io::repeat(0).take(padding), writer).map_err(io_error)?;
+    Ok(())
+}
+
+/// Checks the encodings of elements read as raw bytes. Only booleans and sub-byte types have invalid byte
+/// encodings, and each of their elements occupies a full byte in the checkpoint.
+#[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
+pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
+    if data_type == DataType::Boolean || data_type.bit_width() < 8 {
+        let r#type = ArrayType::new_static(data_type, [bytes.len()]);
+        ArrayAddressing::new(r#type)?.validate_storage_bytes(bytes)?;
     }
     Ok(())
 }

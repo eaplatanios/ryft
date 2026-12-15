@@ -72,15 +72,27 @@ save(&path, &state, &SaveOptions::default(), &context)?;
 ```
 
 Use the same format, options, and global parameter structure on every process. Complete any pending reductions and
-resolve any manual variation within a slice before saving. One process writes each distinct tile to temporary shared
-storage, including just one copy of replicated values. The primary streams the tiles into a standard safetensors file.
-With `ZarrFormat`, the processes share the work of writing the final Zarr chunks. The checkpoint can be restored with
-a different mesh or on the host.
+resolve any manual variation within a slice before saving. Each distinct tile has one writer, even when several devices
+hold replicas. You can restore the checkpoint with a different mesh or on the host.
 
-Allow temporary storage for one extra copy of the payload. The writers remove it before publication. The same
-`with_chunk_byte_size` limit bounds device readbacks and reads of staged data. A larger shard needs dense row-major
-device storage and a PJRT plugin that supports partial readback. Streaming to an object store can also buffer one
-64 MiB upload part per writer. A single-process save still copies one whole leaf at a time.
+On a shared mount accessed through `LocalFileSystem`, each process writes its ranges directly into the safetensors file
+or Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This requires
+space for just one copy of the payload. Splitting a matrix by columns can require a separate write per row.
+
+Object stores require one writer per object. For Zarr, each process streams its shards directly to the final chunk keys
+when every shard of an array spans whole chunks. The last chunk can include padding. Use
+`ZarrFormat::with_chunk_byte_size` to place chunk boundaries at every shard boundary along the leading dimension.
+For example, a 5 × 2 matrix of `u16` split after three rows has a shard boundary at byte 12. A 12-byte chunk puts each
+shard in its own object. An 8-byte chunk crosses the boundary.
+
+If any chunk crosses a shard boundary, the processes stage just that array and divide its chunks among them. For
+safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
+copy of the staged arrays until the primary removes the temporary tiles before publication.
+
+`XlaLeafHandler::with_chunk_byte_size` bounds device readbacks and reads of staged data independently of the Zarr chunk
+size. A larger shard needs dense row-major device storage and a PJRT plugin that supports partial readback. Streaming
+to an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole leaf
+at a time.
 
 ## Example
 

@@ -14,6 +14,7 @@ from unittest.mock import patch
 import analyze
 import cuda
 import run
+import workers
 import workloads
 
 DIGEST = "a" * 64
@@ -493,6 +494,32 @@ class BenchmarkTest(unittest.TestCase):
                          ["--exact", "kernels::tensor_memory::test_tensor_memory_on_cuda", "--nocapture",
                           "--test-threads=1", "--include-ignored"])
         self.assertEqual(launch.call_args.kwargs["env"]["RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS"], "1")
+
+    def test_worker_control(self):
+        for order in workers.ORDERS:
+            lines = ["tasks,workers,mode,round,generation,policy,elapsed_ns"]
+            policies = workers.POLICIES[::-1] if order.startswith("reverse") else workers.POLICIES
+            for tasks in (17, 77):
+                for mode in ("resident", "fresh"):
+                    for iteration in range(40):
+                        first = iteration % 8
+                        for policy in policies[first:] + policies[:first]:
+                            elapsed = 99 if policy in ("tickets", "continuous") else 100
+                            if policy == "tickets" and mode == "fresh" and order == "forward2":
+                                elapsed = 100
+                            lines.append(f"{tasks},4,{mode},{iteration},{iteration % 2},{policy},{elapsed}")
+            path = self.output / f"workers-{order}.csv"
+            path.write_text("\n".join(lines))
+
+        results = workers.compare(self.output)
+        self.assertTrue(results["17/resident"]["tickets_improved"])
+        self.assertFalse(results["17/fresh"]["tickets_improved"])
+        self.assertTrue(results["77/fresh"]["continuous_improved"])
+
+        for malformed in (lines[:-1], [lines[0], lines[2], lines[1], *lines[3:]]):
+            path.write_text("\n".join(malformed))
+            with self.assertRaises(ValueError):
+                workers.compare(self.output)
 
 
 if __name__ == "__main__":

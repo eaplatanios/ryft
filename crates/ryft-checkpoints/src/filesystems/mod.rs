@@ -4,7 +4,7 @@
 //! [`Path`]s, [`PathBuf`]s, and strings) convert to checkpoint paths on the shared [`LocalFileSystem`]. Functions that
 //! accept `impl Into<CheckpointPath>` can therefore work with local paths and other storage systems.
 //!
-//! Two properties of the file system determine how a checkpoint is written.
+//! Three properties of the file system determine how a checkpoint is written.
 //!
 //!   - **Directories.** Local file systems have real directories. Object stores only have objects whose keys contain
 //!     `/` separators, so a directory exists exactly when an object exists below it, and creating a directory does
@@ -13,6 +13,8 @@
 //!     [`save_checkpointables`](crate::save_checkpointables) finalizes checkpoints by default. Object stores rename by
 //!     copying and deleting every object, so checkpoints there are finalized with a commit file instead (see
 //!     [`Atomicity`](crate::Atomicity)). [`FileSystem::supports_atomic_rename`] selects the default.
+//!   - **Shared writes.** When [`FileSystem::supports_shared_writes`] holds, processes can write disjoint byte ranges
+//!     of a new file independently. Object stores require one writer per object.
 //!
 //! [`FileReader`] reads byte ranges on demand. A [`FileWriter`] accepts successive writes to a single file. The object
 //! store writer buffers up to 64 MiB. It uploads larger files one part at a time and completes the upload when
@@ -46,6 +48,11 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Returns `true` if [`Self::rename`] moves a directory in one atomic step, which makes renaming a temporary
     /// directory a safe way to finalize a checkpoint.
     fn supports_atomic_rename(&self) -> bool;
+
+    /// Returns whether independent writers can fill disjoint ranges of one file with [`Self::shared_writer`].
+    fn supports_shared_writes(&self) -> bool {
+        false
+    }
 
     /// Returns `true` if a file or a directory exists at `path`.
     fn exists(&self, path: &Path) -> Result<bool, CheckpointError>;
@@ -101,6 +108,19 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Returns a writer that streams the contents of a new file at `path`, replacing an existing file. The file is
     /// complete only once [`FileWriter::finish`] returns successfully.
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError>;
+
+    /// Opens or creates a file without truncating it. Each writer has an independent cursor. The callers must
+    /// write disjoint ranges and finish every writer before publishing the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if this file system does not support shared writes or opening the file fails.
+    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+        Err(CheckpointError::Io {
+            path: path.display().to_string(),
+            message: "the file system does not support shared writes".to_string(),
+        })
+    }
 }
 
 /// Writer of one file of a [`FileSystem`], whose contents are complete only once [`Self::finish`] returns successfully.
@@ -110,6 +130,11 @@ pub trait FileWriter: Send + Write {
     /// Completes the file (e.g., flushes buffered bytes or uploads an object).
     fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
 }
+
+/// A [`FileWriter`] that can seek independently of the other writers of the same file.
+pub trait SharedFileWriter: FileWriter + Seek {}
+
+impl<W: FileWriter + Seek> SharedFileWriter for W {}
 
 /// Path of a file or directory together with the [`FileSystem`] that stores it. Cloning a path shares the file system.
 /// Two checkpoint paths are equal when they belong to the same file system instance and have equal paths.
@@ -246,6 +271,12 @@ impl CheckpointPath {
     #[inline]
     pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
         self.filesystem.writer(&self.path)
+    }
+
+    /// Opens a writer for disjoint ranges of this file (refer to [`FileSystem::shared_writer`]).
+    #[inline]
+    pub fn shared_writer(&self) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+        self.filesystem.shared_writer(&self.path)
     }
 }
 

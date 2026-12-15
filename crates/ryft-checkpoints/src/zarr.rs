@@ -47,9 +47,10 @@
 //! to waiting workers and writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. This bounds the data held
 //! by workers and keeps large arrays out of the handoff between threads.
 //!
-//! [`ArrayFormat::write_from_checkpoint`] assigns whole chunks to processes in round-robin order across all arrays.
-//! The primary process writes the metadata. Each process streams its own chunks one at a time, so a Zarr chunk may
-//! exceed the limit on the number of bytes per read.
+//! Distributed writers can fill disjoint ranges of the same chunk on shared file systems. On object stores,
+//! [`ArrayFormat::shard_writer`] requires one process per chunk. When every chunk of an array lies within one
+//! shard, its owner streams it directly. Otherwise the processes stage that array and write its chunks in
+//! round-robin order. In both cases, the primary writes the metadata and a chunk can exceed the transfer limit.
 //!
 //! # Names
 //!
@@ -69,6 +70,8 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, SeekFrom};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -79,11 +82,11 @@ use serde_json::{Value, json};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
 use crate::filesystems::read_buffer;
-use crate::formats::write_array_range;
+use crate::formats::{validate_shard_write, write_chunks};
 use crate::metadata::read_json;
 use crate::{
-    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath,
-    MultiprocessingOptions,
+    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, FileWriter,
+    MultiprocessingOptions, ShardWriter, SharedFileWriter,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -192,7 +195,7 @@ impl ZarrFormat {
             let chunk_shape = self.chunk_shape(&shape, byte_count);
             let chunk_byte_count = array_byte_count(r#type.data_type(), &chunk_shape)
                 .ok_or_else(|| invalid("chunk byte count overflows".to_string()))?;
-            layouts.push(ZarrArrayLayout { data_type, node_name, shape, chunk_shape, chunk_byte_count });
+            layouts.push(ZarrArrayLayout { data_type, node_name, shape, chunk_shape, byte_count, chunk_byte_count });
         }
 
         if primary {
@@ -202,6 +205,24 @@ impl ZarrFormat {
             directory.join(ZARR_METADATA_FILE_NAME).write(&document_bytes(&group))?;
         }
         Ok(layouts)
+    }
+
+    /// Prepares the group and array metadata once, whether the processes write shared ranges or whole chunks.
+    fn prepare_writer(
+        &self,
+        directory: &CheckpointPath,
+        arrays: &[ArrayDescriptor],
+        primary: bool,
+        shared: bool,
+    ) -> Result<ZarrShardWriter, CheckpointError> {
+        let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        let layouts = self.prepare_group(directory, &specifications, primary)?;
+        if primary {
+            for (array, layout) in arrays.iter().zip(&layouts) {
+                layout.write_metadata(directory, array.name())?;
+            }
+        }
+        Ok(ZarrShardWriter { directory: directory.clone(), layouts, shared, current: None })
     }
 }
 
@@ -220,6 +241,16 @@ impl ArrayFormat for ZarrFormat {
 
     fn distributed_write_key(&self) -> String {
         format!("{}:{:?}", self.name(), self.chunk_byte_size)
+    }
+
+    fn shard_writer(
+        &self,
+        directory: &CheckpointPath,
+        arrays: &[ArrayDescriptor],
+        primary: bool,
+    ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
+        let shared = directory.filesystem().supports_shared_writes();
+        Ok(Some(Box::new(self.prepare_writer(directory, arrays, primary, shared)?)))
     }
 
     fn write<'o>(
@@ -299,9 +330,7 @@ impl ArrayFormat for ZarrFormat {
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let primary = multiprocessing.is_primary();
-        let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
-        let layouts = self.prepare_group(directory, &specifications, primary)?;
+        let mut writer = self.prepare_writer(directory, checkpoint.arrays(), multiprocessing.is_primary(), false)?;
 
         // Keep distributing chunks across array boundaries so even arrays stored as one chunk share the work.
         // Without a designated primary each process writes a complete checkpoint to its own directory.
@@ -311,35 +340,10 @@ impl ArrayFormat for ZarrFormat {
             (0, 1)
         };
         let mut owners = (0..process_count).cycle();
-        for (array, layout) in checkpoint.arrays().iter().zip(layouts) {
-            let node = directory.join(&layout.node_name);
-            if primary {
-                node.create_directory()?;
-                node.join(ZARR_METADATA_FILE_NAME).write(&layout.document(array.name()))?;
-            }
-
-            let chunk_bytes = layout.chunk_byte_count;
-            let chunks = array.byte_count().div_ceil(chunk_bytes);
-            for (chunk, owner) in (0..chunks).zip(&mut owners) {
-                if owner != process_index {
-                    continue;
-                }
-
-                let start = chunk * chunk_bytes;
-                let length = chunk_bytes.min(array.byte_count() - start);
-                let mut writer = layout.chunk_path(&node, chunk)?.writer()?;
-                write_array_range(
-                    writer.as_mut(),
-                    checkpoint,
-                    array,
-                    start..start + length,
-                    chunk_bytes - length,
-                    chunk_byte_size,
-                )?;
-                writer.finish()?;
-            }
+        for index in 0..checkpoint.arrays().len() {
+            write_chunks(&mut writer, checkpoint, index, chunk_byte_size, process_index, &mut owners)?;
         }
-        Ok(())
+        Box::new(writer).finish()
     }
 
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError> {
@@ -458,6 +462,117 @@ impl Checkpoint for ZarrCheckpoint {
     }
 }
 
+/// A process writes successive ranges of a tile into the corresponding chunk files. Keep only one file open,
+/// even if the tile spans many chunks. Another process can be writing other columns of the same chunk.
+struct ZarrShardWriter {
+    /// Root of the Zarr group.
+    directory: CheckpointPath,
+
+    /// Layout of each array in specification order.
+    layouts: Vec<ZarrArrayLayout>,
+
+    /// Whether processes can write disjoint ranges of the same file.
+    shared: bool,
+
+    /// Array index, chunk index and open writer for the last chunk touched.
+    current: Option<(usize, u64, ZarrChunkWriter)>,
+}
+
+impl ShardWriter for ZarrShardWriter {
+    fn chunk_byte_count(&self, index: usize) -> Option<NonZeroU64> {
+        if self.shared { None } else { NonZeroU64::new(self.layouts.get(index)?.chunk_byte_count) }
+    }
+
+    fn write_at(&mut self, index: usize, mut offset: u64, mut bytes: &[u8]) -> Result<(), CheckpointError> {
+        validate_shard_write(index, offset, bytes, self.layouts.get(index).map(|layout| layout.byte_count))?;
+        let layout = &self.layouts[index];
+        let size = layout.chunk_byte_count;
+        while !bytes.is_empty() {
+            let chunk = offset / size;
+            if self.current.as_ref().is_none_or(|&(array, part, _)| (array, part) != (index, chunk)) {
+                if let Some((_, _, writer)) = self.current.take() {
+                    writer.finish()?;
+                }
+                let path = layout.chunk_path(&self.directory.join(&layout.node_name), chunk)?;
+                let writer = if self.shared {
+                    ZarrChunkWriter::Shared(path.shared_writer()?)
+                } else {
+                    ZarrChunkWriter::Sequential { writer: path.writer()?, remaining: size }
+                };
+                self.current = Some((index, chunk, writer));
+            }
+
+            let start = offset % size;
+            let count = (size - start).min(bytes.len() as u64);
+            let (part, remaining) = bytes.split_at(count as usize);
+            bytes = remaining;
+            offset += count;
+
+            // Exactly one process owns the final byte. It also supplies the fill value of the partial chunk.
+            let padding = if offset == layout.byte_count { size - start - count } else { 0 };
+            let io_error = |error: std::io::Error| CheckpointError::Io {
+                path: layout.node_name.clone(),
+                message: error.to_string(),
+            };
+            let writer: &mut dyn FileWriter = match &mut self.current.as_mut().unwrap().2 {
+                ZarrChunkWriter::Shared(writer) => {
+                    writer.seek(SeekFrom::Start(start)).map_err(io_error)?;
+                    writer.as_mut()
+                }
+                ZarrChunkWriter::Sequential { writer, remaining } => {
+                    if size - *remaining != start {
+                        return Err(CheckpointError::InvalidArgument {
+                            message: "a sequential Zarr chunk must be written in order".to_string(),
+                        });
+                    }
+                    *remaining -= count + padding;
+                    writer.as_mut()
+                }
+            };
+            writer.write_all(part).map_err(io_error)?;
+            if padding != 0 {
+                std::io::copy(&mut std::io::repeat(0).take(padding), writer).map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
+        if let Some((_, _, writer)) = self.current {
+            writer.finish()?;
+        }
+        Ok(())
+    }
+}
+
+/// A shared chunk can receive writes at arbitrary offsets. An object must be streamed by a single process.
+enum ZarrChunkWriter {
+    /// File shared by processes writing disjoint ranges.
+    Shared(Box<dyn SharedFileWriter>),
+
+    /// Chunk assigned to a single process.
+    Sequential {
+        /// Stream to the final chunk key.
+        writer: Box<dyn FileWriter>,
+
+        /// Bytes still required before publication, including any padding.
+        remaining: u64,
+    },
+}
+
+impl ZarrChunkWriter {
+    /// Refuses to publish a partially written object.
+    fn finish(self) -> Result<(), CheckpointError> {
+        match self {
+            Self::Shared(writer) => writer.finish(),
+            Self::Sequential { writer, remaining: 0 } => writer.finish(),
+            Self::Sequential { remaining, .. } => Err(CheckpointError::InvalidArgument {
+                message: format!("sequential Zarr chunk is missing {remaining} bytes"),
+            }),
+        }
+    }
+}
+
 /// Layout of one array in a Zarr group that [`ZarrFormat`] writes.
 struct ZarrArrayLayout {
     /// Zarr data type of the array.
@@ -472,11 +587,21 @@ struct ZarrArrayLayout {
     /// Shape of every chunk of the array.
     chunk_shape: Vec<usize>,
 
+    /// Logical size of the array, excluding padding.
+    byte_count: u64,
+
     /// Size of a chunk including any padding in the last chunk.
     chunk_byte_count: u64,
 }
 
 impl ZarrArrayLayout {
+    /// Creates the node of this array and writes its metadata.
+    fn write_metadata(&self, directory: &CheckpointPath, name: &str) -> Result<(), CheckpointError> {
+        let node = directory.join(&self.node_name);
+        node.create_directory()?;
+        node.join(ZARR_METADATA_FILE_NAME).write(&self.document(name))
+    }
+
     /// Returns the metadata document of this array.
     fn document(&self, name: &str) -> Vec<u8> {
         let mut attributes = json!({"ryft": {"name": name}});
@@ -889,6 +1014,60 @@ mod tests {
         assert_eq!(ZarrFormat::new().with_write_concurrency(4).write_concurrency(), 4);
         assert_eq!(ZarrFormat::new().with_write_concurrency(0).write_concurrency(), 1);
         assert_eq!(ZarrFormat::new().name(), "zarr");
+    }
+
+    #[test]
+    fn test_zarr_format_shard_writer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [3, 2], 0..6)];
+
+        // A write crosses a chunk boundary. The peer fills the remaining columns in reverse order, reopening
+        // the first chunk without truncating it. Only the writer of the final element supplies padding.
+        let mut first = format.shard_writer(&directory, &arrays, true).unwrap().unwrap();
+        let mut second = format.shard_writer(&directory, &arrays, false).unwrap().unwrap();
+        assert_eq!(first.write_at(0, 2, &[3, 4, 5]), Ok(()));
+        assert_eq!(first.finish(), Ok(()));
+        assert_eq!(second.write_at(0, 5, &[6]), Ok(()));
+        assert_eq!(second.write_at(0, 0, &[1, 2]), Ok(()));
+        assert_eq!(
+            second.write_at(1, 0, &[1]),
+            Err(CheckpointError::InvalidArgument { message: "array index 1 is out of bounds".to_string() }),
+        );
+        assert_eq!(second.finish(), Ok(()));
+
+        let expected = directory.join("expected");
+        let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
+        write(format, &expected, &[("rows", rows)]).unwrap();
+        for file in ["zarr.json", "rows/zarr.json", "rows/c/0/0", "rows/c/1/0"] {
+            assert_eq!(directory.join(file).read().unwrap(), expected.join(file).read().unwrap());
+        }
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_zarr_format_shard_writer_sequential() {
+        let directory = test_object_store_root();
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+        let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
+        let mut writer = format.shard_writer(&directory, &arrays, true).unwrap().unwrap();
+        assert_eq!(writer.chunk_byte_count(0), NonZeroU64::new(4));
+
+        // Crossing a chunk boundary publishes the first object. A repeated byte cannot complete the second.
+        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5]), Ok(()));
+        assert_eq!(directory.join("rows/c/0").read(), Ok(vec![1, 2, 3, 4]));
+        assert_eq!(
+            writer.write_at(0, 4, &[5]),
+            Err(CheckpointError::InvalidArgument {
+                message: "a sequential Zarr chunk must be written in order".to_string(),
+            }),
+        );
+        assert_eq!(
+            writer.finish(),
+            Err(CheckpointError::InvalidArgument { message: "sequential Zarr chunk is missing 3 bytes".to_string() }),
+        );
+        assert_eq!(directory.join("rows/c/1").exists(), Ok(false));
     }
 
     #[test]

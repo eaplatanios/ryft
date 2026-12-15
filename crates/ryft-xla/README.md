@@ -339,7 +339,7 @@ Use `KernelSelectionOptions::with_expected` for an independent check of the refe
 state bit for bit and compares other results using the contract's numerical policy. It rejects custom policies
 before measurement. Passing this finite check is evidence for the supplied cases only.
 
-Pass `KernelRegion::outline("automatic", binding)` as an alternative to look for a kernel in the staged reference. This
+Pass `KernelRegion::discover("automatic", binding)` as an alternative to look for a kernel in the staged reference. This
 uses one candidate slot. The search recognizes a whole `BF16` matrix product with `F32` accumulation or a query and key
 product followed by a scalar `F32` scale. Both forms require default dot precision, complete tiles, exact comparison and
 unplaced dense arrays. A transposed key matrix and a contraction over the last axes have the same interpretation. An

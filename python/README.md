@@ -111,14 +111,18 @@ semantics, so matching wrong results cannot pass. The references assemble partic
 reverse-mode references compute the transpose of the host linear map on basis vectors, rather than copying either
 backend's derivative rule.
 
-| Coverage | Executed cases |
-| --- | --- |
-| Participants | 1, 2, 4, and 8 CPU devices; one-dimensional and 2-by-2 meshes |
-| Group ordering | Noncontiguous groups, reversed participant order, and both mesh axes |
-| Shape-changing collectives | Tiled/untiled all-gather, sum-scatter, and all-to-all; distinct split/concatenation axes |
-| Other operations | Sum, mean, min, max, and product reductions; partial/cyclic permutations; shuffle; swap axes; axis index; replicated input variation |
-| Transforms | Actual batching, JVP, and VJP execution for supported linear collectives, including grouped VJPs |
-| Derivative checks | Participant-dependent tangent/cotangent seeds, exact host transpose references, and the adjoint inner-product identity |
+| Coverage          | Executed cases                                                                            |
+|-------------------|-------------------------------------------------------------------------------------------|
+| Participants      | 1, 2, 4, and 8 CPU devices on one-dimensional and 2-by-2 meshes                           |
+| Group ordering    | Noncontiguous groups, reversed participant order, and both mesh axes                      |
+| Shape changes     | Tiled and untiled all-gather, sum-scatter, and all-to-all                                 |
+| Axis selection    | Distinct split and concatenation axes                                                     |
+| Reductions        | Sum, mean, min, max, and product                                                          |
+| Permutations      | Partial and cyclic permutations, shuffle, and swap axes                                   |
+| Other operations  | Axis index and replicated input variation                                                 |
+| Transforms        | Batching, JVP, and VJP execution for supported linear collectives, including grouped VJPs |
+| Derivative seeds  | Participant-dependent tangent and cotangent seeds                                         |
+| Derivative checks | Exact host transpose references and the adjoint inner-product identity                    |
 
 Actual output shapes are checked before participant-local values are flattened. Primal cases with a common direct
 lowering also compare ordered collective groups and axis attributes in StableHLO. Product reduction uses a gather plus
@@ -179,11 +183,11 @@ regression coverage. These single-GPU tests execute the accelerator backend and 
 the separate distributed suite below exercises cross-process routing and NCCL communication on the same GPU.
 
 The `cuda-distributed-collectives` suite launches two independent PJRT processes sharing CUDA device 0. It uses
-[NCCL's experimental multiple-ranks-per-GPU support](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-multi-rank-gpu-enable),
-available since NCCL 2.30, and CUDA MPS for concurrent progress. The loaded NCCL library must support that option;
-an older system library can take precedence over the version installed with JAX. Include the compatible NCCL directory
-in `LD_LIBRARY_PATH` alongside the CUDA libraries needed by Ryft. The verified Spark configuration used NCCL 2.32.3
-from `site-packages/nvidia/nccl/lib`, plus compatible NVRTC and NVJitLink libraries from `nvidia/cu13/lib`.
+[NCCL's experimental multiple-ranks-per-GPU support][nccl-multi-rank], available since NCCL 2.30, and CUDA MPS for
+concurrent progress. The loaded NCCL library must support that option; an older system library can take precedence over
+the version installed with JAX. Include the compatible NCCL directory in `LD_LIBRARY_PATH` alongside the CUDA libraries
+needed by Ryft. The verified Spark configuration used NCCL 2.32.3 from `site-packages/nvidia/nccl/lib`, plus compatible
+NVRTC and NVJitLink libraries from `nvidia/cu13/lib`.
 
 After the CUDA build above, run from `python/`:
 
@@ -203,16 +207,19 @@ including descendants. The optional log directory retains each rank's stdout, st
 Seven cases check sum all-reduce, tiled all-gather, shape-changing all-to-all, and four ragged exchanges: asymmetric
 `i32` routing, trailing rows with `u64` metadata, zero transfers, and repeated source reads. Inputs differ by rank;
 ragged metadata remain runtime arguments and seeded output holes are checked. Both frameworks must agree with an
-independent host reference after execution and host transfer complete. Actual local output shapes and element types
-are validated, and semantic StableHLO contracts are checked. These cases share
-[`distributed_collective_cases.json`](../crates/ryft-experiments/src/bin/differential_testing/distributed_collective_cases.json).
-Use `--suite cuda-distributed-collectives --list` or repeated `--case` options to inspect or narrow the suite. It is
-excluded from default execution and runs separately from CPU and single-process CUDA cases.
+independent host reference after execution and host transfer complete. Actual local output shapes and element types are
+validated, and semantic StableHLO contracts are checked. These cases share
+[`distributed_collective_cases.json`][distributed-cases]. Use `--suite cuda-distributed-collectives --list` or repeated
+`--case` options to inspect or narrow the suite. It is excluded from default execution and runs separately from CPU and
+single-process CUDA cases.
 
 All seven cases passed on the DGX Spark's GB10 with driver 580.173.02 and NCCL 2.32.3 on 2026-10-06, including a full
 run with automatic MPS startup and cleanup. Native logs showed two communicator ranks on the same physical GPU,
 P2P/CUMEM transport, and `kRaggedAllToAll` GPU thunks. This covers real cross-process communication and routing;
 separate GPUs/nodes are still needed to validate physical interconnects, remote failures, and bandwidth.
+
+[distributed-cases]: ../crates/ryft-experiments/src/bin/differential_testing/distributed_collective_cases.json
+[nccl-multi-rank]: https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-multi-rank-gpu-enable
 
 Run the orchestration and independent-reference regressions without CUDA with:
 

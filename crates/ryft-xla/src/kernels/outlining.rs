@@ -2,7 +2,7 @@
 //! transformation rules of the ordinary operations in force until selection and leaves no users outside the region.
 
 use ryft_core::{ArrayOperation, DataType, DotDimensionNumbers, DotOperation, FlatProgram, Memory, Typed};
-use ryft_kernels::{KernelContract, KernelNumerics, KernelOutline};
+use ryft_kernels::{KernelContract, KernelNumerics, KernelPattern};
 
 use crate::{CompilationOptions, Operation, Session, Type};
 
@@ -34,7 +34,7 @@ pub(super) fn validate_options(options: &CompilationOptions) -> Result<(), &'sta
 pub(super) fn recognize(
     program: &FlatProgram<Session>,
     contract: &KernelContract,
-) -> Result<KernelOutline, &'static str> {
+) -> Result<KernelPattern, &'static str> {
     if !program.effects().is_pure()
         || program.instructions().iter().any(|instruction| !instruction.regions().is_empty())
     {
@@ -72,10 +72,10 @@ pub(super) fn recognize(
     // commuting of operands or movement of the scale across the accumulation is permitted.
     let (pattern, dot, operands, dimensions, multiply) = match (program.input_ids(), program.instructions()) {
         ([left, right], [dot]) => {
-            (KernelOutline::MatrixProduct, dot, [*left, *right], DotDimensionNumbers::matmul(), None)
+            (KernelPattern::MatrixProduct, dot, [*left, *right], DotDimensionNumbers::matmul(), None)
         }
         ([queries, keys, scale], [dot, multiply]) => (
-            KernelOutline::ScaledScores,
+            KernelPattern::ScaledScores,
             dot,
             [*queries, *keys],
             DotDimensionNumbers::new(vec![1], vec![1], vec![], vec![]),
@@ -90,7 +90,7 @@ pub(super) fn recognize(
                 return Err("expected the two axes of the keys to be swapped");
             }
             (
-                KernelOutline::ScaledScores,
+                KernelPattern::ScaledScores,
                 dot,
                 [*queries, *transposed],
                 DotDimensionNumbers::matmul(),
@@ -141,7 +141,7 @@ mod tests {
         DotInputPrecision, EffectClass, FlatProgram, Layout, Mul, Placeholder, ProgramBuilder, ProgramError,
         ReferenceFreeze, ReferenceNew, TiledLayout, Tolerance, Transpose, TypedProgram, ValueProjection,
     };
-    use ryft_kernels::{KernelContract, KernelEnvironment, KernelNumerics, KernelOutline};
+    use ryft_kernels::{KernelContract, KernelEnvironment, KernelNumerics, KernelPattern};
 
     use crate::tests::device_mesh_2x2;
     use crate::{ArrayTracer, CompilationOptions, FeedbackDirectedProfile, Session, Type, trace_with_context};
@@ -201,7 +201,7 @@ mod tests {
         let left = ArrayType::new_static(DataType::BF16, [128, 32]);
         let right = ArrayType::new_static(DataType::BF16, [32, 64]);
         let matrix = stage([left.clone(), right], product);
-        assert_eq!(recognize(&matrix, &contract(&matrix)), Ok(KernelOutline::MatrixProduct));
+        assert_eq!(recognize(&matrix, &contract(&matrix)), Ok(KernelPattern::MatrixProduct));
 
         let keys = ArrayType::new_static(DataType::BF16, [64, 32]);
         let inputs = [left, keys, ArrayType::scalar(DataType::F32)];
@@ -209,8 +209,8 @@ mod tests {
         let transposed =
             stage(inputs, |[queries, keys, scale]| product([queries, keys.transpose([1, 0])?])?.mul(&scale));
         let contract = contract(&direct);
-        assert_eq!(recognize(&direct, &contract), Ok(KernelOutline::ScaledScores));
-        assert_eq!(recognize(&transposed, &contract), Ok(KernelOutline::ScaledScores));
+        assert_eq!(recognize(&direct, &contract), Ok(KernelPattern::ScaledScores));
+        assert_eq!(recognize(&transposed, &contract), Ok(KernelPattern::ScaledScores));
     }
 
     #[test]
@@ -365,7 +365,7 @@ mod tests {
         // Discharge eliminates the local allocation without changing the public boundary. Differentiating the result
         // retains the original product but adds tangent computations that a single product cannot replace.
         let pure = local.discharge_references(0).unwrap().into_program_without_external_references().unwrap();
-        assert_eq!(recognize(&pure, &exact), Ok(KernelOutline::MatrixProduct));
+        assert_eq!(recognize(&pure, &exact), Ok(KernelPattern::MatrixProduct));
         let differentiated = pure.jvp().unwrap().into_simplified().unwrap();
         assert_eq!(recognize(&differentiated, &contract(&differentiated)), Err("kernel outlining requires one result"));
     }
