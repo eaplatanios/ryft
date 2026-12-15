@@ -19,11 +19,16 @@
 //! succeeds and emits bytecode with the recorded digest. An artifact therefore stays eligible only while the current
 //! lowering would produce it.
 //!
-//! Ahead-of-time loading and tuning lookup compare compiler configuration keys without lowering the kernel again.
-//! The key includes the lowering digest, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm`
-//! files, the target, and the code generation options. It excludes host paths. A reviewed change that preserves
-//! compiler behavior can retain the previous lowering digest for that exact revision of the sources. Every other
-//! revision uses its own [`lowering_sha256`].
+//! XLA ahead-of-time bundles include the portable kernel definition and verify it on deserialization. Loading the
+//! stored executable checks the compiler binding and execution environment without emitting Tile IR again. Both
+//! binding validation and tuning lookup use the compiler configuration key, which includes the lowering digest,
+//! the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code generation
+//! options. It excludes host paths.
+//!
+//! A reviewed change that preserves compiler behavior can retain the previous lowering digest for that exact
+//! revision of the sources. Restoring a compatible configuration with [`Compiler::from_configuration`] preserves its
+//! recorded digest so the original binding and tuning request can reproduce their keys. Every unreviewed revision
+//! uses its own [`lowering_sha256`].
 //!
 //! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma).
@@ -47,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::kernels::CUTILE_LOWERING_COMPATIBILITY;
+use crate::kernels::{CUTILE_BLOCK_ELEMENTS, REVIEWED_CUTILE_LOWERING_SHA256};
 use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelParameterBinding,
@@ -425,9 +430,10 @@ impl CompiledKernel {
     /// The caller supplies the verified body whose ABI and exact semantic identity must agree with the manifest.
     /// Restoration lowers that body again with the [`Target`], code generation [`Options`], and [`KernelSchedule`]
     /// recorded in the manifest, so it applies the current admission policy and requires the emitted bytecode to match
-    /// the recorded digest. It does not apply [`Options::maximum_instructions`], which bounds compiler work and is
-    /// excluded from compiler identity. These checks establish structural integrity while the caller remains
-    /// responsible for the provenance of native executable code.
+    /// the recorded digest. Restoration uses the absolute [instruction budget](Options::with_maximum_instructions)
+    /// of `1_000_000` because the producer's per-invocation limit is excluded from compiler identity. These checks
+    /// establish structural integrity while the caller remains responsible for the provenance of native executable
+    /// code.
     ///
     /// # Errors
     ///
@@ -439,7 +445,7 @@ impl CompiledKernel {
         manifest: &[u8],
         cubin: Vec<u8>,
     ) -> Result<Self, Error> {
-        Self::validate_size(manifest, &cubin)?;
+        Self::validate_size(manifest.len(), cubin.len())?;
         let parsed: Manifest = serde_json::from_slice(manifest)?;
         let configuration: Configuration = serde_json::from_slice(&parsed.configuration_key)?;
         let expected_configuration_key = serde_json::to_vec(&configuration)?;
@@ -489,7 +495,7 @@ impl CompiledKernel {
         semantic_key: String,
     ) -> Result<Self, Error> {
         let encoded = serde_json::to_vec(&manifest)?;
-        Self::validate_size(&encoded, &cubin)?;
+        Self::validate_size(encoded.len(), cubin.len())?;
         Self::new(kernel, manifest, encoded, cubin, semantic_key)
     }
 
@@ -587,8 +593,8 @@ impl CompiledKernel {
     }
 
     /// Enforces the same size bounds before decoding a persisted manifest and before publishing a fresh artifact.
-    fn validate_size(manifest: &[u8], cubin: &[u8]) -> Result<(), Error> {
-        if manifest.len() > MAXIMUM_MANIFEST_BYTES || cubin.len() > MAXIMUM_ARTIFACT_BYTES {
+    fn validate_size(manifest_bytes: usize, cubin_bytes: usize) -> Result<(), Error> {
+        if manifest_bytes > MAXIMUM_MANIFEST_BYTES || cubin_bytes > MAXIMUM_ARTIFACT_BYTES {
             return Err(Error::Artifact { message: "manifest or cubin exceeds the artifact size limit".into() });
         }
         Ok(())
@@ -609,6 +615,12 @@ const MAXIMUM_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 
 /// Absolute ceiling on a produced or restored cubin.
 const MAXIMUM_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Configuration digest from before the feature merge (`58b1b8668`), retained for new compilations.
+const PRE_MERGE_LOWERING_SHA256: &str = "231aa1243c34a2bb9b4800a564436f269912a82c454c0c2d08b971d2ed6ed9fa";
+
+/// Digest written between the feature merge and restoration of the pre-merge key. Only existing records use it.
+const INTERMEDIATE_LOWERING_SHA256: &str = "7eefed274001513895f9cbb5d1ffa953a405bce1207f1ae7b387ce9cdec34318";
 
 /// Serialized architecture record shared across compiler configuration keys.
 #[derive(Serialize, Deserialize)]
@@ -663,7 +675,7 @@ struct Configuration {
     /// Lowering and contract schema.
     schema: u32,
 
-    /// Lowering digest shared by compatible compiler revisions.
+    /// Lowering digest selected by the producer and preserved on restoration.
     lowering_sha256: String,
 
     /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
@@ -727,7 +739,7 @@ impl Configuration {
                 ),
             });
         }
-        if self.lowering_sha256 != compatible_lowering_sha256(&lowering_sha256()) {
+        if !matches_lowering_sha256(&lowering_sha256(), &self.lowering_sha256) {
             return Err(Error::Invalid {
                 message: "recorded compiler configuration belongs to a different cuTile lowering".into(),
             });
@@ -744,15 +756,14 @@ impl Configuration {
         Ok(())
     }
 
-    /// Reconstructs the code generation [`Options`] recorded in this configuration with an unbounded instruction
-    /// budget for manifest restoration.
+    /// Reconstructs the recorded code generation [`Options`] with the largest instruction budget a producer can use.
     fn lowering_options(&self) -> Options {
         Options {
             optimization_level: self.optimization_level,
             line_info: self.line_info,
             worker_warps: self.worker_warps,
             occupancy: self.occupancy,
-            maximum_instructions: usize::MAX,
+            maximum_instructions: MAXIMUM_INSTRUCTIONS,
             ..Options::new()
         }
     }
@@ -921,7 +932,7 @@ struct Manifest {
     source_sha256: String,
 }
 
-/// Hashes the two fixed-width hexadecimal source digests in compiler and analysis order.
+/// Hashes the compiler and analysis digests and the block geometry shared with the runtime.
 fn lowering_sha256_with_analysis(analysis: &str) -> String {
     let local = sources_sha256!(
         include_str!("mod.rs"),
@@ -932,13 +943,39 @@ fn lowering_sha256_with_analysis(analysis: &str) -> String {
         include_str!("compiler.rs"),
         "cutile-ir=0.5.1;schema=1",
     );
-    hex::encode(Sha256::new().chain_update(local).chain_update(analysis).finalize())
+    hex::encode(
+        Sha256::new()
+            .chain_update(local)
+            .chain_update(analysis)
+            .chain_update((CUTILE_BLOCK_ELEMENTS as u64).to_le_bytes())
+            .finalize(),
+    )
 }
 
-/// Selects the configuration digest from the current sources. Recorded digests must match the result exactly.
+/// Selects the configuration digest for new compilations and cache lookups.
 fn compatible_lowering_sha256(source: &str) -> &str {
-    let (reviewed, compatible) = CUTILE_LOWERING_COMPATIBILITY;
-    if source == reviewed { compatible } else { source }
+    if source == REVIEWED_CUTILE_LOWERING_SHA256 { PRE_MERGE_LOWERING_SHA256 } else { source }
+}
+
+/// Checks the producer's digest without rewriting the key used for ahead-of-time loading and tuning lookup.
+fn matches_lowering_sha256(source: &str, recorded: &str) -> bool {
+    recorded == compatible_lowering_sha256(source)
+        || (source == REVIEWED_CUTILE_LOWERING_SHA256 && recorded == INTERMEDIATE_LOWERING_SHA256)
+}
+
+/// Reconstructs the intermediate build's tuning key only for a canonical pre-merge configuration of the reviewed
+/// compiler. All other fields, including the toolchain and schedule bounds, must survive the round trip exactly.
+#[cfg(feature = "xla")]
+pub(crate) fn intermediate_tuning_key(key: &[u8]) -> Option<Vec<u8>> {
+    let mut configuration: Configuration = serde_json::from_slice(key).ok()?;
+    if configuration.lowering_sha256 != PRE_MERGE_LOWERING_SHA256
+        || lowering_sha256() != REVIEWED_CUTILE_LOWERING_SHA256
+        || serde_json::to_vec(&configuration).ok()? != key
+    {
+        return None;
+    }
+    configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
+    serde_json::to_vec(&configuration).ok()
 }
 
 /// Checks whether all sharding placement is local to the manually partitioned program.
@@ -1296,7 +1333,8 @@ pub(crate) mod tests {
             expected.update(production.as_bytes());
         }
         let local = hex::encode(expected.finalize());
-        let combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat();
+        let mut combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat().into_bytes();
+        combined.extend(1024u64.to_le_bytes());
         assert_eq!(lowering_sha256(), hex::encode(Sha256::digest(combined)));
         assert_ne!(lowering_sha256(), lowering_sha256_with_analysis(&"0".repeat(64)));
     }
@@ -1450,6 +1488,8 @@ pub(crate) mod tests {
     #[test]
     fn test_options_with_maximum_diagnostic_bytes() {
         assert_eq!(Options::default().with_maximum_diagnostic_bytes(32).unwrap().maximum_diagnostic_bytes(), 32);
+        let maximum = Options::default().with_maximum_diagnostic_bytes(MAXIMUM_DIAGNOSTIC_BYTES).unwrap();
+        assert_eq!(maximum.maximum_diagnostic_bytes(), MAXIMUM_DIAGNOSTIC_BYTES);
         for invalid in [0, MAXIMUM_DIAGNOSTIC_BYTES + 1] {
             assert!(matches!(
                 Options::default().with_maximum_diagnostic_bytes(invalid),
@@ -1461,6 +1501,8 @@ pub(crate) mod tests {
     #[test]
     fn test_options_with_maximum_artifact_bytes() {
         assert_eq!(Options::default().with_maximum_artifact_bytes(32).unwrap().maximum_artifact_bytes(), 32);
+        let maximum = Options::default().with_maximum_artifact_bytes(MAXIMUM_ARTIFACT_BYTES).unwrap();
+        assert_eq!(maximum.maximum_artifact_bytes(), MAXIMUM_ARTIFACT_BYTES);
         for invalid in [0, MAXIMUM_ARTIFACT_BYTES + 1] {
             assert!(matches!(
                 Options::default().with_maximum_artifact_bytes(invalid),
@@ -1667,21 +1709,29 @@ pub(crate) mod tests {
                 if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
         ));
 
-        // Oversized manifests and cubins are rejected before deserialization.
-        assert!(matches!(
-            CompiledKernel::from_manifest(&kernel, &vec![b' '; MAXIMUM_MANIFEST_BYTES + 1], Vec::new()),
-            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
-        ));
-        assert!(matches!(
-            CompiledKernel::from_manifest(&kernel, &valid_manifest, vec![0; MAXIMUM_ARTIFACT_BYTES + 1]),
-            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
-        ));
-
         let different = definition(true);
         let different = different.verify().unwrap();
         assert!(matches!(
             CompiledKernel::from_manifest(&different, &valid_manifest, bytes),
             Err(Error::Artifact { message }) if message == "manifest does not match the canonical kernel identity",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_manifest_size_limit() {
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let bytes = cubin();
+        let mut encoded = serde_json::to_vec(&manifest(&kernel, &bytes)).unwrap();
+        encoded.resize(MAXIMUM_MANIFEST_BYTES, b' ');
+        let restored = CompiledKernel::from_manifest(&kernel, &encoded, bytes).unwrap();
+        assert_eq!(restored.manifest(), encoded);
+
+        // Reject an oversized manifest even before decoding its invalid JSON.
+        encoded.push(b'!');
+        assert!(matches!(
+            CompiledKernel::from_manifest(&kernel, &encoded, Vec::new()),
+            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
         ));
     }
 
@@ -1736,9 +1786,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_compiled_kernel_from_manifest_rejects_historical_configuration() {
-        // Configurations recorded without `lowering_sha256` are malformed, and configurations from another lowering
-        // digest fail artifact validation.
+    fn test_compiled_kernel_from_manifest_rejects_missing_or_incompatible_lowering_digest() {
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
         let bytes = cubin();
@@ -1824,6 +1872,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiled_kernel_validate_size() {
+        // Exercise the shared publication and restoration check without allocating a 64 MiB cubin.
+        CompiledKernel::validate_size(MAXIMUM_MANIFEST_BYTES, MAXIMUM_ARTIFACT_BYTES).unwrap();
+        assert!(matches!(
+            CompiledKernel::validate_size(MAXIMUM_MANIFEST_BYTES, MAXIMUM_ARTIFACT_BYTES + 1),
+            Err(Error::Artifact { message }) if message == "manifest or cubin exceeds the artifact size limit",
+        ));
+    }
+
+    #[test]
     fn test_configuration_matches() {
         let target = Target::new(12, 1).unwrap();
         let options = Options::default()
@@ -1859,9 +1917,9 @@ pub(crate) mod tests {
                 if message == "unsupported compiler configuration schema `99` (expected `1`)",
         ));
 
-        // Only the compiler's own source digest is mapped. The recorded digest must already match the key.
-        let (reviewed, _) = CUTILE_LOWERING_COMPATIBILITY;
-        let wrong_digest = Configuration { lowering_sha256: reviewed.to_owned(), ..valid.clone() };
+        // The reviewed source digest itself was never a producer key.
+        let wrong_digest =
+            Configuration { lowering_sha256: REVIEWED_CUTILE_LOWERING_SHA256.to_owned(), ..valid.clone() };
         assert!(matches!(
             wrong_digest.validate(),
             Err(Error::Invalid { message })
@@ -1888,6 +1946,14 @@ pub(crate) mod tests {
                 Err(Error::Invalid { message }) if message == "invalid recorded compiler options",
             ));
         }
+    }
+
+    #[test]
+    fn test_configuration_lowering_options() {
+        let options = Options::default().with_maximum_instructions(1).unwrap().with_line_info(true);
+        let configuration =
+            Configuration::new(test_toolchain(), Target::new(12, 1).unwrap(), &options, &KernelSchedule::default());
+        assert_eq!(configuration.lowering_options(), options.with_maximum_instructions(MAXIMUM_INSTRUCTIONS).unwrap());
     }
 
     #[test]
@@ -1969,11 +2035,42 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compatible_lowering_sha256() {
-        let (reviewed, compatible) = CUTILE_LOWERING_COMPATIBILITY;
-        assert_eq!(compatible_lowering_sha256(reviewed), compatible);
+        assert_eq!(compatible_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256), PRE_MERGE_LOWERING_SHA256);
 
         let changed = lowering_sha256_with_analysis(&"0".repeat(64));
         assert_eq!(compatible_lowering_sha256(&changed), changed);
+    }
+
+    #[test]
+    fn test_matches_lowering_sha256() {
+        assert!(matches_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256, PRE_MERGE_LOWERING_SHA256));
+        assert!(matches_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256, INTERMEDIATE_LOWERING_SHA256));
+
+        let changed = lowering_sha256_with_analysis(&"0".repeat(64));
+        assert!(matches_lowering_sha256(&changed, &changed));
+        assert!(!matches_lowering_sha256(&changed, PRE_MERGE_LOWERING_SHA256));
+        assert!(!matches_lowering_sha256(&changed, INTERMEDIATE_LOWERING_SHA256));
+    }
+
+    #[cfg(feature = "xla")]
+    #[test]
+    fn test_intermediate_tuning_key() {
+        let mut configuration = Configuration::new(
+            test_toolchain(),
+            Target::new(12, 1).unwrap(),
+            &Options::default().with_optimization_level(2).unwrap().with_line_info(true),
+            &KernelSchedule::default().with_maximum_scratch_bytes(4096),
+        );
+        let key = serde_json::to_vec(&configuration).unwrap();
+        configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
+        let historical = serde_json::to_vec(&configuration).unwrap();
+        assert_eq!(
+            intermediate_tuning_key(&key),
+            (lowering_sha256() == REVIEWED_CUTILE_LOWERING_SHA256).then_some(historical.clone()),
+        );
+        assert_eq!(intermediate_tuning_key(&historical), None);
+        assert_eq!(intermediate_tuning_key(&[key.as_slice(), b" "].concat()), None);
+        assert_eq!(intermediate_tuning_key(b"invalid"), None);
     }
 
     #[test]

@@ -11,7 +11,14 @@ from pathlib import Path
 from statistics import mean, median, stdev
 
 
-CASES = ("disjoint", "exact", "quarter", "shifted", "reverse")
+# Preserve the report order. Values give the case order in unshuffled Rust schedules.
+CASES = {"disjoint": 0, "exact": 1, "quarter": 4, "shifted": 2, "reverse": 3}
+PHASES = {
+    "sync": ("first", "sync"),
+    "fixed": ("first", "replay", "mixed", "held"),
+    "rotating": ("mixed",),
+    "crossover": ("mixed", "replay"),
+}
 METRICS = ("host", "event", "total")
 BURSTS = (1, 4, 16, 64)
 
@@ -52,11 +59,19 @@ def validate_generation(rows, workload, run, generation, pair, offset):
     crossover = workload == "crossover"
     groups = defaultdict(dict)
     order = defaultdict(list)
+    previous = ()
     for row in rows:
+        assert row["workload"] == workload and int(row["run"]) == run
         assert row["pair"] == pair and int(row["offset"]) == offset
         key = row["phase"], row["case"], row["mode"], int(row["burst"])
-        phase, _, mode, _ = key
+        phase, case, mode, burst = key
         slot, host, batch = (int(row[name]) for name in ("slot", "host_slot", "round"))
+        # Shuffled rounds can permute their cells. All other phases exhaust each slot's rounds in order.
+        shuffled = phase == "mixed" or crossover
+        index = PHASES[workload].index(phase)
+        position = (index, batch) if shuffled else (index, CASES[case], burst, slot, batch)
+        assert position >= previous
+        previous = position
         swap = (batch // 2 + batch // 4 + generation + run) % 2 if crossover and mode == "replay" else 0
         assert slot in (0, 1) and host == slot ^ swap
         versions = "AB" if generation >= 8 and mode == "direct" else pair
@@ -65,7 +80,7 @@ def validate_generation(rows, workload, run, generation, pair, offset):
         assert all(math.isfinite(value) and value > 0 for value in times)
         assert (slot, batch) not in groups[key]
         groups[key][slot, batch] = host, times
-        if phase == "mixed" or crossover:
+        if shuffled:
             order[phase, batch].append((key, slot ^ (batch % 2)))
 
     # Undo the slot reversal. Each quartet in the crossover must also repeat the same pair of shuffles.
@@ -114,7 +129,7 @@ def validate_run(directory, workload, run, cubins):
     cubins.add(image[1])
     assert re.fullmatch(f"workload={workload} run={run} " + r"pool_threshold=\d+ pointer=[1-9]\d*", next(log))
     buffers = 8 if workload in ("rotating", "crossover") else 1
-    checks = {"sync": 10, "fixed": 20, "rotating": 20, "crossover": 30}[workload]
+    checks = {"sync": 10, "fixed": 22, "rotating": 20, "crossover": 30}[workload]
     pairs = ("AB", "BA", "BA", "AB", "BA", "AB", "AB", "BA", "AA", "BB")
     with name.with_suffix(".csv").open() as file:
         generations = groupby(csv.DictReader(file), key=lambda row: int(row["generation"]))

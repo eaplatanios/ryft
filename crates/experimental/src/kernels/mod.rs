@@ -2051,7 +2051,7 @@ mod cutile {
         AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, CompareOperation, ComparisonDirection,
         CompilationCacheDomain, CompilationTracer, ConstantOperation, ConvertElementTypeOperation, Device, DeviceMesh,
         DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DotOperation,
-        LogicalMesh, LogisticOperation, MaxOperation, MeshAxis, MeshAxisType, MinOperation, PowOperation,
+        LogicalMesh, LogisticOperation, MaxOperation, MeshAxis, MeshAxisType, MinOperation, NotOperation, PowOperation,
         ReduceOperation, ReductionKind, ShardMapOptions, Sharding, ShardingDimension,
         StagedFunction as CoreStagedFunction, Typed, bf16, f8e4m3fn, f8e5m2, f16, shard_map,
     };
@@ -2217,7 +2217,7 @@ mod cutile {
             Comparison::ExactBits.check(case.name, &original.copy_to_host_bytes()?, input);
         }
         eprintln!(
-            "cuTile {}: cubin={}; manifest={}; executable={}; compiler cancelled before reload",
+            "cuTile {}: cubin={}; manifest={}; executable={}; compiler canceled before reload",
             case.name,
             hex::encode(Sha256::digest(output.artifact().bytes())),
             hex::encode(Sha256::digest(output.manifest())),
@@ -2719,6 +2719,16 @@ mod cutile {
             vec![identity.clone()],
             identity,
         ));
+
+        // Each row ends with one live column in its third block. Distinct values expose skipped or repeated columns.
+        let elements = 0i64..2 * 2049;
+        cases.push(operation_case(
+            "padded_complement_i64",
+            ArrayOperation::Not(NotOperation::new()),
+            vec![Array::matrix(2, 2049, elements.clone().collect()).unwrap()],
+            Array::matrix(2, 2049, elements.map(|value| !value).collect()).unwrap(),
+        ));
+
         let left = Array::from_elements(ArrayType::new_static(DataType::F32, [32, 64]), &[1f32; 32 * 64]).unwrap();
         let right = Array::from_elements(ArrayType::new_static(DataType::F32, [64, 32]), &[2f32; 64 * 32]).unwrap();
         let definition = blocked_matmul::definition(&left.r#type(), &right.r#type()).unwrap();
@@ -2729,6 +2739,46 @@ mod cutile {
             expected: Array::from_elements(ArrayType::new_static(DataType::F32, [32, 32]), &[128f32; 32 * 32]).unwrap(),
             comparison: Comparison::ExactBits,
         });
+
+        // Pair each input with its signed and unsigned results. The largest in-range f64 values lie 1024 and
+        // 2048 below the respective exclusive upper bounds because neither integer maximum is representable.
+        let signed_limit = 2f64.powi(63);
+        let unsigned_limit = 2f64.powi(64);
+        let conversions = [
+            (f64::NAN, 0, 0),
+            (-f64::NAN, 0, 0),
+            (f64::NEG_INFINITY, i64::MIN, 0),
+            ((-signed_limit).next_down(), i64::MIN, 0),
+            (-signed_limit, i64::MIN, 0),
+            ((-signed_limit).next_up(), i64::MIN + 1024, 0),
+            (-1.75, -1, 0),
+            (0f64.next_down(), 0, 0),
+            (-0.0, 0, 0),
+            (0.0, 0, 0),
+            (0f64.next_up(), 0, 0),
+            (1.75, 1, 1),
+            (signed_limit.next_down(), i64::MAX - 1023, (1u64 << 63) - 1024),
+            (signed_limit, i64::MAX, 1u64 << 63),
+            (signed_limit.next_up(), i64::MAX, (1u64 << 63) + 2048),
+            (unsigned_limit.next_down(), i64::MAX, u64::MAX - 2047),
+            (unsigned_limit, i64::MAX, u64::MAX),
+            (unsigned_limit.next_up(), i64::MAX, u64::MAX),
+            (f64::INFINITY, i64::MAX, u64::MAX),
+        ];
+        let input = Array::vector(conversions.iter().map(|&(value, _, _)| value).collect()).unwrap();
+        cases.push(operation_case(
+            "f64_to_i64_saturation",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I64, false)),
+            vec![input.clone()],
+            Array::vector(conversions.iter().map(|&(_, signed, _)| signed).collect()).unwrap(),
+        ));
+        cases.push(operation_case(
+            "f64_to_u64_saturation",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::U64, false)),
+            vec![input],
+            Array::vector(conversions.iter().map(|&(_, _, unsigned)| unsigned).collect()).unwrap(),
+        ));
+
         let fp8_e4m3_inputs = vec![
             0.0f32,
             -0.0,

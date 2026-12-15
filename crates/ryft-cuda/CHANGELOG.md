@@ -19,9 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for large contiguous maps. The launcher reuses CUDA graph nodes for sections that need copies, even when
   buffer addresses change. Allocating scratch inside the graph lets CUDA reuse memory across stream waits
   without changing the application's memory pool settings. CUDA custom calls record `snapshot_inputs` explicitly
-  so extracted artifacts retain their input overlap policy.
+  so extracted artifacts retain their input overlap policy. Ambiguous snapshot bindings require the annotated
+  kernel call for extraction.
 - Added `CudaKernelLauncher::prepare` to load a module and upload eligible private graphs before the first launch
-  without running kernels or copying device data.
+  without running kernels or copying device data. Alternating two synchronized streams preserves both graphs.
+  A failed completion record no longer prevents reclamation on other streams.
 - Preserved the failing instruction and its source scopes in cuTile diagnostics when available.
 - Report ignored cuTile pipeline hints, rejected scratch budgets, layout and precision choices, and copies
   implemented with private snapshots.
@@ -31,7 +33,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - The `cutile` feature now includes both compilation and manifest validation. The feature merge preserves existing
-  cuTile manifests, ahead-of-time bundles, and tuning records.
+  cuTile manifests, ahead-of-time bundles, and tuning records. Schedule tuning now finds the intermediate build's
+  measurements automatically on a cache miss. Its ahead-of-time bundles still require the original configuration.
 
 ### Fixed
 

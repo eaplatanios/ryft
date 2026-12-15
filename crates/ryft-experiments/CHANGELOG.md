@@ -23,3 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Checkpoints of the Inkling 2 training state through the training checkpointer of `ryft-checkpoints`
   (`Inkling2Trainer::save` and `Inkling2Trainer::load`), with leaves that move directly between the device and
   storage, and checkpointing and resuming options in the `inkling2_training` binary.
+
+### Changed
+
+- `inkling2_decode` requests full F32 products for F32 runs and both sides of cuTile append comparisons.
+  Other BF16 runs keep the backend default. Use `--f32-dot-precision` to override the reported setting.
+  The append timing comparison now rejects any differing logit bits.

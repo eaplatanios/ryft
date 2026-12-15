@@ -55,6 +55,11 @@ def prepare(workspace, baseline):
         if crate.name != current.name and (crate / "Cargo.toml").is_file():
             (crates / crate.name).symlink_to(crate, target_is_directory=True)
 
+    # Cargo checks timestamps in the shared build directory. An older baseline or working tree can
+    # otherwise reuse a previous launcher. Refresh both crate roots and copy the example with fresh times.
+    for crate in (earlier, current):
+        (crate / "src/lib.rs").touch()
+
     # Hash the original inputs before renaming the baseline or enabling any instrumentation.
     sources = {str(path.relative_to(workspace)): digest(path) for crate in (earlier, current)
                for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
@@ -67,7 +72,7 @@ def prepare(workspace, baseline):
     example = current / "examples" / "launches"
     example.mkdir(parents=True)
     for source in HERE.glob("*.rs"):
-        shutil.copy2(source, example)
+        shutil.copy(source, example)
     return sources
 
 

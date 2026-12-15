@@ -184,6 +184,14 @@ numerical equality at zero. An output that updates an input always requires `Ker
 outputs, use `KernelNumerics::Custom` to identify a versioned application policy and check the results with your
 own validator before publication. The built-in comparison and XLA tuner reject custom policies.
 
+When comparing matrix products, match the precision of the operands as well as the accumulator. For example,
+`left.dot::<f32>(right)` chooses an F32 accumulator. A GPU can still round F32 inputs before multiplication.
+For a backend that supports full F32 products, import `ryft::DotInputPrecision` and write
+`left.dot(right, precision = DotInputPrecision::Highest)` inside `#[kernel]`. Compile the ordinary XLA reference
+with `options.with_default_f32_dot_precision(DotInputPrecision::Highest)`. This setting leaves separately compiled
+kernels and explicit dot algorithms alone. Reduction order can still differ. Check the outputs and change the
+reference version in the contract if you change the reference arithmetic.
+
 For a prepared XLA program, see [how to submit fresh host inputs or reuse device arrays][xla-uploads].
 
 ### Sending Changing Inputs Together

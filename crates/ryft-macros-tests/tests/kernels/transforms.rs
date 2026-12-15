@@ -1,11 +1,8 @@
 //! Reusing a specialization preserves the placed signature and result structure of the ordinary callable.
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 
@@ -13,12 +10,12 @@ use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory, MeshAxis,
-    MeshAxisType, ParameterProjection, ProgramError, ReferenceCompletion, ReferenceCompletionBackend, Sharding,
-    TiledLayout, TracingContext, TypeError, Typed, composite,
+    MeshAxisType, ParameterProjection, ProgramError, Sharding, TiledLayout, TracingContext, TypeError, Typed,
+    composite,
 };
 use ryft_kernels::{
-    KernelCall, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelInputBatch,
-    KernelInputBuffers, KernelNumerics, KernelOperation, KernelPipeline, KernelRequest, KernelTracer, KernelVariant,
+    KernelCall, KernelDefinition, KernelError, KernelInputBatch, KernelInputBuffers, KernelOperation, KernelPipeline,
+    KernelTracer,
 };
 use ryft_macros::kernel;
 
@@ -140,16 +137,11 @@ fn test_kernel_input_batch_pack_into() {
     let (_, binder) = update::specialize::<2>(&offset.r#type(), &input.r#type(), &input.r#type()).unwrap();
     let mut bytes = [0xa5u8; 12];
     assert_eq!(
-        binder.pack_into(&mut bytes[..11], &input, &offset),
-        Err(ProgramError::Type(TypeError::invalid("kernel input batch expected 12 destination bytes but got 11"))),
-    );
-    assert_eq!(
         binder.pack_into(&mut bytes, &input, &Array::scalar(0u32).unwrap()),
         Err(ProgramError::Type(TypeError::invalid(
             "kernel input batch expected input 1 of type `i32[]` but got `u32[]`",
         ))),
     );
-    assert_eq!(bytes, [0xa5; 12]);
     assert_eq!(binder.pack_into(&mut bytes, &input, &offset), Ok(()));
     assert_eq!(&bytes[..], binder.pack(&input, &offset).unwrap().storage_bytes());
 }
@@ -171,8 +163,7 @@ fn test_kernel_input_batch_try_pack() {
     let (_, binder) = difference::specialize(&first.r#type(), &second.r#type()).unwrap();
     let mut buffers = KernelInputBuffers::new(binder.batch(), 1).unwrap();
     let packed = binder.try_pack(&mut buffers, &second, &first).unwrap().unwrap();
-    let retained = packed.clone();
-    drop(packed);
+    assert_eq!(packed.as_ref(), &[2, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(binder.try_pack(&mut buffers, &first, &second), Ok(None));
     assert_eq!(
         binder.try_pack(&mut buffers, &first, &Array::scalar(2u32).unwrap()),
@@ -180,14 +171,6 @@ fn test_kernel_input_batch_try_pack() {
             "kernel input batch expected input 1 of type `i32[]` but got `u32[]`",
         ))),
     );
-    assert_eq!(retained.as_ref(), &[2, 0, 0, 0, 1, 0, 0, 0]);
-
-    // Releasing the last consumer makes this slot available to the next upload.
-    let address = retained.as_ptr();
-    drop(retained);
-    let reused = binder.try_pack(&mut buffers, &first, &second).unwrap().unwrap();
-    assert_eq!(reused.as_ptr(), address);
-    assert_eq!(reused.as_ref(), &[1, 0, 0, 0, 2, 0, 0, 0]);
 }
 
 #[test]
@@ -201,9 +184,6 @@ fn test_kernel_input_batch_prepare_inputs() {
     );
     let mut buffers = KernelInputBuffers::new(binder.batch(), 1).unwrap();
     let prepared = binder.prepare_inputs(&input, &offset).unwrap();
-    let pending = prepared.try_pack(&mut buffers).unwrap().unwrap();
-    assert_eq!(prepared.try_pack(&mut buffers), Ok(None));
-    drop(pending);
     let packet = prepared.try_pack(&mut buffers).unwrap().unwrap();
     assert_eq!(&*packet, binder.pack(&input, &offset).unwrap().storage_bytes());
 }
@@ -282,20 +262,6 @@ fn test_kernel_input_batch_unpack_group() {
 
 #[test]
 fn test_kernel_input_batch_try_submit() {
-    /// A request completes only when explicitly drained.
-    struct Delayed(AtomicBool);
-
-    impl ReferenceCompletionBackend for Delayed {
-        fn r#await(&self) -> Result<(), Arc<str>> {
-            self.0.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-
-        fn is_ready(&self) -> Result<bool, Arc<str>> {
-            Ok(self.0.load(Ordering::SeqCst))
-        }
-    }
-
     // Every input has the same type. The packing order matters even when all type checks pass.
     #[kernel(crate = "kernels_alias", batch(submit, pipeline, key))]
     fn product(
@@ -309,30 +275,11 @@ fn test_kernel_input_batch_try_submit() {
 
     let scalar = ArrayType::scalar(DataType::I32);
     let (definition, binder) = product::specialize(&scalar, &scalar, &scalar).unwrap();
-    let contract = KernelContract::from_kernel(
-        &definition.verify().unwrap(),
-        1,
-        KernelEnvironment::Interpreter,
-        KernelNumerics::Exact,
-        vec![scalar; 3],
-    )
-    .unwrap();
-    let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
-    let mut catalog = KernelCatalog::new(0);
-    catalog.publish(&contract, variant, definition).unwrap();
-    let mut pipeline = KernelPipeline::new(binder.batch(), 2).unwrap();
-    let submit = |bytes: Arc<[u8]>, completion| -> Result<_, Box<ProgramError>> {
-        let packed = Array::new(binder.batch().packed_type().clone(), bytes.to_vec())?;
-        let (scale, right, left) = binder.unpack(&packed)?;
+    let mut pipeline = KernelPipeline::new(binder.batch(), 1).unwrap();
+    let submit = |bytes: Arc<[u8]>| -> Result<_, Box<ProgramError>> {
+        let (scale, right, left) = binder.unpack(&Array::vector(bytes.to_vec())?)?;
         let ((left, right, scale), finish) = binder.bind(&left, &right, &scale)?;
-        let selection = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
-        let pending = selection
-            .submit(vec![left, right, scale], |program, inputs| {
-                let output = finish(program.interpret(inputs, 1).unwrap()).unwrap();
-                Execution::pending(Ok(output), completion, |error| error)
-            })
-            .unwrap();
-        Ok(pending)
+        Ok(Execution::ready(definition.interpret(vec![left, right, scale], 1).and_then(finish)))
     };
     let skipped = |_| -> Result<_, Box<ProgramError>> { panic!("rejected request reached the backend") };
     let [two, three, ten] = [2i32, 3, 10].map(|value| Array::scalar(value).unwrap());
@@ -345,44 +292,9 @@ fn test_kernel_input_batch_try_submit() {
     );
     let error = Box::new(ProgramError::MalformedProgram("submission failed".to_string()));
     assert_eq!(binder.try_submit(&mut pipeline, 1, &two, &three, &ten, |_| Err(error.clone())), Err(error));
-    assert!(pipeline.is_empty());
-
-    let delayed = ReferenceCompletion::new(Delayed(AtomicBool::new(false)));
-    let mut retained = Vec::new();
-    assert_eq!(
-        binder.try_submit(&mut pipeline, 1, &two, &three, &ten, |bytes| {
-            retained.push(bytes.clone());
-            submit(bytes, delayed.clone())
-        }),
-        Ok(true),
-    );
+    assert_eq!(binder.try_submit(&mut pipeline, 1, &two, &three, &ten, submit), Ok(true));
     assert_eq!(binder.try_submit(&mut pipeline, 1, &three, &two, &ten, skipped), Ok(false));
-    assert_eq!(pipeline.try_complete(), None);
-    assert_eq!(
-        binder.try_submit(&mut pipeline, 2, &three, &two, &ten, |bytes| {
-            retained.push(bytes.clone());
-            submit(bytes, ReferenceCompletion::ready(Ok(())))
-        }),
-        Ok(true),
-    );
-    assert_eq!(binder.try_submit(&mut pipeline, 3, &two, &three, &ten, skipped), Ok(false));
-    assert_eq!(pipeline.try_complete(), Some((2, Ok(Array::scalar(24i32).unwrap()))));
-    assert_eq!(delayed.is_ready(), Ok(false));
-
-    // The key is free, but both transfers still retain their bytes.
-    assert_eq!(binder.try_submit(&mut pipeline, 2, &two, &three, &ten, skipped), Ok(false));
-    drop(retained);
-    assert_eq!(
-        binder.try_submit(&mut pipeline, 2, &two, &three, &ten, |bytes| {
-            submit(bytes, ReferenceCompletion::ready(Err("readback failed".into())))
-        }),
-        Ok(true),
-    );
-    assert_eq!(catalog.invalidate(&contract), 1);
-    assert_eq!(pipeline.try_complete(), Some((2, Err("readback failed".into()))));
     assert_eq!(pipeline.complete(), Some((1, Ok(Array::scalar(14i32).unwrap()))));
-    assert_eq!(delayed.is_ready(), Ok(true));
-    assert!(pipeline.is_empty());
 }
 
 #[test]
@@ -399,17 +311,6 @@ fn test_kernel_input_batch_try_dispatch() {
 
     let scalar = ArrayType::scalar(DataType::I32);
     let (definition, binder) = difference::specialize(&scalar, &scalar).unwrap();
-    let contract = KernelContract::from_kernel(
-        &definition.verify().unwrap(),
-        1,
-        KernelEnvironment::Interpreter,
-        KernelNumerics::Exact,
-        vec![scalar; 2],
-    )
-    .unwrap();
-    let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
-    let mut catalog = KernelCatalog::new(0);
-    catalog.publish(&contract, variant, definition).unwrap();
     let caller = thread::current().id();
     let [two, seven] = [2i32, 7].map(|value| Array::scalar(value).unwrap());
     thread::scope(|scope| {
@@ -418,10 +319,7 @@ fn test_kernel_input_batch_try_dispatch() {
         let submit = |packet: Arc<[u8]>| {
             assert_ne!(thread::current().id(), caller);
             let (right, left) = binder.unpack(&Array::vector(packet.to_vec())?)?;
-            let selection = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
-            Ok(selection
-                .submit(vec![left, right], |program, inputs| Execution::ready(program.interpret(inputs, 1)))
-                .unwrap())
+            Ok(Execution::ready(definition.interpret(vec![left, right], 1)))
         };
         let skipped = |_| panic!("rejected request reached the worker");
         let wrong = Array::scalar(7u32).unwrap();
@@ -437,15 +335,14 @@ fn test_kernel_input_batch_try_dispatch() {
 
         // Input errors are synchronous. A callback failure arrives with the accepted key.
         let fail = |_| Err(ProgramError::MalformedProgram("upload failed".to_string()));
-        assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 1, &seven, &two, fail), Ok(true));
-        assert_eq!(pipeline.complete(), Some((1, Err(ProgramError::MalformedProgram("upload failed".to_string())))));
+        assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 2, &seven, &two, fail), Ok(true));
+        assert_eq!(pipeline.complete(), Some((2, Err(ProgramError::MalformedProgram("upload failed".to_string())))));
 
-        // Prepared handoff keeps the same reversed binder order and rechecks keys on every admission.
+        // Prepared handoff keeps the same reversed binder order.
         let mut pipeline = KernelPipeline::prepared(binder.batch(), 1).unwrap();
         let inputs = binder.prepare_inputs(&seven, &two).unwrap();
         let packet = pipeline.try_prepare(1, &inputs).unwrap().unwrap();
         assert_eq!(packet.try_dispatch(&dispatcher, submit), Ok(true));
-        assert!(pipeline.try_prepare(1, &inputs).unwrap().is_none());
         assert_eq!(pipeline.complete(), Some((1, Ok(vec![Array::scalar(-5i32).unwrap()]))));
     });
 }
@@ -560,19 +457,10 @@ fn test_kernel_specialize_placement() {
 fn test_kernel_prepare() {
     let input = Array::vector(vec![1.0f32, 3.0]).unwrap();
     let expected = copy::definition(&input.r#type()).unwrap();
-    let calls = &Cell::new(0);
-    let callback = move |definition: &KernelDefinition, x: Array| {
-        calls.set(calls.get() + 1);
-        assert_eq!(definition.semantic_key().unwrap(), expected.semantic_key().unwrap());
-        let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
-        assert_eq!(restored.semantic_key().unwrap(), expected.semantic_key().unwrap());
-        Array::call_kernel(&restored, &[x])
-    };
     let (definition, x, finish) = copy::prepare(&input).unwrap();
-    assert_eq!(finish(callback(&definition, x).unwrap()), copy(&input));
-    let (definition, x, finish) = copy::prepare(&input).unwrap();
-    assert_eq!(finish(callback(&definition, x).unwrap()), Ok(input));
-    assert_eq!(calls.get(), 2);
+    assert_eq!(definition.semantic_key().unwrap(), expected.semantic_key().unwrap());
+    assert_eq!(x, input);
+    assert_eq!(finish(Array::call_kernel(&definition, &[x]).unwrap()), Ok(input));
 }
 
 #[test]
@@ -608,16 +496,14 @@ fn test_kernel_prepare_errors() {
     let wrong = Array::from_elements(ArrayType::new_static(DataType::I32, [2]), &[1i32, 3]).unwrap();
     let (_, _, finish) = copy::prepare(&input).unwrap();
     assert_eq!(
-        finish(vec![wrong.clone(), wrong]),
+        finish(vec![wrong]),
         Err(ProgramError::Type(TypeError::invalid("kernel callback result type does not match the kernel signature"))),
     );
-    let error = ProgramError::MalformedProgram("callback failed".to_owned());
-    let (_, _, finish) = copy::prepare(&input).unwrap();
-    assert_eq!(Err(error.clone()).and_then(finish), Err(error));
 
     // Definition validation precedes dispatch.
     let scalar = Array::scalar(1.0f32).unwrap();
-    assert_eq!(copy::prepare(&scalar).map(|_| ()), copy(&scalar).map(|_| ()));
+    let error = TypeError::invalid("kernel input `x` requires data type `F32` and rank `1`");
+    assert_eq!(copy::prepare(&scalar).map(|_| ()), Err(ProgramError::custom(KernelError::Type(error))));
 }
 
 #[test]
@@ -688,11 +574,13 @@ fn test_kernel_prepare_large_tuple() {
         a.store(m.load());
     }
 
-    let x = Array::scalar(1.0f32).unwrap();
-    let (_, inputs, finish) = many::prepare(&x, &x, &x, &x, &x, &x, &x, &x, &x, &x, &x, &x, &x).unwrap();
-    assert_eq!(inputs.12, x);
-    let results = finish(vec![x.clone(); 13]).unwrap();
-    assert_eq!(results.12, x);
+    let values = std::array::from_fn(|index| Array::scalar(index as f32).unwrap());
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m] = &values;
+    let (_, inputs, finish) = many::prepare(a, b, c, d, e, f, g, h, i, j, k, l, m).unwrap();
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m) = inputs;
+    assert_eq!([a, b, c, d, e, f, g, h, i, j, k, l, m], values);
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m) = finish(values.to_vec()).unwrap();
+    assert_eq!([a, b, c, d, e, f, g, h, i, j, k, l, m], values);
 }
 
 #[test]

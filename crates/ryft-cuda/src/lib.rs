@@ -113,10 +113,24 @@ mod drivers;
 mod errors;
 mod ffi;
 mod graphs;
+#[cfg(not(feature = "cutile"))]
+mod kernels;
 mod launchers;
 mod launches;
 mod versions;
 
+/// CUDA kernel compilers over canonical Ryft kernels.
+///
+/// Each submodule implements a [`KernelCompiler`](ryft_kernels::KernelCompiler) that lowers a portable
+/// [`VerifiedKernel`](ryft_kernels::VerifiedKernel) into a producer-independent
+/// [`CudaKernelArtifact`] and the physical parameter bindings required to launch it through [`CudaKernelLauncher`].
+/// Compilation owns no CUDA contexts, streams, or device allocations. The runtime APIs at the crate root load
+/// and execute the artifacts.
+///
+/// [`cutile`](kernels::cutile) lowers verified kernels directly to Tile IR bytecode.
+/// [`cutile::Compiler`](kernels::cutile::Compiler) invokes the CUDA toolkit's `tileiras` assembler to produce a cubin.
+/// [`CompiledKernel::from_manifest`](kernels::cutile::CompiledKernel::from_manifest) validates an existing cubin
+/// against the lowering without invoking the assembler.
 #[cfg(feature = "cutile")]
 pub mod kernels;
 #[cfg(feature = "xla")]

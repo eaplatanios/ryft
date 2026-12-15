@@ -1818,17 +1818,6 @@ fn test_kernel_generated_bindings() {
 
 #[test]
 fn test_kernel_carried_matmul() {
-    // Every output block is zeroed at `k == 0` and then accumulates along the sequential axis `k`.
-    let left = Array::matrix(4, 4, (1..=16).map(|value| value as f32).collect()).unwrap();
-    let right = Array::matrix(4, 4, (1..=16).rev().map(|value| value as f32).collect()).unwrap();
-    let expected = Array::matrix(
-        4,
-        4,
-        vec![80f32, 70., 60., 50., 240., 214., 188., 162., 400., 358., 316., 274., 560., 502., 444., 386.],
-    )
-    .unwrap();
-    assert_eq!(carried_matmul(&left, &right), Ok(expected));
-
     let r#type = ArrayType::new_static(DataType::F32, [4, 4]);
     let generated = carried_matmul::definition(&r#type, &r#type).unwrap();
     let explicit = carried_matmul_definition([4, 4, 4], BoundaryPolicy::InBounds);

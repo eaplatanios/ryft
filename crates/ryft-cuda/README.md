@@ -109,7 +109,7 @@ are outside this API.
 To reduce first-launch latency when you have a launch frame, call `unsafe { launcher.prepare(&artifact, &launch) }?`
 once during initialization. It warms the module cache, validates the arguments and uploads the private graph
 for eligible shifted inputs. If you only have the artifact and stream, `preload` warms the module cache alone.
-Neither method runs kernels or copies device data. Upload is ordered on the stream, so you can launch immediately
+Neither function runs kernels or copies device data. Upload is ordered on the stream, so you can launch immediately
 or synchronize once to finish setup before timing. Later launches on that stream can use different arguments.
 Keep the allocations live through any pending upload, even on error.
 
@@ -129,11 +129,10 @@ context teardown. Call `Error::take_cleanup_errors()` after teardown to inspect 
 
 ### Direct CUDA Graphs
 
-Use `CudaKernelGraph` when a sequence of kernel launches repeats on one explicit stream. For example,
-`unsafe { CudaKernelGraph::capture(version, &[(&gather, &read), (&update, &write)]) }?` records a gather
-followed by an update. Take exclusive control of that stream for capture. Both launch frames must use device memory
-from its current context. Managed, peer and host-mapped memory are unsupported. Each kernel must satisfy the
-ordinary launcher's image, ABI, memory access and ordering contracts.
+Use [`CudaKernelGraph::capture`][capture] when a sequence of kernel launches repeats on one explicit stream.
+The example records a gather followed by an update. Take exclusive control of the stream for capture.
+Both launch frames must use device memory from its current context. Managed, peer and host-mapped memory are
+unsupported. Each kernel must satisfy the ordinary launcher's image, ABI, memory access and ordering contracts.
 
 Capture prepares private modules and argument storage, records the commands, checks the node count, instantiates
 the graph, uploads it and waits on the stream. When a cuTile map needs [input snapshots](#artifact-and-abi), the
@@ -144,9 +143,10 @@ The original artifacts and launch frames can then be released. Clearing the ordi
 graph intact. The XLA provider continues to use the ordinary launcher and cannot replay this graph.
 
 Each `unsafe { graph.launch() }?` checks the context, stream and allocation identities before enqueuing work.
-Change metadata in place in stream order. The caller must validate the contents, including indirect indices.
-Wait with `graph.synchronize()?` before reading results on the host. Capture a replacement graph for new
-addresses, scalar arguments or weights. Keep both generations alive until the old graph finishes its work.
+Update metadata or weights at the same addresses in stream order. The caller must validate the contents,
+including indirect indices. Wait with `graph.synchronize()?` before reading results on the host. Capture a
+replacement graph for new addresses or changed by-value arguments. Keep both generations alive until the old
+graph finishes its work.
 
 Call `graph.shutdown()?` with the owning context current before releasing the stream or any allocations.
 This waits for pending work, destroys the executable and source graph, releases temporary storage and unloads
@@ -162,6 +162,11 @@ call. Install the handler in a Ryft session through `RuntimeExtensions` using
 `unsafe { ryft_cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`.
 The `cuda-12` and `cuda-13` features include `xla` and select the corresponding PJRT plugin. The
 [cuTile example][example] shows how to compile and execute a kernel in a session.
+
+For direct execution of an extracted artifact, pass `KernelCustomCall::operation()` to
+`CudaKernelCustomCallAdapter::from_custom_call`. Its semantic digest identifies the inputs that a subdivided
+map reads. A raw call lacks that identity, so extraction of a map requiring snapshots accepts only two arrays
+with an unambiguous destination.
 
 The installer must vouch for the actual code, declared ABI, buffer accesses and CUDA capture requirements of every
 program submitted through the session, including hand-built calls and restored executables. Sharing the provider or
@@ -255,15 +260,22 @@ a `Compiler` or any clone is in use. Subsequent probes compare the installed fil
 hashing them. Compilation checks again before returning the artifact. These checks can detect replacements but
 cannot make updates atomic. Construct a new `Compiler` after an update.
 
-`lowering_sha256()` hashes the current Rust lowering sources, Tile IR contract, and shared kernel analyses.
-The configuration key normally uses this digest. The feature merge preserves the previous key for the exact
-source digest reviewed for compatibility, so existing manifests, ahead-of-time bundles, and tuning measurements
-remain usable. Any further change to the hashed inputs automatically selects the new digest.
+`lowering_sha256()` hashes the current Rust lowering sources, Tile IR contract, shared kernel analyses, and
+block geometry. For the exact sources reviewed after the feature merge, new compilations use the pre-merge
+digest. A change to any hashed input automatically selects a new digest and makes both historical keys ineligible.
 
-`Compiler::from_configuration` restores a recorded configuration for ahead-of-time bundle and tuner checks without
-requiring an installed compiler. Ignored pipeline stage and buffering depth hints, process deadlines, and cancellation
-do not change the key. Each tool runs with an environment containing only a search path with its own directory and
-a private temporary directory. The bytecode has version `13.3`, and compilation files stay in an isolated directory.
+`KernelTuner::load` looks up the current schedule measurements first. On a miss, `CuTileCustomCallAdapter`
+can reconstruct the intermediate build's compiler keys from the current request. The tuner makes one more lookup,
+preserving the original workload, seeds, device, and candidate order. It never copies or rewrites the measurements.
+Corrupt records still produce errors. Whole-contract selection uses a separate cache.
+
+Manifest restoration accepts either historical digest. To load an intermediate build's ahead-of-time bundle,
+recreate the original binding with `Compiler::from_configuration`. It accepts the saved configuration key or
+the key from `CompiledKernel::configuration_key()` after restoring the manifest and requires no installed compiler.
+
+Ignored pipeline stage and buffering depth hints, process deadlines, and cancellation do not change the key.
+Each tool runs with an environment containing only a search path with its own directory and a private temporary
+directory. The bytecode has version `13.3`, and compilation files stay in an isolated directory.
 
 When [choosing a schedule][schedules], skip candidates with the same configuration key. For example, changing an
 ignored pipeline hint leaves the key unchanged, while `Options::with_optimization_level(2)` changes it.
@@ -305,7 +317,9 @@ When the shift is at least one section wide, each section can read its input dir
 For shorter shifts in device memory owned by the current context, the launcher can submit all four copies
 and kernels in one CUDA graph launch. It creates the graph on first use and updates the nodes for each new
 set of arguments, including a change in shift direction. The graph belongs to the kernel and stream until
-its completion event retires. Device buffers only need to outlive their own asynchronous work.
+its completion event retires. The launcher retains both graphs when alternating between two synchronized
+streams. Additional streams and module eviction can retire idle graphs. Device buffers only need to outlive
+their own asynchronous work.
 
 The graph allocates temporary storage before the first copy and frees it after the last kernel. CUDA can
 reuse the backing memory across stream waits without changing the application's memory pool settings.
@@ -411,6 +425,7 @@ device qualification.
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
 
+[capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [cutile-ir]: https://crates.io/crates/cutile-ir
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
@@ -431,7 +446,7 @@ validation, the layout of every scalar argument, and cache concurrency and clean
 
 ```sh
 cargo test -p ryft-cuda --lib
-cargo test -p ryft-cuda --features cutile --lib kernels::cutile
+cargo test -p ryft-cuda --features cutile --lib
 cargo test -p ryft-cuda --features cutile,xla --lib xla::
 cargo test -p ryft-cuda --features cutile,xla --doc
 cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings

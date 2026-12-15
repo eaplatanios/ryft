@@ -22,7 +22,7 @@ use ryft_kernels::VerifiedKernel;
 use ryft_pjrt::{VERSION, Value};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target, intermediate_tuning_key};
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 
@@ -40,9 +40,14 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
-             cuda envelope 1 with binary image and effective input and output layouts; static i32 shapes and strides",
+             cuda envelope 1 with {}; static i32 shapes and strides",
+            CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
         )
         .into_bytes())
+    }
+
+    fn tuning_key_fallback(&self) -> Option<fn(&[u8]) -> Option<Vec<u8>>> {
+        Some(intermediate_tuning_key)
     }
 
     fn custom_call(
@@ -122,6 +127,7 @@ mod tests {
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
     use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul, split_copy};
+    use crate::launches::tests::split_sum;
     use crate::xla::CudaEnvelope;
 
     use super::*;
@@ -205,6 +211,43 @@ mod tests {
         let (_, restored) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call).unwrap();
         assert_eq!(restored.input_snapshots().unwrap().section_output(dimensions), None);
         assert_eq!(restored, variant);
+    }
+
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_split_sum() {
+        let sum = split_sum(1 << 20, true);
+        let copy = split_sum(1 << 20, false);
+        let sum = sum.verify().unwrap();
+        let copy = copy.verify().unwrap();
+        let output = fixture_output_for(&sum);
+
+        // Both bodies declare the same arrays. Restoring the sum as a copy could drop the second input's
+        // snapshot and enable sections that advance just the first input and the output.
+        let raw = CuTileCustomCallAdapter.custom_call(&sum, &output).unwrap();
+        assert!(matches!(
+            CudaKernelCustomCallAdapter::from_custom_call(&copy, &raw),
+            Err(KernelCallError::Invalid { message })
+                if message == "ambiguous CUDA snapshot bindings require an annotated kernel call",
+        ));
+
+        // The generic adapter must also reject the mismatch before attaching the copy's identity.
+        let adapter = CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, output.arguments())
+            .with_row_major_layouts(true);
+        assert!(matches!(
+            adapter.custom_call(&copy, output.artifact()),
+            Err(KernelCallError::Invalid { message })
+                if message == "the CUDA snapshot bindings differ from the verified kernel",
+        ));
+
+        let call =
+            KernelCustomCall::from_output(&sum, output.configuration_key(), &output, &CuTileCustomCallAdapter).unwrap();
+        let (_, restored) = CudaKernelCustomCallAdapter::from_custom_call(&sum, call.operation()).unwrap();
+        assert_eq!(&restored, output.artifact());
+        assert!(matches!(
+            CudaKernelCustomCallAdapter::from_custom_call(&copy, call.operation()),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel semantic digest differs from the verified definition",
+        ));
     }
 
     #[test]

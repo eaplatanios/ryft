@@ -288,7 +288,7 @@ impl CudaKernelLauncher {
     ///
     /// The trusted image, ABI, arguments, stream, context ownership and capture exclusion must satisfy
     /// [`Self::launch`]'s requirements. Keep the stream and device allocations live through any pending
-    /// upload, including after an error. This method supports preparing externally owned CUDA resources
+    /// upload, including after an error. This function supports preparing externally owned CUDA resources
     /// whose lifetimes and allocation bounds the launcher cannot verify.
     pub unsafe fn prepare(&self, artifact: &CudaKernelArtifact, launch: &CudaKernelLaunch<'_>) -> Result<(), Error> {
         // SAFETY: The caller supplies a trusted artifact and live frame in the current context.
@@ -809,12 +809,7 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::drivers::CudaBatchUnloadOutcome;
-    #[cfg(feature = "cutile")]
-    use crate::drivers::tests::{calls, fail, graph_driver};
-    #[cfg(feature = "cutile")]
-    use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
-    #[cfg(feature = "cutile")]
-    use crate::launches::tests::shifted_copy;
+    use crate::drivers::tests::module_id;
     use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_artifact_with_bytes, test_cubin};
     use crate::{
@@ -895,6 +890,7 @@ pub(crate) mod tests {
         stream_is_capturing: AtomicBool,
         context_from_stream: AtomicBool,
         load_count: AtomicUsize,
+        prepare_count: AtomicUsize,
         launch_count: AtomicUsize,
         unload_count: AtomicUsize,
         fail_after_module_load: AtomicBool,
@@ -928,6 +924,7 @@ pub(crate) mod tests {
                 stream_is_capturing: AtomicBool::new(false),
                 context_from_stream: AtomicBool::new(false),
                 load_count: AtomicUsize::new(0),
+                prepare_count: AtomicUsize::new(0),
                 launch_count: AtomicUsize::new(0),
                 unload_count: AtomicUsize::new(0),
                 fail_after_module_load: AtomicBool::new(false),
@@ -1036,6 +1033,7 @@ pub(crate) mod tests {
             parameters: &mut CudaLaunchParameters<'_>,
         ) -> Result<(), Error> {
             let _ = (kernel, dimensions, stream, parameters);
+            self.prepare_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -1073,20 +1071,20 @@ pub(crate) mod tests {
             }
             *self.recorded_arguments.lock().unwrap() = recorded_arguments;
             if self.hold_submissions.load(Ordering::SeqCst) {
-                self.outstanding.lock().unwrap().insert((kernel.module() as usize, stream as usize));
+                self.outstanding.lock().unwrap().insert((module_id(kernel), stream as usize));
             }
             self.launch_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn is_idle(&self, kernel: &CudaLoadedKernel) -> Result<bool, Error> {
-            let idle = !self.outstanding.lock().unwrap().iter().any(|(module, _)| *module == kernel.module() as usize);
+            let idle = !self.outstanding.lock().unwrap().iter().any(|(module, _)| *module == module_id(kernel));
             TestLaunchGate::pause_once(&self.idle_gate);
             Ok(idle)
         }
 
         unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel) -> Result<(), CudaUnloadError> {
-            let module = kernel.module() as usize;
+            let module = module_id(kernel);
             self.unload_count.fetch_add(1, Ordering::SeqCst);
             assert!(self.is_idle(kernel).unwrap(), "attempted to retire a busy module");
             let mut retired = self.unloaded_modules.lock().unwrap();
@@ -1120,7 +1118,7 @@ pub(crate) mod tests {
                     );
                 }
                 for kernel in kernels {
-                    let module = kernel.module() as usize;
+                    let module = module_id(kernel);
                     self.outstanding.lock().unwrap().retain(|(id, _)| *id != module);
                 }
             } else if self.fail_unload_context.load(Ordering::SeqCst) == context_id {
@@ -1730,7 +1728,9 @@ pub(crate) mod tests {
         assert_eq!(launcher.cache_statistics().misses(), 0);
 
         assert_eq!(unsafe { launcher.prepare(&artifact, &launch) }, Ok(()));
+        assert_eq!(launcher.cache_statistics().misses(), 1);
         assert_eq!(driver.load_count.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.prepare_count.load(Ordering::SeqCst), 1);
         assert_eq!(driver.launch_count.load(Ordering::SeqCst), 0);
         assert_eq!(unsafe { launcher.launch(&artifact, &launch) }, Ok(()));
         assert_eq!(launcher.cache_statistics().hits(), 1);
@@ -1741,41 +1741,6 @@ pub(crate) mod tests {
             unsafe { launcher.prepare(&artifact, &launch) },
             Err(Error::Unavailable { message, .. }) if message == "CUDA kernel launcher has been shut down",
         ));
-    }
-
-    #[cfg(feature = "cutile")]
-    #[test]
-    fn test_cuda_kernel_launcher_prepare_section_graph() {
-        let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
-        let artifact = output.artifact();
-        let mut launcher = test_launcher(Arc::new(graph_driver(artifact)), 1);
-        let right = shifted_copy(1 << 20, 0x1000000, 0x1000008);
-        let left = shifted_copy(1 << 20, 0x1000008, 0x1000000);
-
-        // A copy-free shift needs only the module. Unsupported graph allocation must also stop before
-        // issuing any of the ordinary stream commands that a real launch would use as a fallback.
-        let distant = shifted_copy(1 << 20, 0x1000000, 0x1200000);
-        assert_eq!(unsafe { launcher.prepare(artifact, &distant) }, Ok(()));
-        assert!(!calls().contains(&"cuEventCreate"));
-        fail("cuGraphAddMemAllocNode", [ffi::NOT_SUPPORTED]);
-        assert_eq!(unsafe { launcher.prepare(artifact, &right) }, Ok(()));
-        assert!(calls().ends_with(&["cuGraphAddMemAllocNode", "cuGraphDestroy"]));
-
-        assert_eq!(unsafe { launcher.prepare(artifact, &right) }, Ok(()));
-        let trace = calls();
-        assert!(trace.ends_with(&["cuGraphInstantiateWithFlags", "cuGraphUpload", "cuEventRecord"]));
-        for command in
-            ["cuMemAllocAsync", "cuMemcpyDtoDAsync", "cuLaunchKernel", "cuGraphLaunch", "cuStreamSynchronize"]
-        {
-            assert!(!trace.contains(&command));
-        }
-
-        // The first launch can reverse direction while the upload is still pending.
-        assert_eq!(unsafe { launcher.launch(artifact, &left) }, Ok(()));
-        let mut expected = ["cuGraphExecMemcpyNodeSetParams", "cuGraphExecKernelNodeSetParams"].repeat(4);
-        expected.extend(["cuGraphLaunch", "cuEventRecord"]);
-        assert!(calls().ends_with(&expected));
-        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
     }
 
     #[test]
@@ -2004,11 +1969,13 @@ pub(crate) mod tests {
         driver.fail_after_module_load.store(true, Ordering::SeqCst);
         driver.fail_unload.store(true, Ordering::SeqCst);
         let artifact = test_artifact(Vec::new());
+        let Err(Error::Multiple { errors }) = (unsafe { launcher.launch(&artifact, &test_launch()) }) else {
+            panic!("expected symbol lookup and rollback failures");
+        };
         assert!(matches!(
-            unsafe { launcher.launch(&artifact, &test_launch()) },
-            Err(Error::Multiple { errors })
-                if errors.iter().map(ToString::to_string).collect::<Vec<_>>()
-                    == ["injected CUDA symbol lookup failure", "injected CUDA module 1 unload failure"],
+            errors.as_slice(),
+            [Error::Internal { message: first, .. }, Error::Internal { message: second, .. }]
+                if first == "injected CUDA symbol lookup failure" && second == "injected CUDA module 1 unload failure",
         ));
         assert_eq!(cached_kernel_count(&launcher), 0);
         assert_eq!(launcher.cache_statistics().uncertain_unloads(), 1);
@@ -2616,8 +2583,13 @@ pub(crate) mod tests {
         let Err(Error::Multiple { errors }) = (unsafe { launcher.clear_context(stream) }) else {
             panic!("expected both unload errors")
         };
-        let mut messages = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
-        messages.sort();
+        // The cache uses a hash map, so the unload order is unspecified.
+        let [Error::Internal { message: first, .. }, Error::Internal { message: second, .. }] = errors.as_slice()
+        else {
+            panic!("expected two internal unload errors, got {errors:?}");
+        };
+        let mut messages = [first.as_str(), second.as_str()];
+        messages.sort_unstable();
         assert_eq!(messages, ["injected CUDA module 1 unload failure", "injected CUDA module 2 unload failure"]);
         assert_eq!(cached_kernel_count(&launcher), 0);
         assert_eq!(launcher.cache_statistics().uncertain_unloads(), 2);

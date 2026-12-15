@@ -70,7 +70,7 @@ use crate::validation::KernelParameterAccess;
 
 /// Hexadecimal SHA-256 digest of the production sources for the shared kernel analyses. It covers
 /// [`VerifiedKernel::private_scratch`], [`VerifiedKernel::counted_loop`], [block mapping proofs](crate::BlockMapping)
-/// and the memory, reference and initialization contracts they depend on. Compilers that use these analyses should
+/// and the indexing, grid, call, memory, reference and initialization contracts they depend on. Compilers should
 /// record this digest and their lowering revision in the
 /// [configuration key](KernelCompilerConfiguration::configuration_key).
 pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
@@ -79,6 +79,9 @@ pub const KERNEL_ANALYSIS_SHA256: &str = sources_sha256!(
     include_str!("validation.rs"),
     include_str!("initialization.rs"),
     include_str!("mappings.rs"),
+    include_str!("indexing.rs"),
+    include_str!("grids.rs"),
+    include_str!("calls.rs"),
 );
 
 /// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported

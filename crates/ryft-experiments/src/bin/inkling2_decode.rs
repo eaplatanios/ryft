@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use ryft_checkpoints::{CheckpointError, Importer, LeafHandler, SafetensorsCheckpoint, XlaLeafHandler};
 use ryft_core::{
-    ArgMax, Array as HostArray, ArrayType, ConvertElementType, DataType, Execution, MeshAxis, MeshAxisType, Neg,
-    ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed, bf16,
+    ArgMax, Array as HostArray, ArrayType, ConvertElementType, DataType, DotInputPrecision, Execution, MeshAxis,
+    MeshAxisType, Neg, ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed, bf16,
 };
 use ryft_experiments::inkling2::Inkling2Batch;
 #[cfg(feature = "cutile")]
@@ -26,6 +26,7 @@ use ryft_models::inkling2::{
 use ryft_models::{FloatingExpertProjector, HuggingFaceTokenizer, SpecialTokenHandling, Tokenizer};
 use ryft_xla::{
     Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, ExecutableFunction, Platform, Session,
+    SessionCompilationOptions,
 };
 use serde_json::{Value, json};
 
@@ -37,6 +38,7 @@ usage: inkling2_decode [options]
   --configuration <file>       custom config.json (default: reduced configuration)
   --checkpoint <file>          custom safetensors file (default: reproducible random weights)
   --compute-type <bf16|f32>    floating expert projections and decoder computation (default: bf16)
+  --f32-dot-precision <mode>   default, high or highest (highest for f32 or --append-kernel, default otherwise)
   --batch-size <count>         independent rows (default: 1)
   --capacity <count>           cache slots per row (default: 16)
   --prefix-lengths <counts>    one length or a comma-separated length per row (default: 3)
@@ -923,6 +925,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut checkpoint = None;
     let mut mini = None;
     let mut compute_type = DataType::BF16;
+    let mut precision = None;
     let mut batch = None;
     let mut capacity = 16;
     let mut lengths = None;
@@ -958,6 +961,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "f32" => DataType::F32,
                     value => return Err(format!("unknown compute data type `{value}`").into()),
                 };
+            }
+            "--f32-dot-precision" => {
+                precision = Some(match parse::<String>(&argument, arguments.next())?.as_str() {
+                    "default" => DotInputPrecision::Default,
+                    "high" => DotInputPrecision::High,
+                    "highest" => DotInputPrecision::Highest,
+                    value => return Err(format!("unknown F32 dot precision `{value}`").into()),
+                });
             }
             "--batch-size" => batch = Some(parse::<usize>(&argument, arguments.next())?),
             "--capacity" => capacity = parse(&argument, arguments.next())?,
@@ -1092,7 +1103,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     if greedy_steps.is_some_and(|steps| steps == 0 || lengths.iter().any(|&length| steps > capacity - length)) {
         return Err("greedy steps must be positive and fit after every prefix".into());
     }
+    // The append comparison includes F32 attention contractions in both BF16 decoders. Preserve the original
+    // arithmetic for standalone BF16 and projection benchmarks unless the caller requests a matching control.
+    let precision = precision.unwrap_or(if compute_type == DataType::F32 || append_kernel {
+        DotInputPrecision::Highest
+    } else {
+        DotInputPrecision::Default
+    });
     let mut report = json!({
+        "f32_dot_precision": precision.to_string(),
         "configuration": configuration_file,
         "configuration_values": format!("{configuration:?}"),
         "checkpoint": checkpoint,
@@ -1111,6 +1130,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         report["greedy_steps"] = json!(steps);
         report["refresh_output"] = json!(refresh_output);
         report["samples"] = json!(0);
+    } else if append_kernel {
+        report["require_exact_logits"] = json!(true);
     }
     if let Some(mode) = projections {
         report["projection_order"] = json!(variants.iter().map(|variant| variant.name()).collect::<Vec<_>>());
@@ -1134,7 +1155,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{report}");
         return Ok(());
     }
-    let builder = Session::builder().platform(platform);
+    let builder = Session::builder()
+        .platform(platform)
+        .compilation_options(SessionCompilationOptions::new().with_default_f32_dot_precision(precision));
     #[cfg(feature = "cutile")]
     let builder = if append_kernel || projections.is_some() {
         // SAFETY: This private session only runs the decoder and verified kernels compiled in this process.
@@ -1272,6 +1295,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("the resident prefix changed or an active row did not advance exactly once".into());
     }
     report["next_lengths"] = json!(next);
+    let mut logits_equal = true;
     if append_kernel {
         // An incorrect write while building the prefix would contaminate both sides of a comparison that
         // starts from the same populated cache. Rebuild the ordinary prefix from empty storage instead.
@@ -1282,6 +1306,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (expected, expected_cache) =
             measure(&session, &ordinary, &inputs, vocabulary, samples, false, &mut report["ordinary"])?;
         report["ordinary_comparison"] = comparison(&actual, &expected, vocabulary)?;
+        logits_equal = exact_logits(&actual, &expected, &mut report["ordinary_comparison"]);
         let mut differences = Vec::new();
         for ((path, output), reference) in cache.named_parameters().zip(expected_cache.parameters()) {
             let output = output.copy_to_host()?;
@@ -1308,6 +1333,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("{report}");
     if append_kernel && report["ordinary_state_equal"] != true {
         return Err("the cuTile and ordinary steps produced different cache bytes".into());
+    }
+    if !logits_equal {
+        return Err("the cuTile and ordinary steps produced different logits".into());
     }
     Ok(())
 }

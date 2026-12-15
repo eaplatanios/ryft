@@ -679,11 +679,11 @@ impl BootstrapApi {
     unsafe fn resolve<T: Copy>(&self, name: &str) -> Result<T, Error> {
         if size_of::<T>() != size_of::<*mut c_void>() {
             return Err(Error::internal(format!(
-                "CUDA entry point `{name}` has an unsupported function pointer representation",
+                "the CUDA entry point `{name}` has an unsupported function pointer representation",
             )));
         }
         let name =
-            CString::new(name).map_err(|_| Error::internal("CUDA entry point name must not contain a NUL byte"))?;
+            CString::new(name).map_err(|_| Error::internal("a CUDA entry point name must not contain a NUL byte"))?;
         let mut function = std::ptr::null_mut();
         let mut symbol_status = 0;
         self.validate_status(
@@ -701,7 +701,7 @@ impl BootstrapApi {
         )?;
         if symbol_status != 0 || function.is_null() {
             return Err(Error::unavailable(format!(
-                "CUDA driver could not resolve required entry point `{}` at API version {}: {}",
+                "the CUDA driver could not resolve entry point `{}` at API version {}: {}",
                 name.to_string_lossy(),
                 CudaVersion::display_encoded(ENTRY_POINT_ABI_VERSION),
                 procedure_address_status_description(symbol_status),
@@ -865,6 +865,8 @@ fn load_library() -> Result<Library, Error> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
+    #[cfg(target_pointer_width = "64")]
+    use std::mem::offset_of;
 
     use pretty_assertions::assert_eq;
 
@@ -902,6 +904,9 @@ pub(crate) mod tests {
 
         /// Names, ABI versions, and flags supplied to the resolver.
         queries: Vec<(String, i32, u64)>,
+
+        /// Status codes supplied to the error name and description lookups, in order.
+        diagnostic_queries: Vec<(&'static str, i32)>,
 
         /// Error diagnostic result code.
         diagnostic_result: i32,
@@ -962,31 +967,83 @@ pub(crate) mod tests {
     }
 
     /// Returns a stable CUDA error name or an injected failure or null output.
-    unsafe extern "C" fn get_error_name(_error: i32, name: *mut *const c_char) -> i32 {
-        STATE.with_borrow(|state| unsafe {
-            *name = if state.null_diagnostics { std::ptr::null() } else { c"CUDA_ERROR_TEST".as_ptr() };
+    unsafe extern "C" fn get_error_name(error: i32, name: *mut *const c_char) -> i32 {
+        STATE.with_borrow_mut(|state| {
+            state.diagnostic_queries.push(("cuGetErrorName", error));
+            // SAFETY: The adapter supplies a writable output slot and the returned string is static.
+            unsafe { *name = if state.null_diagnostics { std::ptr::null() } else { c"CUDA_ERROR_TEST".as_ptr() } };
             state.diagnostic_result
         })
     }
 
     /// Returns a stable CUDA diagnostic or an injected failure or null output.
-    unsafe extern "C" fn get_error_string(_error: i32, message: *mut *const c_char) -> i32 {
-        STATE.with_borrow(|state| unsafe {
-            *message = if state.null_diagnostics { std::ptr::null() } else { c"injected test failure".as_ptr() };
+    unsafe extern "C" fn get_error_string(error: i32, message: *mut *const c_char) -> i32 {
+        STATE.with_borrow_mut(|state| {
+            state.diagnostic_queries.push(("cuGetErrorString", error));
+            // SAFETY: The adapter supplies a writable output slot and the returned string is static.
+            unsafe {
+                *message = if state.null_diagnostics { std::ptr::null() } else { c"injected test failure".as_ptr() }
+            };
             state.diagnostic_result
         })
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn test_api_validate_status() {
-        STATE.with_borrow_mut(|state| *state = TestBootstrapState::default());
-        let api = stub_api(get_error_name, get_error_string);
-        assert_eq!(api.validate_status(SUCCESS, "cuInit"), Ok(()));
-        assert!(matches!(
-            api.validate_status(701, "cuInit"),
-            Err(Error::Driver { operation, code: 701, name, message, .. })
-                if operation == "cuInit" && name == "CUDA_ERROR_TEST" && message == "injected test failure",
-        ));
+    fn test_cuda_memory_allocation_node_parameters_layout() {
+        assert_eq!(size_of::<CudaMemoryAllocationNodeParameters>(), 120);
+        assert_eq!(align_of::<CudaMemoryAllocationNodeParameters>(), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, allocation_type), 0);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, handle_types), 4);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, location_type), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, device), 12);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, windows_security_attributes), 16);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, reserved), 24);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, access_descriptors), 88);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, access_descriptor_count), 96);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, bytes), 104);
+        assert_eq!(offset_of!(CudaMemoryAllocationNodeParameters, pointer), 112);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_cuda_memory_copy_layout() {
+        assert_eq!(size_of::<CudaMemoryCopy>(), 200);
+        assert_eq!(align_of::<CudaMemoryCopy>(), 8);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_offsets), 0);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_memory_type), 32);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_host), 40);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_device), 48);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_array), 56);
+        assert_eq!(offset_of!(CudaMemoryCopy, reserved_source), 64);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_pitch), 72);
+        assert_eq!(offset_of!(CudaMemoryCopy, source_height), 80);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_offsets), 88);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_memory_type), 120);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_host), 128);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_device), 136);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_array), 144);
+        assert_eq!(offset_of!(CudaMemoryCopy, reserved_destination), 152);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_pitch), 160);
+        assert_eq!(offset_of!(CudaMemoryCopy, destination_height), 168);
+        assert_eq!(offset_of!(CudaMemoryCopy, width_in_bytes), 176);
+        assert_eq!(offset_of!(CudaMemoryCopy, height), 184);
+        assert_eq!(offset_of!(CudaMemoryCopy, depth), 192);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_cuda_kernel_node_parameters_layout() {
+        assert_eq!(size_of::<CudaKernelNodeParameters>(), 72);
+        assert_eq!(align_of::<CudaKernelNodeParameters>(), 8);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, function), 0);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, grid), 8);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, block), 20);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, shared_memory_bytes), 32);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, parameters), 40);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, extra), 48);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, kernel), 56);
+        assert_eq!(offset_of!(CudaKernelNodeParameters, context), 64);
     }
 
     #[test]
@@ -1003,7 +1060,7 @@ pub(crate) mod tests {
         assert!(matches!(
             unsafe { bootstrap.resolve::<CuInit>("cuInit\0suffix") },
             Err(Error::Internal { message, .. })
-                if message == "CUDA entry point name must not contain a NUL byte",
+                if message == "a CUDA entry point name must not contain a NUL byte",
         ));
         assert_eq!(STATE.with_borrow(|state| state.queries.len()), 0);
     }
@@ -1014,7 +1071,7 @@ pub(crate) mod tests {
         assert!(matches!(
             unsafe { bootstrap.resolve::<[usize; 2]>("cuInit") },
             Err(Error::Internal { message, .. })
-                if message == "CUDA entry point `cuInit` has an unsupported function pointer representation",
+                if message == "the CUDA entry point `cuInit` has an unsupported function pointer representation",
         ));
     }
 
@@ -1026,7 +1083,7 @@ pub(crate) mod tests {
             unsafe { bootstrap.resolve::<CuInit>("cuInit") },
             Err(Error::Unavailable { message, .. })
                 if message ==
-                    "CUDA driver could not resolve required entry point `cuInit` at API version 12.0: the symbol \
+                    "the CUDA driver could not resolve entry point `cuInit` at API version 12.0: the symbol \
                      was not found",
         ));
         STATE.with_borrow_mut(|state| state.symbol_status = 2);
@@ -1034,7 +1091,7 @@ pub(crate) mod tests {
             unsafe { bootstrap.resolve::<CuInit>("cuInit") },
             Err(Error::Unavailable { message, .. })
                 if message ==
-                    "CUDA driver could not resolve required entry point `cuInit` at API version 12.0: the \
+                    "the CUDA driver could not resolve entry point `cuInit` at API version 12.0: the \
                      requested API version is insufficient for the symbol",
         ));
         STATE.with_borrow_mut(|state| state.symbol_status = 42);
@@ -1042,7 +1099,7 @@ pub(crate) mod tests {
             unsafe { bootstrap.resolve::<CuInit>("cuInit") },
             Err(Error::Unavailable { message, .. })
                 if message ==
-                    "CUDA driver could not resolve required entry point `cuInit` at API version 12.0: the driver \
+                    "the CUDA driver could not resolve entry point `cuInit` at API version 12.0: the driver \
                      reported unknown query status 42",
         ));
     }
@@ -1055,7 +1112,7 @@ pub(crate) mod tests {
             unsafe { bootstrap.resolve::<CuInit>("cuInit") },
             Err(Error::Unavailable { message, .. })
                 if message ==
-                    "CUDA driver could not resolve required entry point `cuInit` at API version 12.0: the driver \
+                    "the CUDA driver could not resolve entry point `cuInit` at API version 12.0: the driver \
                      returned a null pointer despite reporting success",
         ));
     }
@@ -1068,19 +1125,6 @@ pub(crate) mod tests {
             unsafe { bootstrap.resolve::<CuInit>("cuInit") },
             Err(Error::Driver { operation, code: 701, name, message, .. })
                 if operation == "cuGetProcAddress_v2"
-                    && name == "CUDA_ERROR_TEST"
-                    && message == "injected test failure",
-        ));
-    }
-
-    #[test]
-    fn test_bootstrap_api_validate_status() {
-        let bootstrap = test_bootstrap();
-        assert_eq!(bootstrap.validate_status(SUCCESS, "cuInit"), Ok(()));
-        assert!(matches!(
-            bootstrap.validate_status(701, "cuInit"),
-            Err(Error::Driver { operation, code: 701, name, message, .. })
-                if operation == "cuInit"
                     && name == "CUDA_ERROR_TEST"
                     && message == "injected test failure",
         ));
@@ -1178,20 +1222,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_driver_error() {
-        let bootstrap = test_bootstrap();
-        let error = driver_error(701, "cuInit", bootstrap.get_error_name, bootstrap.get_error_string);
+    fn test_validate_driver_status() {
+        STATE.with_borrow_mut(|state| *state = TestBootstrapState::default());
+        assert_eq!(validate_driver_status(SUCCESS, "cuInit", get_error_name, get_error_string), Ok(()));
+        assert!(STATE.with_borrow(|state| state.diagnostic_queries.is_empty()));
+
         assert!(matches!(
-            error,
-            Error::Driver { operation, code: 701, name, message, .. }
-                if operation == "cuInit"
-                    && name == "CUDA_ERROR_TEST"
-                    && message == "injected test failure",
+            validate_driver_status(701, "cuInit", get_error_name, get_error_string),
+            Err(Error::Driver { operation, code: 701, name, message, .. })
+                if operation == "cuInit" && name == "CUDA_ERROR_TEST" && message == "injected test failure",
         ));
+        assert_eq!(
+            STATE.with_borrow(|state| state.diagnostic_queries.clone()),
+            [("cuGetErrorName", 701), ("cuGetErrorString", 701)],
+        );
     }
 
     #[test]
-    fn test_driver_error_diagnostic_failures() {
+    fn test_driver_error() {
         let bootstrap = test_bootstrap();
         STATE.with_borrow_mut(|state| state.diagnostic_result = 1);
         let error = driver_error(701, "cuInit", bootstrap.get_error_name, bootstrap.get_error_string);

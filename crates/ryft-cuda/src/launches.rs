@@ -789,7 +789,13 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+    #[cfg(feature = "cutile")]
+    use ryft_core::{Add, ArrayType, DataType, ReferenceRead, ReferenceWrite};
+    #[cfg(feature = "cutile")]
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
+    #[cfg(feature = "cutile")]
+    use crate::kernels::cutile::CompiledKernel;
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     use crate::tests::test_artifact;
@@ -823,6 +829,32 @@ pub(crate) mod tests {
                 1i32.into(),
             ],
         )
+    }
+
+    /// A subdivided sum and a copy with the same parameter declarations but different input reads.
+    #[cfg(feature = "cutile")]
+    pub(crate) fn split_sum(elements: usize, both: bool) -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::I64, [elements]);
+        let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
+        let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input.clone(), input, output]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let left = references[0].read()?;
+            let value = if both { left.add(&references[1].read()?)? } else { left };
+            references[2].write(&value)
+        })
+        .unwrap()
+    }
+
+    /// Adds two vectors whose starts lie one element to either side of the output. Both need snapshots.
+    #[cfg(feature = "cutile")]
+    pub(crate) fn shifted_sum() -> (CompiledKernel, CudaKernelLaunch<'static>) {
+        let output = fixture_output_for(&split_sum(4097, true).verify().unwrap());
+        let arguments = [0x1000000, 0x1000010, 0x1000008]
+            .into_iter()
+            .flat_map(|address| [CudaKernelArgument::from(test_device_pointer(address)), 4097i32.into(), 1i32.into()])
+            .collect::<Vec<_>>();
+        (output, CudaKernelLaunch::new(test_stream(42), arguments))
     }
 
     #[test]
@@ -1307,5 +1339,30 @@ pub(crate) mod tests {
         let parameters = CudaLaunchParameters::new(&artifact.with_launch_dimensions(dimensions), &launch).unwrap();
         assert_eq!(parameters.section_count(), 1);
         assert_eq!(parameters.scratch_bytes(), 4 * size);
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_launch_parameters_bind_padded_snapshots() {
+        let (output, launch) = shifted_sum();
+        launch.validate(output.artifact()).unwrap();
+        let mut parameters = CudaLaunchParameters::new(output.artifact(), &launch).unwrap();
+        assert_eq!(parameters.section_count(), 1);
+
+        // One element past 32 KiB leaves 248 bytes of padding before the second 256-byte aligned snapshot.
+        let bytes = 4097 * size_of::<i64>();
+        let second = 0x100000 + 32 * 1024 + 256;
+        assert_eq!(parameters.scratch_bytes(), bytes + 248 + bytes);
+        assert_eq!(
+            parameters.bind(0x100000, 0).collect::<Vec<_>>(),
+            [(0x100000, 0x1000000, bytes), (second, 0x1000010, bytes)],
+        );
+
+        // SAFETY: The two input slots point to live host storage for the bound device addresses.
+        unsafe {
+            assert_eq!(*parameters.pointers[0].cast::<u64>(), 0x100000);
+            assert_eq!(*parameters.pointers[3].cast::<u64>(), second);
+        }
+        assert_eq!(parameters.pointers[6], launch.arguments()[6].parameter_pointer());
     }
 }

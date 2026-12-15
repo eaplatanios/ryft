@@ -36,10 +36,10 @@ pub enum Error {
     #[error("{message}")]
     Internal { message: String, backtrace: String },
 
-    #[error("CUDA driver function `{operation}` failed with `{name}` ({code}): {message}")]
+    #[error("the CUDA driver function `{operation}` failed with `{name}` ({code}): {message}")]
     Driver { operation: String, code: i32, name: String, message: String, backtrace: String },
 
-    #[error("CUDA kernel submission may have happened: {cause}")]
+    #[error("the CUDA kernel may have been submitted: {cause}")]
     Submission {
         #[source]
         cause: Box<Self>,
@@ -185,7 +185,7 @@ mod tests {
         let error = Error::driver("cuInit", 999, "CUDA_ERROR_UNKNOWN", "test diagnostic");
         assert_eq!(
             error.to_string(),
-            "CUDA driver function `cuInit` failed with `CUDA_ERROR_UNKNOWN` (999): test diagnostic",
+            "the CUDA driver function `cuInit` failed with `CUDA_ERROR_UNKNOWN` (999): test diagnostic",
         );
         assert!(matches!(
             error,
@@ -198,7 +198,7 @@ mod tests {
     fn test_error_submission() {
         let cause = Error::internal("event record failed");
         let error = Error::submission(cause.clone());
-        assert_eq!(error.to_string(), "CUDA kernel submission may have happened: event record failed");
+        assert_eq!(error.to_string(), "the CUDA kernel may have been submitted: event record failed");
         assert_eq!(std::error::Error::source(&error).map(ToString::to_string).as_deref(), Some("event record failed"));
         assert_eq!(error, Error::Submission { cause: Box::new(cause) });
     }
@@ -236,7 +236,7 @@ mod tests {
         assert!(
             Error::take_cleanup_errors()
                 .iter()
-                .all(|error| !error.to_string().starts_with("cleanup observation "))
+                .all(|error| !error.to_string().starts_with("cleanup observation ")),
         );
     }
 
@@ -251,7 +251,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "CUDA driver function `cuModuleLoadDataEx` failed with `CUDA_ERROR_NO_BINARY_FOR_GPU` (209): \
+            "the CUDA driver function `cuModuleLoadDataEx` failed with `CUDA_ERROR_NO_BINARY_FOR_GPU` (209): \
              no kernel image is available for execution on the device",
         );
         assert_eq!(

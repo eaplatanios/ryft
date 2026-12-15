@@ -22,10 +22,10 @@ use crate::{
 /// The stream and caller-supplied device allocations are borrowed for `'o`. Keep the owning context current on
 /// this thread. The graph owns any temporary storage needed to preserve partially overlapping inputs.
 ///
-/// Each [`Self::launch`] enqueues the same commands, pointers and scalar arguments. Update live metadata or state
-/// **in place** in stream order. For new addresses, scalars or weights, capture another graph, stop submitting to
-/// the old one and [shut it down](Self::shutdown) before reclaiming its resources. A failed replacement does not
-/// modify the original graph.
+/// Each [`Self::launch`] enqueues the same commands, pointers and scalar arguments. You can update metadata, state
+/// and weights in place on the captured stream. To change a device address or a scalar passed by value, capture a
+/// replacement graph. Stop submitting to the old graph and [shut it down](Self::shutdown) before reclaiming its
+/// resources. A failed replacement leaves the original graph intact.
 ///
 /// Replay is asynchronous. Wait with [`Self::synchronize`] before consuming results on the host. Prefer explicit
 /// shutdown, which drains outstanding work and reports errors directly. Dropping an open graph attempts the same
@@ -100,6 +100,33 @@ impl<'o> CudaKernelGraph<'o> {
     /// when releasing the graph, including on drop. If cleanup cannot establish completion or destroy a graph,
     /// retain the affected resources until the external owner tears down the context. This includes failures
     /// reported during rollback or by [`Error::take_cleanup_errors`].
+    ///
+    /// # Examples
+    ///
+    /// Capture a gather followed by an update that reads the gathered values and adds them to a running total.
+    /// Both replays use the same buffers. The second update sees the total written by the first. The caller must
+    /// uphold the capture and [replay](Self::launch) contracts for both steps, including on early return.
+    ///
+    /// ```no_run
+    /// use ryft_cuda::{CudaKernelArtifact, CudaKernelGraph, CudaKernelLaunch, CudaVersion, Error};
+    ///
+    /// unsafe fn accumulate_twice<'o>(
+    ///     version: CudaVersion,
+    ///     gather: &CudaKernelArtifact,
+    ///     read: &CudaKernelLaunch<'o>,
+    ///     update: &CudaKernelArtifact,
+    ///     write: &CudaKernelLaunch<'o>,
+    /// ) -> Result<(), Error> {
+    ///     // SAFETY: The caller supplies trusted kernels and matching frames on one exclusive stream.
+    ///     let mut graph = unsafe { CudaKernelGraph::capture(version, &[(gather, read), (update, write)]) }?;
+    ///     // SAFETY: The caller retains valid bindings for both steps. Stream order protects the shared total.
+    ///     unsafe {
+    ///         graph.launch()?;
+    ///         graph.launch()?;
+    ///     }
+    ///     graph.shutdown()
+    /// }
+    /// ```
     pub unsafe fn capture(
         cuda_version: CudaVersion,
         launches: &[(&CudaKernelArtifact, &CudaKernelLaunch<'o>)],
@@ -493,7 +520,7 @@ pub(super) mod tests {
     #[cfg(feature = "cutile")]
     use crate::launchers::tests::TestContext;
     #[cfg(feature = "cutile")]
-    use crate::launches::tests::shifted_copy;
+    use crate::launches::tests::{shifted_copy, shifted_sum};
     use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact};
     #[cfg(feature = "cutile")]
@@ -563,7 +590,8 @@ pub(super) mod tests {
         outputs: *mut *mut c_void,
         address: u64,
     ) -> i32 {
-        if count != 5 || !matches!(address, 100 | 0x1000000 | 0x1000008 | 0x1200000 | 0x1600000 | 0x1600008) {
+        if count != 5 || !matches!(address, 100 | 0x1000000 | 0x1000008 | 0x1000010 | 0x1200000 | 0x1600000 | 0x1600008)
+        {
             return 1;
         }
         RESPONSES.with_borrow(|responses| {
@@ -868,16 +896,31 @@ pub(super) mod tests {
         assert_eq!(&trace[start..start + expected.len()], expected);
         assert_eq!(trace.iter().filter(|&&call| call == "cuMemAllocAsync").count(), 1);
         assert!(trace.ends_with(&["cuGraphExecDestroy", "cuGraphDestroy", "cuMemFreeAsync", "cuModuleUnload"]));
+    }
 
-        // A copy error must still end capture and release the shared allocation during rollback.
-        let driver = graph_driver(artifact);
-        fail("cuMemcpyDtoDAsync", [703]);
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_kernel_graph_capture_second_copy_failure() {
+        let (output, launch) = shifted_sum();
+        let launches = [(output.artifact(), &launch)];
+        let stream = CudaKernelGraph::validate_launches(&launches).unwrap();
+        RESPONSES.with_borrow_mut(|responses| *responses = Responses::default());
+        let driver = graph_driver(output.artifact());
+        fail("cuMemcpyDtoDAsync", [ffi::SUCCESS, 703]);
+        // SAFETY: The mock driver receives a validated frame and never dereferences the device addresses.
         let result = unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) };
         assert!(matches!(result, Err(Error::Driver { operation, code: 703, .. }) if operation == "cuMemcpyDtoDAsync"));
+
+        // The first copy is already recorded. Close capture before rolling back the graph and its shared allocation.
         let trace = calls();
-        assert!(trace.contains(&"cuStreamEndCapture"));
+        let start = trace.iter().position(|name| *name == "cuStreamBeginCapture").unwrap();
+        assert_eq!(
+            &trace[start..start + 4],
+            ["cuStreamBeginCapture", "cuMemcpyDtoDAsync", "cuMemcpyDtoDAsync", "cuStreamEndCapture"],
+        );
         assert!(!trace.contains(&"cuLaunchKernel"));
-        assert!(trace.ends_with(&["cuMemFreeAsync", "cuModuleUnload"]));
+        assert_eq!(trace.iter().filter(|&&call| call == "cuMemFreeAsync").count(), 1);
+        assert!(trace.ends_with(&["cuGraphDestroy", "cuMemFreeAsync", "cuModuleUnload"]));
     }
 
     #[test]
@@ -1149,7 +1192,7 @@ pub(super) mod tests {
 
     #[cfg(feature = "cutile")]
     #[test]
-    fn test_cuda_kernel_graph_launch_workload() {
+    fn test_cuda_kernel_graph_launch_interpreted_workload() {
         let [gather, update] = definitions();
         let first = fixture_output_for(&gather.verify().unwrap());
         let second = fixture_output_for(&update.verify().unwrap());
@@ -1436,6 +1479,36 @@ pub(super) mod tests {
             drop(graph);
             assert_eq!(calls(), trace);
         }
+    }
+
+    #[cfg(feature = "cutile")]
+    #[test]
+    fn test_cuda_kernel_graph_shutdown_scratch_release_failure() {
+        let (output, launch) = shifted_sum();
+        let launches = [(output.artifact(), &launch)];
+        let stream = CudaKernelGraph::validate_launches(&launches).unwrap();
+        RESPONSES.with_borrow_mut(|responses| *responses = Responses { nodes: 3, ..Responses::default() });
+        let driver = graph_driver(output.artifact());
+        // SAFETY: Only the mock driver receives the validated frame and synthetic handles.
+        let mut graph = unsafe { CudaKernelGraph::capture_with_driver(driver, stream, &launches) }.unwrap();
+        // SAFETY: Replay uses the same mock stream and bindings retained through shutdown.
+        assert_eq!(unsafe { graph.launch() }, Ok(()));
+        fail("cuMemFreeAsync", [709]);
+        let error = graph.shutdown().unwrap_err();
+        assert!(matches!(error, Error::Driver { ref operation, code: 709, .. } if operation == "cuMemFreeAsync"));
+
+        // Drain the replay before release. The module can still be unloaded, but the failed free must never retry.
+        let trace = calls();
+        assert!(trace.ends_with(&[
+            "cuStreamSynchronize",
+            "cuGraphExecDestroy",
+            "cuGraphDestroy",
+            "cuMemFreeAsync",
+            "cuModuleUnload",
+        ]));
+        assert_eq!(graph.shutdown(), Err(error));
+        drop(graph);
+        assert_eq!(calls(), trace);
     }
 
     #[test]

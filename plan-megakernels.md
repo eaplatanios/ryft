@@ -9,7 +9,8 @@ against one ordinary implementation and deploy the measured choice.
 Mosaic copy path. [Phase 6](#phase-6--bounded-persistent-workers) adds checked cyclic grids and exact
 schedule replay. The Spark comparisons favor static assignment. Prepared dispatch and both pipeline forms
 remain opt-in. Warp specialization, physical counters and execution on three other target classes still need
-hardware access.
+hardware access. The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
+full F32 operand precision for ordinary F32 dots. The service comparison remains open.
 Keep Inkling 2 Mini as a benchmark workload.
 
 The original budget was **23,783 lines across 97 files** for Phases 1–4. Funding every kernel branch
@@ -285,6 +286,9 @@ Keep this work in the existing crates. Do not add a serving runtime to qualify a
 - [x] Exercise changing membership in a fixed-width packet, one compact readback and independent
       decisions for each page. Require exact agreement on published bytes and generations, including
       cancellation, and check lane and weight changes with the same compiled program.
+- [x] Check two-row BF16 append against serial decoding and independently replay the reduced F32
+      predictions. Preserve exact token IDs, exact cache bytes against the ordinary decoder and the
+      `2e-5` absolute log probability tolerance. Record operand precision with the results.
 - [ ] Once the service is available, supply the selected kernel and ordinary fallback under one
       contract. Start with direct gate/up and ordinary down where the precision and compiler match.
       Verify routing, outputs, aliases and state before collecting paired traces.
@@ -710,10 +714,70 @@ indicates a proposed file. Preserve module ownership and use `mod.rs` for module
 
 ### Kernel prerequisites for Phase 7
 
-The [kernel fixture](crates/experimental/src/kernels/service.rs) exercises partial grouped inputs,
-private replacement pages, a bounded result transfer and publication after cancellation. The
-[Mini experiment](crates/ryft-experiments/README.md) compares device feedback with serial execution
-using contiguous caches. These are correctness checks. The service comparison remains open.
+On December 14 the [kernel fixture](crates/experimental/src/kernels/service.rs) ran six submissions on
+the Spark with one compiled Triton program, one or two active lanes and two weight generations. Each
+submission reused a single 16-byte readback for both IDs and scores. Canceling one lane left its page
+unchanged while its peer committed. The retry, page generations, page contents and IDs matched the scalar
+control. The selected log probabilities agreed within `1e-6`. The existing 39-tick page trace also
+passed with direct, batched and paged updates on Triton, cuTile and Mosaic GPU in both trial orders.
+
+The [Mini experiment](crates/ryft-experiments/README.md#checking-greedy-feedback) ran two literal prompts
+on the pinned BF16 text checkpoint with contiguous caches. With selection compiled into the decoder,
+one selected token matched but its log probability differed by 0.095. A separate device call now consumes
+the logits so the ordinary batch and serial control share the decoder executable. Three predictions per
+row before and after replacing the output projection matched all 12 IDs and every cache byte. The maximum
+absolute log probability error was below `1.38e-7`. Each run downloaded 64 bytes of predictions, excluding the
+independent control and final cache snapshots. This checks correctness with an extra call per step.
+
+#### Matching the ordinary reference
+
+The two reduced discrepancies reproduced on GB10. For F32 and cuTile append comparisons, the
+[decoder](crates/ryft-experiments/README.md) uses the
+[XLA compilation option](crates/ryft-xla/src/compilation/options.rs)
+`with_default_f32_dot_precision(DotInputPrecision::Highest)` on both sides. It applies to dense dots
+with two F32 inputs and default precision. The compiled kernel still owns its operand precision.
+The comparisons left the GPU math libraries enabled and disabled command buffers for the custom call.
+
+- **BF16 with cuTile append.** With two rows and eight slots the first score differed by 0.0128.
+  Requesting full F32 products in attention alone fixed it. Rounding the stored values explicitly,
+  changing the ordinary update to a scatter and disabling excess precision each failed in isolation.
+  The compiled candidate retained all 12 cuTile calls. Before and after replacing the output projection,
+  all 12 IDs and every cache byte matched serial decoding. Maximum score error was below `2.04e-7`.
+  The one-row and four-row controls also passed.
+- **F32 with independent NeMo replay.** The original six IDs matched with a maximum score error of
+  0.0122. Raising precision in the linear layers and experts together brought it below `5.81e-6`.
+  The integrated runs matched all six IDs. The maximum absolute error varied from `4.68e-6` to
+  `5.81e-6` across builds. The tolerance remains `2e-5`.
+
+On the pinned BF16 text checkpoint, the ordinary batched decoder with this setting again matched all
+12 serial IDs and every cache byte. Maximum score error was below `1.87e-7`. This control uses the
+two literal prompts above. The independent NeMo check and the new cuTile comparisons use reduced weights.
+
+Two- and four-row one-step append comparisons passed with identical bits in every usable logit and cache
+leaf against an independently populated ordinary prefix. Separately, the four-row diagnostic with prefixes
+0, 1, 7 and 15 compared each incremental path to full-sequence evaluation at its own precision.
+
+| Compute type | F32 dot inputs  | Matching greedy choices | Maximum total variation |
+|--------------|-----------------|------------------------:|------------------------:|
+| BF16         | Backend default |                     3/4 |                   0.290 |
+| BF16         | Highest         |                     1/4 |                   0.560 |
+| F32          | Highest         |                     4/4 |              0.00000137 |
+
+The independent NeMo F32 and BF16 controls both selected token 10 after the seven-token prefix.
+The ordinary BF16 decoder selected 10 at the backend default and 34 at highest precision. Each external
+control agreed with three of four predictions at the default and two of four at highest precision.
+The intermediate `High` setting reproduced the original two-row failure. Keep the backend default for
+standalone BF16 and projection runs. Use `--f32-dot-precision highest` for a separate ordinary control
+against the paired append run. Keep the four-row signature out of service until the first divergent
+intermediate value is understood. Requalify performance at matching precision before choosing a variant.
+
+The Triton reload control exposed a separate crash on the unchanged revision while destroying the first
+executable. The PJRT type registration record now keeps the deleter alive through the call. All 15
+cases, including the `#[kernel]` F32 dot with explicit highest precision, matched their oracles after
+reload, preserved their inputs and released their executables.
+
+The local archives `.tasks/phase7_prerequisites_spark.zip` and `.tasks/kernel_numerics_spark.zip` hold
+the original results and follow-up comparisons, respectively. The service comparison remains open.
 
 ### What changed
 

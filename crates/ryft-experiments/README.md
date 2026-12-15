@@ -57,6 +57,12 @@ result downloads and validation. They measure one invocation at a time. GPU work
 use a device trace to measure kernel execution and launch gaps. The warmup and final logits downloads bracket
 the measured calls in the trace. Both downloads transfer `final_logits_bytes` bytes.
 
+F32 runs and `--append-kernel` comparisons request `DotInputPrecision::Highest` for ordinary F32 dots in both
+the candidate and reference. This includes F32 attention products in a BF16 step. Other BF16 runs keep the
+backend default. Override either choice with `--f32-dot-precision default`, `high` or `highest`. Check the
+reported `f32_dot_precision` before comparing results or timings. Changing F32 products can change expert
+routing and predictions even when the cache stores BF16.
+
 Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned
 [Inkling 2 Mini release][ryft-models], pass `--mini <directory>`. The binary verifies the release configuration
 and file digest, then streams one leaf at a time. The floating projector rounds its expert weights to the
@@ -70,14 +76,16 @@ compilation, executable scratch and the full-sequence comparison. On memory-limi
 On CUDA, add `cuda-13,cutile` to the features, set `RYFT_CUTILE_TILEIRAS` to the trusted assembler and run
 with `--platform cuda --compute-type bf16 --append-kernel`. Disable graph capture throughout the run with
 `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. The binary then also builds the same prefix independently with
-the ordinary compiled step, compares the final logits and checks every output cache leaf byte for byte.
+the ordinary compiled step and requires bitwise agreement on the final logits and every output cache leaf.
+The `ordinary_comparison` field records the number of differing logits and the first and largest mismatches.
 On a state mismatch, the report records the differing leaves, byte counts and first differing bytes before
 the process returns an error. The full-sequence comparison reports differences even when both incremental
 paths agree. Small changes in BF16 reduction order can affect expert selection and the greedy token.
 The top-level samples time cuTile first. The `ordinary` field holds a second series from the ordinary step.
 Each series starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy
 size in `final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed
-order. Collect ordinary-only runs separately to check for drift.
+order. For a separate ordinary-only control, omit `--append-kernel` and pass `--f32-dot-precision highest`
+to match the default precision of the paired run.
 
 ### Checking greedy feedback
 

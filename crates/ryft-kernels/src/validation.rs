@@ -1980,9 +1980,7 @@ mod tests {
             let predicate = level.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
             let shared = level.import_region(program.entry_region_ref());
             let condition = ConditionOperation::new();
-            level
-                .add_instruction(condition.clone(), vec![shared, shared], vec![predicate, left, right], None)
-                .unwrap();
+            level.add_instruction(condition, vec![shared, shared], vec![predicate, left, right], None).unwrap();
             level.add_instruction(condition, vec![shared, shared], vec![predicate, right, left], None).unwrap();
             program = build(level, vec![]);
         }

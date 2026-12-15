@@ -101,8 +101,9 @@ impl Compiler {
     /// [configuration key](KernelCompilerConfiguration::configuration_key)
     /// for its recorded target, code generation options and schedule. Both [`KernelCompiler::admit`] and
     /// [`KernelCompiler::compile`] fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`].
-    /// Configuration records must match the compiler's [lowering digest](crate::kernels::cutile::lowering_sha256)
-    /// after any reviewed compatibility mapping. They cannot authenticate native code or its producer.
+    /// When the current [lowering](crate::kernels::cutile::lowering_sha256) accepts an earlier producer's digest,
+    /// the restored compiler retains that digest for exact binding and tuning lookups. Configuration records cannot
+    /// authenticate native code or its producer.
     ///
     /// # Errors
     ///
@@ -178,7 +179,7 @@ impl Compiler {
     /// Checks cancellation and the remaining wall-clock budget before starting work or launching a tool.
     fn validate_progress(&self, deadline: Instant) -> Result<(), Error> {
         let reason = if self.cancellation.load(Ordering::Acquire) {
-            "cancelled before launch"
+            "canceled before launch"
         } else if Instant::now() >= deadline {
             "timed out"
         } else {
@@ -338,7 +339,7 @@ impl Compiler {
             child,
             || {
                 if self.cancellation.load(Ordering::Acquire) {
-                    return Ok(Some("cancelled"));
+                    return Ok(Some("canceled"));
                 }
                 let size = stdout_reader.metadata()?.len().max(stderr_reader.metadata()?.len());
                 Ok((size > options.maximum_diagnostic_bytes() as u64)
@@ -543,7 +544,7 @@ impl KernelCompiler for Compiler {
             // The tools can change between the probe and assembly. Never publish the new image under an old key.
             pinned.validate_files()?;
             if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Tool { reason: "cancelled".into(), stdout, stderr });
+                return Err(Error::Tool { reason: "canceled".into(), stdout, stderr });
             }
             if Instant::now() >= deadline {
                 return Err(Error::Tool { reason: "timed out".into(), stdout, stderr });
@@ -1184,11 +1185,18 @@ mod tests {
                 if message == "recorded compiler configuration cannot admit or compile kernels",
         ));
 
-        // Oversized, malformed, and stale configurations are rejected.
+        // The size limit includes JSON whitespace.
+        let mut padded = bytes.clone();
+        padded.resize(MAXIMUM_MANIFEST_BYTES, b' ');
+        let restored = Compiler::from_configuration(&padded).unwrap();
+        assert_eq!(restored.configuration_key(&target, &options, &schedule).unwrap(), bytes);
+        padded.push(b' ');
         assert!(matches!(
-            Compiler::from_configuration(&vec![b' '; MAXIMUM_MANIFEST_BYTES + 1]),
+            Compiler::from_configuration(&padded),
             Err(Error::Invalid { message }) if message == "compiler configuration exceeds 1 MiB",
         ));
+
+        // Malformed and stale configurations are rejected.
         assert!(matches!(Compiler::from_configuration(b"not-json"), Err(Error::Json(_))));
 
         let mut wrong_digest = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
@@ -1310,11 +1318,11 @@ mod tests {
                 if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("timed out", "", ""),
         ));
         let cancellation = Arc::new(AtomicBool::new(true));
-        let cancelled = linked_compiler.with_cancellation(cancellation);
+        let canceled = linked_compiler.with_cancellation(cancellation);
         assert!(matches!(
-            cancelled.versions(&options, deadline()),
+            canceled.versions(&options, deadline()),
             Err(Error::Tool { reason, stdout, stderr })
-                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("cancelled before launch", "", ""),
+                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("canceled before launch", "", ""),
         ));
 
         // A fresh compiler reports the outdated toolkit diagnostic.
@@ -1502,15 +1510,13 @@ mod tests {
         ));
         assert!(!marker.exists());
 
-        let error = run(&compiler, &directory, "printf partial; printf failure >&2; sleep 30", &options).unwrap_err();
-        match error {
-            Error::Tool { reason, stdout, stderr } => {
-                assert_eq!(reason, "timed out");
-                assert_eq!(stdout, "partial");
-                assert_eq!(stderr, "failure");
-            }
-            error => panic!("unexpected error: {error}"),
-        }
+        // A timeout can interrupt the shell before it writes anything. Exercise partial diagnostics on cancellation
+        // below, where the child signals when it has finished writing.
+        assert!(matches!(
+            run(&compiler, &directory, "exec /bin/sleep 30", &options),
+            Err(Error::Tool { reason, stdout, stderr })
+                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("timed out", "", ""),
+        ));
     }
 
     #[cfg(unix)]
@@ -1523,25 +1529,26 @@ mod tests {
         assert!(matches!(
             error,
             Error::Tool { reason, stdout, stderr }
-                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("cancelled before launch", "", ""),
+                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("canceled before launch", "", ""),
         ));
         cancellation.store(false, Ordering::Release);
         let signal = cancellation.clone();
         let ready = directory.join("ready");
         let thread = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(ready.exists());
             signal.store(true, Ordering::Release);
+            assert!(ready.exists());
         });
-        let error = run(&compiler, &directory, "printf started; : > ready; sleep 30", &Options::default()).unwrap_err();
+        let script = "printf partial; printf failure >&2; : > ready; exec /bin/sleep 30";
+        let error = run(&compiler, &directory, script, &Options::default()).unwrap_err();
         thread.join().unwrap();
         assert!(matches!(
             error,
             Error::Tool { reason, stdout, stderr }
-                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("cancelled", "started", ""),
+                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("canceled", "partial", "failure"),
         ));
     }
 
@@ -1823,7 +1830,7 @@ mod tests {
         cancellation.store(true, Ordering::Release);
         assert!(matches!(
             compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()),
-            Err(KernelCompilationError::Compiler(Error::Tool { reason, .. })) if reason == "cancelled before launch",
+            Err(KernelCompilationError::Compiler(Error::Tool { reason, .. })) if reason == "canceled before launch",
         ));
     }
 
@@ -2004,7 +2011,7 @@ mod tests {
     #[test]
     fn test_compiler_compile_timeout() {
         let (_guard, directory) = directory();
-        let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, "printf started\n/bin/sleep 30"));
+        let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, "exec /bin/sleep 30"));
         let target = Target::new(12, 1).unwrap();
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
@@ -2016,9 +2023,9 @@ mod tests {
         assert!(matches!(
             error,
             KernelCompilationError::Compiler(Error::Tool { reason, stdout, stderr })
-                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("timed out", "started", ""),
+                if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("timed out", "", ""),
         ));
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!((options.compiler_timeout()..Duration::from_secs(10)).contains(&start.elapsed()));
     }
 
     #[cfg(unix)]
@@ -2103,19 +2110,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_supervise_reaps_after_failed_termination() {
-        let child = Command::new("/bin/sleep").arg("0.6").process_group(0).spawn().unwrap();
+        // Keep the child alive until the supervisor hands it to the reaper, regardless of scheduling delays.
+        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
         let pid = child.id();
-        let start = Instant::now();
-        let result = supervise(
-            child,
-            || Ok(None),
-            start + Duration::from_millis(20),
-            |child_pid| {
-                assert_eq!(child_pid, pid);
-                assert!(!has_exited(pid).unwrap());
-                Err(io::Error::from_raw_os_error(libc::EPERM))
-            },
-        );
+        let (sender, receiver) = mpsc::channel();
+        let supervisor = std::thread::spawn(move || {
+            let result = supervise(
+                child,
+                || Ok(None),
+                Instant::now(),
+                |child_pid| {
+                    assert_eq!(child_pid, pid);
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                },
+            );
+            sender.send(result).unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        supervisor.join().unwrap();
         assert_eq!(
             result.unwrap_err(),
             format!(
@@ -2123,8 +2136,10 @@ mod tests {
                 io::Error::from_raw_os_error(libc::EPERM),
             ),
         );
-        assert!(start.elapsed() < Duration::from_millis(500));
-        while start.elapsed() < Duration::from_secs(3) {
+        assert!(!has_exited(pid).unwrap());
+        drop(input);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
             match has_exited(pid) {
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
                 Ok(_) => std::thread::sleep(Duration::from_millis(10)),

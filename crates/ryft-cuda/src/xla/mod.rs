@@ -53,6 +53,7 @@ use ryft_xla::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::artifacts::CudaInputSnapshots;
 use crate::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArgument, CudaKernelArtifact, CudaKernelCacheLimits,
     CudaKernelLaunchDimensions, CudaKernelLauncher, CudaKernelParameterBinding, Error,
@@ -137,6 +138,12 @@ pub struct CudaKernelCustomCallAdapter {
 }
 
 impl CudaKernelCustomCallAdapter {
+    /// Stable identifier of the CUDA payload schema for compiler adapters that delegate to this adapter.
+    /// The current contract includes the mandatory `snapshot_inputs` flag. The label predates that field
+    /// and is part of persisted bindings. XLA versioned its executable cache when the field was introduced.
+    /// Change this identifier for incompatible payload changes.
+    pub const PAYLOAD_SCHEMA: &'static str = "binary image and effective input and output layouts";
+
     /// Creates a mapping of pointer arguments for the registered `target_name`. Each entry in `parameter_order`
     /// is a zero-based index into [`KernelCallOperation::parameters`](ryft_kernels::KernelCallOperation::parameters).
     /// List each logical array exactly once in the order the CUDA kernel expects its pointers.
@@ -174,6 +181,11 @@ impl CudaKernelCustomCallAdapter {
     /// batching policy. The built-in [CUDA target](CUDA_KERNEL_CUSTOM_CALL_TARGET) also requires matching runtime
     /// requirements. Other targets can declare their own.
     ///
+    /// For a subdivided map with multiple possible sources or destinations, use the annotated
+    /// [operation](ryft_xla::KernelCustomCall::operation). Its semantic digest identifies the body that
+    /// determines which inputs need snapshots. A raw call can restore snapshots only for a single pair
+    /// of arrays with an unambiguous destination.
+    ///
     /// When the call carries compiler identity annotations, its semantic digest must identify this exact definition
     /// and its configuration digest must be well-formed. Use
     /// [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding components to compare
@@ -192,9 +204,19 @@ impl CudaKernelCustomCallAdapter {
             .with_row_major_layouts(envelope.row_major_layouts)
             .with_assertions(envelope.assertions);
 
-        // XLA owns functional buffer aliasing at execution. Only an artifact exported for direct use needs
-        // overlap checks. Rebuild the spans from the verified kernel so the wire format needs only a flag.
+        // XLA owns functional buffer aliasing. For direct execution, a raw signature identifies the
+        // snapshot slots only if exactly two arrays participate and they cannot exchange roles. With
+        // more parameters another body can leave an input unused, changing both copies and sectioning.
         let artifact = if envelope.snapshot_inputs {
+            let bindings = &envelope.argument_bindings;
+            if !operation.has_kernel_attribute()
+                && (bindings.len() != 2
+                    || bindings.iter().all(|binding| matches!(binding, CudaKernelBufferBinding::ReadWrite { .. })))
+            {
+                return Err(KernelCallError::Invalid {
+                    message: "ambiguous CUDA snapshot bindings require an annotated kernel call".to_owned(),
+                });
+            }
             artifact.with_input_snapshots(kernel, adapter.parameters())?
         } else {
             artifact
@@ -446,7 +468,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Ext
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         Ok(serde_json::to_vec(&(
             2u32,
-            "binary image and effective input and output layouts",
+            Self::PAYLOAD_SCHEMA,
             &self.target_name,
             &self.parameters,
             self.row_major_layouts,
@@ -460,6 +482,16 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Ext
         output: &CudaKernelArtifact,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let (envelope, operation) = self.signature(kernel, output)?;
+
+        // The generic adapter can receive a compiled image separately from its definition. Reject a
+        // mismatched plan before XLA attaches the supplied definition's semantic digest.
+        if let Some(snapshots) = output.input_snapshots()
+            && CudaInputSnapshots::new(kernel, &self.parameters)?.as_ref() != Some(snapshots)
+        {
+            return Err(KernelCallError::Invalid {
+                message: "the CUDA snapshot bindings differ from the verified kernel".to_owned(),
+            });
+        }
         envelope.attach(operation, output.bytes())
     }
 }
@@ -1277,7 +1309,8 @@ mod tests {
     };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Api, XLA_FFI_ArgType_BUFFER, XLA_FFI_AttrType_STRING, XLA_FFI_Buffer, XLA_FFI_ByteSpan,
-        XLA_FFI_DataType, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_RetType_BUFFER, XLA_FFI_State_Get_Args,
+        XLA_FFI_DataType, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_Error_Code_INTERNAL,
+        XLA_FFI_Error_Destroy_Args, XLA_FFI_Error_GetDetails_Args, XLA_FFI_RetType_BUFFER, XLA_FFI_State_Get_Args,
         XLA_FFI_State_Set_Args,
     };
     #[cfg(feature = "cuda-12")]
@@ -1659,13 +1692,13 @@ mod tests {
         assert!(matches!(
             FfiError::from(driver.clone()),
             FfiError::Internal { message, .. }
-                if message == "CUDA driver function `cuLaunchKernel` failed with `CUDA_ERROR_ASSERT` (710): \
+                if message == "the CUDA driver function `cuLaunchKernel` failed with `CUDA_ERROR_ASSERT` (710): \
                                device-side assert triggered",
         ));
         assert!(matches!(
             FfiError::from(Error::submission(driver)),
             FfiError::Internal { message, .. }
-                if message == "CUDA kernel submission may have happened: CUDA driver function `cuLaunchKernel` \
+                if message == "the CUDA kernel may have been submitted: the CUDA driver function `cuLaunchKernel` \
                                failed with `CUDA_ERROR_ASSERT` (710): device-side assert triggered",
         ));
         assert!(matches!(
@@ -2374,6 +2407,9 @@ mod tests {
         let adapter = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, [0]);
         let custom_call = KernelCustomCall::from_output(&verified, b"identity", &artifact, &adapter).unwrap();
         let (metadata, image, digest) = printed_payload(custom_call.operation());
+
+        // Keep the wire bytes and adapter identity pinned together. Revisit PAYLOAD_SCHEMA if the metadata changes.
+        assert_eq!(digest, "8f7b6870b7cc8538f15ce37da6e7cfb71ac2c0700cd4c9cb02b906c5bc81c99a");
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
         let configuration = "d276552297414cef07f1cc685586ab4690507f284b332663578d272e79639302";
         let scalar = ArrayType::scalar(DataType::I32);
@@ -2553,26 +2589,11 @@ mod tests {
 
     #[test]
     fn test_runtime_provider_with_cache_limits() {
+        let client = Platform::Cpu.client(None).unwrap();
         let limits = CudaKernelCacheLimits::new(8, 4096).unwrap();
-        // SAFETY: This test only inspects the provider identifier and CPU rejection without executing native CUDA code.
-        let provider = unsafe { runtime_provider_with_cache_limits(limits) };
-        assert_eq!(provider.identifier(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
-        let extensions = RuntimeExtensions::new().with_provider(provider.clone()).unwrap();
-        assert!(extensions.identifiers().any(|identifier| identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET));
-        let client = Platform::Cpu.client(None).unwrap();
-        assert!(matches!(
-            provider.initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)),
-            Err(XlaError::Runtime(RuntimeError::UnsupportedPlatform { identifier, platform }))
-                if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET && platform == "cpu",
-        ));
-    }
 
-    #[test]
-    fn test_runtime_provider_initialize() {
-        let client = Platform::Cpu.client(None).unwrap();
-        // SAFETY: This test only requests initialization on the CPU, which rejects the platform before loading a CUDA
-        // driver.
-        let provider = unsafe { runtime_provider() };
+        // SAFETY: The CPU client rejects CUDA initialization before loading a driver.
+        let provider = unsafe { runtime_provider_with_cache_limits(limits) };
         assert!(matches!(
             provider.initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)),
             Err(XlaError::Runtime(RuntimeError::UnsupportedPlatform { identifier, platform }))
@@ -2706,14 +2727,14 @@ mod tests {
         )?;
 
         // Sessions execute the custom calls only when their runtime extensions include the CUDA kernel runtime.
-        let session = || {
-            // SAFETY: Both sessions execute only the scalar increment below and its local reload. All submissions use
-            // buffers owned by PJRT and neither session captures graphs on the shared context.
-            let provider = unsafe { runtime_provider() };
+        let session = |limits| {
+            // SAFETY: The sessions execute only the scalar increment below and its local reload. All submissions
+            // use buffers owned by PJRT and no session captures graphs on the shared context.
+            let provider = unsafe { runtime_provider_with_cache_limits(limits) };
             let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
             Session::builder().client(client).runtime_extensions(extensions).build().unwrap()
         };
-        let producer = session();
+        let producer = session(CudaKernelCacheLimits::default());
         let definition: KernelDefinition =
             KernelDefinition::trace(definition().operation().clone(), |(references, _)| {
                 let value = ProjectedValue::new(references[0].read()?, ArrayType::scalar(DataType::I32));
@@ -2796,6 +2817,9 @@ mod tests {
                 panic!("expected a scalar array")
             };
             assert_eq!(probe_output.copy_to_host()?.elements::<i32>()?, vec![42]);
+            eprintln!("CUDA plugin executed the staged handler with instantiated call site state");
+        } else {
+            eprintln!("CUDA plugin uses the stateless handler");
         }
         let outputs = compiled.executable().execute(&producer, vec![Value::Array(input.clone())]).unwrap();
         let bytes = producer.serialize_program(compiled.program()).unwrap().unwrap();
@@ -2814,7 +2838,24 @@ mod tests {
                 if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET,
         ));
 
-        let restored_session = session();
+        // Limit the provider to eight bytes. A restored executable must respect its new session's cache budget.
+        let expected = format!(
+            "CUDA kernel artifact contains {} bytes, exceeding the per-context/device cache budget of 8 bytes",
+            artifact.image().len(),
+        );
+        let limited = session(CudaKernelCacheLimits::new(1, 8)?);
+        let program = limited.deserialize_program(lowered.lowered_program(), &bytes)?.unwrap();
+        let executable = compiled.executable().with_compiled_program(Arc::new(program));
+        let result = executable.execute(&limited, vec![Value::Array(input.clone())]).and_then(|outputs| {
+            let Value::Array(output) = &outputs[0] else { panic!("expected a scalar array") };
+            output.block_until_ready()
+        });
+        assert!(
+            matches!(&result, Err(XlaError::Pjrt(PjrtError::Unavailable { message, .. })) if message == &expected),
+            "{result:?}",
+        );
+
+        let restored_session = session(CudaKernelCacheLimits::default());
         let restored = restored_session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().runtime_requirements(), &requirements);
         let restored = compiled.executable().with_compiled_program(Arc::new(restored));
@@ -3221,6 +3262,48 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn test_instantiate_cuda_kernel_state_failures() {
+        // The setter declines ownership. Its error is an opaque sentinel with static diagnostic text.
+        unsafe extern "C" fn reject(_: *mut XLA_FFI_State_Set_Args) -> *mut XLA_FFI_Error {
+            ptr::dangling_mut()
+        }
+
+        unsafe extern "C" fn details(arguments: *mut XLA_FFI_Error_GetDetails_Args) {
+            // SAFETY: The wrapper supplies a writable argument record. The sentinel is never dereferenced.
+            let arguments = unsafe { &mut *arguments };
+            arguments.error_code = XLA_FFI_Error_Code_INTERNAL;
+            arguments.message = c"state rejected".as_ptr();
+        }
+
+        unsafe extern "C" fn destroy(_: *mut XLA_FFI_Error_Destroy_Args) {}
+
+        // No attributes are needed. Instantiation transfers a boxed validation error through the same API
+        // as a valid site. Missing state support falls back to decoding the frame at execution.
+        // SAFETY: These C records contain integers, pointers and optional callbacks. The context is opaque.
+        let (mut api, mut raw): (XLA_FFI_Api, XLA_FFI_CallFrame) = unsafe { mem::zeroed() };
+        api.struct_size = size_of_val(&api);
+        raw.struct_size = size_of_val(&raw);
+        raw.api = &api;
+        raw.context = ptr::dangling_mut();
+        // SAFETY: The records remain live and the empty argument, result and attribute lists are never indexed.
+        let frame = unsafe { FfiCallFrame::from_c_api(&mut raw) }.unwrap();
+        assert_eq!(instantiate_cuda_kernel(&frame), Ok(()));
+        assert!(CudaCallSite::instantiated(&frame.context().unwrap()).unwrap().is_none());
+
+        // A concrete setter error must propagate after reclaiming the untransferred state.
+        api.XLA_FFI_State_Set = Some(reject);
+        api.XLA_FFI_Error_GetDetails = Some(details);
+        api.XLA_FFI_Error_Destroy = Some(destroy);
+        raw.api = &api;
+        // SAFETY: The callbacks above use only the live records and static diagnostic.
+        let frame = unsafe { FfiCallFrame::from_c_api(&mut raw) }.unwrap();
+        assert!(matches!(
+            instantiate_cuda_kernel(&frame),
+            Err(FfiError::Internal { message, .. }) if message == "state rejected",
+        ));
     }
 
     #[test]

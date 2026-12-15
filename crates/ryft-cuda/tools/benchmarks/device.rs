@@ -4,6 +4,7 @@
 //! the same pointers. Stream events measure execution independently of the host clock around submission.
 
 use std::ffi::c_void;
+use std::marker::{PhantomData, PhantomPinned};
 use std::ptr;
 use std::time::Instant;
 
@@ -12,35 +13,50 @@ use ryft_cuda_before as baseline;
 
 use super::{ELEMENTS, Result};
 
-/// Opaque driver handle, confined to the fixture.
-type Handle = *mut c_void;
+macro_rules! opaque_type {
+    // Declare a distinct pointee for each kind of driver handle.
+    ($visibility:vis $name:ident) => {
+        // We represent opaque C types as structs with a particular structure that is following the convention
+        // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+        #[repr(C)]
+        $visibility struct $name {
+            _data: [u8; 0],
+            _marker: PhantomData<(*mut u8, PhantomPinned)>,
+        }
+    };
+}
+
+opaque_type!(CUctx_st);
+opaque_type!(CUstream_st);
+opaque_type!(CUevent_st);
+opaque_type!(pub(super) CUmemoryPool_st);
 
 // Link only the benchmark executable to the Linux driver. No CUDA toolkit headers or runtime library are needed.
 #[link(name = "libcuda.so.1", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn cuInit(flags: u32) -> i32;
-    fn cuCtxCreate_v2(context: *mut Handle, flags: u32, device: i32) -> i32;
-    fn cuCtxDestroy_v2(context: Handle) -> i32;
-    fn cuStreamCreate(stream: *mut Handle, flags: u32) -> i32;
-    fn cuStreamSynchronize(stream: Handle) -> i32;
+    fn cuCtxCreate_v2(context: *mut *mut CUctx_st, flags: u32, device: i32) -> i32;
+    fn cuCtxDestroy_v2(context: *mut CUctx_st) -> i32;
+    fn cuStreamCreate(stream: *mut *mut CUstream_st, flags: u32) -> i32;
+    fn cuStreamSynchronize(stream: *mut CUstream_st) -> i32;
     fn cuMemAlloc_v2(address: *mut u64, bytes: usize) -> i32;
     fn cuMemcpyHtoD_v2(address: u64, source: *const c_void, bytes: usize) -> i32;
     fn cuMemcpyDtoH_v2(destination: *mut c_void, address: u64, bytes: usize) -> i32;
-    fn cuEventCreate(event: *mut Handle, flags: u32) -> i32;
-    fn cuEventRecord(event: Handle, stream: Handle) -> i32;
-    fn cuEventElapsedTime(milliseconds: *mut f32, start: Handle, end: Handle) -> i32;
-    fn cuDeviceGetMemPool(pool: *mut Handle, device: i32) -> i32;
-    fn cuMemPoolGetAttribute(pool: Handle, attribute: i32, value: *mut c_void) -> i32;
+    fn cuEventCreate(event: *mut *mut CUevent_st, flags: u32) -> i32;
+    fn cuEventRecord(event: *mut CUevent_st, stream: *mut CUstream_st) -> i32;
+    fn cuEventElapsedTime(milliseconds: *mut f32, start: *mut CUevent_st, end: *mut CUevent_st) -> i32;
+    fn cuDeviceGetMemPool(pool: *mut *mut CUmemoryPool_st, device: i32) -> i32;
+    fn cuMemPoolGetAttribute(pool: *mut CUmemoryPool_st, attribute: i32, value: *mut c_void) -> i32;
 }
 
 /// The context owns the allocation, stream and timing events until all borrowed launches and graphs have retired.
 pub(super) struct Device {
-    context: Handle,
-    stream: Handle,
+    context: *mut CUctx_st,
+    stream: *mut CUstream_st,
     address: u64,
     words: usize,
-    start: Handle,
-    end: Handle,
+    start: *mut CUevent_st,
+    end: *mut CUevent_st,
 }
 
 macro_rules! define_frame {
@@ -60,13 +76,13 @@ macro_rules! define_frame {
                         assert!(offsets[index] <= self.words - ELEMENTS);
                         let address = self.address as usize + offsets[index] * size_of::<i64>();
                         // SAFETY: Each complete array lies in this allocation. The launch borrows its owner.
-                        unsafe { $cuda::CudaDevicePointer::from_c_api(address as Handle)? }.into()
+                        unsafe { $cuda::CudaDevicePointer::from_c_api(address as *mut c_void)? }.into()
                     }
                     $cuda::CudaKernelParameterBinding::Scalar(value) => $cuda::CudaKernelArgument::from(value),
                 });
             }
             // SAFETY: The context owns this non-default stream for the lifetime of the frame.
-            let stream = unsafe { $cuda::CudaStream::from_c_api(self.stream)? };
+            let stream = unsafe { $cuda::CudaStream::from_c_api(self.stream.cast())? };
             Ok($cuda::CudaKernelLaunch::new(stream, arguments))
         }
     };
@@ -106,7 +122,7 @@ impl Device {
     define_frame!(candidate_frame, candidate);
 
     /// Returns the current pool identity and release threshold without changing the application's policy.
-    pub(super) fn pool(&self) -> (Handle, u64) {
+    pub(super) fn pool(&self) -> (*mut CUmemoryPool_st, u64) {
         const RELEASE_THRESHOLD: i32 = 4;
         let mut pool = ptr::null_mut();
         let mut threshold = 0u64;

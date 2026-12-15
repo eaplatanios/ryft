@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 #[cfg(any(feature = "cutile", feature = "xla"))]
 use crate::CudaScalarValue;
 use crate::Error;
+use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 
 // TODO(eaplatanios): Review this module.
 
@@ -612,63 +613,21 @@ impl CudaKernelArtifact {
     /// the loaded resource cache identity, whereas changing `dynamic_shared_memory_bytes` selects a distinct content
     /// address so each dynamic shared memory configuration owns its own configured CUDA function. Device resource
     /// limits are checked when the variant is loaded and launched.
+    ///
+    /// Changing the grid does not repartition the compiled kernel. Preserve the grid of a cuTile map unless
+    /// the new dimensions still cover the full logical domain. Fewer blocks can silently leave outputs unwritten.
     pub fn with_launch_dimensions(&self, launch_dimensions: CudaKernelLaunchDimensions) -> Self {
         Self { launch_dimensions, ..self.clone() }
     }
 
-    /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single
-    /// final write can read its own parameter in place. Only reads through other parameters can need snapshots.
+    /// Binds the overlap checks for direct execution of a subdivided map.
     #[cfg(any(feature = "cutile", feature = "xla"))]
     pub(crate) fn with_input_snapshots<Extension: KernelExtension>(
         mut self,
         kernel: &VerifiedKernel<'_, Extension>,
         bindings: &[CudaKernelParameterBinding],
     ) -> Result<Self, Error> {
-        let definition = kernel.definition();
-        let mut output = None;
-        let mut inputs = Vec::new();
-        let mut has_read_write_parameter = false;
-        for (slot, binding) in bindings.iter().enumerate() {
-            let CudaKernelParameterBinding::Array(index) = *binding else { continue };
-            let reference = definition
-                .references()
-                .parameter(index)
-                .ok_or_else(|| Error::invalid_argument("CUDA snapshot binding must identify a kernel parameter"))?;
-            if reference.modes().is_empty() {
-                continue;
-            }
-
-            let array = definition.operation().parameters()[index].r#type();
-            let addressing =
-                ArrayAddressing::new(array.into_owned()).map_err(|error| Error::invalid_argument(error.to_string()))?;
-            let bytes = addressing.logical_byte_len();
-
-            has_read_write_parameter |= reference.access() == KernelParameterAccess::ReadWrite;
-            if reference.is_mutated() {
-                if output.replace((slot, bytes, addressing.element_count())).is_some() {
-                    return Err(Error::invalid_argument("CUDA snapshots require a single written parameter"));
-                }
-            } else {
-                inputs.push((slot, bytes));
-            }
-        }
-
-        if let Some((slot, bytes, elements)) = output
-            && !inputs.is_empty()
-        {
-            // Automatic subdivision uses identical shapes and fills the innermost axes first. A power-of-two
-            // element count implies every extent is a power of two, so there are no masked tails. Keep small
-            // maps on one launch because extra submissions cost more than the shorter copies save.
-            let sections = !has_read_write_parameter
-                && bytes >= 8 * 1024 * 1024
-                && elements.is_power_of_two()
-                && matches!(inputs.as_slice(), [(_, length)] if *length == bytes);
-            self.snapshots = Some(Arc::new(CudaInputSnapshots {
-                output: (slot, bytes),
-                inputs,
-                section_elements: sections.then_some(elements),
-            }));
-        }
+        self.snapshots = CudaInputSnapshots::new(kernel, bindings)?.map(Arc::new);
         Ok(self)
     }
 
@@ -856,16 +815,68 @@ impl CudaInputSnapshots {
     /// Bound the number of submissions and reuse one quarter of the input's storage as scratch.
     pub(crate) const SECTIONS: u32 = 4;
 
+    /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single
+    /// final write can read its own parameter in place. Only reads through other parameters can need snapshots.
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    pub(crate) fn new<Extension: KernelExtension>(
+        kernel: &VerifiedKernel<'_, Extension>,
+        bindings: &[CudaKernelParameterBinding],
+    ) -> Result<Option<Self>, Error> {
+        let definition = kernel.definition();
+        let mut output = None;
+        let mut inputs = Vec::new();
+        let mut has_read_write_parameter = false;
+        for (slot, binding) in bindings.iter().enumerate() {
+            let CudaKernelParameterBinding::Array(index) = *binding else { continue };
+            let reference = definition
+                .references()
+                .parameter(index)
+                .ok_or_else(|| Error::invalid_argument("CUDA snapshot binding must identify a kernel parameter"))?;
+            if reference.modes().is_empty() {
+                continue;
+            }
+
+            let array = definition.operation().parameters()[index].r#type();
+            let addressing =
+                ArrayAddressing::new(array.into_owned()).map_err(|error| Error::invalid_argument(error.to_string()))?;
+            let bytes = addressing.logical_byte_len();
+
+            has_read_write_parameter |= reference.access() == KernelParameterAccess::ReadWrite;
+            if reference.is_mutated() {
+                if output.replace((slot, bytes, addressing.element_count())).is_some() {
+                    return Err(Error::invalid_argument("CUDA snapshots require a single written parameter"));
+                }
+            } else {
+                inputs.push((slot, bytes));
+            }
+        }
+
+        if let Some((slot, bytes, elements)) = output
+            && !inputs.is_empty()
+        {
+            // Automatic subdivision uses identical shapes and fills the innermost axes first. A power-of-two
+            // element count implies every extent is a power of two, so there are no masked tails. Keep small
+            // maps on one launch because extra submissions cost more than the shorter copies save.
+            let sections = !has_read_write_parameter
+                && bytes >= 8 * 1024 * 1024
+                && elements.is_power_of_two()
+                && matches!(inputs.as_slice(), [(_, length)] if *length == bytes);
+            Ok(Some(Self { output: (slot, bytes), inputs, section_elements: sections.then_some(elements) }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Returns the output slot only for the unmodified launch of an eligible map.
     pub(crate) fn section_output(&self, dimensions: CudaKernelLaunchDimensions) -> Option<usize> {
-        // An XLA envelope can carry a grid override. Check the 1024-element blocks of cuTile's
-        // `split_elementwise` against the verified shape independently of the supplied launch dimensions.
+        // An XLA envelope can carry a grid override. Check the blocks against the verified shape
+        // independently of the supplied launch dimensions.
         let elements = self.section_elements?;
         let [blocks, 1, 1] = dimensions.grid() else { return None };
         (dimensions.block() == [1; 3]
             && dimensions.dynamic_shared_memory_bytes() == 0
             && blocks.is_multiple_of(Self::SECTIONS)
-            && (blocks as usize).checked_mul(1024) == Some(elements))
+            && (blocks as usize).checked_mul(CUTILE_BLOCK_ELEMENTS) == Some(elements))
         .then_some(self.output.0)
     }
 
@@ -1800,20 +1811,17 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_artifact_cubin_architecture() {
-        // The pre-Blackwell ABI stores the SM number in the low byte of `e_flags` and the Blackwell ABI stores it in
-        // the second byte, while accelerator flag bits and feature suffixes do not change the decoded SM number.
+        // ELF ABI 7 stores the SM number in the low byte of `e_flags` and ABI 8 stores it in the second byte.
+        // Accelerator flags and feature suffixes do not change the decoded SM number.
         assert_eq!(
             test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90").unwrap().cubin_architecture(),
             Some(90),
         );
-        let mut blackwell = test_cubin(90, &[]);
-        blackwell[7] = 0x41;
-        blackwell[8] = 8;
-        blackwell[48..52].copy_from_slice(&(0x0000_6400u32 | 0x8).to_le_bytes());
-        assert_eq!(
-            test_image(CudaArtifactFormat::Cubin, blackwell, "sm_100a").unwrap().cubin_architecture(),
-            Some(100),
-        );
+        let mut abi_8 = test_cubin(90, &[]);
+        abi_8[7] = 0x41;
+        abi_8[8] = 8;
+        abi_8[48..52].copy_from_slice(&(0x0000_6400u32 | 0x8).to_le_bytes());
+        assert_eq!(test_image(CudaArtifactFormat::Cubin, abi_8, "sm_100a").unwrap().cubin_architecture(), Some(100));
         let mut accelerated_hopper = test_cubin(90, &[]);
         accelerated_hopper[48..52].copy_from_slice(&(0x5au32 | 0x800).to_le_bytes());
         assert_eq!(

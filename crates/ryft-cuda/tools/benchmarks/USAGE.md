@@ -17,9 +17,11 @@ python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD
 
 A uses the launcher from the specified Git revision and B uses the working launcher, including unstaged edits.
 With a clean checkout, use a previous revision such as `HEAD^` to measure a change. Both builds use the working
-`Cargo.toml`, `src/kernels` and workspace dependencies so they can validate the same cuTile manifest even when
-the compiler source has changed. Choose a trusted revision compatible with the current compiler and launch API.
-The runner builds one release example linking both launchers with `cutile` in a temporary workspace.
+`Cargo.toml`, `src/kernels` and workspace dependencies because restoring the same cuTile manifest requires matching
+lowering fingerprints. Choose a trusted revision compatible with the current compiler and launch API. The runner
+builds one release example linking both launchers with `cutile` in a temporary workspace. It records the CUDA
+sources' hashes and the lockfile hashes. Other workspace crates are linked to the checkout. Keep them clean and
+unchanged during the comparison or archive their local edits separately to reproduce a run.
 
 Each workload runs serially in four fresh processes. Use `--runs 8` for more samples and `--cpu 18` to pin measurement
 to CPU 18 if available. For a host-only change, add the same-graph crossover experiment with the following command.
@@ -40,6 +42,8 @@ either direction and shifted forward by a quarter of the array. The runner check
   launches per stream wait. The other layouts use 1 and 64.
 - `fixed` keeps captures alive on one set of bindings. It measures replay for both one-word shifts, mixes
   direct calls and replays across all five layouts in 64-call batches, then measures the shifts directly (`held`).
+  After timing, it changes the input and replays each forward one-word shift twice without an intervening wait.
+  The full allocation must match both shifts in sequence, including the guards.
 - `rotating` runs the mixed workload across eight regions of the same allocation.
 - `crossover` repeats the rotating workload and measures replay alone for both one-word shifts. Both builds
   submit each live graph with its original scratch storage. Only the temporary copies of `graphs.rs` receive
@@ -58,8 +62,10 @@ reuse physical storage across captures, so distinct addresses alone cannot estab
 
 The runner prints the run directory under `target/ryft-cuda-benchmarks/` or the corresponding `CARGO_TARGET_DIR`.
 Keep `run.json` and the numbered CSV files and logs together. They identify the inputs, binaries and device,
-record individual batches and allow validation and analysis on a machine without CUDA. Replace the example
-directory below with the one printed by the runner.
+record individual batches and allow validation and analysis on a machine without CUDA. The analyzer checks
+each row's workload and run index against its file and validates first use, phase order and round order.
+For older archives without these columns, use the analyzer saved with the run. Replace the example directory
+below with the one printed by the runner.
 
 ```sh
 python3 crates/ryft-cuda/tools/benchmarks/analyze.py target/ryft-cuda-benchmarks/20261214-162433-yqtl1pq7
@@ -69,8 +75,9 @@ Times are microseconds per invocation. `host` measures CPU submission, `event` m
 including any submission gaps, and `total` includes waiting for completion. These intervals overlap. Positive
 changes mean B took longer.
 
-- `summary.csv` compares means of paired medians. Check `breakdown.csv` by process, capture order and offset,
-  `controls.csv` for replay gaps within and between builds, and `pairs.csv` for the underlying medians.
+- `summary.csv` compares means of paired medians. Treat these summaries as descriptive. Fresh processes are
+  the independent samples. Check `breakdown.csv` by process, capture order and offset, `controls.csv` for replay
+  gaps within and between builds, and `pairs.csv` for the underlying medians.
 - `first_use.csv` separates the first direct forward shift after module preload by process startup and submission
   order. Neither launcher calls `prepare`.
 - `crossed.csv` records the four replay medians per pair. In `eventAB`, A owns the graph and B submits it.

@@ -30,6 +30,7 @@ const ELEMENTS: usize = 1024 * 1024;
 const GUARD: usize = 64;
 const STRIDE: usize = 2 * ELEMENTS + 3 * GUARD;
 const CROSSOVER: bool = cfg!(feature = "benchmark-crossover");
+const SHIFTED: usize = 2;
 
 // Each pair contains the input and output offsets within one guarded region, in words.
 const CASES: [(&str, [usize; 2]); 5] = [
@@ -187,7 +188,8 @@ fn main() -> Result<()> {
     let mut output = BufWriter::new(File::create_new(output)?);
     writeln!(
         output,
-        "generation,pair,offset,phase,case,mode,burst,round,slot,host_slot,version,event_us,host_us,total_us",
+        "workload,run,generation,pair,offset,phase,case,mode,burst,round,slot,host_slot,version,\
+        event_us,host_us,total_us",
     )?;
 
     let (earlier, current) = complement()?;
@@ -283,7 +285,7 @@ fn main() -> Result<()> {
         let mut checks = 0;
 
         // Visit the one-word shifts first to keep first use independent of the other layouts.
-        for case in [2, 3, 0, 1, 4] {
+        for case in [SHIFTED, 3, 0, 1, 4] {
             expected.copy_from_slice(&input);
             let base = case * buffers;
             for &[source, destination] in &spans[base..base + buffers] {
@@ -309,12 +311,12 @@ fn main() -> Result<()> {
 
                     if assignment == 0 {
                         device.write(&input);
-                        if CASES[case].0 == "shifted" && buffers == 1 {
+                        if case == SHIFTED && buffers == 1 {
                             let [event, host, total] = device.sample(1, || submit(slot, base))?;
                             let version = direct.as_bytes()[slot] as char;
                             writeln!(
                                 output,
-                                "{generation},{pair},{offset},first,shifted,direct,1,0,{slot},{slot},\
+                                "{workload},{run},{generation},{pair},{offset},first,shifted,direct,1,0,{slot},{slot},\
                                 {version},{event:.7},{host:.7},{total:.7}",
                             )?;
                         } else {
@@ -357,9 +359,26 @@ fn main() -> Result<()> {
                 let name = CASES[case].0;
                 writeln!(
                     output,
-                    "{generation},{pair},{offset},{phase},{name},{mode},{burst},{round},{slot},\
+                    "{workload},{run},{generation},{pair},{offset},{phase},{name},{mode},{burst},{round},{slot},\
                     {host_slot},{version},{event:.7},{host:.7},{total:.7}",
                 )?;
+            }
+        }
+
+        // Reuse each fixed capture after the timed bursts with changed data and no wait between replays.
+        // Two forward shifts cancel the complements except at the first output, which still reads the original head.
+        if workload == "fixed" {
+            input[start..start + ELEMENTS].reverse();
+            expected.copy_from_slice(&input);
+            expected[start + 1] = !input[start];
+            expected[start + 2..=start + ELEMENTS].copy_from_slice(&input[start..start + ELEMENTS - 1]);
+            for group in &mut graphs {
+                device.write(&input);
+                group[SHIFTED].replay()?;
+                group[SHIFTED].replay()?;
+                device.wait();
+                device.check("dependent shifts", &expected, &mut readback);
+                checks += 1;
             }
         }
 

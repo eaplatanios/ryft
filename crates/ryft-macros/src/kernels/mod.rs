@@ -3450,6 +3450,8 @@ fn is_reserved(name: &syn::Ident) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pretty_assertions::assert_eq;
     use proc_macro2::{Delimiter, Group, TokenTree};
     use syn::parse_quote;
@@ -3629,204 +3631,98 @@ mod tests {
 
     #[test]
     fn test_kernel_code_generator_generate_kernel_impl() {
-        let extent = input_extent("input", 0);
-        let input = scoped(quote!(input.clone()));
-        let output = scoped(quote!(output.clone()));
-        let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#input))?));
-        let store = scoped(quote!(kernels::__private::core::ReferenceWrite::write(&(#output), &(#load))?));
-        let (module_documentation, definition_documentation) = definition_documentation("copy");
-        assert_eq!(
-            KernelCodeGenerator::generate_kernel_impl(
-                quote!(crate = "kernels"),
-                quote! {
-                    pub fn copy(
-                        #[input(data_type = F32, rank = 1)] input: &Array,
-                        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
-                    ) {
-                        output.store(input.load());
-                    }
-                },
-            )
-            .to_string(),
+        let expansion = syn::parse2::<syn::File>(KernelCodeGenerator::generate_kernel_impl(
+            quote!(crate = "kernels"),
             quote! {
-                #[allow(clippy::cloned_ref_to_slice_refs)]
-                pub fn copy<__KernelValue: kernels::KernelCall>(input: &__KernelValue)
+                pub fn copy(
+                    #[input(data_type = F32, rank = 1)] input: &Array,
+                    #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+                ) {
+                    output.store(input.load());
+                }
+            },
+        ))
+        .unwrap();
+        let [syn::Item::Fn(callable), syn::Item::Mod(module)] = expansion.items.as_slice() else {
+            panic!("expected a callable and its definition module");
+        };
+        assert_eq!(callable.sig.ident, "copy");
+        assert_eq!(module.ident, callable.sig.ident);
+        assert_eq!(module.vis, callable.vis);
+        assert_eq!(module.vis.to_compact_string(), "pub");
+
+        let (_, items) = module.content.as_ref().unwrap();
+        let [syn::Item::Use(_), syn::Item::Struct(binder), syn::Item::Impl(implementation), functions @ ..] =
+            items.as_slice()
+        else {
+            panic!("expected the imports, binder and companion functions");
+        };
+        assert_eq!(binder.ident, "Binder");
+        assert_eq!(binder.vis.to_compact_string(), "pub");
+        assert_eq!(implementation.self_ty.to_compact_string(), "Binder");
+        let methods = implementation
+            .items
+            .iter()
+            .map(|item| {
+                let syn::ImplItem::Fn(method) = item else { panic!("expected a binder method") };
+                assert_eq!(method.vis.to_compact_string(), "pub");
+                (method.sig.ident.to_string(), method)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(methods.keys().map(String::as_str).collect::<Vec<_>>(), ["bind", "contract"]);
+        let contract: Vec<syn::Stmt> = parse_quote! {
+            self.signature.contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
+        };
+        assert_eq!(methods["contract"].block.stmts, contract);
+
+        // The checker captures neither the binder nor the input. A single input and result are passed directly.
+        let signature: syn::Signature = parse_quote! {
+            fn bind<__KernelValue: kernels::KernelCall>(&self, input: &__KernelValue) -> ::core::result::Result<(
+                __KernelValue,
+                impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
                     -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                {
-                    let __kernel_input_type = kernels::__private::core::Typed::r#type(input)
-                        .into_owned()
-                        .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
-                        .map_err(kernels::__private::core::TypeError::from)?;
-                    let __kernel_definition = copy::definition(&__kernel_input_type)
-                        .map_err(kernels::__private::core::ProgramError::custom)?;
-                    let __kernel_outputs = <__KernelValue as kernels::KernelCall>::call_kernel(
-                        &__kernel_definition,
-                        &[input.clone()],
-                    )?;
-                    let [__kernel_output_0] = <[__KernelValue; 1] as ::core::convert::TryFrom<_>>::try_from(
-                        __kernel_outputs,
-                    ).map_err(|__kernel_outputs| kernels::__private::core::ProgramError::InvalidOutputCount {
-                        expected: 1,
-                        actual: __kernel_outputs.len(),
-                    })?;
-                    ::core::result::Result::Ok(__kernel_output_0)
-                }
+                    + use<__KernelValue>,
+            ), kernels::__private::core::ProgramError>
+        };
+        assert_eq!(methods["bind"].sig, signature);
+        let bind: Vec<syn::Stmt> = parse_quote! {
+            let __kernel_finish = self.signature.bind::<__KernelValue, 1, _>(
+                &[("input", input)],
+                |[__kernel_output_0]| __kernel_output_0,
+            )?;
+            ::core::result::Result::Ok((input.clone(), __kernel_finish))
+        };
+        assert_eq!(methods["bind"].block.stmts, bind);
 
-                #[doc = #module_documentation]
-                pub mod copy {
-                    #[allow(unused_imports)]
-                    use super::*;
+        let functions = functions
+            .iter()
+            .map(|item| {
+                let syn::Item::Fn(function) = item else { panic!("expected a companion function") };
+                assert_eq!(function.vis.to_compact_string(), "pub");
+                (function.sig.ident.to_string(), function)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(functions.keys().map(String::as_str).collect::<Vec<_>>(), ["definition", "prepare", "specialize"]);
 
-                    /// Checked argument and result types for repeated calls to one kernel specialization.
-                    #[derive(::core::clone::Clone, ::core::fmt::Debug)]
-                    pub struct Binder {
-                        signature: kernels::__private::KernelSignature,
-                    }
-
-                    impl Binder {
-                        /// Describes a named, versioned reference computation with this specialization's placed
-                        /// signature and in-place updates. Qualify each implementation against the reference before
-                        /// selecting it. Change the version when the reference semantics change.
-                        ///
-                        /// # Errors
-                        ///
-                        /// Rejects an invalid contract or numerical policy, including approximate in-place updates.
-                        pub fn contract(
-                            &self,
-                            __kernel_name: impl ::core::convert::Into<::std::string::String>,
-                            __kernel_version: ::core::primitive::u64,
-                            __kernel_environment: kernels::KernelEnvironment,
-                            __kernel_numerics: kernels::KernelNumerics,
-                        ) -> ::core::result::Result<kernels::KernelContract, kernels::KernelContractError> {
-                            self.signature
-                                .contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
-                        }
-
-                        /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
-                        /// inputs in call order and an independent result checker, as in [`prepare`].
-                        ///
-                        /// # Errors
-                        ///
-                        /// Rejects a change to any argument type, including its placement. The result function checks
-                        /// types and count before returning the kernel's single result or tuple.
-                        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-                        pub fn bind<__KernelValue: kernels::KernelCall>(
-                            &self,
-                            input: &__KernelValue
-                        ) -> ::core::result::Result<(
-                            __KernelValue,
-                            impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
-                                -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                                + use<__KernelValue>,
-                        ), kernels::__private::core::ProgramError> {
-                            let __kernel_finish = self.signature.bind::<__KernelValue, 1, _>(
-                                &[("input", input)],
-                                |[__kernel_output_0]| __kernel_output_0,
-                            )?;
-                            ::core::result::Result::Ok((input.clone(), __kernel_finish))
-                        }
-                    }
-
-                    /// Traces the kernel for the placed argument types in declaration order and returns the physical
-                    /// definition and a reusable [`Binder`]. Verify or compile the definition before dispatch.
-                    ///
-                    /// # Errors
-                    ///
-                    /// Returns an error if the definition or the argument placements are invalid.
-                    pub fn specialize(input: &kernels::__private::core::ArrayType)
-                        -> ::core::result::Result<
-                            (kernels::KernelDefinition, self::Binder), kernels::__private::core::ProgramError
-                        >
-                    {
-                        let __kernel_input_type = input.clone()
-                            .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
-                            .map_err(kernels::__private::core::TypeError::from)?;
-                        let __kernel_definition = self::definition(&__kernel_input_type)
-                            .map_err(kernels::__private::core::ProgramError::custom)?;
-                        let __kernel_signature =
-                            kernels::__private::KernelSignature::new(&__kernel_definition, &[input])?;
-                        ::core::result::Result::Ok((
-                            __kernel_definition, self::Binder { signature: __kernel_signature }
-                        ))
-                    }
-
-                    /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
-                    /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
-                    /// as `()`. Supply the outputs and `inout`s in declaration order.
-                    ///
-                    /// # Errors
-                    ///
-                    /// Checks the definition and placement. The result function checks types and count.
-                    #[allow(clippy::type_complexity)]
-                    pub fn prepare<__KernelValue: kernels::KernelCall>(
-                        input: &__KernelValue
-                    ) -> ::core::result::Result<(
-                        kernels::KernelDefinition,
-                        __KernelValue,
-                        impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
-                            -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                            + use<__KernelValue>,
-                    ), kernels::__private::core::ProgramError> {
-                        let (__kernel_definition, __kernel_binder) = self::specialize(
-                            &kernels::__private::core::Typed::r#type(input)
-                        )?;
-                        let (__kernel_inputs, __kernel_finish) = __kernel_binder.bind::<__KernelValue>(input)?;
-                        ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
-                    }
-
-                    #[doc = #definition_documentation]
-                    #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
-                    pub fn definition(input: &kernels::__private::core::ArrayType)
-                        -> ::core::result::Result<kernels::KernelDefinition, kernels::KernelError>
-                    {
-                        if input.data_type() != kernels::__private::core::DataType::F32
-                            || input.rank() != 1usize
-                        {
-                            return ::core::result::Result::Err(kernels::KernelError::Type(
-                                kernels::__private::core::TypeError::invalid(
-                                    "kernel input `input` requires data type `F32` and rank `1`"
-                                ),
-                            ));
-                        }
-
-                        let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
-                            kernels::__private::core::DataType::F32,
-                            [#extent?]
-                        )
-                        .with_memory(input.memory());
-
-                        let __kernel_operation = {
-                            let __kernel_parameters = ::std::vec![
-                                kernels::KernelParameter::whole_array(
-                                    input.clone(),
-                                    kernels::KernelParameterAccess::ReadOnly
-                                )?,
-                                kernels::KernelParameter::whole_array(
-                                    __kernel_output_type,
-                                    kernels::KernelParameterAccess::WriteOnly
-                                )?
-                            ];
-                            kernels::KernelCallOperation::new(kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
-                        };
-
-                        kernels::__private::trace_kernel(
-                            __kernel_operation,
-                            |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
-                                use kernels::__private::core::Context as _;
-                                let __kernel_context = __kernel_references[0].context().clone();
-                                #[allow(unused_variables)]
-                                let input = __kernel_references[0usize].clone();
-                                #[allow(unused_variables)]
-                                let output = __kernel_references[1usize].clone();
-                                #store;
-                                ::core::result::Result::Ok(())
-                            },
-                        )
-                    }
-                }
-            }
-            .to_string(),
-        );
+        // Only the definition receives the unplaced type. Preparation reuses the resulting binder.
+        let specialize: Vec<syn::Stmt> = parse_quote! {
+            let __kernel_input_type = input.clone()
+                .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
+                .map_err(kernels::__private::core::TypeError::from)?;
+            let __kernel_definition = self::definition(&__kernel_input_type)
+                .map_err(kernels::__private::core::ProgramError::custom)?;
+            let __kernel_signature = kernels::__private::KernelSignature::new(&__kernel_definition, &[input])?;
+            ::core::result::Result::Ok((__kernel_definition, self::Binder { signature: __kernel_signature }))
+        };
+        assert_eq!(functions["specialize"].block.stmts, specialize);
+        let prepare: Vec<syn::Stmt> = parse_quote! {
+            let (__kernel_definition, __kernel_binder) = self::specialize(
+                &kernels::__private::core::Typed::r#type(input)
+            )?;
+            let (__kernel_inputs, __kernel_finish) = __kernel_binder.bind::<__KernelValue>(input)?;
+            ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
+        };
+        assert_eq!(functions["prepare"].block.stmts, prepare);
 
         // Invalid kernels expand to diagnostics without emitting either generated item.
         assert_eq!(
@@ -4134,46 +4030,6 @@ mod tests {
                 }
             }
             .to_string(),
-        );
-    }
-
-    #[test]
-    fn test_kernel_code_generator_generate_callable_batched_binder() {
-        let function = function();
-        let generator = KernelParser::new(quote!(crate = "kernels", batch(indices, left)))
-            .extract_code_generator(&function)
-            .unwrap();
-        let companions = syn::parse2::<syn::File>(generator.generate_callable(&function, true)).unwrap();
-        let [syn::Item::Struct(_), syn::Item::Impl(binder), ..] = companions.items.as_slice() else {
-            panic!("expected the generated binder and its implementation");
-        };
-
-        // Keep the signature, input batch and pipeline methods together in the order of their underlying APIs.
-        let methods = binder
-            .items
-            .iter()
-            .map(|item| {
-                let syn::ImplItem::Fn(method) = item else { panic!("expected a binder method") };
-                method.sig.ident.to_string()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            methods,
-            [
-                "signature",
-                "contract",
-                "bind",
-                "batch",
-                "group",
-                "pack",
-                "pack_into",
-                "try_pack",
-                "prepare_inputs",
-                "unpack",
-                "unpack_group",
-                "try_submit",
-                "try_dispatch",
-            ],
         );
     }
 

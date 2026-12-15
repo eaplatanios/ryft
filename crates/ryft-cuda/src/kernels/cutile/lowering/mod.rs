@@ -105,6 +105,7 @@ use ryft_kernels::{
     KernelSwapLowering, NoKernelExtension, TileLoadWindowError, VerifiedKernel,
 };
 
+use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 use crate::kernels::cutile::tiles::{
     Function, Signedness, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
@@ -802,9 +803,9 @@ impl Lowering {
             }
         }
 
-        // Spend the 1024-element budget on the contiguous axes first. Decode each block index just once for
+        // Spend the block budget on the contiguous axes first. Decode each block index just once for
         // all parameters. Keep the original limits so the usual window mask clips the final block on each axis.
-        let mut remaining = 1024;
+        let mut remaining = CUTILE_BLOCK_ELEMENTS;
         let mut blocks = 1;
         let mut index = self.block_index(None)?;
         for (axis, &extent) in parameters[0].shape.iter().enumerate().rev() {
