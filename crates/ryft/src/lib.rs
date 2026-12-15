@@ -7,6 +7,11 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
+//! The `optimizers` feature exposes gradient transformations and optimizers through `ryft::optimizers`. The
+//! `checkpoints` feature exposes `ryft::checkpoints` with safetensors support. The `object-store` and `zarr` features
+//! enable `checkpoints` and add object storage and Zarr support, respectively. With `xla`, you can load and save device
+//! buffers directly.
+//!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
 //! features to use either launcher without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir` and
 //! `ryft::pjrt` and adds the XLA adapters for the enabled launchers.
@@ -22,6 +27,12 @@ pub use ryft_macros as macros;
 
 pub use ryft_core::*;
 pub use ryft_macros::*;
+
+#[cfg(feature = "checkpoints")]
+pub use ryft_checkpoints as checkpoints;
+
+#[cfg(feature = "optimizers")]
+pub use ryft_optimizers as optimizers;
 
 #[cfg(feature = "ryft-mlir")]
 pub use ryft_mlir as mlir;

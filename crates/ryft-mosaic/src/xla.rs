@@ -11,6 +11,12 @@
 //! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier. Stage kernels that use GPU
 //! extensions with [`ryft_kernels::KernelCallContext::call_kernel`] and compile them with a binding created by
 //! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
+//!
+//! Use [`stage_peer_kernel`](ryft_xla::KernelStagingContext::stage_peer_kernel) inside a manual
+//! [`shard_map`](ryft_core::shard_map()) for a portable [`PeerKernel`](ryft_kernels::PeerKernel). XLA materializes
+//! peer inputs before the local custom call and routes peer results afterward. This keeps the native buffer ABI
+//! unchanged and makes remote consumers visible to XLA's buffer assignment. The native collective barrier
+//! precedes the launch, so it cannot guarantee that local storage remains live through the last remote read.
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
 use ryft_kernels::{KernelExtension, VerifiedKernel};
@@ -173,6 +179,7 @@ mod tests {
         Grid, KernelCallOperation, KernelCompilerConfiguration, KernelDefinition, KernelParameter,
         KernelParameterAccess, KernelSchedule, NoKernelExtension,
     };
+    use ryft_macros::kernel;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
     use crate::kernels::gpu::{Compiler, Options, TmemOperation};
@@ -267,6 +274,44 @@ mod tests {
             &[
                 ("module".to_owned(), CustomCallAttribute::Bytes(output.module().to_vec())),
                 ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(output.hash().to_vec())),
+                ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(false)),
+                ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_custom_call_peer_exchange() {
+        // XLA supplies the remote input and routes the first result after the call. The adapter still has to
+        // permute interleaved references into the native input-then-output ABI.
+        #[kernel(crate = "ryft_kernels")]
+        fn exchange(
+            #[input(data_type = F32, rank = 1)] local: &Array,
+            #[output(peer, data_type = F32, shape = [local.shape()[0]])] sent: &mut Array,
+            #[input(peer = local)] remote: &Array,
+            #[output(data_type = F32, shape = [local.shape()[0]])] result: &mut Array,
+        ) {
+            let values = local.load();
+            sent.store(values);
+            result.store(values - remote.load());
+        }
+
+        let vector = ArrayType::new_static(DataType::F32, [8]);
+        let peer = exchange::definition(&vector).unwrap();
+        let verified = peer.definition().verify().unwrap();
+        let compiled = verified
+            .compile(&Compiler, &Target::new(10, 0).unwrap(), &Options::default(), &KernelSchedule::default())
+            .unwrap();
+        let operation = MosaicGpuCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
+        assert_eq!(compiled.argument_types(), vec![vector.clone(); 4]);
+        assert_eq!(compiled.parameter_slots(), &[0, 2, 1, 3]);
+        assert_eq!(operation.output_types(), &[vector.clone(), vector]);
+        assert!(operation.input_output_aliases().is_empty());
+        assert_eq!(
+            operation.attributes(),
+            &[
+                ("module".to_owned(), CustomCallAttribute::Bytes(compiled.module().to_vec())),
+                ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(compiled.hash().to_vec())),
                 ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
             ]

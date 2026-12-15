@@ -21,7 +21,6 @@ use ryft_mlir::{
 };
 
 use crate::lowering::rules::LoweringRules;
-use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, CompositeReplacement, Error, LoweringError, LoweringRule,
@@ -591,7 +590,7 @@ impl FusedAttention {
                             reduced_axes.as_slice(),
                             bias_cotangent,
                             &reduced_type,
-                            FloatExtremumForm::TotalOrder,
+                            None,
                             block,
                             mlir_context,
                             location,

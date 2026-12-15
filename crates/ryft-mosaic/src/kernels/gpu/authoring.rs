@@ -107,8 +107,11 @@ where
 /// With one block per cluster, the compiler can prefetch the next pair of inputs while the previous product runs.
 /// Immediately after a commit, load two complete windows directly from read-only parameters in left-to-right order.
 /// Each row must start on a four-byte boundary. Pass both values immediately to [`TmemAccumulator::accumulate`]
-/// to enable prefetch. Reusing either input later keeps its snapshot live. Call [`TmemAccumulator::wait`] before
-/// any other work that needs a block barrier, including reads that do not qualify for prefetch.
+/// to enable prefetch. Reusing either input later keeps its snapshot live.
+///
+/// On one or two blocks, a single independent array operation such as transposing a previously loaded operand
+/// can run between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block
+/// barrier, including reads that do not qualify for prefetch.
 ///
 /// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example,
 /// the following helper computes the sum of two matrix products.

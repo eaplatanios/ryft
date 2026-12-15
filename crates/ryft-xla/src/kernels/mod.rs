@@ -34,6 +34,12 @@
 //! collectives. Verification rejects unsupported operations in portable kernel bodies, including SPMD collectives,
 //! before native compilation.
 //!
+//! A [`PeerKernel`](ryft_kernels::PeerKernel) can still run inside [`shard_map`](ryft_core::shard_map()) through
+//! [`KernelStagingContext::stage_peer_kernel`]. It records ordinary XLA collectives around the local kernel, so the
+//! communication pattern and participant axis are part of the enclosing program. Pass the local inputs in declaration
+//! order. Give a gathered input or multicast output a replicated result sharding on the participant axis. A result
+//! that varies by rank needs a sharded result on that axis.
+//!
 //! Platform crates also supply the [`RuntimeProvider`](crate::RuntimeProvider) implementations that execute their
 //! custom calls. Register the platform's provider, such as `ryft_cuda::xla::runtime_provider`, with
 //! [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider) when configuring the session.

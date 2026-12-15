@@ -150,6 +150,10 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
   [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
   for device access and execution.
+- **`optimizers`** exposes gradient transformations and optimizers through [`ryft::optimizers`][ryft-optimizers].
+- **`checkpoints`** exposes [`ryft::checkpoints`][ryft-checkpoints] with safetensors support. With `xla`, you can load
+  and save device buffers directly.
+- **`object-store` and `zarr`** enable `checkpoints` and add object storage and Zarr support, respectively.
 - **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
   Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.

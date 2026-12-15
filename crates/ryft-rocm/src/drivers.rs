@@ -1,6 +1,6 @@
 //! HIP entry points and the lifetime of native modules on each device.
 //!
-//! [`HipDriver`] resolves a single runtime and validates its version before using the properties ABI. The launcher
+//! The driver resolves a single HIP runtime and validates its version before using the properties ABI. The launcher
 //! selects the stream's device for loading and submission, then selects each module's owning device again to wait for
 //! outstanding work and unload it.
 

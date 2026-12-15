@@ -5276,16 +5276,18 @@ mod tests {
         // A narrower accumulation type accumulates at the input type and rounds each result once. The three terms
         // `2⁻¹²` sum to `3 · 2⁻¹²` at `f32`, which lies above the midpoint between `1` and the next `f16` value
         // `1 + 2⁻¹⁰`, so the sum rounds up. Rounding after every addition at `f16` would keep the sum at `1`.
-        let lhs = Array::vector(vec![1.0f32, 0.000244140625, 0.000244140625, 0.000244140625]).unwrap();
+        let term = 2.0f32.powi(-12);
+        let lhs = Array::vector(vec![1.0, term, term, term]).unwrap();
         let rhs = Array::vector(vec![1.0f32; 4]).unwrap();
         assert_eq!(
             lhs.dot_with_accumulation_type(&rhs, &DotDimensionNumbers::inner_product(), DataType::F16),
-            Ok(Array::scalar(f16::from_f32(1.0009765625)).unwrap()),
+            Ok(Array::scalar(f16::ONE + f16::EPSILON).unwrap()),
         );
 
         // Narrowing from `f64` accumulates at `f64` in the same way. The three terms `2⁻²⁵` sum to three quarters of
         // the distance from `1` to the next `f32` value `1 + 2⁻²³`, so the sum rounds up.
-        let lhs = Array::vector(vec![1.0f64, 2.0f64.powi(-25), 2.0f64.powi(-25), 2.0f64.powi(-25)]).unwrap();
+        let term = 2.0f64.powi(-25);
+        let lhs = Array::vector(vec![1.0, term, term, term]).unwrap();
         let rhs = Array::vector(vec![1.0f64; 4]).unwrap();
         assert_eq!(
             lhs.dot_with_accumulation_type(&rhs, &DotDimensionNumbers::inner_product(), DataType::F32),
@@ -5342,7 +5344,8 @@ mod tests {
 
         // The same preset also rounds inputs that are stored as `f32`, like XLA does on GPUs. The presets that
         // decompose such inputs to emulate a higher precision keep them as they are stored.
-        let lhs = Array::vector(vec![1.0009765625f32]).unwrap();
+        let next_f16 = 1.0 + 2.0f32.powi(-10);
+        let lhs = Array::vector(vec![next_f16]).unwrap();
         let rhs = Array::vector(vec![1.0f32]).unwrap();
         assert_eq!(
             lhs.dot_with_precision(
@@ -5358,21 +5361,22 @@ mod tests {
                 &DotDimensionNumbers::inner_product(),
                 DotAlgorithmPreset::BF16_BF16_F32_X3.into(),
             ),
-            Ok(Array::scalar(1.0009765625f32).unwrap()),
+            Ok(Array::scalar(next_f16).unwrap()),
         );
 
         // A preset rounds each result to its accumulation type before converting it to the output type. The sum
         // `1 + 3 · 2⁻¹²` of the `f16` inputs rounds up to `1 + 2⁻¹⁰` at `f16`, which the `f32` output represents.
-        let lhs = Array::vector(vec![1.0f32, 0.000732421875]).unwrap();
+        let term = 3.0 * 2.0f32.powi(-12);
+        let lhs = Array::vector(vec![1.0, term]).unwrap();
         let rhs = Array::vector(vec![1.0f32, 1.0]).unwrap();
-        assert_eq!(lhs.dot(&rhs, &DotDimensionNumbers::inner_product()), Ok(Array::scalar(1.000732421875f32).unwrap()));
+        assert_eq!(lhs.dot(&rhs, &DotDimensionNumbers::inner_product()), Ok(Array::scalar(1.0 + term).unwrap()));
         assert_eq!(
             lhs.dot_with_precision(
                 &rhs,
                 &DotDimensionNumbers::inner_product(),
                 DotAlgorithmPreset::F16_F16_F16.into(),
             ),
-            Ok(Array::scalar(1.0009765625f32).unwrap()),
+            Ok(Array::scalar(next_f16).unwrap()),
         );
 
         // A preset converts its result to an accumulation type of any kind, so that type never rounds the inputs. The
@@ -5394,7 +5398,7 @@ mod tests {
         let lhs = Array::vector(vec![1.4140625f32]).unwrap();
         assert_eq!(
             contract(&lhs, &lhs, Some(DataType::C64)),
-            Ok(Array::scalar(ComplexNumber::new(1.99957275390625f32, 0.0)).unwrap()),
+            Ok(Array::scalar(ComplexNumber::new(1.4140625f32.powi(2), 0.0)).unwrap()),
         );
         assert_eq!(contract(&lhs, &lhs, Some(DataType::I32)), Ok(Array::scalar(1i32).unwrap()));
         let lhs = Array::vector(vec![0.5f32]).unwrap();
@@ -5406,7 +5410,7 @@ mod tests {
 
         // An explicit algorithm rounds the inputs to its precision types and the result to its accumulation type. The
         // `f32` input `1 + 2⁻¹²` rounds to `1` at `f16`.
-        let lhs = Array::vector(vec![1.000244140625f32]).unwrap();
+        let lhs = Array::vector(vec![1.0 + 2.0f32.powi(-12)]).unwrap();
         let rhs = Array::vector(vec![1.0f32]).unwrap();
         assert_eq!(
             lhs.dot_with_precision(
@@ -6197,7 +6201,7 @@ mod tests {
         let rows = Array::matrix(3, 4, (1..=12).map(|value| value as f64).collect()).unwrap();
         assert_eq!(
             batch(
-                |row| Ok(row.dot(&row, &DotDimensionNumbers::inner_product())?),
+                |row| row.dot(&row, &DotDimensionNumbers::inner_product()),
                 rows,
                 BatchAxis::new(0),
                 BatchAxis::new(0),
@@ -6441,7 +6445,7 @@ mod tests {
 
         // Reverse mode batches the pullback's adjoint dots over the cotangents of the output coordinates.
         let jacobian = differentiate_at(inputs.clone())
-            .jacobian_reverse(|(left, right)| Ok(left.dot(&right, &DotDimensionNumbers::inner_product())?))
+            .jacobian_reverse(|(left, right)| left.dot(&right, &DotDimensionNumbers::inner_product()))
             .unwrap();
         let blocks = jacobian.iter_blocks().collect::<Vec<_>>();
         let [left, right] = blocks.as_slice() else { unreachable!() };
@@ -6450,7 +6454,7 @@ mod tests {
 
         // Forward mode batches the basis tangents of the input coordinates through the dot pushforward.
         let jacobian = differentiate_at(inputs)
-            .jacobian_forward(|(left, right)| Ok(left.dot(&right, &DotDimensionNumbers::inner_product())?))
+            .jacobian_forward(|(left, right)| left.dot(&right, &DotDimensionNumbers::inner_product()))
             .unwrap();
         let blocks = jacobian.iter_blocks().collect::<Vec<_>>();
         let [left, right] = blocks.as_slice() else { unreachable!() };

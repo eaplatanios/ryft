@@ -39,8 +39,8 @@ dependency is `ryft-core`.
   one array per leaf. Large arrays can be split into chunks along the leading dimension.
 
 The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
-safetensors support. Enable `checkpoints-object-store` or `checkpoints-zarr` for the corresponding storage options.
-Enabling both `checkpoints` and `xla` also enables the XLA leaf handler and process barrier.
+safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
+and `xla` also enables the XLA leaf handler and process barrier.
 
 ## Example
 

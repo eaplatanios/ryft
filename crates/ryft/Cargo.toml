@@ -32,12 +32,14 @@ pre-release-replacements = [
 ]
 
 [dependencies]
+ryft-checkpoints = { workspace = true, optional = true, features = ["safetensors"] }
 ryft-core.workspace = true
 ryft-cuda = { workspace = true, optional = true, features = ["collectives"] }
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
 ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
+ryft-optimizers = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
 ryft-triton = { workspace = true, optional = true, features = ["xla"] }
@@ -46,8 +48,13 @@ ryft-xla = { workspace = true, optional = true }
 [features]
 default = ["xla"]
 
-# The `?` enables the XLA adapter for each selected launcher without pulling either launcher into the default build.
-xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
+# The `?` enables XLA support in optional crates only when their features are selected.
+xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-checkpoints?/xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
+
+checkpoints = ["dep:ryft-checkpoints"]
+object-store = ["checkpoints", "ryft-checkpoints/object-store"]
+zarr = ["checkpoints", "ryft-checkpoints/zarr"]
+optimizers = ["dep:ryft-optimizers"]
 
 cuda = ["dep:ryft-cuda"]
 rocm = ["dep:ryft-rocm"]

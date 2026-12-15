@@ -860,7 +860,13 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 cargo test -p ryft-experimental \
   --features mosaic-gpu,cuda-13 kernels::gpu::test_assertion_failure_on_cuda -- --exact --ignored
 ```
 
-Advanced adapter cases in the same module cover TMA copies, dense and pair-wise sparse `NVFP4`, attention, and explicit
+On Hopper, `test_native_products_on_cuda` checks five WGMMA schedules, including explicit and compiler-selected
+products, BF16 scale rounding and a partial wait. The attention test also runs a 64 × 16 × 16 tile with WGMMA
+enabled. Both compare with independent references and check inputs before and after executable reload.
+Set `RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS=1` as well to time 32 cached calls including host readback.
+
+The TMA test issues copies from two different inputs, waits in reverse order and subtracts the results.
+Other adapter cases cover dense and pair-wise sparse `NVFP4`, attention, and explicit
 two-CTA cluster execution. The `NVFP4` cases require compute capability 12.0 or 12.1 and use packed bytes with
 independent scalar decoding; sparse metadata covers all six ordered pair selections. Sparse scales span 32 logical
 contraction elements, while dense scales span 16. The cluster case compares one and two CTAs for successive read-write

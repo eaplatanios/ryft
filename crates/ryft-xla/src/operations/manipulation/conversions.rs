@@ -13,7 +13,6 @@ use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::lower_type_relationship_checks;
 use crate::operations::broadcast_scalar_like;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
@@ -216,7 +215,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     &[input_type.rank() - 1],
                     shifted.result(0)?.as_ref(),
                     &physical_output_type.clone().with_data_type(DataType::U8),
-                    FloatExtremumForm::TotalOrder,
+                    None,
                     block,
                     mlir_context,
                     location,
@@ -376,7 +375,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     &[bit_axis],
                     shifted.result(0)?.as_ref(),
                     &groups_type,
-                    FloatExtremumForm::TotalOrder,
+                    None,
                     block,
                     mlir_context,
                     location,

@@ -26,16 +26,15 @@ pub(crate) trait ReductionKindLoweringExtension {
     /// narrow floating-point sums, products, means, and logarithmic sums of exponentials that are supported compute
     /// in `f32`, as do `FP6` extrema, and their results convert back with the saturation of the reference conversion.
     /// One-bit integer sums and means compute in a `u8` carrier, because StableHLO treats `i1` as a predicate.
-    /// Floating-point extrema, including the maximum of the expansion, use the provided [`FloatExtremumForm`]. Callers
-    /// that lower for a target obtain it from [`FloatExtremumForm::for_combiner`], and it has no effect on the other
-    /// kinds. The [`FloatExtremumForm::TotalOrder`] extrema of the floating-point types that have [`TotalOrderKeys`]
-    /// reduce those keys with a single integer minimum or maximum so XLA can distribute the combiner.
+    /// Floating-point extrema, including the maximum of the expansion, use the form that
+    /// [`FloatExtremumForm::for_combiner`] selects for `target_platform`. Without a target, the extrema of types
+    /// with [`TotalOrderKeys`] reduce those keys with a single integer minimum or maximum that XLA can distribute.
     fn lower<'b, 'c: 'b, 't: 'c>(
         self,
         axes: &[usize],
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
-        form: FloatExtremumForm,
+        target_platform: Option<&str>,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
@@ -48,11 +47,12 @@ impl ReductionKindLoweringExtension for ReductionKind {
         axes: &[usize],
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
-        form: FloatExtremumForm,
+        target_platform: Option<&str>,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let form = FloatExtremumForm::for_combiner(target_platform);
         let element_type = output_array_type.data_type();
         let input_type = input_value.r#type()?;
         let input_tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| {
@@ -85,7 +85,7 @@ impl ReductionKindLoweringExtension for ReductionKind {
                 axes,
                 bits.result(0)?.as_ref(),
                 &carrier_output_type,
-                form,
+                target_platform,
                 block,
                 mlir_context,
                 location,
@@ -131,7 +131,7 @@ impl ReductionKindLoweringExtension for ReductionKind {
                 axes,
                 input.result(0)?.as_ref(),
                 &output_array_type.clone().with_data_type(DataType::F32),
-                form,
+                target_platform,
                 block,
                 mlir_context,
                 location,
@@ -175,8 +175,15 @@ impl ReductionKindLoweringExtension for ReductionKind {
             };
 
             let shift_type = output_array_type.clone().with_data_type(shift_element_type);
-            let maximum =
-                ReductionKind::Max.lower(axes, maximum_input, &shift_type, form, block, mlir_context, location)?;
+            let maximum = ReductionKind::Max.lower(
+                axes,
+                maximum_input,
+                &shift_type,
+                target_platform,
+                block,
+                mlir_context,
+                location,
+            )?;
             let finite = block.append_operation(stable_hlo::is_finite(maximum, location)?)?;
             let finite = finite.result(0)?.as_ref();
             let zero = shift_type.lower_f64_splat(0.0, block, location)?;
@@ -293,13 +300,66 @@ impl ReductionKindLoweringExtension for ReductionKind {
             let input_keys = block.append_operation(stable_hlo::select(is_nan, nan_keys, input_keys, location)?)?;
             let input_keys = input_keys.result(0)?.as_ref();
 
-            let kind = if maximum { ReductionKind::Max } else { ReductionKind::Min };
             let scalar_keys_type = ArrayType::scalar(keys.data_type).lower(mlir_context, location)?;
             let identity = keys.data_type.lower_i64_splat_attribute(scalar_keys_type, identity_key, mlir_context)?;
             let identity = block.append_operation(stable_hlo::constant(identity, location)?)?;
             let identity = identity.result(0)?.as_ref();
-            let body_region =
-                build_reduce_body_region(kind, keys.data_type, FloatExtremumForm::TotalOrder, mlir_context, location)?;
+
+            // XLA's CPU compiler can materialize every key before reducing a tree of windows. Reducing the rows and
+            // then the columns of each square tile lets it fuse key generation and both reductions, writing one key
+            // per tile. With 16 rows LLVM can unroll the loop and load adjacent columns together.
+            const TILE_SIDE: usize = 16;
+            const TILE_SIZE: usize = TILE_SIDE * TILE_SIDE;
+
+            let (input_keys, axes) = if target_platform.is_some_and(|platform| platform.eq_ignore_ascii_case("cpu"))
+                && element_type == DataType::F32
+                && axes.len() == input_dimensions.len()
+                && let Some(count) =
+                    input_dimensions.iter().try_fold(1usize, |count, size| count.checked_mul(size.value()?))
+                && count >= TILE_SIZE
+                && count <= i64::MAX as usize
+            {
+                // Padding a partial tile can add bounds checks to every load. Pass the remaining keys directly to
+                // the final reduction so the first reduction only sees complete tiles.
+                let tile_count = count / TILE_SIZE;
+                let end = tile_count * TILE_SIZE;
+                let (prefix, tail) = if end == count {
+                    (input_keys, None)
+                } else {
+                    let flat = block.append_operation(stable_hlo::reshape(input_keys, &[count], location)?)?;
+                    let flat = flat.result(0)?.as_ref();
+                    let prefix = block.append_operation(stable_hlo::slice(flat, &[0], &[end], &[1], location)?)?;
+                    let tail = block.append_operation(stable_hlo::slice(flat, &[end], &[count], &[1], location)?)?;
+                    (prefix.result(0)?.as_ref(), Some(tail.result(0)?.as_ref()))
+                };
+
+                let shape = [tile_count, TILE_SIDE, TILE_SIDE];
+                let tiles = block.append_operation(stable_hlo::reshape(prefix, &shape, location)?)?;
+                let mut reduced = tiles.result(0)?.as_ref();
+
+                // Both the integer identity and the key of the floating-point identity are neutral. Alternating them
+                // keeps XLA from merging consecutive reductions. Each reduction removes axis 1, leaving the tile
+                // index on axis 0.
+                let integer_identity =
+                    build_reduction_identity_constant(self, keys.data_type, block, mlir_context, location)?;
+                for initial in [identity, integer_identity] {
+                    let body = build_reduce_body_region(self, keys.data_type, form, mlir_context, location)?;
+                    let result =
+                        block.append_operation(stable_hlo::reduce(&[reduced], &[initial], &[1], body, location)?)?;
+                    reduced = result.result(0)?.as_ref();
+                }
+
+                if let Some(tail) = tail {
+                    let joined = block.append_operation(stable_hlo::concatenate(&[reduced, tail], 0, location)?)?;
+                    reduced = joined.result(0)?.as_ref();
+                }
+
+                (reduced, &[0][..])
+            } else {
+                (input_keys, axes)
+            };
+
+            let body_region = build_reduce_body_region(self, keys.data_type, form, mlir_context, location)?;
             let reduced =
                 block.append_operation(stable_hlo::reduce(&[input_keys], &[identity], axes, body_region, location)?)?;
             let reduced = reduced.result(0)?.as_ref();
@@ -410,39 +470,32 @@ impl LowerableOperation for ReduceOperation {
                 || sharding.mesh().axes().iter().any(|axis| axis.r#type() == MeshAxisType::Auto && axis.size() > 1)
         });
 
-        // XLA can only distribute a reduction whose combiner is a single operation. The total order form has such
-        // a combiner for the extrema that reduce integer keys, and XLA compiles those keys for every target, so a
-        // reduction whose dimensions can be sharded uses that form wherever it distributes. Other reductions keep
-        // the form of their target (e.g., the native extrema that XLA's GPU compiler fuses into Triton kernels).
-        let form = match shardable_sharding {
-            Some(_) if has_distributable_combiner(self.kind(), element_type, FloatExtremumForm::TotalOrder) => {
-                FloatExtremumForm::TotalOrder
-            }
-            _ => FloatExtremumForm::for_combiner(context.target_platform()),
-        };
-
-        // A combiner that XLA cannot distribute in any form reduces a copy of the input that is replicated along the
-        // reduced dimensions, so that every device reduces all of their elements itself. That gathers the shards along
-        // those dimensions, where a distributed reduction would only exchange its results, but it keeps the result of
-        // the combiner.
         let mut input_value = input_values[0];
-        if let Some(sharding) = shardable_sharding
-            && !has_distributable_combiner(self.kind(), element_type, form)
-        {
-            input_value = context.lower_replication_constraint(
-                sharding,
-                input_value,
-                self.axes(),
-                &mut context.block(),
-                context.location(),
-            )?;
+        let mut target_platform = context.target_platform();
+        if let Some(sharding) = shardable_sharding {
+            // XLA can only distribute a reduction whose combiner is a single operation. The platform-independent
+            // lowering reduces integer keys with such a combiner even on targets that otherwise use native extrema
+            // (e.g., to fuse them into Triton kernels on CUDA).
+            if has_distributable_combiner(self.kind(), element_type) {
+                target_platform = None;
+            } else {
+                // Replicate the input along the reduced dimensions so each device can apply the full combiner
+                // locally. This gathers the shards where a distributed reduction would only exchange its results.
+                input_value = context.lower_replication_constraint(
+                    sharding,
+                    input_value,
+                    self.axes(),
+                    &mut context.block(),
+                    context.location(),
+                )?;
+            }
         }
 
         let value = self.kind().lower(
             self.axes(),
             input_value,
             &output_types[0],
-            form,
+            target_platform,
             &mut context.block(),
             context.mlir_context(),
             context.location(),
@@ -765,27 +818,23 @@ fn integer_reduction_identity_bounds(data_type: DataType) -> Option<(i64, i64)> 
     }
 }
 
-/// Returns whether XLA can distribute the `stablehlo.reduce` operations that [`ReductionKindLoweringExtension::lower`]
-/// emits for a reduction of the provided kind over `element_type` in the provided [`FloatExtremumForm`]. XLA partitions
-/// a reduction over a sharded dimension into a reduction of every shard that is followed by an all-reduce with the same
-/// combiner, and its backends implement all-reduce only for the combiners that consist of one operation that they
-/// recognize. The combiners that do not are the lexicographic comparison of complex extrema, the complex product of
-/// [`lower_product_combiner`], and the comparisons and NaN selections of floating-point extrema that do not reduce
-/// the [`TotalOrderKeys`] of their data type, which are also the extrema inside of a [`ReductionKind::LogSumExp`].
-/// `FP6` extrema reduce the keys of `f32` values, but they are conservatively treated as not distributable.
-fn has_distributable_combiner(kind: ReductionKind, element_type: DataType, form: FloatExtremumForm) -> bool {
+/// Returns whether XLA can distribute the platform-independent lowering of `kind` over `element_type`. XLA reduces
+/// each shard locally and then applies an all-reduce with the same combiner. Its backends only support combiners
+/// that consist of a single recognized operation. This excludes lexicographic comparisons of complex values, the
+/// complex product of [`lower_product_combiner`], and floating-point extrema without [`TotalOrderKeys`]. `FP6`
+/// extrema reduce the keys of `f32` values, but are conservatively treated as not distributable.
+fn has_distributable_combiner(kind: ReductionKind, element_type: DataType) -> bool {
     match kind {
-        ReductionKind::Sum | ReductionKind::Mean => true,
         ReductionKind::Product => !element_type.is_complex(),
-        ReductionKind::LogSumExp => {
-            // The maximum of the expansion is over `f32` or `f64` values for every supported data type.
-            form == FloatExtremumForm::TotalOrder
-        }
         ReductionKind::Max | ReductionKind::Min if element_type.is_complex() => false,
         ReductionKind::Max | ReductionKind::Min if element_type.is_floating_point() => {
-            form == FloatExtremumForm::TotalOrder && TotalOrderKeys::of(element_type).is_some()
+            TotalOrderKeys::of(element_type).is_some()
         }
         ReductionKind::Max | ReductionKind::Min | ReductionKind::Any | ReductionKind::All => true,
+        ReductionKind::Sum | ReductionKind::Mean | ReductionKind::LogSumExp => {
+            // The maximum in the expansion of `LogSumExp` reduces the keys of `f32` or `f64` values.
+            true
+        }
     }
 }
 
@@ -1033,11 +1082,10 @@ mod tests {
         let block = context.block(&[(input_type, location)]);
         let input = block.argument(0)?.as_ref();
         let output_type = test_vector_type(3);
-        let form = FloatExtremumForm::TotalOrder;
         let mut block_ref = block.as_ref();
         let location = location.as_ref();
-        let sum = ReductionKind::Sum.lower(&[0], input, &output_type, form, &mut block_ref, &context, location);
-        let mean = ReductionKind::Mean.lower(&[0], input, &output_type, form, &mut block_ref, &context, location);
+        let sum = ReductionKind::Sum.lower(&[0], input, &output_type, None, &mut block_ref, &context, location);
+        let mean = ReductionKind::Mean.lower(&[0], input, &output_type, None, &mut block_ref, &context, location);
         let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(sum?, operations[1].result(0)?.as_ref());
         assert_eq!(mean?, operations[6].result(0)?.as_ref());
@@ -2136,6 +2184,30 @@ mod tests {
     }
 
     #[test]
+    fn test_reduce_operation_lower_tiled_extrema_on_cpu() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The maximum is at the end of the second tile and the minimum is at the end of the tail.
+        let mut values = [-f32::from_bits(1); 514];
+        values[511] = -0.0;
+        values[513] = -f32::from_bits(2);
+        let input = replicated_array(&session, &mesh, DataType::F32, &[2, 257], &values_to_bytes(&values));
+        assert_eq!(input.reduce(&[0, 1], ReductionKind::Max)?.copy_to_host_bytes()?, (-0f32).to_ne_bytes());
+        assert_eq!(input.reduce(&[0, 1], ReductionKind::Min)?.copy_to_host_bytes()?, values[513].to_ne_bytes());
+
+        // A NaN at the start of the tail wins over both infinities in the first tile.
+        values[0] = f32::INFINITY;
+        values[1] = f32::NEG_INFINITY;
+        values[512] = -f32::NAN;
+        let input = replicated_array(&session, &mesh, DataType::F32, &[2, 257], &values_to_bytes(&values));
+        assert_eq!(input.reduce(&[0, 1], ReductionKind::Max)?.copy_to_host_bytes()?, f32::NAN.to_ne_bytes());
+        assert_eq!(input.reduce(&[0, 1], ReductionKind::Min)?.copy_to_host_bytes()?, f32::NAN.to_ne_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn test_reduce_operation_lower_extrema_natively_for_cuda() -> Result<(), Error> {
         // XLA's GPU compiler fuses reductions into Triton kernels whose code generation fails on total order
         // comparisons, so a CUDA target lowers floating-point extrema to the native operations, which order the
@@ -3153,30 +3225,22 @@ mod tests {
 
     #[test]
     fn test_has_distributable_combiner() {
-        let total_order = FloatExtremumForm::TotalOrder;
-        let native = FloatExtremumForm::Native;
-        for (kind, data_type, form, expected) in [
-            (ReductionKind::Sum, DataType::C64, native, true),
-            (ReductionKind::Sum, DataType::U1, native, true),
-            (ReductionKind::Product, DataType::F32, native, true),
-            (ReductionKind::Product, DataType::C64, total_order, false),
-            (ReductionKind::Mean, DataType::I32, native, true),
-            (ReductionKind::LogSumExp, DataType::BF16, total_order, true),
-            (ReductionKind::LogSumExp, DataType::F32, native, false),
-            (ReductionKind::Max, DataType::F32, total_order, true),
-            (ReductionKind::Max, DataType::F32, native, false),
-            (ReductionKind::Max, DataType::C64, total_order, false),
-            (ReductionKind::Min, DataType::F8E5M2, total_order, false),
-            (ReductionKind::Min, DataType::F6E2M3FN, total_order, false),
-            (ReductionKind::Max, DataType::I1, native, true),
-            (ReductionKind::Any, DataType::Boolean, native, true),
-            (ReductionKind::All, DataType::Boolean, total_order, true),
+        for (kind, data_type, expected) in [
+            (ReductionKind::Sum, DataType::C64, true),
+            (ReductionKind::Sum, DataType::U1, true),
+            (ReductionKind::Product, DataType::F32, true),
+            (ReductionKind::Product, DataType::C64, false),
+            (ReductionKind::Mean, DataType::I32, true),
+            (ReductionKind::LogSumExp, DataType::BF16, true),
+            (ReductionKind::Max, DataType::F32, true),
+            (ReductionKind::Max, DataType::C64, false),
+            (ReductionKind::Min, DataType::F8E5M2, false),
+            (ReductionKind::Min, DataType::F6E2M3FN, false),
+            (ReductionKind::Max, DataType::I1, true),
+            (ReductionKind::Any, DataType::Boolean, true),
+            (ReductionKind::All, DataType::Boolean, true),
         ] {
-            assert_eq!(
-                has_distributable_combiner(kind, data_type, form),
-                expected,
-                "{kind} over {data_type} in the {form:?} form",
-            );
+            assert_eq!(has_distributable_combiner(kind, data_type), expected, "{kind} over {data_type}");
         }
     }
 

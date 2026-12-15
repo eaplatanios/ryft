@@ -3709,7 +3709,7 @@ mod tests {
                 let context = references[0].context();
                 let value = references[0].read()?;
                 let previous = if masked {
-                    let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true; 4])?))?;
+                    let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true, !live, true, !live])?))?;
                     context.masked_swap(&references[1], &value, &mask, -1f32)?
                 } else {
                     references[1].swap(&value)?

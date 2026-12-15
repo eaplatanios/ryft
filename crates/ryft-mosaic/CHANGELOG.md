@@ -6,6 +6,13 @@
 ### Added
 
 - Initial release.
+- Lower window masks through sliced, indexed and batched references without reading their storage.
+- Added ordered reductions including mean and log-sum-exp, saturating subtraction, integer conversions and
+  equal-width bitcasts.
+- Allow two independent TMA transfers to finish in either order. Pack tensor maps into one launch argument.
+- Allow one independent array operation between a tensor memory commit and its wait on one or two blocks.
+- Enabled portable peer kernels via XLA's `stage_peer_kernel`. XLA exchanges inputs and results around an
+  ordinary local Mosaic call on each device.
 - Added `tmem_matmul_sum` for a fixed sequence of products in one F32 accumulator. Eligible F16 or BF16 loads
   can overlap the previous product on one block. All warps share the copies by default. A kernel schedule can
   dedicate one to three warps to the copies.

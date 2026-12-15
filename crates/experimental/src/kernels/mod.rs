@@ -14,7 +14,7 @@ use ryft::kernel;
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, BroadcastOperation, ConstantOperation, Context,
     ConvertElementTypeOperation, DataType, DivOperation, DotInputPrecision, DotOperation, ExpOperation, MulOperation,
-    ReduceOperation, ReductionKind, ReferenceRead, ReferenceWrite, SubOperation, Typed,
+    ReduceOperation, ReductionKind, ReferenceRead, ReferenceWrite, SubOperation, Typed, f16,
 };
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
@@ -381,10 +381,9 @@ fn attention_definition(data_type: DataType, rows: usize, columns: usize, depth:
     .unwrap()
 }
 
-/// Creates a small FP32 attention case with an independent scalar softmax and contraction oracle.
-fn attention_case() -> KernelCase {
-    let rows = 8;
-    let columns = 8;
+/// Computes attention independently in F64, including the probability rounding before the second F16 product.
+fn attention_case(data_type: DataType) -> KernelCase {
+    let (rows, columns) = if data_type == DataType::F16 { (64, 16) } else { (8, 8) };
     let depth = 16;
     let query = (0..rows * depth).map(|index| (index % 7) as f32 * 0.125 - 0.375).collect::<Vec<_>>();
     let key = (0..depth * columns).map(|index| (index % 11) as f32 * 0.125 - 0.625).collect::<Vec<_>>();
@@ -404,17 +403,25 @@ fn attention_case() -> KernelCase {
         for column in 0..depth {
             let mut result = 0.0;
             for contraction in 0..columns {
-                result += weights[contraction] / total * value[contraction * depth + column] as f64;
+                let weight = weights[contraction] / total;
+                let weight = if data_type == DataType::F16 { f16::from_f64(weight).to_f64() } else { weight };
+                result += weight * value[contraction * depth + column] as f64;
             }
             expected[row * depth + column] = result as f32;
         }
     }
-    KernelCase::from_f32(
-        "attention",
-        attention_definition(DataType::F32, rows, columns, depth),
-        vec![query, key, value],
-        expected,
-    )
+    let input = |rows, columns, values: Vec<f32>| match data_type {
+        DataType::F16 => Array::matrix(rows, columns, values.into_iter().map(f16::from_f32).collect()).unwrap(),
+        DataType::F32 => Array::matrix(rows, columns, values).unwrap(),
+        _ => unreachable!(),
+    };
+    KernelCase {
+        name: "attention",
+        definition: attention_definition(data_type, rows, columns, depth),
+        inputs: vec![input(rows, depth, query), input(depth, columns, key), input(columns, depth, value)],
+        expected: Array::matrix(rows, depth, expected).unwrap(),
+        comparison: Comparison::ExactBits,
+    }
 }
 
 /// The same 18 original programs and argument shapes drive admission and compilation checks.
@@ -503,12 +510,6 @@ impl KernelCase {
         let [ArrayIrType::Array(output)] = outputs.as_slice() else { panic!("{name} must declare one array output") };
         let expected = Array::from_elements(output.clone(), &expected).unwrap();
         Self { name, definition, inputs, expected, comparison: Comparison::ExactBits }
-    }
-
-    /// Full input types used by the explicit Mosaic runner.
-    #[cfg(feature = "mosaic-gpu")]
-    fn input_types(&self) -> Vec<ArrayType> {
-        self.inputs.iter().map(|array| array.r#type().into_owned()).collect()
     }
 }
 
@@ -845,7 +846,15 @@ mod math {
     }
 }
 
-/// Checks FP32 attention against the independently accumulated FP64 oracle.
+/// Decodes a complete dense F32 result from device readback.
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+fn decode_f32(bytes: &[u8]) -> Vec<f32> {
+    let (elements, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    elements.iter().copied().map(f32::from_ne_bytes).collect()
+}
+
+/// Checks the F32 attention output against the independently accumulated F64 oracle.
 fn check_attention(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
@@ -855,9 +864,11 @@ fn check_attention(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn test_attention_interpretation() {
-    let case = attention_case();
-    let outputs = case.definition.interpret(case.inputs, 1024).unwrap();
-    check_attention(&outputs[0].elements::<f32>().unwrap(), &case.expected.elements().unwrap());
+    for data_type in [DataType::F32, DataType::F16] {
+        let case = attention_case(data_type);
+        let outputs = case.definition.interpret(case.inputs, 1024).unwrap();
+        check_attention(&outputs[0].elements::<f32>().unwrap(), &case.expected.elements().unwrap());
+    }
 }
 
 /// Returns the operands of a `rows` by `depth` by `columns` matrix multiplication and their product. The elements are
@@ -1257,12 +1268,14 @@ fn execute_aot_case(
 #[cfg(feature = "mosaic-gpu")]
 mod gpu {
     use std::env;
+    use std::num::NonZeroUsize;
     use std::time::Instant;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrOperation, ArrayIrValue, ArrayOperation, Device, DeviceMesh, DimensionBounds,
-        DimensionFromScalarOperation, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, ProgramError,
+        AddOperation, ArrayIrOperation, ArrayIrValue, ArrayOperation, CompilationCacheDomain, CompilationTracer,
+        Device, DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, ExecutableFunction,
+        LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ScaledDotOperation, StagedFunction, bf16,
     };
     use ryft_kernels::{
         KernelCallContext, KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule,
@@ -1271,14 +1284,19 @@ mod gpu {
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target, tmem_matmul};
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
-        Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        KernelCompilerBinding, KernelExtension, Session, compile,
+        Array as XlaArray, CompilationOptions, Error, FromPjrt, KernelCompilerBinding, KernelExtension, Session, Value,
     };
     use sha2::{Digest, Sha256};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
     use super::*;
+
+    /// An explicitly requested device check must not silently skip a build without a CUDA plugin.
+    fn require_cuda() {
+        #[cfg(not(any(feature = "cuda-12", feature = "cuda-13")))]
+        panic!("GPU execution requires a CUDA feature");
+    }
 
     #[test]
     fn test_aot_on_cuda() {
@@ -1326,20 +1344,24 @@ mod gpu {
             hex::encode(Sha256::digest(case.definition.semantic_key().unwrap()))
         );
         let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
-        execute_definition(client, &case.definition, case.input_types(), bytes, device_target(client), options, 1)
+        execute_definition(client, &case.definition, bytes, device_target(client), options, Execution::Once)
     }
 
-    /// Executes explicit typed source and physical bytes using the selected extension-family binding. More than one
-    /// iteration measures cached invocation plus awaited host readback after one warmup; compilation and input upload
-    /// are excluded. Benchmarks deliberately include dispatch and transfer costs rather than claiming GPU-only timing.
+    enum Execution {
+        Once,
+        Benchmark(usize),
+        Reload(KernelSchedule),
+    }
+
+    /// Executes a kernel on one CUDA device. Benchmarks measure cached invocation and awaited host readback after
+    /// one warmup. Reload checks read-only operands and results on both sides of a fresh-session executable reload.
     fn execute_definition<Extension>(
         client: &'static crate::Client<'static>,
         definition: &KernelDefinition<Extension>,
-        input_types: Vec<ArrayType>,
         input_bytes: Vec<Vec<u8>>,
         target: Target,
         options: MosaicOptions,
-        iterations: usize,
+        execution: Execution,
     ) -> Result<Vec<f32>, Error>
     where
         Extension: 'static
@@ -1350,15 +1372,23 @@ mod gpu {
             + Into<KernelExtension>
             + TryFrom<KernelExtension, Error = ProgramError>,
     {
+        let (schedule, iterations) = match &execution {
+            Execution::Once => (KernelSchedule::default(), 1),
+            Execution::Benchmark(iterations) => (KernelSchedule::default(), *iterations),
+            Execution::Reload(schedule) => {
+                let benchmark = env::var("RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS").as_deref() == Ok("1");
+                (*schedule, if benchmark { 32 } else { 1 })
+            }
+        };
         assert!((1..=128).contains(&iterations));
-        let description = format!("{options:?}");
+        let description = format!("{options:?}, {schedule:?}");
         let device = client.addressable_devices().unwrap().remove(0);
         assert_eq!(target.compute_capability(), device_target(client).compute_capability());
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, Extension>(
             Compiler,
             target,
             options,
-            KernelSchedule::default(),
+            schedule,
             MosaicGpuCustomCallAdapter,
             1024,
         )
@@ -1369,49 +1399,72 @@ mod gpu {
         )
         .unwrap();
         let session = Session::builder().client(client).build()?;
-        let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
-            |inputs: Vec<ArrayCompilationTracer>| {
-                inputs[0].value().context().call_projected_kernel(definition, &inputs).unwrap()
-            },
-            input_types.clone(),
-            &session,
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(inputs[0].context().call_kernel(definition, &inputs)?),
+            vec![],
+            definition.operation().input_types(),
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )?;
-        let inputs = input_types
-            .into_iter()
-            .zip(input_bytes)
-            .map(|(r#type, bytes)| {
-                XlaArray::from_host_buffer(&session.with_device_mesh(mesh.clone()), r#type, None, None, bytes).unwrap()
-            })
-            .collect::<Vec<_>>();
-        let warmup = usize::from(iterations > 1);
-        let mut start = Instant::now();
-        let mut bytes = Vec::new();
-        for iteration in 0..iterations + warmup {
-            if iteration == warmup {
-                start = Instant::now();
-            }
-            let outputs = compiled.executable().execute(&session, inputs.clone())?;
-            assert_eq!(outputs.len(), 1);
-            bytes = outputs[0]
-                .device_shard(device.id().unwrap())
-                .unwrap()
-                .buffer()
-                .unwrap()
-                .copy_to_host(None)?
-                .r#await()?;
-        }
+        let start = Instant::now();
+        let lowered = staged.lower(&session)?;
+        let lowering = start.elapsed();
+        let start = Instant::now();
+        let compiled = lowered.compile(&session)?;
         if iterations > 1 {
+            let compilation = start.elapsed();
+            let memory =
+                compiled.program().executable().executable().and_then(|executable| executable.memory_statistics());
+            eprintln!("lowered in {lowering:?}, compiled in {compilation:?}, memory {memory:?}");
+        }
+
+        assert_eq!(definition.operation().parameter_input_types().count(), input_bytes.len());
+        let inputs = definition
+            .operation()
+            .parameter_input_types()
+            .cloned()
+            .zip(&input_bytes)
+            .map(|(r#type, bytes)| {
+                XlaArray::from_host_buffer(&session.with_device_mesh(mesh.clone()), r#type, None, None, bytes)
+                    .map(Value::Array)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let run = |session: &Session, executable: &ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>| {
+            let outputs = executable.execute(session, inputs.clone())?;
+            let [Value::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
+            output.copy_to_host_bytes()
+        };
+
+        let bytes = run(&session, compiled.executable())?;
+        if iterations > 1 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                assert_eq!(run(&session, compiled.executable())?, bytes);
+            }
             eprintln!(
                 "cached invocation and host readback: {description}; {iterations} iterations; mean {:?}",
                 start.elapsed() / iterations as u32
             );
         }
-        let values = bytes
-            .chunks_exact(size_of::<f32>())
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        Ok(values)
+
+        if matches!(execution, Execution::Reload(_)) {
+            let check_inputs = || -> Result<(), Error> {
+                for (input, expected) in inputs.iter().zip(&input_bytes) {
+                    let Value::Array(input) = input else { unreachable!() };
+                    assert_eq!(&input.copy_to_host_bytes()?, expected);
+                }
+                Ok(())
+            };
+
+            check_inputs()?;
+            let serialized = session.serialize_program(compiled.program())?.unwrap();
+            let runtime = Session::builder().client(client).build()?;
+            let restored = runtime.deserialize_program(lowered.lowered_program(), &serialized)?.unwrap();
+            let executable = compiled.executable().with_compiled_program(Arc::new(restored));
+            assert_eq!(run(&runtime, &executable)?, bytes);
+            check_inputs()?;
+        }
+
+        Ok(decode_f32(&bytes))
     }
 
     /// Runs one independent case on every explicitly enabled CUDA plugin.
@@ -1419,7 +1472,7 @@ mod gpu {
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let case = match name {
@@ -1434,12 +1487,36 @@ mod gpu {
         });
     }
 
+    /// Binds the product to read-only whole arrays and writes its F32 result to one output.
+    fn matrix_product(
+        input_types: &[ArrayType],
+        rows: usize,
+        columns: usize,
+        operation: KernelOperation<GpuOperation>,
+    ) -> KernelDefinition<GpuOperation> {
+        let mut parameters = input_types
+            .iter()
+            .cloned()
+            .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
+            .collect::<Vec<_>>();
+        let output = ArrayType::new_static(DataType::F32, [rows, columns]);
+        parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let (output, inputs) = references.split_last().unwrap();
+            let values = inputs.iter().map(|input| input.read()).collect::<Result<Vec<_>, _>>()?;
+            let result = output.context().bind(operation, vec![], &values)?.remove(0);
+            output.write(&result)
+        })
+        .unwrap()
+    }
+
     /// Exercises dense and sparse packing with an independent scalar expansion oracle.
     fn run_nvfp4(sparse: bool, invalid_metadata: bool) {
         if !invalid_metadata && env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for (rows, columns, contraction, tensor_scale, nan_scale) in [
@@ -1468,41 +1545,12 @@ mod gpu {
                     if tensor_scale {
                         input_types.push(ArrayType::scalar(DataType::F32));
                     }
-                    let input_count = input_types.len();
-                    let mut parameters = input_types
-                        .iter()
-                        .cloned()
-                        .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
-                        .collect::<Vec<_>>();
-                    parameters.push(
-                        KernelParameter::whole_array(
-                            ArrayType::new_static(DataType::F32, [rows, columns]),
-                            KernelParameterAccess::WriteOnly,
-                        )
-                        .unwrap(),
-                    );
-                    let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
-                    let definition: KernelDefinition<GpuOperation> =
-                        KernelDefinition::trace(call, |(references, _)| {
-                            let values = references[..input_count]
-                                .iter()
-                                .map(|reference| reference.read())
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let result = references[0]
-                                .context()
-                                .bind(
-                                    KernelOperation::Extension(if sparse {
-                                        GpuOperation::Nvfp4Sparse { tensor_scale }
-                                    } else {
-                                        GpuOperation::Nvfp4 { tensor_scale }
-                                    }),
-                                    vec![],
-                                    &values,
-                                )?
-                                .remove(0);
-                            references[input_count].write(&result)
-                        })
-                        .unwrap();
+                    let operation = if sparse {
+                        GpuOperation::Nvfp4Sparse { tensor_scale }
+                    } else {
+                        GpuOperation::Nvfp4 { tensor_scale }
+                    };
+                    let definition = matrix_product(&input_types, rows, columns, KernelOperation::Extension(operation));
                     let pack = |count: usize, row_factor: usize, contraction_factor: usize, bias: usize| {
                         (0..count)
                             .flat_map(|row| {
@@ -1615,11 +1663,10 @@ mod gpu {
                     let result = execute_definition(
                         client,
                         &definition,
-                        input_types,
                         input_bytes,
                         target,
                         MosaicOptions::default(),
-                        1,
+                        Execution::Once,
                     );
                     if !supported {
                         let error = result.unwrap_err().to_string();
@@ -1654,13 +1701,35 @@ mod gpu {
 
     #[test]
     fn test_tma_copy_on_cuda() {
+        /// Consume the second tile first. Subtraction distinguishes the two tensor maps even if both copies finish.
+        #[kernel]
+        fn difference(
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] y: &Array,
+            #[output(data_type = F32, shape = [128])] output: &mut Array,
+        ) {
+            let left = scratch_aligned::<f32>([128], 16);
+            let right = scratch_aligned::<f32>([128], 16);
+            let first = x.copy_to(left);
+            let second = y.copy_to(right);
+            second.wait();
+            let value = right.load();
+            first.wait();
+            output.store(left.load() - value);
+        }
+
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
-                let case = async_copy_case(&[128]);
+                let vector = ArrayType::new_static(DataType::F32, [128]);
+                let definition = difference::definition(&vector, &vector).unwrap();
+                let x = (0..128).map(|i| i as f32).collect();
+                let y = (0..128).map(|i| (127 - i) as f32).collect();
+                let expected = (0..128).map(|i| (2 * i - 127) as f32).collect();
+                let case = KernelCase::from_f32("difference", definition, vec![x, y], expected);
                 interpret_case(&case);
                 let expected = case.expected.elements::<f32>().unwrap();
                 assert_eq!(execute_case(client, case, MosaicOptions::default().with_tma(true)).unwrap(), expected);
@@ -1673,7 +1742,7 @@ mod gpu {
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for tma in [false, true] {
@@ -1682,11 +1751,10 @@ mod gpu {
                     let result = execute_definition(
                         client,
                         &case.definition,
-                        case.input_types(),
                         bytes,
                         device_target(client),
                         MosaicOptions::default().with_tma(tma),
-                        32,
+                        Execution::Benchmark(32),
                     )
                     .unwrap();
                     assert_eq!(result, case.expected.elements::<f32>().unwrap());
@@ -1700,7 +1768,7 @@ mod gpu {
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let r#type = ArrayType::new_static(DataType::F32, [128]);
@@ -1735,11 +1803,10 @@ mod gpu {
                     let actual = execute_definition(
                         client,
                         &definition,
-                        vec![r#type.clone()],
                         vec![bytes.clone()],
                         target,
                         MosaicOptions::default(),
-                        1,
+                        Execution::Once,
                     )
                     .unwrap();
                     assert_eq!(actual, expected);
@@ -1749,11 +1816,10 @@ mod gpu {
                 let actual = execute_definition(
                     client,
                     &case.definition,
-                    case.input_types(),
                     bytes,
                     device_target(client).with_blocks_per_cluster(2).unwrap(),
                     MosaicOptions::default(),
-                    1,
+                    Execution::Once,
                 )
                 .unwrap();
                 assert_eq!(actual, case.expected.elements::<f32>().unwrap());
@@ -1829,50 +1895,66 @@ mod gpu {
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
-                let case = attention_case();
+                let case = attention_case(DataType::F32);
                 let expected = case.expected.elements::<f32>().unwrap();
                 let actual = execute_case(client, case, MosaicOptions::default()).unwrap();
                 check_attention(&actual, &expected);
+
+                let target = device_target(client);
+                if target.compute_capability() == (9, 0) {
+                    let case = attention_case(DataType::F16);
+                    let actual = execute_definition(
+                        client,
+                        &case.definition,
+                        case.inputs.iter().map(Array::logical_bytes).collect(),
+                        target.with_threads_per_block(128).unwrap(),
+                        MosaicOptions::default().with_mma(Mma::Wgmma),
+                        Execution::Reload(KernelSchedule::default()),
+                    )
+                    .unwrap();
+                    check_attention(&actual, &case.expected.elements().unwrap());
+                }
             }
         });
     }
 
     #[test]
     fn test_attention_wgmma_module() {
-        let definition = attention_definition(DataType::F16, 64, 64, 16);
-        let kernel = definition.verify().unwrap();
-        let context = ryft_mlir::Context::new();
-        let target = Target::new(9, 0)
-            .unwrap()
-            .with_threads_per_block(128)
-            .unwrap()
-            .with_maximum_shared_memory_bytes(192 * 1024)
-            .unwrap();
-        let module = Compiler
-            .module(
-                &context,
-                &kernel,
-                &target,
-                &MosaicOptions::default().with_mma(Mma::Wgmma),
-                &KernelSchedule::default(),
-            )
-            .unwrap();
-        assert_eq!(module.verify(), Ok(true));
-        let mut matrix_instructions = 0;
-        let mut exponentials = 0;
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-            match operation.name().as_str().unwrap() {
-                "nvvm.wgmma.mma_async" => matrix_instructions += 1,
-                "math.exp" => exponentials += 1,
-                _ => {}
-            }
-            WalkResult::Advance
-        });
-        assert_eq!(matrix_instructions, 5);
-        assert_eq!(exponentials, 1);
+        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+
+        // The smaller tile must fit the default XLA limit. The larger one exercises a multi-group second dot.
+        for (columns, instructions, target) in
+            [(16, 2, target.clone()), (64, 5, target.with_maximum_shared_memory_bytes(192 * 1024).unwrap())]
+        {
+            let definition = attention_definition(DataType::F16, 64, columns, 16);
+            let kernel = definition.verify().unwrap();
+            let context = ryft_mlir::Context::new();
+            let module = Compiler
+                .module(
+                    &context,
+                    &kernel,
+                    &target,
+                    &MosaicOptions::default().with_mma(Mma::Wgmma),
+                    &KernelSchedule::default(),
+                )
+                .unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            let mut matrix_instructions = 0;
+            let mut exponentials = 0;
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().as_str().unwrap() {
+                    "nvvm.wgmma.mma_async" => matrix_instructions += 1,
+                    "math.exp" => exponentials += 1,
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            assert_eq!(matrix_instructions, instructions);
+            assert_eq!(exponentials, 1);
+        }
     }
 
     #[kernel(extension = GpuOperation)]
@@ -1884,65 +1966,105 @@ mod gpu {
         output.store(tmem_matmul(left.load(), right.load()));
     }
 
-    #[kernel(extension = GpuOperation)]
-    fn warp_group(
-        #[input(data_type = BF16, rank = 2)] left: &Array,
-        #[input(data_type = BF16, rank = 2)] right: &Array,
-        #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
-    ) {
-        output.store(left.load().dot::<f32>(right.load()));
-    }
-
-    /// Use the actual CUDA target when available. The two instruction families require different devices.
+    /// Exercises the same five Hopper schedules as the lowering tests and a Blackwell tensor memory product.
     fn check_native_products(target: Target, client: Option<&'static crate::Client<'static>>) {
+        #[derive(Debug)]
+        enum Product {
+            TensorMemory,
+            Dot,
+            Wgmma,
+            ScaledDot,
+        }
+
         let capability = target.compute_capability();
         let target = target.with_threads_per_block(128).unwrap();
-        for (tensor, m, k, n) in [(true, 128, 16, 32), (false, 64, 32, 8)] {
-            let left = ArrayType::new_static(DataType::BF16, [m, k]);
-            let right = ArrayType::new_static(DataType::BF16, [k, n]);
-            let (definition, options, supported, reason) = if tensor {
-                (
-                    tensor_memory::definition(&left, &right).unwrap(),
-                    MosaicOptions::default(),
-                    matches!(capability, (10, 0 | 1) | (11, 0)),
-                    "tcgen05 requires compute capability",
-                )
-            } else {
-                (
-                    warp_group::definition(&left, &right).unwrap(),
-                    MosaicOptions::default().with_mma(Mma::Wgmma),
-                    capability == (9, 0),
-                    "wgmma requires compute capability",
-                )
+        for (product, data_type, k, stages) in [
+            (Product::TensorMemory, DataType::BF16, 16, 1),
+            (Product::Dot, DataType::F16, 32, 1),
+            (Product::Dot, DataType::F16, 32, 2),
+            // Three groups and two stages require a partial wait before issuing the last group.
+            (Product::Dot, DataType::BF16, 48, 2),
+            (Product::Wgmma, DataType::F16, 32, 8),
+            (Product::ScaledDot, DataType::BF16, 32, 1),
+        ] {
+            let tensor = matches!(product, Product::TensorMemory);
+            let (m, n) = if tensor { (128, 32) } else { (64, 8) };
+            let left = ArrayType::new_static(data_type, [m, k]);
+            let right = ArrayType::new_static(data_type, [k, n]);
+            let definition = match product {
+                Product::TensorMemory => tensor_memory::definition(&left, &right).unwrap(),
+                Product::Wgmma => matrix_product(&[left, right], m, n, KernelOperation::Extension(GpuOperation::Wgmma)),
+                Product::Dot => {
+                    let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+                    matrix_product(&[left, right], m, n, ArrayOperation::Dot(dot).into())
+                }
+                Product::ScaledDot => {
+                    let left_scale = ArrayType::new_static(data_type, [m, k / 16]);
+                    let right_scale = ArrayType::new_static(data_type, [k / 8, n]);
+                    let dimensions = DotOperation::matmul().dimensions().clone();
+                    let dot = ScaledDotOperation::new(dimensions, DataType::F32, true, true);
+                    matrix_product(&[left, right, left_scale, right_scale], m, n, ArrayOperation::ScaledDot(dot).into())
+                }
             };
+
+            let mut options = MosaicOptions::default();
+            if matches!(product, Product::Dot | Product::ScaledDot) {
+                options = options.with_mma(Mma::Wgmma);
+            }
+            let mut schedule = KernelSchedule::default();
+            if !tensor {
+                schedule = schedule.with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            }
             let kernel = definition.verify().unwrap();
-            let compiled = kernel.compile(&Compiler, &target, &options, &KernelSchedule::default());
+            let compiled = kernel.compile(&Compiler, &target, &options, &schedule);
+            let supported = if tensor { matches!(capability, (10, 0 | 1) | (11, 0)) } else { capability == (9, 0) };
             if !supported {
                 let error = compiled.unwrap_err().to_string();
-                assert!(error.contains(reason), "{error}");
-                eprintln!("{capability:?} rejected {error}");
+                let family = if tensor { "tcgen05" } else { "wgmma" };
+                assert!(error.contains(&format!("{family} requires compute capability")), "{error}");
                 continue;
             }
-            compiled.unwrap();
+            let compiled = compiled.unwrap();
             let Some(client) = client else { continue };
-            let a = (0..m * k).map(|i| (i % 13) as f32 - 6.0).collect::<Vec<_>>();
-            let b = (0..k * n).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>();
+
+            // Vary every row and column while keeping partial sums exact in F32 for any reduction order.
+            let mut a = (0..m * k).map(|i| ((i + i / 23 + i / 13) % 9) as f32 - 4.0).collect::<Vec<_>>();
+            let mut b = (0..k * n).map(|i| ((i + i / 11) % 7) as f32 - 3.0).collect::<Vec<_>>();
             let bytes = |values: &[f32]| {
-                values.iter().flat_map(|&value| ryft_core::bf16::from_f32(value).to_ne_bytes()).collect()
+                values
+                    .iter()
+                    .flat_map(|&value| match data_type {
+                        DataType::F16 => f16::from_f32(value).to_ne_bytes(),
+                        DataType::BF16 => bf16::from_f32(value).to_ne_bytes(),
+                        _ => unreachable!(),
+                    })
+                    .collect()
             };
-            let output = execute_definition(
-                client,
-                &definition,
-                vec![left, right],
-                vec![bytes(&a), bytes(&b)],
-                target.clone(),
-                options,
-                1,
-            )
-            .unwrap();
+            let mut inputs = vec![bytes(&a), bytes(&b)];
+            if matches!(product, Product::ScaledDot) {
+                // Use distinct block spans and scales that force BF16 rounding before the multiply.
+                let scale = |i: usize| (1.0 + (i % 5) as f32 / 128.0) * if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+                let left = (0..m * (k / 16)).map(scale).collect::<Vec<_>>();
+                let right = (0..(k / 8) * n).map(scale).collect::<Vec<_>>();
+                inputs.extend([bytes(&left), bytes(&right)]);
+                for (i, value) in a.iter_mut().enumerate() {
+                    *value = bf16::from_f32(*value * left[i / 16]).to_f32();
+                }
+                for (i, value) in b.iter_mut().enumerate() {
+                    *value = bf16::from_f32(*value * right[i / n / 8 * n + i % n]).to_f32();
+                }
+            }
+
             let expected = (0..m * n)
                 .map(|i| (0..k).map(|j| a[i / n * k + j] * b[j * n + i % n]).sum::<f32>())
                 .collect::<Vec<_>>();
+            eprintln!(
+                "{capability:?} {product:?} {data_type:?} {m}x{k}x{n}, stages={stages}, shared memory={} bytes",
+                compiled.shared_memory_bytes()
+            );
+            let output =
+                execute_definition(client, &definition, inputs, target.clone(), options, Execution::Reload(schedule))
+                    .unwrap();
             assert_eq!(output, expected);
         }
     }
@@ -1999,7 +2121,7 @@ mod gpu {
     #[ignore = "device assertion failure must run in a separate process after positive GPU tests"]
     fn test_assertion_failure_on_cuda() {
         assert_eq!(env::var("RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE").as_deref(), Ok("1"));
-        assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
+        require_cuda();
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let r#type = ArrayType::new_static(DataType::F32, [1]);
@@ -2024,11 +2146,10 @@ mod gpu {
                 let error = execute_definition(
                     client,
                     &definition,
-                    vec![r#type],
                     vec![1.0f32.to_le_bytes().to_vec()],
                     device_target(client),
                     MosaicOptions::default(),
-                    1,
+                    Execution::Once,
                 )
                 .unwrap_err()
                 .to_string();
@@ -3078,7 +3199,7 @@ mod tuning {
         assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2; effective_candidates]);
         assert!(result.best_candidate() < runner.request().candidates().len());
 
-        let winning_schedule = runner.request().candidates()[result.best_candidate()].clone();
+        let winning_schedule = runner.request().candidates()[result.best_candidate()];
         let binding = KernelCompilerBinding::new(compiler, target, options, winning_schedule, adapter, 1024).unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<CompilationTracer<Session>>| {
@@ -3117,11 +3238,7 @@ mod tuning {
             .unwrap()
             .r#await()
             .unwrap();
-        let actual = bytes
-            .chunks_exact(size_of::<f32>())
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(actual, case.expected.elements::<f32>().unwrap());
+        assert_eq!(decode_f32(&bytes), case.expected.elements::<f32>().unwrap());
         eprintln!("tuning: candidate={} execution-samples={:?}", result.best_candidate(), result.samples());
     }
 

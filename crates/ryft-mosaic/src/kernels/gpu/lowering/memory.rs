@@ -769,7 +769,7 @@ mod tests {
         KernelSchedule, MappingExpression, ParameterWindow, WaitOperation,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Block, Context, Module, Operation, Value, WalkOrder, WalkResult};
+    use ryft_mlir::{Block, Context, Module, Operation, Type, Value, WalkOrder, WalkResult};
 
     use crate::kernels::gpu::lowering::tests::lowering;
     use crate::kernels::gpu::lowering::{Buffer, module};
@@ -1190,20 +1190,22 @@ mod tests {
         /// Consume the second tile while the first copy still owns its destination.
         #[kernel(crate = "ryft_kernels")]
         fn overlap(
-            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[input(data_type = F32, rank = 1)] x: &Array,
+            #[input(data_type = F32, rank = 1)] y: &Array,
             #[output(data_type = F32, shape = [4])] output: &mut Array,
         ) {
             let left = scratch_aligned::<f32>([4], 16);
             let right = scratch_aligned::<f32>([4], 16);
-            let first = input.copy_to(left);
-            let second = input.copy_to(right);
+            let first = x.copy_to(left);
+            let second = y.copy_to(right);
             second.wait();
             let snapshot = right.load();
             first.wait();
             output.store(snapshot + left.load());
         }
 
-        let definition = overlap::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let vector = ArrayType::new_static(DataType::F32, [4]);
+        let definition = overlap::definition(&vector, &vector).unwrap();
         let kernel = definition.verify().unwrap();
         let context = Context::new();
         let options = Options::default().with_tma(true);
@@ -1213,10 +1215,13 @@ mod tests {
         // Each tile rounds up to 128 bytes, plus up to 112 bytes of padding and a 16-byte barrier slot.
         // The two snapshots and their sum use one 16-byte slot each.
         assert_eq!(bytes, 2 * (128 + 112 + 16) + 3 * 16);
+        let maps = context.llvm_array_type(context.signless_integer_type(8), 256).unwrap();
+        let mut captures = 0;
         let mut barriers = Vec::new();
         let mut waits = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             match operation.name().as_str().unwrap() {
+                "llvm.load" if operation.result(0).unwrap().r#type().unwrap() == maps.as_ref() => captures += 1,
                 "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
                     assert!(waits.is_empty());
                     barriers.push(operation.operand_value(3).unwrap());
@@ -1226,6 +1231,7 @@ mod tests {
             }
             WalkResult::Advance
         });
+        assert_eq!(captures, 1);
         assert_eq!(barriers.len(), 2);
         assert_ne!(barriers[0], barriers[1]);
         assert_eq!(waits, [barriers[1], barriers[0]]);

@@ -103,6 +103,12 @@ pub struct RocmKernelCustomCallAdapter {
 }
 
 impl RocmKernelCustomCallAdapter {
+    /// Version of the adapter configuration key.
+    const CONFIGURATION_KEY_VERSION: u32 = 1;
+
+    /// Version of the serialized ROCm custom call payload. Compiler adapters include it in their configuration keys.
+    pub const ENVELOPE_VERSION: u32 = 1;
+
     /// Selects an existing handler. The built-in handler is [`ROCM_KERNEL_CUSTOM_CALL_TARGET`].
     #[inline]
     pub fn new(target_name: impl Into<String>) -> Self {
@@ -262,7 +268,7 @@ impl RocmKernelCustomCallAdapter {
 
         let launch = artifact.launch_dimensions();
         let envelope = RocmEnvelope {
-            version: 1,
+            version: Self::ENVELOPE_VERSION,
             image: Cow::Borrowed(artifact.image()),
             symbol: artifact.entry_name().to_owned(),
             architecture: artifact.target().to_owned(),
@@ -298,7 +304,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<RocmKernelArtifact, Ext
     for RocmKernelCustomCallAdapter
 {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        Ok(serde_json::to_vec(&(1u32, &self.target_name))?)
+        Ok(serde_json::to_vec(&(Self::CONFIGURATION_KEY_VERSION, &self.target_name))?)
     }
 
     fn custom_call(
@@ -467,7 +473,7 @@ impl RocmEnvelope<'_> {
 
     /// Validates canonical argument ordering and reconstructs native metadata before loading.
     fn artifact(&self) -> Result<RocmKernelArtifact, KernelCallError> {
-        if self.version != 1
+        if self.version != RocmKernelCustomCallAdapter::ENVELOPE_VERSION
             || !(1..=MAXIMUM_PARAMETER_COUNT).contains(&self.parameter_types.len())
             || self.argument_bindings.len() != self.parameter_types.len()
             || self.input_count.checked_add(self.output_count) != Some(self.parameter_types.len())
@@ -672,7 +678,7 @@ mod tests {
         ArrayType, CustomCall, CustomCallBatching, EffectClasses, Layout, ReferenceRead, ReferenceWrite,
         StagedFunction, StridedLayout, TiledLayout,
     };
-    use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, ParameterWindow};
+    use ryft_kernels::{Grid, GridAxis, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, ParameterWindow};
     use ryft_macros::kernel;
     use ryft_pjrt::extensions::ffi::FfiHandlerTraits;
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
@@ -893,7 +899,8 @@ mod tests {
         let call = KernelCustomCall::from_output(&verified, b"configuration", &vector_artifact(), &adapter).unwrap();
         assert_eq!(RocmKernelCustomCallAdapter::from_custom_call(&verified, call.operation()).unwrap().0, adapter);
 
-        let incomplete = vector_call(ROCM_KERNEL_CUSTOM_CALL_TARGET).with_attribute("ryft.kernel.schema", 1i64);
+        let incomplete = vector_call(ROCM_KERNEL_CUSTOM_CALL_TARGET)
+            .with_attribute("ryft.kernel.schema", i64::from(KERNEL_KEY_VERSION));
         assert!(matches!(
             RocmKernelCustomCallAdapter::from_custom_call(&verified, &incomplete),
             Err(KernelCallError::Invalid { message })
@@ -1028,11 +1035,9 @@ mod tests {
     #[test]
     fn test_rocm_kernel_custom_call_adapter_configuration_key() {
         let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET);
-        assert_eq!(
-            <RocmKernelCustomCallAdapter as KernelCustomCallAdapter<RocmKernelArtifact>>::configuration_key(&adapter)
-                .unwrap(),
-            br#"[1,"ryft.kernel.rocm"]"#,
-        );
+        let key = KernelCustomCallAdapter::<RocmKernelArtifact>::configuration_key(&adapter).unwrap();
+        let expected = format!(r#"[{},"ryft.kernel.rocm"]"#, RocmKernelCustomCallAdapter::CONFIGURATION_KEY_VERSION);
+        assert_eq!(key, expected.as_bytes());
     }
 
     #[test]
@@ -1270,7 +1275,7 @@ mod tests {
 
         // Even a valid signature must use a supported schema.
         envelope.parameter_types[0] = ("f32".into(), vec![256]);
-        envelope.version = 2;
+        envelope.version = RocmKernelCustomCallAdapter::ENVELOPE_VERSION + 1;
         assert!(matches!(
             envelope.artifact(),
             Err(KernelCallError::Invalid { message })
@@ -1278,7 +1283,7 @@ mod tests {
         ));
 
         // Reject a mismatched table length before inspecting individual bindings.
-        envelope.version = 1;
+        envelope.version = RocmKernelCustomCallAdapter::ENVELOPE_VERSION;
         envelope.argument_bindings.truncate(2);
         assert!(matches!(
             envelope.artifact(),
@@ -1481,17 +1486,18 @@ mod tests {
 
         // SAFETY: This test only inspects the provider or requests initialization on the CPU.
         let provider = unsafe { runtime_provider() };
+        let requirement = RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET);
         assert!(matches!(
-            provider.initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)),
+            provider.initialize(client, &requirement),
             Err(XlaError::Runtime(RuntimeError::UnsupportedPlatform { identifier, platform }))
                 if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET && platform == "cpu",
         ));
 
-        let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
+        let unsupported = RuntimeRequirement::new(requirement.identifier(), requirement.abi_version() + 1).unwrap();
         assert!(matches!(
-            provider.initialize(client, &requirement),
-            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET,
+            provider.initialize(client, &unsupported),
+            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version }))
+                if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET && version == unsupported.abi_version(),
         ));
     }
 }

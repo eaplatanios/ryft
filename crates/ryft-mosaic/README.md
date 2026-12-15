@@ -69,6 +69,18 @@ For XLA, import `ryft::kernels::KernelCallContext` and use `context.call_kernel(
 `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
 separately. Use the portable kernel form when a generated callable is needed.
 
+### Exchanging Data Between Devices
+
+For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` or `#[output(peer, ...)]`,
+use `KernelStagingContext::stage_peer_kernel` from `ryft::xla` inside a `shard_map`. Pass the peer definition,
+the matching manual mesh axis and only the local inputs. Select the Mosaic compiler with
+`KernelCompilerBinding::new` and `MosaicGpuCustomCallAdapter`.
+
+XLA moves inputs to each receiving device before Mosaic runs. It routes peer outputs after the local call.
+For a gather the first result contains every rank's rows, followed by the declared outputs. The local body
+uses ordinary device buffers and must pass the same admission checks as a single-device kernel. The runtime
+does not expose remote pointers to the kernel.
+
 ### Reusing Tensor Memory
 
 Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one `F32` accumulator. The two arrays
@@ -130,10 +142,12 @@ where
 
 The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can
 stage independent work before `accumulate` waits for the previous product, adds the next product and commits it.
-You can reuse prefetched inputs in later products. Call `accumulator.wait()?` before staging work that needs a
-block barrier, including loads that cannot be prefetched. Repeated waits are harmless. The helper waits for the
-final product, loads the result once and releases the allocation. Propagate errors to abort the trace. A failed
-accumulation still invalidates the result if the callback catches the error.
+For example, you can transpose a previously loaded matrix between the commit and the wait. On one or two blocks
+the wait publishes the result of that single array operation. You can reuse prefetched inputs in later products.
+Call `accumulator.wait()?` before staging work that needs its own block barrier, including loads that cannot be
+prefetched. Repeated waits are harmless. The helper waits for the final product, loads the result once and
+releases the allocation. Propagate errors to abort the trace. A failed accumulation still invalidates the
+result if the callback catches the error.
 
 Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use
 different element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128
@@ -152,7 +166,8 @@ output tile, each block writes its own rows. A clipped store needs shared memory
 The GPU compiler maps each parallel logical grid point to one CUDA thread block or a two-block cluster and
 traverses sequential grid axes within it. Threads share the work for each array result and synchronize before
 consuming one another's values.
-Ordinary dot and sum use scalar accumulation loops. If a dot feeds only the next addition and both addends have
+
+Ordinary dot and reductions use scalar accumulation loops. If a dot feeds only the next addition and both addends have
 the same shape, each lane can add its result directly without storing the intermediate matrix in shared memory.
 The contraction starts from zero and the addition follows it, preserving the rounding of each step.
 Exponential supports default and highest accuracy. The compiler rejects explicit error tolerances.
@@ -170,6 +185,14 @@ kernel][decoder] uses `BF16` matrix products with explicit `F32` accumulation. T
 before multiplication. It handles four rows directly. `F32` `argmax` returns an `I32` index. It selects the first NaN
 when present and otherwise selects the first maximum, treating positive and negative zero as equal.
 
+Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length
+reduction returns the operation's identity, except that floating-point mean gives NaN, integer mean gives zero
+and log-sum-exp gives negative infinity. Log-sum-exp subtracts the maximum when it is finite.
+Integer subtraction can saturate. Integer conversions to `F32` or `F64` round directly to the target precision.
+Bitcasts require equal element widths.
+
+A window mask follows slices, dynamic indices and batch axes without reading the underlying storage. Selecting
+a padded row makes every element of that row invalid, even after the row axis disappears from the view.
 Masked loads branch before touching memory. Stores publish only valid lanes. Negative dynamic indices count once
 from the end of the current view before clamping. A pair of width-four stores to a six-element row of an `inout`
 cache updates exactly that row. Admission checks the representable range of tile limits and requires unmasked
@@ -209,8 +232,11 @@ Each wait completes the oldest groups through its named token.
 A block-wide barrier publishes those results while newer groups retain their reservations. Nested regions,
 native extensions and cluster publication require a full drain. Portable verification enforces initialization
 and reference lifetimes. The compiler simulates recorded transfers, waits, selected scratch reads and barriers.
-When using TMA, wait for each copy before issuing another. See the [GPU module][gpu] for further constraints
-on TMA, warpgroup and cluster communication.
+
+With `Options::with_tma(true)`, up to two whole-window transfers to distinct scratch allocations can be pending.
+Each token has its own completion barrier. Wait in either order and read each destination only after its own
+wait. The buffering depth applies to ordinary copy groups. See the [GPU module][gpu] for further constraints on
+TMA, warpgroup and cluster communication.
 
 For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an `F32` scalar to an
 in-bounds, naturally aligned global `F32` scalar declared as `inout`. The accumulator must have exclusively atomic

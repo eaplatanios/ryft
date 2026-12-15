@@ -4764,8 +4764,9 @@ mod tests {
         let declared = |formal_name: &str, local_name: &str| {
             let formal = ArrayIrType::Dimension(DimensionType::new(formal_name, bounds));
             let local = ArrayIrType::Dimension(DimensionType::new(local_name, bounds));
+            let outputs = [formal, local];
             CallOperation::<ArrayIrType>::new(0)
-                .with_callee_type_signature(&[formal.clone()], &[formal, local])
+                .with_callee_type_signature(&outputs[..1], &outputs)
                 .unwrap()
                 .encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new())
                 .unwrap()
@@ -12937,10 +12938,10 @@ mod tests {
         let bounds = DimensionBounds::new(0, Some(4)).unwrap();
         let input = ArrayIrType::from(DimensionType::new("input", bounds));
         let local = ArrayIrType::from(DimensionType::new("local", bounds));
-        let inputs = vec![input.clone()];
-        let first = CallTypeBindings::fresh(&inputs, &[input.clone(), local.clone(), local]).unwrap().unwrap();
+        let inputs = std::slice::from_ref(&input);
+        let first = CallTypeBindings::fresh(inputs, &[input.clone(), local.clone(), local]).unwrap().unwrap();
         let retained = first.pruned(&[true], &[true, false, true]).unwrap();
-        assert_eq!(retained.inputs.as_ref(), &[input.clone()]);
+        assert_eq!(retained.inputs.as_ref(), inputs);
         assert_eq!(retained.outputs.as_ref(), &[input, first.outputs[2].clone()]);
         assert_eq!(retained.definitions(), first.definitions());
         assert_eq!(

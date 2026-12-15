@@ -201,7 +201,6 @@ where
     for (index, r#type) in arguments {
         memrefs.push(kernel_argument(context, &mut function_block, buffers, *index, r#type, location)?);
     }
-    let descriptors = tma_descriptors(context, &mut function_block, buffers, arguments, tma_sources, location)?;
     let mut dimensions = Vec::with_capacity(6);
     for size in grid.into_iter().chain(block) {
         let size = context.integer_attribute(index_type, size as i64);
@@ -231,12 +230,8 @@ where
     let shared = (configuration_count..launch_types.len())
         .map(|index| launch_block.argument(index).map(|argument| argument.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    let descriptors = descriptors
-        .into_iter()
-        .map(|descriptor| {
-            append(&mut launch_block, builtin::unrealized_conversion_cast(&[descriptor], &[pointer_type], location)?)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let descriptors =
+        tma_descriptors(context, &mut function_block, &mut launch_block, buffers, arguments, tma_sources, location)?;
     body(&mut launch_block, &memrefs, &shared, &descriptors)?;
     launch_block.append_operation(gpu::terminator(location)?)?;
     let mut launch = function_block.append_operation(gpu::launch(
@@ -282,19 +277,25 @@ where
     Ok(module)
 }
 
-/// Initializes CUDA tensor maps on the host and captures each aligned descriptor by value in the GPU launch.
-/// The pinned Mosaic outlining pass converts these LLVM array captures to native by-value pointer arguments.
+/// Initializes CUDA tensor maps on the host. The pinned by-value pass accepts only one LLVM array argument,
+/// so the launch captures a single aligned array and addresses each descriptor at its original offset.
 fn tma_descriptors<'c, 't>(
     context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
+    launch: &mut DetachedBlock<'c, 't>,
     buffers: KernelValue<'c, 't>,
     arguments: &[(usize, ArrayType)],
     sources: &[usize],
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let pointer_type = context.llvm_pointer_type(0)?.as_ref();
     let integer_type = context.signless_integer_type(64);
-    let descriptor_type = context.llvm_array_type(context.signless_integer_type(8), 128)?.as_ref();
+    let byte = context.signless_integer_type(8).as_ref();
+    let storage_type = context.llvm_array_type(byte, (128 * sources.len()) as u64)?.as_ref();
     let constant = |block: &mut DetachedBlock<'c, 't>, value: usize| {
         append(block, llvm::constant(context.integer_attribute(integer_type, value as i64), integer_type, location)?)
     };
@@ -312,16 +313,16 @@ fn tma_descriptors<'c, 't>(
             )?,
         )
     };
-    let mut descriptors = Vec::with_capacity(sources.len());
-    for &source in sources {
+    let one = constant(block, 1)?;
+    let storage = append(block, llvm::alloca(one, storage_type, pointer_type, Some(64), false, location)?)?;
+    for (index, &source) in sources.iter().enumerate() {
         let (slot, r#type) = arguments.get(source).ok_or_else(|| Error::Invalid {
             message: "TMA source parameter exceeds the native argument list".to_owned(),
         })?;
         super::memory::validate_tma_type(r#type)?;
         let shape = r#type.static_shape().unwrap();
         let shape = shape.dimensions();
-        let one = constant(block, 1)?;
-        let descriptor = append(block, llvm::alloca(one, descriptor_type, pointer_type, Some(64), false, location)?)?;
+        let descriptor = address(block, storage, byte, 128 * index)?;
         let source_slot = address(block, buffers, pointer_type, *slot)?;
         let source_pointer = append(block, llvm::load(source_slot, pointer_type, None, false, location)?)?;
         let count = constant(block, shape.len())?;
@@ -360,9 +361,11 @@ fn tma_descriptors<'c, 't>(
             },
             location,
         )?)?;
-        descriptors.push(append(block, llvm::load(descriptor, descriptor_type, Some(64), false, location)?)?);
     }
-    Ok(descriptors)
+
+    let maps = append(block, llvm::load(storage, storage_type, Some(64), false, location)?)?;
+    let base = append(launch, builtin::unrealized_conversion_cast(&[maps], &[pointer_type], location)?)?;
+    (0..sources.len()).map(|index| address(launch, base, byte, 128 * index)).collect()
 }
 
 /// Converts an admitted scalar data type to its native storage element type. Integer signedness is an operation

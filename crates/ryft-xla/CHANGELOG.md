@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `with_default_f32_dot_precision` to `SessionCompilationOptions`, `CompilationOptions` and `LoweringOptions`.
   Ordinary dots with two `F32` inputs and default precision can now request full `F32` products for a kernel reference.
   Changing the effective precision separates tuning records. The backend default reuses existing records.
+- Added `KernelStagingContext::stage_peer_kernel` to execute peer kernels over a checked manual axis. XLA gathers,
+  sums or exchanges the arrays around an ordinary local kernel call and owns all intermediate buffers.
 
 ### Changed
 

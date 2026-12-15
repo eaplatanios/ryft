@@ -3406,7 +3406,7 @@ mod tests {
         // Every label that an index denotes is accepted.
         let labels = (0..200).flat_map(EinsumLabel::from_index).collect::<Vec<_>>();
         let indexed = EinsumSpecification::from_labels(vec![labels.clone()], Some(labels.clone())).unwrap();
-        assert_eq!(indexed.inputs(), &[labels.clone()]);
+        assert_eq!(indexed.inputs(), std::slice::from_ref(&labels));
         assert_eq!(indexed.output(), Some(labels.as_slice()));
 
         // Every other character is a label, like in JAX.
@@ -5915,7 +5915,8 @@ mod tests {
         let output_sharding = sharding(vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])]);
         let sum_sharding = sharding(vec![ShardingDimension::sharded(["x"]), ShardingDimension::sharded(["y"])]);
         let options = EinsumOptions::new().with_output_sharding(output_sharding.clone());
-        let plan = "ijk->ki".parse::<EinsumSpecification>().unwrap().plan(&[input_type.clone()], &options).unwrap();
+        let specification = "ijk->ki".parse::<EinsumSpecification>().unwrap();
+        let plan = specification.plan(std::slice::from_ref(&input_type), &options).unwrap();
         assert_eq!(
             plan.output_type(),
             Ok(ArrayType::new_static(DataType::F64, [6, 2]).with_sharding(output_sharding.clone()).unwrap()),
@@ -7310,7 +7311,7 @@ mod tests {
         let complex_single = EinsumOptions::new().with_accumulation_type(DataType::C64);
         assert_eq!(
             Array::einsum_with_options(&"i,i->".parse().unwrap(), [&close_to_one, &close_to_one], &complex_single),
-            Ok(Array::scalar(Complex::new(1.01568603515625f32, 0.0)).unwrap()),
+            Ok(Array::scalar(Complex::new(1.0078125f32.powi(2), 0.0)).unwrap()),
         );
         let close_to_root = Array::vector(vec![bf16::from_f32(1.4140625)]).unwrap();
         assert_eq!(
@@ -7504,7 +7505,7 @@ mod tests {
                 [&fraction, &fraction],
                 &algorithm.clone().with_accumulation_type(DataType::C64),
             ),
-            Ok(Array::scalar(Complex::new(1.99957275390625f32, 0.0)).unwrap()),
+            Ok(Array::scalar(Complex::new(1.4140625f32.powi(2), 0.0)).unwrap()),
         );
 
         // The same holds for inputs of different element types, which are converted to the types that the algorithm
@@ -7678,7 +7679,7 @@ mod tests {
         let pairs = options.clone().with_path_strategy(EinsumPathStrategy::explicit([(0, 1), (0, 1), (0, 1)]));
         assert_eq!(
             Array::einsum_with_options(&"i,i,i,i->".parse().unwrap(), [&vector; 4], &pairs),
-            complex_scalar(4.060791015625),
+            complex_scalar(4.060791),
         );
         let summed = options.with_path_strategy(EinsumPathStrategy::explicit([(1, 2), (0, 1)]));
         assert_eq!(
