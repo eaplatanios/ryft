@@ -1,12 +1,8 @@
 //! CUDA version encoding, validation, and presentation.
 
-// TODO(eaplatanios): Review this.
-
 use std::fmt::{Display, Formatter};
 
 use crate::{Error, ffi};
-
-// TODO(eaplatanios): Review this module.
 
 /// CUDA version required by a [`CudaKernelLauncher`](crate::CudaKernelLauncher).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,14 +28,17 @@ impl CudaVersion {
         if minor >= 100 {
             return Err(Error::invalid_argument(format!("CUDA minor version `{minor}` must be less than 100")));
         }
+
         if major < 12 {
             return Err(Error::invalid_argument(format!("CUDA version `{major}.{minor}` is below CUDA 12.0")));
         }
+
         let encoded = major
             .checked_mul(1_000)
             .and_then(|value| value.checked_add(minor * 10))
             .and_then(|value| i32::try_from(value).ok())
             .ok_or_else(|| Error::invalid_argument("the CUDA version cannot be represented by the CUDA Driver API"))?;
+
         Ok(Self { encoded })
     }
 
@@ -53,12 +52,15 @@ impl CudaVersion {
         let encoded = i32::try_from(encoded).map_err(|_| {
             Error::invalid_argument("the encoded CUDA version cannot be represented by the CUDA Driver API")
         })?;
+
         if encoded < ffi::ENTRY_POINT_ABI_VERSION {
             return Err(Error::invalid_argument(format!("encoded CUDA version `{encoded}` is below CUDA 12.0")));
         }
+
         if encoded % 10 != 0 {
             return Err(Error::invalid_argument(format!("encoded CUDA version `{encoded}` must be a multiple of 10")));
         }
+
         Ok(Self { encoded })
     }
 
