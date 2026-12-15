@@ -309,7 +309,11 @@ impl KernelCompiler for Compiler {
         let _ = target;
 
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::new(2).unwrap());
-        let mut effective = schedule.without_buffering_depth().without_producer_warps().without_pipeline_stages();
+        let mut effective = schedule
+            .without_buffering_depth()
+            .without_producer_warps()
+            .without_persistent_workers()
+            .without_pipeline_stages();
         if stages.get() <= 8 {
             effective = effective.with_pipeline_stages(stages);
         }
@@ -1060,13 +1064,17 @@ mod tests {
             assert_ne!(tuning, trial);
         }
 
-        // The portable Triton lowering never dedicates a warp to issuing copies.
+        // The portable Triton lowering uses neither dedicated copy warps nor persistent workers.
         let compiler = Compiler::from_configuration(&artifact).unwrap();
-        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(1024).with_producer_warps(NonZeroUsize::MIN);
+        let schedule = KernelSchedule::new()
+            .with_maximum_scratch_bytes(1024)
+            .with_producer_warps(NonZeroUsize::MIN)
+            .with_persistent_workers(NonZeroUsize::new(8).unwrap());
         let report = compiler.report(&kernel, &target, &options, &schedule);
         let key = compiler.code_generation_key(&target, &options, &report).unwrap();
 
         assert_eq!(report.settings()["producer_warps"], KernelSetting::Ignored("1".into()));
+        assert_eq!(report.settings()["persistent_workers"], KernelSetting::Ignored("8".into()));
         assert_eq!(compiler.configuration_key(&target, &options, &schedule).unwrap(), artifact);
         assert_eq!(key, code);
         assert_eq!(report.tuning_key(key), Some(tuning));

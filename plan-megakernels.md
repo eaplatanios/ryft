@@ -15,7 +15,18 @@ checked cyclic grids and exact schedule replay. Both machines favor static assig
 [bounded staging in cuTile](#checked-staging-and-matrix-lowering-on-b200). On B200, [grouped rows
 and mixed matrix loads](#input-tile-reuse-on-b200) cut the resident product to 335 µs. A
 [gathered input](#gathered-inputs-on-b200) lets the matrix kernel read the result directly after
-one stream copy. The full operation fell from 548 to 389 µs. The overlapped provider still leads at 248 µs.
+one stream copy. The full operation fell from 548 to 389 µs. [Packing reused inputs](#packed-matrices-on-b200)
+reduced the resident product to 319 µs and the full operation to 380 µs. A
+[three-stage panel product](#three-stage-panel-products-on-b200) takes about 250 µs when both
+operands are resident. [Overlapping the gather with the local product](#overlapping-a-dense-product-on-b200)
+brings the full operation to about 267 µs with ordinary dense inputs.
+[Persistent workers](#persistent-dense-products-on-b200) reuse the pipeline across output tiles.
+They take about 243 µs including completion on both ranks,
+ahead of the overlapping NCCL/cuBLAS provider on this workload. The schedule is opt-in.
+[Gathers and integer sums](#group-operations-on-b200) work on two through eight local
+B200s. [Multicast outputs](#publishing-peer-results-on-b200) replicate disjoint result shards.
+XLA can materialize peer inputs and results around a local Mosaic kernel. The
+[fixed-algorithm replay](#fixed-algorithm-replay-on-b200) covers warm and cold caches.
 Hardware qualification still needs Hopper and AMD GPUs.
 The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
@@ -25,9 +36,9 @@ The original budget was **23,783 lines across 97 files** for Phases 1–4. Fundi
 including the benchmark side of service qualification brings the estimate to **68,250 lines across 161 files**.
 The [scope table](#estimates) gives ranges for the existing crates.
 
-The prior megakernels plan completed 27 of 29 items
-through Stage 4. Two are open. Physical traffic and warp stalls belong to **2A** below. Full-checkpoint
-service qualification belongs to **7**. The three optional Stage 5 items map to **8** and **9**.
+Of the prior plan's 29 items through Stage 4, 28 now have results on at least one target. Phase **2A**
+measured physical traffic and warp stalls on B200. Full-checkpoint service qualification belongs to
+**7**. The three optional Stage 5 items map to **8** and **9**.
 This plan numbers new work independently. It does not reset any completed stage.
 
 ## Sequence and decisions
@@ -124,7 +135,8 @@ ordinary down unless a new comparison clears the [existing gate](#projection-bou
       requests. Report CPU and GPU intervals separately and count overlapping intervals once.
 - [x] Measure [B200 physical traffic](#b200-qualification), L2 hit rates, occupancy and warp stalls for
       the ordinary and fused controls with separate timing runs. Keep the exact launch and replay records.
-- [ ] Repeat with a fixed XLA algorithm and warm-cache controls. Measure physical reads and writes, cache behavior,
+- [x] Repeat on [B200 with a fixed XLA algorithm](#fixed-algorithm-replay-on-b200) and warm-cache controls.
+      Measure physical reads and writes, cache behavior,
       occupancy and warp stalls for the ordinary step and selected kernels. Record metric definitions,
       replay passes and launch identities. Use a separate unprofiled run for latency. Keep the original
       Stage 0 item open if Spark permissions still prevent access. Qualify another target separately.
@@ -213,7 +225,10 @@ framework-wide speed ranking from a single profile.
       short tails, excess storage and failed admission. Compare scalar, single-buffered and double-buffered
       forms on the host and hardware. Check emitted instructions, register use, memory and device spans.
 - [ ] Measure cycles of actual copy and computation overlap with the hardware counters in 2A. Partial waits
-      establish the allowed ordering. Elapsed time alone cannot establish overlap.
+      establish the allowed ordering. The [B200 counters](#fixed-algorithm-replay-on-b200) confirm the issued
+      copies but lack a count of simultaneous copy and computation cycles. The GB100 inventory lists
+      separate counters for the tensor, tensor memory and TMA pipelines. None identifies simultaneous
+      arithmetic and global-to-shared copy activity on an SM. Keep this open for a suitable measurement.
 
 **Exit.** Ship one documented bounded helper with a serial reference and one verified native implementation
 where supported. No outstanding user token escapes its region. Keep the optimization opt-in if the same
@@ -221,7 +236,7 @@ workload does not improve. Record why any native path failed rather than reporti
 
 ## Phase 5 — Rotating buffers and warp specialization
 
-**Partially implemented on December 14.** The [matrix experiment](#matrix-scaling-on-the-spark) showed
+**Bounded rotation and warp specialization.** The [matrix experiment](#matrix-scaling-on-the-spark) showed
 that the storage required by full unrolling grows with the number of tiles. After [improving ordinary
 loops](#ordinary-loops-and-matrix-accumulation), all measured shapes fit, including the four previously
 rejected 32-tile variants. A compact loop keeps storage independent of the reduction length. Use ordinary
@@ -243,7 +258,8 @@ loops as the first comparison for explicit scheduling.
       BF16 loads against the original compiler, including short loops and the largest admitted shapes.
 - [x] Separate [synchronous host costs](#kernel-uploads-and-completion-on-the-spark) from device time.
       Compare upload order and bounded polling on the same executable. Keep blocking waits available.
-- [ ] Reopen cross-window transfers only when the drained boundary measurably limits a competitive workload.
+- [x] [Test the window boundary](#ragged-workers-on-b200) with a new imbalanced workload. Keep transfers
+      inside the window while direct loads win. Reopen only for a competitive workload limited by drains.
       A group that survives a backedge needs explicit generation and phase tracking, producer and consumer
       sets, uniform barriers and delayed release through the last asynchronous matrix read.
 - [x] Lower one eligible Mosaic path with asynchronous global-to-shared transfers, pipelined matrix work and
@@ -251,10 +267,10 @@ loops as the first comparison for explicit scheduling.
       short loops. Compare a shared-work schedule against specialized warps on the same hardware. Use the
       [Pallas Mosaic GPU pipeline](https://docs.jax.dev/en/latest/pallas/gpu/pipelining.html) as a control.
 
-**Remaining gate.** The [B200 comparison](#b200-qualification) qualifies bounded accumulation within each
-block of a grid. Each product still waits for its predecessor before reusing the packed operands. No outstanding
-group survives a loop backedge. Require evidence that a boundary drain limits an otherwise competitive
-loop before adding generation tracking across windows. Keep dedicated producer warps opt-in.
+**Decision.** The [Mosaic comparison](#b200-qualification) qualifies bounded accumulation within each block.
+The portable tile loop drains outstanding groups inside each window. The separate
+[cuTile schedule](#persistent-dense-products-on-b200) advances the barrier phase across output tiles
+inside a block. No user token escapes its window. Keep dedicated producer warps opt-in.
 
 ## Phase 6 — Bounded persistent workers
 
@@ -277,17 +293,21 @@ would require a separate protocol.
 - [x] **6C. Progress.** Exercise serialized workers and an oversubscribed ordinary launch. The bound
       is explicit and no block waits for another to become resident. No cooperative launch is required.
 
-**Conditions for further work.** Each step below needs independent evidence.
+**Conditions for further work.** The [B200 comparison](#ragged-workers-on-b200) resolves the current
+adoption decisions. Each extension still needs its own qualifying workload.
 
-- [ ] Reopen dynamic claims for a repeatable end-to-end gain over the best eligible static policy.
+- [x] Compare tickets with the best eligible static policy on changing, imbalanced work. Keep static
+      assignment. Reopen dynamic claims only for a repeatable end-to-end gain.
       Define a dedicated bounded counter with explicit type, storage, scope and ordering. Verify alignment,
       ownership, empty work, terminal claims and overflow. Qualify one CUDA path through Triton, check
       rejection elsewhere and compare with host interleavings.
-- [ ] Add cross-worker release and acquire only for a further measured benefit. Separate claims from
+- [x] Check whether one worker consumes results from another. Neither workload does. Add cross-worker
+      release and acquire only for a further measured benefit. Separate claims from
       publication. Specify initialization, participants, visibility, retirement after the last asynchronous
       consumer and generation rollover. Model delayed producers, stale observations, divergent participants
       and exhaustion. Require bounded replay before admitting more patterns.
-- [ ] Qualify a cooperative or cluster mode only for a workload requiring simultaneous residency.
+- [x] Check the need for simultaneous residency. Independent workers can run in any order. A paired
+      matrix experiment also lost to independent blocks. Qualify a cluster mode only when required.
       Validate resources, geometry and support before submission. Include the requirements in cache identity,
       artifact loading and graph eligibility. Never launch a known unsafe grid to test rejection.
 
@@ -303,6 +323,10 @@ Keep this work in the existing crates. Do not add a serving runtime to qualify a
 - [x] Check two-row BF16 append against serial decoding and independently replay the reduced F32
       predictions. Preserve exact token IDs, exact cache bytes against the ordinary decoder and the
       `2e-5` absolute log probability tolerance. Record operand precision with the results.
+- [x] Exercise both choices of a [routed profile](crates/ryft-kernels/tools/benchmarks/kernels/profile.rs)
+      under one kernel contract. Check mixed membership, clipped routes, independent cancellation and
+      a weight change without using a serving runtime. Reload the direct kernel on Triton and cuTile
+      and the ordinary gather and dot on XLA. Compare both choices at every step.
 - [ ] Once the service is available, supply the selected kernel and ordinary fallback under one
       contract. Start with direct gate/up and ordinary down where the precision and compiler match.
       Verify routing, outputs, aliases and state before collecting paired traces.
@@ -322,7 +346,7 @@ exclusive access until both completion events succeed or both ranks are quaranti
 [Pipeline cancellation](crates/ryft-kernels/src/pipeline.rs) drains work without publishing either result.
 
 Keep ordinary XLA as the baseline. The [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
-still coordinates host transfers. Direct device access uses a separate paired definition and launcher.
+still coordinates host transfers. Direct device access uses a separate group definition and launcher.
 Ordinary local-mesh admission is unchanged. Both GPU paths require a single process.
 
 - [x] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
@@ -376,12 +400,15 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
 - [x] Check [system release and acquire](crates/ryft-cuda/src/kernels/cutile/lowering/staging.rs)
       separately from local instruction order. Exercise repeated readers, reversed device order,
       a withheld launch, cancelled work, replacement inputs and failures during issue on B200.
-- [ ] For partial or strided windows and multiple staged inputs, prove the exact set of chunks read,
-      bound the total scratch and flag checks and measure the benefit. Qualify alias fences before
-      allowing multiple virtual addresses for the same physical storage.
-- [ ] Establish forward progress before admitting waits or exposing synchronization to authors. Reject
-      divergent participants, stale signals, circular waits and schedules that can strand a producer.
-      The current kernel checks once and falls back to the original input without waiting.
+- [x] Prove the exact set of chunks for [aligned windows covering parts of several rows](#staged-windows-on-b200)
+      and multiple staged inputs. Bound total storage and flag checks, then measure joint publication.
+- [x] Reject ragged windows, arbitrary element strides, shard crossings and physical grids that could
+      duplicate or omit a writer. Recheck the combined producer and consumer count on replay. Bind the
+      original, copy and signal storage through a single address each. A grid never writes through one
+      alias and reads through another. Any future exception needs a visibility proof and an alias fence.
+- [x] Verify progress without requiring a producer to become resident. Chain the bounded acquires into
+      one decision, use the original inputs if any flag is missing and never poll a peer. The two clears
+      precede both grids. No author-visible wait or reusable barrier is admitted by this protocol.
 
 ### Phase 8C — Fused collective computation
 
@@ -403,23 +430,41 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
       Check register use and the dependencies between the gather store and independent reads. Keep
       publication and alias checks. Compare copying [gathered inputs](#gathered-inputs-on-b200)
       before and during the kernel while keeping the same contraction loop.
-- [ ] Close the remaining throughput gap. Improve the resident product with separate dot and addition
-      rounding. Measure the cost of the producer and fallback code in the same kernel before choosing
-      how to overlap copies with multiplication. Include completion and every transfer in the comparison.
+- [x] Compare [packed inputs](#packed-matrices-on-b200), independent pairs of products, load hints,
+      operand orientation and tile sizes. Preserve separate dot and addition rounding. Include preparation,
+      transfers and completion when deciding whether to reuse the packed layout.
+- [x] Recover the roughly 69 µs gap in the [resident product](#three-stage-panel-products-on-b200).
+      Preserve independent dot rounding, paired completion and explicit layout and schedule selection.
+- [x] [Overlap publication with the faster product](#overlapping-a-dense-product-on-b200) while returning
+      the complete row-major gather.
+      Measure conversion, publication, remote fallback, buffer reuse and completion against the same
+      library provider. Require additional compute savings if communication cannot be fully hidden.
+- [x] Separate submission cost from dense tile loading. Reuse [workers across tiles](#persistent-dense-products-on-b200)
+      and compare with the original grid and NCCL/cuBLAS. Check both orders, independent builds, partial
+      waves, fractional inputs, artifact replay and completion on both ranks.
 
 The [gather cases](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) match both generations
 exactly. [Staging](#checked-staging-and-matrix-lowering-on-b200) removes almost all repeated peer
-traffic in the measured run. Even the tuned local product takes longer than the overlapped provider's
-entire collective. Keep the provider for this workload until the fused path beats it in both process
-orders, including reset and completion.
+traffic in the measured run. With two launches per device the dense product overlaps the entire peer
+copy with the local rows. Prefer the qualified persistent schedule for repeated calls with these
+dimensions, devices and precision. Keep the provider available and measure other shapes independently.
 
 ### Phase 8D — Broader communication support
 
-- [ ] Extend peer operations to Mosaic and integrate collective ordering, placement, buffer lifetime
-      and replay with XLA. Check transforms and fallback before relaxing local kernel admission.
-- [ ] Qualify larger groups, multicast and hardware reductions separately. Check the actual fabric,
-      resources, numerical policy and supported targets. Multi-process operation needs an independent
-      rendezvous and failure contract.
+- [x] Extend [single-process gathers](#group-operations-on-b200) to two through eight GPUs. Check
+      every rank count on NVLink, nonconsecutive ordinals, generation replacement and teardown.
+- [x] Verify multicast stores and integer load-reduce in isolation. Support a single read-only
+      `#[input(sum = local, ranks = N)]` in cuTile. Require complete partition loads and an immutable
+      local contribution from every rank. Check wrapping arithmetic, capability, replay and cleanup.
+- [x] Give each rank one disjoint shard of a [multicast output](#publishing-peer-results-on-b200).
+      Check completion and cancellation before publication. Keep reductions limited to the existing
+      wrapping integer sum until another reduction has a numerical contract and reference tests.
+- [x] Execute peer programs with XLA collectives around a local Mosaic kernel. Check axis size and
+      placement, order, buffer lifetime, replay, partial evaluation and batching. Direct peer pointers
+      remain unavailable to Mosaic because its launch barrier does not protect readers after launch.
+- [x] Qualify [rendezvous and lifetime](#publishing-peer-results-on-b200) for a trusted pair of Linux
+      processes using a direct peer input. Exercise cancellation, lost completion and replacement.
+      Keep the public launcher single-process. Other protocols and fabrics need separate qualification.
 
 ## Phase 9 — Conservative automatic outlining
 
@@ -816,6 +861,19 @@ indicates a proposed file. Preserve module ownership and use `mod.rs` for module
 
 ### Kernel prerequisites for Phase 7
 
+The [host profile](crates/ryft-kernels/tools/benchmarks/kernels/profile.rs) checks six two-lane calls,
+three with the direct BF16 gate/up kernel and three with the ordinary fallback. Both use ordinary down.
+The test checks the selected rows against a clipped gather and dot, retains issued work through a
+weight change and checks publication on cancellation and retry. It uses small exact inputs.
+
+On B200 the [device check](crates/ryft-kernels/tools/benchmarks/kernels/qualification.rs) compiled
+the same projection through Triton and cuTile. The route clamp uses signed minimum and maximum before
+converting to unsigned tile coordinates. Both reloaded implementations and the separately compiled
+ordinary XLA gather and dot matched both output arrays on all six packets and left all five inputs
+unchanged. The host still owns the down projection, cancellation and page updates in this check. The
+[service comparison](plan-inference.md#service-qualification-for-the-kernel-comparison) still requires
+the full checkpoint, a serving engine, client and learner traces and external baselines.
+
 On December 14 the [kernel fixture](crates/experimental/src/kernels/service.rs) ran six submissions on
 the Spark with one compiled Triton program, one or two active lanes and two weight generations. Each
 submission reused a single 16-byte readback for both IDs and scores. Canceling one lane left its page
@@ -1166,6 +1224,28 @@ The local files `.tasks/kernel_host_latency_spark.csv` and `.tasks/kernel_host_l
 contain the final comparison and the raw measurements, reduced traces, compiler output, manifests and
 replay checks. The archive separates earlier probes and the first, less balanced upload comparison.
 
+### Ragged workers on B200
+
+The [CUDA control](crates/ryft-kernels/tools/benchmarks/USAGE.md#worker-control) computes per-channel
+sums and sums of squares over segments of 0 to 255 rows. Segment lengths and inputs change between
+generations. The busiest cyclic worker can have 2,031 rows while the median worker has 49. The
+[authored cyclic and chunked kernels](crates/ryft-kernels/tools/benchmarks/kernels/workers.rs) matched
+the CPU reference in the interpreter and after compilation and reload through Triton. These timings
+come from the separate native control, including preparation, counter reset and completion.
+
+| Tasks | Input    | Best static | Tickets | Drain every 2 | Drain every 8 | Drain at end |
+|------:|----------|------------:|--------:|--------------:|--------------:|-------------:|
+|   605 | Resident |       17.15 |   22.77 |         40.58 |         38.18 |        34.02 |
+|   605 | Fresh    |      328.81 |  338.13 |        358.88 |        363.89 |       357.29 |
+| 9,485 | Resident |       27.59 |   43.30 |         62.90 |         62.57 |        58.31 |
+| 9,485 | Fresh    |    4,119.58 |4,141.25 |      4,158.75 |      4,155.68 |     4,150.71 |
+
+Entries are medians of four process medians in µs. Two runs used each process order, with 40 timed
+samples per case. Tickets lost to the best static policy in all 16 comparisons. Moving the final wait
+to the end of the segment helped the two-slot pipeline in every resident comparison, but direct loads
+still won by about a factor of two. Neither result calls for a new synchronization primitive. Every
+worker can retire independently and no task consumes another worker's output.
+
 ### Bounded workers on the Spark
 
 The December 14 comparison used a DGX Spark with 48 GB10 SMs and CUDA 13. The
@@ -1413,7 +1493,7 @@ following ranges over two validations. DRAM writes count only writebacks during 
 
 The fused launch had 1.56% achieved occupancy, 48.62–54.31% L2 hits and 34.66–34.91% long scoreboard
 stalls. Reducing reads alone did not improve latency. One autotuned XLA GEMM differed between the counter
-and Systems traces. Keep exact attribution open until the algorithm is fixed and warm caches are covered.
+and Systems traces. The [fixed-algorithm replay](#fixed-algorithm-replay-on-b200) below resolved that mismatch.
 
 The eight-tile copy test issued 33,554,432 F32 or 16,777,216 BF16 bytes through LDGSTS per launch.
 Increasing depth from one to two lowered long scoreboard stalls and raised short scoreboard stalls.
@@ -1675,7 +1755,7 @@ occupancy, `#[unroll(2)]`, accumulator type and addition order of the prior run.
 - `Options::with_pointer_loads([1])` uses element pointers for the right matrix. The left matrix
   retains partition loads. The four loads across the two independent products share a common
   predecessor token. The assembler can issue them without waiting for the preceding dot or addition.
-  The selection is part of the cuTile compiler key and schema 2 manifest. Recompile older artifacts.
+  The cuTile manifest includes this selection in its configuration key. Recompile older artifacts.
 
 One release executable ran the new schedule first, then the previous schedule. A second run
 reversed that order. Each cell gives the forward and reverse process medians in µs over 36 resident
@@ -1802,9 +1882,355 @@ For the one-step loop with pointer loads on the right and TMA stores disabled, `
 64 × 128 and the 128 × 64 and 64 × 64 launches exceeded the 30-second completion limit. These shapes
 remain unqualified. Compute Sanitizer reported zero errors on both retained 128 × 128 gathers,
 the delayed-peer and reversed-device test, and the fractional cancellation test. The saved report
-replayed byte for byte. Keep the explicit library provider for this workload.
+replayed byte for byte. The library provider won this comparison with ordinary Tile IR.
+
+#### Packed matrices on B200
+
+On December 15, two B200s each computed the same `[8192, 4096] × [4096, 4096]` BF16 product as
+above. Each contraction of 128 elements starts at zero and rounds to F32 before the next ordered addition.
+We kept the two-row grouping, two-step unroll, occupancy request of two, right pointer loads, left
+partition loads and TMA stores. [Host packing](crates/ryft-kernels/src/inputs.rs) places the 128-column
+panels of B consecutively. The resident case also packs A in 128 × 128 tiles. The gathered case keeps
+A in ordinary row order so the first output needs no conversion.
+
+Run [the collective comparison](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md) with `--packed`.
+Each column below represents a fresh process order with six warmups and 36 timed submissions through
+host completion. Values are in µs. The XLA and library controls use the same inputs as the authored kernels.
+
+| Program                       | Median forward | Median reverse | p95 forward | p95 reverse |
+|-------------------------------|---------------:|---------------:|------------:|------------:|
+| Resident                      |        340.080 |        337.675 |     349.612 |     343.316 |
+| Resident, packed A and B      |        319.097 |        318.676 |     321.886 |     323.065 |
+| Gather then product           |        390.022 |        389.438 |     393.920 |     393.313 |
+| Gather then product, packed B |        379.619 |        379.935 |     382.314 |     382.332 |
+
+Repeated measurements of those binaries gave 337.05, 318.10, 389.26 and 378.24 µs respectively. Both
+gathers moved 32 MiB per device in each direction per submission. Neither resident case moved peer data.
+All four cubins used 128 registers, 115,948 shared bytes and zero stack bytes. Static counts remained
+32 `UTCHMMA`, 128 `FADD2`, four `UTMALDG` and 32 `LDGSTS` instructions. Each device retained 224 MiB
+of logical arrays. The offline summary reproduced byte for byte.
+
+The two B shards took 31.62–31.80 ms to pack. With one shared A the cost rose to 62.58–64.89 ms.
+At the measured savings, preparation alone takes roughly 3,000–3,420 calls to recover. Count it again
+when inputs change. Definition and compilation took about 1.06 s per packed kernel. XLA measured
+368.10 and 374.27 µs and the overlapping NCCL/cuBLAS provider measured 249.71 and 249.80 µs. Keep
+packing explicit. Even hiding communication would leave this packed product behind the provider.
+
+The search included tile sizes, unroll factors, occupancy, load hints, transposed operands and two
+independent products per iteration. A transposed B reached 329 µs. Explicit pairs took at least 386 µs.
+Larger tiles and deeper unrolling incurred spills. The
+[cuTile proof](crates/ryft-cuda/src/kernels/cutile/lowering/mod.rs) now checks bounded expressions such
+as `1 + 2 * step` and `3 - step` at both ends of the induction range.
+Every intermediate must fit its type. This permits explicit independent dots without changing the reduction.
+
+Both generations passed complete output checks on both GPUs before and after timing. A separate full-size
+test used positive and negative fractions, cancellation of terms scaled by 2²⁸ and a contribution of 1/8
+that disappears only when the second dot rounds separately. All four matching cubins passed both
+generations against the analytic result. Compute Sanitizer reported zero errors in both packed cases.
+
+**Independent comparison.** A clean rebuild after the group changes produced the same four cubin hashes.
+The [Pallas control](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#compare-the-pallas-gather)
+uses JAX 0.12.1's Mosaic GPU multicast gather and an XLA F32 product. Its compiled HLO contained
+`mosaic_gpu_v2` and a cuBLASLt matrix call. The supplied Pallas collective matrix kernel supports F16 or
+BF16 output and does not return the gathered array, so it cannot serve as this comparison. The controls
+below used identical operand and reference hashes, devices and output checks. Times are medians through
+completion in µs. The packed rows exclude preparation, as above.
+
+| Program                           | Forward | Reverse |
+|-----------------------------------|--------:|--------:|
+| Resident                          | 338.113 | 337.054 |
+| Resident, packed A and B          | 318.792 | 318.632 |
+| Gather then product               | 388.654 | 389.037 |
+| Gather then product, packed B     | 378.680 | 378.446 |
+| XLA, one compiled call            | 375.268 | 374.624 |
+| XLA, separate calls               | 473.784 | 472.462 |
+| Pallas gather and XLA product     | 432.477 | 434.737 |
+| Pallas and XLA, separate calls    | 526.582 | 530.879 |
+| Ryft, overlapping NCCL and cuBLAS | 249.807 | 248.559 |
+
+Preparation took 32.33–33.39 ms for the two B shards and 64.49–64.86 ms including A. The runner now
+copies the built executable into a private directory before hashing and launching it. This keeps other
+builds using the same Cargo target directory from replacing the binary between process orders.
+
+#### Three-stage panel products on B200
+
+The [resident control](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+accepts `--panels`. Each GPU starts with the entire `[8192, 4096]` BF16 left operand and one
+`[4096, 4096]` BF16 right shard. The [host packer](crates/ryft-kernels/src/inputs.rs) stores each
+128 × 128 tile as 16 groups of 128 rows of eight consecutive contraction elements. It transposes
+the right operand during packing. A kernel loads two tiles, calls the inline `panel_dot` helper and
+adds each independent F32 result to the running total. Both ranks retain 224 MiB apiece.
+
+On SM 10.0, request three stages with the other compiler options at their defaults. The
+[compiler](crates/ryft-cuda/src/kernels/cutile/products.rs) checks the complete verified program,
+including the grid, both tile indices, operand order, rounding and output mapping. It also checks
+the binding of the unused peer input in the paired control. It assembles the matching program with
+`ptxas` for `sm_100a`. Other programs keep their ordinary Tile IR lowering. The benchmark restores
+the manifest, checks the launch dimensions and executes the restored binary.
+
+One warp issues bulk copies, one issues matrix products and four add the results in contraction order.
+Each of three slots has separate input storage and a tensor-memory result. The copy warp can recycle
+the inputs once the matrix instructions finish. The matrix warp needs acknowledgements from all four
+readers before it can overwrite the result. Each block uses 196,688 bytes of dynamic shared memory.
+The measured kernel used 234 registers per thread without spills. Pairs of adjacent F32 values stay
+together through the additions and stores. Changing only the pointer arithmetic in the older kernel
+saved about 6 µs. The new panel layout alone took about 717 µs through ordinary Tile IR.
+
+Both orders below measured 36 resident submissions after six warmups, from submit until both devices
+completed. All times are medians in µs. The library provider returns the gathered array as well as the
+product. The resident cases return only the product.
+
+| Work per GPU                         | Forward | Reverse |
+|--------------------------------------|--------:|--------:|
+| Resident, original inputs            | 337.761 | 337.841 |
+| Resident, packed tiles               | 319.178 | 318.931 |
+| Resident, three-stage panels         | 250.653 | 250.229 |
+| Gather then product, packed B        | 379.955 | 379.127 |
+| Ryft, overlapping NCCL and cuBLAS     | 249.584 | 250.985 |
+| XLA, one compiled call               | 367.089 | 370.452 |
+
+The panel product saved 68.53 and 68.70 µs over packed tiles. An independent rebuild reproduced
+all eight kernel hashes. It took 250.293 and 250.616 µs for panels, 319.266 and 319.266 µs for
+packed tiles, and 249.727 and 249.138 µs for the overlapping provider. Across both runs and orders
+the panel product's p95 was 253.94–256.73 µs. Neither run established a lead over the provider.
+
+Packing A and both B shards took 14.19–15.54 ms with up to eight host threads per matrix, including
+worker creation and joins. The earlier single-threaded tile packer took 62.86–65.41 ms. Relative to
+unpacked inputs, the panel preparation alone takes about 163–179 calls to recover. Charge it again
+when the operands change. Compilation took 299–301 ms, restoration about 2 ms, setup and upload
+676–686 ms, the first call 301–305 µs and teardown 270–274 ms.
+
+Both generations passed the complete reference checks on both ranks before and after timing.
+The separate cancellation test retained the 1/8 contribution only where the second dot preserved it.
+A second full-size comparison used signed BF16 inputs spanning 44 exponents. The F32 output bytes
+matched on each rank across ordinary inputs, packed tiles and panels with and without the pipeline.
+The short tests covered one, two, three, seven and eight contraction tiles. Compute Sanitizer reported
+no memory errors on the full problem and no synchronization errors or race hazards on the short tests.
+Both saved summaries reproduced byte for byte offline.
+
+#### Overlapping a dense product on B200
+
+Use [`--overlap`](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+to compare the two schedules of [`shared_product`](crates/ryft-kernels/tools/benchmarks/collective/peer.rs).
+Each rank supplies a dense `[4096, 4096]` BF16 shard of A and one of B. Each returns the whole
+`[8192, 4096]` BF16 gather in rank order and its `[8192, 4096]` F32 product. The definition uses
+`#[input(gather = left)]` with a row window, pairs of row tiles and a loop over 128-element contractions.
+It adds each separately rounded F32 tile in order. Neither operand needs host packing.
+
+On SM 10.0, request three pipeline stages with the other options at their defaults. The
+[compiler](crates/ryft-cuda/src/kernels/cutile/products.rs) checks the full definition, including the
+gather binding and the disjoint output mapping. Each shard needs complete pairs of 128-row tiles and
+the other dimensions must be multiples of 128. Each block loads two 128 × 64 pieces per operand into
+shared memory with a 128-byte swizzle. The matrix unit reads B in the transposed layout. This keeps
+the three-stage pipeline and the original dot order. The grid has 1,024 blocks per launch. Restoration
+rechecks the source digest and physical grid. A full-size grid would overrun the second output range.
+
+[Both schedules](crates/ryft-cuda/src/collectives/peers.rs) use the same restored cubin and retain
+224 MiB plus three 128-byte tensor maps per GPU, excluding allocation rounding and runtime storage.
+The upload writes the local rows in place. Each call copies the other 32 MiB over NVLink. Serial execution
+copies first. Overlapped execution starts the local products on both ranks, then copies each peer shard
+on a separate stream. The second launch waits for that rank's copy event. The final event covers both
+streams. No kernel polls the peer or needs a fallback load. Unmatched programs keep ordinary Tile IR.
+
+Each entry below is the median time in µs from submission through completion on both GPUs over 36
+calls after six warmups. The resident product returns only the product. All other cases return both
+outputs. The two columns reverse the process order.
+
+| Work per GPU                              | Forward | Reverse |
+|-------------------------------------------|--------:|--------:|
+| Resident, packed three-stage panels       | 250.629 | 250.763 |
+| Gather then product, packed B             | 379.382 | 380.139 |
+| Dense three-stage product, serial         | 321.797 | 321.629 |
+| Dense three-stage product, overlapped     | 266.513 | 266.566 |
+| Ryft, overlapping NCCL and cuBLAS         | 250.462 | 250.453 |
+| XLA, one compiled call                    | 382.986 | 375.121 |
+
+The first run saved 55.28 and 55.06 µs versus the same binary in serial order. A fresh build
+reproduced all nine distinct cuTile kernel hashes and took 265.87 and 266.19 µs with overlap,
+318.85 and 319.30 µs in serial order and 250.46 and 249.15 µs with the provider. Across both
+builds and orders the overlapped kernel's p95 was 268.79–271.26 µs.
+
+In separate Nsight Systems runs, all 72 timed peer copies ran entirely inside the corresponding
+local product. Serial execution showed no overlap. Median copy times were 51.02 and 50.22 µs in
+the overlapped run. The remote product always started after receipt, with median margins
+of 64.45 and 62.05 µs. Neither schedule uses a host-side wait between the two launches.
+
+The overlapped GPU spans were 249.84 and 251.62 µs. Separate traces measured 234.96 and 235.70 µs
+for the packed resident control and 221.63 and 232.30 µs for the overlapping provider. The latter
+spent 203.92 and 186.82 µs in the two cuBLAS products. The new kernel preserves the specified
+128-element dot boundaries. The cuBLAS control matches the integer-valued fixtures but makes no
+such rounding guarantee. These GPU intervals come from separate profiling runs. They do not
+partition the host timings in the table.
+
+The two overlapped processes took 302 ms to compile, 17 ms to restore and 647–651 ms to initialize
+and upload. First calls took 310–311 µs and shutdown took 280 ms. Both schedules checked the two
+generations on both ranks before and after timing. A separate numerical test checked whether the
+second dot rounded away an eighth before the large terms cancelled. On non-square inputs spanning
+44 exponents, both outputs matched ordinary Tile IR byte for byte with reversed device order, delayed
+peer submission, cancellation and reuse. Compute Sanitizer reported no memory errors on the full
+workload and no synchronization errors or race hazards on the short tests.
+
+#### Persistent dense products on B200
+
+Use [`--persistent`](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+to add both serial and overlapped persistent schedules to the preceding comparison. The same two-rank
+`#[kernel]` returns the complete gathered A and both products. Each GPU retains its dense operands,
+output and tensor maps. Neither schedule packs the matrices or changes the order of F32 additions.
+
+**Submission.** The [launcher](crates/ryft-cuda/src/collectives/peers.rs) loads the module once in each
+retained context. Each final event covers both launches on that rank and its incoming copy. A failed
+submission still retains the entire group. In four alternating runs of the original 1,024-block grid,
+the same cubin took 18.00–18.07 µs to submit through the shared launcher and 14.72–14.83 µs through
+the per-rank module. Times through completion were 266.31–266.48 µs and 264.56–265.33 µs respectively.
+Most of the remaining cost was on the device.
+
+**Tile loading.** Splitting the tensor map loads between lanes and changing their order did little for
+one shard. A two-block matrix cluster took 273.47 µs against 128.06 µs for independent blocks in the
+isolated probe. Keeping the three pipeline slots alive across output tiles cut that to 115.84 µs with
+148 workers. The same cyclic traversal with 128, 296 and 1,024 workers took 128.38, 119.78 and
+128.13 µs. These are exploratory device measurements, separate from the complete call.
+
+**Schedule.** Request three stages and [`with_persistent_workers`](crates/ryft-kernels/src/compilation.rs)
+with a bound of 148 for this B200 workload. Each block walks forward by the physical grid size. The
+first 136 blocks process seven tiles each and the last twelve process six each. Copy and matrix issue
+continue across output boundaries. The readers reset the accumulator after each tile. All warps advance
+through the same number of contraction steps, carrying the barrier phase across tiles. The compiler
+checks the longest traversal before narrowing the step count. The physical grid is part of artifact
+validation. Omitting the bound keeps the original one-block-per-tile launch. Mosaic and Triton report
+the hint as ignored.
+
+#### Staged windows on B200
+
+Each window partitions its shard exactly. The [publication map](crates/ryft-kernels/src/peers.rs)
+collapses just the contiguous suffix into chunks, preserving gaps between rows. A `[2, 4]` window at
+the origin of a `[4, 8]` shard with two-element chunks checks flags 0, 1, 4 and 5. Independent inputs
+have independent flags. The consumer checks all required flags once with system acquire and uses either
+all local copies or all immutable sources. This bounds the implementation to two copies of the body.
+Each producer tile and the combined flags per consumer must each fit in 64 KiB.
+
+Two F32 inputs per rank had shape `[1024, 4096]`. Eight reads of `[4, 2048]` windows produced 128 MiB
+of results per rank. The following medians include completion over 36 calls in each order. All values
+were checked. The first input used 2,048 elements per chunk.
+
+| Second chunk size | Both direct µs  | First staged µs | Both staged µs  |
+|------------------:|----------------:|----------------:|----------------:|
+|             1,024 | 413.38 / 414.41 | 333.23 / 333.93 | 397.10 / 397.53 |
+|             2,048 | 415.07 / 412.88 | 336.43 / 334.25 | 335.82 / 333.12 |
+
+Staging both inputs did not consistently beat staging one. Keep the choice per input. Delayed launches,
+cancelled work, changed generations, partial rows and the fractional matrix case passed under Compute
+Sanitizer. No producer depends on a consumer running concurrently.
+
+#### Publishing peer results on B200
+
+Use `#[output(multicast, ranks = N, ...)]` for a complete dense `I32` or `U32` shard. Its declared shape
+is the amount written by one rank. Every device receives all shards concatenated along dimension zero
+in the original output slot. The [portable contract](crates/ryft-kernels/src/peers.rs) requires a single
+peer binding and exclusive initialized stores. The [CUDA launcher](crates/ryft-cuda/src/collectives/peers.rs)
+assigns disjoint offsets in the multicast mapping. No grid reads a unicast alias of that storage.
+Readback uses the local alias only after every writer finishes. The tests exercised pairs, three
+nonconsecutive devices and all eight in reverse order, including delayed issue, cancellation, changed
+generations and restored artifacts.
+
+Inside a checked manual mesh, [`stage_peer_kernel`](crates/ryft-xla/src/kernels/staging.rs) materializes
+peer inputs with XLA collectives and routes completed local outputs through the corresponding collective.
+XLA owns the placement and lifetime of these arrays. The local compiler sees ordinary buffers. CPU
+tests exercised two and three devices, repeated immutable sources, wrapping sums, multicast, invalid axes,
+transforms and executable replay. The [Mosaic check](crates/ryft-kernels/tools/benchmarks/kernels/gather.rs)
+ran a gather and a bidirectional exchange on two B200s, including reversed device order.
+
+The [two-process check](crates/ryft-kernels/tools/benchmarks/collective/rendezvous.py) starts trusted
+workers with an inherited Unix socket pair. They agree on the program, device order and generation
+before using read-only peer mappings. Both ranks checked two generations and cancelled the intervening
+generation together. With one completion deliberately withheld the other worker discarded the result
+and retained storage until exit. A new pair completed successfully. This qualifies a direct-read
+protocol on one host. It does not expose cross-process groups through `CudaPeerKernel`.
+
+#### Group operations on B200
+
+The [peer launcher](crates/ryft-cuda/src/collectives/peers.rs) supports two to eight local devices.
+Each group runs the same `#[kernel]` on all devices. With `#[input(gather = local, ranks = N)]` each
+stream copies its missing shards in logical order before launching. With `#[input(sum = local, ranks = N)]`
+the kernel reduces corresponding elements on load through a read-only multicast mapping. The sum
+keeps the original shape. Its rank count is part of the artifact identity even for identical code.
+One group can use one such sum, with no additional peer bindings. The local source remains readable.
+
+For the gather, each device contributed 8 MiB of F32 and returned the gathered matrix and twice that
+matrix. For the sum, each contributed 8 MiB of I32 and returned twice the elementwise sum. All ranks
+checked every element. These are different output volumes. The numbers below measure scaling within
+each operation. Each cell gives the median in µs through host completion over 36 submissions after six
+warmups in forward and reversed orders.
+
+| GPUs | Gather and double | Sum and double |
+|-----:|------------------:|---------------:|
+|    2 |     37.46 / 37.41 |  46.43 / 46.88 |
+|    4 |   110.91 / 111.33 |  71.27 / 70.86 |
+|    8 |   287.62 / 291.52 | 121.93 / 122.42 |
+
+Three, five, six and seven GPUs passed separately, including nonconsecutive ordinals. Rotating the copy
+order by rank slowed the eight-device gather to 350.96 and 343.48 µs. A separate probe verified multicast
+stores in both directions and system-scoped load-reduce on two, four and eight GPUs with 2 MiB mapping
+granularity. The generated reduction used `LDGMC.E.ADD.32.STRONG.SYS`.
+
+The supported sum accepts I32 or U32 addition modulo 2³² on complete, aligned power-of-two partitions.
+All local uploads finish before any grid reads the [multicast alias][cuda-aliases].
+No grid writes those allocations. The launcher checks multicast support and binds every device before
+launch. Changed inputs, overflow, manifest reload and reverse order matched the interpreter. Compute
+Sanitizer found no errors on the gather or sum tests. Ordinary launches do not require multicast symbols.
+Scalar, vector and rank-three sums also passed after cancellation and resubmission. The store probe
+had a single writer and separate readback. It does not qualify concurrent writers.
+
+[cuda-aliases]: https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html
+
+#### Fixed algorithm replay on B200
+
+The page-size-16 validation replay used CUDA 13.4.92 and disabled XLA command buffers. Load the same
+autotune cache with `--xla_load_autotune_cache_from` and fail on misses with
+`--xla_fail_on_autotune_cache_miss=true`. The cache SHA-256 was
+`79a88e9dc46a8ffab588950106ffe315b6cbbc8366172597c3a5814bf7414e00`. Nsight Compute application
+replay used three passes per case, unmodified clocks and either no cache flush or a full flush. All
+48 launch records matched the Systems trace by short name, grid, block, registers and both shared memory
+sizes. Positions 60–71 and 900–911 each contained seven XLA launches, two parallel launches, one fused
+launch and two sequential launches. The XLA GEMM `gemm_fusion_dot_8` used eight blocks of 128 threads,
+25 registers and 13,848 dynamic shared bytes.
+
+DRAM columns sum bytes read and written during the launches. L2 columns sum read and write sectors.
+The final column gives median host time over 64 separate unprofiled calls.
+
+| Lengths | Program    | Cold DRAM R / W | Warm DRAM R / W | Warm L2 R / W   | Host µs |
+|---------|------------|----------------:|----------------:|----------------:|--------:|
+| 19, 0   | XLA        |     588,288 / 0 |       0 / 2,048 | 33,949 / 17,098 |  84.174 |
+|         | Parallel   |     232,192 / 0 |       0 / 1,792 |  15,573 / 3,376 | 117.329 |
+|         | Fused      |     174,336 / 0 |           0 / 0 |  14,690 / 1,790 | 116.009 |
+|         | Sequential |     211,456 / 0 |           0 / 0 |  13,018 / 3,402 | 121.069 |
+| 32, 21  | XLA        |     588,544 / 0 |           0 / 0 | 34,060 / 17,063 |  85.865 |
+|         | Parallel   |     275,200 / 0 |           0 / 0 |  17,697 / 3,327 | 120.261 |
+|         | Fused      |     239,872 / 0 |           0 / 0 |  16,199 / 2,075 | 145.478 |
+|         | Sequential |     276,992 / 0 |           0 / 0 |  16,086 / 4,000 | 150.619 |
+
+With warm caches the fused kernel had 64.19% and 90.29% L2 sector hits and 1.56% of peak active warps.
+Long scoreboard, short scoreboard and barrier stalls per active warp were 27.29%, 16.34%, 1.55% and
+29.39%, 12.46%, 1.38% respectively. XLA still won both cases. Zero writebacks during a launch do not
+establish zero stores. Preserve the ordinary fallback and keep Spark counter qualification separate.
+
+Four-pass kernel replay on the eight-tile copy test confirmed 262,144 F32 or 131,072 BF16 LDGSTS
+instructions and 33,554,432 or 16,777,216 bytes respectively. The serial controls issued none.
+The B200 metric set exposes separate activity and transfer counts. Neither those counts nor periodic
+samples identify the cycles during which both engines were active. Phase 4 still needs that evidence.
 
 ### Verification and remaining scope
+
+On December 15, the B200 suite passed all 557 active tests and the ten hardware tests with `cutile`.
+The kernel, macro and kernel integration suites passed 1,522, 241 and 208 tests. The XLA library passed
+3,286 with 18 ignored. The local CUDA suite passed serially and in parallel after one intermittent
+failure in the compiler's diagnostic capture test. Strict scoped Clippy, rustdoc and the collective
+decoder tests passed. The rebuilt matrix reports replayed offline with and without the Pallas controls.
+
+For Phase 8D, Mosaic's existing cluster barriers coordinate blocks on one GPU. A peer launch would
+need the global device mapping, output ownership and generation retained across every participating
+call. The current [XLA coordinator](crates/ryft-xla/src/kernels/distributed.rs) routes host arrays.
+Before enabling device pointers there, define how each participant joins, orders work, drains after
+failure and retains its buffers through every peer's completion. Keep ordinary XLA admission unchanged.
 
 The original local suites passed for the macro (233), macro integration (189), kernels (1,427), XLA (3,266),
 CUDA (485), Mosaic (221), Triton (122), experimental fixtures (178), focused Inkling decode (19),
@@ -2493,7 +2919,7 @@ adapters ignore it. Changing source order alone does not guarantee a different n
 With 128 workers and 128-element tiles, loading both streams first changed median host time by −8.5%
 and +1.2% on Triton, −2.6% and −1.2% on cuTile and −8.4% and +7.3% on Mosaic across two runs.
 
-[Mosaic](crates/ryft-mosaic/src/kernels/gpu/lowering.rs) now borrows region inputs and snapshots an
+[Mosaic](crates/ryft-mosaic/src/kernels/gpu/lowering/mod.rs) now borrows region inputs and snapshots an
 old array only when the body forwards it to another carry position. It preserves swaps, snapshots
 a repeated source once and synchronizes all readers of the predicate before storage reuse, even on a
 false exit. The table compares the same eight-group, two-split definitions before and after lowering
