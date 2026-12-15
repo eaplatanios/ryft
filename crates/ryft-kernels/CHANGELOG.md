@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelSchedule::with_producer_warps` to request dedicated copy warps in a matrix pipeline. Call
   `report.require_applied("producer_warps")` to require the requested count.
 - Added `KernelPending::cancel` so pipelines can drain submissions without publishing results in resident storage.
+- Added `PeerKernel` and `PeerBinding` to read immutable inputs or write exclusive outputs on the other device
+  of a pair. Host interpretation returns results in receiving device order. Serialized definitions retain
+  the bindings and validate them again on load.
 
 ### Changed
 

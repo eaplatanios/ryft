@@ -27,6 +27,46 @@ use crate::{
 ///
 /// Await the submission before reading either set of outputs. Cancellation drains both ranks and discards both results.
 /// Use [`Self::shutdown`] to observe cleanup errors.
+///
+/// The following kernel exchanges vectors and subtracts the received values from the local input. Each rank
+/// supplies one vector. The first result comes from the local computation and the second from the peer's store.
+///
+/// ```no_run
+/// use ryft_core::{Array, ArrayType, DataType};
+/// use ryft_cuda::collectives::CudaPeerKernel;
+/// use ryft_cuda::kernels::cutile::{Compiler, Target};
+/// use ryft_kernels::{KernelPending, KernelSchedule};
+/// use ryft_macros::kernel;
+///
+/// #[kernel(crate = "ryft_kernels")]
+/// fn exchange(
+///     #[input(data_type = F32, rank = 1)] local: &Array,
+///     #[input(peer = local)] remote: &Array,
+///     #[output(data_type = F32, shape = [local.shape()[0]])] difference: &mut Array,
+///     #[output(peer, data_type = F32, shape = [local.shape()[0]])] sent: &mut Array,
+/// ) {
+///     let values = local.load();
+///     difference.store(values - remote.load());
+///     sent.store(values);
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let definition = exchange::definition(&ArrayType::new_static(DataType::F32, [2]))?;
+/// let compiled = Compiler::from_env().compile_peer(&definition, Target::new(10, 0)?, &KernelSchedule::default())?;
+///
+/// // SAFETY: The application owns two NVLink-connected B200s, trusts its compiler and excludes capture and resets.
+/// let mut pair = unsafe { CudaPeerKernel::new([0, 1], compiled) }?;
+/// let a = Array::vector(vec![2f32, 3.])?;
+/// let b = Array::vector(vec![5f32, 1.])?;
+/// let generation = pair.upload([&[a], &[b.clone()]])?;
+///
+/// pair.submit(generation)?.r#await()?;
+/// assert_eq!(pair.download(generation, 0)?, [Array::vector(vec![-3f32, 2.])?, b]);
+///
+/// pair.shutdown()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct CudaPeerKernel {
     /// Absent after explicit teardown. A lost submission keeps all native owners alive until process exit.
     pair: Option<Box<Pair>>,
@@ -144,10 +184,19 @@ impl Drop for CudaPeerKernel {
 
 /// Two ranks sharing a single program and its parameter bindings.
 struct Pair {
+    /// Keeps the driver library loaded and restores the caller's context after operations on either rank.
     driver: CudaDriver,
+
+    /// Additional driver functions for primary contexts, streams and device storage.
     cuda: CollectiveApi,
+
+    /// Keeps a copy of the kernel module loaded in each context across submissions.
     launcher: CudaKernelLauncher,
+
+    /// Device resources in the order used for uploads, peer bindings and downloads.
     ranks: [Rank; 2],
+
+    /// Compiled program and parameter bindings shared by both launches.
     kernel: CompiledPeerKernel,
 }
 
@@ -402,12 +451,25 @@ impl Completion for Pair {
 /// peer addresses. Only the local allocations in `private` and `shared` belong to this rank.
 #[derive(Default)]
 struct Rank {
+    /// CUDA device ordinal used to retain and release the primary context.
     device: i32,
+
+    /// Primary context retained until both ranks have finished releasing their peer mappings.
     context: *mut CUctx_st,
+
+    /// Nonblocking stream used for every launch on this rank.
     stream: *mut CUstream_st,
+
+    /// Event recorded after this rank's launch. The peer may still be accessing local storage when it completes.
     completed: *mut CUevent_st,
+
+    /// Device addresses of local allocations used only by this rank's kernel.
     private: Vec<u64>,
+
+    /// Local allocations mapped for the peer to read inputs or write outputs.
     shared: Vec<Storage>,
+
+    /// Launch addresses in parameter order. Peer bindings replace the corresponding entries with remote addresses.
     addresses: Vec<u64>,
 
     /// Local output addresses and physical byte counts in readback order, including incoming peer writes.
@@ -495,6 +557,8 @@ mod tests {
         let compiled = Compiler::from_env()
             .compile_peer(&definition, Target::new(10, 0).unwrap(), &KernelSchedule::default())
             .unwrap();
+        let source = serde_json::to_vec(&definition).unwrap();
+        let definition = serde_json::from_slice(&source).unwrap();
         let restored =
             CompiledPeerKernel::from_manifest(&definition, compiled.manifest(), compiled.artifact().bytes().to_vec())
                 .unwrap();

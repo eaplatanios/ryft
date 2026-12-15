@@ -8,7 +8,8 @@
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
 //! does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
 //! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling a
-//! new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
+//! local kernel requires `tileiras` from CUDA 13.3 or newer. Kernels that read or write peer buffers on two NVLink
+//! devices use Tile IR 13.5 and the `collectives::CudaPeerKernel` launcher. Restoring a cubin needs no toolkit.
 //!
 //! On 64-bit Linux, `collectives` enables a two-device BF16 all-gather and matrix product. Both `cutile` and `xla`
 //! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.

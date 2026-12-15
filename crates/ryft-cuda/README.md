@@ -200,6 +200,19 @@ submission waits and discards both results. A new upload invalidates earlier gen
 confirmed, discard the provider. It retains the affected resources until process exit. The 30-second progress limit
 covers polling after enqueue. It cannot interrupt a vendor call.
 
+### Peer Access in cuTile Kernels
+
+With `cutile`, a `#[kernel]` can read another GPU's input with `#[input(peer = local)]` or write a complete result on
+that GPU with `#[output(peer, ...)]`. The two devices run the same body. Each input stays immutable and each output has
+one writer. A kernel cannot consume a result that its peer is still producing.
+
+Pass the local input types to the kernel's `definition` function. Call `Compiler::compile_peer` with that `PeerKernel`,
+then use `collectives::CudaPeerKernel` to upload both ranks' local arrays, submit work and download the results. Await
+completion before reading either rank's outputs. This launcher uses the CUDA driver directly. It requires 64-bit Linux,
+CUDA 13 and an NVLink pair with virtual memory support and matching compute capability 10.0 or 10.3. Check the fabric
+before calling the unsafe constructor and supply only trusted code. Keep both primary contexts free of resets and stream
+capture until shutdown.
+
 ### XLA Integration
 
 Enable `cuda-12` or `cuda-13` on `ryft` to select the corresponding CUDA PJRT plugin. Either feature enables `cuda`
@@ -295,10 +308,11 @@ in each case. Both implementations passed the same device checks for all four re
 
 ### Installation and Identity
 
-Install the CUDA toolkit 13.3 or newer, or install the matching `nvidia-cuda-tileiras`, `nvidia-cuda-nvcc` and
-`nvidia-nvvm` wheels in one Python environment. The assembler looks for `ptxas` beside it and NVVM in the same
-installation. On Windows, the toolkit provides `bin\tileiras.exe`, `bin\ptxas.exe` and `nvvm\bin\x64\nvvm64_40_0.dll`.
-The wheels place the DLL in `nvidia\cu13\bin\x86_64`. On Linux the library is in `nvvm/lib64` or `lib`.
+Use CUDA 13.3 or newer for local kernels and CUDA 13.5 or newer for peer kernels. Install the toolkit or the matching
+`nvidia-cuda-tileiras`, `nvidia-cuda-nvcc` and `nvidia-nvvm` wheels in one Python environment. The assembler looks for
+`ptxas` beside it and NVVM in the same installation. On Windows, the toolkit provides `bin\tileiras.exe`,
+`bin\ptxas.exe` and `nvvm\bin\x64\nvvm64_40_0.dll`. The wheels place the DLL in `nvidia\cu13\bin\x86_64`.
+On Linux the library is in `nvvm/lib64` or `lib`.
 
 Pass the assembler path to `Compiler::new` or use `Compiler::from_env`. The latter honors `RYFT_CUTILE_TILEIRAS` and
 then `CUTILE_TILEIRAS_PATH` even if the file is missing. Otherwise, it searches active Python and Conda environments,

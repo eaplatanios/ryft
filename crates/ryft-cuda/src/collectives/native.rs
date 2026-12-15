@@ -1,6 +1,6 @@
 //! CUDA resources and stream ordering for two ranks in one process.
 //!
-//! [`DevicePair`] submits both ranks in one NCCL group. Each [`Rank`] records an event after the gather so that its
+//! `DevicePair` submits both ranks in one NCCL group. Each rank records an event after the gather so that its
 //! compute stream can start the local product early and wait for the remote shard before reading it.
 
 use std::ptr;
@@ -16,9 +16,16 @@ use crate::{CudaVersion, Error};
 
 /// One communicator, input pair and result pair per device in the same fixed rank order.
 pub(super) struct DevicePair {
+    /// CUDA, NCCL and cuBLAS functions shared by both ranks.
     api: &'static Api,
+
+    /// Number of elements per row of each square input shard.
     width: usize,
+
+    /// Device resources in the order in which the caller supplied the device ordinals.
     ranks: [Rank; 2],
+
+    /// NCCL communicators in rank order. Both must close before either rank releases its buffers.
     communicators: [*mut NcclComm; 2],
 }
 
@@ -231,9 +238,16 @@ impl Ranks for DevicePair {
 /// Holds the driver and vendor libraries for the lifetime of the process. A quarantined communicator may still execute
 /// vendor code after the last session goes away. A failed lookup leaves the cache empty.
 struct Api {
+    /// Keeps the driver library loaded and restores the caller's context after operations on either rank.
     driver: CudaDriver,
+
+    /// Additional driver functions for primary contexts, peer access queries, streams and device storage.
     cuda: CollectiveApi,
+
+    /// NCCL functions for communicator management, grouped all-gathers and asynchronous error queries.
     nccl: Nccl,
+
+    /// cuBLAS functions for binding each handle to its compute stream and issuing matrix products.
     blas: Cublas,
 }
 
@@ -283,16 +297,37 @@ impl Api {
 /// cannot free storage still in use by a peer.
 #[derive(Default)]
 struct Rank {
+    /// CUDA device ordinal used to retain and release the primary context.
     device: i32,
+
+    /// Primary context that owns this rank's streams, events and allocations.
     context: *mut CUctx_st,
+
+    /// Stream on which NCCL gathers the two input shards.
     communication: *mut CUstream_st,
+
+    /// Stream on which cuBLAS computes both halves of the product.
     compute: *mut CUstream_st,
+
+    /// Event recorded after the all-gather. The compute stream waits for it before reading the remote shard.
     received: *mut CUevent_st,
+
+    /// Event recorded after both products and the wait for the all-gather on this rank.
     completed: *mut CUevent_st,
+
+    /// cuBLAS handle bound to this rank's compute stream.
     blas: *mut CublasContext,
+
+    /// Device address of the local `BF16` left-hand side input shared by the all-gather and the local product.
     left: u64,
+
+    /// Device address of the local `BF16` right-hand side input used for both products.
     right: u64,
+
+    /// Device address of both `BF16` left-hand side input shards stacked in rank order.
     gathered: u64,
+
+    /// Device address of the `F32` product. Each half contains the rows for the corresponding source rank.
     product: u64,
 }
 

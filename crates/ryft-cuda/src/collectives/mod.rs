@@ -59,10 +59,10 @@ pub mod ffi;
 pub mod native;
 
 #[cfg(feature = "cutile")]
-pub mod peer;
+pub mod peers;
 
 #[cfg(feature = "cutile")]
-pub use peer::CudaPeerKernel;
+pub use peers::CudaPeerKernel;
 
 #[cfg(feature = "cutile")]
 pub(crate) mod storage;
@@ -79,7 +79,10 @@ pub enum CudaCollectiveSchedule {
 
 /// Identifies one successful upload to one provider. Rebuilding a provider always requires a fresh upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CudaCollectiveGeneration(u64);
+pub struct CudaCollectiveGeneration(
+    /// Process-wide sequence number that distinguishes uploads even across providers.
+    u64,
+);
 
 impl CudaCollectiveGeneration {
     /// Allocates a process-wide identity without wrapping into a previously issued generation.
@@ -99,8 +102,13 @@ impl CudaCollectiveGeneration {
 ///
 /// Only one submission can be active at a time. Call [`Self::shutdown`] explicitly to observe release errors.
 pub struct CudaAllGatherMatmul {
+    /// Number of rows and columns in each square input shard.
     width: usize,
+
+    /// Owns both devices' resources in the rank order established by [`Self::new`].
     ranks: Box<dyn Ranks>,
+
+    /// Tracks which inputs can be submitted and which results can be downloaded on both ranks.
     state: State,
 }
 
@@ -189,17 +197,26 @@ impl Drop for CudaAllGatherMatmul {
     }
 }
 
-/// Borrows both ranks exclusively until completion. [`KernelPending::await`] publishes both results together. Dropping
-/// this handle drains both ranks and discards the results, as does [`KernelPending::cancel`].
+/// Borrows the provider exclusively. [`KernelPending::await`] publishes both ranks' results together. Dropping the
+/// handle or calling [`KernelPending::cancel`] drains both ranks and discards the results.
 ///
 /// If a poll still reports outstanding work 30 seconds after enqueue, the submission fails and the provider retains
 /// both ranks until process exit.
 #[must_use = "await the submission to publish the collective outputs"]
 pub struct CudaCollectiveSubmission<'a> {
+    /// Exclusive access to the provider's state prevents another upload or submission while this handle is live.
     state: &'a mut State,
+
+    /// Polls both devices because either rank can still be using the other rank's storage.
     ranks: &'a dyn Completion,
+
+    /// Input generation to restore on cancellation or associate with the results on a successful wait.
     generation: CudaCollectiveGeneration,
+
+    /// Start of the polling timeout, recorded after both ranks have enqueued their work.
     started: Instant,
+
+    /// Caches the first completion or error from [`KernelPending::is_ready`]. A pending poll leaves this empty.
     result: OnceCell<Result<(), Error>>,
 }
 
@@ -256,14 +273,25 @@ impl Drop for CudaCollectiveSubmission<'_> {
     }
 }
 
-/// Only a drained session can release its native resources. A lost submission leaves the session in flight.
+/// Tracks inputs and results for both ranks. Only a drained session can release its native resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    /// Both ranks are initialized and waiting for their first upload.
     Empty,
+
+    /// Both ranks can use these inputs, but no results are available for download.
     Uploaded(CudaCollectiveGeneration),
+
+    /// Both ranks' results are available for download until the next submission or upload begins.
     Published(CudaCollectiveGeneration),
+
+    /// Both ranks have enqueued work. Forgetting the submission leaves the session in this state indefinitely.
     InFlight,
+
+    /// Blocks reuse and release during an upload, enqueue or wait. A failure leaves both ranks in this state.
     Quarantined,
+
+    /// Shutdown has started. Even if release fails, dropping the provider must never attempt it again.
     Closed,
 }
 
@@ -366,19 +394,35 @@ mod tests {
     /// Deterministic two-rank control. Rank zero finishes immediately. Rank one progresses at the next poll.
     #[derive(Default)]
     struct Control {
+        /// Number of uploads that reached the ranks, including failed transfers.
         uploads: Cell<usize>,
+
+        /// Number of successful enqueues, counting each rank separately.
         issued: Cell<usize>,
+
+        /// Number of completion queries since the last successful enqueue on both ranks.
         polls: Cell<usize>,
+
+        /// Number of teardown attempts, including any that failed.
         releases: Cell<usize>,
+
+        /// Operation that should fail, or `None` to let all operations succeed.
         failure: Cell<Option<Failure>>,
     }
 
-    /// Each failure can occur after an earlier operation has already changed device state.
+    /// Points where the test provider can fail after changing device state.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Failure {
+        /// The second transfer fails after the first rank has replaced its inputs.
         Upload,
+
+        /// The first rank accepts work before the second rank rejects it.
         SecondRank,
+
+        /// A completion query fails while the peer may still be using the buffers.
         Poll,
+
+        /// Teardown fails after the provider has committed to closing both ranks.
         Release,
     }
 
