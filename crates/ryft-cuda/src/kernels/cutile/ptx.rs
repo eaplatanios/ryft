@@ -44,10 +44,28 @@ use crate::{CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelPar
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PtxTensorMap {
     /// Zero-based index of the matrix in the kernel's parameter list.
-    pub parameter: usize,
+    parameter: usize,
 
     /// Transfer shape in elements, in row and column order. Each dimension must be between 1 and 256.
-    pub tile_shape: [u32; 2],
+    tile_shape: [u32; 2],
+}
+
+impl PtxTensorMap {
+    /// Describes a tile of `[rows, columns]` elements in the matrix at `parameter`. [`PtxKernel::bind_peer`]
+    /// checks the parameter and transfer shape against the verified kernel before accepting the map.
+    pub const fn new(parameter: usize, tile_shape: [u32; 2]) -> Self {
+        Self { parameter, tile_shape }
+    }
+
+    /// Returns the zero-based index of the matrix in the kernel's parameter list.
+    pub const fn parameter(self) -> usize {
+        self.parameter
+    }
+
+    /// Returns the transfer shape in elements as `[rows, columns]`.
+    pub const fn tile_shape(self) -> [u32; 2] {
+        self.tile_shape
+    }
 }
 
 /// A complete PTX entry point bound to one logical definition. Clones share the source image.
@@ -64,16 +82,16 @@ pub struct PtxTensorMap {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PtxKernel {
     /// Declared entry point and resource requirements.
-    pub(super) artifact: CudaKernelArtifact,
+    artifact: CudaKernelArtifact,
 
     /// Exact digest of the definition including peer roles.
     semantic_digest: [u8; 32],
 
     /// Whether the last physical argument supplies a logical program offset.
-    pub(super) per_shard: bool,
+    per_shard: bool,
 
     /// Read-only parameters whose tensor maps follow the array arguments, in the declared order.
-    pub(super) tensor_maps: Vec<PtxTensorMap>,
+    tensor_maps: Vec<PtxTensorMap>,
 }
 
 impl PtxKernel {
@@ -170,7 +188,9 @@ impl PtxKernel {
         }
 
         let parameters = kernel.definition().operation().parameters();
-        for &PtxTensorMap { parameter: index, tile_shape: [height, width] } in &tensor_maps {
+        for map in &tensor_maps {
+            let index = map.parameter();
+            let [height, width] = map.tile_shape();
             let valid = parameters.get(index).is_some_and(|parameter| {
                 let array = parameter.r#type();
                 let alignment = match array.data_type() {
@@ -196,6 +216,21 @@ impl PtxKernel {
         Ok(Self { artifact, semantic_digest, per_shard, tensor_maps })
     }
 
+    /// Returns the declared PTX entry point and launch requirements.
+    pub(super) fn artifact(&self) -> &CudaKernelArtifact {
+        &self.artifact
+    }
+
+    /// Returns whether the entry takes an offset into the logical grid for each shard.
+    pub(super) fn uses_per_shard_launches(&self) -> bool {
+        self.per_shard
+    }
+
+    /// Returns the tensor maps in physical argument order.
+    pub(super) fn tensor_maps(&self) -> &[PtxTensorMap] {
+        &self.tensor_maps
+    }
+
     /// Identify all native inputs without copying the PTX into manifests or tuning keys.
     pub(super) fn digest(&self) -> String {
         let launch = self.artifact.launch_dimensions();
@@ -215,8 +250,8 @@ impl PtxKernel {
         digest.update([u8::from(self.per_shard)]);
 
         for map in &self.tensor_maps {
-            digest.update((map.parameter as u64).to_le_bytes());
-            for size in map.tile_shape {
+            digest.update((map.parameter() as u64).to_le_bytes());
+            for size in map.tile_shape() {
                 digest.update(size.to_le_bytes());
             }
         }
@@ -252,5 +287,214 @@ impl PtxKernel {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use pretty_assertions::assert_eq;
+
+    use crate::CudaKernelParameterType::{DevicePointer, Scalar};
+    use crate::kernels::cutile::tests::{
+        cache_update, definition, fixture_output_for, peer_copy, ptx_artifact, ptx_product, staged_copy,
+    };
+
+    use super::*;
+
+    #[test]
+    fn test_ptx_tensor_map_new() {
+        let maps = HashSet::from([PtxTensorMap::new(2, [128, 64])]);
+        assert!(maps.contains(&PtxTensorMap::new(2, [128, 64])));
+        assert!(!maps.contains(&PtxTensorMap::new(1, [128, 64])));
+        assert!(!maps.contains(&PtxTensorMap::new(2, [64, 128])));
+    }
+
+    #[test]
+    fn test_ptx_tensor_map_parameter() {
+        assert_eq!(PtxTensorMap::new(2, [128, 64]).parameter(), 2);
+    }
+
+    #[test]
+    fn test_ptx_tensor_map_tile_shape() {
+        assert_eq!(PtxTensorMap::new(1, [128, 64]).tile_shape(), [128, 64]);
+    }
+
+    #[test]
+    fn test_ptx_kernel_abi() {
+        let definition = cache_update();
+        let kernel = definition.verify().unwrap();
+        let compiled = fixture_output_for(&kernel);
+        let abi = PtxKernel::abi(&kernel, false, 0).unwrap();
+        assert_eq!(&abi, compiled.artifact().abi());
+        // The logical scalar row index still contributes a shape and stride.
+        assert_eq!(compiled.arguments()[1..3], [1i32.into(), 1i32.into()]);
+
+        let peer = ptx_product();
+        let kernel = peer.definition().verify().unwrap();
+        let ordinary = PtxKernel::abi(&kernel, false, 0).unwrap();
+        let sharded = PtxKernel::abi(&kernel, true, 2).unwrap();
+        assert_eq!(sharded.schema(), "cutile_python_v2");
+        assert_eq!(sharded.version(), 2);
+        let (arrays, extra) = sharded.parameters().split_at(ordinary.parameters().len());
+        assert_eq!(arrays, ordinary.parameters());
+        assert_eq!(extra, &[DevicePointer, DevicePointer, Scalar(CudaScalarType::I32)]);
+
+        for (per_shard, count) in [(false, 1), (true, 5)] {
+            assert!(matches!(
+                PtxKernel::abi(&kernel, per_shard, count),
+                Err(Error::Invalid { message }) if message == "invalid number of per-shard tensor maps",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_ptx_kernel_bind() {
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let artifact = ptx_artifact(PtxKernel::abi(&kernel, false, 0).unwrap(), 1);
+        // SAFETY: The fixture is only inspected as metadata and is never executed.
+        let binding = unsafe { PtxKernel::bind(&kernel, artifact.clone()) }.unwrap();
+        assert_eq!(binding.artifact(), &artifact);
+        assert!(!binding.uses_per_shard_launches());
+        assert!(binding.tensor_maps().is_empty());
+
+        let cubin = fixture_output_for(&kernel);
+        let extra_offset = ptx_artifact(PtxKernel::abi(&kernel, true, 0).unwrap(), 1);
+        for invalid in [cubin.artifact().clone(), extra_offset] {
+            // SAFETY: Only the format and ABI are checked. The test never launches either image.
+            let result = unsafe { PtxKernel::bind(&kernel, invalid) };
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message }) if message == "expected PTX with the verified kernel ABI",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_ptx_kernel_bind_peer() {
+        let peer = ptx_product();
+        let kernel = peer.definition().verify().unwrap();
+        let maps = vec![PtxTensorMap::new(2, [256, 64]), PtxTensorMap::new(1, [1, 8])];
+        let artifact = ptx_artifact(PtxKernel::abi(&kernel, true, maps.len()).unwrap(), 4);
+        // SAFETY: Only the metadata of the declared per-shard entry is inspected.
+        let binding = unsafe { PtxKernel::bind_peer(&peer, artifact, true, maps.clone()) }.unwrap();
+        assert!(binding.uses_per_shard_launches());
+        assert_eq!(binding.tensor_maps(), maps.as_slice());
+
+        let missing_map = ptx_artifact(PtxKernel::abi(&kernel, true, 1).unwrap(), 4);
+        // SAFETY: The signature is checked without assembling or executing the entry.
+        let result = unsafe { PtxKernel::bind_peer(&peer, missing_map, true, maps) };
+        assert!(matches!(
+            result,
+            Err(Error::Invalid { message }) if message == "expected PTX with the verified kernel ABI",
+        ));
+    }
+
+    #[test]
+    fn test_ptx_kernel_bind_peer_launch_ranges() {
+        for (peer, per_shard) in [(staged_copy(), false), (peer_copy(0), true)] {
+            let kernel = peer.definition().verify().unwrap();
+            let artifact = ptx_artifact(PtxKernel::abi(&kernel, per_shard, 0).unwrap(), 1);
+            // SAFETY: This only checks the launch policy. The image never reaches an assembler or a device.
+            let result = unsafe { PtxKernel::bind_peer(&peer, artifact, per_shard, vec![]) };
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message })
+                    if message == "PTX requires an unstaged peer kernel with valid launch ranges",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_ptx_kernel_bind_peer_invalid_tensor_maps() {
+        let peer = ptx_product();
+        let kernel = peer.definition().verify().unwrap();
+        let artifact = ptx_artifact(PtxKernel::abi(&kernel, true, 1).unwrap(), 4);
+
+        for (parameter, shape) in [
+            // Only read-only matrices can be mapped. Parameter 3 is the output and there is no parameter 4.
+            (3, [128, 32]),
+            (4, [128, 64]),
+            // BF16 rows must span a multiple of 16 bytes up to the 128-byte swizzle span.
+            (2, [0, 64]),
+            (2, [257, 64]),
+            (2, [32, 0]),
+            (2, [32, 63]),
+            (2, [128, 72]),
+        ] {
+            let map = PtxTensorMap::new(parameter, shape);
+            // SAFETY: Only binding validation runs. The test never launches the entry.
+            let result = unsafe { PtxKernel::bind_peer(&peer, artifact.clone(), true, vec![map]) };
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message }) if message == format!("invalid tensor map at parameter {parameter}"),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_ptx_kernel_digest() {
+        let original = definition(false);
+        let changed = definition(true);
+        let kernel = original.verify().unwrap();
+        let other = changed.verify().unwrap();
+        let artifact = ptx_artifact(PtxKernel::abi(&kernel, false, 0).unwrap(), 1);
+        let launch = artifact.launch_dimensions().with_dynamic_shared_memory_bytes(256);
+
+        // SAFETY: The fixtures are only hashed. The PTX image is never compiled or executed.
+        let binding = unsafe { PtxKernel::bind(&kernel, artifact.clone()) }.unwrap();
+        // SAFETY: Only the declared launch dimensions change in this metadata fixture.
+        let resized = unsafe { PtxKernel::bind(&kernel, artifact.with_launch_dimensions(launch)) }.unwrap();
+        // SAFETY: The alternative body has the same ABI and is used only to check the digest.
+        let rebound = unsafe { PtxKernel::bind(&other, artifact) }.unwrap();
+        assert_eq!(binding.digest(), binding.clone().digest());
+        assert_ne!(binding.digest(), resized.digest());
+        assert_ne!(binding.digest(), rebound.digest());
+    }
+
+    #[test]
+    fn test_ptx_kernel_validate() {
+        let peer = ptx_product();
+        let kernel = peer.definition().verify().unwrap();
+        let key = semantic_key(&kernel, Some(&peer)).unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let artifact = ptx_artifact(PtxKernel::abi(&kernel, true, 1).unwrap(), 4);
+        let maps = vec![PtxTensorMap::new(2, [128, 64])];
+        // SAFETY: The entry is used solely to check admission metadata.
+        let binding = unsafe { PtxKernel::bind_peer(&peer, artifact, true, maps) }.unwrap();
+        let options = Options::new().with_ptx(binding.clone());
+        binding.validate(&key, target, &options).unwrap();
+        assert!(matches!(
+            binding.validate(&key, Target::new(8, 0).unwrap(), &options),
+            Err(Error::Invalid { message }) if message == "tensor maps require compute capability 9.0 or newer",
+        ));
+
+        for result in [
+            binding.validate(&kernel.definition().semantic_key().unwrap(), target, &options),
+            binding.validate(&key, Target::new(9, 0).unwrap(), &options),
+            binding.validate(&key, target, &options.clone().with_per_shard_launches(false)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message })
+                    if message == "PTX binding differs from the kernel, target or shard policy",
+            ));
+        }
+
+        for tuned in [
+            options.clone().with_static_shapes(true),
+            options.clone().with_cluster_size(Some(2)).unwrap(),
+            options.clone().with_worker_warps(Some(4)).unwrap(),
+            options.clone().with_occupancy(Some(2)).unwrap(),
+            options.clone().with_pointer_loads([1]),
+            options.with_tma_stores(false),
+        ] {
+            assert!(matches!(
+                binding.validate(&key, target, &tuned),
+                Err(Error::Invalid { message }) if message == "explicit PTX does not accept Tile IR tuning options",
+            ));
+        }
     }
 }

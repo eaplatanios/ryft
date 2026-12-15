@@ -251,7 +251,7 @@ impl Compiler {
                 configuration_key,
                 source_sha256: hex::encode(Sha256::digest(assembly.source())),
                 target: assembly.target,
-                symbol: assembly.ptx.as_ref().map_or("ryft_cutile_kernel", |ptx| ptx.artifact.symbol()).into(),
+                symbol: assembly.ptx.as_ref().map_or("ryft_cutile_kernel", |ptx| ptx.artifact().symbol()).into(),
                 calling_convention: "cutile_python_v2".into(),
                 staging_bytes: staging_bytes(peer),
                 grid: assembly.grid,

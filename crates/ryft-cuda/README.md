@@ -466,12 +466,12 @@ before emitting the same instructions.
 For a complete hand-written kernel, build a `CudaKernelArtifact` with `CudaArtifactFormat::Ptx`, the bytes from
 `include_bytes!("kernel.ptx")`, the entry symbol, target, launch dimensions and `PtxKernel::abi`. Bind it using
 `PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition. Both functions are unsafe.
-A per-shard entry can request `PtxTensorMap` arguments for read-only F16, BF16 or F32 matrices. Declare the parameter
-index and transfer shape for each one. The launcher supplies these pointers immediately before the shard offset.
-The caller must ensure that the implementation respects the declared ABI, memory accesses, synchronization and
-numerical semantics for every admitted input. Pass the binding to `Options::with_ptx` and keep the default Tile IR
-implementation as a separate candidate for qualification and tuning. Restore the native artifact with
-`from_manifest_with_ptx` and the same binding.
+A per-shard entry can request tensor maps for read-only F16, BF16 or F32 matrices. Use
+`PtxTensorMap::new(parameter, [rows, columns])` for each transfer. The launcher supplies the map pointers in declaration
+order immediately before the shard offset. The caller must ensure that the implementation respects the declared ABI,
+memory accesses, synchronization and numerical semantics for every admitted input. Pass the binding to
+`Options::with_ptx` and keep the default Tile IR implementation as a separate candidate for qualification and tuning.
+Restore the native artifact with `from_manifest_with_ptx` and the same binding.
 
 For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive tile products per iteration and keeps
 their additions in order. An odd number of tiles leaves a final iteration with just one product. Try

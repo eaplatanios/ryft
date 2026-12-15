@@ -170,11 +170,7 @@ pub(super) fn bind(peer: &PeerKernel, schedule: &KernelSchedule) -> PtxKernel {
     let blocks = schedule.persistent_workers().map_or(programs, |workers| workers.get().min(programs));
     let launch =
         CudaKernelLaunchDimensions::new([blocks.try_into().unwrap(), 1, 1], BLOCK, SHARED_MEMORY_BYTES).unwrap();
-    let maps = if gathered {
-        [2, 1].map(|parameter| PtxTensorMap { parameter, tile_shape: [128, 64] }).to_vec()
-    } else {
-        vec![]
-    };
+    let maps = if gathered { [2, 1].map(|parameter| PtxTensorMap::new(parameter, [128, 64])).to_vec() } else { vec![] };
 
     let artifact = CudaKernelArtifact::new(
         CudaArtifactFormat::Ptx,

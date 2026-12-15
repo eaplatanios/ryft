@@ -126,7 +126,9 @@ mod tests {
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
-    use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul, split_copy};
+    use crate::kernels::cutile::tests::{
+        cache_update, fixture_output, fixture_output_for, intrinsic_product, partial_matmul, split_copy,
+    };
     use crate::launches::tests::split_sum;
     use crate::xla::CudaEnvelope;
 
@@ -191,6 +193,21 @@ mod tests {
             CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,
         );
+    }
+
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_intrinsics() {
+        let definition = intrinsic_product();
+        let kernel = definition.verify().unwrap();
+        let output = fixture_output_for(&kernel);
+        let call = CuTileCustomCallAdapter.custom_call(&kernel, &output).unwrap();
+        assert_eq!(call.effect_class(), None);
+        assert_eq!(call.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
+        assert!(call.input_output_aliases().is_empty());
+
+        let (adapter, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&kernel, &call).unwrap();
+        assert_eq!(adapter.parameters(), output.arguments());
+        assert_eq!(&artifact, output.artifact());
     }
 
     #[test]

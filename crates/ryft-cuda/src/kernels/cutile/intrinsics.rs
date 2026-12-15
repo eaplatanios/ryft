@@ -187,3 +187,199 @@ where
     let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{
+        Array, ArrayIrValue, Dimension, DimensionBounds, EffectClasses, ReferenceType, Shape, TracingContext,
+        check_operation_type_inference,
+    };
+
+    use super::TileIntrinsic::{Fma, Mma};
+    use super::*;
+
+    /// Tracing context for a single intrinsic without a kernel call or Tile IR lowering.
+    type TestContext = TracingContext<ArrayIrValue<Array>, KernelOperation<TileIntrinsic>>;
+
+    /// One projected input or result in a three-input trace.
+    type Tile = ProjectedValue<ArrayType, Tracer<TestContext>>;
+
+    /// Returns a static array type in the intrinsic's input universe.
+    fn array(data_type: DataType, dimensions: impl Into<Vec<usize>>) -> ArrayIrType {
+        ArrayIrType::Array(ArrayType::new_static(data_type, dimensions))
+    }
+
+    /// Returns the complete program staged by a public intrinsic helper on three distinct inputs.
+    fn stage(
+        function: fn(&Tile, &Tile, &Tile) -> Result<Tile, ProgramError>,
+        inputs: [ArrayIrType; 3],
+    ) -> Result<String, ProgramError> {
+        let (_, program) = TestContext::trace(
+            |[left, right, accumulator]| {
+                let left = ValueProjection::<ArrayType>::into_projected(left)?;
+                let right = ValueProjection::<ArrayType>::into_projected(right)?;
+                let accumulator = ValueProjection::<ArrayType>::into_projected(accumulator)?;
+                Ok(function(&left, &right, &accumulator)?.into_value())
+            },
+            inputs,
+        )?;
+        Ok(program.to_string())
+    }
+
+    #[test]
+    fn test_tile_intrinsic() {
+        for (intrinsic, name) in [(Fma, "cutile.fma"), (Mma, "cutile.mmaf")] {
+            assert_eq!(intrinsic.intrinsic(), intrinsic);
+            assert_eq!(intrinsic.name(), name);
+            assert_eq!(intrinsic.to_string(), name);
+            assert_eq!(intrinsic.effects().classes(), EffectClasses::NONE);
+        }
+    }
+
+    #[test]
+    fn test_tile_intrinsic_type_inference() {
+        let scalar = array(DataType::F32, []);
+        let reference = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::F32)));
+        let extent = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let dynamic = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)])));
+        check_operation_type_inference!(
+            operation = Fma,
+            cases = [
+                { input_types = [], error = "`cutile.fma` requires three arrays" },
+                {
+                    input_types = [reference, scalar.clone(), scalar.clone()],
+                    error = "`cutile.fma` requires three arrays",
+                },
+                {
+                    input_types = [scalar.clone(), scalar.clone(), array(DataType::BF16, [])],
+                    error = "`cutile.fma` requires an F32 accumulator and no regions",
+                },
+                {
+                    input_types = [dynamic.clone(), dynamic.clone(), dynamic],
+                    error = "`cutile.fma` requires static shapes",
+                },
+            ],
+        );
+
+        let region = RegionInterface::new(vec![], vec![], EffectClasses::NONE);
+        assert_eq!(
+            Fma.infer_output_types(&[scalar.clone(), scalar.clone(), scalar], &[region]),
+            Err(TypeError::invalid("`cutile.fma` requires an F32 accumulator and no regions")),
+        );
+    }
+
+    #[test]
+    fn test_tile_intrinsic_type_inference_fma() {
+        let vector = array(DataType::F32, [3]);
+        let error = "cuTile FMA requires three identical F32 array types";
+        check_operation_type_inference!(
+            operation = Fma,
+            cases = [
+                {
+                    input_types = [vector.clone(), vector.clone(), vector.clone()],
+                    output_types = [vector.clone()],
+                },
+                { input_types = [array(DataType::BF16, [3]), vector.clone(), vector.clone()], error = error },
+                { input_types = [vector.clone(), array(DataType::F32, [1]), vector], error = error },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_tile_intrinsic_type_inference_mma() {
+        let output = array(DataType::F32, [2, 8]);
+        for data_type in [DataType::F16, DataType::BF16] {
+            check_operation_type_inference!(
+                operation = Mma,
+                cases = [{
+                    input_types = [array(data_type, [2, 4]), array(data_type, [4, 8]), output.clone()],
+                    output_types = [output.clone()],
+                }],
+            );
+        }
+
+        let left = array(DataType::F16, [2, 4]);
+        let right = array(DataType::F16, [4, 8]);
+        let error = "cuTile MMA requires conforming F16 or BF16 matrices with power-of-two dimensions";
+        check_operation_type_inference!(
+            operation = Mma,
+            cases = [
+                {
+                    input_types = [array(DataType::F32, [2, 4]), array(DataType::F32, [4, 8]), output.clone()],
+                    error = error,
+                },
+                { input_types = [left.clone(), array(DataType::BF16, [4, 8]), output.clone()], error = error },
+                { input_types = [array(DataType::F16, [4]), right.clone(), output.clone()], error = error },
+                { input_types = [left.clone(), array(DataType::F16, [4]), output.clone()], error = error },
+                { input_types = [left.clone(), array(DataType::F16, [2, 8]), output.clone()], error = error },
+                { input_types = [left, right, array(DataType::F32, [8, 2])], error = error },
+                { input_types = [array(DataType::F16, [2, 3]), array(DataType::F16, [3, 8]), output], error = error },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_tile_intrinsic_reference_access() {
+        for intrinsic in [Fma, Mma] {
+            assert_eq!(intrinsic.base_input_count(), 3);
+            for index in 0..3 {
+                assert_eq!(intrinsic.reference_access_descriptor(index), None);
+                assert_eq!(
+                    intrinsic.with_reference_access_transforms(index, vec![]),
+                    Err(ProgramError::UnsupportedOperation {
+                        message: format!("`{intrinsic}` has no reference inputs"),
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_tile_intrinsic_semantic_key() {
+        assert_eq!(Fma.semantic_key(&mut |_| unreachable!()), Ok(b"ryft-cuda.cutile.v1\0fma".to_vec()));
+        assert_eq!(Mma.semantic_key(&mut |_| unreachable!()), Ok(b"ryft-cuda.cutile.v1\0mmaf".to_vec()));
+    }
+
+    #[test]
+    fn test_tile_intrinsic_memory_semantics() {
+        for intrinsic in [Fma, Mma] {
+            assert_eq!(intrinsic.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
+        }
+    }
+
+    #[test]
+    fn test_fma() {
+        let vector = array(DataType::F32, [4]);
+        assert_eq!(
+            stage(fma, [vector.clone(), vector.clone(), vector.clone()]).unwrap(),
+            indoc! {"
+                lambda %0:f32[4], %1:f32[4], %2:f32[4] .
+                let %3:f32[4] = cutile.fma %0 %1 %2
+                in (%3)"},
+        );
+
+        let local = ValueProjection::<ArrayType>::into_projected(TestContext::new().input(vector.clone())).unwrap();
+        let foreign = ValueProjection::<ArrayType>::into_projected(TestContext::new().input(vector)).unwrap();
+        assert_eq!(fma(&local, &foreign, &local), Err(ProgramError::MismatchedProgramBuilders));
+    }
+
+    #[test]
+    fn test_mma() {
+        let left = array(DataType::F16, [2, 4]);
+        let right = array(DataType::F16, [4, 8]);
+        assert_eq!(
+            stage(mma, [left.clone(), right.clone(), array(DataType::F32, [2, 8])]).unwrap(),
+            indoc! {"
+                lambda %0:f16[2, 4], %1:f16[4, 8], %2:f32[2, 8] .
+                let %3:f32[2, 8] = cutile.mmaf %0 %1 %2
+                in (%3)"},
+        );
+        assert_eq!(
+            stage(mma, [left, right, array(DataType::F16, [2, 8])]),
+            Err(ProgramError::Type(TypeError::invalid("`cutile.mmaf` requires an F32 accumulator and no regions"))),
+        );
+    }
+}

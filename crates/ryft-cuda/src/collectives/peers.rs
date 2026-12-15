@@ -842,7 +842,8 @@ impl Rank {
             return Err(Error::internal("CUDA returned a misaligned tensor map allocation"));
         }
 
-        for (index, &PtxTensorMap { parameter, tile_shape }) in tensor_maps.iter().enumerate() {
+        for (index, map) in tensor_maps.iter().enumerate() {
+            let parameter = map.parameter();
             let [rows, columns] = types[parameter].static_dimensions().unwrap()[..] else { unreachable!() };
 
             // SAFETY: The binding validated the element type, matrix dimensions and row stride. The launcher
@@ -852,9 +853,10 @@ impl Rank {
                     self.addresses[parameter],
                     types[parameter].data_type(),
                     [rows, columns],
-                    tile_shape,
+                    map.tile_shape(),
                 )
             }?;
+
             self.addresses.push(maps + (index * 128) as u64);
         }
 

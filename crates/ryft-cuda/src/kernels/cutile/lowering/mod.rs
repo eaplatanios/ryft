@@ -302,7 +302,6 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
 
     // Every parameter contributes its pointer, its extents, and its strides to the arguments, in that order.
     let (mut function, arguments) = Function::new(inputs);
-    function.cluster_size = options.cluster_size;
 
     let mut bases = Vec::new();
     let mut divisible = Vec::new();
@@ -353,7 +352,7 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
         globals.push(Global { pointer, extents: assumed, strides, view, data_type });
     }
 
-    let function = function.with_tma_stores(options.tma_stores());
+    let function = function.with_tma_stores(options.tma_stores()).with_cluster_size(options.cluster_size);
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
 
     // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
@@ -2819,18 +2818,10 @@ mod tests {
         WindowMaskOperation,
     };
     use ryft_macros::kernel;
-    #[cfg(feature = "xla")]
-    use ryft_xla::KernelCustomCallAdapter;
 
-    use crate::kernels::cutile::intrinsics::{fma, mma};
     use crate::kernels::cutile::tests::{
-        cache_update, multicast_output, partial_matmul, peer_copy, private_copy, summed_input,
+        cache_update, intrinsic_product, multicast_output, partial_matmul, peer_copy, private_copy, summed_input,
     };
-
-    #[cfg(feature = "xla")]
-    use crate::kernels::cutile::tests::fixture_output_for;
-    #[cfg(feature = "xla")]
-    use crate::xla::cutile::CuTileCustomCallAdapter;
 
     use super::*;
 
@@ -3921,19 +3912,31 @@ mod tests {
     fn test_lower_options_and_target_capabilities() {
         let empty_definition = empty_grid_kernel(vec![]);
         let empty = empty_definition.verify().unwrap();
-        let options = Options::default().with_worker_warps(Some(8)).unwrap().with_occupancy(Some(2)).unwrap();
+        let options = Options::default()
+            .with_worker_warps(Some(8))
+            .unwrap()
+            .with_occupancy(Some(2))
+            .unwrap()
+            .with_cluster_size(Some(2))
+            .unwrap();
         let hinted = lower(&empty, default_target(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(
             hinted.text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel() optimization_hints = #cuda_tile.optimization_hints<\
-                      default = {num_worker_warps_per_cta = 8, occupancy = 2}> {
+                      default = {num_cta_in_cga = 2, num_worker_warps_per_cta = 8, occupancy = 2}> {
                     return
                   }
                 }
             "},
         );
+
+        assert!(matches!(
+            lower(&empty, Target::new(8, 0).unwrap(), &options, &KernelSchedule::default()),
+            Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason })
+                if reason == "cooperative CTAs require compute capability 9.0 or newer",
+        ));
 
         // FP8 element types require `sm_90+`, so `validate_module` inside `lower` admits `sm_90` and rejects `sm_80`.
         let fp8 = ArrayType::scalar(DataType::F8E4M3FN);
@@ -4448,43 +4451,23 @@ mod tests {
 
     #[test]
     fn test_lower_intrinsics() {
-        #[kernel(crate = "ryft_kernels", extension = TileIntrinsic)]
-        fn multiply(
-            #[input(data_type = BF16, rank = 2)] left: &Array,
-            #[input(data_type = BF16, rank = 2)] right: &Array,
-            #[input(data_type = F32, rank = 2)] addend: &Array,
-            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
-        ) {
-            let value = addend.load();
-            let result = mma(left.load(), right.load(), value);
-            output.store(fma(result, value, value));
-        }
-
-        let a = ArrayType::new_static(DataType::BF16, [64, 32]);
-        let b = ArrayType::new_static(DataType::BF16, [32, 128]);
-        let c = ArrayType::new_static(DataType::F32, [64, 128]);
-        let definition = multiply::definition(&a, &b, &c).unwrap();
+        let definition = intrinsic_product();
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         let schedule = KernelSchedule::new();
         let ordinary = lower(&kernel, target, &Options::new(), &schedule).unwrap();
-        assert!(ordinary.text().contains(" = mmaf "));
-        assert!(ordinary.text().contains(" = fma "));
-        #[cfg(feature = "xla")]
-        {
-            let artifact = fixture_output_for(&kernel);
-            CuTileCustomCallAdapter.custom_call(&kernel, &artifact).unwrap();
-        }
-        let options = Options::new().with_static_shapes(true).with_cluster_size(Some(2)).unwrap();
+        let options = Options::new().with_static_shapes(true);
         let specialized = lower(&kernel, target, &options, &schedule).unwrap();
-        assert!(specialized.text().contains("num_cta_in_cga"));
         assert_ne!(ordinary.bytecode(), specialized.bytecode());
-        assert!(Options::new().with_cluster_size(Some(3)).is_err());
-        assert!(multiply::definition(&b, &b, &c).is_err());
-        let mismatched = ArrayType::new_static(DataType::F32, [32, 128]);
-        assert!(multiply::definition(&a, &b, &mismatched).is_err());
-        let wrong = ArrayIrType::Array(a);
-        assert!(TileIntrinsic::Fma.infer_output_types(&[wrong.clone(), wrong.clone(), wrong], &[]).is_err());
+        for module in [ordinary, specialized] {
+            assert_eq!(
+                slice_body(module.text(), 2),
+                indoc! {"
+                    %3 = mmaf %1, %2, %0 : tile<64x32xbf16>, tile<32x128xbf16>, tile<64x128xf32>
+                    %4 = fma %3, %0, %0 : tile<64x128xf32>
+                "},
+            );
+        }
     }
 
     #[test]
