@@ -1,4 +1,8 @@
-//! Explicitly borrowed primary-context streams and pointer-only launch frames.
+//! Streams and device addresses borrowed from the embedding runtime.
+//!
+//! A [`RocmKernelLaunch`] groups these handles for one submission. HIP copies the argument values during the
+//! call. The runtime must retain the actual allocations and stream until execution completes, even if it drops
+//! the launch frame as soon as [`launch`](crate::RocmKernelLauncher::launch) returns.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -21,10 +25,17 @@ pub struct RocmDevicePointer<'o> {
 impl<'o> RocmDevicePointer<'o> {
     /// Borrows an externally owned HIP device address.
     ///
+    /// Raw addresses let callers reuse HIP allocations owned by another runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for a null pointer.
+    ///
     /// # Safety
-    /// `pointer` must remain allocated on the launch device through asynchronous execution, including when the host
-    /// launch frame is dropped. Its bounds, permissions and aliases must satisfy the kernel. Raw addresses are
-    /// exposed for interoperability with embedding runtimes that own HIP buffers.
+    ///
+    /// The caller chooses `'o` because a raw address carries no lifetime. The allocation must remain valid on the
+    /// stream device for that borrow and through completion of any submitted work, including after a submission
+    /// error. The address must satisfy the kernel's alignment, bounds, permissions and aliasing requirements.
     pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
         Ok(Self {
             pointer: NonNull::new(pointer).ok_or_else(|| Error::invalid_argument("rocm device pointer is null"))?,
@@ -49,12 +60,17 @@ pub struct RocmStream<'o> {
 }
 
 impl<'o> RocmStream<'o> {
-    /// Borrows a primary-context HIP stream from an embedding runtime.
+    /// Borrows a HIP stream from an embedding runtime so that kernels run in the caller's stream order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for the null, legacy or per-thread default stream handle.
     ///
     /// # Safety
-    /// The handle must be a valid explicit HIP stream associated with the device's primary context and remain alive
-    /// through all submitted work. The caller owns ordering and completion. This function exposes the native handle
-    /// because framework integrations supply their own streams; null and special default stream handles are rejected.
+    ///
+    /// The caller chooses `'o` because a raw handle carries no lifetime. The explicit stream must belong to its
+    /// device's primary context and remain valid for that borrow and through completion of all submitted work,
+    /// including after a submission error. The caller owns ordering and completion.
     pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
         if (pointer as usize) <= 2 {
             return Err(Error::invalid_argument("rocm stream must be an explicit non-default stream"));
@@ -79,7 +95,7 @@ pub struct RocmKernelLaunch<'o> {
 }
 
 impl<'o> RocmKernelLaunch<'o> {
-    /// Creates a pointer-only frame; artifact-dependent arity is checked before submission.
+    /// Collects the arguments in native order. The launcher checks their count against the artifact.
     pub fn new(stream: RocmStream<'o>, arguments: impl IntoIterator<Item = RocmDevicePointer<'o>>) -> Self {
         Self { stream, arguments: arguments.into_iter().collect() }
     }
@@ -97,7 +113,11 @@ impl<'o> RocmKernelLaunch<'o> {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::*;
+
+    // All addresses in these tests are opaque stand-ins. They never reach HIP or get dereferenced.
 
     #[test]
     fn test_rocm_device_pointer_from_raw() {
@@ -125,8 +145,9 @@ mod tests {
     fn test_rocm_kernel_launch_new() {
         let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
         let argument = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(32)) }.unwrap();
-        let launch = RocmKernelLaunch::new(stream, [argument]);
-        assert_eq!(launch.stream(), stream);
+        let mut arguments = std::iter::once(argument);
+        let launch = RocmKernelLaunch::new(stream, &mut arguments);
+        assert_eq!(arguments.next(), None);
         assert_eq!(launch.arguments(), &[argument]);
     }
 

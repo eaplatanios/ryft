@@ -1258,6 +1258,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         for target in [
             Target::Cuda { major: 8, minor: 0 },
+            Target::Cuda { major: 10, minor: 0 },
             Target::Cuda { major: 12, minor: 1 },
             Target::Rocm { architecture: "gfx942".into() },
         ] {

@@ -9,4 +9,5 @@ mod page_program;
 mod pages;
 mod qualification;
 mod readback;
+mod tensor_memory;
 mod traffic;

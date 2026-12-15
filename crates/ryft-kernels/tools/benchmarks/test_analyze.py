@@ -21,7 +21,7 @@ SUCCESS = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured"
 
 def request(name="pages", profile=False):
     """Model a single-adapter run with both source trees and a shared set of inputs."""
-    adapters = ["Mosaic"] if name == "matrix" else ["CuTile"]
+    adapters = ["Mosaic"] if name in workloads.MOSAIC_ONLY else ["CuTile"]
     selection = dict(workloads=[name], adapters=adapters, profile=profile)
     builds = dict(A=DIGEST, B="b" * 64)
     inputs = dict(shared=DIGEST, fixtures=DIGEST, attention=DIGEST, lock=DIGEST, resolved_lock=DIGEST,
@@ -36,7 +36,7 @@ def log(job):
     """Build complete successful logs with known A/B and A/A ratios and a finite matrix rejection."""
     name = job["workload"]
     reverse = job["order"] == "reverse"
-    adapter = "Mosaic" if name == "matrix" else "CuTile"
+    adapter = "Mosaic" if name in workloads.MOSAIC_ONLY else "CuTile"
     lines = [f"test {job['test']} ... adapter {adapter}, CUDA 13, compute capability 12.1"]
     if name == "matrix":
         for tiles in workloads.matrix.TILES:
@@ -52,6 +52,13 @@ def log(job):
                 row.update(tiles=tiles, batches=1024, variant=variant, reverse=reverse, poll_ns=None,
                            host_ns=list(range(1, 33)), samples_sha256=DIGEST)
                 lines.append("matrix_scale " + json.dumps(row))
+    elif name == "tensor_memory":
+        for products, digest in [(1, DIGEST), (2, "b" * 64)]:
+            for variant in (["xla", "tmem"] if reverse else ["tmem", "xla"]):
+                row = dict(products=products, variant=variant, samples_sha256=digest, reverse=reverse,
+                           rows=128, contraction=16, columns=32, artifact_bytes=256, temporary_bytes=0,
+                           compile_ns=100, reload_ns=50, host_ns=list(range(1, 33)))
+                lines.append("tensor_memory " + json.dumps(row))
     else:
         modes = list(workloads.pages.UPLOADS if name == "pages" else workloads.pages.PAGE_MODES)
         for mode in modes[::-1] if reverse else modes:
@@ -134,10 +141,14 @@ class BenchmarkTest(unittest.TestCase):
         return manifest
 
     def test_protocol(self):
+        self.assertEqual(workloads.DEFAULTS, ["pages", "transfers", "matrix"])
         for names, adapters in [([], ["Mosaic"]), (["matrix"], ["CuTile"]), (["matrix"], ["Triton", "Mosaic"]),
+                                (["tensor_memory"], ["Triton"]), (["matrix", "tensor_memory"], ["Mosaic", "CuTile"]),
                                 (["pages", "pages"], ["Mosaic"]), (["pages"], ["CuTile", "CuTile"])]:
             with self.subTest(names=names, adapters=adapters), self.assertRaises(ValueError):
                 workloads.protocol(names, adapters, False)
+        with self.assertRaisesRegex(ValueError, "unprofiled"):
+            workloads.protocol(["tensor_memory"], ["Mosaic"], True)
 
     def test_validate(self):
         plan = request()["plan"]
@@ -189,6 +200,31 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(len(report["comparisons"]), 3)
         manifest["plan"]["jobs"].reverse()
         with self.assertRaisesRegex(ValueError, "trial order"):
+            analyze.evaluate(self.output, manifest)
+
+    def test_tensor_memory(self):
+        manifest = self.collect("tensor_memory")
+        report = analyze.replay(self.output)
+        self.assertEqual([row["variant"] for row in report["comparisons"]],
+                         ["product/tmem", "product/xla", "sum_of_products/tmem", "sum_of_products/xla"])
+        self.assertEqual({row["metric"] for row in report["comparisons"]}, {"host_median_ns"})
+        job = manifest["plan"]["jobs"][0]
+        self.assertEqual(job["env"]["RYFT_KERNEL_TENSOR_MEMORY"], "forward")
+        self.assertEqual(report["trials"][job["id"]][0]["metrics"]["host_median_ns"], 16.5)
+        text = log(job)
+        lines = text.splitlines()
+        for bad in ("\n".join(lines[0:1] + lines[2:]), "\n".join([lines[0], lines[2], lines[1], *lines[3:]]),
+                    text.replace("false", "true"), text.replace('"rows": 128', '"rows": 64'),
+                    text.replace('"host_ns": [1, ', '"host_ns": ['), text.replace('"reload_ns": 50', '"reload_ns": 0'),
+                    text.replace(DIGEST, "b" * 64), text.replace(DIGEST, "c" * 64, 1), text + "\npages {}"):
+            with self.subTest(text=bad[:80]), self.assertRaises(ValueError):
+                workloads.validate(job, manifest["plan"]["cases"]["tensor_memory"], "12.1", bad)
+
+        # Even a consistent pair of implementations must use the same samples in later trials.
+        path = self.output / (job["id"] + ".log")
+        path.write_text(text.replace(DIGEST, "d" * 64))
+        manifest["files"][path.name] = analyze.digest(path)
+        with self.assertRaisesRegex(ValueError, "changed inputs"):
             analyze.evaluate(self.output, manifest)
 
     def test_evaluate_inputs(self):
@@ -296,17 +332,59 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(manifest, {"test": [{"name": "bench"}], "features": {"gpu": []},
                                     "dev-dependencies": {"adapter": {"workspace": True}}})
 
+    def test_machine(self):
+        # CUDA ordinal zero is physical GPU 4 in this allocation. The other device has different capabilities.
+        devices = "0, GPU-abc, NVIDIA GB10, 12.1, 590\n4, GPU-def, NVIDIA B200, 10.0, 600"
+        commands = {"nvidia-smi": devices, "rustc": "rustc", "cargo": "cargo", "nsys": "nsys"}
+        expected = dict(index=4, uuid="GPU-def", name="NVIDIA B200", capability="10.0", driver="600",
+                        compiler="rustc", cargo="cargo", cpu_affinity=[1, 2], rustflags=None, features=analyze.FEATURES)
+        with (patch.dict(run.os.environ, {"CUDA_VISIBLE_DEVICES": "4"}, clear=True),
+              patch.object(run.os, "sched_getaffinity", create=True, return_value={2, 1}),
+              patch.object(run, "command", side_effect=lambda name, *args: commands[name]),
+              patch.object(run, "visible_gpus", return_value={"GPU-def"}) as visible):
+            self.assertEqual(run.machine(False), expected)
+            for hidden in ("0", "GPU-abc", "GPU-d", "8"):
+                with self.subTest(gpu=hidden), self.assertRaisesRegex(ValueError, "visible physical GPU"):
+                    run.machine(False, hidden)
+            visible.return_value = {"GPU-def", "GPU-abc"}
+            with self.assertRaisesRegex(ValueError, "--gpu"):
+                run.machine(False)
+            self.assertEqual(run.machine(False, "4"), expected)
+            self.assertEqual(run.machine(True, "GPU-def"), dict(expected, nsys="nsys"))
+            visible.return_value = set()
+            with self.assertRaisesRegex(ValueError, "no CUDA devices"):
+                run.machine(False)
+
     def test_invoke(self):
         manifest = request()
         job = manifest["plan"]["jobs"][0]
         (self.output / "workspace").mkdir()
         executable = self.output / "test-A"
-        executable.write_text(f"#!/bin/sh\necho '{SUCCESS}'\nexit 1\n")
+        executable.write_text(f'#!/bin/sh\necho "$CUDA_VISIBLE_DEVICES"\necho "{SUCCESS}"\nexit 1\n')
         executable.chmod(0o700)
-        with self.assertRaises(subprocess.CalledProcessError):
+        profiler = self.output / "nsys"
+        profiler.write_text('#!/bin/sh\necho "$CUDA_VISIBLE_DEVICES"\nexec ../test-A\n')
+        profiler.chmod(0o700)
+        with patch.dict(run.os.environ, {"CUDA_VISIBLE_DEVICES": "1,2", "PATH": str(self.output)}):
+            for profile in (False, True):
+                output = self.output / ("profile" if profile else "ordinary")
+                output.mkdir()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run.invoke(self.output, output, job, manifest["device"], profile)
+                expected = ["GPU-1", "GPU-1", SUCCESS] if profile else ["GPU-1", SUCCESS]
+                self.assertEqual((output / "0-pages-0-A.partial").read_text().splitlines(), expected)
+                self.assertFalse((output / "0-pages-0-A.log").exists())
+            self.assertEqual(run.os.environ["CUDA_VISIBLE_DEVICES"], "1,2")
+
+    def test_invoke_tensor_memory(self):
+        manifest = request("tensor_memory")
+        job = manifest["plan"]["jobs"][0]
+        with patch.object(run.subprocess, "run") as launch:
             run.invoke(self.output, self.output, job, manifest["device"], False)
-        self.assertEqual((self.output / "0-pages-0-A.partial").read_text(), SUCCESS + "\n")
-        self.assertFalse((self.output / "0-pages-0-A.log").exists())
+        self.assertEqual(launch.call_args.args[0][1:],
+                         ["--exact", "kernels::tensor_memory::test_tensor_memory_on_cuda", "--nocapture",
+                          "--test-threads=1", "--include-ignored"])
+        self.assertEqual(launch.call_args.kwargs["env"]["RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS"], "1")
 
 
 if __name__ == "__main__":

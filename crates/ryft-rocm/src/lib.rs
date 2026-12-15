@@ -3,38 +3,40 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
 )]
 
-//! Concrete HIP HSACO loading and asynchronous kernel submission.
+//! Loading and launching AMD HSA code objects on HIP.
 //!
-//! The caller owns device allocations, streams and execution completion. The launcher retains loaded modules and
-//! their primary contexts until synchronized eviction or shutdown. It creates neither streams nor outer buffers.
-//! Native execution is available only on 64-bit Linux and has not yet been qualified on AMD hardware.
+//! A compiler supplies a trusted image and its [`RocmKernelLaunchDimensions`]. Construct a [`RocmKernelArtifact`]
+//! to check the image format and pointer ABI. For each invocation, borrow a [`RocmStream`] and the ordered
+//! [`RocmDevicePointer`] arguments from the embedding runtime and pass that [`RocmKernelLaunch`] to
+//! [`RocmKernelLauncher::launch`].
 //!
-//! By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds the XLA integration in the
-//! `xla` module, which embeds HSACO artifacts in XLA programs and provides their session runtime. The `rocm-10`
-//! feature includes `xla` and selects the ROCm PJRT plugin.
+//! The launcher caches modules on their owning devices. The runtime owns its primary contexts, streams, allocations
+//! and completion fences. Keep them valid through asynchronous execution, including on [`Error::Submission`], and
+//! call [`RocmKernelLauncher::shutdown`] before tearing down the devices. Native execution requires 64-bit Linux
+//! and has yet to be qualified on AMD hardware.
+//!
+//! The optional `xla` feature adds custom calls and a session runtime in the `xla` module. The `rocm-10` feature
+//! includes `xla` and selects the ROCm PJRT plugin. The default build is independent of PJRT and XLA.
 
 use std::sync::Mutex;
 
 use thiserror::Error;
 
-// TODO(eaplatanios): Promote ROCm errors to dedicated `ryft_xla::Error` variants after
-//  this support leaves experimental status.
 /// Validation, availability, or native execution failure produced by this crate.
 #[derive(Error, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The artifact or launch request violates the supported contract.
     #[error("{message}")]
     InvalidArgument { message: String },
 
-    /// The required platform, runtime version or entry point is unavailable.
     #[error("{message}")]
     Unavailable { message: String },
 
-    /// A HIP function returned a nonzero error code.
     #[error("hip function `{operation}` failed with error code `{code}`")]
     Driver { operation: &'static str, code: i32 },
 
-    /// A successful native call returned an invalid handle or resource fact.
+    #[error("rocm kernel work may have been submitted: {source}")]
+    Submission { source: Box<Error> },
+
     #[error("{message}")]
     Internal { message: String },
 }
@@ -53,7 +55,7 @@ pub use launches::{RocmDevicePointer, RocmKernelLaunch, RocmStream};
 
 // TODO(eaplatanios): Review this module.
 
-/// Destructor failures awaiting explicit observation by the application.
+/// Cleanup failures awaiting explicit observation by the application.
 static CLEANUP_ERRORS: Mutex<Vec<Error>> = Mutex::new(Vec::new());
 
 impl Error {
@@ -72,12 +74,14 @@ impl Error {
         Self::Internal { message: message.into() }
     }
 
-    /// Takes cleanup failures recorded by destructors since the previous call.
+    /// Takes cleanup errors recorded across all launchers since the previous call.
+    ///
+    /// This includes destructor failures and secondary failures when another error was already being returned.
     pub fn take_cleanup_errors() -> Vec<Self> {
         std::mem::take(&mut *CLEANUP_ERRORS.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
-    /// Records a fallible destructor operation without discarding its error.
+    /// Preserves a cleanup failure when it cannot be returned directly.
     pub(crate) fn record_cleanup(self) {
         CLEANUP_ERRORS.lock().unwrap_or_else(|error| error.into_inner()).push(self);
     }
@@ -85,13 +89,44 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use pretty_assertions::assert_eq;
+
+    use crate::drivers::tests::driver;
+
     use super::*;
+
+    /// Compiler output shared by the valid fixture and its intentionally modified variants.
+    pub(super) const VECTOR_IMAGE: &[u8] = include_bytes!("fixtures/vector-gfx942.hsaco");
+
+    /// Returns the vector addition fixture with its original launch dimensions.
+    pub(super) fn vector_artifact() -> RocmKernelArtifact {
+        artifact(VECTOR_IMAGE, 0)
+    }
+
+    /// Returns the matrix multiplication fixture with the required dynamic shared memory.
+    pub(super) fn dot_artifact() -> RocmKernelArtifact {
+        artifact(include_bytes!("fixtures/dot-gfx942.hsaco"), 4096)
+    }
+
+    /// Both fixtures use the same entry, pointer count and block dimensions.
+    fn artifact(image: &[u8], dynamic_shared_memory_bytes: u32) -> RocmKernelArtifact {
+        RocmKernelArtifact::new(
+            Arc::from(image),
+            "ryft_kernel",
+            "gfx942",
+            3,
+            RocmKernelLaunchDimensions::new([1; 3], [256, 1, 1], dynamic_shared_memory_bytes).unwrap(),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_error_take_cleanup_errors() {
-        let error = Error::Driver { operation: "hipModuleUnload", code: 400 };
-        error.clone().record_cleanup();
-        assert_eq!(Error::take_cleanup_errors(), vec![error]);
+        let (_guard, driver) = driver();
+        launchers::tests::drop_with_unload_failure(driver);
+        assert_eq!(Error::take_cleanup_errors(), [Error::Driver { operation: "hipModuleUnload", code: 700 }]);
         assert!(Error::take_cleanup_errors().is_empty());
     }
 }

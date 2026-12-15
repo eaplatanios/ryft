@@ -477,12 +477,33 @@ fn checked_shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Layout, StridedLayout, TiledLayout};
     use ryft_mlir::dialects::nvgpu;
 
     use super::*;
+
+    /// Match the runtime's dialect loading order. NVVM attributes must survive parsing as opaque attributes
+    /// until the Mosaic deserialization pass reconstructs their typed properties.
+    pub(in crate::kernels::gpu::lowering) fn assert_deserializes(bytes: &[u8]) {
+        let restored_context = Context::new();
+        restored_context.allow_unregistered_dialects();
+        for dialect in [
+            DialectHandle::arith().unwrap(),
+            DialectHandle::func().unwrap(),
+            DialectHandle::gpu().unwrap(),
+            DialectHandle::llvm().unwrap(),
+            DialectHandle::memref().unwrap(),
+        ] {
+            restored_context.load_dialect(dialect).unwrap();
+        }
+        let restored = restored_context.parse_module_from_bytes(bytes).unwrap();
+        restored_context.load_dialect(DialectHandle::nvgpu().unwrap()).unwrap();
+        let manager = mosaic_gpu_serde_pass_manager(&restored_context, false, None).unwrap();
+        assert!(manager.run(&restored.as_operation().unwrap()).is_success());
+        assert!(restored.verify().unwrap());
+    }
 
     #[test]
     fn test_build() {
@@ -741,21 +762,6 @@ mod tests {
                 ("stable_mosaic_gpu.nvvm.cp.async.wait.group".to_owned(), 0),
             ]
         );
-        let restored_context = Context::new();
-        restored_context.allow_unregistered_dialects();
-        for dialect in [
-            DialectHandle::arith().unwrap(),
-            DialectHandle::func().unwrap(),
-            DialectHandle::gpu().unwrap(),
-            DialectHandle::llvm().unwrap(),
-            DialectHandle::memref().unwrap(),
-        ] {
-            restored_context.load_dialect(dialect).unwrap();
-        }
-        let restored = restored_context.parse_module_from_bytes(&bytes).unwrap();
-        restored_context.load_dialect(DialectHandle::nvgpu().unwrap()).unwrap();
-        let manager = mosaic_gpu_serde_pass_manager(&restored_context, false, None).unwrap();
-        assert!(manager.run(&restored.as_operation().unwrap()).is_success());
-        assert!(restored.verify().unwrap());
+        assert_deserializes(&bytes);
     }
 }

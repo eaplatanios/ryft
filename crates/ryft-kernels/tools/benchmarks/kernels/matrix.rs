@@ -4,7 +4,7 @@
 use std::env;
 use std::num::NonZeroUsize;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use ryft::kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule};
 use ryft::mosaic::kernels::gpu::{Compiler, Error, Options};
@@ -179,7 +179,7 @@ fn variants<const TILES: usize>(sample: &Sample) -> Vec<Variant> {
     variants
 }
 
-/// Check the result and both resident inputs bit for bit, including signed zeros.
+/// Check the result and every resident input bit for bit, including signed zeros.
 fn check_product(program: &Program, inputs: &[DeviceArray], sample: &Sample) {
     let (outputs, _) = program.invoke(inputs);
     let [output] = outputs.as_slice() else { panic!("expected one product") };
@@ -191,8 +191,7 @@ fn check_product(program: &Program, inputs: &[DeviceArray], sample: &Sample) {
     }
 }
 
-/// Compile and reload each candidate once, keeping inputs resident. The start of each round rotates so
-/// that a fixed variant does not always run first. A reverse run reverses compilation and call order.
+/// Compile and reload each candidate once. A reverse run reverses compilation and call order.
 fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     let batches = 1024;
     let samples = [false, true].map(|tail| sample(batches, TILES, tail));
@@ -251,6 +250,12 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
         })
         .collect::<Vec<_>>();
 
+    measure_products("matrix_scale", programs, &samples);
+}
+
+/// Alternate the first resident program in each round. Check each result before and after timing, then
+/// replace every input and check the same reloaded executable again before reporting its measurements.
+pub(super) fn measure_products(name: &str, programs: Vec<(Program, Vec<DeviceArray>, Value)>, samples: &[Sample; 2]) {
     assert!(!programs.is_empty());
     for (program, inputs, _) in &programs {
         check_product(program, inputs, &samples[0]);
@@ -273,10 +278,10 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     }
 
     for ((program, _, mut record), times) in programs.into_iter().zip(times) {
-        let tail = program.upload_inputs(samples[1].inputs());
-        check_product(&program, &tail, &samples[1]);
+        let replacement = program.upload_inputs(samples[1].inputs());
+        check_product(&program, &replacement, &samples[1]);
         record["host_ns"] = json!(times);
-        eprintln!("\nmatrix_scale {record}");
+        eprintln!("\n{name} {record}");
     }
 }
 

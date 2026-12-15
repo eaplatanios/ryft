@@ -2,6 +2,8 @@
 """Compare the kernel and macro sources of a Git revision with the working sources on one CUDA 13 GPU."""
 
 import argparse
+import csv
+import ctypes
 import json
 import os
 import re
@@ -14,6 +16,7 @@ import tomllib
 
 from contextlib import closing
 from pathlib import Path
+from uuid import UUID
 
 import analyze
 import workloads
@@ -117,16 +120,46 @@ def build(directory, label, check):
             (workspace / path).rename(directory / label / path)
 
 
-def machine(profile):
-    """Pin the measured processes to one GPU by UUID and record the toolchain they use."""
-    devices = command("nvidia-smi", "--query-gpu=uuid,name,compute_cap,driver_version", "--format=csv,noheader")
-    (device,) = devices.splitlines()
-    uuid, name, capability, driver = device.split(", ")
-    if os.getenv("CUDA_VISIBLE_DEVICES", "0") not in ("0", uuid):
-        raise ValueError("expected GPU 0 to be visible")
-    info = dict(uuid=uuid, name=name, capability=capability, driver=driver, compiler=command("rustc", "-Vv"),
-                cargo=command("cargo", "-V"), cpu_affinity=sorted(os.sched_getaffinity(0)),
-                rustflags=os.getenv("RUSTFLAGS"), features=analyze.FEATURES)
+def visible_gpus():
+    """Ask the driver to resolve the inherited visibility mask and CUDA device order before pinning a child."""
+    def check(function, *args):
+        status = function(*args)
+        if status:
+            raise ValueError(f"{function.__name__} returned CUDA error {status} while enumerating visible GPUs")
+
+    cuda = ctypes.CDLL("libcuda.so.1")
+    check(cuda.cuInit, ctypes.c_uint(0))
+    count = ctypes.c_int()
+    check(cuda.cuDeviceGetCount, ctypes.byref(count))
+    visible = set()
+    for ordinal in range(count.value):
+        device = ctypes.c_int()
+        check(cuda.cuDeviceGet, ctypes.byref(device), ordinal)
+        # CUuuid holds 16 bytes. The v2 API distinguishes a MIG instance from its physical parent.
+        identity = (ctypes.c_ubyte * 16)()
+        check(cuda.cuDeviceGetUuid_v2, ctypes.byref(identity), device)
+        visible.add(f"GPU-{UUID(bytes=bytes(identity))}")
+    return visible
+
+
+def machine(profile, gpu=None):
+    """Match the physical GPU requested by index or full UUID to a device visible to this process."""
+    visible = visible_gpus()
+    if not visible:
+        raise ValueError("no CUDA devices are visible")
+    if gpu is None and len(visible) > 1:
+        raise ValueError("multiple CUDA devices are visible, select one with --gpu INDEX or --gpu GPU-UUID")
+    devices = command("nvidia-smi", "--query-gpu=index,uuid,name,compute_cap,driver_version", "--format=csv,noheader")
+    matches = []
+    for index, uuid, name, capability, driver in csv.reader(devices.splitlines(), skipinitialspace=True):
+        if uuid in visible and (gpu is None or gpu in (index, uuid)):
+            matches.append(dict(index=int(index), uuid=uuid, name=name, capability=capability, driver=driver))
+    if len(matches) != 1:
+        raise ValueError(f"expected one visible physical GPU matching {gpu or 'the CUDA device UUID'}")
+    info = matches[0]
+    info.update(compiler=command("rustc", "-Vv"), cargo=command("cargo", "-V"),
+                cpu_affinity=sorted(os.sched_getaffinity(0)), rustflags=os.getenv("RUSTFLAGS"),
+                features=analyze.FEATURES)
     assembler = os.getenv("RYFT_CUTILE_TILEIRAS") or os.getenv("CUTILE_TILEIRAS_PATH")
     if assembler:
         info["tileiras"] = command(assembler, "--version")
@@ -139,8 +172,11 @@ def invoke(directory, output, job, device, profile):
     """Keep failed logs. Only a successful exit, including teardown, can publish a trial."""
     name = job["id"]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("RYFT_KERNEL_", "RYFT_PJRT_RUN_"))}
+    # Nsight Systems and the test process it launches inherit the same physical device as ordinary trials.
     env.update(job["env"], CUDA_VISIBLE_DEVICES=device["uuid"])
     args = [directory / f"test-{job['build']}", "--exact", job["test"], "--nocapture", "--test-threads=1"]
+    if job["workload"] == "tensor_memory":
+        args.append("--include-ignored")
     if profile:
         args = ["nsys", "profile", "--trace=cuda", "--cuda-graph-trace=node", "--cuda-memory-usage=true",
                 "--sample=none", "--cpuctxsw=none", "--export=sqlite", "-o", directory / name, *args]
@@ -196,15 +232,18 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--baseline", default="HEAD", help="Git revision for A (default HEAD)")
     source.add_argument("--baseline-dir", type=Path, help="exported baseline workspace containing both source trees")
-    parser.add_argument("--workloads", nargs="+", choices=workloads.TESTS, default=list(workloads.TESTS))
+    parser.add_argument("--workloads", nargs="+", choices=workloads.TESTS, default=workloads.DEFAULTS,
+                        help="default pages transfers matrix")
     parser.add_argument("--adapters", nargs="+", choices=workloads.SWITCHES, help="default all applicable adapters")
+    parser.add_argument("--gpu", help="physical nvidia-smi index or full GPU UUID (default the sole visible GPU)")
     parser.add_argument("--profile", action="store_true", help="also collect a separate pair of Nsight Systems traces")
     parser.add_argument("--check", action="store_true", help="type-check both sets of sources without a GPU")
     args = parser.parse_args()
-    adapters = args.adapters or (["Mosaic"] if args.workloads == ["matrix"] else list(workloads.SWITCHES))
+    defaults = ["Mosaic"] if set(args.workloads) <= workloads.MOSAIC_ONLY else list(workloads.SWITCHES)
+    adapters = args.adapters or defaults
     selection = dict(workloads=args.workloads, adapters=adapters, profile=False)
-    workloads.protocol(**selection)
-    device = None if args.check else machine(args.profile)
+    workloads.protocol(**dict(selection, profile=args.profile))
+    device = None if args.check else machine(args.profile, args.gpu)
     TARGET.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ryft-kernels-") as temporary:
         directory = Path(temporary)

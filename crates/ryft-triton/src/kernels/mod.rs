@@ -166,9 +166,9 @@ pub enum Target {
 
 impl Target {
     /// Checks the source and compiler-qualified architecture set.
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::Cuda { major, minor } if matches!((*major, *minor), (8, 0) | (12, 1)) => Ok(()),
+            Self::Cuda { major, minor } if matches!((*major, *minor), (8, 0) | (10, 0) | (12, 1)) => Ok(()),
             Self::Rocm { architecture } if matches!(architecture.as_str(), "gfx908" | "gfx90a" | "gfx942") => Ok(()),
             Self::Rocm { architecture } => {
                 Err(Error::Invalid { message: format!("unqualified ROCm architecture `{architecture}`") })
@@ -414,10 +414,13 @@ mod tests {
         }
         assert!(matches!(Target::Rocm { architecture: "gfx942:xnack+".into() }.validate(),
             Err(Error::Invalid { message }) if message == "unqualified ROCm architecture `gfx942:xnack+`"));
-        assert!(Target::Cuda { major: 8, minor: 0 }.validate().is_ok());
-        assert!(Target::Cuda { major: 12, minor: 1 }.validate().is_ok());
-        assert!(matches!(Target::Cuda { major: 9, minor: 0 }.validate(), Err(Error::Invalid { message })
-            if message == "unqualified CUDA compute capability `9.0`"));
+        for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
+            Target::Cuda { major, minor }.validate().unwrap();
+        }
+        for (major, minor) in [(9, 0), (10, 1)] {
+            assert!(matches!(Target::Cuda { major, minor }.validate(), Err(Error::Invalid { message })
+                if message == format!("unqualified CUDA compute capability `{major}.{minor}`")));
+        }
     }
 
     #[test]

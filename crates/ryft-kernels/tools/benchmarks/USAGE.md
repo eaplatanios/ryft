@@ -16,9 +16,20 @@ python3 "$tools/test_analyze.py"
 python3 "$tools/run.py" --baseline HEAD --check
 ```
 
-For measurements, use an idle Linux host with CUDA 13 and a compatible PJRT plugin. The runner expects
-`nvidia-smi` to report exactly one NVIDIA GPU. Choose a GPU that supports the workloads and adapters you
-select. We've run these benchmarks on an NVIDIA DGX Spark.
+For measurements, choose an idle physical GPU on Linux with CUDA 13 and a compatible PJRT plugin. The runner
+defaults to the sole visible GPU. If CUDA can see several devices, use `--gpu` with a physical index or full
+`GPU-…` UUID from `nvidia-smi -L`. For example, to profile matrix products on physical GPU 4, run
+
+```sh
+nvidia-smi -L
+python3 "$tools/run.py" --gpu 4 --workloads matrix --profile
+```
+
+The runner asks the CUDA driver which devices are visible under the inherited
+[environment settings](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html).
+If CUDA exposes only physical GPU 4 as local device 0, omit `--gpu` or use `--gpu 4`. A hidden GPU or a MIG
+instance cannot be selected. The runner records the physical index and UUID in `run.json` and sets
+`CUDA_VISIBLE_DEVICES` to the full UUID for each benchmark and Nsight Systems process.
 
 For CuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the
 [Tile IR assembler](../../../ryft-cuda/README.md#installation-and-identity). The runner records its version,
@@ -47,8 +58,8 @@ pass `--baseline-dir PATH` with a source export containing the same two director
 
 ## Workloads
 
-The default run includes all three workloads. Use `--adapters Triton CuTile Mosaic` to select adapters for the
-page and transfer tests. Include Mosaic whenever selecting the matrix test. The [workload definitions](workloads.py)
+The default run includes pages, transfers and matrix. Use `--adapters Triton CuTile Mosaic` to select adapters
+for the page and transfer tests. Matrix and tensor memory use Mosaic. The [workload definitions](workloads.py)
 specify the expected cases, order, reference policy, environment and sample counts.
 
 - [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages.
@@ -64,11 +75,25 @@ specify the expected cases, order, reference policy, environment and sample coun
   rotates the first schedule. A finite schedule that exceeds shared memory at 32 tiles must report its required
   bytes and the device limit. Such a case is unsupported and receives no ratio.
 
+On a GPU with tensor memory, opt into the [tensor memory workload](kernels/tensor_memory.rs) separately.
+
+```sh
+python3 "$tools/run.py" --gpu 4 --workloads tensor_memory
+```
+
+It compares a native Mosaic tensor-memory kernel (`tmem`) with ordinary array operations (`xla`) for a
+`[128, 16] × [16, 32]` BF16 product and the sum of two distinct products. Both reloaded executables must
+match an independent integer reference exactly in F32 and preserve both input sets. Four warmups precede
+32 synchronized calls per variant, alternating which variant runs first. This workload reports host timings
+only. Omit `--profile` when requesting it.
+
 ## Reading a Run
 
 Each workload runs in twelve fresh processes, one pair at a time. Each of the orders A/B, B/A and A/A runs
 once with the fixture policies in forward order and once in reverse. For pages and transfers, compare elapsed
-time for the complete trace. For matrix products, compare the median synchronized host call. The printed A/B
+time for the complete trace. For matrix and tensor-memory products, compare the median synchronized host call.
+Each tensor-memory ratio compares builds of the same variant. To compare `tmem` with `xla`, inspect their
+`host_median_ns` values for the same product count and build in `report.json`. The printed A/B
 column is the median of the four paired baseline times divided by their corresponding working times. Values above
 one favor B. The A/A spread is the largest ratio of slower to faster time in the two baseline pairs. It gives
 a sense of variation with identical code. Inspect individual pairs and repeat a run before drawing conclusions

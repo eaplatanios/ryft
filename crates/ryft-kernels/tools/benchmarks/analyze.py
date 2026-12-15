@@ -88,7 +88,7 @@ def compare(key, trials):
     identity = dict(workload=workload, adapter=adapter, tiles=tiles, variant=variant)
     if any(row["status"] == "unsupported" for row in trials):
         return dict(**identity, status="unsupported")
-    metric = "host_median_ns" if workload == "matrix" else "elapsed_ns"
+    metric = "host_median_ns" if workload in workloads.MOSAIC_ONLY else "elapsed_ns"
     values = [row["metrics"][metric] for row in trials]
     ratios, controls = [], []
     for (pair, _), left, right in zip(workloads.PAIRS, values[::2], values[1::2], strict=True):
@@ -124,9 +124,10 @@ def evaluate(output, manifest):
                 raise ValueError(f"inconsistent shared-memory rejection for {key}")
             if row["status"] == "unsupported":
                 continue
-            # All page and transfer policies share the same trace. Each matrix shape has two samples.
+            # Page and transfer policies share one trace. Matrix shapes and product counts have separate inputs.
+            sample = (name, row["metrics"]["products"]) if name == "tensor_memory" else row["tiles"]
             fingerprint = row["samples_sha256"]
-            if samples.setdefault(row["tiles"], fingerprint) != fingerprint:
+            if samples.setdefault(sample, fingerprint) != fingerprint:
                 raise ValueError(f"changed inputs or reference outputs for {key}")
             if name == "matrix":
                 schedule = tuple(row["metrics"][k] for k in ("window", "stages"))
@@ -154,9 +155,9 @@ def show(report):
     if report["profile"]:
         print(f"Validated {len(report['trials'])} profiles. See the report for device timings.")
         return
-    print("workload   adapter   tiles variant                A/B  A/A spread")
+    print("workload      adapter   tiles variant                A/B  A/A spread")
     for row in report["comparisons"]:
-        label = f"{row['workload']:<10} {row['adapter']:<9} {row['tiles'] or '-':>4}  {row['variant']:<19}"
+        label = f"{row['workload']:<13} {row['adapter']:<9} {row['tiles'] or '-':>4}  {row['variant']:<19}"
         if row["status"] == "passed":
             print(f"{label} {row['median_ratio']:6.3f}x {row['control_spread']:8.3f}x")
         else:

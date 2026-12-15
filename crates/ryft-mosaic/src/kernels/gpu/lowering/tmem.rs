@@ -262,7 +262,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 let left = append(body, arith::addi(descriptors[0], offset, lowering.location)?)?;
                 let right = append(body, arith::addi(descriptors[1], offset, lowering.location)?)?;
                 let enabled = lowering.tmem_integer(body, 1, u64::from(accumulate || group != 0))?;
-                if let Some(scales) = scales {
+                // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the
+                // corresponding LLVM intrinsics with explicit CTA count and discard both operand collectors.
+                let mut arguments = vec![destination.address, left, right, descriptor, enabled];
+                let intrinsic = if let Some(scales) = scales {
                     let scale_group = if packed { group } else { group / 4 };
                     let left_scale = lowering.tmem_offset(
                         body,
@@ -271,62 +274,32 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?;
                     let right_scale =
                         lowering.tmem_offset(body, scales[1].address, scale_group * 4 * columns.div_ceil(128))?;
-                    body.append_operation(nvvm::tcgen05_mma_block_scale(
-                        &[destination.address, left, right, descriptor, enabled, left_scale, right_scale],
-                        &[],
-                        &[
-                            (
-                                "blockScale",
-                                lowering
-                                    .context
-                                    .nvvm_tcgen05_mma_block_scale_attribute(if packed {
-                                        nvvm::Tcgen05MmaBlockScale::Block16
-                                    } else {
-                                        nvvm::Tcgen05MmaBlockScale::Block32
-                                    })?
-                                    .as_ref(),
-                            ),
-                            (
-                                "kind",
-                                lowering
-                                    .context
-                                    .nvvm_tcgen05_mma_kind_attribute(if packed {
-                                        nvvm::Tcgen05MmaKind::Mxf4nvf4
-                                    } else {
-                                        nvvm::Tcgen05MmaKind::Mxf8f6f4
-                                    })?
-                                    .as_ref(),
-                            ),
-                            (
-                                "ctaGroup",
-                                lowering.context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?.as_ref(),
-                            ),
-                        ],
-                        false,
-                        lowering.location,
-                    )?)?;
+                    arguments.extend([left_scale, right_scale]);
+                    if packed {
+                        "llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16"
+                    } else {
+                        "llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32"
+                    }
                 } else {
-                    body.append_operation(nvvm::tcgen05_mma(
-                        &[destination.address, left, right, descriptor, enabled],
-                        &[],
-                        &[
-                            (
-                                "kind",
-                                lowering.context.nvvm_tcgen05_mma_kind_attribute(nvvm::Tcgen05MmaKind::F16)?.as_ref(),
-                            ),
-                            (
-                                "ctaGroup",
-                                lowering.context.nvvm_cta_group_kind_attribute(lowering.tmem_group())?.as_ref(),
-                            ),
-                            (
-                                "operandSegmentSizes",
-                                lowering.context.dense_i32_array_attribute(&[1, 1, 1, 1, 1, 0, 0])?.as_ref(),
-                            ),
-                        ],
-                        false,
-                        lowering.location,
-                    )?)?;
-                }
+                    // The F16 instruction kind also handles BF16, selected by the instruction descriptor.
+                    arguments.push(lowering.tmem_integer(body, 32, 0)?);
+                    "llvm.nvvm.tcgen05.mma.shared"
+                };
+                arguments.push(lowering.tmem_integer(body, 32, if collective { 2 } else { 1 })?);
+                let discard = lowering.tmem_integer(body, 32, 0)?;
+                arguments.extend([discard, discard]);
+                body.append_operation(llvm::call_intrinsic(
+                    &arguments,
+                    &[],
+                    None,
+                    lowering.context.string_attribute(intrinsic).as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    lowering.location,
+                )?)?;
             }
             Ok(())
         })?;
@@ -683,7 +656,9 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
         let integer = self.context.signless_integer_type(32);
-        let vector = self.context.vector_type(integer, &[VectorTypeDimension::Fixed(1)], self.location)?;
+        // Every admitted tile has a multiple of 32 columns. Group the loads to amortize the per-thread wait.
+        const WIDTH: usize = 16;
+        let vector = self.context.vector_type(integer, &[VectorTypeDimension::Fixed(WIDTH)], self.location)?;
         let width = self.index(block, source.columns)?;
         let row = if let Some(rank) = self.cluster_rank {
             let rows = self.index(block, 128)?;
@@ -700,7 +675,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let warp_offset = append(block, arith::muli(warp, row_stride, self.location)?)?;
         let base = append(block, llvm::ptrtoint(source.address, integer, self.location)?)?;
         let base = append(block, arith::addi(base, warp_offset, self.location)?)?;
-        for column in 0..source.columns {
+        for column in (0..source.columns).step_by(WIDTH) {
             let column_offset = self.tmem_integer(block, 32, column as u64)?;
             let address = append(block, arith::addi(base, column_offset, self.location)?)?;
             let address = append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(6)?, self.location)?)?;
@@ -724,12 +699,14 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 self.location,
             )?)?;
-            let zero = self.tmem_integer(block, 32, 0)?;
-            let bits = append(block, llvm::extract_element(values, zero, integer.as_ref(), self.location)?)?;
-            let value = append(block, arith::bitcast(bits, self.context.float32_type(), self.location)?)?;
-            let column = self.index(block, column)?;
-            let index = append(block, arith::addi(row_start, column, self.location)?)?;
-            self.store(block, output, index, value)?;
+            for lane in 0..WIDTH {
+                let offset = self.tmem_integer(block, 32, lane as u64)?;
+                let bits = append(block, llvm::extract_element(values, offset, integer.as_ref(), self.location)?)?;
+                let value = append(block, arith::bitcast(bits, self.context.float32_type(), self.location)?)?;
+                let column = self.index(block, column + lane)?;
+                let index = append(block, arith::addi(row_start, column, self.location)?)?;
+                self.store(block, output, index, value)?;
+            }
         }
         if self.cluster_rank.is_some() { self.cluster_gather_rows(block, output, 128) } else { self.barrier(block) }
     }
@@ -1048,7 +1025,11 @@ mod tests {
             let mut operations = Vec::new();
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 let name = operation.name().as_str().unwrap().to_owned();
-                if name.starts_with("nvvm.tcgen05") || name == "nvvm.mbarrier.try_wait.parity" {
+                if name == "llvm.call_intrinsic" {
+                    assert_eq!(operation.attribute("intrin").unwrap().unwrap().to_string(), "\"llvm.nvvm.tcgen05.mma.shared\"");
+                    assert_eq!(operation.result_count(), 0);
+                    operations.push(name);
+                } else if name.starts_with("nvvm.tcgen05") || name == "nvvm.mbarrier.try_wait.parity" {
                     operations.push(name);
                 }
                 WalkResult::Advance
@@ -1058,18 +1039,18 @@ mod tests {
                 &[
                     "nvvm.tcgen05.alloc",
                     "nvvm.tcgen05.fence",
-                    "nvvm.tcgen05.mma",
+                    "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
                     "nvvm.mbarrier.try_wait.parity"
                 ]
             );
-            assert_eq!(operations.iter().filter(|name| name.as_str() == "nvvm.tcgen05.ld").count(), 32);
-            assert_eq!(operations.iter().filter(|name| name.as_str() == "nvvm.tcgen05.wait").count(), 32);
+            assert_eq!(operations.iter().filter(|name| name.as_str() == "nvvm.tcgen05.ld").count(), 2);
+            assert_eq!(operations.iter().filter(|name| name.as_str() == "nvvm.tcgen05.wait").count(), 2);
             assert_eq!(
                 &operations[operations.len() - 2..],
                 &["nvvm.tcgen05.dealloc", "nvvm.tcgen05.relinquish_alloc_permit"]
             );
-            assert!(!module::serialize(&module).unwrap().is_empty());
+            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
         }
     }
 
@@ -1108,7 +1089,7 @@ mod tests {
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 let name = operation.name().as_str().unwrap().to_owned();
                 match name.as_str() {
-                    "nvvm.tcgen05.mma" => {
+                    "llvm.call_intrinsic" => {
                         // Operand four selects whether this issue adds the prior accumulator contents.
                         let enabled = operation
                             .operand_value(4)
@@ -1142,10 +1123,10 @@ mod tests {
                 operations,
                 [
                     "nvvm.tcgen05.alloc",
-                    "nvvm.tcgen05.mma",
+                    "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
                     "nvvm.mbarrier.try_wait.parity",
-                    "nvvm.tcgen05.mma",
+                    "llvm.call_intrinsic",
                     "nvvm.tcgen05.commit",
                     "nvvm.mbarrier.try_wait.parity",
                     "nvvm.tcgen05.ld",
@@ -1155,8 +1136,8 @@ mod tests {
             );
             let destination = products[0].0;
             assert_eq!(products, [(destination, false), (destination, true)]);
-            assert_eq!(loads, 32);
-            assert!(!module::serialize(&module).unwrap().is_empty());
+            assert_eq!(loads, 2);
+            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
         }
     }
 
@@ -1462,11 +1443,20 @@ mod tests {
                 if matches!(name.as_str(), "arith.mulf" | "arith.addf") {
                     post_operations.push(name.clone());
                 }
-                if matches!(name.as_str(), "nvvm.tcgen05.cp" | "nvvm.tcgen05.mma.block_scale" | "nvvm.tcgen05.commit") {
+                if name == "llvm.call_intrinsic" {
+                    let intrinsic = if packed {
+                        "llvm.nvvm.tcgen05.mma.shared.mxf4nvf4.block_scale.block16"
+                    } else {
+                        "llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32"
+                    };
+                    assert_eq!(operation.attribute("intrin").unwrap().unwrap().to_string(), format!("\"{intrinsic}\""));
+                    operations.push(name);
+                } else if matches!(name.as_str(), "nvvm.tcgen05.cp" | "nvvm.tcgen05.commit") {
                     operations.push(name);
                 }
                 WalkResult::Advance
             });
+            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
             assert_eq!(post_operations, if post_scale { vec!["arith.mulf", "arith.addf"] } else { vec![] });
             assert_eq!(
                 operations,
@@ -1478,8 +1468,8 @@ mod tests {
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.mma.block_scale",
-                        "nvvm.tcgen05.mma.block_scale",
+                        "llvm.call_intrinsic",
+                        "llvm.call_intrinsic",
                         "nvvm.tcgen05.commit",
                     ]
                 } else if packed {
@@ -1492,8 +1482,8 @@ mod tests {
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.mma.block_scale",
-                        "nvvm.tcgen05.mma.block_scale",
+                        "llvm.call_intrinsic",
+                        "llvm.call_intrinsic",
                         "nvvm.tcgen05.commit",
                     ]
                 } else if rows == 128 {
@@ -1502,7 +1492,7 @@ mod tests {
                         "nvvm.tcgen05.commit",
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.mma.block_scale",
+                        "llvm.call_intrinsic",
                         "nvvm.tcgen05.commit",
                     ]
                 } else {
@@ -1512,7 +1502,7 @@ mod tests {
                         "nvvm.tcgen05.commit",
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.mma.block_scale",
+                        "llvm.call_intrinsic",
                         "nvvm.tcgen05.commit",
                     ]
                 }

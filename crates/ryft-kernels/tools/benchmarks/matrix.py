@@ -1,4 +1,4 @@
-"""Decode complete matrix scaling records and match the rotating schedule to CUDA launches."""
+"""Decode matrix products and match the rotating scaling schedule to CUDA launches."""
 
 import json
 
@@ -25,6 +25,14 @@ def schedules(tiles):
     result.update(loop_direct=[1, 0, 0], loop_unit=[1, 1, 0], loop_single=[2, 1, 0], loop_drained=[4, 2, 0],
                   loop=[4, 2, 2], loop_pair_drained=[2, 2, 0], loop_pair=[2, 2, 2], loop_three=[4, 3, 3])
     return result
+
+
+def host_samples(row):
+    """Summarize exactly the synchronized calls recorded by the common resident product loop."""
+    times = row.pop("host_ns", None)
+    if not isinstance(times, list) or len(times) != SAMPLES or any(type(t) is not int or t <= 0 for t in times):
+        raise ValueError("invalid host samples")
+    row.update(host_median_ns=median(times), host_p95_ns=sorted(times)[(95 * SAMPLES - 1) // 100])
 
 
 def trials(text, reverse):
@@ -55,11 +63,7 @@ def trials(text, reverse):
             else:
                 if row["poll_ns"] is not None or min(row["compile_ns"], row["reload_ns"]) <= 0:
                     raise ValueError("unexpected matrix polling or compilation time")
-                times = row.pop("host_ns")
-                if (not isinstance(times, list) or len(times) != SAMPLES
-                        or any(type(t) is not int or t <= 0 for t in times)):
-                    raise ValueError("invalid host samples")
-                row.update(host_median_ns=median(times), host_p95_ns=sorted(times)[(95 * SAMPLES - 1) // 100])
+                host_samples(row)
                 rows.append(row)
         names = list(reversed(expected)) if reverse else list(expected)
         if (rejected != [n for n in names if n in rejected]
@@ -69,6 +73,32 @@ def trials(text, reverse):
     if len(groups) != len(TILES):
         raise ValueError("incomplete matrix shapes")
     return groups, limits
+
+
+def tensor_memory_trials(text, case, reverse):
+    """Check both implementations of each product against the same pair of reference samples."""
+    rows = [json.loads(line.removeprefix("tensor_memory ")) for line in text.splitlines()
+            if line.startswith("tensor_memory ")]
+    variants = case["variants"][::-1] if reverse else case["variants"]
+    expected = [(count, variant) for count in case["products"] for variant in variants]
+    dimensions = ("rows", "contraction", "columns")
+    counts = (*dimensions, "products", "artifact_bytes", "compile_ns", "reload_ns", "temporary_bytes")
+    fields = {*counts, "variant", "reverse", "samples_sha256", "host_ns"}
+    samples = {}
+    for row, (count, variant) in zip(rows, expected, strict=True):
+        if not isinstance(row, dict) or row.keys() != fields or not isinstance(row["samples_sha256"], str):
+            raise ValueError("invalid tensor memory record")
+        if any(type(row[key]) is not int or row[key] < (0 if key == "temporary_bytes" else 1) for key in counts):
+            raise ValueError("invalid tensor memory size or duration")
+        if (row["reverse"] is not reverse or (row["products"], row["variant"]) != (count, variant)
+                or any(row[key] != case[key] for key in dimensions)):
+            raise ValueError("unexpected tensor memory shape or order")
+        if samples.setdefault(count, row["samples_sha256"]) != row["samples_sha256"]:
+            raise ValueError("tensor memory and XLA used different samples")
+        host_samples(row)
+    if len(set(samples.values())) != len(samples):
+        raise ValueError("single and accumulated products used identical samples")
+    return rows
 
 
 def attach(db, groups):

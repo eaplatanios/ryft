@@ -72,7 +72,7 @@ impl KernelTarget for Target {
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         let capability = match self {
             Target::Cuda { major, minor } => {
-                if !matches!((*major, *minor), (8, 0) | (12, 1))
+                if self.validate().is_err()
                     || !facts.platform_name().eq_ignore_ascii_case("cuda")
                     || !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040")
                     || facts.pjrt_version() != ryft_pjrt::VERSION
@@ -94,7 +94,7 @@ impl KernelTarget for Target {
                 // The concrete HIP launcher checks those ELF feature requirements against actual device properties.
                 let version =
                     facts.platform_version().strip_prefix("rocm ").and_then(|value| value.parse::<u32>().ok());
-                if !matches!(architecture.as_str(), "gfx908" | "gfx90a" | "gfx942")
+                if self.validate().is_err()
                     || !facts.platform_name().eq_ignore_ascii_case("rocm")
                     || version.is_none_or(|version| !(71_700_000..71_800_000).contains(&version))
                     || facts.pjrt_version() != ryft_pjrt::VERSION
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn test_target_admit_execution() {
-        let facts = |platform_version: &str, has_ffi_extension: bool| {
+        let facts = |platform_version: &str, capability: &str, has_ffi_extension: bool| {
             KernelExecutionFacts::new(
                 "CUDA",
                 platform_version,
@@ -554,21 +554,27 @@ mod tests {
                 has_ffi_extension,
                 BTreeMap::new(),
                 vec![KernelDeviceFacts::new(
-                    "GB10",
-                    BTreeMap::from([("compute_capability".into(), ryft_pjrt::Value::String("12.1".into()))]),
+                    "NVIDIA GPU",
+                    BTreeMap::from([("compute_capability".into(), ryft_pjrt::Value::String(capability.into()))]),
                 )],
             )
         };
-        let target = Target::Cuda { major: 12, minor: 1 };
-        for version in ["cuda 12090", "cuda 13040"] {
-            target.admit_execution(&facts(version, true)).unwrap();
+        for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
+            let target = Target::Cuda { major, minor };
+            for version in ["cuda 12090", "cuda 13040"] {
+                target.admit_execution(&facts(version, &format!("{major}.{minor}"), true)).unwrap();
+            }
         }
-        let result = Target::Cuda { major: 8, minor: 0 }.admit_execution(&facts("cuda 13040", true));
+        let target = Target::Cuda { major: 10, minor: 0 };
+        let result = target.admit_execution(&facts("cuda 13040", "10.1", true));
         assert!(matches!(result, Err(KernelCallError::Invalid { message })
-            if message == "triton requires exact device compute capability `8.0`"));
-        for (version, ffi) in [("cuda 13040", false), ("cuda 13020", true), ("cuda 12080", true)] {
+            if message == "triton requires exact device compute capability `10.0`"));
+        for (minor, version, ffi) in
+            [(1, "cuda 13040", true), (0, "cuda 13040", false), (0, "cuda 13020", true), (0, "cuda 12080", true)]
+        {
+            let target = Target::Cuda { major: 10, minor };
             assert!(matches!(
-                target.admit_execution(&facts(version, ffi)),
+                target.admit_execution(&facts(version, &format!("10.{minor}"), ffi)),
                 Err(KernelCallError::Invalid { message })
                     if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 \
                                    PJRT FFI platform",
