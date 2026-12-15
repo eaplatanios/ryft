@@ -1,0 +1,17 @@
+# The runner merges these entries into its private copy of the ryft-kernels manifest.
+[[test]]
+name = "kernel_benchmarks"
+path = "tools/benchmarks/main.rs"
+
+[features]
+benchmark-cuda = ["ryft-cuda/cuda-13", "ryft-pjrt/cuda-13"]
+
+[dev-dependencies]
+hex.workspace = true
+ryft.workspace = true
+ryft-cuda = { workspace = true, features = ["cutile", "xla"] }
+ryft-mosaic = { workspace = true, features = ["xla"] }
+ryft-pjrt.workspace = true
+ryft-triton = { workspace = true, features = ["xla"] }
+ryft-xla.workspace = true
+sha2.workspace = true

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -36,8 +37,17 @@ def digest(path):
 
 def prepare(workspace, baseline):
     """Share the working dependencies while keeping both CUDA packages and the lockfile private."""
-    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
+    for name in ("Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
         shutil.copy2(ROOT / name, workspace)
+
+    # Cargo loads every listed member, even for a package-specific build. Resolve the member glob
+    # against the Ryft packages in this snapshot so an absent experimental crate cannot block it.
+    root = (ROOT / "Cargo.toml").read_text()
+    root, count = re.subn(r"(?ms)^members\s*=\s*\[.*?\]", 'members = ["crates/ryft*"]', root)
+    if count != 1:
+        raise ValueError("unexpected workspace membership declaration")
+    (workspace / "Cargo.toml").write_text(root)
+
     # Compare launchers with one compiler. Both copies validate the manifest against its source digest.
     archive = subprocess.check_output(
         ["git", "archive", baseline, "crates/ryft-cuda/src", ":(exclude)crates/ryft-cuda/src/kernels"],
@@ -51,8 +61,8 @@ def prepare(workspace, baseline):
     shutil.copy2(HERE.parents[1] / "Cargo.toml", current)
     shutil.copytree(current / "src/kernels", earlier / "src/kernels")
     shutil.copy2(current / "Cargo.toml", earlier)
-    for crate in (ROOT / "crates").iterdir():
-        if crate.name != current.name and (crate / "Cargo.toml").is_file():
+    for crate in (ROOT / "crates").glob("ryft*"):
+        if crate.name not in (current.name, earlier.name) and (crate / "Cargo.toml").is_file():
             (crates / crate.name).symlink_to(crate, target_is_directory=True)
 
     # Cargo checks timestamps in the shared build directory. An older baseline or working tree can
@@ -65,25 +75,37 @@ def prepare(workspace, baseline):
                for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
     manifest = earlier / "Cargo.toml"
     manifest.write_text(manifest.read_text().replace('name = "ryft-cuda"', 'name = "ryft-cuda-before"', 1))
-    manifest = current / "Cargo.toml"
-    dependency = 'ryft-cuda-before = { path = "../ryft-cuda-before", features = ["cutile"] }'
-    text = manifest.read_text().replace("[dev-dependencies]", f"[dev-dependencies]\n{dependency}", 1)
-    manifest.write_text(text.replace("[features]", "[features]\nbenchmark-crossover = []", 1))
-    example = current / "examples" / "launches"
+
+    # Hash the same manifest and sources that the two builds will use, even if the checkout changes.
+    example = current / "tools/benchmarks"
     example.mkdir(parents=True)
-    for source in HERE.glob("*.rs"):
-        shutil.copy(source, example)
-    return sources
+    tools = {}
+    for source in HERE.iterdir():
+        if source.suffix in (".rs", ".py", ".patch", ".toml"):
+            shutil.copy(source, example)
+            tools[source.name] = digest(example / source.name)
+
+    # Only the working copy hosts the example. The baseline must never depend on itself.
+    manifest = current / "Cargo.toml"
+    text = manifest.read_text()
+    target, sections = (example / "benchmark.toml").read_text().split("[features]")
+    features, dependencies = sections.split("[dev-dependencies]")
+    for header, body in (("[features]", features), ("[dev-dependencies]", dependencies)):
+        if text.count(header) != 1:
+            raise ValueError(f"missing or repeated {header} in {manifest}")
+        text = text.replace(header, header + body.rstrip())
+    manifest.write_text(text + "\n" + target)
+    return sources, tools
 
 
 def build(workspace, crossover, check):
     """Build and retain the ordinary executable before patching either temporary graph wrapper."""
     features = "cutile"
     if crossover:
+        patch = (workspace / "crates/ryft-cuda/tools/benchmarks/graphs.patch").read_bytes()
         for name in ("ryft-cuda-before", "ryft-cuda"):
             graph = workspace / "crates" / name / "src/graphs.rs"
-            subprocess.run(["patch", "-f", "-F", "0", graph], input=(HERE / "graphs.patch").read_bytes(),
-                           cwd=workspace, check=True, timeout=600)
+            subprocess.run(["patch", "-f", "-F", "0", graph], input=patch, cwd=workspace, check=True, timeout=600)
         features += ",benchmark-crossover"
 
     options = ["-p", "ryft-cuda", "--features", features, "--example", "launches", "--target-dir", TARGET / "build"]
@@ -100,13 +122,12 @@ def build(workspace, crossover, check):
     shutil.copy2(executable, workspace / ("crossover" if crossover else "launches"))
 
 
-def measure(workspace, workloads, runs, sources):
+def measure(workspace, workloads, runs, sources, tools):
     """Run the builds serially in fresh processes and preserve the logs even when a check fails."""
     output = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=TARGET))
     print(f"Saving results in {output}", flush=True)
-    metadata = dict(runs=runs, workloads=workloads, sources=sources,
+    metadata = dict(runs=runs, workloads=workloads, sources=sources, tools=tools,
                     binaries={name: digest(workspace / name) for name in set(workloads.values())},
-                    tools={p.name: digest(p) for p in HERE.iterdir() if p.suffix in (".rs", ".py", ".patch")},
                     compiler=command("rustc", "-Vv"), cargo=command("cargo", "--version"),
                     cpu_affinity=sorted(os.sched_getaffinity(0)), visible_devices=os.getenv("CUDA_VISIBLE_DEVICES"))
     # Automatic discovery also searches Python environments and CUDA installations before PATH.
@@ -144,7 +165,7 @@ def main():
     workloads = {workload: "launches" for workload in ("sync", "fixed", "rotating")}
     with tempfile.TemporaryDirectory(prefix="ryft-cuda-") as temporary:
         workspace = Path(temporary)
-        sources = prepare(workspace, baseline)
+        sources, tools = prepare(workspace, baseline)
         sources.update(baseline=baseline, head=revision("HEAD"), input_lockfile=digest(workspace / "Cargo.lock"))
         build(workspace, False, options.check)
         if options.crossover:
@@ -154,7 +175,7 @@ def main():
             sources["resolved_lockfile"] = digest(workspace / "Cargo.lock")
             if options.cpu is not None:
                 os.sched_setaffinity(0, {options.cpu})
-            measure(workspace, workloads, options.runs, sources)
+            measure(workspace, workloads, options.runs, sources, tools)
 
 
 if __name__ == "__main__":

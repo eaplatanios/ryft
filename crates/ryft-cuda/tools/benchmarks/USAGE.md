@@ -18,10 +18,16 @@ python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD
 A uses the launcher from the specified Git revision and B uses the working launcher, including unstaged edits.
 With a clean checkout, use a previous revision such as `HEAD^` to measure a change. Both builds use the working
 `Cargo.toml`, `src/kernels` and workspace dependencies because restoring the same cuTile manifest requires matching
-lowering fingerprints. Choose a trusted revision compatible with the current compiler and launch API. The runner
-builds one release example linking both launchers with `cutile` in a temporary workspace. It records the CUDA
-sources' hashes and the lockfile hashes. Other workspace crates are linked to the checkout. Keep them clean and
-unchanged during the comparison or archive their local edits separately to reproduce a run.
+lowering fingerprints. Choose a trusted revision compatible with the current compiler and launch API.
+
+The runner creates a temporary workspace containing both CUDA packages and links the other Ryft packages to
+the checkout. The runner and offline analyzer work without `crates/experimental`, even when the root manifest
+still lists it. Keep the linked packages unchanged during the comparison and archive their local edits separately
+to reproduce a run.
+
+The runner merges [benchmark.toml](benchmark.toml) into the temporary working launcher's manifest. This registers
+the [launches example](main.rs), the baseline development dependency and the optional crossover feature. One
+release executable links both launchers with `cutile` enabled. The checkout's manifests and lockfile stay unchanged.
 
 Each workload runs serially in four fresh processes. Use `--runs 8` for more samples and `--cpu 18` to pin measurement
 to CPU 18 if available. For a host-only change, add the same-graph crossover experiment with the following command.
@@ -61,8 +67,9 @@ reuse physical storage across captures, so distinct addresses alone cannot estab
 ## Reports
 
 The runner prints the run directory under `target/ryft-cuda-benchmarks/` or the corresponding `CARGO_TARGET_DIR`.
-Keep `run.json` and the numbered CSV files and logs together. They identify the inputs, binaries and device,
-record individual batches and allow validation and analysis on a machine without CUDA. The analyzer checks
+Keep `run.json` and the numbered CSV files and logs together. The manifest records the device and SHA-256 hashes
+of the original CUDA sources, input and resolved lockfiles, benchmark tools (including `benchmark.toml`) and
+binaries. The samples record individual batches for analysis on a machine without CUDA. The analyzer checks
 each row's workload and run index against its file and validates first use, phase order and round order.
 For older archives without these columns, use the analyzer saved with the run. Replace the example directory
 below with the one printed by the runner.
@@ -88,7 +95,9 @@ changes mean B took longer.
 
 ## Checking Changes Without a GPU
 
-The runner installs the Rust modules as a temporary Cargo example. Check both variants and the analysis separately.
+The build check type-checks the ordinary example and then the instrumented crossover variant. The offline tests
+check the analyses and use `cargo metadata` to verify that only the working launcher hosts the benchmark.
+Run these commands from a Git checkout with the repository's Rust toolchain and `patch` installed.
 
 ```sh
 python3 crates/ryft-cuda/tools/benchmarks/run.py --check --crossover

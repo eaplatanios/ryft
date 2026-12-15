@@ -1,0 +1,278 @@
+"""Exercise the request and evidence checks without a CUDA driver or a Rust build."""
+
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+from contextlib import closing
+from pathlib import Path
+
+import analyze
+import run
+import workloads
+
+DIGEST = "a" * 64
+SUCCESS = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured"
+
+
+def request(name="pages", profile=False):
+    """Model a single-adapter run with both source trees and a shared set of inputs."""
+    adapters = ["Mosaic"] if name == "matrix" else ["CuTile"]
+    selection = dict(workloads=[name], adapters=adapters, profile=profile)
+    builds = dict(A=DIGEST, B="b" * 64)
+    inputs = dict(shared=DIGEST, fixtures=DIGEST, attention=DIGEST, lock=DIGEST, resolved_lock=DIGEST,
+                  sources=builds, baseline="before")
+    device = dict(uuid="GPU-1", name="test", capability="12.1", driver="1", compiler="rustc", cargo="cargo",
+                  features=analyze.FEATURES)
+    return dict(schema=2, selection=selection, plan=workloads.protocol(**selection), files={}, inputs=inputs,
+                device=device, binaries=builds, tools=analyze.tool_digests())
+
+
+def log(job):
+    """Build complete successful logs with known A/B and A/A ratios and a finite matrix rejection."""
+    name = job["workload"]
+    reverse = job["order"] == "reverse"
+    adapter = "Mosaic" if name == "matrix" else "CuTile"
+    lines = [f"test {job['test']} ... adapter {adapter}, CUDA 13, compute capability 12.1"]
+    if name == "matrix":
+        for tiles in workloads.matrix.TILES:
+            if tiles == 32:
+                lines.append("matrix_limit " + json.dumps(dict(tiles=32, batches=1024, variant="direct",
+                                                              window=32, stages=0, requested_depth=0,
+                                                              required=50000, maximum=49152, reverse=reverse)))
+            for variant in list(workloads.matrix.schedules(tiles))[::(-1 if reverse else 1)]:
+                if tiles == 32 and variant == "direct":
+                    continue
+                row = dict.fromkeys(workloads.matrix.COUNTS, 1)
+                row["window"], row["stages"], row["requested_depth"] = workloads.matrix.schedules(tiles)[variant]
+                row.update(tiles=tiles, batches=1024, variant=variant, reverse=reverse, poll_ns=None,
+                           host_ns=list(range(1, 33)), samples_sha256=DIGEST)
+                lines.append("matrix_scale " + json.dumps(row))
+    else:
+        modes = list(workloads.pages.UPLOADS if name == "pages" else workloads.pages.PAGE_MODES)
+        for mode in modes[::-1] if reverse else modes:
+            row = {field: [2] * 39 for field in workloads.pages.TIMINGS}
+            scratch = [8] if mode in ("Direct", "Batched") else [8, 8, 8]
+            row["step_ns"] = [10] * 39
+            row.update(backend=adapter, mode=mode, reverse=reverse, masks=workloads.MASKS, samples_sha256=DIGEST,
+                       scratch_bytes=scratch, startup_ns=500, elapsed_ns=1000 if job["build"] == "A" else 500,
+                       validation_pending_uploads=0, validation_pending_calls=1)
+            lines.append("pages " + json.dumps(row))
+    return "\n".join([*lines, SUCCESS])
+
+
+def trace(db):
+    """Each tick has one ordinary fusion, two copies and the explicit launches of the selected policy."""
+    db.executescript("""
+        CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start, end, correlationId, nameId, returnValue);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+            start, end, deviceId, streamId, correlationId, graphNodeId, shortName, gridX, gridY, gridZ,
+            blockX, blockY, blockZ
+        );
+        CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY(
+            start, end, deviceId, streamId, correlationId, graphNodeId, copyKind, bytes
+        );
+        CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET(start, end, deviceId, streamId, correlationId, graphNodeId, bytes);
+        CREATE TABLE StringIds(id, value);
+        INSERT INTO StringIds VALUES (1, 'fusion'), (2, 'ryft_cutile_kernel'), (3, 'ryft_kernel'), (4, 'cuGraphLaunch');
+    """)
+    sizes_by_mode = [[4096, 4096, 16, 16, 16384, 32, 16], [24656], [24592]]
+    for i, sizes in enumerate(sizes_by_mode):
+        paged = i == 2
+        base = i * 5000
+        transfers = [(base, 2, 1308), (base + 4000, 2, 1308)]
+        for tick, mask in enumerate(workloads.MASKS):
+            start = base + 100 + 100 * tick
+            transfers.extend((start + index, 1, size) for index, size in enumerate(sizes))
+            if tick in (12, 25):
+                transfers.append((start + 20, 1, 64))
+            if tick % 13 != 8:
+                transfers.append((start + 40, 2, 16384))
+            transfers.extend((start + offset, 8, 32768 if paged else 131072) for offset in (15, 16))
+            grids = [8, 8] if mask == 3 else [8]
+            for index, grid in enumerate([1] + (grids if paged else [32, 16])):
+                time = start + 10 * (index + 1)
+                db.execute("""
+                    INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 0, 1, 0, NULL, ?, ?, 1, 1, 128, 1, 1)
+                """, (time, time + 5, 2 if index else 1, grid))
+        db.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, 0, 1, 0, NULL, ?, ?)",
+                       [(time, time + 1, kind, size) for time, kind, size in transfers])
+
+
+class BenchmarkTest(unittest.TestCase):
+    """Keep process boundaries, paired orders and reference evidence intact during offline replay."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+
+    def collect(self, name="pages", profile=False):
+        manifest = request(name, profile)
+        for job in manifest["plan"]["jobs"]:
+            path = self.output / (job["id"] + ".log")
+            path.write_text(log(job))
+            manifest["files"][path.name] = analyze.digest(path)
+            if profile:
+                db = path.with_suffix(".sqlite")
+                raw = self.output / "profile"
+                with closing(sqlite3.connect(raw)) as connection:
+                    trace(connection)
+                    connection.commit()
+                with closing(sqlite3.connect(":memory:", uri=True)) as reduced:
+                    workloads.pages.extract(reduced, raw)
+                    db.write_bytes(reduced.serialize())
+                raw.unlink()
+                manifest["files"][db.name] = analyze.digest(db)
+        path = self.output / "run.json"
+        analyze.write(path, manifest)
+        (self.output / "run.sha256").write_text(analyze.digest(path))
+        return manifest
+
+    def test_protocol(self):
+        for names, adapters in [([], ["Mosaic"]), (["matrix"], ["CuTile"]), (["matrix"], ["Triton", "Mosaic"]),
+                                (["pages", "pages"], ["Mosaic"]), (["pages"], ["CuTile", "CuTile"])]:
+            with self.subTest(names=names, adapters=adapters), self.assertRaises(ValueError):
+                workloads.protocol(names, adapters, False)
+
+    def test_validate(self):
+        plan = request()["plan"]
+        job = plan["jobs"][0]
+        case = plan["cases"]["pages"]
+        text = log(job)
+        rows = text.splitlines()
+        for bad in (text.replace("adapter CuTile", "adapter Mosaic"), text.replace("12.1", "12.0"),
+                    text.replace(SUCCESS, "FAILED"), text + "\npanicked at failed reference check",
+                    text.replace("false", "true"), text.replace("[1, 3", "[3, 1"),
+                    text.replace('"elapsed_ns": 1000', '"elapsed_ns": 389'),
+                    text.replace('"wait_ns": [2,', '"wait_ns": [3,'),
+                    "\n".join([*rows[:1], rows[2], rows[1], *rows[3:]]), "\n".join([*rows, *rows[1:4]]),
+                    "\n".join([rows[0], SUCCESS]), text.replace('"step_ns": [10, ', '"step_ns": [', 1)):
+            with self.subTest(text=bad[:80]), self.assertRaises(ValueError):
+                workloads.validate(job, case, "12.1", bad)
+        # A valid one-adapter log must fail a request for two, even when the test exits successfully.
+        extra = dict(case, adapters=["CuTile", "Mosaic"])
+        with self.assertRaisesRegex(ValueError, "CUDA adapter"):
+            workloads.validate(job, extra, "12.1", text)
+
+    def test_validate_matrix(self):
+        manifest = self.collect("matrix")
+        report = analyze.evaluate(self.output, manifest)
+        rows = report["comparisons"]
+        self.assertEqual(len(rows), 81)
+        self.assertEqual([r for r in rows if r["status"] == "unsupported"], [
+            dict(workload="matrix", adapter="Mosaic", tiles=32, variant="direct", status="unsupported")
+        ])
+        self.assertEqual(report["trials"]["0-matrix-0-A"][0]["metrics"]["host_median_ns"], 16.5)
+        job = manifest["plan"]["jobs"][0]
+        text = log(job)
+        finite = [line for line in text.splitlines() if '"loop' not in line and '"window_pair"' not in line]
+        for bad in (text.replace("50000", "49152"), text.replace('"poll_ns": null', '"poll_ns": 1'),
+                    text.replace('"requested_depth": 2', '"requested_depth": 0'),
+                    text.replace('"window": 4', '"window": 2'),
+                    "\n".join(line for line in text.splitlines() if '"tiles": 8' not in line),
+                    "\n".join(finite)):
+            with self.assertRaises(ValueError):
+                workloads.validate(job, manifest["plan"]["cases"]["matrix"], "12.1", bad)
+
+    def test_evaluate(self):
+        manifest = self.collect("transfers")
+        report = analyze.replay(self.output)
+        self.assertEqual(len(report["trials"]), 12)
+        for row in report["comparisons"]:
+            self.assertEqual(row["baseline_over_working"], [2.0] * 4)
+            self.assertEqual(row["baseline_over_baseline"], [1.0] * 2)
+        self.assertEqual(len(report["comparisons"]), 3)
+        manifest["plan"]["jobs"].reverse()
+        with self.assertRaisesRegex(ValueError, "trial order"):
+            analyze.evaluate(self.output, manifest)
+
+    def test_evaluate_inputs(self):
+        manifest = self.collect()
+        path = self.output / "0-pages-1-B.log"
+        path.write_text(path.read_text().replace(DIGEST, "c" * 64))
+        with self.assertRaisesRegex(ValueError, "changed .*log"):
+            analyze.replay(self.output)
+        manifest["files"][path.name] = analyze.digest(path)
+        with self.assertRaisesRegex(ValueError, "changed inputs"):
+            analyze.evaluate(self.output, manifest)
+
+    def test_evaluate_profile(self):
+        self.collect(profile=True)
+        report = analyze.replay(self.output)
+        self.assertEqual(report["comparisons"], [])
+        row = report["trials"]["0-pages-0-A"][0]["metrics"]
+        self.assertEqual(row["launches"], 39 * 3)
+        self.assertGreater(row["kernel_ns"], 0)
+        (self.output / "0-pages-0-A.sqlite").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "changed .*sqlite"):
+            analyze.replay(self.output)
+
+    def test_matrix_launch_rotation(self):
+        # Two distinct schedules trade places on alternate rounds. Validation and warmups take longer.
+        rows = [dict(batches=1024, shared_bytes=n) for n in (256, 512)]
+        trace = self.output / "matrix.sqlite"
+        with closing(sqlite3.connect(trace)) as db:
+            db.executescript("""
+                CREATE TABLE StringIds(id, value);
+                INSERT INTO StringIds VALUES (1, 'ryft_kernel_mosaic_gpu_kernel');
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start, end, deviceId, gridX, gridY, gridZ, shortName,
+                    graphNodeId, registersPerThread, staticSharedMemory, dynamicSharedMemory);
+            """)
+            for invocation, first in enumerate([0, *range(36), 0, 0]):
+                for offset in range(2):
+                    index = (first + offset) % 2
+                    start = (2 * invocation + offset) * 100
+                    duration = 90 if invocation < 5 or invocation >= 37 else 20 + 10 * index
+                    db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 0, 1024, 1, 1, 1, 0, 32, 0, ?)",
+                               (start, start + duration, rows[index]["shared_bytes"]))
+            db.commit()
+        with closing(sqlite3.connect(":memory:", uri=True)) as db:
+            workloads.matrix.extract(db, trace)
+            workloads.matrix.attach(db, [rows])
+            self.assertEqual([row["device_median_ns"] for row in rows], [20, 30])
+            db.execute("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET dynamicSharedMemory = 0 WHERE start = 0")
+            with self.assertRaisesRegex(ValueError, "inconsistent matrix launch resources"):
+                workloads.matrix.attach(db, [rows])
+
+    def test_replay(self):
+        manifest = self.collect()
+        (self.output / "other.log").touch()
+        with self.assertRaisesRegex(ValueError, "unexpected result files"):
+            analyze.replay(self.output)
+        manifest["inputs"]["fixtures"] = "0" * 64
+        analyze.write(self.output / "run.json", manifest)
+        with self.assertRaisesRegex(ValueError, "changed run manifest"):
+            analyze.replay(self.output)
+
+    def test_replay_previous_tools(self):
+        manifest = self.collect()
+        report = analyze.replay(self.output)
+        manifest["tools"]["run.py"] = DIGEST
+        path = self.output / "run.json"
+        analyze.write(path, manifest)
+        (self.output / "run.sha256").write_text(analyze.digest(path))
+        analyze.write(self.output / "report.json", report)
+        self.assertEqual(analyze.replay(self.output), report)
+        report["comparisons"][0]["median_ratio"] = 5
+        analyze.write(self.output / "report.json", report)
+        with self.assertRaisesRegex(ValueError, "reconstructed report differs"):
+            analyze.replay(self.output)
+
+    def test_invoke(self):
+        manifest = request()
+        job = manifest["plan"]["jobs"][0]
+        (self.output / "workspace").mkdir()
+        executable = self.output / "test-A"
+        executable.write_text(f"#!/bin/sh\necho '{SUCCESS}'\nexit 1\n")
+        executable.chmod(0o700)
+        with self.assertRaises(subprocess.CalledProcessError):
+            run.invoke(self.output, self.output, job, manifest["device"], False)
+        self.assertEqual((self.output / "0-pages-0-A.partial").read_text(), SUCCESS + "\n")
+        self.assertFalse((self.output / "0-pages-0-A.log").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

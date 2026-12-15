@@ -27,6 +27,7 @@ dyn-eq.workspace = true
 dyn-hash.workspace = true
 flate2.workspace = true
 half.workspace = true
+hex.workspace = true
 num-complex.workspace = true
 lru.workspace = true
 paste.workspace = true

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Compare the kernel and macro sources of a Git revision with the working sources on one CUDA 13 GPU."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import tomllib
+
+from contextlib import closing
+from pathlib import Path
+
+import analyze
+import workloads
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "ryft-kernels-benchmarks"
+SOURCES = ("crates/ryft-kernels/src", "crates/ryft-macros/src")
+IGNORE = shutil.ignore_patterns("target", "bazel-*", "__pycache__", ".DS_Store", "*.pyc", ".git")
+
+
+def command(*args, cwd=ROOT):
+    """Read a short command's output without invoking a shell."""
+    return subprocess.check_output(args, cwd=cwd, text=True, timeout=600).strip()
+
+
+def revision(name):
+    """Resolve a Git reference once, before collecting any build inputs."""
+    return command("git", "rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
+
+
+def snapshot(directory, baseline, exported):
+    """Freeze a shared workspace and two sets of sources without changing the checkout or its index."""
+    workspace = directory / "workspace"
+    workspace.mkdir()
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
+        shutil.copy(ROOT / name, workspace)
+    # Keep the Ryft packages even when other workspace members are unavailable in a source export.
+    root = workspace / "Cargo.toml"
+    text = root.read_text()
+    members = [path for path in tomllib.loads(text)["workspace"]["members"] if path.startswith("crates/ryft")]
+    text = re.sub(r"(?ms)^members\s*=\s*\[.*?\]", "members = " + json.dumps(members), text, count=1)
+    if tomllib.loads(text)["workspace"]["members"] != members:
+        raise ValueError("unexpected workspace membership declaration")
+    root.write_text(text)
+    for member in members:
+        shutil.copytree(ROOT / member, workspace / member, ignore=IGNORE, copy_function=shutil.copy)
+
+    # Register an integration target only here. It can use every accelerator without changing
+    # feature resolution, package contents or development dependencies in the user's checkout.
+    package = workspace / "crates/ryft-kernels"
+    manifest = package / "Cargo.toml"
+    text = manifest.read_text()
+    fixtures = package / "tools/benchmarks"
+    target, sections = (fixtures / "benchmark.toml").read_text().split("[features]")
+    features, dependencies = sections.split("[dev-dependencies]")
+    for header, body in (("[features]", features), ("[dev-dependencies]", dependencies)):
+        if text.count(header) != 1:
+            raise ValueError(f"missing {header} in {manifest}")
+        text = text.replace(header, header + body.rstrip())
+    manifest.write_text(text + "\n" + target)
+    tomllib.loads(manifest.read_text())
+    for path in SOURCES:
+        source = workspace / path
+        (directory / "B" / path).parent.mkdir(parents=True)
+        source.rename(directory / "B" / path)
+    earlier = directory / "A"
+    earlier.mkdir()
+    if exported:
+        for path in SOURCES:
+            shutil.copytree(exported / path, earlier / path, ignore=IGNORE)
+        reference = f"export:{exported.resolve().name}"
+    else:
+        reference = revision(baseline)
+        archive = subprocess.check_output(["git", "archive", reference, *SOURCES], cwd=ROOT, timeout=600)
+        subprocess.run(["tar", "-xf", "-"], cwd=earlier, input=archive, check=True, timeout=600)
+    return dict(baseline=reference, head=revision("HEAD") if (ROOT / ".git").exists() else None,
+                shared=analyze.tree_digest(workspace), lock=analyze.digest(workspace / "Cargo.lock"),
+                fixtures=analyze.tree_digest(fixtures),
+                attention=analyze.digest(workspace / "crates/ryft/examples/paged_decode/kernels.rs"),
+                sources={label: analyze.tree_digest(directory / label) for label in "AB"})
+
+
+def build(directory, label, check):
+    """Build in the same workspace with the same lockfile. Save A before Cargo can replace its binary."""
+    workspace = directory / "workspace"
+    for path in SOURCES:
+        # Refresh timestamps even if the archived sources predate an existing Cargo fingerprint.
+        (directory / label / path).rename(workspace / path)
+        (workspace / path / "lib.rs").touch()
+    args = ["cargo", "check" if check else "test", "--locked", "-p", "ryft-kernels",
+            "--test", "kernel_benchmarks", "--target-dir", TARGET / "build"]
+    if label == "A":
+        # Resolve only the new local edges. Reject any newly selected version or checksum before building.
+        lock = workspace / "Cargo.lock"
+        original = tomllib.loads(lock.read_text())["package"]
+        command("cargo", "tree", "-p", "ryft-kernels", "--depth", "0", cwd=workspace)
+        for package in tomllib.loads(lock.read_text())["package"]:
+            if "source" in package and package not in original:
+                raise ValueError(f"changed external dependency {package['name']}")
+    if check:
+        subprocess.run(args, cwd=workspace, check=True, timeout=600)
+    else:
+        messages = command(*args, "--features", analyze.FEATURES, "--release", "--no-run",
+                           "--message-format=json-render-diagnostics", cwd=workspace)
+        artifacts = (json.loads(line) for line in messages.splitlines())
+        (executable,) = (item["executable"] for item in artifacts if item.get("executable"))
+        shutil.copy(executable, directory / f"test-{label}")
+    if label == "A":
+        for path in SOURCES:
+            (workspace / path).rename(directory / label / path)
+
+
+def machine(profile):
+    """Pin the measured processes to one GPU by UUID and record the toolchain they use."""
+    devices = command("nvidia-smi", "--query-gpu=uuid,name,compute_cap,driver_version", "--format=csv,noheader")
+    (device,) = devices.splitlines()
+    uuid, name, capability, driver = device.split(", ")
+    if os.getenv("CUDA_VISIBLE_DEVICES", "0") not in ("0", uuid):
+        raise ValueError("expected GPU 0 to be visible")
+    info = dict(uuid=uuid, name=name, capability=capability, driver=driver, compiler=command("rustc", "-Vv"),
+                cargo=command("cargo", "-V"), cpu_affinity=sorted(os.sched_getaffinity(0)),
+                rustflags=os.getenv("RUSTFLAGS"), features=analyze.FEATURES)
+    assembler = os.getenv("RYFT_CUTILE_TILEIRAS") or os.getenv("CUTILE_TILEIRAS_PATH")
+    if assembler:
+        info["tileiras"] = command(assembler, "--version")
+    if profile:
+        info["nsys"] = command("nsys", "--version")
+    return info
+
+
+def invoke(directory, output, job, device, profile):
+    """Keep failed logs. Only a successful exit, including teardown, can publish a trial."""
+    name = job["id"]
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("RYFT_KERNEL_", "RYFT_PJRT_RUN_"))}
+    env.update(job["env"], CUDA_VISIBLE_DEVICES=device["uuid"])
+    args = [directory / f"test-{job['build']}", "--exact", job["test"], "--nocapture", "--test-threads=1"]
+    if profile:
+        args = ["nsys", "profile", "--trace=cuda", "--cuda-graph-trace=node", "--cuda-memory-usage=true",
+                "--sample=none", "--cpuctxsw=none", "--export=sqlite", "-o", directory / name, *args]
+    partial = output / f"{name}.partial"
+    with partial.open("xb") as log:
+        subprocess.run(args, env=env, cwd=directory / "workspace", stdout=log, stderr=subprocess.STDOUT,
+                       check=True, timeout=600)
+    files = {}
+    if profile:
+        trace = output / f"{name}.sqlite"
+        decoder = workloads.matrix if job["workload"] == "matrix" else workloads.pages
+        with closing(sqlite3.connect(":memory:", uri=True)) as db:
+            decoder.extract(db, directory / f"{name}.sqlite")
+            trace.write_bytes(db.serialize())
+        files[trace.name] = analyze.digest(trace)
+    log = partial.rename(output / f"{name}.log")
+    files[log.name] = analyze.digest(log)
+    return files
+
+
+def measure(directory, metadata, selection):
+    """Preserve the entire request on failure and seal only a validated set of measurements."""
+    output = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=TARGET))
+    print(f"Saving results in {output}", flush=True)
+    plan = workloads.protocol(**selection)
+    manifest = dict(**metadata, selection=selection, plan=plan, files={})
+    pending = output / "pending.json"
+    analyze.write(pending, manifest)
+    for job in plan["jobs"]:
+        print(f"Running {job['id']} {job['order']}", flush=True)
+        try:
+            files = invoke(directory, output, job, metadata["device"], selection["profile"])
+            manifest["files"].update(files)
+            analyze.read_trial(output, manifest, job)
+        except (OSError, subprocess.SubprocessError, sqlite3.Error, ValueError, KeyError) as error:
+            analyze.write(output / "failed.json", dict(job=job["id"], status="failed", error=str(error)))
+            raise
+    try:
+        report = analyze.evaluate(output, manifest)
+    except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+        analyze.write(output / "failed.json", dict(status="failed", error=str(error)))
+        raise
+    analyze.write(pending, manifest)
+    path = pending.rename(output / "run.json")
+    (output / "run.sha256").write_text(analyze.digest(path) + "\n")
+    analyze.write(output / "report.json", report)
+    analyze.show(report)
+
+
+def main():
+    """Compile both sides once and run ordinary trials before any optional profiling."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--baseline", default="HEAD", help="Git revision for A (default HEAD)")
+    source.add_argument("--baseline-dir", type=Path, help="exported baseline workspace containing both source trees")
+    parser.add_argument("--workloads", nargs="+", choices=workloads.TESTS, default=list(workloads.TESTS))
+    parser.add_argument("--adapters", nargs="+", choices=workloads.SWITCHES, help="default all applicable adapters")
+    parser.add_argument("--profile", action="store_true", help="also collect a separate pair of Nsight Systems traces")
+    parser.add_argument("--check", action="store_true", help="type-check both sets of sources without a GPU")
+    args = parser.parse_args()
+    adapters = args.adapters or (["Mosaic"] if args.workloads == ["matrix"] else list(workloads.SWITCHES))
+    selection = dict(workloads=args.workloads, adapters=adapters, profile=False)
+    workloads.protocol(**selection)
+    device = None if args.check else machine(args.profile)
+    TARGET.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ryft-kernels-") as temporary:
+        directory = Path(temporary)
+        inputs = snapshot(directory, args.baseline, args.baseline_dir)
+        for label in "AB":
+            build(directory, label, args.check)
+        inputs["resolved_lock"] = analyze.digest(directory / "workspace/Cargo.lock")
+        if args.check:
+            return
+        metadata = dict(schema=2, inputs=inputs, device=device, tools=analyze.tool_digests(),
+                        binaries={label: analyze.digest(directory / f"test-{label}") for label in "AB"})
+        measure(directory, metadata, selection)
+        if args.profile:
+            measure(directory, metadata, dict(selection, profile=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError, sqlite3.Error, ValueError, KeyError) as error:
+        raise SystemExit(str(error)) from error

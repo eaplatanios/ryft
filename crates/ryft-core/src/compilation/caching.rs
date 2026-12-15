@@ -2086,7 +2086,7 @@ impl DiskCacheDigest {
     #[allow(clippy::wrong_self_convention)]
     #[inline]
     fn to_hex(&self) -> String {
-        self.bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        hex::encode(self.bytes)
     }
 }
 
