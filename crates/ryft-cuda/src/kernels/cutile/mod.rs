@@ -653,10 +653,15 @@ impl CompiledKernel {
     }
 }
 
+/// Required byte alignment of every local and remote buffer in a paired launch.
+pub(crate) const PEER_PARAMETER_ALIGNMENT: u64 = 16;
+
 /// A cubin paired with the checked two-rank signature used by [`Compiler::compile_peer`].
 ///
-/// The owner of a launch must keep inputs immutable and reserve each output for its writer until both kernels
-/// complete. Use the original peer bindings to supply the corresponding device addresses at launch time.
+/// The owner of a launch must keep inputs immutable and reserve each output for its writer until both kernels complete.
+/// Use the original peer bindings to supply the corresponding device addresses at launch time. All local and remote
+/// array base addresses must be aligned to 16 bytes. The [paired launcher](crate::collectives::CudaPeerKernel) checks
+/// this before either launch.
 #[derive(Clone, Debug)]
 pub struct CompiledPeerKernel {
     /// Physical program and peer bindings shared by both ranks.

@@ -110,7 +110,7 @@ use crate::kernels::cutile::tiles::{
     Function, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
 use crate::kernels::cutile::{
-    Error, Options, Parameter, Target, bytecode_version, launch_grid, validate_local_sharding,
+    Error, Options, PEER_PARAMETER_ALIGNMENT, Parameter, Target, bytecode_version, launch_grid, validate_local_sharding,
 };
 
 pub mod memory;
@@ -259,8 +259,16 @@ pub(super) fn lower_with_peers(
         }
 
         let strides = parameter.strides.iter().map(|&stride| stride as i64).collect::<Vec<_>>();
-        let view = function.tensor_view(arguments[base], &assumed, &strides)?;
-        globals.push(Global { pointer: arguments[base], extents: assumed, strides, view, data_type });
+
+        // The paired launcher owns and checks every allocation. Local callers may supply unaligned subviews.
+        let pointer = if peers.is_empty() {
+            arguments[base]
+        } else {
+            function.assume_divisible_by(arguments[base], PEER_PARAMETER_ALIGNMENT)?
+        };
+
+        let view = function.tensor_view(pointer, &assumed, &strides)?;
+        globals.push(Global { pointer, extents: assumed, strides, view, data_type });
     }
 
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
@@ -3282,23 +3290,25 @@ mod tests {
                       %9: tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>, %10: tile<i32>, %11: tile<i32>) {
                     %12 = make_token : token
                     %13 = assume bounded<0, ?>, %4 : tile<i32>
-                    %14 = make_tensor_view %3, shape = [%13], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                    %14 = assume div_by<16>, %3 : tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>
+                    %15 = make_tensor_view %14, shape = [%13], strides = [1] : tile<i32> -> tensor_view<?xf32, \
                         strides=[1], #cuda_tile.ptr_attr<unicast>>
-                    %15 = assume bounded<0, ?>, %10 : tile<i32>
-                    %16 = make_tensor_view %9, shape = [%15], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                    %16 = assume bounded<0, ?>, %10 : tile<i32>
+                    %17 = assume div_by<16>, %9 : tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>
+                    %18 = make_tensor_view %17, shape = [%16], strides = [1] : tile<i32> -> tensor_view<?xf32, \
                         strides=[1], #cuda_tile.ptr_attr<unicast>>
-                    %17 = constant <i32: 0> : tile<i32>
-                    %18 = make_partition_view %16 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                    %19 = constant <i32: 0> : tile<i32>
+                    %20 = make_partition_view %18 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
                         #cuda_tile.ptr_attr<unicast>>>
-                    %19, %20 = load_view_tko weak %18[%17] token = %12 : partition_view<tile=(1), \
+                    %21, %22 = load_view_tko weak %20[%19] token = %12 : partition_view<tile=(1), \
                         tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, tile<i32> -> tile<1xf32>, token
-                    %21 = join_tokens %12, %20 : token
-                    %22 = reshape %19 : tile<1xf32> -> tile<f32>
-                    %23 = constant <i32: 0> : tile<i32>
-                    %24 = reshape %22 : tile<f32> -> tile<1xf32>
-                    %25 = make_partition_view %14 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                    %23 = join_tokens %12, %22 : token
+                    %24 = reshape %21 : tile<1xf32> -> tile<f32>
+                    %25 = constant <i32: 0> : tile<i32>
+                    %26 = reshape %24 : tile<f32> -> tile<1xf32>
+                    %27 = make_partition_view %15 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
                         #cuda_tile.ptr_attr<unicast>>>
-                    %26 = store_view_tko weak %24, %25[%23] token = %21 : tile<1xf32>, \
+                    %28 = store_view_tko weak %26, %27[%25] token = %23 : tile<1xf32>, \
                         partition_view<tile=(1), tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, \
                         tile<i32> -> token
                     return
@@ -3332,6 +3342,7 @@ mod tests {
         assert_eq!(
             signatures,
             [
+                "tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>",
                 "tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>> -> tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
                 "tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>> -> \
                  tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
