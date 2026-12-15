@@ -5,8 +5,8 @@
 
 //! Producer-neutral CUDA cubin, fatbin, and PTX artifact loading and kernel launch support.
 //!
-//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
-//! does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
+//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default,
+//! it does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
 //! Enable `cutile` for cuTile lowering and artifact validation and `cutile-compiler` for optional ahead-of-time
 //! compilation with `tileiras` (i.e., CUDA 13.3 or newer) under the `kernels` module. The `xla` feature adds the
 //! `xla` module, which embeds CUDA artifacts in XLA programs, provides their session runtime, and adapts PJRT clients
@@ -15,12 +15,12 @@
 //!
 //! # Type and Ownership Model
 //!
-//! - [`CudaKernelArtifact`] represents immutable, shareable producer output. It owns cubin, fatbin, or PTX bytes
-//!   classified by [`CudaArtifactFormat`], a kernel symbol, a target architecture, default
+//! - [`CudaKernelArtifact`] represents immutable, shareable producer output. It owns cubin, fatbin,
+//!   or PTX bytes classified by [`CudaArtifactFormat`], a kernel symbol, a target architecture, default
 //!   [`CudaKernelLaunchDimensions`], and a versioned [`CudaKernelAbi`]. The ABI is a flattened sequence of
 //!   [`CudaKernelParameterType`] values whose scalar cases use [`CudaScalarType`]. Cubin and fatbin headers are
-//!   inspected statically, and a cubin's ELF64 header must describe an NVIDIA CUDA executable whose SM number agrees
-//!   with any recorded `sm_<N>` target as described on [`CudaKernelArtifact::cubin_architecture`].
+//!   inspected statically, and a cubin's ELF64 header must describe an NVIDIA CUDA executable whose SM number
+//!   agrees with any recorded `sm_<N>` target as described on [`CudaKernelArtifact::cubin_architecture`].
 //! - [`CudaKernelLaunch`] represents one execution frame. It borrows an external [`CudaStream`] and contains ordered
 //!   [`CudaKernelArgument`] values. Device pointer arguments borrow [`CudaDevicePointer`] values, while scalar
 //!   arguments own [`CudaScalarValue`] storage bits.
@@ -30,13 +30,13 @@
 //!   [`CudaKernelLauncher::prepare`] and [`CudaKernelLauncher::launch`], caches loaded modules per context and device,
 //!   and exposes cumulative [`CudaKernelCacheStatistics`]. It never owns external CUDA contexts, streams, or device
 //!   allocations.
-//! - [`CudaKernelGraph`] records a sequence of commands on one stream. It privately owns the loaded modules,
-//!   source graph, uploaded executable and any temporary storage used to preserve overlapping inputs.
-//!   Device addresses and scalar values are fixed for its lifetime. The integration retains the context,
-//!   stream and original device allocations through graph teardown.
+//! - [`CudaKernelGraph`] records a sequence of commands on one stream. It privately owns the loaded modules, source
+//!   graph, uploaded executable and any temporary storage used to preserve overlapping inputs. Device addresses and
+//!   scalar values are fixed for its lifetime. The integration retains the context, stream and original device
+//!   allocations through graph teardown.
 //!
-//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
-//! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
+//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll`
+//! on 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
 //! operational entry points through `cuGetProcAddress_v2` at the CUDA 12.0 ABI.
 //!
 //! # Supported Launches
@@ -58,15 +58,15 @@
 //! must keep launcher-managed modules out of their own graphs and prevent stream capture throughout a context while
 //! loading or unloading modules, including during explicit cleanup and destruction.
 //!
-//! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates
-//! and prepares every launch before it begins its own capture. [`CudaKernelGraph::launch`] submits the sequence
-//! again without touching the launcher cache. The XLA provider uses only the ordinary launcher.
+//! For direct CUDA graph replay, use [`CudaKernelGraph::capture`] with a non-capturing stream. It validates and
+//! prepares every launch before it begins its own capture. [`CudaKernelGraph::launch`] submits the sequence again
+//! without touching the launcher cache. The XLA provider uses only the ordinary launcher.
 //!
 //! # Resource Lifetime and Completion
 //!
 //! The following integration function assumes the artifact has an output pointer parameter followed by a `u32`
-//! parameter and that its kernel writes within the supplied allocation. The framework owns the context, stream, and
-//! allocation throughout this function. Its synchronization callback must wait for the submitted work and report
+//! parameter and that its kernel writes within the supplied allocation. The framework owns the context, stream,
+//! and allocation throughout this function. Its synchronization callback must wait for the submitted work and report
 //! asynchronous [`Error`] failures. Calling code must satisfy every requirement of [`CudaKernelLauncher::launch`].
 //! If synchronization fails, the owner must retain the resources until it confirms completion or tears down the
 //! context. Retrying a launch after [`Error::Submission`] could repeat its writes.
@@ -101,17 +101,11 @@
 //!
 //! Explicit cleanup via [`CudaKernelLauncher::clear`], [`CudaKernelLauncher::clear_context`],
 //! [`CudaKernelLauncher::clear_current_context`], or [`CudaKernelLauncher::shutdown`] returns every failure to its
-//! caller. Context activation and synchronization failures allow a retry while the context remains live. If the
-//! driver fails to destroy a private section graph or unload its module, the launcher retires the module and
-//! leaves remaining resources for context teardown. Call [`Error::take_cleanup_errors`] to observe
-//! destructor failures.
+//! caller. Context activation and synchronization failures allow a retry while the context remains live. If the driver
+//! fails to destroy a private section graph or unload its module, the launcher retires the module and leaves remaining
+//! resources for context teardown. Call [`Error::take_cleanup_errors`] to observe destructor failures.
 
-// TODO(eaplatanios): Review this.
-
-#[cfg(feature = "cutile")]
-pub mod kernels;
-#[cfg(feature = "xla")]
-pub mod xla;
+// TODO(eaplatanios): Review from here onwards.
 
 mod artifacts;
 mod drivers;
@@ -122,8 +116,11 @@ mod launchers;
 mod launches;
 mod versions;
 
-#[cfg(any(feature = "cutile", feature = "xla"))]
-pub use artifacts::CudaKernelParameterBinding;
+#[cfg(feature = "cutile")]
+pub mod kernels;
+#[cfg(feature = "xla")]
+pub mod xla;
+
 pub use artifacts::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelParameterType, CudaScalarType,
@@ -133,6 +130,9 @@ pub use graphs::CudaKernelGraph;
 pub use launchers::{CudaKernelCacheLimits, CudaKernelCacheStatistics, CudaKernelLauncher};
 pub use launches::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream};
 pub use versions::CudaVersion;
+
+#[cfg(any(feature = "cutile", feature = "xla"))]
+pub use artifacts::CudaKernelParameterBinding;
 
 #[cfg(test)]
 mod tests {
