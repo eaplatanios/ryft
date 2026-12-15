@@ -10,7 +10,7 @@ use ryft_core::{
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
-    initial_count, inner_product, statistic_data_type, validate_structure,
+    initial_count, inner_product, statistic_data_type, validate_parameters, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -190,30 +190,36 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_lbfgs`, with the circular buffer replaced by a shift
-        // register whose last element is the newest difference.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("parameters", &paths, &state.parameters)?;
         validate_structure("updates", &paths, &state.updates)?;
         validate_structure("parameter_difference_memory", &paths, &state.parameter_difference_memory)?;
         validate_structure("update_difference_memory", &paths, &state.update_difference_memory)?;
-        let data_types = gradients.parameters().map(|gradient| gradient.r#type().data_type()).collect::<Vec<_>>();
-        let updates = gradients
-            .parameters()
-            .map(|gradient| convert_to(gradient, statistic_data_type(gradient.r#type().data_type())))
-            .collect::<Result<Vec<_>, _>>()?;
+
+        // Narrowing a parameter to the gradient data type before taking differences can make consecutive iterates
+        // indistinguishable. Use parameter history precision for positions and the wider precision for the products.
         let current_parameters = parameters
             .parameters()
-            .zip(&updates)
-            .map(|(parameter, update)| convert_to(parameter, update.r#type().data_type()))
+            .zip(state.parameters.parameters())
+            .map(|(parameter, previous)| convert_to(parameter, previous.r#type().data_type()))
             .collect::<Result<Vec<_>, _>>()?;
-        let weight_type = state.weight_memory.r#type().data_type();
-        let started = state.count.compare(&state.count.fill_like(0i32)?, ComparisonDirection::GreaterThan)?;
+        let mut updates = Vec::with_capacity(paths.len());
+        let mut data_types = Vec::with_capacity(paths.len());
+        for (gradient, parameter) in gradients.parameters().zip(&current_parameters) {
+            let data_type = gradient.r#type().data_type();
+            data_types.push(data_type);
+            let precision = if parameter.r#type().data_type() == DataType::F64 {
+                DataType::F64
+            } else {
+                statistic_data_type(data_type)
+            };
+            updates.push(convert_to(gradient, precision)?);
+        }
 
-        // 1. Record the differences of the parameters and of the updates and their weight, which are zero at the first
-        //    update.
+        // The first step has no differences. Each subsequent step appends a pair of differences to the history.
+        let weight_type = weight_data_type(&updates);
+        let started = state.count.compare(&state.count.fill_like(0i32)?, ComparisonDirection::GreaterThan)?;
         let mut parameter_differences = Vec::with_capacity(paths.len());
         let mut update_differences = Vec::with_capacity(paths.len());
         for (((parameter, update), previous_parameter), previous_update) in current_parameters
@@ -222,18 +228,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .zip(state.parameters.parameters())
             .zip(state.updates.parameters())
         {
-            let parameter_difference =
-                Sub::sub(parameter, &convert_to(previous_parameter, parameter.r#type().data_type())?)?;
+            let parameter_difference = Sub::sub(parameter, previous_parameter)?;
             let update_difference = Sub::sub(update, &convert_to(previous_update, update.r#type().data_type())?)?;
             parameter_differences.push(started.select(&parameter_difference, &parameter_difference.fill_like(0f64)?)?);
             update_differences.push(started.select(&update_difference, &update_difference.fill_like(0f64)?)?);
         }
+
         let curvature =
             convert_to(&inner_product("curvature", &update_differences, &parameter_differences)?, weight_type)?;
         let zero = curvature.fill_like(0f64)?;
-        let weight = curvature
-            .compare(&zero, ComparisonDirection::Equal)?
-            .select(&zero, &Div::div(&curvature.fill_like(1f64)?, &curvature)?)?;
+        let one = curvature.fill_like(1f64)?;
+        let orthogonal = curvature.compare(&zero, ComparisonDirection::Equal)?;
+        let weight = orthogonal.select(&zero, &Div::div(&one, &orthogonal.select(&one, &curvature)?)?)?;
+
         let parameter_difference_memory = state
             .parameter_difference_memory
             .parameters()
@@ -248,52 +255,49 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .collect::<Result<Vec<_>, _>>()?;
         let weight_memory = self.push(&state.weight_memory, &weight)?;
 
-        // 2. Compute the scaling `γₖ` of the identity that initializes the approximation of the inverse Hessian.
+        // Guard the divisions before selection so their derivatives stay finite at a zero norm.
         let identity_scale = if self.scale_initial_preconditioner {
             let squared_norm =
                 convert_to(&inner_product("norm", &update_differences, &update_differences)?, weight_type)?;
-            let scale = squared_norm
-                .compare(&zero, ComparisonDirection::GreaterThan)?
-                .select(&Div::div(&curvature, &squared_norm)?, &zero.fill_like(1f64)?)?;
-            let update_norm = convert_to(&inner_product("norm", &updates, &updates)?, weight_type)?.sqrt()?;
-            let capped_inverse_norm =
-                Div::div(&update_norm.fill_like(1f64)?, &update_norm)?.min(&update_norm.fill_like(1f64)?)?;
+            let unchanged = squared_norm.compare(&zero, ComparisonDirection::Equal)?;
+            let scale = unchanged.select(&one, &Div::div(&curvature, &unchanged.select(&one, &squared_norm)?)?)?;
+            let update_squared_norm = convert_to(&inner_product("norm", &updates, &updates)?, weight_type)?;
+            let capped_inverse_norm = Div::div(&one, &update_squared_norm.max(&one)?.sqrt()?)?;
             started.select(&scale, &capped_inverse_norm)?
         } else {
-            zero.fill_like(1f64)?
+            one
         };
 
-        // 3. Compute the product of the approximation of the inverse Hessian and the updates with the two loop
-        //    recursion, from the newest difference to the oldest one and back.
-        let differences = |memory: &[P], index: usize| -> Result<Vec<P>, OptimizerError> {
-            memory.iter().map(|memory| entry(memory, index)).collect()
-        };
+        // The two-loop recursion visits the newest differences first and then retraces them in reverse order.
+        let weights = convert_to(&weight_memory, weight_type)?;
         let mut preconditioned = updates.clone();
-        let mut alphas = vec![None; self.memory_size];
+        let mut alphas = Vec::with_capacity(self.memory_size);
         for index in (0..self.memory_size).rev() {
             let parameter_difference = differences(&parameter_difference_memory, index)?;
             let update_difference = differences(&update_difference_memory, index)?;
-            let weight = entry(&weight_memory, index)?;
+            let weight = entry(&weights, index)?;
             let alpha = Mul::mul(
                 &weight,
                 &convert_to(&inner_product("alpha", &parameter_difference, &preconditioned)?, weight_type)?,
             )?;
             preconditioned = add_scaled(&preconditioned, &Neg::neg(&alpha)?, &update_difference)?;
-            alphas[index] = Some(alpha);
+            alphas.push(alpha);
         }
+
         preconditioned = preconditioned
             .iter()
             .map(|leaf| Ok(Mul::mul(&convert_to(&identity_scale, leaf.r#type().data_type())?, leaf)?))
             .collect::<Result<Vec<_>, OptimizerError>>()?;
-        for (index, alpha) in alphas.into_iter().enumerate() {
+
+        for (index, alpha) in alphas.into_iter().rev().enumerate() {
             let parameter_difference = differences(&parameter_difference_memory, index)?;
             let update_difference = differences(&update_difference_memory, index)?;
-            let weight = entry(&weight_memory, index)?;
+            let weight = entry(&weights, index)?;
             let beta = Mul::mul(
                 &weight,
                 &convert_to(&inner_product("beta", &update_difference, &preconditioned)?, weight_type)?,
             )?;
-            preconditioned = add_scaled(&preconditioned, &Sub::sub(&alpha.unwrap(), &beta)?, &parameter_difference)?;
+            preconditioned = add_scaled(&preconditioned, &Sub::sub(&alpha, &beta)?, &parameter_difference)?;
         }
 
         let structure = gradients.parameter_structure();
@@ -303,17 +307,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .map(|(leaf, data_type)| convert_to(&leaf, data_type))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // The state keeps the data types of the leaves that it replaces, as `initialize` created them from the
-        // parameters.
-        let stored = |leaves: Vec<P>, previous: &S| {
-            leaves
-                .into_iter()
-                .zip(previous.parameters())
-                .map(|(leaf, previous)| convert_to(&leaf, previous.r#type().data_type()))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let current_parameters = stored(current_parameters, &state.parameters)?;
-        let updates = stored(updates, &state.updates)?;
+        // A wider gradient can participate in the products without changing the storage type of the state.
+        let updates = updates
+            .into_iter()
+            .zip(state.updates.parameters())
+            .map(|(update, previous)| convert_to(&update, previous.r#type().data_type()))
+            .collect::<Result<Vec<_>, _>>()?;
         let state = ScaleByLbfgsState {
             count: increment_count(&state.count)?,
             parameters: S::from_parameters(structure.clone(), current_parameters)?,
@@ -338,6 +337,11 @@ fn entry<P: OptimizerValue>(memory: &P, index: usize) -> Result<P, OptimizerErro
     let r#type = memory.r#type();
     let shape = Shape::new(r#type.shape().dimensions()[1..].to_vec());
     Ok(memory.slice_axis(0, index, index + 1, 1)?.reshape(shape)?)
+}
+
+/// Returns the differences for all leaves at history position `index`.
+fn differences<P: OptimizerValue>(memory: &[P], index: usize) -> Result<Vec<P>, OptimizerError> {
+    memory.iter().map(|memory| entry(memory, index)).collect()
 }
 
 /// Returns `leaves + scale · directions` leaf by leaf, for the rank-0 `scale`.
@@ -463,9 +467,25 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_lbfgs_optax_parity() {
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3), optax.scale(-0.1))`, on the parity
-        // quadratic.
+    fn test_scale_by_lbfgs_update_mixed_precision_history() {
+        // The gradients of (x - 16,777,215)² / 2 fit in `f32`, but the two positions round to the same `f32` value.
+        let optimizer = ScaleByLbfgs::new();
+        let first = Array::scalar(16_777_217f64).unwrap();
+        let second = Array::scalar(16_777_216f64).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&first).unwrap();
+
+        let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &first, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(1f32).unwrap());
+        assert_eq!(state.parameters(), &first);
+
+        let (update, _) = optimizer.update(Array::scalar(1f32).unwrap(), state, &second, &arguments).unwrap();
+        assert_eq!(update, Array::scalar(1f32).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_lbfgs_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3), optax.scale(-0.1))` on the quadratic.
         const SCALE_BY_LBFGS: [[f32; 9]; 5] = [
             [
                 0.0061134645,

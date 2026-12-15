@@ -1,4 +1,4 @@
-//! Memory-efficient optimizers that keep second moment statistics per axis rather than per element: Adafactor and SM3.
+//! [`Adafactor`] and [`Sm3`] reduce memory use by keeping second moment statistics per axis.
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
@@ -6,7 +6,7 @@ use crate::macros::parameterized_state;
 use crate::optimizers::OptionalWeightDecay;
 use crate::{
     AddDecayedWeights, ClipByBlockRms, Ema, EmaState, Optimizer, OptimizerError, OptimizerValue, Scale,
-    ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByParamBlockRms, ScaleBySchedule, ScaleByScheduleState,
+    ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleByParameterBlockRms, ScaleBySchedule, ScaleByScheduleState,
     ScaleBySm3, ScaleBySm3State, Schedule, UpdateArguments, validate_decay_rate, validate_finite,
     validate_floating_point,
 };
@@ -56,7 +56,7 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// matrix `g` with rows `i` and columns `j`, its statistics are
 ///
 /// ```text
-/// β̂ₜ  = 1 − (t − o)^(−d)
+/// β̂ₜ  = 1 − max(t − o, 1)^(−d)
 /// rᵢ  = β̂ₜ · rᵢ + (1 − β̂ₜ) · meanⱼ(gᵢⱼ² + ε)
 /// cⱼ  = β̂ₜ · cⱼ + (1 − β̂ₜ) · meanᵢ(gᵢⱼ² + ε)
 /// aᵢⱼ = gᵢⱼ / √(rᵢ · cⱼ / meanₖ(rₖ))
@@ -79,9 +79,10 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// minimum extent to factor, in which case `j` indexes its largest axis, `i` indexes its second largest axis, any other
 /// axes keep separate statistics, and the row statistics `r` and the column statistics `c` start at zero. Every other
 /// leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at zero, and is rescaled as
-/// `aₜ = gₜ / √vₜ`. The decay `β̂ₜ` grows towards one with the decay rate `d` and the step offset `o`, `ε` is added to
-/// the squared gradients, `rms` is the root mean square of a leaf, `τ` is the clipping threshold, `mₜ` is the optional
-/// momentum that starts at zero and decays at rate `β₁`, and `λ` is the weight decay rate.
+/// `aₜ = gₜ / √vₜ`. The offset `o` delays the decay schedule by `o` updates, during which `β̂ₜ = 0`. The decay then
+/// grows towards one at rate `d`. The squared gradients include `ε`. Here `rms` is the root mean square of a leaf,
+/// `τ` is the clipping threshold, `mₜ` is the optional momentum that starts at zero and decays at rate `β₁`, and `λ`
+/// is the weight decay rate.
 ///
 /// The defaults are `d = 0.8`, `o = 0`, a minimum extent to factor of `128`, `ε = 1e-30`, and `τ = 1`, with the
 /// parameter scale `max(rms(θₜ₋₁), 10⁻³)`, without a learning rate (i.e., `ηₜ = 1`), without momentum (i.e.,
@@ -97,7 +98,7 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// their relative step size schedule.
 ///
 /// It is the chain of [`ScaleByFactoredRms`], [`ClipByBlockRms`] (unless the clipping is disabled),
-/// [`ScaleBySchedule::new`] with the learning rate (only when one is set), [`ScaleByParamBlockRms`] (unless the
+/// [`ScaleBySchedule::new`] with the learning rate (only when one is set), [`ScaleByParameterBlockRms`] (unless the
 /// parameter scale is disabled), [`Ema`] without debiasing (only with momentum), [`AddDecayedWeights`] (only with a
 /// weight decay), and [`Scale`] by `−1`.
 ///
@@ -220,7 +221,6 @@ impl<Sc: Schedule> Adafactor<Sc> {
     ///
     /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
-        validate_finite("weight_decay", weight_decay)?;
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
@@ -301,15 +301,16 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This applies the transformations in the order of `optax.adafactor`.
         let AdafactorState { factored_rms, learning_rate, momentum } = state;
         let mismatch = || OptimizerError::StructureMismatch {
             message: "the state of `Adafactor` does not match its configuration".to_string(),
         };
+
         let (mut updates, factored_rms) = self.factored_rms.update(gradients, factored_rms, parameters, arguments)?;
         if let Some(clipping) = &self.clipping {
             updates = clipping.update(updates, (), parameters, arguments)?.0;
         }
+
         let learning_rate = match (&self.learning_rate, learning_rate.into_iter().next()) {
             (Some(scale), Some(learning_rate)) => {
                 let (scaled, learning_rate) = scale.update(updates, learning_rate, parameters, arguments)?;
@@ -320,8 +321,9 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
             _ => return Err(mismatch()),
         };
         if self.multiply_by_parameter_scale {
-            updates = ScaleByParamBlockRms::new().update(updates, (), parameters, arguments)?.0;
+            updates = ScaleByParameterBlockRms::new().update(updates, (), parameters, arguments)?.0;
         }
+
         let momentum = match (self.momentum(), momentum.into_iter().next()) {
             (Some(ema), Some(momentum)) => {
                 let (averaged, momentum) = ema.update(updates, momentum, parameters, arguments)?;
@@ -331,6 +333,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
             (None, None) => Vec::new(),
             _ => return Err(mismatch()),
         };
+
+        // Weight decay is independent of the learning rate and momentum.
         let updates = self.weight_decay.apply(updates, parameters, arguments)?;
         let (updates, ()) = Scale::new(-1.0)?.update(updates, (), parameters, arguments)?;
         Ok((updates, AdafactorState { factored_rms, learning_rate, momentum }))
@@ -459,6 +463,8 @@ impl<P: OptimizerValue> Optimizer<P> for Sm3 {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use ryft_core::Array;
+
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
 
     use super::*;
@@ -472,6 +478,7 @@ mod tests {
         assert!(optimizer.multiply_by_parameter_scale());
         assert_eq!(optimizer.momentum(), None);
         assert!(optimizer.weight_decay().is_none());
+
         let optimizer = Adafactor::default()
             .with_learning_rate(0.5f64)
             .with_factored_rms(ScaleByFactoredRms::new().with_factored(false))
@@ -481,10 +488,7 @@ mod tests {
             .with_momentum(0.9)
             .unwrap()
             .with_momentum_data_type(DataType::BF16)
-            .unwrap()
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_weight_decay_mask(|_| true);
+            .unwrap();
         assert_eq!(optimizer.learning_rate(), Some(&0.5));
         assert!(!optimizer.factored_rms().factored());
         assert_eq!(optimizer.clipping(), None);
@@ -493,7 +497,7 @@ mod tests {
             optimizer.momentum(),
             Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
+
         assert!(matches!(
             Adafactor::new().with_clipping_threshold(Some(0.0)),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -521,55 +525,34 @@ mod tests {
         // whose root mean square is not clipped, and which the parameter scale `3` and the sign flip turn into `-3`.
         // The gradient `1` gives `u = 1 · v^(-1/2)` with `v = β · 4 + (1 - β) · 1` and `β = 1 - 2^(-0.8)`.
         let decay = 1.0f32 - 2.0f32.powf(-0.8);
-        let second = 1.0 * (decay * 4.0 + (1.0 - decay) * 1.0).powf(-0.5);
+        let second = (decay * 4.0 + (1.0 - decay)).sqrt().recip();
         assert_eq!(
             vector_updates(&Adafactor::new(), &[3.0], &[&[2.0], &[1.0]]),
-            vec![vec![-(2.0 * 4.0f32.powf(-0.5) * 3.0)], vec![-(second * 3.0)],],
-        );
-
-        // A learning rate of `0.5` scales the updates before the parameter scale.
-        assert_eq!(
-            vector_updates(&Adafactor::new().with_learning_rate(0.5f64), &[3.0], &[&[2.0], &[1.0]]),
-            vec![vec![-(0.5 * (2.0 * 4.0f32.powf(-0.5)) * 3.0)], vec![-(0.5 * second * 3.0)],],
-        );
-
-        // A weight decay mask is kept whether it is set before or after the weight decay rate.
-        let excluded = |path: &ParameterPath| path.to_string() != "$[0]";
-        let masked_first = Adafactor::new().with_weight_decay_mask(excluded).with_weight_decay(0.5).unwrap();
-        let masked_last = Adafactor::new().with_weight_decay(0.5).unwrap().with_weight_decay_mask(excluded);
-        assert_eq!(
-            vector_updates(&masked_first, &[3.0], &[&[2.0], &[1.0]]),
-            vector_updates(&masked_last, &[3.0], &[&[2.0], &[1.0]]),
+            vec![vec![-3.0], vec![-(second * 3.0)]],
         );
     }
 
     #[test]
-    fn test_sm3_new() {
-        let optimizer = Sm3::new(0.1).unwrap();
-        assert_eq!(optimizer.learning_rate(), 0.1);
-        assert_eq!(optimizer.sm3(), &ScaleBySm3::new());
-        let optimizer = optimizer.with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(optimizer.sm3(), &ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap());
-        assert!(matches!(
-            Sm3::new(f64::INFINITY),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`learning_rate` must be finite but got `inf`",
-        ));
+    fn test_adafactor_update_with_weight_decay_mask() {
+        // The learning rate scales both updates to one quarter of each parameter. Only the second leaf decays,
+        // adding half of its value after the learning rate has been applied.
+        let parameters = (Array::scalar(2.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
+        let gradients = (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap());
+        let optimizer = Adafactor::new().with_learning_rate(0.25);
+        let mask = |path: &ParameterPath| *path == ParameterPath::root().tuple_index(1);
+        let masked_first = optimizer.clone().with_weight_decay_mask(mask).with_weight_decay(0.5).unwrap();
+        let masked_last = optimizer.with_weight_decay(0.5).unwrap().with_weight_decay_mask(mask);
+
+        for optimizer in [masked_first, masked_last] {
+            let state = optimizer.initialize(&parameters).unwrap();
+            let (updates, _) =
+                optimizer.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+            assert_eq!(updates, (Array::scalar(-0.5f32).unwrap(), Array::scalar(-3.0f32).unwrap()));
+        }
     }
 
     #[test]
-    fn test_sm3_update() {
-        // The SM3 momenta of the transformation tests are scaled by `-0.5`.
-        let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
-        let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]),
-            vec![vec![-0.25, -0.0], vec![-0.5 * (0.5 * second[0] + 0.5 * 0.5), -0.5 * (0.5 * second[1] + 0.5 * 0.0)],],
-        );
-    }
-
-    #[test]
-    fn test_adafactor_optax_parity() {
+    fn test_adafactor_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adafactor()`.
         const ADAFACTOR: [[f32; 9]; 4] = [
             [-1.3228756, 1.3228756, -1.3228756, -1.1636868, 1.1636868, -1.1636868, 1.1636868, -1.1636868, 1.1636868],
@@ -719,7 +702,34 @@ mod tests {
     }
 
     #[test]
-    fn test_sm3_optax_parity() {
+    fn test_sm3_new() {
+        let optimizer = Sm3::new(0.1).unwrap();
+        assert_eq!(optimizer.learning_rate(), 0.1);
+        assert_eq!(optimizer.sm3(), &ScaleBySm3::new());
+
+        let optimizer = optimizer.with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(optimizer.sm3(), &ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap());
+
+        assert!(matches!(
+            Sm3::new(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`learning_rate` must be finite but got `inf`",
+        ));
+    }
+
+    #[test]
+    fn test_sm3_update() {
+        // The SM3 momenta of the transformation tests are scaled by `-0.5`.
+        let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
+        let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]),
+            vec![vec![-0.25, -0.0], vec![-0.5 * (0.5 * second[0] + 0.5 * 0.5), -0.5 * (0.5 * second[1] + 0.5 * 0.0)],],
+        );
+    }
+
+    #[test]
+    fn test_sm3_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.sm3(0.1)`.
         const SM3: [[f32; 9]; 4] = [
             [

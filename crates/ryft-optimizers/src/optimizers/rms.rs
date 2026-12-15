@@ -1,12 +1,12 @@
-//! Optimizers that rescale gradients by running averages or sums of their squares: RMSProp, Adagrad, Adadelta, and
-//! NovoGrad.
+//! [`RmsProp`], [`Adagrad`], [`Adadelta`], and [`NovoGrad`] rescale gradients using running averages or sums
+//! of their squares.
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, ScaleByAdadelta, ScaleByAdadeltaState,
-    ScaleByNovograd, ScaleByNovogradState, ScaleByRms, ScaleByRmsState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
+    ScaleByNovoGrad, ScaleByNovoGradState, ScaleByRms, ScaleByRmsState, ScaleByRss, ScaleByRssState, ScaleBySchedule,
     ScaleByScheduleState, ScaleByStddev, ScaleByStddevState, Schedule, Trace, TraceState, UpdateArguments,
     validate_finite,
 };
@@ -70,8 +70,8 @@ impl<P: Parameter, S> RmsPropState<P, S> {
 /// uₜ = τₜ
 /// ```
 ///
-/// and, when it is centered as in [Graves (2013)](https://arxiv.org/abs/1308.0850), the rescaling subtracts the squared
-/// mean of the gradients from their second moment, as in
+/// The centered variant of [Graves (2013)](https://arxiv.org/abs/1308.0850) uses the variance of the gradients.
+/// [`ScaleByStddev`] tracks it directly to avoid cancellation when the gradients are nearly constant.
 ///
 /// ```text
 /// mₜ = β · mₜ₋₁ + (1 − β) · gₜ
@@ -263,6 +263,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
         let mismatch = || OptimizerError::StructureMismatch {
             message: "the state of `RmsProp` does not match its configuration".to_string(),
         };
+
         let (updates, rms, stddev) = match (self.centered, rms.into_iter().next(), stddev.into_iter().next()) {
             (false, Some(rms_state), None) => {
                 let (updates, rms_state) = self.rms.update(gradients, rms_state, parameters, arguments)?;
@@ -274,6 +275,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
             }
             _ => return Err(mismatch()),
         };
+
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
         let (updates, momentum) = match (self.momentum(), momentum.into_iter().next()) {
             (Some(trace), Some(momentum_state)) => {
@@ -410,12 +412,12 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adagrad<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`NovoGrad`] for the parameter structure `S`, which holds the state of its [`ScaleByNovograd`]
+    /// State of [`NovoGrad`] for the parameter structure `S`, which holds the state of its [`ScaleByNovoGrad`]
     /// transformation and the step count of its learning rate schedule.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct NovoGradState<P, S> with family NovoGradStateFamily {
-        /// State of the [`ScaleByNovograd`] transformation of the optimizer.
-        novograd: ScaleByNovogradState<P, S>,
+        /// State of the [`ScaleByNovoGrad`] transformation of the optimizer.
+        novograd: ScaleByNovoGradState<P, S>,
 
         /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
         learning_rate: ScaleByScheduleState<P>,
@@ -423,9 +425,9 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> NovoGradState<P, S> {
-    /// Returns the state of the [`ScaleByNovograd`] transformation of the optimizer.
+    /// Returns the state of the [`ScaleByNovoGrad`] transformation of the optimizer.
     #[inline]
-    pub fn novograd(&self) -> &ScaleByNovogradState<P, S> {
+    pub fn novograd(&self) -> &ScaleByNovoGradState<P, S> {
         &self.novograd
     }
 
@@ -456,7 +458,7 @@ impl<P: Parameter, S> NovoGradState<P, S> {
 /// inside the square root for numerical stability. The operations on `aₜ` and `mₜ` are element-wise. The defaults are
 /// `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-6`, `ε̄ = 0`, and `λ = 0`.
 ///
-/// It is the chain of [`ScaleByNovograd`] and [`ScaleBySchedule::learning_rate`].
+/// It is the chain of [`ScaleByNovoGrad`] and [`ScaleBySchedule::learning_rate`].
 ///
 /// # References
 ///
@@ -465,7 +467,7 @@ impl<P: Parameter, S> NovoGradState<P, S> {
 #[derive(Clone, Debug)]
 pub struct NovoGrad<Sc: Schedule> {
     /// Transformation that rescales the gradients.
-    novograd: ScaleByNovograd,
+    novograd: ScaleByNovoGrad,
 
     /// Transformation that scales the updates by the negated learning rate.
     learning_rate: ScaleBySchedule<Sc>,
@@ -476,13 +478,13 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     /// learning rate) and default values for all other hyperparameters.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
-            novograd: ScaleByNovograd::new().with_epsilon(1e-6).unwrap(),
+            novograd: ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap(),
             learning_rate: ScaleBySchedule::learning_rate(learning_rate),
         }
     }
 
     /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
-    /// [`ScaleByNovograd::with_beta1`]).
+    /// [`ScaleByNovoGrad::with_beta1`]).
     ///
     /// # Errors
     ///
@@ -493,7 +495,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     }
 
     /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByNovograd::with_beta2`]).
+    /// [`ScaleByNovoGrad::with_beta2`]).
     ///
     /// # Errors
     ///
@@ -504,7 +506,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     }
 
     /// Returns this optimizer with `epsilon` as the term that is added for numerical stability outside of square roots
-    /// (refer to [`ScaleByNovograd::with_epsilon`]).
+    /// (refer to [`ScaleByNovoGrad::with_epsilon`]).
     ///
     /// # Errors
     ///
@@ -515,7 +517,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     }
 
     /// Returns this optimizer with `epsilon_root` as the term that is added inside square roots (refer to
-    /// [`ScaleByNovograd::with_epsilon_root`]).
+    /// [`ScaleByNovoGrad::with_epsilon_root`]).
     ///
     /// # Errors
     ///
@@ -526,7 +528,7 @@ impl<Sc: Schedule> NovoGrad<Sc> {
     }
 
     /// Returns this optimizer with `weight_decay` as the multiple of the parameters that is added to the normalized
-    /// gradients (refer to [`ScaleByNovograd::with_weight_decay`]).
+    /// gradients (refer to [`ScaleByNovoGrad::with_weight_decay`]).
     ///
     /// # Errors
     ///
@@ -536,9 +538,9 @@ impl<Sc: Schedule> NovoGrad<Sc> {
         Ok(self)
     }
 
-    /// Returns the [`ScaleByNovograd`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByNovoGrad`] transformation of this optimizer, which holds its rescaling hyperparameters.
     #[inline]
-    pub fn novograd(&self) -> &ScaleByNovograd {
+    pub fn novograd(&self) -> &ScaleByNovoGrad {
         &self.novograd
     }
 
@@ -734,6 +736,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adadelta<Sc> {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::LinearSchedule;
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
 
     use super::*;
@@ -744,6 +747,7 @@ mod tests {
         assert_eq!(optimizer.rms(), &ScaleByRms::new());
         assert!(!optimizer.centered());
         assert_eq!(optimizer.momentum(), None);
+
         let optimizer = optimizer
             .with_decay(0.5)
             .unwrap()
@@ -789,18 +793,36 @@ mod tests {
                 "$.learning_rate.count",
             ],
         );
-        assert_eq!(state_paths(&RmsProp::new(0.1f64).with_centered(true).with_momentum(0.9).unwrap()).len(), 8);
+
+        let optimizer = RmsProp::new(0.1f64).with_centered(true).with_momentum(0.9).unwrap();
+        assert_eq!(
+            state_paths(&optimizer),
+            vec![
+                "$.stddev[0].count",
+                "$.stddev[0].first_moments[\"bias\"]",
+                "$.stddev[0].first_moments[\"weights\"]",
+                "$.stddev[0].second_moments[\"bias\"]",
+                "$.stddev[0].second_moments[\"weights\"]",
+                "$.learning_rate.count",
+                "$.momentum[0].trace[\"bias\"]",
+                "$.momentum[0].trace[\"weights\"]",
+            ],
+        );
     }
 
     #[test]
     fn test_rms_prop_update() {
-        // The RMS updates `2 / √2` and `1 / √1.5` of the transformation tests are scaled by `-0.5`, and the momentum
-        // `0.5` accumulates them after the learning rate.
-        let optimizer =
-            RmsProp::new(0.5f64).with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
+        // The learning rate halves between updates. Momentum must retain the first update at its original rate.
+        let optimizer = RmsProp::new(LinearSchedule::new(0.5, 0.25, 1).unwrap())
+            .with_decay(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_in_sqrt(false);
         let first = -0.5 * (1.0f32 / 2.0f32.sqrt() * 2.0);
-        let second = -0.5 * (1.0f32 / 1.5f32.sqrt());
+        let second = -0.25 * (1.0f32 / 1.5f32.sqrt());
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![first], vec![second]]);
+
         let with_momentum = optimizer.clone().with_momentum(0.5).unwrap();
         assert_eq!(
             vector_updates(&with_momentum, &[0.0], &[&[2.0], &[1.0]]),
@@ -811,94 +833,12 @@ mod tests {
         let centered = optimizer.with_centered(true);
         assert_eq!(
             vector_updates(&centered, &[0.0], &[&[2.0], &[4.0]]),
-            vec![vec![-1.0], vec![-0.5 * (1.0f32 / 2.75f32.sqrt() * 4.0)],],
+            vec![vec![-1.0], vec![-0.25 * (1.0f32 / 2.75f32.sqrt() * 4.0)],],
         );
     }
 
     #[test]
-    fn test_adagrad_new() {
-        let optimizer = Adagrad::new(0.1f64);
-        assert_eq!(optimizer.rss(), &ScaleByRss::new());
-        assert!(matches!(
-            Adagrad::new(0.1f64).with_initial_accumulator_value(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`initial_accumulator_value` must be finite and non-negative but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_adagrad_update() {
-        // The Adagrad updates `[1, 0]` and `[3 / √13, 0]` of the transformation tests are scaled by `-0.5`.
-        let optimizer = Adagrad::new(0.5f64).with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.rss.sum_of_squares[\"bias\"]");
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
-            vec![vec![-0.5, -0.0], vec![-0.5 * (13.0f32.sqrt().recip() * 3.0), -0.0],],
-        );
-    }
-
-    #[test]
-    fn test_adadelta_new() {
-        let optimizer = Adadelta::new(0.1f64);
-        assert_eq!(optimizer.adadelta(), &ScaleByAdadelta::new());
-        assert_eq!(optimizer.weight_decay().rate(), 0.0);
-        let optimizer = optimizer
-            .with_rho(0.5)
-            .unwrap()
-            .with_epsilon(1.0)
-            .unwrap()
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_weight_decay_mask(|_| true);
-        assert_eq!((optimizer.adadelta().rho(), optimizer.adadelta().epsilon()), (0.5, 1.0));
-        assert_eq!(optimizer.weight_decay().rate(), 0.5);
-        assert_eq!(optimizer.learning_rate(), &0.1);
-    }
-
-    #[test]
-    fn test_adadelta_update() {
-        // The Adadelta updates of the transformation tests are scaled by `-0.5`. The weight decay is added to the
-        // gradients before they are rescaled, so the gradient `1` of the parameter `2` with the rate `0.5` behaves like
-        // the gradient `2`.
-        let optimizer = Adadelta::new(0.5f64).with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
-        assert_eq!(state_paths(&optimizer).len(), 5);
-        let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
-        let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
-        let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5 * first], vec![-0.5 * second]],
-        );
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[2.0], &[&[1.0]]), vec![vec![-0.5 * first]]);
-    }
-
-    #[test]
-    fn test_novo_grad_new() {
-        let optimizer = NovoGrad::new(0.1f64);
-        assert_eq!(optimizer.novograd(), &ScaleByNovograd::new().with_epsilon(1e-6).unwrap());
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap().with_epsilon_root(1e-3).unwrap();
-        assert_eq!((optimizer.novograd().weight_decay(), optimizer.novograd().epsilon_root()), (0.5, 1e-3));
-    }
-
-    #[test]
-    fn test_novo_grad_update() {
-        // The NovoGrad updates `[0.6, 0.8]` and `0.5 · [0.6, 0.8] + [0, 1] / √13` of the transformation tests are
-        // scaled by `-0.5`.
-        let optimizer =
-            NovoGrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.novograd.count");
-        assert_eq!(
-            vector_updates(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
-            vec![
-                vec![-0.5 * (3.0f32 / 5.0), -0.5 * (4.0f32 / 5.0)],
-                vec![-0.5 * (0.5f32 * (3.0f32 / 5.0) + 0.0), -0.5 * (0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt())],
-            ],
-        );
-    }
-
-    #[test]
-    fn test_rms_prop_optax_parity() {
+    fn test_rms_prop_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.rmsprop(0.1)`.
         const RMSPROP: [[f32; 9]; 4] = [
             [
@@ -1159,7 +1099,29 @@ mod tests {
     }
 
     #[test]
-    fn test_adagrad_optax_parity() {
+    fn test_adagrad_new() {
+        let optimizer = Adagrad::new(0.1f64);
+        assert_eq!(optimizer.rss(), &ScaleByRss::new());
+        assert!(matches!(
+            Adagrad::new(0.1f64).with_initial_accumulator_value(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`initial_accumulator_value` must be finite and non-negative but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_adagrad_update() {
+        // The Adagrad updates `[1, 0]` and `[3 / √13, 0]` of the transformation tests are scaled by `-0.5`.
+        let optimizer = Adagrad::new(0.5f64).with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(state_paths(&optimizer)[0], "$.rss.sum_of_squares[\"bias\"]");
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
+            vec![vec![-0.5, -0.0], vec![-0.5 * (13.0f32.sqrt().recip() * 3.0), -0.0],],
+        );
+    }
+
+    #[test]
+    fn test_adagrad_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adagrad(0.1)`.
         const ADAGRAD: [[f32; 9]; 4] = [
             [
@@ -1211,7 +1173,45 @@ mod tests {
     }
 
     #[test]
-    fn test_adadelta_optax_parity() {
+    fn test_adadelta_new() {
+        let optimizer = Adadelta::new(0.1f64);
+        assert_eq!(optimizer.adadelta(), &ScaleByAdadelta::new());
+        assert_eq!(optimizer.weight_decay().rate(), 0.0);
+
+        let optimizer = optimizer
+            .with_rho(0.5)
+            .unwrap()
+            .with_epsilon(1.0)
+            .unwrap()
+            .with_weight_decay(0.5)
+            .unwrap()
+            .with_weight_decay_mask(|_| true);
+        assert_eq!((optimizer.adadelta().rho(), optimizer.adadelta().epsilon()), (0.5, 1.0));
+        assert_eq!(optimizer.weight_decay().rate(), 0.5);
+        assert_eq!(optimizer.learning_rate(), &0.1);
+    }
+
+    #[test]
+    fn test_adadelta_update() {
+        // The Adadelta updates of the transformation tests are scaled by `-0.5`. The weight decay is added to the
+        // gradients before they are rescaled, so the gradient `1` of the parameter `2` with the rate `0.5` behaves like
+        // the gradient `2`.
+        let optimizer = Adadelta::new(0.5f64).with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
+        assert_eq!(state_paths(&optimizer).len(), 5);
+        let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
+        let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
+        let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-0.5 * first], vec![-0.5 * second]],
+        );
+
+        let optimizer = optimizer.with_weight_decay(0.5).unwrap();
+        assert_eq!(vector_updates(&optimizer, &[2.0], &[&[1.0]]), vec![vec![-0.5 * first]]);
+    }
+
+    #[test]
+    fn test_adadelta_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adadelta(0.1)`.
         const ADADELTA: [[f32; 9]; 4] = [
             [
@@ -1322,7 +1322,32 @@ mod tests {
     }
 
     #[test]
-    fn test_novo_grad_optax_parity() {
+    fn test_novo_grad_new() {
+        let optimizer = NovoGrad::new(0.1f64);
+        assert_eq!(optimizer.novograd(), &ScaleByNovoGrad::new().with_epsilon(1e-6).unwrap());
+
+        let optimizer = optimizer.with_weight_decay(0.5).unwrap().with_epsilon_root(1e-3).unwrap();
+        assert_eq!((optimizer.novograd().weight_decay(), optimizer.novograd().epsilon_root()), (0.5, 1e-3));
+    }
+
+    #[test]
+    fn test_novo_grad_update() {
+        // The NovoGrad updates `[0.6, 0.8]` and `0.5 · [0.6, 0.8] + [0, 1] / √13` of the transformation tests are
+        // scaled by `-0.5`.
+        let optimizer =
+            NovoGrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(state_paths(&optimizer)[0], "$.novograd.count");
+        assert_eq!(
+            vector_updates(&optimizer, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
+            vec![
+                vec![-0.5 * (3.0f32 / 5.0), -0.5 * (4.0f32 / 5.0)],
+                vec![-0.5 * (0.5f32 * (3.0f32 / 5.0) + 0.0), -0.5 * (0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt())],
+            ],
+        );
+    }
+
+    #[test]
+    fn test_novo_grad_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.novograd(0.1)`.
         const NOVOGRAD: [[f32; 9]; 4] = [
             [

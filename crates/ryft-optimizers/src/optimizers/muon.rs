@@ -10,15 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
-use ryft_core::{DataType, Mul, Parameter, ParameterPath, Parameterized};
+use ryft_core::{DataType, Parameter, ParameterError, ParameterPath, Parameterized};
 
 use crate::macros::parameterized_state;
-use crate::transformations::muon::static_shape;
+use crate::optimizers::adam::{AdamW, AdamWState};
 use crate::{
-    AdamW, AdamWState, AddDecayedWeights, ClipByGlobalNorm, LeafPath, MuonDimensionNumbers, Optimizer, OptimizerError,
-    OptimizerValue, ScaleByDimuon, ScaleByDimuonState, ScaleByMuon, ScaleByMuonState, ScaleBySchedule,
-    ScaleByScheduleState, Schedule, SelectedLeaves, UpdateArguments, convert_to, statistic_data_type,
-    validate_non_negative, validate_structure,
+    AddDecayedWeights, ClipByGlobalNorm, LeafPath, MuonDimensionNumbers, Optimizer, OptimizerError, OptimizerValue,
+    ScaleByDimuon, ScaleByDimuonState, ScaleByMuon, ScaleByMuonState, ScaleBySchedule, ScaleByScheduleState, Schedule,
+    SelectedLeaves, UpdateArguments, validate_non_negative, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -100,7 +99,9 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// AdamW. [`Self::with_adam`] replaces the AdamW optimizer (e.g., to change its decay rates, weight decay, or learning
 /// rate). Muon selects leaves itself because the default selection depends on their ranks, while
 /// [`Partition`](crate::Partition) selects leaves by path. Neither part requires [`UpdateArguments`], so Muon passes
-/// empty arguments to both.
+/// empty arguments to both. The weight decay masks of both parts see the original parameter paths. Distinct leaves
+/// with the same path (e.g., map keys with identical [`Debug`] output) are rejected with
+/// [`ParameterError::DuplicateParameterPaths`].
 ///
 /// The matrix leaves are updated with the chain of [`ScaleByMuon`], the shape scaling, [`AddDecayedWeights`], and
 /// [`ScaleBySchedule::learning_rate`].
@@ -156,7 +157,8 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self
     }
 
-    /// Returns this optimizer with `adam` as the optimizer of the leaves that are not matrices.
+    /// Returns this optimizer with `adam` as the optimizer of the leaves that are not matrices. Its weight decay mask
+    /// sees the paths of those leaves in the original parameters.
     #[inline]
     pub fn with_adam(mut self, adam: AdamW<Sc>) -> Self {
         self.adam = adam;
@@ -261,75 +263,43 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self.learning_rate.schedule()
     }
 
-    /// Returns the partition of the leaves of `structure` into the [`SelectedLeaves`] of the matrix leaves, with the
-    /// dimension numbers of every matrix leaf, and the [`SelectedLeaves`] of all other leaves.
-    #[allow(clippy::type_complexity)]
+    /// Partitions `parameters` once, reporting each matrix selection to `on_matrix` so its dimension numbers can be
+    /// reused for the update.
     fn partition<P: OptimizerValue, S: Parameterized<P>>(
         &self,
-        structure: &S,
-    ) -> Result<(SelectedLeaves<P>, HashMap<ParameterPath, MuonDimensionNumbers>, SelectedLeaves<P>), OptimizerError>
-    {
+        parameters: &S,
+        mut on_matrix: impl FnMut(&LeafPath, MuonDimensionNumbers),
+    ) -> Result<(SelectedLeaves<P>, SelectedLeaves<P>), OptimizerError> {
         let mut matrices = SelectedLeaves::new();
-        let mut dimension_numbers = HashMap::new();
         let mut others = SelectedLeaves::new();
-        for (path, leaf) in structure.named_parameters() {
-            match self.muon.matrix_dimension_numbers(&path, leaf.r#type().rank()) {
-                Some(numbers) => {
-                    dimension_numbers.insert(ParameterPath::root().key(LeafPath::new(path.clone())), numbers);
-                    matrices.insert(LeafPath::new(path), leaf.clone());
-                }
-                None => {
-                    others.insert(LeafPath::new(path), leaf.clone());
-                }
+        for (path, leaf) in parameters.named_parameters() {
+            // The two groups are merged by path, so even a collision across groups would lose a leaf.
+            let path = LeafPath::new(path);
+            if matrices.contains_key(&path) || others.contains_key(&path) {
+                return Err(ParameterError::DuplicateParameterPaths { paths: vec![path.to_string()] }.into());
+            }
+
+            if let Some(numbers) = self.muon.matrix_dimension_numbers(path.path(), leaf.r#type().rank()) {
+                on_matrix(&path, numbers);
+                matrices.insert(path, leaf.clone());
+            } else {
+                others.insert(path, leaf.clone());
             }
         }
-        Ok((matrices, dimension_numbers, others))
+        Ok((matrices, others))
     }
 
-    /// Returns the [`ScaleByMuon`] transformation of the [`SelectedLeaves`] of the matrix leaves, whose dimension
-    /// numbers are `dimension_numbers` by the paths of those leaves.
-    fn selected_muon(&self, dimension_numbers: HashMap<ParameterPath, MuonDimensionNumbers>) -> ScaleByMuon {
-        self.muon.clone().with_dimension_numbers(move |path| dimension_numbers.get(path).cloned())
-    }
-
-    /// Returns the [`AddDecayedWeights`] transformation of the [`SelectedLeaves`] of the matrix leaves, which applies
-    /// the mask of this optimizer to the paths of the parameters.
-    fn selected_weight_decay<P: Parameter>(
-        &self,
-        matrices: &SelectedLeaves<P>,
-    ) -> Result<AddDecayedWeights, OptimizerError> {
-        let decaying = matrices
+    /// Evaluates `decay` on the original paths and translates the results into paths in `leaves`.
+    fn selected_mask<P: Parameter>(
+        decay: &AddDecayedWeights,
+        leaves: &SelectedLeaves<P>,
+    ) -> impl 'static + Fn(&ParameterPath) -> bool + Send + Sync {
+        let decaying = leaves
             .keys()
-            .filter(|path| self.weight_decay.decays(path.path()))
+            .filter(|path| decay.decays(path.path()))
             .map(|path| ParameterPath::root().key(path.clone()))
             .collect::<HashSet<_>>();
-        Ok(AddDecayedWeights::new(self.weight_decay.rate())?.with_mask(move |path| decaying.contains(path)))
-    }
-
-    /// Returns `updates` scaled by the fan in and fan out of each matrix as specified by `dimension_numbers`.
-    fn scale_by_shape<P: OptimizerValue>(
-        &self,
-        updates: SelectedLeaves<P>,
-        dimension_numbers: &HashMap<ParameterPath, MuonDimensionNumbers>,
-    ) -> Result<SelectedLeaves<P>, OptimizerError> {
-        updates
-            .into_iter()
-            .map(|(path, update)| {
-                let shape = static_shape("ScaleByMuon", &update)?;
-                let (_, reduction_axes, output_axes) =
-                    dimension_numbers[&ParameterPath::root().key(path.clone())].resolve(&shape)?;
-                let fan_in = reduction_axes.iter().map(|axis| shape[*axis]).product::<usize>() as f64;
-                let fan_out = output_axes.iter().map(|axis| shape[*axis]).product::<usize>() as f64;
-                let scale = match self.consistent_root_mean_square {
-                    Some(root_mean_square) => fan_in.max(fan_out).sqrt() * root_mean_square,
-                    None => (fan_out / fan_in).max(1.0).sqrt(),
-                };
-                let data_type = update.r#type().data_type();
-                let statistic_type = statistic_data_type(data_type);
-                let update = convert_to(&update, statistic_type)?;
-                Ok((path, convert_to(&Mul::mul(&update.fill_like(scale)?, &update)?, data_type)?))
-            })
-            .collect()
+        move |path| decaying.contains(path)
     }
 }
 
@@ -350,10 +320,10 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
     type State<S: Parameterized<P>> = MuonState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        let (matrices, dimension_numbers, others) = self.partition(parameters)?;
+        let (matrices, others) = self.partition(parameters, |_, _| {})?;
         let mut state = MuonState { muon: Vec::new(), learning_rate: Vec::new(), adam: Vec::new(), leaf: PhantomData };
         if !matrices.is_empty() {
-            state.muon.push(self.selected_muon(dimension_numbers).initialize(&matrices)?);
+            state.muon.push(self.muon.initialize(&matrices)?);
             state.learning_rate.push(self.learning_rate.initialize(&matrices)?);
         }
         if !others.is_empty() {
@@ -369,26 +339,56 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows `optax.contrib.muon`, whose partition is applied by selecting the leaves of each part.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
-        let (mut matrix_updates, dimension_numbers, mut other_updates) = self.partition(&gradients)?;
-        let (matrix_parameters, _, other_parameters) = self.partition(parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
+
+        // Keep the original order for reconstruction and reuse the parameter selections for the gradients.
+        let mut dimension_numbers = HashMap::new();
+        let (matrix_parameters, other_parameters) = self.partition(parameters, |path, numbers| {
+            dimension_numbers.insert(ParameterPath::root().key(path.clone()), numbers);
+        })?;
+        let structure = gradients.parameter_structure();
+        let mut matrix_updates = SelectedLeaves::new();
+        let mut other_updates = SelectedLeaves::new();
+        for (path, gradient) in paths.iter().zip(gradients.into_parameters()) {
+            let path = LeafPath::new(path.clone());
+            if matrix_parameters.contains_key(&path) {
+                matrix_updates.insert(path, gradient);
+            } else {
+                other_updates.insert(path, gradient);
+            }
+        }
+
         let MuonState { muon, learning_rate, adam, .. } = state;
         let mut next_state =
             MuonState { muon: Vec::new(), learning_rate: Vec::new(), adam: Vec::new(), leaf: PhantomData };
         let empty = UpdateArguments::new();
+
         if let (Some(muon), Some(learning_rate)) = (muon.into_iter().next(), learning_rate.into_iter().next()) {
-            let weight_decay = self.selected_weight_decay(&matrix_parameters)?;
-            let (updates, muon) = self.selected_muon(dimension_numbers.clone()).update(
+            let (mut updates, muon) = self.muon.update_matrices(
                 matrix_updates,
                 muon,
                 &matrix_parameters,
-                &empty,
+                |path, _| dimension_numbers.remove(path),
+                |rows, columns| match self.consistent_root_mean_square {
+                    Some(root_mean_square) => (rows.max(columns) as f64).sqrt() * root_mean_square,
+                    None => (columns as f64 / rows as f64).max(1.0).sqrt(),
+                },
             )?;
-            let updates = self.scale_by_shape(updates, &dimension_numbers)?;
-            let (updates, ()) = weight_decay.update(updates, (), &matrix_parameters, &empty)?;
+
+            if self.weight_decay.rate() != 0.0 {
+                let selected;
+                let decay = if self.weight_decay.has_mask() {
+                    selected = self
+                        .weight_decay
+                        .clone()
+                        .with_mask(Self::selected_mask(&self.weight_decay, &matrix_parameters));
+                    &selected
+                } else {
+                    &self.weight_decay
+                };
+                (updates, ()) = decay.update(updates, (), &matrix_parameters, &empty)?;
+            }
             let (updates, learning_rate) =
                 self.learning_rate.update(updates, learning_rate, &matrix_parameters, &empty)?;
             matrix_updates = updates;
@@ -399,8 +399,17 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
                 message: "expected the state of `Muon` to have a state for its matrix leaves".to_string(),
             });
         }
+
         if let Some(adam) = adam.into_iter().next() {
-            let (updates, adam) = self.adam.update(other_updates, adam, &other_parameters, &empty)?;
+            let selected_adam;
+            let optimizer = if self.adam.weight_decay().rate() == 0.0 || !self.adam.weight_decay().has_mask() {
+                &self.adam
+            } else {
+                let mask = Self::selected_mask(self.adam.weight_decay(), &other_parameters);
+                selected_adam = self.adam.clone().with_weight_decay_mask(mask);
+                &selected_adam
+            };
+            let (updates, adam) = optimizer.update(other_updates, adam, &other_parameters, &empty)?;
             other_updates = updates;
             next_state.adam.push(adam);
         } else if !other_updates.is_empty() {
@@ -410,10 +419,9 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
             });
         }
 
-        let structure = gradients.parameter_structure();
-        let updates = gradients
-            .into_named_parameters()
-            .map(|(path, _)| {
+        let updates = paths
+            .into_iter()
+            .map(|path| {
                 let path = LeafPath::new(path);
                 matrix_updates.remove(&path).or_else(|| other_updates.remove(&path)).ok_or_else(|| {
                     OptimizerError::StructureMismatch {
@@ -628,7 +636,7 @@ mod tests {
 
     use ryft_core::Array;
 
-    use crate::tests::{assert_parity, assert_parity_with_tolerance, parity_updates};
+    use crate::tests::{RedactedKey, assert_parity, assert_parity_with_tolerance, parity_updates};
     use crate::transformations::muon::tests::{
         REFERENCE_TOLERANCE, assert_close, assert_reference, iterate, matrix_norms, reference_leaf, reference_updates,
         standard,
@@ -645,7 +653,6 @@ mod tests {
         assert_eq!(optimizer.adam().weight_decay().rate(), 0.0);
         assert_eq!(optimizer.consistent_root_mean_square(), None);
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
-        assert!(format!("{optimizer:?}").starts_with("Muon { muon: ScaleByMuon {"));
     }
 
     #[test]
@@ -669,6 +676,7 @@ mod tests {
         assert_eq!(optimizer.adam().learning_rate(), &0.01);
         assert_eq!(optimizer.consistent_root_mean_square(), Some(0.2));
         assert_eq!(optimizer.weight_decay().rate(), 0.1);
+
         assert!(matches!(
             Muon::new(0.02).with_consistent_root_mean_square(Some(-1.0)),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -701,6 +709,19 @@ mod tests {
         // Without matrix leaves, there is no Muon state.
         let state = Muon::new(0.02).initialize(&vec![Array::scalar(1.0f32).unwrap()]).unwrap();
         assert!(state.muon().is_none() && state.learning_rate().is_none() && state.adam().is_some());
+    }
+
+    #[test]
+    fn test_muon_initialize_duplicate_paths() {
+        let parameters = BTreeMap::from([
+            (RedactedKey(1), Array::scalar(1f32).unwrap()),
+            (RedactedKey(2), Array::matrix(1, 1, vec![1f32]).unwrap()),
+        ]);
+        assert!(matches!(
+            Muon::new(1.0).initialize(&parameters),
+            Err(OptimizerError::Parameter(ParameterError::DuplicateParameterPaths { paths }))
+                if paths == ["$[[private]]"],
+        ));
     }
 
     #[test]
@@ -742,7 +763,40 @@ mod tests {
     }
 
     #[test]
-    fn test_muon_optax_parity() {
+    fn test_muon_update_weight_decay_masks() {
+        // Both predicates use paths from the original vector. Zero gradients isolate the decay on each branch.
+        let adam = AdamW::new(1.0)
+            .with_weight_decay(0.5)
+            .unwrap()
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().index(0));
+        let optimizer = Muon::new(1.0)
+            .with_adam(adam)
+            .with_weight_decay(0.25)
+            .unwrap()
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().index(1));
+        let parameters = vec![
+            Array::scalar(2f32).unwrap(),
+            Array::matrix(1, 1, vec![2f32]).unwrap(),
+            Array::scalar(2f32).unwrap(),
+            Array::matrix(1, 1, vec![2f32]).unwrap(),
+        ];
+        let gradients = vec![
+            Array::scalar(0f32).unwrap(),
+            Array::matrix(1, 1, vec![0f32]).unwrap(),
+            Array::scalar(0f32).unwrap(),
+            Array::matrix(1, 1, vec![0f32]).unwrap(),
+        ];
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates[0].elements::<f32>().unwrap(), vec![-1.0]);
+        assert_eq!(updates[1].elements::<f32>().unwrap(), vec![-0.5]);
+        assert_eq!(updates[2].elements::<f32>().unwrap(), vec![0.0]);
+        assert_eq!(updates[3].elements::<f32>().unwrap(), vec![0.0]);
+    }
+
+    #[test]
+    fn test_muon_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.contrib.muon(0.1)`. The `weights` matrix goes through the Newton–Schulz iterations
         // and the `bias` vector through Adam with Nesterov momentum.
         const DEFAULT: [[f32; 9]; 4] = [
@@ -855,7 +909,6 @@ mod tests {
         assert_eq!(optimizer.learning_rate(), &0.02);
         assert_eq!(optimizer.dimuon(), &ScaleByDimuon::new());
         assert_eq!(optimizer.clipping(), None);
-        assert!(format!("{optimizer:?}").starts_with("Dimuon { clipping: None, dimuon: ScaleByDimuon {"));
     }
 
     #[test]
@@ -881,6 +934,7 @@ mod tests {
         );
         assert_eq!(optimizer.clipping(), Some(&ClipByGlobalNorm::new(1.5).unwrap()));
         assert_eq!(optimizer.with_gradient_clipping_norm(None).unwrap().clipping(), None);
+
         assert!(matches!(
             Dimuon::new(0.02).with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })

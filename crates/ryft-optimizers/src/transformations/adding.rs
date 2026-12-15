@@ -7,7 +7,7 @@ use ryft_core::{Add, Mul, ParameterPath, Parameterized};
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, statistic_data_type, validate_finite,
-    validate_structure,
+    validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -62,6 +62,11 @@ impl AddDecayedWeights {
         self.rate
     }
 
+    /// Returns whether a transformation that groups the parameters must translate a path predicate.
+    pub(crate) fn has_mask(&self) -> bool {
+        self.mask.is_some()
+    }
+
     /// Returns whether this transformation decays the leaf at `path`, which is the case for every leaf when it has no
     /// mask.
     #[inline]
@@ -96,21 +101,24 @@ impl<P: OptimizerValue> Optimizer<P> for AddDecayedWeights {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // A zero rate returns the updates unchanged, as `optax.add_decayed_weights` does, so that parameters that are
-        // not finite do not turn the updates into NaNs.
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
+
+        // Multiplying a non-finite parameter by zero would turn its update into a NaN.
         if self.rate == 0.0 {
             return Ok((gradients, state));
         }
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
-            .zip(parameters.named_parameters())
-            .map(|(update, (path, parameter))| {
+            .zip(parameters.parameters())
+            .zip(paths)
+            .map(|((update, parameter), path)| {
                 if !self.decays(&path) {
                     return Ok(update);
                 }
+
                 let data_type = update.r#type().data_type();
                 let statistic_type = statistic_data_type(data_type);
                 let parameter = convert_to(parameter, statistic_type)?;
@@ -135,6 +143,7 @@ mod tests {
     #[test]
     fn test_add_decayed_weights_new() {
         assert_eq!(AddDecayedWeights::new(0.5).unwrap().rate(), 0.5);
+
         assert!(matches!(
             AddDecayedWeights::new(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rate` must be finite but got `inf`",
@@ -178,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn test_add_decayed_weights_optax_parity() {
+    fn test_add_decayed_weights_update_reference_values() {
         // Optax 9ecde04b: `optax.add_decayed_weights(0.1)`.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.15, -0.3, 0.5, 0.5, -0.15, 0.22500001, -0.5, 0.65, -0.52500004],
@@ -186,6 +195,7 @@ mod tests {
             [0.36650002, -0.218, 0.08499999, 0.034999996, 0.008500002, 0.46225, -0.0150000155, 0.6165, -0.040250003],
             [0.30315, 0.010200009, -0.056499988, 0.2885, -0.34065002, 0.10847501, -0.71650004, 0.47815007, 0.35572502],
         ];
+
         assert_parity(&parity_updates(&AddDecayedWeights::new(0.1).unwrap()), &EXPECTED);
     }
 }

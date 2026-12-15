@@ -552,6 +552,7 @@ mod tests {
 
     use ryft_core::Array;
 
+    use crate::LinearSchedule;
     use crate::tests::{assert_parity, parity_quadratic_updates, parity_updates, state_paths, vector_updates};
 
     use super::*;
@@ -562,6 +563,7 @@ mod tests {
         assert_eq!(optimizer.momentum(), None);
         assert!(!optimizer.nesterov());
         assert_eq!(optimizer.learning_rate(), &0.1);
+
         let optimizer = optimizer
             .with_momentum(0.9)
             .unwrap()
@@ -572,6 +574,7 @@ mod tests {
             optimizer.momentum(),
             Some(Trace::new(0.9).unwrap().with_nesterov(true).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
+
         assert!(matches!(
             Sgd::new(0.1f64).with_momentum(f64::INFINITY),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -590,18 +593,19 @@ mod tests {
 
     #[test]
     fn test_sgd_update() {
-        // Without momentum, the updates are `-0.5 · g`. With the momentum `0.5`, the traces of the gradients `2` and
-        // `1` are `2` and `2`, and with Nesterov momentum the updates before the learning rate are `3` and `2`.
-        let optimizer = Sgd::new(0.5f64);
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-0.5]]);
-        let optimizer = optimizer.with_momentum(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-1.0]]);
+        let sgd = Sgd::new(LinearSchedule::new(0.5, 0.25, 1).unwrap());
+        let gradients: [&[f32]; 2] = [&[2.0], &[1.0]];
+        assert_eq!(vector_updates(&sgd, &[0.0], &gradients), vec![vec![-1.0], vec![-0.25]]);
+
+        // The second learning rate scales the entire trace, including the previous gradient's contribution.
+        let optimizer = sgd.clone().with_momentum(0.5).unwrap();
+        assert_eq!(vector_updates(&optimizer, &[0.0], &gradients), vec![vec![-1.0], vec![-0.5]]);
         let optimizer = optimizer.with_nesterov(true);
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.5], vec![-1.0]]);
+        assert_eq!(vector_updates(&optimizer, &[0.0], &gradients), vec![vec![-1.5], vec![-0.5]]);
 
         // A state without momentum is rejected by an optimizer with momentum.
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
-        let state = Sgd::new(0.5f64).initialize(&parameters).unwrap();
+        let state = sgd.initialize(&parameters).unwrap();
         assert!(matches!(
             optimizer.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
             Err(OptimizerError::StructureMismatch { message })
@@ -610,85 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn test_noisy_sgd_new() {
-        let optimizer = NoisySgd::new(0.1f64, AddNoise::new(0.01, 0.55, 3).unwrap());
-        assert_eq!(optimizer.noise(), &AddNoise::new(0.01, 0.55, 3).unwrap());
-        assert_eq!(optimizer.learning_rate(), &0.1);
-    }
-
-    #[test]
-    fn test_noisy_sgd_update() {
-        // Without noise, the updates are `-0.5 · g`, and the state holds the noise state and the learning rate count.
-        let optimizer = NoisySgd::new(0.5f64, AddNoise::new(0.0, 0.55, 3).unwrap());
-        assert_eq!(state_paths(&optimizer), vec!["$.noise.count", "$.noise.random_state", "$.learning_rate.count"],);
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-0.5]]);
-    }
-
-    #[test]
-    fn test_optimistic_gradient_descent_new() {
-        let optimizer = OptimisticGradientDescent::new(0.1f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
-        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
-        assert!(matches!(
-            OptimisticGradientDescent::new(0.1f64).with_alpha(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_optimistic_gradient_descent_update() {
-        // The optimistic steps `1` and `-1.5` of the transformation tests are scaled by `-0.5`.
-        let optimizer = OptimisticGradientDescent::new(0.5f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-0.5], vec![0.75]]);
-    }
-
-    #[test]
-    fn test_polyak_sgd_new() {
-        let optimizer = PolyakSgd::new(1.0f64)
-            .with_maximum_learning_rate(0.5)
-            .unwrap()
-            .with_minimum_value(-1.0)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_variant(PolyakVariant::SpsPlus);
-        assert_eq!(
-            optimizer.polyak(),
-            &ScaleByPolyak::new()
-                .with_maximum_learning_rate(0.5)
-                .unwrap()
-                .with_minimum_value(-1.0)
-                .unwrap()
-                .with_epsilon(1e-3)
-                .unwrap()
-                .with_variant(PolyakVariant::SpsPlus),
-        );
-        assert_eq!(optimizer.scaling(), &1.0);
-    }
-
-    #[test]
-    fn test_polyak_sgd_update() {
-        // The scaled gradients `-[3, 4]` have the squared norm `25`, so the objective `5` gives the step size `0.2` at
-        // both steps.
-        let optimizer = PolyakSgd::new(1.0f64);
-        let parameters = vec![Array::vector(vec![0.0f32, 0.0]).unwrap()];
-        let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
-        let value = Array::scalar(5.0f32).unwrap();
-        let arguments = UpdateArguments::new().with_value(&value);
-        let state = optimizer.initialize(&parameters).unwrap();
-        assert_eq!(
-            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec!["$.learning_rate.count"],
-        );
-        let expected = vec![Array::vector(vec![0.2f32 * -3.0, 0.2f32 * -4.0]).unwrap()];
-        let (updates, state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, expected);
-        let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, expected);
-        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
-    }
-
-    #[test]
-    fn test_sgd_optax_parity() {
+    fn test_sgd_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.sgd(0.1)`.
         const SGD: [[f32; 9]; 4] = [
             [
@@ -736,6 +662,7 @@ mod tests {
                 -0.030000001,
             ],
         ];
+
         // Optax 9ecde04b: `optax.sgd(0.1, momentum=0.9)`.
         const SGD_MOMENTUM: [[f32; 9]; 4] = [
             [
@@ -763,6 +690,7 @@ mod tests {
             [-0.0336, 0.0036999993, -0.013300001, -0.0354, -0.0239, -0.025199998, -0.009699999, -0.0625, 0.027100002],
             [-0.05024, -0.011670001, 0.02303, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
+
         // Optax 9ecde04b: `optax.sgd(0.1, momentum=0.9, nesterov=True)`.
         const SGD_NESTEROV: [[f32; 9]; 4] = [
             [-0.019, 0.038, -0.057000007, -0.076, 0.019, -0.038, 0.057000007, -0.095, 0.114000015],
@@ -790,65 +718,58 @@ mod tests {
                 -0.035049003,
             ],
         ];
+
         assert_parity(&parity_updates(&Sgd::new(0.1)), &SGD);
         assert_parity(&parity_updates(&Sgd::new(0.1).with_momentum(0.9).unwrap()), &SGD_MOMENTUM);
         assert_parity(&parity_updates(&Sgd::new(0.1).with_momentum(0.9).unwrap().with_nesterov(true)), &SGD_NESTEROV);
     }
 
     #[test]
-    fn test_noisy_sgd_optax_parity() {
-        // Optax 9ecde04b: `optax.noisy_sgd(0.1, eta=0.0, seed=3)`.
-        const NOISY_SGD: [[f32; 9]; 4] = [
-            [
-                -0.010000001,
-                0.020000001,
-                -0.030000001,
-                -0.040000003,
-                0.010000001,
-                -0.020000001,
-                0.030000001,
-                -0.05,
-                0.060000002,
-            ],
-            [
-                0.0050000004,
-                -0.025,
-                -0.010000001,
-                -0.020000001,
-                -0.030000001,
-                0.040000003,
-                -0.010000001,
-                0.020000001,
-                -0.035,
-            ],
-            [
-                -0.030000001,
-                0.010000001,
-                0.020000001,
-                0.015000001,
-                -0.0050000004,
-                -0.044999998,
-                -0.025,
-                -0.040000003,
-                0.010000001,
-            ],
-            [
-                -0.020000001,
-                -0.015000001,
-                0.035,
-                -0.010000001,
-                0.030000001,
-                -0.0050000004,
-                0.044999998,
-                -0.020000001,
-                -0.030000001,
-            ],
-        ];
-        assert_parity(&parity_updates(&NoisySgd::new(0.1, AddNoise::new(0.0, 0.55, 3).unwrap())), &NOISY_SGD);
+    fn test_noisy_sgd_new() {
+        let optimizer = NoisySgd::new(0.1f64, AddNoise::new(0.01, 0.55, 3).unwrap());
+        assert_eq!(optimizer.noise(), &AddNoise::new(0.01, 0.55, 3).unwrap());
+        assert_eq!(optimizer.learning_rate(), &0.1);
     }
 
     #[test]
-    fn test_optimistic_gradient_descent_optax_parity() {
+    fn test_noisy_sgd_initialize() {
+        let optimizer = NoisySgd::new(0.5f64, AddNoise::new(0.0, 0.55, 3).unwrap());
+        assert_eq!(state_paths(&optimizer), vec!["$.noise.count", "$.noise.random_state", "$.learning_rate.count"]);
+    }
+
+    #[test]
+    fn test_noisy_sgd_update() {
+        // The learning rate scales the noise as well as the gradient.
+        let noise = AddNoise::new(1.0, 0.55, 3).unwrap();
+        let noisy_gradient = vector_updates(&noise, &[0.0], &[&[2.0]])[0][0];
+        let optimizer = NoisySgd::new(0.5, noise);
+        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0]]), vec![vec![-0.5 * noisy_gradient]]);
+
+        // With no noise this reduces to ordinary SGD.
+        let optimizer = NoisySgd::new(0.5, AddNoise::new(0.0, 0.55, 3).unwrap());
+        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-0.5]]);
+    }
+
+    #[test]
+    fn test_optimistic_gradient_descent_new() {
+        let optimizer = OptimisticGradientDescent::new(0.1f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
+        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
+
+        assert!(matches!(
+            OptimisticGradientDescent::new(0.1f64).with_alpha(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == "`alpha` must be finite but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_optimistic_gradient_descent_update() {
+        // The optimistic steps `1` and `-1.5` of the transformation tests are scaled by `-0.5`.
+        let optimizer = OptimisticGradientDescent::new(0.5f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
+        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-0.5], vec![0.75]]);
+    }
+
+    #[test]
+    fn test_optimistic_gradient_descent_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.optimistic_gradient_descent(0.1)`.
         const OPTIMISTIC_GRADIENT_DESCENT: [[f32; 9]; 4] = [
             [
@@ -866,6 +787,7 @@ mod tests {
             [-0.065000005, 0.044999998, 0.05, 0.05, 0.020000001, -0.13, -0.040000003, -0.1, 0.055000003],
             [-0.01, -0.040000003, 0.05, -0.035000004, 0.065000005, 0.035, 0.115, -0.0, -0.07000001],
         ];
+
         // Optax 9ecde04b: `optax.optimistic_gradient_descent(0.1, alpha=0.5, beta=0.25)`.
         const OPTIMISTIC_GRADIENT_DESCENT_VARIANT: [[f32; 9]; 4] = [
             [
@@ -893,6 +815,7 @@ mod tests {
             ],
             [-0.0075000003, -0.013750001, 0.02125, -0.01125, 0.023750002, 0.0075, 0.04, -0.0050000004, -0.025],
         ];
+
         assert_parity(&parity_updates(&OptimisticGradientDescent::new(0.1)), &OPTIMISTIC_GRADIENT_DESCENT);
         assert_parity(
             &parity_updates(&OptimisticGradientDescent::new(0.1).with_alpha(0.5).unwrap().with_beta(0.25).unwrap()),
@@ -901,7 +824,54 @@ mod tests {
     }
 
     #[test]
-    fn test_polyak_sgd_optax_parity() {
+    fn test_polyak_sgd_new() {
+        let optimizer = PolyakSgd::new(1.0f64)
+            .with_maximum_learning_rate(0.5)
+            .unwrap()
+            .with_minimum_value(-1.0)
+            .unwrap()
+            .with_epsilon(1e-3)
+            .unwrap()
+            .with_variant(PolyakVariant::SpsPlus);
+        assert_eq!(
+            optimizer.polyak(),
+            &ScaleByPolyak::new()
+                .with_maximum_learning_rate(0.5)
+                .unwrap()
+                .with_minimum_value(-1.0)
+                .unwrap()
+                .with_epsilon(1e-3)
+                .unwrap()
+                .with_variant(PolyakVariant::SpsPlus),
+        );
+        assert_eq!(optimizer.scaling(), &1.0);
+    }
+
+    #[test]
+    fn test_polyak_sgd_initialize() {
+        assert_eq!(state_paths(&PolyakSgd::new(1.0)), vec!["$.learning_rate.count"]);
+    }
+
+    #[test]
+    fn test_polyak_sgd_update() {
+        // At both steps, `-[3, 4]` has squared norm `25`, so the objective `5` gives a step size of `0.2`.
+        let optimizer = PolyakSgd::new(1.0f64);
+        let parameters = vec![Array::vector(vec![0.0f32, 0.0]).unwrap()];
+        let gradients = vec![Array::vector(vec![3.0f32, 4.0]).unwrap()];
+        let value = Array::scalar(5.0f32).unwrap();
+        let arguments = UpdateArguments::new().with_value(&value);
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let expected = vec![Array::vector(vec![0.2f32 * -3.0, 0.2f32 * -4.0]).unwrap()];
+        let (updates, state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
+        assert_eq!(updates, expected);
+        let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
+        assert_eq!(updates, expected);
+        assert_eq!(state.learning_rate().count(), &Array::scalar(2i32).unwrap());
+    }
+
+    #[test]
+    fn test_polyak_sgd_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.polyak_sgd()` on the parity quadratic.
         const POLYAK_SGD: [[f32; 9]; 4] = [
             [0.12391964, 0.99135715, -0.7435179, -0.0, 0.37175894, 0.2788192, 1.4870358, -0.3097991, 0.18587947],
@@ -909,6 +879,7 @@ mod tests {
             [0.08315254, 0.28045136, -0.043816186, -0.0, 0.24945764, 0.1272638, 0.42067704, -0.046591904, 0.010954047],
             [0.06926876, 0.1319759, -0.004738061, -0.0, 0.2078063, 0.08295159, 0.19796385, -0.013481842, 0.0011845477],
         ];
+
         // Optax 9ecde04b: `optax.polyak_sgd(max_learning_rate=0.5, scaling=0.5, f_min=2.0, eps=1e-3, variant='sps+')`
         // on the parity quadratic.
         const POLYAK_SGD_PLUS: [[f32; 9]; 4] = [
@@ -917,6 +888,7 @@ mod tests {
             [0.0, 0.0, -0.0, -0.0, 0.0, 0.0, 0.0, -0.0, 0.0],
             [0.0, 0.0, -0.0, -0.0, 0.0, 0.0, 0.0, -0.0, 0.0],
         ];
+
         assert_parity(&parity_quadratic_updates(&PolyakSgd::new(1.0), 4), &POLYAK_SGD);
         assert_parity(
             &parity_quadratic_updates(

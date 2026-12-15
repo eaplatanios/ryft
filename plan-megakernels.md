@@ -12,9 +12,10 @@ bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-
 checked cyclic grids and exact schedule replay. Both machines favor static assignment.
 [Phase 8](#phase-8--one-native-device-communication-path) has a two-rank CUDA provider,
 [direct peer access](#phase-8a--immutable-peer-inputs-in-cutile) and optional
-[bounded staging in cuTile](#checked-staging-and-matrix-lowering-on-b200). On B200, [tuning the matrix
-computation](#local-matrix-computation-on-b200) cuts the resident product to 411 µs and the staged
-gather and product to 548 µs. The overlapped provider still leads at about 253 µs.
+[bounded staging in cuTile](#checked-staging-and-matrix-lowering-on-b200). On B200, [grouped rows
+and mixed matrix loads](#input-tile-reuse-on-b200) cut the resident product to 335 µs. A
+[gathered input](#gathered-inputs-on-b200) lets the matrix kernel read the result directly after
+one stream copy. The full operation fell from 548 to 389 µs. The overlapped provider still leads at 248 µs.
 Hardware qualification still needs Hopper and AMD GPUs.
 The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
@@ -395,11 +396,18 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
 - [x] Isolate the [resident matrix product](#local-matrix-computation-on-b200) with the same tiles and
       precision. Measure register pressure, stalls and tensor pipeline activity. Support bounded partial
       unrolling in `#[kernel]` and qualify separate schedules for the local and fused kernels.
-- [ ] Close the remaining throughput gap. Start with reuse of input tiles across output blocks and
-      overlap of input loads with independent products. Check generated code, cold compilation, traffic
-      and numerical results on both workloads. Keep the existing dot and addition rounding contract.
+- [x] Test [input tile reuse](#input-tile-reuse-on-b200) across output blocks and ways to issue loads
+      alongside independent products. Check generated code, cold compilation, traffic and numerical
+      results on both workloads. Keep the existing dot and addition rounding contract.
+- [x] Isolate the cost of materializing the gathered output and selecting between local and peer inputs.
+      Check register use and the dependencies between the gather store and independent reads. Keep
+      publication and alias checks. Compare copying [gathered inputs](#gathered-inputs-on-b200)
+      before and during the kernel while keeping the same contraction loop.
+- [ ] Close the remaining throughput gap. Improve the resident product with separate dot and addition
+      rounding. Measure the cost of the producer and fallback code in the same kernel before choosing
+      how to overlap copies with multiplication. Include completion and every transfer in the comparison.
 
-The [two bindings](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) match both generations
+The [gather cases](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) match both generations
 exactly. [Staging](#checked-staging-and-matrix-lowering-on-b200) removes almost all repeated peer
 traffic in the measured run. Even the tuned local product takes longer than the overlapped provider's
 entire collective. Keep the provider for this workload until the fused path beats it in both process
@@ -1653,6 +1661,148 @@ direction was zero for the local product, 32.03 MiB per call for staging and 1,0
 reads. Compute Sanitizer memcheck found no errors in the tuned local and staged workloads or the
 fractional cancellation test. The latter matched the host interpreter across both schedules and both
 bindings with an odd number of contraction tiles. Offline analysis reproduced all four reports.
+
+#### Input tile reuse on B200
+
+The [matrix benchmark](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+compares `--local --tuned` with `--local --tuned --reuse`. The resident product keeps the shape,
+occupancy, `#[unroll(2)]`, accumulator type and addition order of the prior run. Two choices change.
+
+- `grid(row = grouped(2 * ROW_TILES, 2), column = WIDTH / COLUMNS)` puts two blocks that need the
+  same weight tile next to each other in the launch grid. A group of one leaves the grid unchanged.
+  Both the body and its block mappings see the logical row. A shared row window can be in bounds
+  even if several blocks read it. The disjointness proof still accounts for every varying axis.
+- `Options::with_pointer_loads([1])` uses element pointers for the right matrix. The left matrix
+  retains partition loads. The four loads across the two independent products share a common
+  predecessor token. The assembler can issue them without waiting for the preceding dot or addition.
+  The selection is part of the cuTile compiler key and schema 2 manifest. Recompile older artifacts.
+
+One release executable ran the new schedule first, then the previous schedule. A second run
+reversed that order. Each cell gives the forward and reverse process medians in µs over 36 resident
+calls through completion on both ranks. Each process checked every output against both input
+generations before and after timing. The staged and direct cases kept their existing cubins.
+
+| Work per GPU    |          Previous |             Reuse |   Previous repeat |      Reuse repeat |
+|-----------------|------------------:|------------------:|------------------:|------------------:|
+| Resident only   |   410.59 / 410.55 |   334.99 / 334.86 |   411.79 / 411.32 |   334.68 / 334.53 |
+| Staged product  |   547.66 / 548.07 |   547.23 / 547.85 |   546.04 / 547.04 |   548.04 / 547.65 |
+| Direct product  | 1808.49 / 1803.62 | 1805.52 / 1806.84 | 1805.59 / 1805.67 | 1805.21 / 1804.93 |
+| Library overlap |   252.31 / 252.67 |   252.29 / 252.26 |   251.66 / 251.98 |   253.12 / 252.40 |
+
+Local compilation including definition fell from 2.69 s to 1.06 s. Median latency fell by 18–19%,
+with p95 at 337–340 µs, down from 415 µs. The shared XLA controls took 370.17 and 375.11 µs for
+the full gather and product. The resident control omits communication and the gather output.
+
+A separate comparison varied the row group and right operand load path independently. For width `W` each
+rank multiplied `[2W, W]` by `[W, W]`. Both target sizes used the same benchmark kernel, input
+generator and full validation. A temporary test target selected each combination in one order and
+then in reverse, keeping the two-product loop, tile dimensions and occupancy request fixed. Each
+entry gives the two median times through completion in µs.
+
+| Width | Partition loads | Group two rows only | Right pointers only |    Both changes |
+|------:|----------------:|--------------------:|--------------------:|----------------:|
+| 4,096 |   410.8 / 411.0 |       412.2 / 411.0 |       334.9 / 334.8 |   333.7 / 335.0 |
+| 8,192 | 3879.1 / 3879.6 |     3805.4 / 3807.6 |     2929.3 / 2929.8 | 2879.0 / 2876.6 |
+
+At width 4,096 the mixed load paths accounted for nearly all the gain. At width 8,192 a group
+of two saved a further 50–53 µs with the same load paths. With right pointers, groups of 4, 8,
+16 and 32 took about 2,790, 2,782, 2,797 and 2,837 µs respectively in both orders. Eight was the
+fastest group tested for this larger product, about 28% below the original 3,879 µs. Both settings
+remain explicit.
+
+Nsight Compute profiled one cold-cache launch per variant on GPU 0 with clocks unchanged. At
+width 4,096, GPU time fell from 412 to 343 µs. Both cubins used 128 registers per thread. The
+previous cubin had eight static `UTMALDG` instructions. The new one had four and 32 `LDGSTS`
+instructions. The local stack frame fell from eight bytes to zero. Tensor pipeline activity rose
+from 31.53% to 38.58% of peak. Long scoreboard stalls fell from 90.29% to 78.51% per active warp.
+DRAM reads rose from 130.5 to 140.0 MB and the L2 sector hit rate changed from 85.32% to 84.87%.
+These counters measure utilization and traffic. They do not time overlap between individual loads
+and matrix instructions.
+
+At width 8,192 we held right operand addressing fixed and compared groups of one and eight.
+Grouping reduced DRAM reads from 4.06 GB to 2.85 GB and increased the L2 sector hit rate from
+65.58% to 73.61%. The profiled launches took 2,948 and 2,801 µs. Active warp occupancy was 21.42%
+in both. The larger workload benefits from reuse across blocks even with identical register and
+shared memory use.
+
+In separate exploratory runs at width 4,096, explicitly loading both pairs before either product
+took 478 µs with right pointers. Carrying the next two tiles across loop iterations took 764 µs.
+Computing two output tiles per block with a shared left tile took 497 µs. None displaced the
+ordinary partially unrolled loop. Larger row groups slowed the staged product. Some staged
+experiments enabling TMA stores crashed `tileiras` 13.5.79 before launch.
+
+The resident product generated no NVLink traffic. Staging transferred 32.03 MiB per rank per
+direction over each of 47 calls on average. Direct reads took 1,056 MiB. Compute Sanitizer memcheck
+found no errors in the resident or staged case, or in the fractional cancellation test. The latter
+checked both bindings against the interpreter with two consumers per window, groups of three rows
+and a one-step final contraction group. Offline analysis reproduced all four reports from the
+same executable. The four-way load and grid comparison and the wider group sweep used separate
+test binaries. Neither change qualifies the fused path to replace the library provider.
+
+#### Gathered inputs on B200
+
+The [kernel](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) can now read a single rank-ordered
+window with `#[input(gather = left, block = [ROWS, WIDTH], index = [row, 0])]`. Each device supplies its
+own shard. The [portable definition](crates/ryft-kernels/src/peers.rs) doubles the first extent and
+returns this array before the declared outputs. The product body needs one contraction loop, no rank
+scalar and no store of the gathered tile.
+
+The [paired launcher](crates/ryft-cuda/src/collectives/peers.rs) uploads the local input directly into
+its half of the result. The default copies the missing 32 MiB from the peer on the launch stream before
+the product **on every submission**. Adding `chunk_elements = 16384` makes producers in the same kernel
+publish that half instead. The local flags start ready. Each incoming window is contained in one shard
+and either passes the acquire check or reads the immutable rows at the same offset on the peer. The
+two schedules use the same input mapping and arithmetic. Both publish results after both completions.
+
+The [runner](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider) with
+`--gather` checked both generations on both ranks before and after timing. Each timing is the median
+of 36 resident submissions in µs through completion on the same pair of B200 GPUs. Storage is per rank
+before allocation rounding and library workspaces. The resident control omits communication and returns
+only the product. The two new cases use its row groups of two, two-step unroll and right pointer loads.
+
+| Case                                     | Forward | Reverse | Registers per thread | Logical storage |
+|------------------------------------------|--------:|--------:|---------------------:|----------------:|
+| Direct peer reads and explicit store      | 1811.48 | 1814.14 |                      |   256 MiB + 4 B |
+| Staged peer reads and explicit store      |  548.26 |  547.60 |                  194 | 288 MiB + 4100 B |
+| Gathered input, chunked in the kernel     |  572.25 |  571.92 |                  248 | 224 MiB + 8 KiB |
+| Gathered input, stream copy before launch |  388.47 |  388.95 |                  128 |         224 MiB |
+| Resident product only                     |  336.25 |  337.04 |                  128 |         224 MiB |
+| Ordinary XLA                              |  384.69 |  380.05 |                      |                 |
+| Ryft overlapped NCCL and cuBLAS           |  247.59 |  248.59 |                      |         256 MiB |
+
+The stream copy reduced completion time by 29% relative to the explicit staged kernel. Its p95 was
+391.5 and 392.2 µs. Definition and compilation took 1.03–1.04 s versus 1.06 s for the explicit staged
+program and 9.90–9.92 s for the chunked gather. A separate run of the same binary measured 389.25 and
+571.70 µs for the stream and chunked cases. NVLink traffic per rank in each direction averaged 32.00
+and 32.03 MiB respectively over 47 submissions. The stream copy and resident cases produced the same
+static instruction counts, including four `UTMALDG` and 32 `LDGSTS` instructions.
+
+**What changed the timing.** Separate experiments kept the original three-axis grid, 128 × 128 tiles,
+depth 128, occupancy request of two, partition loads, ordinary loop and TMA stores disabled. The
+first two controls used only local reads. One indexed the full matrix. The other selected between
+two resident shards using the rank scalar. The last used the original staged communication. Each
+cell gives forward and reverse medians in µs. Only the cases with the store returned the gather.
+
+| Input to the product        | Without gather store | With gather store |
+|-----------------------------|---------------------:|------------------:|
+| One resident matrix          |      517.79 / 518.13 |   491.41 / 492.01 |
+| Two resident shards          |      500.16 / 498.05 |   479.29 / 479.87 |
+| Local and staged peer shards |      569.52 / 571.79 |   550.14 / 550.69 |
+
+The original Tile IR made matrix loads consume the preceding gather store's token in both paths.
+Removing the store shortened the program but made each case slower. Eliminating the branch between
+two resident shards alone also failed to help. With a chunked gather, both local and fallback matrix
+loads still consume the system acquire token. With a stream copy, all four loads in each pair of
+steps share the entry token. The gain came from using the resident product schedule on a complete
+array and moving communication out of that kernel. No ordering or alias rule was relaxed.
+
+Changing the chunk size, worker warp count, occupancy, row grouping or pointer loads did not make
+the chunked case faster than the stream copy. Some exploratory smaller tiles failed on this toolchain.
+For the one-step loop with pointer loads on the right and TMA stores disabled, `tileiras` rejected
+64 × 128 and the 128 × 64 and 64 × 64 launches exceeded the 30-second completion limit. These shapes
+remain unqualified. Compute Sanitizer reported zero errors on both retained 128 × 128 gathers,
+the delayed-peer and reversed-device test, and the fractional cancellation test. The saved report
+replayed byte for byte. Keep the explicit library provider for this workload.
 
 ### Verification and remaining scope
 

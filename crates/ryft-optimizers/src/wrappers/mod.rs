@@ -39,26 +39,38 @@ use crate::{OptimizerError, OptimizerValue, convert_to, validate_leaf_count};
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the structure `selected` with every leaf replaced by the selection of that leaf and the leaf of `otherwise`
-/// at the same position, under the rank-0 boolean `condition` (i.e., the leaf of `selected` where it holds and that of
-/// `otherwise` where it does not). Every leaf of `selected` is converted to the data type of the leaf of `otherwise`
-/// first, so that a selected state keeps the data types of the state that it replaces. `name` names the structure in
-/// the error that is returned when the leaf counts of `selected` and `otherwise` differ. Wrappers use it to select
-/// between the results of an inner update and the values that they keep when it is not applied.
+/// Selects the new state `selected` if the rank-0 boolean `condition` holds and the previous state `otherwise` if
+/// it does not. Both outcomes preserve the previous data types. A leaf count mismatch identifies the state by `name`.
 fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
     name: &str,
     condition: &P,
-    selected: S,
+    mut selected: S,
     otherwise: Vec<P>,
 ) -> Result<S, OptimizerError> {
     validate_leaf_count(name, otherwise.len(), selected.parameter_count())?;
-    let structure = selected.parameter_structure();
-    let leaves = selected
-        .into_parameters()
-        .zip(otherwise)
-        .map(|(selected, otherwise)| {
-            Ok(condition.select(&convert_to(&selected, otherwise.r#type().data_type())?, &otherwise)?)
-        })
-        .collect::<Result<Vec<_>, OptimizerError>>()?;
-    Ok(S::from_parameters(structure, leaves)?)
+    for (next, previous) in selected.parameters_mut().zip(otherwise) {
+        *next = condition.select(&convert_to(next, previous.r#type().data_type())?, &previous)?;
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use ryft_core::Array;
+
+    use crate::{Optimizer, UpdateArguments};
+
+    /// Returns the update from a wrapped [`crate::tests::ArgumentProbe`]. The supplied gradient `10`, objective
+    /// value `0.5`, and objective evaluated at the parameter `1` sum to `11.5` before the wrapper transforms it.
+    pub(super) fn argument_probe_update(optimizer: &impl Optimizer<Array>) -> Array {
+        let parameter = Array::scalar(1f32).unwrap();
+        let value = Array::scalar(0.5f32).unwrap();
+        let gradient = Array::scalar(10f32).unwrap();
+        let arguments = UpdateArguments::new()
+            .with_value(&value)
+            .with_gradients(&gradient)
+            .with_objective(&|parameter: &Array| Ok(parameter.clone()));
+        let state = optimizer.initialize(&parameter).unwrap();
+        optimizer.update(parameter.clone(), state, &parameter, &arguments).unwrap().0
+    }
 }

@@ -1,11 +1,11 @@
 //! Polyak step sizes, which scale the updates by the gap between the objective and its minimum.
 
-use ryft_core::{Add, ComparisonDirection, Div, Mul, Parameterized, Sub};
+use ryft_core::{Add, Div, Mul, Parameterized};
 
 use crate::transformations::normalization::global_squared_norm;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, validate_finite, validate_non_negative,
-    validate_structure,
+    validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -138,26 +138,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_polyak`, whose threshold `jnp.finfo(float).eps` is the
-        // machine epsilon of `f64`.
         let value = arguments.validate_value("ScaleByPolyak")?;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
+
         let structure = gradients.parameter_structure();
         let gradients = gradients.into_parameters().collect::<Vec<_>>();
         let Some(squared_norm) = global_squared_norm(&gradients)? else {
             return Ok((S::from_parameters(structure, gradients)?, state));
         };
         let statistic_type = squared_norm.r#type().data_type();
-        let gap = convert_to(&Sub::sub(value, &value.fill_like(self.minimum_value)?)?, statistic_type)?;
+        let gap = convert_to(&value.sub(&value.fill_like(self.minimum_value)?)?, statistic_type)?;
         let gap = match self.variant {
             PolyakVariant::Sps => gap,
             PolyakVariant::SpsPlus => gap.max(&gap.fill_like(0f64)?)?,
         };
+
+        // Both branches are evaluated. Guard the division itself so the derivative of the inactive branch stays finite.
         let denominator = Add::add(&squared_norm, &squared_norm.fill_like(self.epsilon)?)?;
-        let vanishing =
-            denominator.compare(&denominator.fill_like(f64::EPSILON)?, ComparisonDirection::LessThanOrEqual)?;
+        let vanishing = denominator.less_than_or_equal(&denominator.fill_like(f64::EPSILON)?)?;
+        let denominator = vanishing.select(&denominator.fill_like(1f64)?, &denominator)?;
         let step = Div::div(&gap, &denominator)?.min(&gap.fill_like(self.maximum_learning_rate)?)?;
         let step = vanishing.select(&step.fill_like(0f64)?, &step)?;
+
         let updates = gradients
             .into_iter()
             .map(|gradient| {
@@ -174,7 +176,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByPolyak {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::Array;
+    use ryft_core::{Array, differentiate_at};
 
     use crate::tests::{assert_parity, parity_quadratic_updates};
     use crate::{Chain, Scale};
@@ -189,6 +191,7 @@ mod tests {
             (0.0, 1.0, 0.0, PolyakVariant::Sps),
         );
         assert_eq!(ScaleByPolyak::default(), polyak);
+
         let polyak = polyak
             .with_minimum_value(-1.0)
             .unwrap()
@@ -201,6 +204,7 @@ mod tests {
             (polyak.minimum_value(), polyak.maximum_learning_rate(), polyak.epsilon(), polyak.variant()),
             (-1.0, 0.5, 1e-3, PolyakVariant::SpsPlus),
         );
+
         assert!(matches!(
             ScaleByPolyak::new().with_maximum_learning_rate(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -238,10 +242,6 @@ mod tests {
             vec![Array::vector(vec![0.0f32, 0.0]).unwrap()],
         );
 
-        // Zero gradients give a zero step size rather than a division by zero.
-        let zeros = vec![Array::vector(vec![0.0f32, 0.0]).unwrap()];
-        assert_eq!(polyak.update(zeros.clone(), (), &zeros, &arguments).unwrap().0, zeros);
-
         // The step size of `f64` gradients stays in `f64`, so `1 / 25` is not rounded to `f32`.
         let gradients = vec![Array::vector(vec![3.0f64, 4.0]).unwrap()];
         let value = Array::scalar(1.0f64).unwrap();
@@ -250,6 +250,20 @@ mod tests {
             polyak.update(gradients.clone(), (), &gradients, &arguments).unwrap().0,
             vec![Array::vector(vec![(1.0f64 / 25.0) * 3.0, (1.0f64 / 25.0) * 4.0]).unwrap()],
         );
+    }
+
+    #[test]
+    fn test_scale_by_polyak_update_zero_norm() {
+        // The step size is identically zero in a neighborhood of the origin.
+        let zero = Array::scalar(0f32).unwrap();
+        let (update, derivative) = differentiate_at(zero.clone())
+            .value_and_gradient(|gradient| {
+                let arguments = UpdateArguments::new().with_value(&gradient);
+                Ok(ScaleByPolyak::new().update(gradient.clone(), (), &gradient, &arguments).unwrap().0)
+            })
+            .unwrap();
+        assert_eq!(update, zero);
+        assert_eq!(derivative, zero);
     }
 
     #[test]
@@ -263,18 +277,17 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_polyak_optax_parity() {
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(max_learning_rate=0.5, eps=1e-3), optax.scale(-1.0))`, on
-        // the
-        // parity quadratic.
+    fn test_scale_by_polyak_update_reference_values() {
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(max_learning_rate=0.5, eps=1e-3), optax.scale(-1.0))`
+        // on the parity quadratic.
         const POLYAK_SPS: [[f32; 9]; 3] = [
             [0.123917796, 0.99134237, -0.7435068, -0.0, 0.3717534, 0.27881503, 1.4870136, -0.3097945, 0.1858767],
             [0.101808265, 0.5461024, -0.2083039, -0.0, 0.30542478, 0.19132996, 0.8191535, -0.12872519, 0.05207595],
             [0.08313133, 0.28039727, -0.043817937, -0.0, 0.24939401, 0.1272344, 0.42059597, -0.04658616, 0.010954511],
         ];
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(f_min=0.9, variant='sps+'), optax.scale(-1.0))`, on the
-        // parity
-        // quadratic.
+
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(f_min=0.9, variant='sps+'), optax.scale(-1.0))` on the
+        // parity quadratic.
         const POLYAK_SPS_PLUS: [[f32; 9]; 3] = [
             [0.117192246, 0.93753797, -0.7031535, -0.0, 0.35157675, 0.26368254, 1.406307, -0.2929806, 0.17578837],
             [0.083368905, 0.46277174, -0.19394411, -0.0, 0.25010672, 0.1588673, 0.69415754, -0.112713076, 0.04848601],
@@ -290,9 +303,11 @@ mod tests {
                 0.010672055,
             ],
         ];
+
         let polyak = ScaleByPolyak::new().with_maximum_learning_rate(0.5).unwrap().with_epsilon(1e-3).unwrap();
         let optimizer = Chain::new(polyak, Scale::new(-1.0).unwrap());
         assert_parity(&parity_quadratic_updates(&optimizer, 3), &POLYAK_SPS);
+
         let polyak = ScaleByPolyak::new().with_minimum_value(0.9).unwrap().with_variant(PolyakVariant::SpsPlus);
         let optimizer = Chain::new(polyak, Scale::new(-1.0).unwrap());
         assert_parity(&parity_quadratic_updates(&optimizer, 3), &POLYAK_SPS_PLUS);

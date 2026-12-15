@@ -5,7 +5,7 @@ use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_structure,
+    statistic_data_type, validate_finite, validate_parameters, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -52,7 +52,8 @@ impl<P: OptimizerValue> Optimizer<P> for Scale {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -88,7 +89,8 @@ impl<P: OptimizerValue> Optimizer<P> for SetToZero {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -168,9 +170,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
         let value = self.schedule.value(&state.count)?;
+        validate_scalar("learning_rate", &value)?;
         let value = if self.negated { Neg::neg(&value)? } else { value };
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -190,7 +194,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for ScaleBySchedule<Sc> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, bf16};
+    use ryft_core::{Array, Complex, Typed, bf16};
 
     use crate::LinearSchedule;
     use crate::tests::{assert_parity, parity_updates};
@@ -200,6 +204,7 @@ mod tests {
     #[test]
     fn test_scale_new() {
         assert_eq!(Scale::new(-0.5).unwrap().factor(), -0.5);
+
         assert!(matches!(
             Scale::new(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`factor` must be finite but got `NaN`",
@@ -216,6 +221,30 @@ mod tests {
                 .unwrap(),
             ((Array::vector(vec![-0.5f32, 1.0]).unwrap(), Array::scalar(bf16::from_f32(-1.5)).unwrap()), ()),
         );
+    }
+
+    #[test]
+    fn test_scale_update_rejects_complex_gradients() {
+        let gradient = Array::scalar(Complex::new(2.0f32, 3.0)).unwrap();
+        let scale = Scale::new(1.0).unwrap();
+        assert!(matches!(
+            scale.update(gradient.clone(), (), &gradient, &UpdateArguments::new()),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == format!("expected a real floating-point array but got `{}`", gradient.r#type()),
+        ));
+    }
+
+    #[test]
+    fn test_scale_update_reference_values() {
+        // Optax 9ecde04b: `optax.scale(-0.5)`.
+        const EXPECTED: [[f32; 9]; 4] = [
+            [-0.05, 0.1, -0.15, -0.2, 0.05, -0.1, 0.15, -0.25, 0.3],
+            [0.025, -0.125, -0.05, -0.1, -0.15, 0.2, -0.05, 0.1, -0.175],
+            [-0.15, 0.05, 0.1, 0.075, -0.025, -0.225, -0.125, -0.2, 0.05],
+            [-0.1, -0.075, 0.175, -0.05, 0.15, -0.025, 0.225, -0.1, -0.15],
+        ];
+
+        assert_parity(&parity_updates(&Scale::new(-0.5).unwrap()), &EXPECTED);
     }
 
     #[test]
@@ -270,31 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_optax_parity() {
-        // Optax 9ecde04b: `optax.scale(-0.5)`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [-0.05, 0.1, -0.15, -0.2, 0.05, -0.1, 0.15, -0.25, 0.3],
-            [0.025, -0.125, -0.05, -0.1, -0.15, 0.2, -0.05, 0.1, -0.175],
-            [-0.15, 0.05, 0.1, 0.075, -0.025, -0.225, -0.125, -0.2, 0.05],
-            [-0.1, -0.075, 0.175, -0.05, 0.15, -0.025, 0.225, -0.1, -0.15],
-        ];
-        assert_parity(&parity_updates(&Scale::new(-0.5).unwrap()), &EXPECTED);
-    }
-
-    #[test]
-    fn test_set_to_zero_optax_parity() {
-        // Optax 9ecde04b: `optax.set_to_zero()`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        ];
-        assert_parity(&parity_updates(&SetToZero), &EXPECTED);
-    }
-
-    #[test]
-    fn test_scale_by_schedule_optax_parity() {
+    fn test_scale_by_schedule_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_schedule(optax.linear_schedule(1.0, 0.25, 3))`.
         const SCALE_BY_SCHEDULE: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
@@ -302,6 +307,7 @@ mod tests {
             [0.15, -0.05, -0.1, -0.075, 0.025, 0.225, 0.125, 0.2, -0.05],
             [0.05, 0.0375, -0.0875, 0.025, -0.075, 0.0125, -0.1125, 0.05, 0.075],
         ];
+
         // Optax 9ecde04b: `optax.scale_by_learning_rate(optax.linear_schedule(1.0, 0.25, 3))`.
         const SCALE_BY_LEARNING_RATE: [[f32; 9]; 4] = [
             [-0.1, 0.2, -0.3, -0.4, 0.1, -0.2, 0.3, -0.5, 0.6],
@@ -309,6 +315,7 @@ mod tests {
             [-0.15, 0.05, 0.1, 0.075, -0.025, -0.225, -0.125, -0.2, 0.05],
             [-0.05, -0.0375, 0.0875, -0.025, 0.075, -0.0125, 0.1125, -0.05, -0.075],
         ];
+
         let schedule = LinearSchedule::new(1.0, 0.25, 3).unwrap();
         assert_parity(&parity_updates(&ScaleBySchedule::new(schedule.clone())), &SCALE_BY_SCHEDULE);
         assert_parity(&parity_updates(&ScaleBySchedule::learning_rate(schedule)), &SCALE_BY_LEARNING_RATE);

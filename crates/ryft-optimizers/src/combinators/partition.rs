@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
+use crate::combinators::chain::Chain;
+use crate::combinators::masking::Masked;
 use crate::macros::parameterized_state;
-use crate::{Chain, Masked, Optimizer, OptimizerError, OptimizerValue, SetToZero, UpdateArguments};
+use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments};
 
 // TODO(eaplatanios): Review this module.
 
@@ -81,8 +83,9 @@ impl<O> Partition<Chain<Masked<O>, Masked<SetToZero>>> {
         optimizer: O,
         freeze_mask: Mask,
     ) -> Self {
-        let labels = move |path: &ParameterPath| if freeze_mask(path) { "freeze" } else { "train" }.to_string();
-        Partition::new(labels, "train", optimizer).with_group("freeze", SetToZero).unwrap()
+        Partition::new(move |path| if freeze_mask(path) { "freeze" } else { "train" }.to_string(), "train", optimizer)
+            .with_group("freeze", SetToZero)
+            .unwrap()
     }
 }
 
@@ -104,6 +107,7 @@ impl<G> Partition<G> {
                 message: format!("the label `{label}` already has an optimizer"),
             });
         }
+
         let group = Self::group(&self.labels, label.clone(), optimizer);
         let mut group_labels = self.group_labels;
         group_labels.push(label);
@@ -167,7 +171,7 @@ impl<G: Debug> Debug for Partition<G> {
     }
 }
 
-impl<P: OptimizerValue, G: Optimizer<P>> Optimizer<P> for Partition<G> {
+impl<P: Parameter, G: Optimizer<P>> Optimizer<P> for Partition<G> {
     type State<S: Parameterized<P>> = PartitionState<P, G::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
@@ -223,11 +227,26 @@ mod tests {
         // The frozen leaf `$.0` gets a zero update, and the scaling is applied to the trained leaf `$.1`.
         let partition = Partition::selective(Scale::new(2.0).unwrap(), |path| path.to_string() == "$.0");
         assert_eq!(partition.group_labels(), &["train".to_string(), "freeze".to_string()]);
+
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let gradients = (Array::scalar(3.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
         let state = partition.initialize(&parameters).unwrap();
         let (updates, _) = partition.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(updates, (Array::scalar(0f32).unwrap(), Array::scalar(8.0f32).unwrap()));
+    }
+
+    #[test]
+    fn test_partition_selective_reference_trajectory() {
+        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1),
+        // freeze_mask={'bias': True, 'weights': False})`.
+        const EXPECTED: [[f32; 9]; 4] = [
+            [0.0, 0.0, 0.0, -0.09999934, 0.09999933, -0.09999933, 0.09999933, -0.09999933, 0.09999933],
+            [0.0, 0.0, 0.0, -0.09321702, -0.04941849, 0.036609985, 0.040021453, -0.03456023, 0.020361768],
+            [0.0, 0.0, 0.0, -0.047980227, -0.047713544, -0.025381634, -0.015380538, -0.05955345, 0.024689391],
+            [0.0, 0.0, 0.0, -0.05051261, 0.011251225, -0.025295947, 0.034904275, -0.063364856, -0.0042764237],
+        ];
+        let optimizer = Partition::selective(Adam::new(0.1), |path| path.to_string().contains("bias"));
+        assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 
     #[test]
@@ -237,7 +256,7 @@ mod tests {
             .unwrap();
         assert_eq!(partition.group_labels(), &["weights".to_string(), "bias".to_string()]);
         assert_eq!(partition.groups().second().inner(), &Scale::new(2.0).unwrap());
-        assert!(format!("{partition:?}").starts_with("Partition { group_labels: [\"weights\", \"bias\"], groups: "));
+
         assert!(matches!(
             partition.with_group("bias", Scale::new(3.0).unwrap()),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -247,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_partition_initialize() {
-        // Every optimizer holds statistics for the leaves of its label only, and unlabeled leaves are rejected.
+        // Each optimizer holds statistics only for leaves carrying its label.
         let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap())
             .with_group("bias", Trace::new(0.9).unwrap())
             .unwrap();
@@ -258,6 +277,8 @@ mod tests {
                 "$.inner_states.1.inner_state.trace[$[\"bias\"]]",
             ],
         );
+
+        // Every label needs an optimizer.
         let partition = Partition::new(leaf_name, "weights", Trace::new(0.5).unwrap());
         let parameters = BTreeMap::from([("bias", Array::scalar(1.0f32).unwrap())]);
         assert!(matches!(
@@ -272,8 +293,7 @@ mod tests {
     fn test_partition_update() {
         // With three labels, `$.0` is scaled by `2`, `$.1` gets the traces `1` and `1 + 0.5 · 1 = 1.5` of its gradients
         // `1` and `1`, and `$.2` is scaled by `-1`.
-        let labels = |path: &ParameterPath| path.to_string();
-        let partition = Partition::new(labels, "$.0", Scale::new(2.0).unwrap())
+        let partition = Partition::new(ParameterPath::to_string, "$.0", Scale::new(2.0).unwrap())
             .with_group("$.1", Trace::new(0.5).unwrap())
             .unwrap()
             .with_group("$.2", Scale::new(-1.0).unwrap())
@@ -288,11 +308,13 @@ mod tests {
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
             vec!["$.inner_states.0.1.inner_state.trace[$.1]"],
         );
+
         let (updates, state) = partition.update(gradients.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(
             updates,
             (Array::scalar(2.0f32).unwrap(), Array::scalar(1.0f32).unwrap(), Array::scalar(-1.0f32).unwrap()),
         );
+
         let (updates, _) = partition.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(
             updates,
@@ -302,8 +324,7 @@ mod tests {
 
     #[test]
     fn test_partition_update_arguments() {
-        // The probe of `$.1` sees its argument gradient `20`, the value `0.5`, and the objective `1 + 2` at the full
-        // parameters.
+        // The probe at `$.1` sees gradient `20`, value `0.5`, and the objective `1 + 2` on both parameters.
         let partition = Partition::selective(ArgumentProbe, |path| path.to_string() == "$.0");
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let value = Array::scalar(0.5f32).unwrap();
@@ -321,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_optax_parity() {
+    fn test_partition_update_reference_values() {
         // Optax 9ecde04b: `optax.partition({'a': optax.sgd(0.1, momentum=0.9), 'b': optax.adam(0.05)},
         // {'bias': 'b', 'weights': 'a'})`.
         const EXPECTED: [[f32; 9]; 4] = [
@@ -368,16 +389,11 @@ mod tests {
     }
 
     #[test]
-    fn test_selective_transform_optax_parity() {
-        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1),
-        // freeze_mask={'bias': True, 'weights': False})`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [0.0, 0.0, 0.0, -0.09999934, 0.09999933, -0.09999933, 0.09999933, -0.09999933, 0.09999933],
-            [0.0, 0.0, 0.0, -0.09321702, -0.04941849, 0.036609985, 0.040021453, -0.03456023, 0.020361768],
-            [0.0, 0.0, 0.0, -0.047980227, -0.047713544, -0.025381634, -0.015380538, -0.05955345, 0.024689391],
-            [0.0, 0.0, 0.0, -0.05051261, 0.011251225, -0.025295947, 0.034904275, -0.063364856, -0.0042764237],
-        ];
-        let optimizer = Partition::selective(Adam::new(0.1), |path| path.to_string().contains("bias"));
-        assert_parity(&parity_updates(&optimizer), &EXPECTED);
+    fn test_partition_debug() {
+        let partition = Partition::new(leaf_name, "weights", Scale::new(2.0).unwrap());
+        assert_eq!(
+            format!("{partition:?}"),
+            "Partition { group_labels: [\"weights\"], groups: Masked { inner: Scale { factor: 2.0 }, .. }, .. }",
+        );
     }
 }

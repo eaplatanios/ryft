@@ -4,7 +4,7 @@ use ryft_core::{Add, Concatenate, DataType, Div, Mul, Parameter, Parameterized, 
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_non_negative, validate_structure,
+    statistic_data_type, validate_finite, validate_non_negative, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -41,10 +41,11 @@ impl<P: Parameter> AddNoiseState<P> {
 /// the shape of `g`.
 ///
 /// The ThreeFry generator starts at `[seed, 0]`. Each update splits its state in two, keeping one state for the next
-/// update and splitting the other into one sampling state per leaf. A seed gives deterministic results. The key
-/// derivation differs from that of JAX, so the same seed can give different samples across the two libraries. Sampling
-/// uses the statistic data type of each leaf (i.e., `f32`, or `f64` for `f64` leaves) and requires the [`Random`]
-/// capability.
+/// update and splitting the other into one sampling state per leaf. A zero variance scale skips sampling and returns
+/// the input unchanged, but still advances the step count and generator state. A seed gives deterministic results.
+/// The key derivation differs from that of JAX, so the same seed can give different samples across the two libraries.
+/// Sampling uses the statistic data type of each leaf (i.e., `f32`, or `f64` for `f64` leaves) and requires the
+/// [`Random`] capability.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddNoise {
     /// Scale `η` of the variance of the noise.
@@ -109,18 +110,24 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.add_noise`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
+
+        // Advance the count and generator even when the variance is zero. Bypass the power and sampling entirely
+        // in that case so that a large negative exponent cannot turn the zero scale into a NaN.
         let count = increment_count(&state.count)?;
-        let step = convert_to(&count, DataType::F32)?;
-        let standard_deviation =
-            Div::div(&step.fill_like(self.eta)?, &step.pow(&step.fill_like(self.gamma)?)?)?.sqrt()?;
         let (_, mut keys) = state.random_state.split_rng_key(2)?;
         let sampling_state = keys.remove(1);
         let random_state = keys.remove(0);
+        if self.eta == 0.0 {
+            return Ok((gradients, AddNoiseState { count, random_state }));
+        }
+
+        let step = convert_to(&count, DataType::F32)?;
+        let standard_deviation =
+            Div::div(&step.fill_like(self.eta)?, &step.pow(&step.fill_like(self.gamma)?)?)?.sqrt()?;
         let (_, leaf_states) = sampling_state.split_rng_key(paths.len())?;
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -135,6 +142,7 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
                 Ok(convert_to(&Add::add(&gradient, &scaled)?, data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
+
         let state = AddNoiseState { count, random_state };
         Ok((S::from_parameters(structure, updates)?, state))
     }
@@ -152,6 +160,7 @@ mod tests {
     fn test_add_noise_new() {
         let noise = AddNoise::new(0.01, 0.55, 7).unwrap();
         assert_eq!((noise.eta(), noise.gamma(), noise.seed()), (0.01, 0.55, 7));
+
         assert!(matches!(
             AddNoise::new(-1.0, 0.55, 7),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -176,33 +185,39 @@ mod tests {
 
     #[test]
     fn test_add_noise_update() {
-        // At the step count `t`, the noise is drawn from the second of two states split from the generator state, split
-        // again into one state per leaf, and scaled by `√(η / tᵞ)`, while the first split state is kept.
-        let noise = AddNoise::new(4.0, 2.0, 7).unwrap();
+        let noise = AddNoise::new(16.0, 2.0, 7).unwrap();
         let gradients = vec![Array::vector(vec![1.0f32, -1.0]).unwrap()];
         let state = noise.initialize(&gradients).unwrap();
-        let (updates, next_state) =
-            noise.update(gradients.clone(), state.clone(), &gradients, &UpdateArguments::new()).unwrap();
+
+        // Keep the first key for the next step and draw samples from the second.
         let (_, keys) = state.random_state().split_rng_key(2).unwrap();
+        let (_, state) = noise.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
+        assert_eq!(state.random_state(), &keys[0]);
+        assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
+
+        // At the second step the standard deviation is `√(16 / 2²) = 2` and sampling uses the advanced key.
+        let (updates, _) = noise.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
+        let (_, keys) = keys[0].split_rng_key(2).unwrap();
         let (_, leaf_keys) = keys[1].split_rng_key(1).unwrap();
         let (_, samples) = leaf_keys[0].random_normal(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         let samples = samples.elements::<f32>().unwrap();
-        let standard_deviation = (4.0f32 / 1.0f32.powf(2.0)).sqrt();
-        assert_eq!(
-            updates,
-            vec![
-                Array::vector(vec![1.0 + standard_deviation * samples[0], -1.0 + standard_deviation * samples[1]])
-                    .unwrap()
-            ],
-        );
-        assert_eq!(next_state.random_state(), &keys[0]);
-        assert_eq!(next_state.count(), &Array::scalar(1i32).unwrap());
+        assert_eq!(updates, vec![Array::vector(vec![1.0 + 2.0 * samples[0], -1.0 + 2.0 * samples[1]]).unwrap()]);
+    }
 
-        // The second update draws different noise from the advanced state, and a zero variance adds no noise.
-        let (second, _) = noise.update(gradients.clone(), next_state, &gradients, &UpdateArguments::new()).unwrap();
-        assert_ne!(second, updates);
-        let silent = AddNoise::new(0.0, 2.0, 7).unwrap();
-        let state = silent.initialize(&gradients).unwrap();
-        assert_eq!(silent.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap().0, gradients);
+    #[test]
+    fn test_add_noise_update_zero_variance() {
+        // At the second step, `2⁻²⁰⁰` rounds to zero in `f32`. A zero variance still gives an identity update.
+        let noise = AddNoise::new(0.0, -200.0, 7).unwrap();
+        let gradient = Array::scalar(1.0f32).unwrap();
+        let state = noise.initialize(&gradient).unwrap();
+        let (_, first_keys) = state.random_state().split_rng_key(2).unwrap();
+        let (_, second_keys) = first_keys[0].split_rng_key(2).unwrap();
+
+        let (first, state) = noise.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+        let (second, state) = noise.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+        assert_eq!(first, gradient);
+        assert_eq!(second, gradient);
+        assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+        assert_eq!(state.random_state(), &second_keys[0]);
     }
 }

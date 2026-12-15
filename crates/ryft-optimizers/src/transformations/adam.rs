@@ -15,7 +15,7 @@ use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_non_negative, validate_structure,
+    validate_finite, validate_floating_point, validate_non_negative, validate_parameters, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -236,31 +236,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // The moment updates follow the operation order of `optax.scale_by_adam`, so that `f32` results match it.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
-        let first_correction = bias_correction(&step, self.beta1)?;
-        let second_correction = bias_correction(&step, self.beta2)?;
-        let next_first_correction = if self.nesterov {
-            Some(bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta1)?)
-        } else {
-            None
-        };
+        let (first_correction, second_correction, next_first_correction) =
+            moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, second_moment)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let second_moment = update_moment(
@@ -268,6 +265,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
                 &convert_to(&second_moment, statistic_type)?,
                 self.beta2,
             )?;
+
             let first_estimate = first_moment_estimate(
                 &first_moment,
                 &gradient,
@@ -282,6 +280,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdam {
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByAdamState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -525,17 +524,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_amsgrad`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
         validate_structure("maximum_second_moments", &paths, &state.maximum_second_moments)?;
+
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
-        let first_correction = bias_correction(&step, self.beta1)?;
-        let second_correction = bias_correction(&step, self.beta2)?;
+        let first_correction =
+            self.first_moment_bias_correction.then(|| bias_correction(&step, self.beta1)).transpose()?;
+        let second_correction =
+            self.second_moment_bias_correction.then(|| bias_correction(&step, self.beta2)).transpose()?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
@@ -546,6 +547,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             .into_parameters()
             .zip(state.second_moments.into_parameters())
             .zip(state.maximum_second_moments.into_parameters());
+
         for (gradient, ((first_moment, second_moment), maximum_second_moment)) in
             gradients.into_parameters().zip(moments)
         {
@@ -554,6 +556,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
             let maximum_second_moment_type = maximum_second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let second_moment = update_moment(
@@ -561,13 +564,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
                 &convert_to(&second_moment, statistic_type)?,
                 self.beta2,
             )?;
-            let first_estimate = if self.first_moment_bias_correction {
-                bias_corrected(&first_moment, &first_correction)?
+
+            let first_estimate = if let Some(correction) = &first_correction {
+                bias_corrected(&first_moment, correction)?
             } else {
                 first_moment.clone()
             };
-            let second_estimate = if self.second_moment_bias_correction {
-                bias_corrected(&second_moment, &second_correction)?
+            let second_estimate = if let Some(correction) = &second_correction {
+                bias_corrected(&second_moment, correction)?
             } else {
                 second_moment.clone()
             };
@@ -578,6 +582,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
             maximum_second_moments.push(convert_to(&maximum_second_moment, maximum_second_moment_type)?);
         }
+
         let state = ScaleByAmsgradState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -689,24 +694,26 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_adamax` and `optax.tree.update_infinity_moment`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let first_correction = bias_correction(&convert_to(&count, DataType::F32)?, self.beta1)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut norms = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, norm)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let norm_type = norm.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let decayed_norm = Mul::mul(&gradient.fill_like(self.beta2)?, &convert_to(&norm, statistic_type)?)?;
@@ -716,6 +723,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             norms.push(convert_to(&norm, norm_type)?);
         }
+
         let state = ScaleByAdamState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -730,8 +738,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
 ///
 /// With the moments `m` and `v` and the estimates `m̂` and `v̂` of [`ScaleByAdam`] (including its optional Nesterov
 /// momentum) at the step count `t`, it computes the length of the approximated simple moving average
-/// `ρ = ρ∞ - 2 · t · β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ` is at least the threshold, the update is
-/// `r · m̂ / (√(v̂ + ε̄) + ε)` with the rectification `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`, and
+/// `ρ = ρ∞ - 2 · t · β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ > 4` and `ρ` reaches the threshold,
+/// the update is `r · m̂ / (√(v̂ + ε̄) + ε)` with `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`, and
 /// otherwise it is `m̂`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and a threshold of `5`,
 /// without Nesterov momentum. Its state is a [`ScaleByAdamState`].
 #[derive(Clone, Debug, PartialEq)]
@@ -748,7 +756,7 @@ pub struct ScaleByRadam {
     /// Term `ε̄` that is added to the second moment estimates inside the square root.
     epsilon_root: f64,
 
-    /// Smallest length of the approximated simple moving average for which the adaptive learning rate is used.
+    /// Length threshold for enabling rectification, which also requires a length greater than four.
     threshold: f64,
 
     /// Whether the first moment estimates use Nesterov momentum.
@@ -808,8 +816,8 @@ impl ScaleByRadam {
         Ok(self)
     }
 
-    /// Returns this transformation with `threshold` as the smallest length of the approximated simple moving average
-    /// for which the adaptive learning rate is used.
+    /// Returns this transformation with `threshold` as the minimum length of the approximated simple moving average
+    /// required for rectification. The length must also exceed four for the variance to exist.
     ///
     /// # Errors
     ///
@@ -851,8 +859,7 @@ impl ScaleByRadam {
         self.epsilon_root
     }
 
-    /// Returns the smallest length of the approximated simple moving average for which this transformation uses the
-    /// adaptive learning rate.
+    /// Returns the configured length threshold for rectification (refer to [`Self::with_threshold`]).
     #[inline]
     pub fn threshold(&self) -> f64 {
         self.threshold
@@ -862,6 +869,41 @@ impl ScaleByRadam {
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
+    }
+
+    /// Returns whether to rectify this update and the corresponding scale, given the step `t` and `1 - β₂ᵗ`.
+    fn rectification<P: OptimizerValue>(&self, step: &P, correction: &P) -> Result<(P, P), OptimizerError> {
+        let one = step.fill_like(1f64)?;
+        let two = step.fill_like(2f64)?;
+        let four = step.fill_like(4f64)?;
+        let limit = 2.0 / (1.0 - self.beta2) - 1.0;
+        let power = Sub::sub(&one, correction)?;
+        let tail = Div::div(&Mul::mul(&Mul::mul(&two, step)?, &power)?, correction)?;
+        let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
+
+        // When β₂ is close to one, both terms in ρ are close to 2 / (1 - β₂). Expand their difference around
+        // a = -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below f32 precision.
+        if self.beta2 >= (-0.25f64).exp() {
+            let a = -self.beta2.ln();
+            let squared = Mul::mul(step, step)?;
+            let cubic = Mul::mul(&Add::add(&squared, &one)?, &step.fill_like(a.powi(3) / 360.0)?)?;
+            let gap = Mul::mul(&Sub::sub(&squared, &one)?, &Sub::sub(&step.fill_like(a / 6.0)?, &cubic)?)?;
+            let early = step.compare(&step.fill_like(0.25 / a)?, ComparisonDirection::LessThanOrEqual)?;
+            length = early.select(&Sub::sub(step, &gap)?, &length)?;
+        }
+
+        // For t > 1 the length is strictly less than t, even if it rounds up to t in f32.
+        let threshold = step.fill_like(self.threshold)?;
+        let rectified = length
+            .compare(&four, ComparisonDirection::GreaterThan)?
+            .and(&length.compare(&threshold, ComparisonDirection::GreaterThanOrEqual)?)?
+            .and(&step.compare(&threshold, ComparisonDirection::GreaterThan)?)?;
+
+        // Guard both operands before division and the square root. In particular, ρ∞ can itself be two or four.
+        let numerator = Mul::mul(&Sub::sub(&length, &four)?, &Sub::sub(&length, &two)?)?;
+        let denominator = Mul::mul(&length, &step.fill_like((limit - 4.0) * (limit - 2.0) / limit)?)?;
+        let scale = Div::div(&rectified.select(&numerator, &one)?, &rectified.select(&denominator, &one)?)?.sqrt()?;
+        Ok((rectified, scale))
     }
 }
 
@@ -889,48 +931,29 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_radam`, in which the constants that only involve `ρ∞` are
-        // computed in `f64` before they meet the `f32` step count.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
-        let first_correction = bias_correction(&step, self.beta1)?;
-        let second_correction = bias_correction(&step, self.beta2)?;
-        let next_first_correction = if self.nesterov {
-            Some(bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta1)?)
-        } else {
-            None
-        };
-        let infinite_length = 2.0 / (1.0 - self.beta2) - 1.0;
-        let decay_power = step.fill_like(self.beta2)?.pow(&step)?;
-        let length = Sub::sub(
-            &step.fill_like(infinite_length)?,
-            &Div::div(
-                &Mul::mul(&Mul::mul(&step.fill_like(2f64)?, &step)?, &decay_power)?,
-                &Sub::sub(&step.fill_like(1f64)?, &decay_power)?,
-            )?,
-        )?;
-        let numerator = Mul::mul(
-            &Mul::mul(&Sub::sub(&length, &step.fill_like(4f64)?)?, &Sub::sub(&length, &step.fill_like(2f64)?)?)?,
-            &step.fill_like(infinite_length)?,
-        )?;
-        let denominator = Mul::mul(&step.fill_like((infinite_length - 4.0) * (infinite_length - 2.0))?, &length)?;
-        let rectification = Div::div(&numerator, &denominator)?.sqrt()?;
-        let rectified = length.compare(&step.fill_like(self.threshold)?, ComparisonDirection::GreaterThanOrEqual)?;
+        let (first_correction, second_correction, next_first_correction) =
+            moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
+        let (rectified, rectification) = self.rectification(&step, &second_correction)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, second_moment)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let second_moment = update_moment(
@@ -938,6 +961,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
                 &convert_to(&second_moment, statistic_type)?,
                 self.beta2,
             )?;
+
             let first_estimate = first_moment_estimate(
                 &first_moment,
                 &gradient,
@@ -946,6 +970,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
                 next_first_correction.as_ref(),
             )?;
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
+
+            // The inactive branch must be differentiable even with zero gradients and both epsilons set to zero.
+            let second_estimate = rectified.select(&second_estimate, &second_estimate.fill_like(1f64)?)?;
             let adaptive = Div::div(
                 &Mul::mul(&convert_to(&rectification, statistic_type)?, &first_estimate)?,
                 &root_denominator(&second_estimate, self.epsilon_root, self.epsilon)?,
@@ -955,6 +982,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByAdamState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -1109,26 +1137,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_yogi`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
         let first_correction = bias_correction(&step, self.beta1)?;
         let second_correction = bias_correction(&step, self.beta2)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, second_moment)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let second_moment = convert_to(&second_moment, statistic_type)?;
@@ -1136,6 +1166,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
             let direction = Sub::sub(&second_moment, &squared)?.sign()?;
             let change = Mul::mul(&Mul::mul(&gradient.fill_like(1.0 - self.beta2)?, &direction)?, &squared)?;
             let second_moment = Sub::sub(&second_moment, &change)?;
+
             let first_estimate = bias_corrected(&first_moment, &first_correction)?;
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
             let update =
@@ -1144,6 +1175,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByAdamState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -1331,31 +1363,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_belief`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
-        let first_correction = bias_correction(&step, self.beta1)?;
-        let second_correction = bias_correction(&step, self.beta2)?;
-        let next_first_correction = if self.nesterov {
-            Some(bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta1)?)
-        } else {
-            None
-        };
+        let (first_correction, second_correction, next_first_correction) =
+            moment_corrections(&step, self.beta1, self.beta2, self.nesterov)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, second_moment)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.beta1)?;
             let prediction_error = Sub::sub(&gradient, &first_moment)?;
@@ -1365,6 +1394,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
                 self.beta2,
             )?;
             let second_moment = Add::add(&second_moment, &gradient.fill_like(self.epsilon_root)?)?;
+
             let first_estimate = first_moment_estimate(
                 &first_moment,
                 &gradient,
@@ -1378,6 +1408,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBelief {
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByBeliefState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -1589,10 +1620,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_adan`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("difference_moments", &paths, &state.difference_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
@@ -1603,6 +1632,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         let first_correction = bias_correction(&step, self.beta1)?;
         let difference_correction = bias_correction(&step, self.beta2)?;
         let second_correction = bias_correction(&step, self.beta3)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
@@ -1615,6 +1645,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             .zip(state.difference_moments.into_parameters())
             .zip(state.second_moments.into_parameters())
             .zip(state.previous_gradients.into_parameters());
+
         for (gradient, (((first_moment, difference_moment), second_moment), previous_gradient)) in
             gradients.into_parameters().zip(statistics)
         {
@@ -1624,6 +1655,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             let difference_moment_type = difference_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
             let previous_gradient_type = previous_gradient.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let difference = Sub::sub(&gradient, &convert_to(&previous_gradient, statistic_type)?)?;
             let difference = first_update.select(&gradient.fill_like(0f64)?, &difference)?;
@@ -1636,6 +1668,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
                 &convert_to(&second_moment, statistic_type)?,
                 self.beta3,
             )?;
+
             let first_estimate = bias_corrected(&first_moment, &first_correction)?;
             let difference_estimate = bias_corrected(&difference_moment, &difference_correction)?;
             let second_estimate = bias_corrected(&second_moment, &second_correction)?;
@@ -1648,6 +1681,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
             previous_gradients.push(convert_to(&gradient, previous_gradient_type)?);
         }
+
         let state = ScaleByAdanState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -1657,6 +1691,21 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         };
         Ok((S::from_parameters(structure, updates)?, state))
     }
+}
+
+/// Returns the bias corrections of both moments at `step` and, for Nesterov momentum, the correction of the first
+/// moment at the following step.
+fn moment_corrections<P: OptimizerValue>(
+    step: &P,
+    beta1: f64,
+    beta2: f64,
+    nesterov: bool,
+) -> Result<(P, P, Option<P>), OptimizerError> {
+    let first = bias_correction(step, beta1)?;
+    let second = bias_correction(step, beta2)?;
+    let next_first =
+        if nesterov { Some(bias_correction(&Add::add(step, &step.fill_like(1f64)?)?, beta1)?) } else { None };
+    Ok((first, second, next_first))
 }
 
 /// Returns the bias corrected first moment estimate of the Adam family for the first moment `first_moment` and the
@@ -1700,32 +1749,11 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, ArrayType, Typed, bf16};
+    use ryft_core::{Array, ArrayType, FillLike, Typed, bf16, differentiate_at};
 
-    use crate::apply_updates;
-    use crate::tests::{
-        PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, parity_updates,
-        state_paths, vector_updates,
-    };
+    use crate::tests::{assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates};
 
     use super::*;
-
-    /// Returns the updates that Adam computes for the sequence of gradients `gradients` of one element, repeating the
-    /// `f32` operations of [`ScaleByAdam::update`] in the same order.
-    fn reference_adam_updates(gradients: &[f32], beta1: f64, beta2: f64, epsilon: f64) -> Vec<f32> {
-        let (mut first_moment, mut second_moment) = (0f32, 0f32);
-        let mut updates = Vec::new();
-        for (index, gradient) in gradients.iter().enumerate() {
-            let step = (index + 1) as f32;
-            first_moment = (1.0 - beta1) as f32 * gradient + beta1 as f32 * first_moment;
-            second_moment = (1.0 - beta2) as f32 * (gradient * gradient) + beta2 as f32 * second_moment;
-            let first_correction = 1f32 - (beta1 as f32).powf(step);
-            let second_correction = 1f32 - (beta2 as f32).powf(step);
-            let denominator = (second_moment / second_correction).sqrt() + epsilon as f32;
-            updates.push(first_moment / first_correction / denominator);
-        }
-        updates
-    }
 
     #[test]
     fn test_scale_by_adam_state_parameterized() {
@@ -1735,7 +1763,7 @@ mod tests {
             ("bias", Array::scalar(1.0f32).unwrap()),
             ("weights", Array::vector(vec![2.0f32, 3.0]).unwrap()),
         ]);
-        let state = ScaleByAdam::new().initialize(&parameters).unwrap();
+        let mut state = ScaleByAdam::new().initialize(&parameters).unwrap();
         assert_eq!(
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
             vec![
@@ -1760,6 +1788,15 @@ mod tests {
             ],
         );
         assert_eq!(state.parameter_count(), 5);
+
+        // Distinguish the leaves so an exchange of equally shaped first and second moments is visible.
+        for (index, parameter) in state.parameters_mut().enumerate() {
+            *parameter = parameter.fill_like(index as i32).unwrap();
+        }
+        let named = state.named_parameters().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>();
+        assert_eq!(state.named_parameters_mut().map(|(path, value)| (path, value.clone())).collect::<Vec<_>>(), named,);
+        assert_eq!(state.clone().into_named_parameters().collect::<Vec<_>>(), named);
+
         let rebuilt = ScaleByAdamState::from_parameters(state.parameter_structure(), state.clone().into_parameters());
         assert_eq!(rebuilt, Ok(state.clone()));
         let types = state.clone().map_parameters(|leaf| leaf.r#type().into_owned()).unwrap();
@@ -1808,93 +1845,6 @@ mod tests {
             ScaleByAdam::new().with_epsilon(-1e-8),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`epsilon` must be finite and non-negative but got `-0.00000001`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_adam_initialize() {
-        // Moments are stored in `f32`, or in `f64` for `f64` leaves, and the step count is a rank-0 `i32` zero.
-        let parameters = (
-            Array::vector(vec![1.0f32, 2.0]).unwrap(),
-            Array::scalar(bf16::from_f32(3.0)).unwrap(),
-            Array::scalar(4.0f64).unwrap(),
-        );
-        let state = ScaleByAdam::new().initialize(&parameters).unwrap();
-        let zeros =
-            (Array::vector(vec![0f32, 0.0]).unwrap(), Array::scalar(0f32).unwrap(), Array::scalar(0f64).unwrap());
-        assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
-        assert_eq!(state.first_moments(), &zeros);
-        assert_eq!(state.second_moments(), &zeros);
-    }
-
-    #[test]
-    fn test_scale_by_adam_initialize_without_parameters() {
-        assert!(matches!(
-            Optimizer::<Array>::initialize(&ScaleByAdam::new(), &Vec::<Array>::new()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleByAdam` requires at least one parameter to create its step count",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_adam_update() {
-        // Three steps on an `f32` vector leaf and a `bf16` leaf, whose moments are accumulated in `f32` and whose
-        // updates are returned in `bf16`.
-        let adam = ScaleByAdam::new().with_beta1(0.8).unwrap().with_beta2(0.9).unwrap().with_epsilon(1e-3).unwrap();
-        let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
-        let gradients = [[1.0f32, -2.0, 0.5], [0.5, 4.0, -0.25], [-1.5, 0.0, 2.0]];
-        let mut state = adam.initialize(&parameters).unwrap();
-        let mut updates = Vec::new();
-        for [first, second, third] in gradients {
-            let gradients =
-                (Array::vector(vec![first, second]).unwrap(), Array::scalar(bf16::from_f32(third)).unwrap());
-            let (step_updates, next_state) =
-                adam.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
-            assert_eq!(step_updates.1.r#type().as_ref(), &ArrayType::scalar(DataType::BF16));
-            updates.push((step_updates.0.elements::<f32>().unwrap(), step_updates.1.elements::<bf16>().unwrap()[0]));
-            state = next_state;
-        }
-        let first = reference_adam_updates(&[1.0, 0.5, -1.5], 0.8, 0.9, 1e-3);
-        let second = reference_adam_updates(&[-2.0, 4.0, 0.0], 0.8, 0.9, 1e-3);
-        let third = reference_adam_updates(&[0.5, -0.25, 2.0], 0.8, 0.9, 1e-3);
-        assert_eq!(
-            updates,
-            (0..3)
-                .map(|step| (vec![first[step], second[step]], bf16::from_f32(third[step])))
-                .collect::<Vec<_>>(),
-        );
-        assert_eq!(state.count(), &Array::scalar(3i32).unwrap());
-        assert_eq!(state.second_moments().1.r#type().as_ref(), &ArrayType::scalar(DataType::F32));
-    }
-
-    #[test]
-    fn test_scale_by_adam_update_structure_mismatch() {
-        // A state for more leaves than the gradients is rejected.
-        let adam = ScaleByAdam::new();
-        let state = adam.initialize(&vec![Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap()]).unwrap();
-        let parameters = vec![Array::scalar(1f32).unwrap()];
-        assert!(matches!(
-            adam.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "expected the leaf count of `first_moments` to be 1 but got 2",
-        ));
-
-        // So is a state whose structure has the same number of leaves at other paths.
-        let state = adam.initialize(&BTreeMap::from([("a", Array::scalar(1f32).unwrap())])).unwrap();
-        let parameters = BTreeMap::from([("b", Array::scalar(1f32).unwrap())]);
-        assert!(matches!(
-            adam.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "expected leaf 0 of `first_moments` to have the path `$[\"b\"]` but got `$[\"a\"]`",
-        ));
-
-        // And so are parameters whose structure differs from that of the gradients.
-        let gradients = BTreeMap::from([("a", Array::scalar(1f32).unwrap())]);
-        let state = adam.initialize(&gradients).unwrap();
-        assert!(matches!(
-            adam.update(gradients, state, &parameters, &UpdateArguments::new()),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "expected leaf 0 of `parameters` to have the path `$[\"a\"]` but got `$[\"b\"]`",
         ));
     }
 
@@ -1961,6 +1911,161 @@ mod tests {
         let (_, state) = adam.update(parameters.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(state.first_moments()[0], Array::vector(vec![bf16::from_f32(0.1), bf16::from_f32(0.2)]).unwrap());
         assert_eq!(state.second_moments()[0].r#type().data_type(), DataType::F32);
+    }
+
+    #[test]
+    fn test_scale_by_adam_initialize() {
+        // Moments are stored in `f32`, or in `f64` for `f64` leaves, and the step count is a rank-0 `i32` zero.
+        let parameters = (
+            Array::vector(vec![1.0f32, 2.0]).unwrap(),
+            Array::scalar(bf16::from_f32(3.0)).unwrap(),
+            Array::scalar(4.0f64).unwrap(),
+        );
+        let state = ScaleByAdam::new().initialize(&parameters).unwrap();
+        let zeros =
+            (Array::vector(vec![0f32, 0.0]).unwrap(), Array::scalar(0f32).unwrap(), Array::scalar(0f64).unwrap());
+        assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
+        assert_eq!(state.first_moments(), &zeros);
+        assert_eq!(state.second_moments(), &zeros);
+    }
+
+    #[test]
+    fn test_scale_by_adam_initialize_without_parameters() {
+        assert!(matches!(
+            Optimizer::<Array>::initialize(&ScaleByAdam::new(), &Vec::<Array>::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleByAdam` requires at least one parameter to create its step count",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_adam_update() {
+        // Three steps on an `f32` vector leaf and a `bf16` leaf, whose moments are accumulated in `f32` and whose
+        // updates are returned in `bf16`.
+        let adam = ScaleByAdam::new().with_beta1(0.8).unwrap().with_beta2(0.9).unwrap().with_epsilon(1e-3).unwrap();
+        let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
+        let gradients = [[1.0f32, -2.0, 0.5], [0.5, 4.0, -0.25], [-1.5, 0.0, 2.0]];
+        let mut state = adam.initialize(&parameters).unwrap();
+
+        // Independent scalar recurrence in double precision, rounded to the update type of each leaf.
+        let expected = [
+            [0.999001f32, -0.9995003, 0.998004],
+            [0.92713046, 0.415004, 0.21367888],
+            [-0.17107663, 0.30830216, 0.69253755],
+        ];
+        for ([first, second, third], [x, y, z]) in gradients.into_iter().zip(expected) {
+            let gradients =
+                (Array::vector(vec![first, second]).unwrap(), Array::scalar(bf16::from_f32(third)).unwrap());
+            let (step_updates, next_state) =
+                adam.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+            assert_eq!(step_updates.1.r#type().as_ref(), &ArrayType::scalar(DataType::BF16));
+            let actual = step_updates.0.elements::<f32>().unwrap();
+            assert!((actual[0] - x).abs() < 1e-6);
+            assert!((actual[1] - y).abs() < 1e-6);
+            assert_eq!(step_updates.1, Array::scalar(bf16::from_f32(z)).unwrap());
+            state = next_state;
+        }
+
+        assert_eq!(state.count(), &Array::scalar(3i32).unwrap());
+        assert_eq!(state.second_moments().1.r#type().as_ref(), &ArrayType::scalar(DataType::F32));
+    }
+
+    #[test]
+    fn test_scale_by_adam_update_with_decay_rounding_to_one() {
+        let adam = ScaleByAdam::new().with_beta1(0.99999999).unwrap();
+        let update = vector_updates(&adam, &[0.0], &[&[1.0]]);
+        assert!((update[0][0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_scale_by_adam_update_structure_mismatch() {
+        // A state for more leaves than the gradients is rejected.
+        let adam = ScaleByAdam::new();
+        let state = adam.initialize(&vec![Array::scalar(1f32).unwrap(), Array::scalar(2f32).unwrap()]).unwrap();
+        let parameters = vec![Array::scalar(1f32).unwrap()];
+        assert!(matches!(
+            adam.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected the leaf count of `first_moments` to be 1 but got 2",
+        ));
+
+        // So is a state whose structure has the same number of leaves at other paths.
+        let state = adam.initialize(&BTreeMap::from([("a", Array::scalar(1f32).unwrap())])).unwrap();
+        let parameters = BTreeMap::from([("b", Array::scalar(1f32).unwrap())]);
+        assert!(matches!(
+            adam.update(parameters.clone(), state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected leaf 0 of `first_moments` to have the path `$[\"b\"]` but got `$[\"a\"]`",
+        ));
+
+        // And so are parameters whose structure differs from that of the gradients.
+        let gradients = BTreeMap::from([("a", Array::scalar(1f32).unwrap())]);
+        let state = adam.initialize(&gradients).unwrap();
+        assert!(matches!(
+            adam.update(gradients, state, &parameters, &UpdateArguments::new()),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "expected leaf 0 of `parameters` to have the path `$[\"a\"]` but got `$[\"b\"]`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_adam_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.scale_by_adam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4)`.
+        const SCALE_BY_ADAM: [[f32; 9]; 4] = [
+            [0.985234, -0.99378985, 0.99612665, 0.9971957, -0.985234, 0.99378985, -0.99612665, 0.9978052, -0.99819803],
+            [
+                0.20812199,
+                0.21906674,
+                0.84883475,
+                0.9172677,
+                0.53816366,
+                -0.41691712,
+                -0.3495202,
+                0.29365784,
+                -0.14764397,
+            ],
+            [0.6995922, -0.059288487, 0.13705069, 0.404963, 0.4987779, 0.28486985, 0.2427534, 0.59381217, -0.20960678],
+            [0.8061629, 0.23602392, -0.3823491, 0.44883022, -0.18121804, 0.27271813, -0.3741584, 0.6335372, 0.12355825],
+        ];
+        let optimizer = ScaleByAdam::new()
+            .with_beta1(0.8)
+            .unwrap()
+            .with_beta2(0.95)
+            .unwrap()
+            .with_epsilon(1e-3)
+            .unwrap()
+            .with_epsilon_root(1e-4)
+            .unwrap();
+        assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADAM);
+
+        // Optax 9ecde04b: `optax.scale_by_adam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, nesterov=True)`.
+        const SCALE_BY_ADAM_NESTEROV: [[f32; 9]; 4] = [
+            [1.4231157, -1.4354742, 1.4388496, 1.4403938, -1.4231157, 1.4354742, -1.4388496, 1.4412742, -1.4418416],
+            [
+                -0.22404389,
+                0.73780406,
+                0.7506089,
+                0.8941335,
+                1.0514643,
+                -0.9409113,
+                0.043383054,
+                -0.120351575,
+                0.3103687,
+            ],
+            [1.1103735, -0.25094885, -0.290072, 0.0394178, 0.44016427, 0.68523526, 0.6002906, 0.8168078, -0.24135017],
+            [0.9174639, 0.44326973, -0.7262771, 0.45880127, -0.5833955, 0.24477282, -0.7586477, 0.6406103, 0.35776362],
+        ];
+        let optimizer = ScaleByAdam::new()
+            .with_beta1(0.8)
+            .unwrap()
+            .with_beta2(0.95)
+            .unwrap()
+            .with_epsilon(1e-3)
+            .unwrap()
+            .with_epsilon_root(1e-4)
+            .unwrap()
+            .with_nesterov(true);
+        assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADAM_NESTEROV);
     }
 
     #[test]
@@ -2032,334 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adamax_new() {
-        let adamax = ScaleByAdamax::new();
-        assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.9, 0.999, 1e-8));
-        assert_eq!(ScaleByAdamax::default(), adamax);
-        let adamax = adamax.with_beta1(0.5).unwrap().with_beta2(0.6).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.5, 0.6, 0.0));
-        assert!(matches!(
-            ScaleByAdamax::new().with_epsilon(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`epsilon` must be finite and non-negative but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_adamax_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `2` gives `m = 1` and `u = max(2, 0) = 2`, so the first update
-        // is `(1 / 0.5) / 2 = 1`. The gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so the second update
-        // is `(0 / 0.75) / 1 = 0`. For the second element, the gradients `4` and `1` give `m = 2` and `u = 4` and then
-        // `m = 1.5` and `u = max(1, 0.5 · 4) = 2`.
-        let adamax = ScaleByAdamax::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(
-            vector_updates(&adamax, &[0.0, 0.0], &[&[2.0, 4.0], &[-1.0, 1.0]]),
-            vec![vec![1.0, 1.0], vec![0.0, 1.5f32 / 0.75 / 2.0],],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_radam_new() {
-        let radam = ScaleByRadam::new();
-        assert_eq!(
-            (radam.beta1(), radam.beta2(), radam.epsilon(), radam.epsilon_root(), radam.threshold()),
-            (0.9, 0.999, 1e-8, 0.0, 5.0),
-        );
-        assert!(!radam.nesterov());
-        assert_eq!(ScaleByRadam::default(), radam);
-        let radam = radam
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_threshold(1.5)
-            .unwrap()
-            .with_nesterov(true);
-        assert_eq!((radam.beta1(), radam.beta2(), radam.epsilon_root(), radam.threshold()), (0.5, 0.6, 1e-3, 1.5));
-        assert!(radam.nesterov());
-        assert!(matches!(
-            ScaleByRadam::new().with_threshold(f64::INFINITY),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`threshold` must be finite but got `inf`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_radam_update() {
-        // With `β₁ = 0.5`, `β₂ = 0.75`, and `ε = 0`, `ρ∞ = 2 / 0.25 - 1 = 7`. At the first step,
-        // `ρ = 7 - 2 · 0.75 / 0.25 = 1` is below the threshold `1.5`, so the update is `m̂ = 1 / 0.5 = 2` for the
-        // gradient `2`. At the second step, `ρ = 7 - 4 · 0.5625 / 0.4375 ≈ 1.857`, so the update of the gradient `1` is
-        // rectified by `r = √((ρ - 4) · (ρ - 2) · 7 / (3 · 5 · ρ))` and is `r · m̂ / √v̂` with `m̂ = 1 / 0.75` and
-        // `v̂ = 1.75 / 0.4375`.
-        let radam = ScaleByRadam::new()
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.75)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_threshold(1.5)
-            .unwrap();
-        let decay_power = 0.75f32.powf(2.0);
-        let length = 7.0f32 - 2.0 * 2.0 * decay_power / (1.0 - decay_power);
-        let rectification = ((length - 4.0) * (length - 2.0) * 7.0 / (15.0 * length)).sqrt();
-        let second_moment = 0.25f32 * 1.0 + 0.75 * (0.25 * 4.0);
-        let second = rectification * (1.0f32 / 0.75) / (second_moment / (1.0 - decay_power)).sqrt();
-        assert_eq!(vector_updates(&radam, &[0.0], &[&[2.0], &[1.0]]), vec![vec![2.0], vec![second]]);
-    }
-
-    #[test]
-    fn test_scale_by_yogi_new() {
-        let yogi = ScaleByYogi::new();
-        assert_eq!(
-            (yogi.beta1(), yogi.beta2(), yogi.epsilon(), yogi.epsilon_root(), yogi.initial_accumulator_value()),
-            (0.9, 0.999, 1e-3, 0.0, 1e-6),
-        );
-        assert_eq!(ScaleByYogi::default(), yogi);
-        let yogi = yogi
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_initial_accumulator_value(1.0)
-            .unwrap();
-        assert_eq!((yogi.beta2(), yogi.epsilon_root(), yogi.initial_accumulator_value()), (0.6, 1e-3, 1.0));
-        assert!(matches!(
-            ScaleByYogi::new().with_initial_accumulator_value(-1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`initial_accumulator_value` must be finite and non-negative but got `-1`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_yogi_update() {
-        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and
-        // `v = 1 - 0.5 · sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives
-        // `m = 1` and `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5`, so the second update is `(1 / 0.75) / √(2.5 / 0.75)`.
-        let yogi = ScaleByYogi::new()
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_initial_accumulator_value(1.0)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&yogi, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![2.0f32 / (3.0f32 / 0.5).sqrt()], vec![(1.0f32 / 0.75) / (2.5f32 / 0.75).sqrt()],],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_belief_new() {
-        let belief = ScaleByBelief::new();
-        assert_eq!(
-            (belief.beta1(), belief.beta2(), belief.epsilon(), belief.epsilon_root()),
-            (0.9, 0.999, 1e-16, 1e-16),
-        );
-        assert!(!belief.nesterov());
-        assert_eq!(ScaleByBelief::default(), belief);
-        let belief = belief
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(0.0)
-            .unwrap()
-            .with_nesterov(true);
-        assert_eq!((belief.beta1(), belief.beta2(), belief.epsilon(), belief.epsilon_root()), (0.5, 0.6, 0.0, 0.0));
-        assert!(belief.nesterov());
-    }
-
-    #[test]
-    fn test_scale_by_belief_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByBelief::new()),
-            vec![
-                "$.count",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_belief_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = ε̄ = 0`, the gradient `2` gives `m = 1` and `s = 0.5 · (2 - 1)² = 0.5`, so the
-        // first update is `(1 / 0.5) / √(0.5 / 0.5) = 2`. The gradient `1` gives `m = 1` and `s = 0.5 · 0.5 = 0.25`, so
-        // the second update is `(1 / 0.75) / √(0.25 / 0.75)`.
-        let belief = ScaleByBelief::new()
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(0.0)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&belief, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![2.0], vec![(1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt()],],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_adan_new() {
-        let adan = ScaleByAdan::new();
-        assert_eq!(
-            (adan.beta1(), adan.beta2(), adan.beta3(), adan.epsilon(), adan.epsilon_root()),
-            (0.98, 0.92, 0.99, 1e-8, 0.0),
-        );
-        assert_eq!(ScaleByAdan::default(), adan);
-        let adan = adan
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_beta3(0.7)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap();
-        assert_eq!((adan.beta1(), adan.beta2(), adan.beta3(), adan.epsilon_root()), (0.5, 0.6, 0.7, 1e-3));
-        assert!(matches!(
-            ScaleByAdan::new().with_beta3(1.5),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta3` must be in `[0, 1)` but got `1.5`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_adan_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByAdan::new()),
-            vec![
-                "$.count",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.difference_moments[\"bias\"]",
-                "$.difference_moments[\"weights\"]",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-                "$.previous_gradients[\"bias\"]",
-                "$.previous_gradients[\"weights\"]",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_adan_update() {
-        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` has no difference, so `m = 1`, `v = 0`, and
-        // `n = 0.5 · 2² = 2`, and the first update is `(1 / 0.5) / √(2 / 0.5) = 1`. The gradient `1` then has the
-        // difference `-1`, so `m = 1`, `v = -0.5`, and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`, and the second update
-        // is `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
-        let adan = ScaleByAdan::new()
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_beta3(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&adan, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![1.0], vec![(1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt()],],
-        );
-    }
-
-    /// Returns the updates of `optimizer` for the parity gradients repeated twice (eight steps), with the loop of
-    /// [`parity_updates`]. RAdam needs more than four steps before its length estimate reaches its threshold.
-    fn repeated_parity_updates<O: Optimizer<Array>>(optimizer: &O) -> Vec<Vec<f32>> {
-        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
-        let mut state = optimizer.initialize(&parameters).unwrap();
-        let mut updates = Vec::new();
-        for gradients in PARITY_GRADIENTS.iter().chain(&PARITY_GRADIENTS) {
-            let (step_updates, next_state) =
-                optimizer.update(parity_parameters(gradients), state, &parameters, &UpdateArguments::new()).unwrap();
-            updates.push(parity_elements(&step_updates));
-            parameters = apply_updates(parameters, step_updates).unwrap();
-            state = next_state;
-        }
-        updates
-    }
-
-    #[test]
-    fn test_scale_by_adam_optax_parity() {
-        // Optax 9ecde04b: `optax.scale_by_adam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4)`.
-        const SCALE_BY_ADAM: [[f32; 9]; 4] = [
-            [0.985234, -0.99378985, 0.99612665, 0.9971957, -0.985234, 0.99378985, -0.99612665, 0.9978052, -0.99819803],
-            [
-                0.20812199,
-                0.21906674,
-                0.84883475,
-                0.9172677,
-                0.53816366,
-                -0.41691712,
-                -0.3495202,
-                0.29365784,
-                -0.14764397,
-            ],
-            [0.6995922, -0.059288487, 0.13705069, 0.404963, 0.4987779, 0.28486985, 0.2427534, 0.59381217, -0.20960678],
-            [0.8061629, 0.23602392, -0.3823491, 0.44883022, -0.18121804, 0.27271813, -0.3741584, 0.6335372, 0.12355825],
-        ];
-        let optimizer = ScaleByAdam::new()
-            .with_beta1(0.8)
-            .unwrap()
-            .with_beta2(0.95)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_epsilon_root(1e-4)
-            .unwrap();
-        assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADAM);
-
-        // Optax 9ecde04b: `optax.scale_by_adam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, nesterov=True)`.
-        const SCALE_BY_ADAM_NESTEROV: [[f32; 9]; 4] = [
-            [1.4231157, -1.4354742, 1.4388496, 1.4403938, -1.4231157, 1.4354742, -1.4388496, 1.4412742, -1.4418416],
-            [
-                -0.22404389,
-                0.73780406,
-                0.7506089,
-                0.8941335,
-                1.0514643,
-                -0.9409113,
-                0.043383054,
-                -0.120351575,
-                0.3103687,
-            ],
-            [1.1103735, -0.25094885, -0.290072, 0.0394178, 0.44016427, 0.68523526, 0.6002906, 0.8168078, -0.24135017],
-            [0.9174639, 0.44326973, -0.7262771, 0.45880127, -0.5833955, 0.24477282, -0.7586477, 0.6406103, 0.35776362],
-        ];
-        let optimizer = ScaleByAdam::new()
-            .with_beta1(0.8)
-            .unwrap()
-            .with_beta2(0.95)
-            .unwrap()
-            .with_epsilon(1e-3)
-            .unwrap()
-            .with_epsilon_root(1e-4)
-            .unwrap()
-            .with_nesterov(true);
-        assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADAM_NESTEROV);
-    }
-
-    #[test]
-    fn test_scale_by_amsgrad_optax_parity() {
+    fn test_scale_by_amsgrad_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_amsgrad(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4)`.
         const SCALE_BY_AMSGRAD: [[f32; 9]; 4] = [
             [0.985234, -0.99378985, 0.99612665, 0.9971957, -0.985234, 0.99378985, -0.99612665, 0.9978052, -0.99819803],
@@ -2421,7 +2199,34 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adamax_optax_parity() {
+    fn test_scale_by_adamax_new() {
+        let adamax = ScaleByAdamax::new();
+        assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.9, 0.999, 1e-8));
+        assert_eq!(ScaleByAdamax::default(), adamax);
+        let adamax = adamax.with_beta1(0.5).unwrap().with_beta2(0.6).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!((adamax.beta1(), adamax.beta2(), adamax.epsilon()), (0.5, 0.6, 0.0));
+        assert!(matches!(
+            ScaleByAdamax::new().with_epsilon(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_adamax_update() {
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `2` gives `m = 1` and `u = max(2, 0) = 2`, so the first update
+        // is `(1 / 0.5) / 2 = 1`. The gradient `-1` gives `m = 0` and `u = max(1, 0.5 · 2) = 1`, so the second update
+        // is `(0 / 0.75) / 1 = 0`. For the second element, the gradients `4` and `1` give `m = 2` and `u = 4` and then
+        // `m = 1.5` and `u = max(1, 0.5 · 4) = 2`.
+        let adamax = ScaleByAdamax::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(
+            vector_updates(&adamax, &[0.0, 0.0], &[&[2.0, 4.0], &[-1.0, 1.0]]),
+            vec![vec![1.0, 1.0], vec![0.0, 1.5f32 / 0.75 / 2.0],],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_adamax_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_adamax(b1=0.8, b2=0.95, eps=1e-3)`.
         const SCALE_BY_ADAMAX: [[f32; 9]; 4] = [
             [
@@ -2475,7 +2280,72 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_radam_optax_parity() {
+    fn test_scale_by_radam_new() {
+        let radam = ScaleByRadam::new();
+        assert_eq!(
+            (radam.beta1(), radam.beta2(), radam.epsilon(), radam.epsilon_root(), radam.threshold()),
+            (0.9, 0.999, 1e-8, 0.0, 5.0),
+        );
+        assert!(!radam.nesterov());
+        assert_eq!(ScaleByRadam::default(), radam);
+        let radam = radam
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.6)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(1e-3)
+            .unwrap()
+            .with_threshold(1.5)
+            .unwrap()
+            .with_nesterov(true);
+        assert_eq!((radam.beta1(), radam.beta2(), radam.epsilon_root(), radam.threshold()), (0.5, 0.6, 1e-3, 1.5));
+        assert!(radam.nesterov());
+        assert!(matches!(
+            ScaleByRadam::new().with_threshold(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`threshold` must be finite but got `inf`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_radam_update() {
+        // With β₂ = 0.75 the length first exceeds four at step six (ρ ≈ 4.40184). A lower threshold must not
+        // enable rectification before the variance exists. For unit gradients both corrected moments are one.
+        let radam = ScaleByRadam::new().with_beta2(0.75).unwrap().with_threshold(1.5).unwrap();
+        let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
+        assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.31987897]]);
+    }
+
+    #[test]
+    fn test_scale_by_radam_update_with_slow_decay() {
+        // The two terms in ρ are close to 200,000, but their difference is just below five on step five.
+        let radam = ScaleByRadam::new().with_beta2(0.99999).unwrap();
+        let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
+        assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.00258199]]);
+    }
+
+    #[test]
+    fn test_scale_by_radam_update_derivative_before_rectification() {
+        // At step three only the first moment contributes. Reusing the same gradient at every step gives m̂ = g.
+        let radam = ScaleByRadam::new();
+        let derivative = differentiate_at(Array::scalar(0.0f32).unwrap())
+            .gradient(|gradient| {
+                let mut state = radam.initialize(&gradient).unwrap();
+                let mut update = gradient.clone();
+                for _ in 0..3 {
+                    (update, state) =
+                        radam.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap();
+                }
+                Ok(update)
+            })
+            .unwrap();
+        assert!((derivative.elements::<f32>().unwrap()[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_scale_by_radam_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_radam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, threshold=5.0)`.
         const SCALE_BY_RADAM: [[f32; 9]; 8] = [
             [
@@ -2578,7 +2448,7 @@ mod tests {
             .unwrap()
             .with_threshold(5.0)
             .unwrap();
-        assert_parity(&repeated_parity_updates(&optimizer), &SCALE_BY_RADAM);
+        assert_parity(&repeated_parity_updates(&optimizer, SCALE_BY_RADAM.len()), &SCALE_BY_RADAM);
 
         // Optax 9ecde04b: `optax.scale_by_radam(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4, threshold=5.0,
         // nesterov=True)`.
@@ -2684,11 +2554,58 @@ mod tests {
             .with_threshold(5.0)
             .unwrap()
             .with_nesterov(true);
-        assert_parity(&repeated_parity_updates(&optimizer), &SCALE_BY_RADAM_NESTEROV);
+        assert_parity(&repeated_parity_updates(&optimizer, SCALE_BY_RADAM_NESTEROV.len()), &SCALE_BY_RADAM_NESTEROV);
     }
 
     #[test]
-    fn test_scale_by_yogi_optax_parity() {
+    fn test_scale_by_yogi_new() {
+        let yogi = ScaleByYogi::new();
+        assert_eq!(
+            (yogi.beta1(), yogi.beta2(), yogi.epsilon(), yogi.epsilon_root(), yogi.initial_accumulator_value()),
+            (0.9, 0.999, 1e-3, 0.0, 1e-6),
+        );
+        assert_eq!(ScaleByYogi::default(), yogi);
+        let yogi = yogi
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.6)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(1e-3)
+            .unwrap()
+            .with_initial_accumulator_value(1.0)
+            .unwrap();
+        assert_eq!((yogi.beta2(), yogi.epsilon_root(), yogi.initial_accumulator_value()), (0.6, 1e-3, 1.0));
+        assert!(matches!(
+            ScaleByYogi::new().with_initial_accumulator_value(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`initial_accumulator_value` must be finite and non-negative but got `-1`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_yogi_update() {
+        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and
+        // `v = 1 - 0.5 · sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives
+        // `m = 1` and `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5`, so the second update is `(1 / 0.75) / √(2.5 / 0.75)`.
+        let yogi = ScaleByYogi::new()
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_initial_accumulator_value(1.0)
+            .unwrap();
+        assert_eq!(
+            vector_updates(&yogi, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![2.0f32 / (3.0f32 / 0.5).sqrt()], vec![(1.0f32 / 0.75) / (2.5f32 / 0.75).sqrt()],],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_yogi_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_yogi(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4,
         // initial_accumulator_value=1e-2)`.
         const SCALE_BY_YOGI: [[f32; 9]; 4] = [
@@ -2742,7 +2659,64 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_belief_optax_parity() {
+    fn test_scale_by_belief_new() {
+        let belief = ScaleByBelief::new();
+        assert_eq!(
+            (belief.beta1(), belief.beta2(), belief.epsilon(), belief.epsilon_root()),
+            (0.9, 0.999, 1e-16, 1e-16),
+        );
+        assert!(!belief.nesterov());
+        assert_eq!(ScaleByBelief::default(), belief);
+        let belief = belief
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.6)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(0.0)
+            .unwrap()
+            .with_nesterov(true);
+        assert_eq!((belief.beta1(), belief.beta2(), belief.epsilon(), belief.epsilon_root()), (0.5, 0.6, 0.0, 0.0));
+        assert!(belief.nesterov());
+    }
+
+    #[test]
+    fn test_scale_by_belief_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByBelief::new()),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_belief_update() {
+        // With `β₁ = β₂ = 0.5` and `ε = ε̄ = 0`, the gradient `2` gives `m = 1` and `s = 0.5 · (2 - 1)² = 0.5`, so the
+        // first update is `(1 / 0.5) / √(0.5 / 0.5) = 2`. The gradient `1` gives `m = 1` and `s = 0.5 · 0.5 = 0.25`, so
+        // the second update is `(1 / 0.75) / √(0.25 / 0.75)`.
+        let belief = ScaleByBelief::new()
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(0.0)
+            .unwrap();
+        assert_eq!(
+            vector_updates(&belief, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![2.0], vec![(1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt()],],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_belief_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_belief(b1=0.8, b2=0.95, eps=1e-3, eps_root=1e-4)`.
         const SCALE_BY_BELIEF: [[f32; 9]; 4] = [
             [1.0793135, -1.1966559, 1.2238351, 1.2341498, -1.0793135, 1.1966559, -1.2238351, 1.2391815, -1.2420336],
@@ -2792,7 +2766,73 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adan_optax_parity() {
+    fn test_scale_by_adan_new() {
+        let adan = ScaleByAdan::new();
+        assert_eq!(
+            (adan.beta1(), adan.beta2(), adan.beta3(), adan.epsilon(), adan.epsilon_root()),
+            (0.98, 0.92, 0.99, 1e-8, 0.0),
+        );
+        assert_eq!(ScaleByAdan::default(), adan);
+        let adan = adan
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.6)
+            .unwrap()
+            .with_beta3(0.7)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(1e-3)
+            .unwrap();
+        assert_eq!((adan.beta1(), adan.beta2(), adan.beta3(), adan.epsilon_root()), (0.5, 0.6, 0.7, 1e-3));
+        assert!(matches!(
+            ScaleByAdan::new().with_beta3(1.5),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta3` must be in `[0, 1)` but got `1.5`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_adan_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByAdan::new()),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.difference_moments[\"bias\"]",
+                "$.difference_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+                "$.previous_gradients[\"bias\"]",
+                "$.previous_gradients[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_adan_update() {
+        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` has no difference, so `m = 1`, `v = 0`, and
+        // `n = 0.5 · 2² = 2`, and the first update is `(1 / 0.5) / √(2 / 0.5) = 1`. The gradient `1` then has the
+        // difference `-1`, so `m = 1`, `v = -0.5`, and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`, and the second update
+        // is `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
+        let adan = ScaleByAdan::new()
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_beta3(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap();
+        assert_eq!(
+            vector_updates(&adan, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![1.0], vec![(1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt()],],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_adan_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_adan(b1=0.9, b2=0.8, b3=0.95, eps=1e-3, eps_root=1e-4)`.
         const SCALE_BY_ADAN: [[f32; 9]; 4] = [
             [

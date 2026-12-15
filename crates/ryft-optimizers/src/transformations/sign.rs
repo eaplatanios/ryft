@@ -7,13 +7,13 @@
 
 use std::marker::PhantomData;
 
-use ryft_core::{Add, ComparisonDirection, DataType, Mul, Parameter, Parameterized};
+use ryft_core::{ComparisonDirection, DataType, Mul, Parameter, Parameterized};
 
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
     initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_finite, validate_floating_point,
-    validate_non_negative, validate_positive, validate_structure,
+    validate_non_negative, validate_parameters, validate_positive, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -48,7 +48,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySign {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let _ = arguments;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -224,24 +224,23 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_lion`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
+
         for (gradient, first_moment) in gradients.into_parameters().zip(state.first_moments.into_parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let gradient = convert_to(&gradient, statistic_type)?;
             let first_moment = convert_to(&first_moment, statistic_type)?;
-            let interpolation = Add::add(
-                &Mul::mul(&gradient.fill_like(1.0 - self.beta1)?, &gradient)?,
-                &Mul::mul(&gradient.fill_like(self.beta1)?, &first_moment)?,
-            )?;
+
+            // The interpolation and the next momentum use the same previous momentum with different decay rates.
+            let interpolation = update_moment(&gradient, &first_moment, self.beta1)?;
             let update = match self.mode {
                 LionMode::Hard => interpolation.sign()?,
                 LionMode::Smooth { beta } => Mul::mul(&interpolation.fill_like(beta)?, &interpolation)?.tanh()?,
@@ -255,6 +254,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLion {
             updates.push(convert_to(&update, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
         }
+
         let state = ScaleByLionState {
             count: increment_count(&state.count)?,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -292,9 +292,10 @@ impl<P: Parameter, S> ScaleByRpropState<P, S> {
 
 /// Transformation that adapts a step size per element from the signs of consecutive gradients, based on resilient
 /// backpropagation (Rprop) by [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623). Each step
-/// size `s` starts at the learning rate. Given the gradient `g` and the previously stored step `u`, the product
-/// `p = g · u` determines how `s` changes. A positive product multiplies `s` by `η₊` and a negative product multiplies
-/// it by `η₋`. Both cases clip the result to the configured interval. A zero product keeps `s` unchanged.
+/// size `s` starts at the learning rate clipped to the configured interval. The product `p = g · u` of the gradient `g`
+/// and the previously stored step `u` determines how `s` changes. A positive product multiplies `s` by `η₊` and a
+/// negative product multiplies it by `η₋`. Both cases clip the result to the same interval. A zero product keeps `s`
+/// unchanged.
 ///
 /// Where `p < 0`, the transformation returns and stores zero. Elsewhere it returns `u` and stores `s · sign(g)` for the
 /// next update. The returned updates therefore lag the computed steps by one, and the first update is zero.
@@ -302,7 +303,7 @@ impl<P: Parameter, S> ScaleByRpropState<P, S> {
 /// bounds `[1e-6, 50]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRprop {
-    /// Initial step size of every element.
+    /// Initial step size of every element before clipping.
     learning_rate: f64,
 
     /// Factor `η₋` by which the step sizes shrink where the gradient changes its sign.
@@ -319,7 +320,8 @@ pub struct ScaleByRprop {
 }
 
 impl ScaleByRprop {
-    /// Creates a new [`ScaleByRprop`] whose step sizes start at `learning_rate`, with the default factors and interval.
+    /// Creates a new [`ScaleByRprop`] with the default factors and interval. The initial step size is `learning_rate`
+    /// clipped to that interval.
     ///
     /// # Errors
     ///
@@ -351,8 +353,8 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Returns this transformation with step sizes clipped to `[minimum_step_size, maximum_step_size]` whenever they
-    /// grow or shrink. The initial step size is unchanged.
+    /// Returns this transformation with all step sizes, including the initial one, clipped to
+    /// `[minimum_step_size, maximum_step_size]`.
     ///
     /// # Errors
     ///
@@ -378,7 +380,7 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Returns the initial step size of every element of this transformation.
+    /// Returns the configured learning rate before clipping to the step size bounds.
     #[inline]
     pub fn learning_rate(&self) -> f64 {
         self.learning_rate
@@ -413,8 +415,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
     type State<S: Parameterized<P>> = ScaleByRpropState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
+        let step_size = self.learning_rate.clamp(self.minimum_step_size, self.maximum_step_size);
         Ok(ScaleByRpropState {
-            step_sizes: filled_statistics(parameters, self.learning_rate, None)?,
+            step_sizes: filled_statistics(parameters, step_size, None)?,
             previous_updates: filled_statistics(parameters, 0.0, None)?,
             leaf: PhantomData,
         })
@@ -427,19 +430,17 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_rprop`, whose final updates are the previous updates
-        // that are stored in the state (i.e., not the new steps that replace them), masked to zero where the gradient
-        // changes its sign.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("step_sizes", &paths, &state.step_sizes)?;
         validate_structure("previous_updates", &paths, &state.previous_updates)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut step_sizes = Vec::with_capacity(paths.len());
         let mut previous_updates = Vec::with_capacity(paths.len());
         let statistics = state.step_sizes.into_parameters().zip(state.previous_updates.into_parameters());
+
         for (gradient, (step_size, previous_update)) in gradients.into_parameters().zip(statistics) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
@@ -448,6 +449,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
             let previous_update_type = previous_update.r#type().data_type();
             let step_size = convert_to(&step_size, statistic_type)?;
             let previous_update = convert_to(&previous_update, statistic_type)?;
+
             let product = Mul::mul(&gradient, &previous_update)?;
             let zero = gradient.fill_like(0f64)?;
             let factor = product
@@ -457,6 +459,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
                 .max(&gradient.fill_like(self.minimum_step_size)?)?
                 .min(&gradient.fill_like(self.maximum_step_size)?)?;
             let step_size = product.compare(&zero, ComparisonDirection::Equal)?.select(&step_size, &scaled)?;
+
+            // Emit the previous step and store the new one. A sign change cancels both steps.
             let changed_sign = product.compare(&zero, ComparisonDirection::LessThan)?;
             let step = changed_sign.select(&zero, &Mul::mul(&step_size, &gradient.sign()?)?)?;
             let update = changed_sign.select(&zero, &previous_update)?;
@@ -464,6 +468,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
             step_sizes.push(convert_to(&step_size, step_size_type)?);
             previous_updates.push(convert_to(&step, previous_update_type)?);
         }
+
         let state = ScaleByRpropState {
             step_sizes: S::from_parameters(structure.clone(), step_sizes)?,
             previous_updates: S::from_parameters(structure.clone(), previous_updates)?,
@@ -476,6 +481,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRprop {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
+    use ryft_core::Array;
 
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
 
@@ -491,11 +498,25 @@ mod tests {
     }
 
     #[test]
+    fn test_scale_by_sign_update_reference_values() {
+        // Optax 9ecde04b: `optax.scale_by_sign()`.
+        const EXPECTED: [[f32; 9]; 4] = [
+            [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
+            [-1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
+            [1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
+        ];
+
+        assert_parity(&parity_updates(&ScaleBySign::new()), &EXPECTED);
+    }
+
+    #[test]
     fn test_scale_by_lion_new() {
         let lion = ScaleByLion::new();
         assert_eq!((lion.beta1(), lion.beta2(), lion.mode()), (0.9, 0.99, LionMode::Hard));
         assert_eq!(lion.first_moment_data_type(), None);
         assert_eq!(ScaleByLion::default(), lion);
+
         let lion = lion
             .with_beta1(0.5)
             .unwrap()
@@ -507,6 +528,7 @@ mod tests {
             .unwrap();
         assert_eq!((lion.beta1(), lion.beta2(), lion.mode()), (0.5, 0.6, LionMode::Smooth { beta: 2.0 }));
         assert_eq!(lion.first_moment_data_type(), Some(DataType::BF16));
+
         assert!(matches!(
             ScaleByLion::new().with_mode(LionMode::Smooth { beta: f64::NAN }),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`beta` must be finite but got `NaN`",
@@ -540,91 +562,15 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_rprop_new() {
-        let rprop = ScaleByRprop::new(0.1).unwrap();
-        assert_eq!(
-            (rprop.learning_rate(), rprop.eta_minus(), rprop.eta_plus(), rprop.minimum_step_size()),
-            (0.1, 0.5, 1.2, 1e-6),
-        );
-        assert_eq!(rprop.maximum_step_size(), 50.0);
-        let rprop = rprop
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.05, 0.3)
-            .unwrap();
-        assert_eq!(
-            (rprop.eta_minus(), rprop.eta_plus(), rprop.minimum_step_size(), rprop.maximum_step_size()),
-            (0.25, 2.0, 0.05, 0.3),
-        );
-        assert!(matches!(
-            ScaleByRprop::new(0.1).unwrap().with_step_size_bounds(1.0, 0.5),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`minimum_step_size` must not be greater than `maximum_step_size` but got `1` and `0.5`",
-        ));
-        assert!(matches!(
-            ScaleByRprop::new(0.1).unwrap().with_eta_plus(0.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`eta_plus` must be positive and finite but got `0`",
-        ));
+    fn test_scale_by_lion_update_with_opposing_gradient() {
+        // The first gradient leaves a momentum of one. It outweighs the second gradient in the interpolation.
+        let gradients: [&[f32]; 2] = [&[100.0], &[-1.0]];
+        assert_eq!(vector_updates(&ScaleBySign, &[0.0], &gradients), vec![vec![1.0], vec![-1.0]]);
+        assert_eq!(vector_updates(&ScaleByLion::new(), &[0.0], &gradients), vec![vec![1.0], vec![1.0]]);
     }
 
     #[test]
-    fn test_scale_by_rprop_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByRprop::new(0.1).unwrap()),
-            vec![
-                "$.step_sizes[\"bias\"]",
-                "$.step_sizes[\"weights\"]",
-                "$.previous_updates[\"bias\"]",
-                "$.previous_updates[\"weights\"]",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_rprop_update() {
-        // The step sizes start at `0.5`. At the first step the previous updates are zero, so the step sizes are kept,
-        // the steps `0.5 · sign(g)` are stored, and the updates are the previous updates `0`. At the second step, the
-        // first element keeps its sign, so its step size grows to `min(0.5 · 2, 0.8) = 0.8` and its update is the
-        // stored step `0.5`, and the second element changes its sign, so its step size shrinks to `0.5 · 0.25` and its
-        // update and stored step are zero. At the third step, the updates are the stored steps `[0.8, 0]`.
-        let rprop = ScaleByRprop::new(0.5)
-            .unwrap()
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.1, 0.8)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&rprop, &[0.0, 0.0], &[&[3.0, -1.0], &[1.0, 2.0], &[1.0, 2.0]]),
-            vec![vec![0.0, 0.0], vec![0.5, 0.0], vec![0.8, 0.0]],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_sign_optax_parity() {
-        // Optax 9ecde04b: `optax.scale_by_sign()`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
-            [-1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
-            [1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0],
-            [1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
-        ];
-        assert_parity(&parity_updates(&ScaleBySign::new()), &EXPECTED);
-    }
-
-    #[test]
-    fn test_scale_by_lion_optax_parity() {
-        // Optax 9ecde04b: `optax.scale_by_lion(b1=0.9, b2=0.99)`.
-        const LION_HARD: [[f32; 9]; 4] = [
-            [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
-            [-1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
-            [1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0],
-            [1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0],
-        ];
+    fn test_scale_by_lion_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_lion(b1=0.9, b2=0.99, mode='smooth', smooth_beta=2.0)`.
         const LION_SMOOTH: [[f32; 9]; 4] = [
             [
@@ -672,6 +618,7 @@ mod tests {
                 0.053799924,
             ],
         ];
+
         // Optax 9ecde04b: `optax.scale_by_lion(b1=0.5, b2=0.9, mode='refined')`.
         const LION_REFINED: [[f32; 9]; 4] = [
             [0.05, -0.1, 0.15, 0.2, -0.05, 0.1, -0.15, 0.25, -0.3],
@@ -679,15 +626,89 @@ mod tests {
             [0.15200001, -0.0465, -0.0815, -0.047000002, 0.0355, 0.21399999, 0.1165, 0.2125, -0.0595],
             [0.1168, 0.07315, -0.16835, 0.0677, -0.13805, 0.0376, -0.22015, 0.13125, 0.13645001],
         ];
-        let lion = ScaleByLion::new().with_beta1(0.9).unwrap().with_beta2(0.99).unwrap();
-        assert_parity(&parity_updates(&lion.clone().with_mode(LionMode::Hard).unwrap()), &LION_HARD);
+
+        let lion = ScaleByLion::new();
         assert_parity(&parity_updates(&lion.with_mode(LionMode::Smooth { beta: 2.0 }).unwrap()), &LION_SMOOTH);
         let lion = ScaleByLion::new().with_beta1(0.5).unwrap().with_beta2(0.9).unwrap();
         assert_parity(&parity_updates(&lion.with_mode(LionMode::Refined).unwrap()), &LION_REFINED);
     }
 
     #[test]
-    fn test_scale_by_rprop_optax_parity() {
+    fn test_scale_by_rprop_new() {
+        let rprop = ScaleByRprop::new(0.1).unwrap();
+        assert_eq!(
+            (rprop.learning_rate(), rprop.eta_minus(), rprop.eta_plus(), rprop.minimum_step_size()),
+            (0.1, 0.5, 1.2, 1e-6),
+        );
+        assert_eq!(rprop.maximum_step_size(), 50.0);
+
+        let rprop = rprop
+            .with_eta_minus(0.25)
+            .unwrap()
+            .with_eta_plus(2.0)
+            .unwrap()
+            .with_step_size_bounds(0.05, 0.3)
+            .unwrap();
+        assert_eq!(
+            (rprop.eta_minus(), rprop.eta_plus(), rprop.minimum_step_size(), rprop.maximum_step_size()),
+            (0.25, 2.0, 0.05, 0.3),
+        );
+
+        assert!(matches!(
+            ScaleByRprop::new(0.1).unwrap().with_step_size_bounds(1.0, 0.5),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`minimum_step_size` must not be greater than `maximum_step_size` but got `1` and `0.5`",
+        ));
+        assert!(matches!(
+            ScaleByRprop::new(0.1).unwrap().with_eta_plus(0.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`eta_plus` must be positive and finite but got `0`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_rprop_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByRprop::new(0.1).unwrap()),
+            vec![
+                "$.step_sizes[\"bias\"]",
+                "$.step_sizes[\"weights\"]",
+                "$.previous_updates[\"bias\"]",
+                "$.previous_updates[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_rprop_initialize_clips_learning_rate() {
+        let parameter = Array::scalar(0.0f32).unwrap();
+        let low = ScaleByRprop::new(0.0).unwrap().with_step_size_bounds(0.25, 0.5).unwrap();
+        let high = ScaleByRprop::new(1.0).unwrap().with_step_size_bounds(0.25, 0.5).unwrap();
+        assert_eq!(low.initialize(&parameter).unwrap().step_sizes(), &Array::scalar(0.25f32).unwrap());
+        assert_eq!(high.initialize(&parameter).unwrap().step_sizes(), &Array::scalar(0.5f32).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_rprop_update() {
+        // The first two gradients grow the step to the upper bound, visible on the third update. A reversal
+        // cancels both steps and shrinks the next step to the lower bound.
+        let rprop = ScaleByRprop::new(0.5)
+            .unwrap()
+            .with_eta_minus(0.125)
+            .unwrap()
+            .with_eta_plus(2.0)
+            .unwrap()
+            .with_step_size_bounds(0.25, 0.75)
+            .unwrap();
+        let gradients: [&[f32]; 6] = [&[1.0], &[1.0], &[1.0], &[-1.0], &[-1.0], &[-1.0]];
+        assert_eq!(
+            vector_updates(&rprop, &[0.0], &gradients),
+            vec![vec![0.0], vec![0.5], vec![0.75], vec![0.0], vec![0.0], vec![-0.25]],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_rprop_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_rprop(0.1)`.
         const RPROP: [[f32; 9]; 4] = [
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -695,23 +716,7 @@ mod tests {
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             [0.05, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.05, 0.0],
         ];
-        // Optax 9ecde04b: `optax.scale_by_rprop(0.1, eta_minus=0.25, eta_plus=2.0, min_step_size=0.05,
-        // max_step_size=0.3)`.
-        const RPROP_BOUNDED: [[f32; 9]; 4] = [
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.05, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.05, 0.0],
-        ];
+
         assert_parity(&parity_updates(&ScaleByRprop::new(0.1).unwrap()), &RPROP);
-        let rprop = ScaleByRprop::new(0.1)
-            .unwrap()
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.05, 0.3)
-            .unwrap();
-        assert_parity(&parity_updates(&rprop), &RPROP_BOUNDED);
     }
 }

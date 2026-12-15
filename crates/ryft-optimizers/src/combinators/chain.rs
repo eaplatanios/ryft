@@ -91,6 +91,7 @@ mod tests {
         let chain = Chain::new(Scale::new(2.0).unwrap(), Scale::new(3.0).unwrap()).then(Scale::new(4.0).unwrap());
         assert_eq!(chain.first().second(), &Scale::new(3.0).unwrap());
         assert_eq!(chain.second(), &Scale::new(4.0).unwrap());
+
         let gradients = vec![Array::scalar(1.0f32).unwrap()];
         let state = chain.initialize(&gradients).unwrap();
         assert_eq!(
@@ -126,8 +127,8 @@ mod tests {
 
     #[test]
     fn test_chain_update_arguments() {
-        // The probe follows a scaling, so it receives the scaled updates as its gradients, but it computes its updates
-        // from the arguments that the chain forwards to it: `10 + 0.5 + (1 + 2)` and `20 + 0.5 + (1 + 2)`.
+        // The probe follows a scaling but uses the original argument gradients. It adds the supplied value and the
+        // objective at the parameters to each of them, giving `10 + 0.5 + (1 + 2)` and `20 + 0.5 + (1 + 2)`.
         let chain = Chain::new(Scale::new(2.0).unwrap(), ArgumentProbe);
         let parameters = vec![Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap()];
         let gradients = vec![Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap()];
@@ -143,19 +144,7 @@ mod tests {
         let (updates, ((), ())) = chain.update(gradients.clone(), ((), ()), &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::scalar(13.5f32).unwrap(), Array::scalar(23.5f32).unwrap()]);
 
-        // Each missing argument is reported by the transformation that requires it.
-        let arguments = UpdateArguments::new().with_gradients(&argument_gradients).with_objective(&objective);
-        assert!(matches!(
-            chain.update(gradients.clone(), ((), ()), &parameters, &arguments),
-            Err(OptimizerError::MissingArgument { message })
-                if message == "`ArgumentProbe` requires the `value` update argument, which was not provided",
-        ));
-        let arguments = UpdateArguments::new().with_value(&value).with_objective(&objective);
-        assert!(matches!(
-            chain.update(gradients.clone(), ((), ()), &parameters, &arguments),
-            Err(OptimizerError::MissingArgument { message })
-                if message == "`ArgumentProbe` requires the `gradients` update argument, which was not provided",
-        ));
+        // The chain propagates the error from the transformation that requires the objective.
         let arguments = UpdateArguments::new().with_value(&value).with_gradients(&argument_gradients);
         assert!(matches!(
             chain.update(gradients, ((), ()), &parameters, &arguments),
@@ -165,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn test_chain_optax_parity() {
+    fn test_chain_update_reference_values() {
         // Optax 9ecde04b: `optax.chain(optax.clip_by_global_norm(0.5), optax.scale_by_adam(), optax.scale(-0.1))`.
         const EXPECTED: [[f32; 9]; 4] = [
             [

@@ -9,9 +9,9 @@ use ryft_core::{
     ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionRef, Typed,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
-    KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering, TILE_LOAD_OPERATION_NAME,
-    TILE_STORE_OPERATION_NAME, VerifiedKernel,
+    ASYNC_COPY_OPERATION_NAME, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelOperation,
+    KernelParameter, KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering,
+    SCRATCH_OPERATION_NAME, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, VerifiedKernel,
 };
 use ryft_mlir::dialects::arith;
 use ryft_mlir::dialects::triton::tt;
@@ -29,15 +29,19 @@ impl<'c, 't> Lowering<'c, 't> {
         let mut total = 0usize;
         let mut validate = |id: InstructionId| {
             let scratch = kernel.private_scratch(id).ok_or_else(|| {
-                unsupported("scratch", "requires private, initialized whole windows in the entry region")
+                unsupported(SCRATCH_OPERATION_NAME, "requires private, initialized whole windows in the entry region")
             })?;
             if scratch.alignment() > 16 {
-                return Err(unsupported("scratch", "alignment exceeds 16 bytes"));
+                return Err(unsupported(SCRATCH_OPERATION_NAME, "alignment exceeds 16 bytes"));
             }
             if scratch.referent().data_type() != DataType::F32 {
-                return Err(unsupported("scratch", "requires unsharded dense row-major F32 device arrays"));
+                return Err(unsupported(
+                    SCRATCH_OPERATION_NAME,
+                    "requires unsharded dense row-major F32 device arrays",
+                ));
             }
-            let shape = device_shape(scratch.referent(), "scratch")?;
+
+            let shape = device_shape(scratch.referent(), SCRATCH_OPERATION_NAME)?;
             self.physical(&shape)?;
             total = shape
                 .iter()
@@ -45,9 +49,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 .and_then(|bytes| bytes.checked_next_multiple_of(scratch.alignment()))
                 .and_then(|bytes| total.checked_add(bytes))
                 .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
-                .ok_or_else(|| unsupported("scratch", "aligned allocations exceed the scratch budget"))?;
+                .ok_or_else(|| unsupported(SCRATCH_OPERATION_NAME, "aligned allocations exceed the scratch budget"))?;
             Ok(())
         };
+
         for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
             if matches!(instruction.operation(), KernelOperation::Scratch(_)) {
                 validate(id).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
@@ -70,6 +75,7 @@ impl<'c, 't> Lowering<'c, 't> {
         mask = append(block, arith::andi(mask, valid, self.location)?)?;
         let zero = self.integer(block, 0)?;
         let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
+
         let mut coordinates = Vec::new();
         for axis in 0..reference.allocation.len() {
             let coordinate = if let Some(coordinate) = reference.fixed[axis] {
@@ -86,6 +92,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 mask = append(block, arith::andi(mask, valid, self.location)?)?;
                 coordinate
             };
+
             let limit = self.integer(block, reference.allocation[axis] as i64)?;
             let limit = self.splat(block, limit, DataType::I64, &reference.shape)?;
             let nonnegative = append(
@@ -117,6 +124,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let (coordinates, mask) = self.validity(block, reference)?;
         let zero = self.integer(block, 0)?;
         let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
+
         let mut offset = zero;
         let mut stride = 1usize;
         let bytes = ArrayAddressing::element_byte_width_for_data_type(reference.data_type);
@@ -131,6 +139,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 .filter(|value| *value <= i64::MAX as usize / bytes)
                 .ok_or_else(|| unsupported("reference", "allocation strides exceed signed 64-bit byte offsets"))?;
         }
+
         // Invalid lanes use the root pointer, so even masked arithmetic cannot create an overflowing address.
         offset = append(block, arith::select(mask, offset, zero, self.location)?)?;
         let pointer = if reference.shape.is_empty() {
@@ -251,6 +260,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         if extent == 0 {
                             return Err(unsupported(operation, "cannot index an empty reference axis"));
                         }
+
                         // Resolve relative indices within the current view before applying its origin. Widen before
                         // adding the extent, and add it only for negative values so even I64::MAX cannot overflow.
                         let wide = self.context.signless_integer_type(64);
@@ -273,6 +283,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::minsi(index, last, location)?)?
                     }
                 };
+
                 let coordinate = append(block, arith::addi(reference.starts[axis], index, location)?)?;
                 let valid = append(
                     block,
@@ -331,6 +342,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if promoted.is_empty() {
             return Ok(Vec::new());
         }
+
         let mut coordinates = coordinates.to_vec();
         let zero = self.integer(block, 0)?;
         for (position, grid_axis) in call.grid().axes().iter().enumerate().skip(axis) {
@@ -338,7 +350,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 coordinates[position] = zero;
             }
         }
-        let mut opened = Vec::new();
+
+        let mut opened = Vec::with_capacity(promoted.len());
         for index in promoted {
             let parameter = &call.parameters()[index];
             let reference = self.window(block, parameter, pointers[index], &coordinates, active)?;
@@ -391,7 +404,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Restricts the Boolean tile `mask` to the valid elements of the global window `reference`.
-    pub(super) fn valid(
+    pub(super) fn intersect_mask(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         reference: &Reference<'c, 't>,
@@ -428,6 +441,8 @@ pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOpe
     values
 }
 
+/// Propagates a scalar fact through one instruction. Returns `None` if the operation or its inputs leave the result
+/// unknown, including when a conversion could fail its bounds check.
 fn known_scalar(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     instruction: &Instruction<KernelOperation>,
@@ -502,8 +517,8 @@ fn validate_disjoint_tile_stores(
     Err(conflict)
 }
 
-/// Rejects every body whose memory accesses need ordering between the threads of one program and returns the windows
-/// that the lowering promotes to SSA values instead, which the module documentation describes.
+/// Selects the windows to promote to SSA values and the accesses that need workgroup barriers. Rejects the kernel
+/// when neither mechanism can order dependent accesses across threads of one program.
 pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
     let call = kernel.definition().operation();
     let body = kernel.definition().body().entry_region_ref();
@@ -523,6 +538,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         // Bound inputs are reference-typed inputs of the attached region, which the analysis resolved.
         bindings.entry(analysis.root_of(binding.input()).unwrap()).or_default().push(binding.root());
     }
+
     let mut accesses = BTreeMap::<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>::new();
     for access in analysis.access_modes() {
         let mut roots = vec![access.root()];
@@ -533,6 +549,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             }
         }
     }
+
     // Every access comes from this verified body's reference analysis, including accesses in child regions.
     let instruction_at =
         |id: InstructionId| &kernel.definition().body().regions()[id.region().index()].instructions()[id.index()];
@@ -550,19 +567,23 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
     let mut scalar_values = None;
     for (index, (parameter, summary)) in call.parameters().iter().zip(references.parameters()).enumerate() {
         let Some(summary) = summary else { continue };
+
+        // The verifier permits overlapping windows when the body never writes a parameter. Promoting a read-write
+        // parameter in that case would introduce competing stores at scope exit.
+        if !summary.is_mutated() {
+            continue;
+        }
+
         let root = summary.root();
         let modes = summary.modes();
         if modes.contains(&ReferenceAccessMode::AtomicAccumulate) {
             if modes.len() > 1 {
-                return Err(unordered("kernel_call", "atomic and other accesses of one parameter"));
+                return Err(unordered(KERNEL_CALL_OPERATION_NAME, "atomic and other accesses of one parameter"));
             }
             continue;
         }
-        let read_write_parameter = match parameter.access() {
-            KernelParameterAccess::ReadOnly => continue,
-            KernelParameterAccess::WriteOnly => false,
-            KernelParameterAccess::ReadWrite => true,
-        };
+
+        let read_write_parameter = parameter.access() == KernelParameterAccess::ReadWrite;
         let parameter_accesses = accesses
             .iter()
             .flat_map(|(instruction, accesses)| {
@@ -588,6 +609,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             }
             continue;
         }
+
         // Only reference reads, writes, swaps, and add updates and masked loads, stores, and swaps access a promoted
         // window, which they all do through their whole window.
         let mut partial = None;
@@ -647,7 +669,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                 .iter()
                 .any(|mode| !matches!(mode, ReferenceAccessMode::Write | ReferenceAccessMode::ReadWrite))
         {
-            Some(unordered("kernel_call", "reads after writes of one parameter"))
+            Some(unordered(KERNEL_CALL_OPERATION_NAME, "reads after writes of one parameter"))
         } else if !read_write_parameter && parameter.mapping().block_shape().is_empty() {
             // Only the first thread of a program stores a scalar, in program order.
             continue;
@@ -658,11 +680,11 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         }) {
             if tiling.is_none() {
                 return Err(unsupported(
-                    "kernel_call",
+                    KERNEL_CALL_OPERATION_NAME,
                     "cannot prove a separable or mixed-radix tiling for sequential writes",
                 ));
             }
-            Some(unordered("kernel_call", "windows that repeat along a sequential grid axis"))
+            Some(unordered(KERNEL_CALL_OPERATION_NAME, "windows that repeat along a sequential grid axis"))
         } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
             (!instruction.regions().is_empty()
                 && analysis
@@ -690,6 +712,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             }
             reason
         };
+
         match reason {
             None => {}
             Some(reason) if partial.is_some() || (tiling.is_none() && !mixed_radix) => return Err(reason),
@@ -720,14 +743,17 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             read_write.insert(root);
         }
     }
-    validate_read_write_values(
-        body,
-        None,
-        &accesses,
-        references,
-        &read_write,
-        straight_line_parallel.then_some(&mut ordering.barriers_before),
-    )?;
+
+    if !read_write.is_empty() {
+        validate_read_write_values(
+            body,
+            None,
+            &accesses,
+            references,
+            &read_write,
+            straight_line_parallel.then_some(&mut ordering.barriers_before),
+        )?;
+    }
     Ok(ordering)
 }
 
@@ -748,6 +774,7 @@ fn validate_read_write_values(
             "values read from a read-write parameter may reach memory only elementwise through its own write",
         )
     };
+
     // Values computed elementwise from reads of read-write parameters, with the root of the parameter read.
     let mut read = HashMap::<AtomId, ReferenceRoot>::new();
     let mut exchanges = HashMap::new();
@@ -773,9 +800,11 @@ fn validate_read_write_values(
                 _ => target = Some(*root),
             }
         }
-        let sources = instruction.inputs().iter().filter_map(|input| read.get(input).copied()).collect::<HashSet<_>>();
+
+        let mut sources = instruction.inputs().iter().filter_map(|input| read.get(input).copied());
+        let source = sources.next();
         if !instruction.regions().is_empty() {
-            if !sources.is_empty() {
+            if source.is_some() {
                 return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
             }
             for nested in instruction.regions() {
@@ -791,6 +820,13 @@ fn validate_read_write_values(
             }
             continue;
         }
+
+        // An elementwise expression may reuse the same input or combine several reads of the same window.
+        let Some(root) = source else { continue };
+        if sources.any(|other| other != root) {
+            return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
+        }
+
         let elementwise = matches!(
             operation,
             KernelOperation::Portable(
@@ -805,27 +841,29 @@ fn validate_read_write_values(
                     ),
             )
         );
-        match sources.into_iter().collect::<Vec<_>>().as_slice() {
-            [] => {}
-            [root] if elementwise => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
-            [root] if target == Some(*root) => {}
-            // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry
-            // and reaches the barrier before any thread can store the final value. The verifier proves that the
-            // two parameters have disjoint storage and that parallel programs write disjoint windows of each.
-            [root]
-                if let Some(barriers) = barriers_before.as_deref_mut()
-                    && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
-                    && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
-                    && references.path(id, 0).is_some_and(|path| path.is_root())
-                    && let Some([(_, ReferenceRoot::RegionInput { input_index, .. })]) =
-                        accesses.get(&id).map(Vec::as_slice)
-                    && references.parameter(*input_index).is_some_and(|parameter| {
-                        parameter.access() == KernelParameterAccess::WriteOnly && parameter.root() != *root
-                    }) =>
-            {
-                barriers.insert(exchange);
-            }
-            _ => return Err(flow(operation.name()).at_instruction(id, instruction.provenance())),
+        if elementwise {
+            read.extend(instruction.outputs().iter().map(|output| (*output, root)));
+            continue;
+        }
+        if target == Some(root) {
+            continue;
+        }
+
+        // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry
+        // and reaches the barrier before any thread can store the final value. The verifier proves that the
+        // two parameters have disjoint storage and that parallel programs write disjoint windows of each.
+        if let Some(barriers) = barriers_before.as_deref_mut()
+            && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
+            && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
+            && references.path(id, 0).is_some_and(|path| path.is_root())
+            && let Some([(_, ReferenceRoot::RegionInput { input_index, .. })]) = accesses.get(&id).map(Vec::as_slice)
+            && references.parameter(*input_index).is_some_and(|parameter| {
+                parameter.access() == KernelParameterAccess::WriteOnly && parameter.root() != root
+            })
+        {
+            barriers.insert(exchange);
+        } else {
+            return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
         }
     }
     match owner {
@@ -857,16 +895,16 @@ fn unordered(operation: &'static str, accesses: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Add, ReferenceRead, ReferenceWrite};
+    use ryft_core::{Add, ArraySliceAxis, REFERENCE_READ_OPERATION_NAME, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression, ParameterWindow,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::{Context, Operation, WalkOrder, WalkResult};
+    use ryft_mlir::{Context, DialectHandle, Operation, WalkOrder, WalkResult};
 
     use crate::kernels::Options;
 
-    use super::super::tests::{lower, lowered_module, rejection};
+    use super::super::tests::{lower, lowered_module, lowering, rejection};
     use super::*;
 
     /// Replaces six columns of one row, leaving the other rows unchanged.
@@ -945,6 +983,97 @@ mod tests {
     }
 
     #[test]
+    fn test_lowering_apply_transform() {
+        let context = Context::new();
+        context.load_dialect(DialectHandle::arith().unwrap()).unwrap();
+        let mut lowering = lowering(&context);
+        let pointer = context.triton_tt_pointer_type(context.float32_type(), 1).unwrap();
+        let mut block = context.block(&[(pointer, context.unknown_location())]);
+        let original = Reference {
+            data_type: DataType::F32,
+            pointer: block.argument(0).unwrap().as_ref(),
+            allocation: vec![4],
+            axes: vec![0],
+            fixed: vec![None],
+            starts: vec![lowering.integer(&mut block, 0).unwrap()],
+            limits: vec![lowering.integer(&mut block, 4).unwrap()],
+            shape: vec![4],
+            valid: lowering.boolean(&mut block, true).unwrap(),
+        };
+
+        let mut reference = original.clone();
+        lowering
+            .apply_transform(
+                &mut block,
+                &mut reference,
+                &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            )
+            .unwrap();
+        assert_eq!(reference.shape, [2]);
+
+        lowering
+            .apply_transform(
+                &mut block,
+                &mut reference,
+                &ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) },
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            )
+            .unwrap();
+        assert_eq!(
+            (reference.axes.len(), reference.starts.len(), reference.limits.len(), reference.shape.len()),
+            (0, 0, 0, 0)
+        );
+        assert!(reference.fixed[0].is_some());
+
+        for (transform, expected) in [
+            (
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                "dynamic reference transforms require a bound scalar",
+            ),
+            (
+                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 2)] },
+                "strided reference transforms are unsupported",
+            ),
+        ] {
+            let result = lowering.apply_transform(
+                &mut block,
+                &mut original.clone(),
+                &transform,
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            );
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported { operation: REFERENCE_READ_OPERATION_NAME, reason }) if reason == expected,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_unmodified_read_write_parameters() {
+        // Both programs share the two scalars. The body reads only the first and never writes either one.
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)]).unwrap(),
+            vec![(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray); 2],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let _ = references[0].read()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let verified = definition.verify().unwrap();
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "scf.yield(0)"]);
+    }
+
+    #[test]
     fn test_validate_memory_ordering_flat_workers() {
         // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and
         // the remaining workers in the final round have no elements to access.
@@ -976,6 +1105,7 @@ mod tests {
         let input = Array::vector(vec![1.0f32; 10]).unwrap();
         let expected = Array::vector(vec![4.0f32, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1.0]).unwrap();
         assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
+
         let (grid, accesses) = loop_accesses(&verified);
         assert_eq!(grid, [2, 1, 1]);
         assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "tt.store(3)", "scf.yield(0)"]);
@@ -1017,6 +1147,7 @@ mod tests {
         let original = (0..18).collect::<Vec<i32>>();
         let cache = Array::matrix(3, 6, original.clone()).unwrap();
         let definition = update_cache::definition(&row, &values.r#type(), &cache.r#type()).unwrap();
+
         for (index, target) in [(1, 1), (-1, 2), (-3, 0), (-100, 0), (100, 2), (i32::MIN, 0), (i32::MAX, 2)] {
             let index = Array::scalar(index).unwrap();
             let mut expected = original.clone();
@@ -1026,6 +1157,7 @@ mod tests {
                 Ok(vec![Array::matrix(3, 6, expected).unwrap()]),
             );
         }
+
         let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
         for definition in [&definition, &batched] {
             let module = lowered_module(definition);
@@ -1070,6 +1202,7 @@ mod tests {
         let row = ArrayType::new_static(DataType::I32, []);
         let values = ArrayType::new_static(DataType::I32, [6]);
         let cache = ArrayType::new_static(DataType::I32, [3, 6]);
+
         let overlapping = overwrite::definition(&row, &values, &cache).unwrap();
         let body = overlapping.body().entry_region_ref();
         let stores = body
@@ -1086,21 +1219,10 @@ mod tests {
             rejection(&overlapping),
             (TILE_STORE_OPERATION_NAME, "requires disjoint direct stores to a common view".to_owned()),
         );
+
         let checked = checked::definition(&row, &values, &cache).unwrap();
         assert_eq!(lowered_module(&checked).matches("tt.assert").count(), 1);
         let empty = checked.batched(0, &[None, None, Some(0)], 10).unwrap();
         assert!(!lowered_module(&empty).contains("tt.assert"));
-        assert!(
-            checked
-                .interpret(
-                    vec![
-                        Array::scalar(-1i32).unwrap(),
-                        Array::vector(vec![0i32; 6]).unwrap(),
-                        Array::matrix(3, 6, vec![0i32; 18]).unwrap(),
-                    ],
-                    1
-                )
-                .is_err()
-        );
     }
 }

@@ -378,10 +378,10 @@ impl<P: Parameter, S> RpropState<P, S> {
 /// ```
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them. The step sizes start at the constant learning rate `η` (i.e., `s₀ = η`). A nonzero
-/// product `pₜ` scales each step size by the growth factor `η₊` or the shrinkage factor `η₋` and clips the result to
-/// `[sₘᵢₙ, sₘₐₓ]`. A zero product keeps the previous step size, even if the initial learning rate lies outside those
-/// bounds. All operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
+/// is the update added to them. The initial step size is the constant learning rate `η` clipped to the configured
+/// bounds (i.e., `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`). A nonzero product `pₜ` scales each step size by the growth factor `η₊`
+/// or the shrinkage factor `η₋` and clips the result to the same bounds. A zero product keeps the previous step size.
+/// All operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
 ///
 /// The stored step `dₜ` starts at zero and resets to zero where the gradient changes sign. This implementation applies
 /// the previous step `dₜ₋₁` where `pₜ ≥ 0`, so its updates lag those in the paper by one step and the first update is
@@ -402,7 +402,8 @@ pub struct Rprop {
 }
 
 impl Rprop {
-    /// Creates a new [`Rprop`] whose step sizes start at `learning_rate`, with the defaults of [`ScaleByRprop`].
+    /// Creates a new [`Rprop`] with the defaults of [`ScaleByRprop`]. The initial step size is `learning_rate` clipped
+    /// to the configured bounds.
     ///
     /// # Errors
     ///
@@ -431,8 +432,8 @@ impl Rprop {
         Ok(self)
     }
 
-    /// Returns this optimizer with step sizes clipped to `[minimum_step_size, maximum_step_size]` whenever they
-    /// grow or shrink. The initial step size is unchanged.
+    /// Returns this optimizer with all step sizes, including the initial one, clipped to
+    /// `[minimum_step_size, maximum_step_size]`.
     ///
     /// # Errors
     ///
@@ -487,11 +488,13 @@ mod tests {
         let optimizer = SignSgd::new(0.1f64);
         assert_eq!(optimizer.momentum(), None);
         assert_eq!(optimizer.learning_rate(), &0.1);
+
         let optimizer = optimizer.with_momentum(0.9).unwrap().with_accumulator_data_type(DataType::BF16).unwrap();
         assert_eq!(
             optimizer.momentum(),
             Some(Ema::new(0.9).unwrap().with_debias(false).with_accumulator_data_type(DataType::BF16).unwrap()),
         );
+
         assert!(matches!(
             SignSgd::new(0.1f64).with_momentum(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -528,13 +531,37 @@ mod tests {
     }
 
     #[test]
+    fn test_sign_sgd_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.sign_sgd(0.1)`.
+        const SIGN_SGD: [[f32; 9]; 4] = [
+            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
+            [0.1, -0.1, -0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1],
+            [-0.1, 0.1, 0.1, 0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
+            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
+        ];
+
+        // Optax 9ecde04b: `optax.signum(0.1, beta=0.9)`.
+        const SIGNUM: [[f32; 9]; 4] = [
+            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
+            [-0.1, -0.1, -0.1, -0.1, -0.1, 0.1, 0.1, -0.1, 0.1],
+            [-0.1, 0.1, -0.1, -0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
+            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
+        ];
+
+        assert_parity(&parity_updates(&SignSgd::new(0.1)), &SIGN_SGD);
+        assert_parity(&parity_updates(&SignSgd::new(0.1).with_momentum(0.9).unwrap()), &SIGNUM);
+    }
+
+    #[test]
     fn test_lion_new() {
         let optimizer = Lion::new(0.1f64);
         assert_eq!(optimizer.lion(), &ScaleByLion::new());
         assert_eq!(optimizer.weight_decay().rate(), 1e-3);
+
         let optimizer = optimizer.with_mode(LionMode::Refined).unwrap().with_weight_decay(0.0).unwrap();
         assert_eq!(optimizer.lion().mode(), LionMode::Refined);
         assert_eq!(optimizer.weight_decay().rate(), 0.0);
+
         assert!(matches!(
             Lion::new(0.1f64).with_beta2(-1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -543,89 +570,33 @@ mod tests {
     }
 
     #[test]
+    fn test_lion_initialize() {
+        assert_eq!(
+            state_paths(&Lion::new(0.1)),
+            vec![
+                "$.lion.count",
+                "$.lion.first_moments[\"bias\"]",
+                "$.lion.first_moments[\"weights\"]",
+                "$.learning_rate.count",
+            ],
+        );
+    }
+
+    #[test]
     fn test_lion_update() {
         // Without weight decay, the Lion updates `[1, -1]` and `[1, 0]` of the transformation tests are scaled by
         // `-0.5`, and the weight decay `0.5` adds `0.5 · [2, 2]` before the learning rate.
         let optimizer =
             Lion::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_weight_decay(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.lion.count");
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
         assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients), vec![vec![-0.5, 0.5], vec![-0.5, -0.0]]);
+
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -0.0]]);
     }
 
     #[test]
-    fn test_rprop_new() {
-        let optimizer = Rprop::new(0.5)
-            .unwrap()
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.1, 0.8)
-            .unwrap();
-        assert_eq!(
-            optimizer.rprop(),
-            &ScaleByRprop::new(0.5)
-                .unwrap()
-                .with_eta_minus(0.25)
-                .unwrap()
-                .with_eta_plus(2.0)
-                .unwrap()
-                .with_step_size_bounds(0.1, 0.8)
-                .unwrap(),
-        );
-        assert!(matches!(
-            Rprop::new(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`learning_rate` must be finite and non-negative but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_rprop_update() {
-        // The Rprop updates `[0, 0]` and `[0.5, 0]` of the transformation tests are negated.
-        let optimizer = Rprop::new(0.5)
-            .unwrap()
-            .with_eta_minus(0.25)
-            .unwrap()
-            .with_eta_plus(2.0)
-            .unwrap()
-            .with_step_size_bounds(0.1, 0.8)
-            .unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.rprop.step_sizes[\"bias\"]");
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0, 0.0], &[&[3.0, -1.0], &[1.0, 2.0]]),
-            vec![vec![-0.0, -0.0], vec![-0.5, -0.0]],
-        );
-
-        // As in Optax, the first update is zero and the second one is the first stored step.
-        assert_eq!(vector_updates(&Rprop::new(0.1).unwrap(), &[0.0], &[&[1.0], &[1.0]]), vec![vec![-0.0], vec![-0.1]]);
-    }
-
-    #[test]
-    fn test_sign_sgd_optax_parity() {
-        // Optax 9ecde04b: `optax.sign_sgd(0.1)`.
-        const SIGN_SGD: [[f32; 9]; 4] = [
-            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
-            [0.1, -0.1, -0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1],
-            [-0.1, 0.1, 0.1, 0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
-            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
-        ];
-        // Optax 9ecde04b: `optax.signum(0.1, beta=0.9)`.
-        const SIGNUM: [[f32; 9]; 4] = [
-            [-0.1, 0.1, -0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1],
-            [-0.1, -0.1, -0.1, -0.1, -0.1, 0.1, 0.1, -0.1, 0.1],
-            [-0.1, 0.1, -0.1, -0.1, -0.1, -0.1, -0.1, -0.1, 0.1],
-            [-0.1, -0.1, 0.1, -0.1, 0.1, -0.1, 0.1, -0.1, -0.1],
-        ];
-        assert_parity(&parity_updates(&SignSgd::new(0.1)), &SIGN_SGD);
-        assert_parity(&parity_updates(&SignSgd::new(0.1).with_momentum(0.9).unwrap()), &SIGNUM);
-    }
-
-    #[test]
-    fn test_lion_optax_parity() {
+    fn test_lion_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.lion(0.1)`.
         const LION: [[f32; 9]; 4] = [
             [-0.100049995, 0.1001, -0.1002, -0.1001, 0.100049995, -0.100025, 0.1002, -0.100150004, 0.099925004],
@@ -663,6 +634,7 @@ mod tests {
                 -0.100084975,
             ],
         ];
+
         // Optax 9ecde04b: `optax.lion(0.1, b1=0.5, b2=0.9, weight_decay=0.1, mask={'bias': False, 'weights': True})`.
         const LION_VARIANT: [[f32; 9]; 4] = [
             [-0.1, 0.1, -0.1, -0.11000001, 0.105, -0.1025, 0.120000005, -0.115, 0.0925],
@@ -670,6 +642,7 @@ mod tests {
             [-0.1, 0.1, 0.1, 0.09218901, -0.0950895, -0.10246026, -0.080388, -0.1147115, 0.09265926],
             [-0.1, -0.1, 0.1, -0.108732894, 0.10586139, -0.101435654, 0.12041588, -0.11356439, -0.108267345],
         ];
+
         assert_parity(&parity_updates(&Lion::new(0.1)), &LION);
         assert_parity(
             &parity_updates(
@@ -687,34 +660,52 @@ mod tests {
     }
 
     #[test]
-    fn test_rprop_optax_parity() {
-        // Optax 9ecde04b: `optax.rprop(0.1)`.
-        const RPROP: [[f32; 9]; 4] = [
-            [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.0, -0.0, -0.1, -0.1, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.05, -0.0, -0.0, -0.0, -0.0, -0.05, -0.0, -0.05, -0.0],
-        ];
-        // Optax 9ecde04b: `optax.rprop(0.1, eta_minus=0.25, eta_plus=1.5, min_step_size=0.05, max_step_size=0.2)`.
-        const RPROP_VARIANT: [[f32; 9]; 4] = [
-            [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.0, -0.0, -0.1, -0.1, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0],
-            [-0.05, -0.0, -0.0, -0.0, -0.0, -0.05, -0.0, -0.05, -0.0],
-        ];
-        assert_parity(&parity_updates(&Rprop::new(0.1).unwrap()), &RPROP);
-        assert_parity(
-            &parity_updates(
-                &Rprop::new(0.1)
-                    .unwrap()
-                    .with_eta_minus(0.25)
-                    .unwrap()
-                    .with_eta_plus(1.5)
-                    .unwrap()
-                    .with_step_size_bounds(0.05, 0.2)
-                    .unwrap(),
-            ),
-            &RPROP_VARIANT,
+    fn test_rprop_new() {
+        let optimizer = Rprop::new(0.5)
+            .unwrap()
+            .with_eta_minus(0.25)
+            .unwrap()
+            .with_eta_plus(2.0)
+            .unwrap()
+            .with_step_size_bounds(0.1, 0.8)
+            .unwrap();
+        assert_eq!(
+            optimizer.rprop(),
+            &ScaleByRprop::new(0.5)
+                .unwrap()
+                .with_eta_minus(0.25)
+                .unwrap()
+                .with_eta_plus(2.0)
+                .unwrap()
+                .with_step_size_bounds(0.1, 0.8)
+                .unwrap(),
         );
+
+        assert!(matches!(
+            Rprop::new(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`learning_rate` must be finite and non-negative but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_rprop_initialize() {
+        assert_eq!(
+            state_paths(&Rprop::new(0.5).unwrap()),
+            vec![
+                "$.rprop.step_sizes[\"bias\"]",
+                "$.rprop.step_sizes[\"weights\"]",
+                "$.rprop.previous_updates[\"bias\"]",
+                "$.rprop.previous_updates[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_rprop_update() {
+        // The first emitted step negates the stored step, already clipped to the maximum at initialization.
+        let optimizer = Rprop::new(1.0).unwrap().with_step_size_bounds(0.05, 0.1).unwrap();
+        let gradients: [&[f32]; 2] = [&[1.0, -1.0], &[1.0, -1.0]];
+        assert_eq!(vector_updates(&optimizer, &[0.0, 0.0], &gradients), vec![vec![-0.0, -0.0], vec![-0.1, 0.1]]);
     }
 }

@@ -3,12 +3,12 @@
 
 use std::marker::PhantomData;
 
-use ryft_core::{Add, ComparisonDirection, Mul, Parameter, Parameterized, Rem, Sub};
+use ryft_core::{Add, ComparisonDirection, DataType, Mul, Parameter, Parameterized, Sub};
 
 use crate::macros::parameterized_state;
 use crate::{
-    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_structure,
+    Optimizer, OptimizerError, OptimizerValue, UpdateArguments, apply_update, convert_to, increment_count,
+    initial_count, update_data_type, validate_finite, validate_structure,
 };
 
 use super::select_structure;
@@ -108,11 +108,12 @@ impl<P: Parameter, S> LookaheadState<P, S> {
 /// Here `t ≥ 1` counts the updates including the current one and `vₜ` is the update of the fast optimizer for the
 /// gradient at the fast parameters `φₜ₋₁`. [`Self::new`] takes the synchronization period `k` and slow step size `α`.
 /// All operations are elementwise. Apply the returned pair `(φₜ − φₜ₋₁, ψₜ − ψₜ₋₁)` unchanged with
-/// [`apply_updates`](crate::apply_updates) to keep the two sets of parameters synchronized.
+/// [`apply_updates`](crate::apply_updates) to keep the two sets of parameters synchronized. Each pair of updates uses
+/// `f64` if either parameter or the fast update uses `f64`, and `f32` otherwise. This keeps the differences from the
+/// common synchronization point in the same precision until the updates are applied.
 ///
-/// With [`Self::with_reset_state`] enabled, each synchronization resets the state of the fast optimizer. The reset uses
-/// the fast parameters from the start of the step. This matters for optimizers that store the initial parameter values
-/// in their state.
+/// With [`Self::with_reset_state`] enabled, each synchronization reinitializes the fast optimizer at the synchronized
+/// parameters. This matters for optimizers that retain the initial parameter values in their state.
 ///
 /// [`Optimizer`] requires gradients, parameters, and updates to share a structure. Lookahead takes gradients for the
 /// fast parameters alone and returns updates for both sets. It therefore provides its own [`Self::initialize`] and
@@ -233,51 +234,74 @@ impl<O> Lookahead<O> {
     where
         O: Optimizer<P>,
     {
-        // This follows the operation order of `optax.lookahead`, with the selection of the reset state instead of its
-        // arithmetic blend.
         let paths = gradients.parameter_paths().collect::<Vec<_>>();
         validate_structure("fast", &paths, &parameters.fast)?;
         validate_structure("slow", &paths, &parameters.slow)?;
+
         let LookaheadState { fast_state, steps_since_sync } = state;
         let (updates, fast_state) = self.fast_optimizer.update(gradients, fast_state, &parameters.fast, arguments)?;
-        let sync_period = steps_since_sync.fill_like(self.sync_period as i32)?;
-        let sync_next = steps_since_sync
-            .compare(&steps_since_sync.fill_like(self.sync_period as i32 - 1)?, ComparisonDirection::Equal)?;
+        let count = increment_count(&steps_since_sync)?;
+        let synchronize =
+            count.compare(&count.fill_like(self.sync_period as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
+        let steps_since_sync = synchronize.select(&count.fill_like(0i32)?, &count)?;
 
         let structure = updates.parameter_structure();
         let mut fast_updates = Vec::with_capacity(paths.len());
         let mut slow_updates = Vec::with_capacity(paths.len());
+        let mut reset_parameters = self.reset_state.then(|| Vec::with_capacity(paths.len()));
         for ((update, fast), slow) in
             updates.into_parameters().zip(parameters.fast.parameters()).zip(parameters.slow.parameters())
         {
-            let data_type = update.r#type().data_type();
-            let statistic_type = statistic_data_type(data_type);
-            let update = convert_to(&update, statistic_type)?;
-            let sync = convert_to(&sync_next, statistic_type)?;
-            let slow_step_size = update.fill_like(self.slow_step_size)?;
-            let last_difference =
-                Sub::sub(&Add::add(&convert_to(fast, statistic_type)?, &update)?, &convert_to(slow, statistic_type)?)?;
-            let slow_update = Mul::mul(&Mul::mul(&slow_step_size, &sync)?, &last_difference)?;
-            let fast_update = Sub::sub(
-                &update,
-                &Mul::mul(&Mul::mul(&sync, &Sub::sub(&update.fill_like(1f64)?, &slow_step_size)?)?, &last_difference)?,
-            )?;
-            fast_updates.push(convert_to(&fast_update, data_type)?);
-            slow_updates.push(convert_to(&slow_update, slow.r#type().data_type())?);
+            // Interpolate in common precision and round one target to parameter storage. Rounding the two deltas
+            // separately can move the parameters to opposite sides of a rounding tie.
+            let fast_type = update_data_type(fast, &update)?;
+            let slow_type = update_data_type(slow, &update)?;
+            let precision =
+                if fast_type == DataType::F64 || slow_type == DataType::F64 { DataType::F64 } else { DataType::F32 };
+            let current_fast = convert_to(fast, precision)?;
+            let current_slow = convert_to(slow, precision)?;
+            let update = convert_to(&update, precision)?;
+            let proposed = Add::add(&current_fast, &update)?;
+            let target = if self.slow_step_size == 0.0 {
+                current_slow.clone()
+            } else if self.slow_step_size == 1.0 {
+                proposed
+            } else {
+                // Scale both endpoints by at most one half before subtracting. This keeps the difference finite
+                // even for opposite extremes and exactly zero when the endpoints coincide.
+                let (start, end, weight) = if self.slow_step_size <= 0.5 {
+                    (&current_slow, &proposed, self.slow_step_size)
+                } else {
+                    (&proposed, &current_slow, 1.0 - self.slow_step_size)
+                };
+                let weight = start.fill_like(weight)?;
+                let delta = Sub::sub(&Mul::mul(end, &weight)?, &Mul::mul(start, &weight)?)?;
+                Add::add(start, &delta)?
+            };
+            let target = convert_to(&target, fast.r#type().data_type())?;
+            let target = convert_to(&convert_to(&target, slow.r#type().data_type())?, precision)?;
+            let fast_update = synchronize.select(&Sub::sub(&target, &current_fast)?, &update)?;
+            let slow_update = synchronize.select(&Sub::sub(&target, &current_slow)?, &current_slow.fill_like(0f64)?)?;
+
+            if let Some(reset_parameters) = &mut reset_parameters {
+                reset_parameters.push(apply_update(fast, &fast_update)?);
+            }
+            fast_updates.push(fast_update);
+            slow_updates.push(slow_update);
         }
+
+        let fast_state = if let Some(reset_parameters) = reset_parameters {
+            let current_state = fast_state.parameters().cloned().collect::<Vec<_>>();
+            let parameters = S::from_parameters(parameters.fast.parameter_structure(), reset_parameters)?;
+            let initial_state = self.fast_optimizer.initialize(&parameters)?;
+            select_structure("fast_state", &synchronize, initial_state, current_state)?
+        } else {
+            fast_state
+        };
         let updates = LookaheadParameters::new(
             S::from_parameters(structure.clone(), fast_updates)?,
             S::from_parameters(structure, slow_updates)?,
         );
-
-        let fast_state = if self.reset_state {
-            let current_state = fast_state.parameters().cloned().collect::<Vec<_>>();
-            let initial_state = self.fast_optimizer.initialize(&parameters.fast)?;
-            select_structure("fast_state", &sync_next, initial_state, current_state)?
-        } else {
-            fast_state
-        };
-        let steps_since_sync = Rem::rem(&increment_count(&steps_since_sync)?, &sync_period)?;
         Ok((updates, LookaheadState { fast_state, steps_since_sync }))
     }
 }
@@ -286,11 +310,12 @@ impl<O> Lookahead<O> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::Array;
+    use ryft_core::{Array, bf16};
 
     use crate::tests::{
         ArgumentProbe, PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters,
     };
+    use crate::wrappers::schedule_free::ScheduleFree;
     use crate::{Adam, Scale, ScaleBySchedule, Trace, apply_updates};
 
     use super::*;
@@ -354,6 +379,24 @@ mod tests {
     }
 
     #[test]
+    fn test_lookahead_with_reset_state_at_synchronized_parameters() {
+        let optimizer = Lookahead::new(ScheduleFree::sgd(1.0), 1, 0.5).unwrap().with_reset_state(true);
+        let parameters = LookaheadParameters::synchronized(Array::scalar(1.0f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+        let gradient = Array::scalar(1.0f32).unwrap();
+        let arguments = UpdateArguments::new();
+
+        let (updates, state) = optimizer.update(gradient.clone(), state, &parameters, &arguments).unwrap();
+        let parameters = apply_updates(parameters, updates).unwrap();
+        assert_eq!(state.fast_state().z(), &Array::scalar(0.5f32).unwrap());
+        assert_eq!(state, optimizer.initialize(&parameters).unwrap());
+
+        let (updates, _) = optimizer.update(gradient, state, &parameters, &arguments).unwrap();
+        let parameters = apply_updates(parameters, updates).unwrap();
+        assert_eq!(parameters.fast(), &Array::scalar(0f32).unwrap());
+    }
+
+    #[test]
     fn test_lookahead_initialize() {
         let optimizer = Lookahead::new(Trace::new(0.9).unwrap(), 2, 0.5).unwrap();
         let parameters = LookaheadParameters::synchronized(vec![Array::scalar(1.0f32).unwrap()]);
@@ -399,6 +442,55 @@ mod tests {
     }
 
     #[test]
+    fn test_lookahead_update_mixed_precision() {
+        let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, 0.5).unwrap();
+        let parameters = LookaheadParameters::synchronized((
+            Array::scalar(bf16::from_f32(1.0)).unwrap(),
+            Array::scalar(16_777_216f64).unwrap(),
+        ));
+        let gradients = (Array::scalar(0.00782f32).unwrap(), Array::scalar(1f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let (updates, _) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+        let parameters = apply_updates(parameters, updates).unwrap();
+        assert_eq!(parameters.fast(), parameters.slow());
+        assert_eq!(
+            parameters.fast(),
+            &(Array::scalar(bf16::from_f32(1.0078125)).unwrap(), Array::scalar(16_777_216.5f64).unwrap(),)
+        );
+    }
+
+    #[test]
+    fn test_lookahead_update_interpolation() {
+        let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, 0.5).unwrap();
+        let parameters = LookaheadParameters::new(Array::scalar(2e38f32).unwrap(), Array::scalar(-2e38f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+        let zero = Array::scalar(0f32).unwrap();
+        let (updates, _) = optimizer.update(zero.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(apply_updates(parameters, updates).unwrap(), LookaheadParameters::synchronized(zero.clone()));
+
+        // Weighting the two endpoints separately would move this stationary parameter by one ulp.
+        let parameters = LookaheadParameters::synchronized(Array::scalar(1.5f32).unwrap());
+        let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, 0.1).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        let (updates, _) = optimizer.update(zero.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+        assert_eq!(updates, LookaheadParameters::synchronized(zero));
+    }
+
+    #[test]
+    fn test_lookahead_update_non_finite_before_synchronization() {
+        let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 2, 0.5).unwrap();
+        let parameters = LookaheadParameters::synchronized(Array::scalar(1f32).unwrap());
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let (updates, _) = optimizer
+            .update(Array::scalar(f32::INFINITY).unwrap(), state, &parameters, &UpdateArguments::new())
+            .unwrap();
+        assert_eq!(updates.fast(), &Array::scalar(f32::INFINITY).unwrap());
+        assert_eq!(updates.slow(), &Array::scalar(0f32).unwrap());
+    }
+
+    #[test]
     fn test_lookahead_update_arguments() {
         // The fast optimizer receives the arguments and the fast parameters: `10 + 0.5 + 1 = 11.5`.
         let optimizer = Lookahead::new(ArgumentProbe, 2, 0.5).unwrap();
@@ -418,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lookahead_optax_parity() {
+    fn test_lookahead_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.lookahead(optax.adam(0.1), sync_period=2, slow_step_size=0.5, reset_state=False)`,
         // from `optax.LookaheadParams.init_synced(PARITY_PARAMETERS)`. Every row holds the updates of the fast
         // parameters followed by those of the slow parameters.

@@ -16,15 +16,17 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use ryft_core::{
-    Add, ComparisonDirection, Concatenate, DataType, Dimension, Div, DotDimensionNumbers, Mul, Parameter,
-    ParameterPath, Parameterized, ReductionKind, Shape,
+    Add, Axes, ComparisonDirection, Concatenate, DataType, Div, DotDimensionNumbers, Mul, Parameter, ParameterPath,
+    Parameterized, ReductionKind, Shape,
 };
 
 use crate::macros::parameterized_state;
+use crate::transformations::normalization::safe_sqrt;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_non_negative, validate_structure, zero_count_like,
+    validate_finite, validate_floating_point, validate_non_negative, validate_parameters, validate_structure,
+    zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -32,8 +34,8 @@ use crate::{
 /// Axes that [`ScaleByMuon`] groups into the rows and columns of each matrix. The product of the reduction axis extents
 /// gives the number of rows (i.e., the fan in), and the product of the output axis extents gives the number of columns
 /// (i.e., the fan out). All remaining axes are batch axes. Each matrix in the batch is orthogonalized independently.
-/// Negative axes count from the end. For a rank-2 parameter, the default reduction axis is `0` and the default output
-/// axis is `1`.
+/// Negative axes count from the end. Each axis must lie in `[-rank, rank)` and occur only once across both lists
+/// after normalization. For a rank-2 parameter, the default reduction axis is `0` and the default output axis is `1`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MuonDimensionNumbers {
     /// Axes whose extents multiply to the number of rows.
@@ -65,17 +67,26 @@ impl MuonDimensionNumbers {
     /// Returns the batch, reduction, and output axes for a parameter of the shape `shape`, normalized to non-negative
     /// axes, with the batch axes in increasing order.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn resolve(&self, shape: &[usize]) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>), OptimizerError> {
+    fn resolve(&self, shape: &[usize]) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>), OptimizerError> {
         let rank = shape.len();
         if rank < 2 {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!("`ScaleByMuon` requires parameters of rank at least 2 but got rank {rank}"),
             });
         }
-        let normalize =
-            |axes: &[isize]| axes.iter().map(|axis| axis.rem_euclid(rank as isize) as usize).collect::<Vec<_>>();
-        let reduction_axes = normalize(&self.reduction_axes);
-        let output_axes = normalize(&self.output_axes);
+
+        let reduction_axes =
+            Axes::from(&self.reduction_axes)
+                .normalize(rank)
+                .map_err(|error| OptimizerError::InvalidConfiguration {
+                    message: format!("invalid reduction axes for `ScaleByMuon` because {error}"),
+                })?;
+        let output_axes =
+            Axes::from(&self.output_axes)
+                .normalize(rank)
+                .map_err(|error| OptimizerError::InvalidConfiguration {
+                    message: format!("invalid output axes for `ScaleByMuon` because {error}"),
+                })?;
         if reduction_axes.iter().any(|axis| output_axes.contains(axis)) {
             return Err(OptimizerError::InvalidConfiguration {
                 message: format!(
@@ -84,6 +95,7 @@ impl MuonDimensionNumbers {
                 ),
             });
         }
+
         let batch_axes = (0..rank)
             .filter(|axis| !reduction_axes.contains(axis) && !output_axes.contains(axis))
             .collect::<Vec<_>>();
@@ -132,7 +144,7 @@ impl NewtonSchulzCoefficients {
 /// Preconditioning that [`ScaleByMuon`] applies to each matrix before its Newton–Schulz iterations. Spectral
 /// normalization is unavailable because `ryft-core` provides neither the spectral norm nor a singular value
 /// decomposition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MuonPreconditioning {
     /// Divides every matrix by its Frobenius norm plus `ε`.
     Frobenius,
@@ -221,7 +233,7 @@ pub struct ScaleByMuon {
     /// Coefficients of the Newton–Schulz iterations.
     newton_schulz_coefficients: NewtonSchulzCoefficients,
 
-    /// Number of Newton–Schulz iterations with constant coefficients.
+    /// Number of Newton–Schulz iterations.
     newton_schulz_steps: usize,
 
     /// Decay `β` of the momentum.
@@ -263,7 +275,9 @@ impl ScaleByMuon {
         }
     }
 
-    /// Returns this transformation with the Newton–Schulz coefficients `coefficients` and `steps` steps.
+    /// Returns this transformation with the Newton–Schulz coefficients `coefficients`. Constant coefficients apply for
+    /// `steps` iterations. With [`NewtonSchulzCoefficients::PerStep`], each triple applies once and `steps` is an upper
+    /// bound on the number of iterations.
     ///
     /// # Errors
     ///
@@ -293,8 +307,12 @@ impl ScaleByMuon {
                 ),
             });
         }
+
+        self.newton_schulz_steps = match &coefficients {
+            NewtonSchulzCoefficients::Constant(_) => steps,
+            NewtonSchulzCoefficients::PerStep(triples) => triples.len(),
+        };
         self.newton_schulz_coefficients = coefficients;
-        self.newton_schulz_steps = steps;
         Ok(self)
     }
 
@@ -368,7 +386,7 @@ impl ScaleByMuon {
         &self.newton_schulz_coefficients
     }
 
-    /// Returns the number of Newton–Schulz steps of this transformation.
+    /// Returns the number of Newton–Schulz iterations, which is the number of triples for per-step coefficients.
     #[inline]
     pub fn newton_schulz_steps(&self) -> usize {
         self.newton_schulz_steps
@@ -422,59 +440,123 @@ impl ScaleByMuon {
         }
     }
 
-    /// Returns the dimension numbers of the leaf at `path` with the shape `shape`, which are those of the function of
-    /// this transformation or, without one, the defaults for rank-2 leaves.
-    fn resolve_dimension_numbers(
+    /// Updates matrix leaves with the dimension numbers selected for each path. [`Muon`](crate::Muon) supplies the
+    /// selections it already made when partitioning the parameters. Its shape scaling uses the original numbers of
+    /// rows and columns before any transposition for the Newton–Schulz iterations.
+    pub(crate) fn update_matrices<P: OptimizerValue, S: Parameterized<P>>(
         &self,
-        path: &ParameterPath,
-        shape: &[usize],
-    ) -> Result<MuonDimensionNumbers, OptimizerError> {
-        match &self.dimension_numbers {
-            Some(dimension_numbers) => dimension_numbers(path).ok_or_else(|| OptimizerError::InvalidConfiguration {
-                message: format!("`ScaleByMuon` has no dimension numbers for the leaf at `{path}`"),
-            }),
-            None if shape.len() == 2 => Ok(MuonDimensionNumbers::default()),
-            None => Err(OptimizerError::InvalidConfiguration {
+        gradients: S,
+        state: ScaleByMuonState<P, S>,
+        parameters: &S,
+        mut dimension_numbers: impl FnMut(&ParameterPath, usize) -> Option<MuonDimensionNumbers>,
+        shape_scale: impl Fn(usize, usize) -> f64,
+    ) -> Result<(S, ScaleByMuonState<P, S>), OptimizerError> {
+        let paths = validate_parameters(&gradients, parameters)?;
+        validate_structure("first_moments", &paths, &state.first_moments)?;
+
+        let count = increment_count(&state.count)?;
+        let step = convert_to(&count, DataType::F32)?;
+        let correction = bias_correction(&step, self.beta)?;
+        let next_correction = if self.nesterov {
+            Some(bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta)?)
+        } else {
+            None
+        };
+
+        let structure = gradients.parameter_structure();
+        let mut updates = Vec::with_capacity(paths.len());
+        let mut moments = Vec::with_capacity(paths.len());
+
+        for ((gradient, moment), path) in
+            gradients.into_parameters().zip(state.first_moments.into_parameters()).zip(&paths)
+        {
+            let data_type = gradient.r#type().data_type();
+            let statistic_type = statistic_data_type(data_type);
+            let moment_type = moment.r#type().data_type();
+            let gradient = convert_to(&gradient, statistic_type)?;
+            let moment = update_moment(&gradient, &convert_to(&moment, statistic_type)?, self.beta)?;
+            let corrected = if let Some(next_correction) = &next_correction {
+                Add::add(
+                    &Mul::mul(&gradient.fill_like(self.beta)?, &bias_corrected(&moment, next_correction)?)?,
+                    &Mul::mul(&gradient.fill_like(1.0 - self.beta)?, &bias_corrected(&gradient, &correction)?)?,
+                )?
+            } else {
+                bias_corrected(&moment, &correction)?
+            };
+
+            let rank = gradient.r#type().rank();
+            let numbers = dimension_numbers(path, rank).ok_or_else(|| OptimizerError::InvalidConfiguration {
                 message: format!(
-                    "`ScaleByMuon` requires dimension numbers for the leaf at `{path}`, which has rank {}",
-                    shape.len(),
+                    "`ScaleByMuon` requires dimension numbers for the leaf at `{path}`, which has rank {rank}"
                 ),
-            }),
+            })?;
+            let (mut update, rows, columns) =
+                self.orthogonalize(&corrected, &numbers, &state.newton_schulz_coefficients)?;
+            if self.adaptive {
+                let scale = Mul::mul(&corrected, &update)?.reduce(&all_axes(&update), ReductionKind::Sum)?;
+                update = Mul::mul(&scale.broadcast_like(&update, &[])?, &update)?;
+            }
+
+            let scale = shape_scale(rows, columns);
+            if scale != 1.0 {
+                update = Mul::mul(&update.fill_like(scale)?, &update)?;
+            }
+            updates.push(convert_to(&update, data_type)?);
+            moments.push(convert_to(&moment, moment_type)?);
         }
+
+        let state = ScaleByMuonState {
+            count,
+            first_moments: S::from_parameters(structure.clone(), moments)?,
+            newton_schulz_coefficients: state.newton_schulz_coefficients,
+        };
+        Ok((S::from_parameters(structure, updates)?, state))
     }
 
     /// Orthogonalizes each matrix in `value` independently using `dimension_numbers` to identify its axes and
-    /// `coefficients` from [`ScaleByMuonState::newton_schulz_coefficients`] for the Newton–Schulz iterations.
+    /// `coefficients` from [`ScaleByMuonState::newton_schulz_coefficients`] for the Newton–Schulz iterations. Returns
+    /// the original row and column counts alongside the result for shape scaling.
     fn orthogonalize<P: OptimizerValue>(
         &self,
         value: &P,
         dimension_numbers: &MuonDimensionNumbers,
         coefficients: &P,
-    ) -> Result<P, OptimizerError> {
+    ) -> Result<(P, usize, usize), OptimizerError> {
         let shape = static_shape("ScaleByMuon", value)?;
         let (batch_axes, reduction_axes, output_axes) = dimension_numbers.resolve(&shape)?;
-        let extents = |axes: &[usize]| axes.iter().map(|axis| shape[*axis]).collect::<Vec<_>>();
+        let rows = reduction_axes.iter().map(|axis| shape[*axis]).product::<usize>();
+        let columns = output_axes.iter().map(|axis| shape[*axis]).product::<usize>();
+        let frobenius = self.preconditioning == MuonPreconditioning::Frobenius;
+        if self.newton_schulz_steps == 0 && !frobenius {
+            return Ok((value.clone(), rows, columns));
+        }
+
+        // Orient the matrices so the Gram matrix uses the smaller dimension.
+        let batch = batch_axes.iter().map(|axis| shape[*axis]).product::<usize>();
         let permutation = batch_axes.iter().chain(&reduction_axes).chain(&output_axes).copied().collect::<Vec<_>>();
         let unflattened_shape = permutation.iter().map(|axis| shape[*axis]).collect::<Vec<_>>();
-        let rows = extents(&reduction_axes).iter().product::<usize>();
-        let columns = extents(&output_axes).iter().product::<usize>();
-        let batch = extents(&batch_axes).iter().product::<usize>();
         let mut matrices = value.transpose(permutation.clone())?.reshape([batch, rows, columns])?;
         let transposed = rows > columns;
         if transposed {
             matrices = transpose_matrices(&matrices)?;
         }
-        let epsilon = matrices.fill_like(self.epsilon)?;
-        if self.preconditioning == MuonPreconditioning::Frobenius {
-            let norms = Add::add(&frobenius_norms(&matrices)?.broadcast_like(&matrices, &[0])?, &epsilon)?;
-            matrices = Div::div(&matrices, &norms)?;
+
+        // Scale before squaring. The Frobenius norm scales linearly, while the Gram matrix scales quadratically.
+        let minimum = if frobenius { self.epsilon } else { self.epsilon.sqrt() };
+        let (mut matrices, scales) = rescale_matrices(&matrices, minimum)?;
+        let epsilon = Div::div(&scales.fill_like(self.epsilon)?, &scales)?;
+        let epsilon = if frobenius { epsilon } else { Div::div(&epsilon, &scales)? };
+
+        // The scaled bound can round to zero. Keep zero matrices and zero rows finite in that case.
+        let epsilon = epsilon.max(&scales.fill_like(smallest_normal(scales.r#type().data_type()))?)?;
+        if frobenius {
+            let norms = frobenius_norms(&matrices)?;
+            let denominators = Add::add(&norms, &epsilon)?;
+            matrices = Div::div(&matrices, &denominators.broadcast_like(&matrices, &[0])?)?;
         }
-        let iterations = match &self.newton_schulz_coefficients {
-            NewtonSchulzCoefficients::Constant(_) => self.newton_schulz_steps,
-            NewtonSchulzCoefficients::PerStep(triples) => triples.len(),
-        };
+
         let coefficients = convert_to(coefficients, matrices.r#type().data_type())?;
-        for iteration in 0..iterations {
+        for iteration in 0..self.newton_schulz_steps {
             let coefficient = |index: usize| -> Result<P, OptimizerError> {
                 let element = if coefficients.r#type().rank() == 1 {
                     coefficients.slice(&[index], &[index + 1], &[1])?
@@ -483,10 +565,11 @@ impl ScaleByMuon {
                 };
                 Ok(element.reshape(Shape::scalar())?)
             };
+
             let mut squared = gram_matrices(&matrices)?;
             if iteration == 0 && self.preconditioning == MuonPreconditioning::Aol {
                 let rescaling = squared.abs()?.reduce(&[2], ReductionKind::Sum)?;
-                let scale = rescaling.max(&rescaling.fill_like(self.epsilon)?)?.rsqrt()?;
+                let scale = rescaling.max(&epsilon.broadcast_like(&rescaling, &[0])?)?.rsqrt()?;
                 matrices = Mul::mul(&matrices, &scale.broadcast_like(&matrices, &[0, 1])?)?;
                 squared = Mul::mul(
                     &Mul::mul(&squared, &scale.broadcast_like(&squared, &[0, 1])?)?,
@@ -494,14 +577,15 @@ impl ScaleByMuon {
                 )?;
             }
             if iteration == 0 && self.preconditioning == MuonPreconditioning::Schatten {
-                let rescaling = Mul::mul(&squared, &squared)?.reduce(&[1, 2], ReductionKind::Sum)?.sqrt()?;
-                let scale = rescaling.max(&rescaling.fill_like(self.epsilon)?)?.rsqrt()?;
+                let rescaling = frobenius_norms(&squared)?;
+                let scale = rescaling.max(&epsilon)?.rsqrt()?;
                 matrices = Mul::mul(&matrices, &scale.broadcast_like(&matrices, &[0])?)?;
                 squared = Mul::mul(&squared, &Mul::mul(&scale, &scale)?.broadcast_like(&squared, &[0])?)?;
             }
             matrices =
                 polynomial_iteration(&matrices, &squared, [&coefficient(0)?, &coefficient(1)?, &coefficient(2)?])?;
         }
+
         if transposed {
             matrices = transpose_matrices(&matrices)?;
         }
@@ -509,7 +593,7 @@ impl ScaleByMuon {
         for (position, axis) in permutation.iter().enumerate() {
             inverse_permutation[*axis] = position;
         }
-        Ok(matrices.reshape(unflattened_shape)?.transpose(inverse_permutation)?)
+        Ok((matrices.reshape(unflattened_shape)?.transpose(inverse_permutation)?, rows, columns))
     }
 
     /// Returns the [`ScaleByMuonState::newton_schulz_coefficients`] of this transformation, in `f32` and in the domain
@@ -576,49 +660,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByMuon {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.contrib.scale_by_muon`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
-        validate_structure("first_moments", &paths, &state.first_moments)?;
-        let count = increment_count(&state.count)?;
-        let step = convert_to(&count, DataType::F32)?;
-        let correction = bias_correction(&step, self.beta)?;
-        let next_correction = bias_correction(&convert_to(&increment_count(&count)?, DataType::F32)?, self.beta)?;
-        let structure = gradients.parameter_structure();
-        let mut updates = Vec::with_capacity(paths.len());
-        let mut moments = Vec::with_capacity(paths.len());
-        for ((gradient, moment), path) in
-            gradients.into_parameters().zip(state.first_moments.into_parameters()).zip(&paths)
-        {
-            let data_type = gradient.r#type().data_type();
-            let statistic_type = statistic_data_type(data_type);
-            let moment_type = moment.r#type().data_type();
-            let gradient = convert_to(&gradient, statistic_type)?;
-            let moment = update_moment(&gradient, &convert_to(&moment, statistic_type)?, self.beta)?;
-            let corrected = if self.nesterov {
-                Add::add(
-                    &Mul::mul(&gradient.fill_like(self.beta)?, &bias_corrected(&moment, &next_correction)?)?,
-                    &Mul::mul(&gradient.fill_like(1.0 - self.beta)?, &bias_corrected(&gradient, &correction)?)?,
-                )?
-            } else {
-                bias_corrected(&moment, &correction)?
-            };
-            let dimension_numbers = self.resolve_dimension_numbers(path, &static_shape("ScaleByMuon", &gradient)?)?;
-            let mut update = self.orthogonalize(&corrected, &dimension_numbers, &state.newton_schulz_coefficients)?;
-            if self.adaptive {
-                let scale = Mul::mul(&corrected, &update)?.reduce(&all_axes(&update), ReductionKind::Sum)?;
-                update = Mul::mul(&scale.broadcast_like(&update, &[])?, &update)?;
-            }
-            updates.push(convert_to(&update, data_type)?);
-            moments.push(convert_to(&moment, moment_type)?);
-        }
-        let state = ScaleByMuonState {
-            count,
-            first_moments: S::from_parameters(structure.clone(), moments)?,
-            newton_schulz_coefficients: state.newton_schulz_coefficients,
-        };
-        Ok((S::from_parameters(structure, updates)?, state))
+        self.update_matrices(
+            gradients,
+            state,
+            parameters,
+            |path, rank| self.matrix_dimension_numbers(path, rank),
+            |_, _| 1.0,
+        )
     }
 }
 
@@ -667,8 +716,8 @@ impl<P: Parameter, S> ScaleByDimuonState<P, S> {
 /// and is then normalized as `X₀ = X / (1.01 · ‖X‖)` and iterated as `Xₖ = a · Xₖ₋₁ + (b · Gₖ + c · Gₖ²) · Xₖ₋₁` with
 /// `Gₖ = Xₖ₋₁ · Xₖ₋₁ᵀ`, for the five coefficient triples `(a, b, c)` of the reconstruction rescaled as
 /// `(a / 1.01, b / 1.01³, c / 1.01⁵)`. The products of `L`, `R`, `Mₜ`, `Pₜ`, and `Xₖ` are matrix products, and all
-/// other operations are element-wise. Every update therefore has the Frobenius norm `√r · (r / 32)^p`. The defaults
-/// are `β₁ = 0.9`, `δ = 1e-4`, and `p = 0.175`. [`Self::with_beta1`] and [`Self::with_damping`] set `β₁` and `δ`, and
+/// other operations are element-wise. Each nonzero update has the Frobenius norm `√r · (r / 32)^p`. The defaults are
+/// `β₁ = 0.9`, `δ = 1e-4`, and `p = 0.175`. [`Self::with_beta1`] and [`Self::with_damping`] set `β₁` and `δ`, and
 /// [`Self::with_rank_scaling_exponent`] sets `p` or, with [`None`], removes the factor `(r / 32)^p`, so that the
 /// updates have the Frobenius norm `√r`. A zero damping makes the conditioners infinite for rows or columns without
 /// energy (i.e., NaN updates), as in the reconstruction. There is no second moment, no bias correction, and no weight
@@ -776,13 +825,17 @@ impl ScaleByDimuon {
         let shape = static_shape("ScaleByDimuon", gradient)?;
         let (batch, rows, columns) = matrix_extents(path, &shape)?;
         let next_momentum = update_moment(gradient, momentum, self.beta1)?;
-        let previous = momentum.reshape([batch, rows, columns])?;
-        let matrices = next_momentum.reshape([batch, rows, columns])?;
+
+        // Both the relative energies and the polar factor are invariant under a positive rescaling of each matrix.
+        // Scale before squaring to protect very small and very large entries without changing the stored momentum.
+        let (previous, _) = rescale_matrices(&momentum.reshape([batch, rows, columns])?, 0.0)?;
+        let (matrices, _) = rescale_matrices(&next_momentum.reshape([batch, rows, columns])?, 0.0)?;
         let squared = Mul::mul(&previous, &previous)?;
         let left = self.conditioner(&squared.reduce(&[2], ReductionKind::Sum)?)?.broadcast_like(&matrices, &[0, 1])?;
         let right = self.conditioner(&squared.reduce(&[1], ReductionKind::Sum)?)?.broadcast_like(&matrices, &[0, 2])?;
         let conditioned = Mul::mul(&Mul::mul(&left, &matrices)?, &right)?;
         let direction = Mul::mul(&Mul::mul(&left, &polar(&conditioned, rows > columns)?)?, &right)?;
+
         let norms = frobenius_norms(&direction)?;
         let norms = norms.max(&norms.fill_like(smallest_normal(norms.r#type().data_type()))?)?;
         let rank = rows.min(columns) as f64;
@@ -830,26 +883,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByDimuon {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows `dimuon.py` of the reconstruction, with the statistics computed in the statistic data type of
-        // every gradient and every new momentum stored in the data type of the one that it replaces.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut moments = Vec::with_capacity(paths.len());
+
         for ((gradient, moment), path) in
             gradients.into_parameters().zip(state.first_moments.into_parameters()).zip(&paths)
         {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let moment_type = moment.r#type().data_type();
+
+            // Compute in the gradient's statistic data type and preserve the stored momentum's data type.
             let (update, moment) =
                 self.update_leaf(path, &convert_to(&gradient, statistic_type)?, &convert_to(&moment, statistic_type)?)?;
             updates.push(convert_to(&update, data_type)?);
             moments.push(convert_to(&moment, moment_type)?);
         }
+
         let state =
             ScaleByDimuonState { first_moments: S::from_parameters(structure.clone(), moments)?, leaf: PhantomData };
         Ok((S::from_parameters(structure, updates)?, state))
@@ -880,6 +935,15 @@ fn matrix_extents(path: &ParameterPath, shape: &[usize]) -> Result<(usize, usize
         });
     }
     Ok((shape[..rank - 2].iter().product(), shape[rank - 2], shape[rank - 1]))
+}
+
+/// Divides each matrix by its largest absolute entry or `minimum`, whichever is larger. Returns the scaled matrices
+/// and their divisors so that the stabilizing terms can be expressed in the same units.
+fn rescale_matrices<P: OptimizerValue>(matrices: &P, minimum: f64) -> Result<(P, P), OptimizerError> {
+    let peaks = matrices.stop_gradient()?.abs()?.reduce_max(&[1, 2])?;
+    let minimum = minimum.max(smallest_normal(peaks.r#type().data_type()));
+    let scales = peaks.max(&peaks.fill_like(minimum)?)?;
+    Ok((Div::div(matrices, &scales.broadcast_like(matrices, &[0])?)?, scales))
 }
 
 /// Returns the smallest positive normal number of `data_type`, which is `f64::MIN_POSITIVE` for `f64` and
@@ -913,18 +977,11 @@ fn polar<P: OptimizerValue>(matrices: &P, transposed: bool) -> Result<P, Optimiz
 
 /// Returns the static extents of the shape of `value`, or an error naming `optimizer` when its shape is dynamic, which
 /// the matrix optimizers of Muon and Dimuon need to arrange the leaves as batches of matrices.
-pub(crate) fn static_shape<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Vec<usize>, OptimizerError> {
+fn static_shape<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Vec<usize>, OptimizerError> {
     let r#type = value.r#type();
-    r#type
-        .shape()
-        .dimensions()
-        .iter()
-        .map(|dimension: &Dimension| {
-            dimension.value().ok_or_else(|| OptimizerError::InvalidConfiguration {
-                message: format!("`{optimizer}` requires static shapes but got `{}`", r#type),
-            })
-        })
-        .collect()
+    r#type.static_dimensions().ok_or_else(|| OptimizerError::InvalidConfiguration {
+        message: format!("`{optimizer}` requires static shapes but got `{}`", r#type),
+    })
 }
 
 /// Returns the batch of matrices `matrices` of shape `[batch, rows, columns]` with the rows and the columns of every
@@ -936,7 +993,7 @@ fn transpose_matrices<P: OptimizerValue>(matrices: &P) -> Result<P, OptimizerErr
 /// Returns the rank-1 array of the Frobenius norms (i.e., the square roots of the sums of the squared elements) of the
 /// matrices of the batch `matrices` of shape `[batch, rows, columns]`.
 fn frobenius_norms<P: OptimizerValue>(matrices: &P) -> Result<P, OptimizerError> {
-    Ok(Mul::mul(matrices, matrices)?.reduce(&[1, 2], ReductionKind::Sum)?.sqrt()?)
+    safe_sqrt(&Mul::mul(matrices, matrices)?.reduce(&[1, 2], ReductionKind::Sum)?)
 }
 
 /// Returns the products `left · right` of the matrices at the same positions of the batches `left` of shape
@@ -1004,9 +1061,8 @@ pub(crate) mod tests {
     /// Tolerance of the comparisons of `f32` updates with the `float64` reference script, relative to the Frobenius
     /// norm of the update of each leaf (refer to [`assert_reference`]). The first polar iterations multiply small
     /// singular values by about `8`, `4`, `4`, `3`, and `2`, so the rounding errors of `f32` arithmetic (about `6e-8`)
-    /// grow to about `1e-4` of the norm of an update. The largest error of the reference tests is `8.8e-5` of that
-    /// norm, and the same updates computed in `f64` match the reference within `1e-6`, which is the rounding of the
-    /// `f32` constants.
+    /// grow to about `1e-4` of the norm of an update. For `f64` updates we use `1e-6` to account for the rounding of
+    /// the `f32` reference constants.
     pub(crate) const REFERENCE_TOLERANCE: f64 = 2e-4;
 
     /// Returns the reference leaf `leaf` of the data type `data_type` with the elements `elements`, which is the wide
@@ -1079,15 +1135,14 @@ pub(crate) mod tests {
     pub(crate) fn assert_reference(actual: &[Vec<Vec<f32>>], expected: &[[[f32; 12]; 3]; 4], tolerance: f64) {
         assert_eq!(actual.len(), expected.len());
         for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(actual.len(), expected.len(), "wrong leaf count at step {step}");
             for (leaf, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(actual.len(), expected.len(), "wrong element count in leaf {leaf} at step {step}");
                 let bound = tolerance * matrix_norms(expected, 1)[0];
-                let error = actual
-                    .iter()
-                    .zip(expected)
-                    .map(|(actual, expected)| (*actual as f64 - *expected as f64).abs())
-                    .fold(0.0, f64::max);
                 assert!(
-                    error <= bound,
+                    actual.iter().zip(expected).all(|(&value, &reference)| {
+                        value.is_finite() && (value as f64 - reference as f64).abs() <= bound
+                    }),
                     "leaf {leaf} at step {step} differs from the reference\n  actual:   {actual:?}\n  expected: \
                      {expected:?}",
                 );
@@ -1113,11 +1168,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_muon_dimension_numbers() {
+    fn test_muon_dimension_numbers_new() {
         let numbers = MuonDimensionNumbers::new(vec![-2], vec![-1]);
         assert_eq!((numbers.reduction_axes(), numbers.output_axes()), (&[-2isize][..], &[-1isize][..]));
         assert_eq!(numbers.resolve(&[4, 2, 3]).unwrap(), (vec![0], vec![1], vec![2]));
         assert_eq!(MuonDimensionNumbers::default(), MuonDimensionNumbers::new(vec![0], vec![1]));
+
         assert!(matches!(
             MuonDimensionNumbers::new(vec![0], vec![-2]).resolve(&[2, 3]),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1131,6 +1187,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_muon_dimension_numbers_resolve_invalid_axes() {
+        assert!(matches!(
+            MuonDimensionNumbers::new(vec![2], vec![1]).resolve(&[2, 3]),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "invalid reduction axes for `ScaleByMuon` because axis 2 is out of bounds for rank 2",
+        ));
+        assert!(matches!(
+            MuonDimensionNumbers::new(vec![0], vec![-4]).resolve(&[2, 3]),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "invalid output axes for `ScaleByMuon` because axis -4 is out of bounds for rank 2",
+        ));
+        assert!(matches!(
+            MuonDimensionNumbers::new(vec![0, -2], vec![1]).resolve(&[2, 3]),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "invalid reduction axes for `ScaleByMuon` because axes contain duplicate axis 0",
+        ));
+    }
+
+    #[test]
     fn test_scale_by_muon_new() {
         let muon = ScaleByMuon::new();
         assert_eq!(muon.newton_schulz_coefficients(), &NewtonSchulzCoefficients::standard());
@@ -1140,13 +1215,14 @@ pub(crate) mod tests {
         assert!(muon.nesterov());
         assert!(!muon.adaptive());
         assert_eq!(muon.preconditioning(), MuonPreconditioning::Frobenius);
-        assert!(format!("{muon:?}").ends_with("preconditioning: Frobenius, dimension_numbers: false }"));
     }
 
     #[test]
     fn test_scale_by_muon_with_newton_schulz_coefficients() {
-        let muon = ScaleByMuon::new().with_newton_schulz_coefficients(NewtonSchulzCoefficients::dion(), 5).unwrap();
+        let muon = ScaleByMuon::new().with_newton_schulz_coefficients(NewtonSchulzCoefficients::dion(), 10).unwrap();
         assert_eq!(muon.newton_schulz_coefficients(), &NewtonSchulzCoefficients::dion());
+        assert_eq!(muon.newton_schulz_steps(), 5);
+
         assert!(matches!(
             ScaleByMuon::new().with_newton_schulz_coefficients(NewtonSchulzCoefficients::dion(), 4),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -1193,12 +1269,23 @@ pub(crate) mod tests {
         assert!(!muon.nesterov());
         assert!(muon.adaptive());
         assert_eq!(muon.preconditioning(), MuonPreconditioning::Aol);
-        assert!(format!("{muon:?}").ends_with("dimension_numbers: true }"));
+
         assert!(matches!(
             ScaleByMuon::new().with_beta(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`beta` must be in `[0, 1)` but got `1`",
         ));
+    }
+
+    #[test]
+    fn test_scale_by_muon_debug() {
+        let muon = ScaleByMuon::new().with_dimension_numbers(|_| None);
+        assert_eq!(
+            format!("{muon:?}"),
+            "ScaleByMuon { newton_schulz_coefficients: Constant([3.4445, -4.775, 2.0315]), newton_schulz_steps: 5, \
+             beta: 0.95, epsilon: 1e-8, first_moment_data_type: None, nesterov: true, adaptive: false, \
+             preconditioning: Frobenius, dimension_numbers: true }",
+        );
     }
 
     #[test]
@@ -1299,11 +1386,40 @@ pub(crate) mod tests {
         let (updates, _) = muon.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
         let unit = iterate(1.0, &standard());
         assert_close(&updates[0], &[unit, 0.0, 0.0, unit]);
+
         let muon = ScaleByMuon::new().with_preconditioning(MuonPreconditioning::Schatten);
         let state = muon.initialize(&parameters).unwrap();
         let (updates, _) = muon.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         let root = 337f64.powf(0.25);
         assert_close(&updates[0], &[iterate(3.0 / root, &standard()), 0.0, 0.0, iterate(4.0 / root, &standard())]);
+    }
+
+    #[test]
+    fn test_scale_by_muon_update_extreme_magnitudes() {
+        // The first matrix would overflow when squared. In the second matrix, ε = 4 controls the normalization.
+        // Use the identity polynomial to inspect the preconditioned matrices directly.
+        let muon = ScaleByMuon::new()
+            .with_beta(0.0)
+            .unwrap()
+            .with_epsilon(4.0)
+            .unwrap()
+            .with_dimension_numbers(|_| Some(MuonDimensionNumbers::new(vec![1], vec![2])))
+            .with_newton_schulz_coefficients(NewtonSchulzCoefficients::Constant([1.0, 0.0, 0.0]), 1)
+            .unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [2, 2, 2]);
+        let parameters = Array::from_elements(r#type.clone(), &[0.0f32; 8]).unwrap();
+        let gradients = Array::from_elements(r#type, &[1e20f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]).unwrap();
+
+        for (preconditioning, expected) in [
+            (MuonPreconditioning::Frobenius, 0.2),
+            (MuonPreconditioning::Aol, 0.5),
+            (MuonPreconditioning::Schatten, 0.5),
+        ] {
+            let muon = muon.clone().with_preconditioning(preconditioning);
+            let state = muon.initialize(&parameters).unwrap();
+            let (updates, _) = muon.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap();
+            assert_close(&updates, &[1.0, 0.0, 0.0, 0.0, expected, 0.0, 0.0, 0.0]);
+        }
     }
 
     #[test]
@@ -1849,6 +1965,25 @@ pub(crate) mod tests {
         assert_eq!(norms[0], 0.0);
         assert!((norms[1] - 2f64.sqrt() * (2.0f64 / 32.0).powf(0.175)).abs() < 1e-5, "{norms:?}");
         assert_eq!(updates[1], Array::matrix(3, 4, vec![0.0f32; 12]).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_dimuon_update_extreme_magnitudes() {
+        // Each matrix has one positive entry. Its update has the prescribed norm independent of its scale, even when
+        // squaring the momentum directly would underflow or overflow.
+        let dimuon = ScaleByDimuon::new();
+        let r#type = ArrayType::new_static(DataType::F32, [2, 1, 1]);
+        let parameters = Array::from_elements(r#type.clone(), &[0.0f32; 2]).unwrap();
+        let gradients = Array::from_elements(r#type, &[1e-23f32, 1e21]).unwrap();
+        let state = dimuon.initialize(&parameters).unwrap();
+        let arguments = UpdateArguments::new();
+        let (updates, state) = dimuon.update(gradients, state, &parameters, &arguments).unwrap();
+        let norm = (1f64 / 32.0).powf(0.175);
+        assert_close(&updates, &[norm, norm]);
+
+        // The next step also uses the previous momentum to compute the row and column energies.
+        let (updates, _) = dimuon.update(parameters.clone(), state, &parameters, &arguments).unwrap();
+        assert_close(&updates, &[norm, norm]);
     }
 
     #[test]

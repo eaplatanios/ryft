@@ -8,17 +8,17 @@
 //!     second moments, and [`ScaleByAmsgrad`], [`ScaleByAdamax`], [`ScaleByRadam`], [`ScaleByYogi`],
 //!     [`ScaleByBelief`], and [`ScaleByAdan`] are its variants.
 //!   - **Root mean squares:** [`ScaleByRms`], [`ScaleByStddev`], [`ScaleByRss`], [`ScaleByAdadelta`], and
-//!     [`ScaleByNovograd`] in [`rms`] divide gradients by running averages or sums of their squares.
+//!     [`ScaleByNovoGrad`] in [`rms`] divide gradients by running averages or sums of their squares.
 //!   - **Factored statistics:** [`ScaleByFactoredRms`] and [`ScaleBySm3`] in [`factorized`] keep second moment
 //!     statistics per axis rather than per element.
 //!   - **Momentum:** [`Trace`] and [`Ema`] in [`momentum`] accumulate decaying sums or averages of the updates.
 //!   - **Signs:** [`ScaleBySign`], [`ScaleByLion`], and [`ScaleByRprop`] in [`sign`] keep only the signs of the
 //!     gradients or of their moments.
-//!   - **Norms:** [`ScaleByTrustRatio`], [`ScaleByParamBlockNorm`], [`ScaleByParamBlockRms`],
+//!   - **Norms:** [`ScaleByTrustRatio`], [`ScaleByParameterBlockNorm`], [`ScaleByParameterBlockRms`],
 //!     [`NormalizeByUpdateNorm`], and [`Centralize`] in [`normalization`] rescale or center the updates by norms.
-//!   - **Clipping:** [`ClipByGlobalNorm`], [`Clip`], [`ClipByBlockRms`], and [`AdaptiveGradClip`] in [`clipping`]
+//!   - **Clipping:** [`ClipByGlobalNorm`], [`Clip`], [`ClipByBlockRms`], and [`AdaptiveGradientClip`] in [`clipping`]
 //!     bound the magnitude of the updates.
-//!   - **Constraints:** [`ZeroNans`] and [`KeepParamsNonnegative`] in [`constraining`] replace NaNs and keep
+//!   - **Constraints:** [`ZeroNans`] and [`KeepParametersNonnegative`] in [`constraining`] replace NaNs and keep
 //!     parameters non-negative.
 //!   - **Matrix orthogonalization:** [`ScaleByMuon`] in [`muon`] orthogonalizes the momentum of parameter matrices with
 //!     Newton–Schulz iterations, and [`ScaleByDimuon`] orthogonalizes the row and column conditioned momentum of LoRA
@@ -76,8 +76,8 @@ pub use adam::{
     ScaleByBelief, ScaleByBeliefState, ScaleByRadam, ScaleByYogi,
 };
 pub use adding::AddDecayedWeights;
-pub use clipping::{AdaptiveGradClip, Clip, ClipByBlockRms, ClipByGlobalNorm};
-pub use constraining::{KeepParamsNonnegative, ZeroNans, ZeroNansState};
+pub use clipping::{AdaptiveGradientClip, Clip, ClipByBlockRms, ClipByGlobalNorm};
+pub use constraining::{KeepParametersNonnegative, ZeroNans, ZeroNansState};
 pub use factorized::{ScaleByFactoredRms, ScaleByFactoredRmsState, ScaleBySm3, ScaleBySm3State};
 pub use lbfgs::{ScaleByLbfgs, ScaleByLbfgsState};
 pub use linesearch::{
@@ -91,13 +91,13 @@ pub use muon::{
 };
 pub use noise::{AddNoise, AddNoiseState};
 pub use normalization::{
-    Centralize, NormalizeByUpdateNorm, ScaleByParamBlockNorm, ScaleByParamBlockRms, ScaleByTrustRatio,
+    Centralize, NormalizeByUpdateNorm, ScaleByParameterBlockNorm, ScaleByParameterBlockRms, ScaleByTrustRatio,
 };
 pub use optimistic::{ScaleByOptimisticGradient, ScaleByOptimisticGradientState};
 pub use plateau::{ReduceOnPlateau, ReduceOnPlateauState};
 pub use polyak::{PolyakVariant, ScaleByPolyak};
 pub use rms::{
-    ScaleByAdadelta, ScaleByAdadeltaState, ScaleByNovograd, ScaleByNovogradState, ScaleByRms, ScaleByRmsState,
+    ScaleByAdadelta, ScaleByAdadeltaState, ScaleByNovoGrad, ScaleByNovoGradState, ScaleByRms, ScaleByRmsState,
     ScaleByRss, ScaleByRssState, ScaleByStddev, ScaleByStddevState,
 };
 pub use scaling::{Scale, ScaleBySchedule, ScaleByScheduleState, SetToZero};

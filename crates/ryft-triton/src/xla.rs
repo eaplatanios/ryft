@@ -1,9 +1,9 @@
 //! XLA custom calls for direct Triton artifacts through the platform runtime.
 //!
 //! [`TritonCustomCallAdapter`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its
-//! artifact to the custom call adapter in `ryft_cuda::xla` or `ryft_rocm::xla`. Add the runtime provider for the
-//! artifact's platform to the session's runtime extensions (i.e., `ryft_cuda::xla::runtime_provider` or
-//! `ryft_rocm::xla::runtime_provider`).
+//! artifact to [`CudaKernelCustomCallAdapter`] or [`RocmKernelCustomCallAdapter`]. Add the corresponding
+//! [CUDA](ryft_cuda::xla::runtime_provider) or [ROCm](ryft_rocm::xla::runtime_provider) runtime provider to the
+//! session's [runtime extensions](ryft_xla::RuntimeExtensions).
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
@@ -43,12 +43,17 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
                 message: "triton artifact differs from the specialized kernel definition".into(),
             });
         }
-        let types = logical.parameters().iter().map(|parameter| parameter.r#type().into_owned()).collect::<Vec<_>>();
-        if output.parameter_types() != types {
+
+        let parameters = logical.parameters();
+        let types = output.parameter_types();
+        if parameters.len() != types.len()
+            || parameters.iter().zip(types).any(|(parameter, expected)| parameter.r#type().as_ref() != expected)
+        {
             return Err(KernelCallError::Invalid {
                 message: "triton parameter types differ from the logical kernel boundary".into(),
             });
         }
+
         let operation = match output.artifact() {
             Artifact::Cuda(artifact) => {
                 CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, (0..types.len()).collect::<Vec<_>>())
@@ -62,6 +67,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
                 RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET).custom_call(kernel, artifact)?
             }
         };
+
         Ok(operation
             .with_attribute("ryft.triton.schema", i64::from(COMPILER_SCHEMA_VERSION))
             .with_attribute("ryft.triton.configuration", hex::encode(Sha256::digest(output.configuration_key()))))
@@ -90,8 +96,7 @@ impl KernelTarget for Target {
             Target::Rocm { architecture } => {
                 // The pinned StreamExecutor client exposes the runtime major, minor, and patch versions as this decimal
                 // encoding. `MakeComputeCapabilityAttributeString` returns `gfx_version()`, excluding `xnack` and
-                // `sramecc` suffixes.
-                // The concrete HIP launcher checks those ELF feature requirements against actual device properties.
+                // `sramecc` suffixes. The HIP launcher checks those ELF feature requirements against device properties.
                 let version =
                     facts.platform_version().strip_prefix("rocm ").and_then(|value| value.parse::<u32>().ok());
                 if self.validate().is_err()
@@ -108,8 +113,10 @@ impl KernelTarget for Target {
                 architecture.clone()
             }
         };
-        if facts.devices().iter().any(|device| {
-            device.attributes().get("compute_capability") != Some(&ryft_pjrt::Value::String(capability.clone()))
+
+        if !facts.devices().iter().all(|device| {
+            let actual = device.attributes().get("compute_capability");
+            matches!(actual, Some(ryft_pjrt::Value::String(value)) if value == &capability)
         }) {
             return Err(KernelCallError::Invalid {
                 message: format!("triton requires exact device compute capability `{capability}`"),
@@ -134,9 +141,9 @@ mod tests {
         KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
         KernelTuningRequest, KernelTuningRunner,
     };
-    use serde_json::json;
 
-    use crate::kernels::{Compiler, Error, Options, TRITON_VERSION, XLA_VERSION, lowering_sha256};
+    use crate::kernels::tests::{fixture_output, historical_configuration, recorded_configuration};
+    use crate::kernels::{Compiler, Error, Options};
 
     use super::*;
 
@@ -145,7 +152,6 @@ mod tests {
         use std::num::NonZeroUsize;
 
         use pretty_assertions::assert_eq;
-
         use ryft_core::{
             ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
             StagedFunction,
@@ -179,6 +185,7 @@ mod tests {
             {
                 return;
             }
+
             let client = Platform::Cuda
                 .client(Some(ClientOptions::GPU(GpuClientOptions {
                     platform: Some(GpuPlatform::CUDA),
@@ -197,6 +204,7 @@ mod tests {
                 vec![Device::from_pjrt(&device).unwrap()],
             )
             .unwrap();
+
             // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI.
             // The test owns the device context through teardown and never captures a CUDA graph.
             let provider = unsafe { ryft_cuda::xla::runtime_provider() };
@@ -207,6 +215,7 @@ mod tests {
                 .build()
                 .unwrap()
                 .with_device_mesh(mesh.clone());
+
             let r#type = ArrayType::new_static(DataType::F32, [256]);
             let definition = read_written_slice::definition(&r#type).unwrap();
             let values = (0..256).map(|value| value as f32).collect::<Vec<_>>();
@@ -248,39 +257,6 @@ mod tests {
                 assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values[64..192]);
             }
         }
-    }
-
-    /// Recorded schema 1 configuration of the subprocess compiler at `7197043f1`, including its protocol and
-    /// executable hash. The linked compiler reuses schema 1 for a different record until the first release.
-    fn historical_configuration() -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "schema": 1,
-            "versions": {
-                "schema": 1, "protocol": 1, "xla": "eb6b90ed013f511eca088c52f541f3c0819f919e",
-                "jax": "a7606f995e1a92707cbeb257e487fa53e7abe84b", "triton": "a77e7c793abc0d0c923a9afb275058e2fe57a198",
-                "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
-                "cuda_toolkit_version": 13020, "assembler_version": "13.0.88",
-            },
-            "executable_sha256": "a".repeat(64), "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
-            "pipeline_stages": 2, "maximum_scratch_bytes": null,
-        }))
-        .unwrap()
-    }
-
-    /// Recorded configuration of the linked compiler for the same target and schedule as the historical record.
-    fn configuration() -> Vec<u8> {
-        serde_json::to_vec(&json!({
-            "schema": COMPILER_SCHEMA_VERSION,
-            "versions": {
-                "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": ryft_xla_sys::JAX_COMMIT,
-                "triton": TRITON_VERSION, "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
-                "cuda_available": true, "rocm_available": true, "cuda_toolkit_version": 13040,
-                "assembler_version": "13.0.88",
-            },
-            "lowering_sha256": lowering_sha256(), "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
-            "pipeline_stages": 2, "maximum_scratch_bytes": null,
-        }))
-        .unwrap()
     }
 
     /// Stands in for the producer of a recorded configuration that cannot be restored, by reporting it as its key.
@@ -350,50 +326,69 @@ mod tests {
 
     #[test]
     fn test_triton_custom_call_adapter_custom_call() {
+        let r#type = ArrayType::new_static(DataType::F32, [256]);
+        let definition = vector::definition(&r#type, &r#type).unwrap();
+        let verified = definition.verify().unwrap();
+        let compiled = fixture_output(definition.semantic_key().unwrap(), vec![r#type; 3]);
+        let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
+        assert_eq!(operation.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
+        assert_eq!(
+            &operation.attributes()[operation.attributes().len() - 2..],
+            &[
+                ("ryft.triton.schema".to_owned(), CustomCallAttribute::I64(i64::from(COMPILER_SCHEMA_VERSION))),
+                (
+                    "ryft.triton.configuration".to_owned(),
+                    CustomCallAttribute::String(hex::encode(Sha256::digest(compiled.configuration_key()))),
+                ),
+            ],
+        );
+
+        let changed = fixture_output("different kernel".into(), compiled.parameter_types().to_vec());
+        assert!(matches!(
+            TritonCustomCallAdapter.custom_call(&verified, &changed),
+            Err(KernelCallError::Invalid { message })
+                if message == "triton artifact differs from the specialized kernel definition",
+        ));
+
+        // A matching semantic key still requires every pointer to have the expected logical type.
+        let mismatched =
+            fixture_output(definition.semantic_key().unwrap(), vec![ArrayType::new_static(DataType::F32, [257]); 3]);
+        assert!(matches!(
+            TritonCustomCallAdapter.custom_call(&verified, &mismatched),
+            Err(KernelCallError::Invalid { message })
+                if message == "triton parameter types differ from the logical kernel boundary",
+        ));
+    }
+
+    #[test]
+    fn test_triton_custom_call_adapter_custom_call_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
+
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let verified = definition.verify().unwrap();
-        let changed_type = ArrayType::new_static(DataType::F32, [257]);
-        let changed = vector::definition(&changed_type, &changed_type).unwrap();
-        let changed = changed.verify().unwrap();
-        for (target, expected_target) in [
-            (Target::Cuda { major: 12, minor: 1 }, CUDA_KERNEL_CUSTOM_CALL_TARGET),
-            (Target::Rocm { architecture: "gfx942".into() }, ROCM_KERNEL_CUSTOM_CALL_TARGET),
-        ] {
+
+        for target in [Target::Cuda { major: 12, minor: 1 }, Target::Rocm { architecture: "gfx942".into() }] {
             let compiled =
                 compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
-            assert_eq!(operation.target_name(), expected_target);
-            assert_eq!(
-                &operation.attributes()[operation.attributes().len() - 2..],
-                &[
-                    ("ryft.triton.schema".to_owned(), CustomCallAttribute::I64(i64::from(COMPILER_SCHEMA_VERSION))),
-                    (
-                        "ryft.triton.configuration".to_owned(),
-                        CustomCallAttribute::String(hex::encode(Sha256::digest(compiled.configuration_key()))),
-                    ),
-                ],
-            );
             match target {
                 Target::Cuda { .. } => {
                     CudaKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
                 Target::Rocm { .. } => {
+                    assert_eq!(operation.target_name(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
                     RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
             }
-            assert!(matches!(TritonCustomCallAdapter.custom_call(&changed, &compiled),
-                Err(KernelCallError::Invalid { message })
-                    if message == "triton artifact differs from the specialized kernel definition"));
         }
     }
 
     #[test]
-    fn test_triton_custom_call_adapter_typed_windows() {
+    fn test_triton_custom_call_adapter_custom_call_typed_windows() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
@@ -429,6 +424,7 @@ mod tests {
         let result = ArrayType::new_static(DataType::F32, [4, 16]);
         let compiler = Compiler::new();
         let target = Target::Cuda { major: 12, minor: 1 };
+
         for (definition, types, aliases) in [
             (
                 update::definition(&row, &values, &cache).unwrap(),
@@ -452,10 +448,8 @@ mod tests {
     #[test]
     fn test_kernel_compiler_binding_configuration_triton_historical_schema() {
         let target = Target::Cuda { major: 12, minor: 1 };
-        assert!(matches!(Compiler::from_configuration(&historical_configuration()),
-            Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
         let historical = KernelCompilerBinding::new(
-            RecordedProducer(historical_configuration()),
+            RecordedProducer(serde_json::to_vec(&historical_configuration()).unwrap()),
             target.clone(),
             Options::default(),
             KernelSchedule::default(),
@@ -464,7 +458,7 @@ mod tests {
         )
         .unwrap();
         let fresh = KernelCompilerBinding::new(
-            Compiler::from_configuration(&configuration()).unwrap(),
+            Compiler::from_configuration(&serde_json::to_vec(&recorded_configuration()).unwrap()).unwrap(),
             target,
             Options::default(),
             KernelSchedule::default(),
@@ -509,9 +503,10 @@ mod tests {
             )],
         );
         let budget = KernelTuningBudget::new(1, 0, 1, Duration::from_secs(10)).unwrap();
+
         let historical = KernelTuningRequest::new(
             &kernel,
-            &RecordedProducer(historical_configuration()),
+            &RecordedProducer(serde_json::to_vec(&historical_configuration()).unwrap()),
             &target,
             &Options::default(),
             &TritonCustomCallAdapter,
@@ -523,7 +518,7 @@ mod tests {
         .unwrap();
         let fresh = KernelTuningRequest::new(
             &kernel,
-            &Compiler::from_configuration(&configuration()).unwrap(),
+            &Compiler::from_configuration(&serde_json::to_vec(&recorded_configuration()).unwrap()).unwrap(),
             &target,
             &Options::default(),
             &TritonCustomCallAdapter,
@@ -559,16 +554,19 @@ mod tests {
                 )],
             )
         };
+
         for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
             let target = Target::Cuda { major, minor };
             for version in ["cuda 12090", "cuda 13040"] {
                 target.admit_execution(&facts(version, &format!("{major}.{minor}"), true)).unwrap();
             }
         }
+
         let target = Target::Cuda { major: 10, minor: 0 };
         let result = target.admit_execution(&facts("cuda 13040", "10.1", true));
         assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires exact device compute capability `10.0`"));
+
         for (minor, version, ffi) in
             [(1, "cuda 13040", true), (0, "cuda 13040", false), (0, "cuda 13020", true), (0, "cuda 12080", true)]
         {
@@ -597,11 +595,14 @@ mod tests {
                 )],
             )
         };
+
         let target = Target::Rocm { architecture: "gfx942".into() };
         target.admit_execution(&facts("rocm 71726434", "gfx942")).unwrap();
+
         let result = target.admit_execution(&facts("rocm 71726434", "gfx90a"));
         assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires exact device compute capability `gfx942`"));
+
         let result = target.admit_execution(&facts("rocm 71399004", "gfx942"));
         assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform"));

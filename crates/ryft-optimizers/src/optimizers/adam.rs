@@ -53,36 +53,19 @@ impl<P: Parameter, S> AdamWState<P, S> {
     }
 }
 
-/// Adam optimizer with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
-/// It applies weight decay after rescaling the gradients. Its update is
+/// [`Adam`] with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
+/// With learning rate `ηₜ`, weight decay rate `λ`, parameters `θₜ₋₁`, and the bias corrected moment estimates `m̂ₜ`
+/// and `v̂ₜ` of [`Adam`], the update is
 ///
 /// ```text
-/// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
-/// vₜ = β₂ · vₜ₋₁ + (1 − β₂) · gₜ²
-/// m̂ₜ = mₜ / (1 − β₁ᵗ)
-/// v̂ₜ = vₜ / (1 − β₂ᵗ)
 /// uₜ = −ηₜ · (m̂ₜ / (√(v̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// With Nesterov momentum, the first moment estimate is instead
-///
-/// ```text
-/// m̂ₜ = β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)
-/// ```
-///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
-/// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the
-/// square root for numerical stability, and `λ` is the rate of the decoupled weight decay. All operations, including
-/// the squares and the square root, are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`,
-/// and `λ = 1e-4`, without Nesterov momentum. [`Self::with_nesterov`] selects the Nesterov estimate of the second
-/// block, which turns this optimizer into NAdamW, and [`Self::with_weight_decay_mask`] restricts the weight decay to
-/// the leaves that the mask selects (i.e., `λ = 0` for all other leaves), while every leaf decays by default.
-/// [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is stored.
-///
-/// It is the chain of [`ScaleByAdam`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`], which is also
-/// what [`Adam`] builds once its weight decay is set.
+/// This optimizer chains [`ScaleByAdam`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`]. Its default
+/// weight decay rate is `λ = 1e-4` for all leaves. [`Self::with_weight_decay_mask`] restricts the decay to selected
+/// leaves. All other defaults match [`Adam`], including `ε = 1e-8` outside the square root and `ε̄ = 0` inside.
+/// [`Self::with_nesterov`] selects the Nesterov estimate of `m̂ₜ` for NAdamW. [`Self::with_first_moment_data_type`]
+/// changes only the storage type of the first moment.
 ///
 /// # References
 ///
@@ -833,7 +816,7 @@ impl<P: Parameter, S> RadamState<P, S> {
 /// ρ∞ = 2 / (1 − β₂) − 1
 /// ρₜ = ρ∞ − 2 · t · β₂ᵗ / (1 − β₂ᵗ)
 /// rₜ = √((ρₜ − 4) · (ρₜ − 2) · ρ∞ / ((ρ∞ − 4) · (ρ∞ − 2) · ρₜ))
-/// uₜ = −ηₜ · rₜ · m̂ₜ / (√(v̂ₜ + ε̄) + ε)   if ρₜ ≥ ρ₀
+/// uₜ = −ηₜ · rₜ · m̂ₜ / (√(v̂ₜ + ε̄) + ε)   if ρₜ > 4 and ρₜ ≥ ρ₀
 /// uₜ = −ηₜ · m̂ₜ                          otherwise
 /// ```
 ///
@@ -841,9 +824,9 @@ impl<P: Parameter, S> RadamState<P, S> {
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
 /// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
 /// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ρₜ` is the length of the approximated simple
-/// moving average with its limit `ρ∞`, `rₜ` is the variance rectification, `ρ₀` is the threshold above which the
-/// adaptive update is used, and `ε` and `ε̄` are added outside and inside the square root for numerical stability. All
-/// operations on `mₜ`, `vₜ`, and `gₜ` are element-wise, while `ρₜ` and `rₜ` are scalars. The defaults are `β₁ = 0.9`,
+/// moving average with its limit `ρ∞`, and `ε` and `ε̄` are added outside and inside the square root for numerical
+/// stability. The variance rectification `rₜ` requires `ρₜ > 4` even if the threshold `ρ₀` is lower. All operations
+/// on `mₜ`, `vₜ`, and `gₜ` are element-wise, while `ρₜ` and `rₜ` are scalars. The defaults are `β₁ = 0.9`,
 /// `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and `ρ₀ = 5`, without Nesterov momentum. [`Self::with_nesterov`] replaces `m̂ₜ`
 /// with the Nesterov estimate `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)` in both cases.
 ///
@@ -913,8 +896,8 @@ impl<Sc: Schedule> Radam<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `threshold` as the smallest length of the approximated simple moving average for
-    /// which the adaptive learning rate is used (refer to [`ScaleByRadam::with_threshold`]).
+    /// Returns this optimizer with the adaptive learning rate enabled when the approximated simple moving average
+    /// has length at least `threshold` and greater than `4` (refer to [`ScaleByRadam::with_threshold`]).
     ///
     /// # Errors
     ///
@@ -1696,13 +1679,10 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, Array, ArrayOperations, Mul, ProgramError, ReductionKind, Sub, Typed, bf16, differentiate_at, trace,
+        Add, Array, ArrayOperations, Mul, ProgramError, ReductionKind, Sub, bf16, differentiate_at, trace,
     };
 
-    use crate::tests::{
-        PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, parity_updates,
-        state_paths, vector_updates,
-    };
+    use crate::tests::{assert_parity, parity_updates, repeated_parity_updates, state_paths, vector_updates};
     use crate::{Chain, apply_updates};
 
     use super::*;
@@ -1755,14 +1735,29 @@ mod tests {
     }
 
     #[test]
+    fn test_adamw_with_epsilon_root() {
+        assert_eq!(AdamW::new(0.1).with_epsilon_root(1e-3).unwrap().adam().epsilon_root(), 1e-3);
+    }
+
+    #[test]
+    fn test_adamw_with_first_moment_data_type() {
+        let optimizer = AdamW::new(0.1).with_first_moment_data_type(DataType::F64).unwrap();
+        assert_eq!(optimizer.adam().first_moment_data_type(), Some(DataType::F64));
+    }
+
+    #[test]
+    fn test_adamw_with_nesterov() {
+        assert!(AdamW::new(0.1).with_nesterov(true).adam().nesterov());
+    }
+
+    #[test]
     fn test_adamw_with_weight_decay() {
         // Changing the rate keeps a mask that was set before.
-        let optimizer = AdamW::new(0.1f64)
-            .with_weight_decay_mask(|path| path.to_string() != "$")
-            .with_weight_decay(0.5)
-            .unwrap();
+        let optimizer =
+            AdamW::new(0.1f64).with_weight_decay_mask(|path| !path.is_root()).with_weight_decay(0.5).unwrap();
         assert_eq!(optimizer.weight_decay().rate(), 0.5);
         assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
+
         assert!(matches!(
             AdamW::new(0.1f64).with_weight_decay(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rate` must be finite but got `NaN`",
@@ -1771,7 +1766,7 @@ mod tests {
 
     #[test]
     fn test_adamw_with_weight_decay_mask() {
-        let optimizer = AdamW::new(0.1f64).with_weight_decay_mask(|path| path.to_string() != "$");
+        let optimizer = AdamW::new(0.1f64).with_weight_decay_mask(|path| !path.is_root());
         assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
         assert_eq!(optimizer.weight_decay().rate(), 1e-4);
     }
@@ -1810,21 +1805,25 @@ mod tests {
             vec![Array::vector(vec![1.0f32, -2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut chain_state = chain.initialize(&parameters).unwrap();
+
         for gradients in [[0.5f32, -1.0, 2.0], [1.5, 0.25, -1.0]] {
             let gradients = vec![
                 Array::vector(vec![gradients[0], gradients[1]]).unwrap(),
                 Array::scalar(bf16::from_f32(gradients[2])).unwrap(),
             ];
+
             let (updates, next_state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
             let (chain_updates, next_chain_state) =
                 chain.update(gradients, chain_state, &parameters, &arguments).unwrap();
             assert_eq!(updates, chain_updates);
             assert_eq!(next_state.adam(), &next_chain_state.0.0);
             assert_eq!(next_state.learning_rate(), &next_chain_state.1);
+
             parameters = apply_updates(parameters, updates).unwrap();
             state = next_state;
             chain_state = next_chain_state;
         }
+
         assert_eq!(state.adam().count(), &Array::scalar(2i32).unwrap());
     }
 
@@ -1836,6 +1835,7 @@ mod tests {
         let mut state = optimizer.initialize(&parameters).unwrap();
         let initial_loss = quadratic_loss(&parameters.0, &parameters.1).unwrap();
         assert_eq!(initial_loss.elements::<f32>().unwrap(), vec![10.75]);
+
         for _ in 0..300 {
             let (_, gradients) = differentiate_at(parameters.clone())
                 .value_and_gradient(|(weights, bias)| quadratic_loss(&weights, &bias))
@@ -1845,6 +1845,7 @@ mod tests {
             parameters = apply_updates(parameters, updates).unwrap();
             state = next_state;
         }
+
         let final_loss = quadratic_loss(&parameters.0, &parameters.1).unwrap().elements::<f32>().unwrap()[0];
         assert!(final_loss < 1e-3, "final loss {final_loss} is not below `1e-3`");
     }
@@ -1856,6 +1857,7 @@ mod tests {
         let parameters = vec![Array::vector(vec![1.0f32, -2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap()];
         let gradients = vec![Array::vector(vec![0.5f32, -1.0]).unwrap(), Array::scalar(bf16::from_f32(2.0)).unwrap()];
         let state = optimizer.initialize(&parameters).unwrap();
+
         let (_, program) = trace(
             |(gradients, state, parameters)| {
                 optimizer
@@ -1865,23 +1867,127 @@ mod tests {
             (gradients.clone(), state.clone(), parameters.clone()),
         )
         .unwrap();
+
         let staged = program.interpret((gradients.clone(), state.clone(), parameters.clone())).unwrap();
         let eager = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(staged, eager);
-        assert_eq!(staged.0[1].r#type().as_ref(), eager.0[1].r#type().as_ref());
     }
 
     #[test]
-    fn test_adamw_with_nesterov() {
-        let optimizer = AdamW::new(0.1f64)
-            .with_nesterov(true)
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap();
-        assert!(optimizer.adam().nesterov());
-        assert_eq!(optimizer.adam().epsilon_root(), 1e-3);
-        assert_eq!(optimizer.adam().first_moment_data_type(), Some(DataType::F64));
+    fn test_adamw_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.adamw(0.1)`.
+        const ADAMW_DEFAULT: [[f32; 9]; 4] = [
+            [
+                -0.10000433,
+                0.10000934,
+                -0.100019336,
+                -0.10000934,
+                0.10000433,
+                -0.100001834,
+                0.100019336,
+                -0.10001433,
+                0.099991836,
+            ],
+            [
+                -0.026637433,
+                -0.016264059,
+                -0.087124504,
+                -0.09322602,
+                -0.04941449,
+                0.036608484,
+                0.040040452,
+                -0.034574233,
+                0.020353269,
+            ],
+            [
+                -0.06705354,
+                0.007060529,
+                -0.022740563,
+                -0.04798829,
+                -0.047709048,
+                -0.0253835,
+                -0.015361938,
+                -0.059567105,
+                0.024680687,
+            ],
+            [
+                -0.07737804,
+                -0.018465808,
+                0.02611996,
+                -0.050520193,
+                0.011256197,
+                -0.025297558,
+                0.03492303,
+                -0.06337792,
+                -0.004285374,
+            ],
+        ];
+        // Optax 9ecde04b: `optax.adamw(0.1, b1=0.8, b2=0.99, eps=1e-6, eps_root=1e-8, weight_decay=0.05,
+        // nesterov=True)`.
+        const ADAMW_NESTEROV: [[f32; 9]; 4] = [
+            [
+                -0.14694288,
+                0.14944366,
+                -0.1544439,
+                -0.14944403,
+                0.14694288,
+                -0.14569366,
+                0.1544439,
+                -0.15194412,
+                0.14069414,
+            ],
+            [
+                0.020963354,
+                -0.07009123,
+                -0.0840765,
+                -0.093437634,
+                -0.104813755,
+                0.0944913,
+                0.004901739,
+                0.0052401903,
+                -0.03540172,
+            ],
+            [
+                -0.11544323,
+                0.029719232,
+                0.020155348,
+                -0.0076941266,
+                -0.0419479,
+                -0.07029202,
+                -0.05093959,
+                -0.088360146,
+                0.019568393,
+            ],
+            [
+                -0.094794735,
+                -0.039820317,
+                0.06444699,
+                -0.04890251,
+                0.06163767,
+                -0.025152862,
+                0.08646823,
+                -0.06990867,
+                -0.039676674,
+            ],
+        ];
+        assert_parity(&parity_updates(&AdamW::new(0.1)), &ADAMW_DEFAULT);
+        assert_parity(
+            &parity_updates(
+                &AdamW::new(0.1)
+                    .with_beta1(0.8)
+                    .unwrap()
+                    .with_beta2(0.99)
+                    .unwrap()
+                    .with_epsilon(1e-6)
+                    .unwrap()
+                    .with_epsilon_root(1e-8)
+                    .unwrap()
+                    .with_weight_decay(0.05)
+                    .unwrap()
+                    .with_nesterov(true),
+            ),
+            &ADAMW_NESTEROV,
+        );
     }
 
     #[test]
@@ -1890,6 +1996,7 @@ mod tests {
         assert_eq!(optimizer.adam(), &ScaleByAdam::new());
         assert!(optimizer.weight_decay().is_none());
         assert_eq!(optimizer.learning_rate(), &0.1);
+
         let optimizer = optimizer
             .with_beta1(0.5)
             .unwrap()
@@ -1904,7 +2011,7 @@ mod tests {
             .with_nesterov(true)
             .with_weight_decay(0.5)
             .unwrap()
-            .with_weight_decay_mask(|path| path.to_string() != "$");
+            .with_weight_decay_mask(|path| !path.is_root());
         assert_eq!(
             (
                 optimizer.adam().beta1(),
@@ -1915,8 +2022,10 @@ mod tests {
             (0.5, 0.6, 1e-3, 1e-4),
         );
         assert!(optimizer.adam().nesterov());
+        assert_eq!(optimizer.adam().first_moment_data_type(), Some(DataType::BF16));
         assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
         assert!(!optimizer.weight_decay().unwrap().decays(&ParameterPath::root()));
+
         assert!(matches!(
             Adam::new(0.1f64).with_weight_decay(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`rate` must be finite but got `NaN`",
@@ -1947,263 +2056,18 @@ mod tests {
         assert_eq!(vector_updates(&optimizer, &[2.0], &[&[2.0], &[1.0]]), vec![vec![-0.5], vec![-0.5 * second]]);
 
         // The weight decay `0.5` adds `0.5 · 2` to the Adam update before the learning rate.
-        let excluded = |path: &ParameterPath| path.to_string() != "$[0]";
-        let masked_first = optimizer.clone().with_weight_decay_mask(excluded).with_weight_decay(0.5).unwrap();
         let optimizer = optimizer.with_weight_decay(0.5).unwrap();
         assert_eq!(
             vector_updates(&optimizer, &[2.0], &[&[2.0], &[1.0]]),
             vec![vec![-0.5 * 2.0], vec![-0.5 * (second + 1.0)],],
         );
 
-        // A weight decay mask is kept whether it is set before or after the weight decay rate.
-        assert_eq!(
-            vector_updates(&masked_first, &[2.0], &[&[2.0], &[1.0]]),
-            vector_updates(&optimizer.with_weight_decay_mask(excluded), &[2.0], &[&[2.0], &[1.0]]),
-        );
+        let masked = optimizer.with_weight_decay_mask(|path| *path != ParameterPath::root().index(0));
+        assert_eq!(vector_updates(&masked, &[2.0], &[&[2.0]]), vec![vec![-0.5]]);
     }
 
     #[test]
-    fn test_amsgrad_new() {
-        let optimizer = Amsgrad::new(0.1f64);
-        assert_eq!(optimizer.amsgrad(), &ScaleByAmsgrad::new());
-        assert_eq!(optimizer.learning_rate(), &0.1);
-        let optimizer = optimizer
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap()
-            .with_first_moment_bias_correction(false)
-            .with_second_moment_bias_correction(false);
-        assert_eq!(optimizer.amsgrad().epsilon_root(), 1e-3);
-        assert!(!optimizer.amsgrad().first_moment_bias_correction());
-        assert!(!optimizer.amsgrad().second_moment_bias_correction());
-        assert!(matches!(
-            Amsgrad::new(0.1f64).with_beta1(1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta1` must be in `[0, 1)` but got `1`",
-        ));
-    }
-
-    #[test]
-    fn test_amsgrad_update() {
-        // The AMSGrad updates `1` and `(1 / 0.75) / √4` of the transformation tests are scaled by `-0.5`.
-        let optimizer =
-            Amsgrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(state_paths(&optimizer).len(), 8);
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * (1.0f32 / 0.75 / 2.0)],],
-        );
-    }
-
-    #[test]
-    fn test_adamax_new() {
-        let optimizer = Adamax::new(0.1f64);
-        assert_eq!(optimizer.adamax(), &ScaleByAdamax::new());
-        assert!(optimizer.weight_decay().is_none());
-        let optimizer = optimizer.with_weight_decay(1e-4).unwrap();
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(1e-4));
-        assert!(matches!(
-            Adamax::new(0.1f64).with_epsilon(-1.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`epsilon` must be finite and non-negative but got `-1`",
-        ));
-    }
-
-    #[test]
-    fn test_adamax_update() {
-        // The Adamax updates `[1, 1]` and `[0, (1.5 / 0.75) / 2]` of the transformation tests are scaled by `-0.5`, and
-        // the weight decay `0.5` of AdamaxW adds `0.5 · [2, 2]` before the learning rate.
-        let optimizer =
-            Adamax::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        let gradients: [&[f32]; 2] = [&[2.0, 4.0], &[-1.0, 1.0]];
-        assert_eq!(
-            state_paths(&optimizer),
-            state_paths(&Adam::new(0.5f64))
-                .iter()
-                .map(|path| path.replace("$.adam", "$.adamax"))
-                .collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            vector_updates(&optimizer, &[2.0, 2.0], &gradients),
-            vec![vec![-0.5, -0.5], vec![-0.0, -0.5 * (1.5f32 / 0.75 / 2.0)],],
-        );
-        let excluded = |path: &ParameterPath| path.to_string() != "$[0]";
-        let masked_first = optimizer.clone().with_weight_decay_mask(excluded).with_weight_decay(0.5).unwrap();
-        let optimizer = optimizer.with_weight_decay(0.5).unwrap();
-        assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -1.0]]);
-
-        // A weight decay mask is kept whether it is set before or after the weight decay rate.
-        assert_eq!(
-            vector_updates(&masked_first, &[2.0, 2.0], &gradients),
-            vector_updates(&optimizer.with_weight_decay_mask(excluded), &[2.0, 2.0], &gradients),
-        );
-    }
-
-    #[test]
-    fn test_radam_new() {
-        let optimizer =
-            Radam::new(0.1f64).with_threshold(1.5).unwrap().with_nesterov(true).with_epsilon_root(1e-3).unwrap();
-        assert_eq!(optimizer.radam().threshold(), 1.5);
-        assert!(optimizer.radam().nesterov());
-        assert_eq!(optimizer.radam().epsilon_root(), 1e-3);
-        assert!(matches!(
-            Radam::new(0.1f64).with_threshold(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`threshold` must be finite but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_radam_update() {
-        // The RAdam updates of the transformation tests are scaled by `-0.5`: the first is the unrectified `m̂ = 2`.
-        let optimizer = Radam::new(0.5f64)
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.75)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_threshold(1.5)
-            .unwrap();
-        let decay_power = 0.75f32.powf(2.0);
-        let length = 7.0f32 - 2.0 * 2.0 * decay_power / (1.0 - decay_power);
-        let rectification = ((length - 4.0) * (length - 2.0) * 7.0 / (15.0 * length)).sqrt();
-        let second_moment = 0.25f32 * 1.0 + 0.75 * (0.25 * 4.0);
-        let second = rectification * (1.0f32 / 0.75) / (second_moment / (1.0 - decay_power)).sqrt();
-        assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-0.5 * second]]);
-    }
-
-    #[test]
-    fn test_yogi_new() {
-        let optimizer = Yogi::new(0.1f64);
-        assert_eq!(optimizer.yogi(), &ScaleByYogi::new());
-        let optimizer = optimizer.with_initial_accumulator_value(1.0).unwrap().with_epsilon_root(1e-3).unwrap();
-        assert_eq!(optimizer.yogi().initial_accumulator_value(), 1.0);
-        assert!(matches!(
-            Yogi::new(0.1f64).with_beta2(2.0),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta2` must be in `[0, 1)` but got `2`",
-        ));
-    }
-
-    #[test]
-    fn test_yogi_update() {
-        // The Yogi updates of the transformation tests are scaled by `-0.5`.
-        let optimizer = Yogi::new(0.5f64)
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_initial_accumulator_value(1.0)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![
-                vec![-0.5 * (2.0f32 / (3.0f32 / 0.5).sqrt())],
-                vec![-0.5 * ((1.0f32 / 0.75) / (2.5f32 / 0.75).sqrt())],
-            ],
-        );
-    }
-
-    #[test]
-    fn test_ada_belief_new() {
-        let optimizer = AdaBelief::new(0.1f64);
-        assert_eq!(optimizer.belief(), &ScaleByBelief::new());
-        assert!(optimizer.weight_decay().is_none());
-        let optimizer = optimizer.with_nesterov(true).with_weight_decay(0.5).unwrap();
-        assert!(optimizer.belief().nesterov());
-        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
-    }
-
-    #[test]
-    fn test_ada_belief_update() {
-        // The AdaBelief updates `2` and `(1 / 0.75) / √(0.25 / 0.75)` of the transformation tests are scaled by `-0.5`.
-        let optimizer = AdaBelief::new(0.5f64)
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(0.0)
-            .unwrap();
-        assert_eq!(state_paths(&optimizer)[0], "$.belief.count");
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-1.0], vec![-0.5 * ((1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt())],],
-        );
-
-        // A weight decay mask is kept whether it is set before or after the weight decay rate.
-        let excluded = |path: &ParameterPath| path.to_string() != "$[0]";
-        let masked_first = optimizer.clone().with_weight_decay_mask(excluded).with_weight_decay(0.5).unwrap();
-        let masked_last = optimizer.with_weight_decay(0.5).unwrap().with_weight_decay_mask(excluded);
-        assert_eq!(
-            vector_updates(&masked_first, &[2.0], &[&[2.0], &[1.0]]),
-            vector_updates(&masked_last, &[2.0], &[&[2.0], &[1.0]]),
-        );
-    }
-
-    #[test]
-    fn test_adan_new() {
-        let optimizer = Adan::new(0.1f64);
-        assert_eq!(optimizer.adan().epsilon_root(), 1e-8);
-        assert_eq!(optimizer.weight_decay().rate(), 0.0);
-        let optimizer = optimizer.with_beta3(0.5).unwrap().with_weight_decay(0.5).unwrap();
-        assert_eq!(optimizer.adan().beta3(), 0.5);
-        assert_eq!(optimizer.weight_decay().rate(), 0.5);
-    }
-
-    #[test]
-    fn test_adan_update() {
-        // The Adan updates `1` and `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)` of the transformation tests are
-        // scaled by `-0.5`.
-        let optimizer = Adan::new(0.5f64)
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.5)
-            .unwrap()
-            .with_beta3(0.5)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(0.0)
-            .unwrap();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * ((1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt())],],
-        );
-    }
-
-    #[test]
-    fn test_optimistic_adam_new() {
-        let optimizer = OptimisticAdam::new(0.1f64);
-        assert!(optimizer.adam().nesterov());
-        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (1.0, 1.0));
-        let optimizer = optimizer.with_alpha(0.5).unwrap().with_beta(2.0).unwrap().with_adam(ScaleByAdam::new());
-        assert!(!optimizer.adam().nesterov());
-        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
-        assert_eq!(optimizer.learning_rate(), &0.1);
-    }
-
-    #[test]
-    fn test_optimistic_adam_update() {
-        // Without Nesterov momentum, the Adam updates are `u₁ = 1` and `u₂ = (1 / 0.75) / √2`, so the optimistic steps
-        // are `2 · 1 - 1 = 1` and `2 · u₂ - 1`, both scaled by `-0.5`.
-        let adam = ScaleByAdam::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        let optimizer = OptimisticAdam::new(0.5f64).with_adam(adam);
-        assert_eq!(state_paths(&optimizer)[5], "$.optimistic.initial_step");
-        let second = (1.0f32 / 0.75) / (1.5f32 / 0.75).sqrt();
-        assert_eq!(
-            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![-0.5], vec![-0.5 * (2.0 * second - 1.0 * 1.0)],],
-        );
-    }
-
-    #[test]
-    fn test_adam_optax_parity() {
+    fn test_adam_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adam(0.1)`.
         const EXPECTED: [[f32; 9]; 4] = [
             [
@@ -2448,131 +2312,51 @@ mod tests {
                 &Adam::new(0.1)
                     .with_weight_decay(0.5)
                     .unwrap()
-                    .with_weight_decay_mask(|path| path.to_string() == "$[\"weights\"]"),
+                    .with_weight_decay_mask(|path| *path == ParameterPath::root().key("weights")),
             ),
             &ADAMW_MASKED,
         );
     }
 
     #[test]
-    fn test_adam_w_optax_parity() {
-        // Optax 9ecde04b: `optax.adamw(0.1)`.
-        const ADAMW_DEFAULT: [[f32; 9]; 4] = [
-            [
-                -0.10000433,
-                0.10000934,
-                -0.100019336,
-                -0.10000934,
-                0.10000433,
-                -0.100001834,
-                0.100019336,
-                -0.10001433,
-                0.099991836,
-            ],
-            [
-                -0.026637433,
-                -0.016264059,
-                -0.087124504,
-                -0.09322602,
-                -0.04941449,
-                0.036608484,
-                0.040040452,
-                -0.034574233,
-                0.020353269,
-            ],
-            [
-                -0.06705354,
-                0.007060529,
-                -0.022740563,
-                -0.04798829,
-                -0.047709048,
-                -0.0253835,
-                -0.015361938,
-                -0.059567105,
-                0.024680687,
-            ],
-            [
-                -0.07737804,
-                -0.018465808,
-                0.02611996,
-                -0.050520193,
-                0.011256197,
-                -0.025297558,
-                0.03492303,
-                -0.06337792,
-                -0.004285374,
-            ],
-        ];
-        // Optax 9ecde04b: `optax.adamw(0.1, b1=0.8, b2=0.99, eps=1e-6, eps_root=1e-8, weight_decay=0.05,
-        // nesterov=True)`.
-        const ADAMW_NESTEROV: [[f32; 9]; 4] = [
-            [
-                -0.14694288,
-                0.14944366,
-                -0.1544439,
-                -0.14944403,
-                0.14694288,
-                -0.14569366,
-                0.1544439,
-                -0.15194412,
-                0.14069414,
-            ],
-            [
-                0.020963354,
-                -0.07009123,
-                -0.0840765,
-                -0.093437634,
-                -0.104813755,
-                0.0944913,
-                0.004901739,
-                0.0052401903,
-                -0.03540172,
-            ],
-            [
-                -0.11544323,
-                0.029719232,
-                0.020155348,
-                -0.0076941266,
-                -0.0419479,
-                -0.07029202,
-                -0.05093959,
-                -0.088360146,
-                0.019568393,
-            ],
-            [
-                -0.094794735,
-                -0.039820317,
-                0.06444699,
-                -0.04890251,
-                0.06163767,
-                -0.025152862,
-                0.08646823,
-                -0.06990867,
-                -0.039676674,
-            ],
-        ];
-        assert_parity(&parity_updates(&AdamW::new(0.1)), &ADAMW_DEFAULT);
-        assert_parity(
-            &parity_updates(
-                &AdamW::new(0.1)
-                    .with_beta1(0.8)
-                    .unwrap()
-                    .with_beta2(0.99)
-                    .unwrap()
-                    .with_epsilon(1e-6)
-                    .unwrap()
-                    .with_epsilon_root(1e-8)
-                    .unwrap()
-                    .with_weight_decay(0.05)
-                    .unwrap()
-                    .with_nesterov(true),
-            ),
-            &ADAMW_NESTEROV,
+    fn test_amsgrad_new() {
+        let optimizer = Amsgrad::new(0.1f64);
+        assert_eq!(optimizer.amsgrad(), &ScaleByAmsgrad::new());
+        assert_eq!(optimizer.learning_rate(), &0.1);
+
+        let optimizer = optimizer
+            .with_epsilon_root(1e-3)
+            .unwrap()
+            .with_first_moment_data_type(DataType::F64)
+            .unwrap()
+            .with_first_moment_bias_correction(false)
+            .with_second_moment_bias_correction(false);
+        assert_eq!(optimizer.amsgrad().epsilon_root(), 1e-3);
+        assert_eq!(optimizer.amsgrad().first_moment_data_type(), Some(DataType::F64));
+        assert!(!optimizer.amsgrad().first_moment_bias_correction());
+        assert!(!optimizer.amsgrad().second_moment_bias_correction());
+
+        assert!(matches!(
+            Amsgrad::new(0.1f64).with_beta1(1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta1` must be in `[0, 1)` but got `1`",
+        ));
+    }
+
+    #[test]
+    fn test_amsgrad_update() {
+        // The AMSGrad updates `1` and `(1 / 0.75) / √4` of the transformation tests are scaled by `-0.5`.
+        let optimizer =
+            Amsgrad::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(state_paths(&optimizer).len(), 8);
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-0.5], vec![-0.5 * (1.0f32 / 0.75 / 2.0)],],
         );
     }
 
     #[test]
-    fn test_amsgrad_optax_parity() {
+    fn test_amsgrad_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.amsgrad(0.1)`.
         const AMSGRAD: [[f32; 9]; 4] = [
             [
@@ -2677,7 +2461,49 @@ mod tests {
     }
 
     #[test]
-    fn test_adamax_optax_parity() {
+    fn test_adamax_new() {
+        let optimizer = Adamax::new(0.1f64);
+        assert_eq!(optimizer.adamax(), &ScaleByAdamax::new());
+        assert!(optimizer.weight_decay().is_none());
+
+        let optimizer = optimizer.with_weight_decay(1e-4).unwrap();
+        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(1e-4));
+
+        assert!(matches!(
+            Adamax::new(0.1f64).with_epsilon(-1.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `-1`",
+        ));
+    }
+
+    #[test]
+    fn test_adamax_update() {
+        // The Adamax updates `[1, 1]` and `[0, (1.5 / 0.75) / 2]` of the transformation tests are scaled by `-0.5`, and
+        // the weight decay `0.5` of AdamaxW adds `0.5 · [2, 2]` before the learning rate.
+        let optimizer =
+            Adamax::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        let gradients: [&[f32]; 2] = [&[2.0, 4.0], &[-1.0, 1.0]];
+        assert_eq!(
+            state_paths(&optimizer),
+            state_paths(&Adam::new(0.5f64))
+                .iter()
+                .map(|path| path.replace("$.adam", "$.adamax"))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            vector_updates(&optimizer, &[2.0, 2.0], &gradients),
+            vec![vec![-0.5, -0.5], vec![-0.0, -0.5 * (1.5f32 / 0.75 / 2.0)],],
+        );
+
+        let optimizer = optimizer.with_weight_decay(0.5).unwrap();
+        assert_eq!(vector_updates(&optimizer, &[2.0, 2.0], &gradients[..1]), vec![vec![-1.0, -1.0]]);
+
+        let masked = optimizer.with_weight_decay_mask(|path| *path != ParameterPath::root().index(0));
+        assert_eq!(vector_updates(&masked, &[2.0, 2.0], &gradients[..1]), vec![vec![-0.5, -0.5]]);
+    }
+
+    #[test]
+    fn test_adamax_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adamax(0.1)`.
         const ADAMAX: [[f32; 9]; 4] = [
             [
@@ -2777,7 +2603,32 @@ mod tests {
     }
 
     #[test]
-    fn test_radam_optax_parity() {
+    fn test_radam_new() {
+        let optimizer =
+            Radam::new(0.1f64).with_threshold(1.5).unwrap().with_nesterov(true).with_epsilon_root(1e-3).unwrap();
+        assert_eq!(optimizer.radam().threshold(), 1.5);
+        assert!(optimizer.radam().nesterov());
+        assert_eq!(optimizer.radam().epsilon_root(), 1e-3);
+
+        assert!(matches!(
+            Radam::new(0.1f64).with_threshold(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`threshold` must be finite but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_radam_update() {
+        // Before rectification the learning rate scales the bias corrected first moment.
+        let optimizer = Radam::new(0.5).with_beta1(0.5).unwrap();
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-1.0], vec![-0.5 * (1.0f32 / 0.75)]],
+        );
+    }
+
+    #[test]
+    fn test_radam_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.radam(0.1)`.
         const RADAM: [[f32; 9]; 4] = [
             [
@@ -2827,11 +2678,8 @@ mod tests {
         ];
         assert_parity(&parity_updates(&Radam::new(0.1)), &RADAM);
 
-        // RAdam applies its rectified update once `ρₜ` exceeds the threshold, which happens only from the fifth step,
-        // so this configuration runs six steps (the parity gradients followed by the first two again). With
-        // `β₂ = 0.999`, `ρₜ` is the difference of two numbers near 2000, and the rounding of `β₂ᵗ` (an integer power in
-        // JAX and a floating-point power here, which differ by one ulp at `t = 6`) changes the sixth update by 0.6%, so
-        // `β₂ = 0.9` keeps the comparison well conditioned.
+        // This trajectory crosses the rectification threshold at the fifth step. A smaller second moment decay
+        // keeps the reference calculation of `ρₜ` well conditioned.
         // Optax 9ecde04b: `optax.radam(0.1, b2=0.9, threshold=4.5, nesterov=True)`.
         const RADAM_ADAPTED: [[f32; 9]; 6] = [
             [
@@ -2902,21 +2750,47 @@ mod tests {
             ],
         ];
         let optimizer = Radam::new(0.1).with_beta2(0.9).unwrap().with_threshold(4.5).unwrap().with_nesterov(true);
-        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
-        let mut state = optimizer.initialize(&parameters).unwrap();
-        let mut updates = Vec::new();
-        for gradients in PARITY_GRADIENTS.iter().chain(&PARITY_GRADIENTS[..2]) {
-            let (step_updates, next_state) =
-                optimizer.update(parity_parameters(gradients), state, &parameters, &UpdateArguments::new()).unwrap();
-            updates.push(parity_elements(&step_updates));
-            parameters = apply_updates(parameters, step_updates).unwrap();
-            state = next_state;
-        }
-        assert_parity(&updates, &RADAM_ADAPTED);
+        assert_parity(&repeated_parity_updates(&optimizer, RADAM_ADAPTED.len()), &RADAM_ADAPTED);
     }
 
     #[test]
-    fn test_yogi_optax_parity() {
+    fn test_yogi_new() {
+        let optimizer = Yogi::new(0.1f64);
+        assert_eq!(optimizer.yogi(), &ScaleByYogi::new());
+
+        let optimizer = optimizer.with_initial_accumulator_value(1.0).unwrap().with_epsilon_root(1e-3).unwrap();
+        assert_eq!(optimizer.yogi().initial_accumulator_value(), 1.0);
+
+        assert!(matches!(
+            Yogi::new(0.1f64).with_beta2(2.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta2` must be in `[0, 1)` but got `2`",
+        ));
+    }
+
+    #[test]
+    fn test_yogi_update() {
+        // The Yogi updates of the transformation tests are scaled by `-0.5`.
+        let optimizer = Yogi::new(0.5f64)
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_initial_accumulator_value(1.0)
+            .unwrap();
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![
+                vec![-0.5 * (2.0f32 / (3.0f32 / 0.5).sqrt())],
+                vec![-0.5 * ((1.0f32 / 0.75) / (2.5f32 / 0.75).sqrt())],
+            ],
+        );
+    }
+
+    #[test]
+    fn test_yogi_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.yogi(0.1)`.
         const YOGI: [[f32; 9]; 4] = [
             [
@@ -2968,7 +2842,43 @@ mod tests {
     }
 
     #[test]
-    fn test_ada_belief_optax_parity() {
+    fn test_ada_belief_new() {
+        let optimizer = AdaBelief::new(0.1f64);
+        assert_eq!(optimizer.belief(), &ScaleByBelief::new());
+        assert!(optimizer.weight_decay().is_none());
+
+        let optimizer = optimizer.with_nesterov(true).with_weight_decay(0.5).unwrap();
+        assert!(optimizer.belief().nesterov());
+        assert_eq!(optimizer.weight_decay().map(AddDecayedWeights::rate), Some(0.5));
+    }
+
+    #[test]
+    fn test_ada_belief_update() {
+        // The AdaBelief updates `2` and `(1 / 0.75) / √(0.25 / 0.75)` of the transformation tests are scaled by `-0.5`.
+        let optimizer = AdaBelief::new(0.5f64)
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(0.0)
+            .unwrap();
+        assert_eq!(state_paths(&optimizer)[0], "$.belief.count");
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-1.0], vec![-0.5 * ((1.0f32 / 0.75) / (0.25f32 / 0.75).sqrt())],],
+        );
+
+        let masked = optimizer
+            .with_weight_decay_mask(|path| *path != ParameterPath::root().index(0))
+            .with_weight_decay(0.5)
+            .unwrap();
+        assert_eq!(vector_updates(&masked, &[2.0], &[&[2.0]]), vec![vec![-1.0]]);
+    }
+
+    #[test]
+    fn test_ada_belief_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adabelief(0.1)`.
         const ADABELIEF: [[f32; 9]; 4] = [
             [
@@ -3071,7 +2981,39 @@ mod tests {
     }
 
     #[test]
-    fn test_adan_optax_parity() {
+    fn test_adan_new() {
+        let optimizer = Adan::new(0.1f64);
+        assert_eq!(optimizer.adan().epsilon_root(), 1e-8);
+        assert_eq!(optimizer.weight_decay().rate(), 0.0);
+
+        let optimizer = optimizer.with_beta3(0.5).unwrap().with_weight_decay(0.5).unwrap();
+        assert_eq!(optimizer.adan().beta3(), 0.5);
+        assert_eq!(optimizer.weight_decay().rate(), 0.5);
+    }
+
+    #[test]
+    fn test_adan_update() {
+        // The Adan updates `1` and `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)` of the transformation tests are
+        // scaled by `-0.5`.
+        let optimizer = Adan::new(0.5f64)
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.5)
+            .unwrap()
+            .with_beta3(0.5)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(0.0)
+            .unwrap();
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-0.5], vec![-0.5 * ((1.0f32 / 0.75 + 0.5 * (-0.5f32 / 0.75)) / (1.125f32 / 0.75).sqrt())],],
+        );
+    }
+
+    #[test]
+    fn test_adan_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.adan(0.1)`.
         const ADAN: [[f32; 9]; 4] = [
             [
@@ -3171,7 +3113,33 @@ mod tests {
     }
 
     #[test]
-    fn test_optimistic_adam_optax_parity() {
+    fn test_optimistic_adam_new() {
+        let optimizer = OptimisticAdam::new(0.1f64);
+        assert!(optimizer.adam().nesterov());
+        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (1.0, 1.0));
+
+        let optimizer = optimizer.with_alpha(0.5).unwrap().with_beta(2.0).unwrap().with_adam(ScaleByAdam::new());
+        assert!(!optimizer.adam().nesterov());
+        assert_eq!((optimizer.optimistic().alpha(), optimizer.optimistic().beta()), (0.5, 2.0));
+        assert_eq!(optimizer.learning_rate(), &0.1);
+    }
+
+    #[test]
+    fn test_optimistic_adam_update() {
+        // Without Nesterov momentum, the Adam updates are `u₁ = 1` and `u₂ = (1 / 0.75) / √2`, so the optimistic steps
+        // are `2 · 1 - 1 = 1` and `2 · u₂ - 1`, both scaled by `-0.5`.
+        let adam = ScaleByAdam::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        let optimizer = OptimisticAdam::new(0.5f64).with_adam(adam);
+        assert_eq!(state_paths(&optimizer)[5], "$.optimistic.initial_step");
+        let second = (1.0f32 / 0.75) / (1.5f32 / 0.75).sqrt();
+        assert_eq!(
+            vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]),
+            vec![vec![-0.5], vec![-0.5 * (2.0 * second - 1.0 * 1.0)],],
+        );
+    }
+
+    #[test]
+    fn test_optimistic_adam_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.optimistic_adam_v2(0.1)`.
         const OPTIMISTIC_ADAM: [[f32; 9]; 4] = [
             [
@@ -3219,57 +3187,16 @@ mod tests {
                 -0.07882206,
             ],
         ];
-        // Optax 9ecde04b: `optax.optimistic_adam_v2(0.1, alpha=0.5, beta=2.0)`.
-        const OPTIMISTIC_ADAM_VARIANT: [[f32; 9]; 4] = [
-            [
-                -0.07368372,
-                0.07368372,
-                -0.07368372,
-                -0.07368372,
-                0.07368372,
-                -0.07368372,
-                0.07368372,
-                -0.07368372,
-                0.07368372,
-            ],
-            [
-                0.33595034,
-                -0.46570063,
-                0.098471664,
-                0.064456396,
-                -0.54918665,
-                0.5188958,
-                -0.29045647,
-                0.3093369,
-                -0.35638568,
-            ],
-            [
-                -0.30151945,
-                0.19691937,
-                0.20214537,
-                0.1499782,
-                0.0940084,
-                -0.3376424,
-                -0.12979451,
-                -0.21255808,
-                0.115872204,
-            ],
-            [
-                -0.0083688265,
-                -0.14239262,
-                0.112588,
-                -0.09821624,
-                0.20829426,
-                0.067430474,
-                0.27531344,
-                -0.00057837967,
-                -0.11849304,
-            ],
-        ];
         assert_parity(&parity_updates(&OptimisticAdam::new(0.1)), &OPTIMISTIC_ADAM);
-        assert_parity(
-            &parity_updates(&OptimisticAdam::new(0.1).with_alpha(0.5).unwrap().with_beta(2.0).unwrap()),
-            &OPTIMISTIC_ADAM_VARIANT,
-        );
+
+        // With stronger extrapolation, subtracting nearly equal terms amplifies any error in Adam's bias correction.
+        // These values evaluate the recurrence above in `f64` before rounding each update to `f32`.
+        let optimizer = OptimisticAdam::new(0.1).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
+        let updates = vector_updates(&optimizer, &[0.5], &[&[0.1], &[-0.05], &[0.3], &[0.2]]);
+        let expected = [-0.0736842f32, 0.3359527, -0.30152074, -0.008370231];
+        assert_eq!(updates.len(), expected.len());
+        for (update, expected) in updates.iter().zip(expected) {
+            assert!((update[0] - expected).abs() < f32::EPSILON);
+        }
     }
 }

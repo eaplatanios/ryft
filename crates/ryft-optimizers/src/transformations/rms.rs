@@ -4,8 +4,8 @@
 //! [`ScaleByRms`] divides the gradients by the root mean square of their recent values and [`ScaleByStddev`] by their
 //! recent standard deviation, which are the plain and the centered rescalings of RMSProp. [`ScaleByRss`] divides them
 //! by the root of the sum of all their squares, which is the rescaling of Adagrad. [`ScaleByAdadelta`] scales them by
-//! the ratio of the root mean squares of the recent updates and gradients, and [`ScaleByNovograd`] normalizes them by
-//! a running average of their norms per leaf.
+//! the ratio of the root mean squares of the recent updates and gradients, and [`ScaleByNovoGrad`] normalizes them by
+//! a running average of their squared norms per leaf.
 
 use std::marker::PhantomData;
 
@@ -15,7 +15,8 @@ use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, all_axes, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_non_negative, validate_structure, zero_count_like,
+    validate_finite, validate_floating_point, validate_non_negative, validate_parameters, validate_structure,
+    zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -182,49 +183,59 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_rms`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
-        let correction = bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?;
+        let correction = if self.bias_correction {
+            Some(bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?)
+        } else {
+            None
+        };
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
+
         for (gradient, second_moment) in gradients.into_parameters().zip(state.second_moments.into_parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let second_moment = update_moment(
                 &Mul::mul(&gradient, &gradient)?,
                 &convert_to(&second_moment, statistic_type)?,
                 self.decay,
             )?;
-            let estimate =
-                if self.bias_correction { bias_corrected(&second_moment, &correction)? } else { second_moment.clone() };
+
+            let estimate = match &correction {
+                Some(correction) => bias_corrected(&second_moment, correction)?,
+                None => second_moment.clone(),
+            };
             let scaling = inverse_root(&estimate, self.epsilon, self.epsilon_in_sqrt)?;
             updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByRmsState { count, second_moments: S::from_parameters(structure.clone(), second_moments)? };
         Ok((S::from_parameters(structure, updates)?, state))
     }
 }
 
 parameterized_state! {
-    /// State of [`ScaleByStddev`], which holds the number of updates applied so far and the exponential moving averages
-    /// of the gradients and of their squares, with the structure `S` of the parameters.
+    /// State of [`ScaleByStddev`], which holds the update count, the running means of the gradients, and their
+    /// centered second moments, with the structure `S` of the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByStddevState<P, S> with family ScaleByStddevStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
         count: P,
 
-        /// Exponential moving averages of the gradients, with the structure of the parameters.
+        /// Running means of the gradients, including bias correction when enabled.
         first_moments: S,
 
-        /// Exponential moving averages of the squared gradients, with the structure of the parameters.
+        /// Centered second moments before bias correction.
         second_moments: S,
     }
 }
@@ -236,13 +247,13 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
         &self.count
     }
 
-    /// Returns the exponential moving averages of the gradients, with the structure of the parameters.
+    /// Returns the running means of the gradients, including bias correction when enabled.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared gradients, with the structure of the parameters.
+    /// Returns the centered second moments. With bias correction, divide these by `1 − βᵗ` to get the variances.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
@@ -254,8 +265,9 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
 ///
 /// For a gradient `g`, it updates `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v` and returns
 /// `g / √(v̂ - m̂² + ε)`, or `g / (√(v̂ - m̂²) + ε)` when `ε` is added outside the square root, where the estimates are
-/// the moving averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. The defaults are
-/// those of [`ScaleByRms`].
+/// the moving averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. To preserve
+/// small variances, the state tracks the mean and the centered second moment directly. The defaults are those of
+/// [`ScaleByRms`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByStddev {
     /// Decay rate `β` of the moving averages.
@@ -386,42 +398,61 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_stddev`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
+        // The previous samples have total weight β · (1 − βᵗ⁻¹). Adding the current sample's weight gives
+        // 1 − βᵗ and makes the first sample's share exactly one, even with a decay close to one.
         let count = increment_count(&state.count)?;
-        let correction = bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?;
+        let weights = if self.bias_correction {
+            let previous = bias_correction(&convert_to(&state.count, DataType::F32)?, self.decay)?;
+            let previous = Mul::mul(&previous, &previous.fill_like(self.decay)?)?;
+            let current = previous.fill_like(1.0 - self.decay)?;
+            let total = Add::add(&previous, &current)?;
+            Some((Div::div(&current, &total)?, Div::div(&previous, &total)?, total))
+        } else {
+            None
+        };
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let moments = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for (gradient, (first_moment, second_moment)) in gradients.into_parameters().zip(moments) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
-            let first_moment = update_moment(&gradient, &convert_to(&first_moment, statistic_type)?, self.decay)?;
-            let second_moment = update_moment(
-                &Mul::mul(&gradient, &gradient)?,
-                &convert_to(&second_moment, statistic_type)?,
-                self.decay,
-            )?;
-            let (first_estimate, second_estimate) = if self.bias_correction {
-                (bias_corrected(&first_moment, &correction)?, bias_corrected(&second_moment, &correction)?)
-            } else {
-                (first_moment.clone(), second_moment.clone())
+            let mean = convert_to(&first_moment, statistic_type)?;
+            let delta = Sub::sub(&gradient, &mean)?;
+            let (current, previous) = match &weights {
+                Some((current, previous, _)) => {
+                    (convert_to(current, statistic_type)?, convert_to(previous, statistic_type)?)
+                }
+                None => (gradient.fill_like(1.0 - self.decay)?, gradient.fill_like(self.decay)?),
             };
-            let variance = Sub::sub(&second_estimate, &Mul::mul(&first_estimate, &first_estimate)?)?;
+
+            // Update the centered moment with the squared distance from the old mean. Subtracting the squared
+            // mean from the raw second moment would lose the variance of nearly constant gradients.
+            let first_moment = Add::add(&mean, &Mul::mul(&current, &delta)?)?;
+            let deviation = Mul::mul(&Mul::mul(&previous, &delta)?, &delta)?;
+            let second_moment = update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.decay)?;
+            let variance = match &weights {
+                Some((_, _, total)) => bias_corrected(&second_moment, total)?,
+                None => second_moment.clone(),
+            };
             let scaling = inverse_root(&variance, self.epsilon, self.epsilon_in_sqrt)?;
             updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
             first_moments.push(convert_to(&first_moment, first_moment_type)?);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
+
         let state = ScaleByStddevState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
@@ -529,18 +560,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_rss`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("sum_of_squares", &paths, &state.sum_of_squares)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut sums_of_squares = Vec::with_capacity(paths.len());
+
         for (gradient, sum_of_squares) in gradients.into_parameters().zip(state.sum_of_squares.into_parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let sum_of_squares_type = sum_of_squares.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let sum_of_squares =
                 Add::add(&Mul::mul(&gradient, &gradient)?, &convert_to(&sum_of_squares, statistic_type)?)?;
@@ -551,6 +583,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRss {
             updates.push(convert_to(&Mul::mul(&scaling, &gradient)?, data_type)?);
             sums_of_squares.push(convert_to(&sum_of_squares, sum_of_squares_type)?);
         }
+
         let state = ScaleByRssState {
             sum_of_squares: S::from_parameters(structure.clone(), sums_of_squares)?,
             leaf: PhantomData,
@@ -667,12 +700,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_adadelta`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("squared_gradient_averages", &paths, &state.squared_gradient_averages)?;
         validate_structure("squared_update_averages", &paths, &state.squared_update_averages)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut gradient_averages = Vec::with_capacity(paths.len());
@@ -681,11 +713,13 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
             .squared_gradient_averages
             .into_parameters()
             .zip(state.squared_update_averages.into_parameters());
+
         for (gradient, (gradient_average, update_average)) in gradients.into_parameters().zip(averages) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let gradient_average_type = gradient_average.r#type().data_type();
             let update_average_type = update_average.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let epsilon = gradient.fill_like(self.epsilon)?;
             let gradient_average = update_moment(
@@ -704,6 +738,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
             gradient_averages.push(convert_to(&gradient_average, gradient_average_type)?);
             update_averages.push(convert_to(&update_average, update_average_type)?);
         }
+
         let state = ScaleByAdadeltaState {
             squared_gradient_averages: S::from_parameters(structure.clone(), gradient_averages)?,
             squared_update_averages: S::from_parameters(structure.clone(), update_averages)?,
@@ -714,11 +749,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByNovograd`], which holds the number of updates applied so far, the first moments with the
+    /// State of [`ScaleByNovoGrad`], which holds the number of updates applied so far, the first moments with the
     /// structure `S` of the parameters, and the moving averages of the squared norms of the gradients, which have the
     /// structure of the parameters but rank-0 leaves.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct ScaleByNovogradState<P, S> with family ScaleByNovogradStateFamily {
+    pub struct ScaleByNovoGradState<P, S> with family ScaleByNovoGradStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
         count: P,
 
@@ -731,7 +766,7 @@ parameterized_state! {
     }
 }
 
-impl<P: Parameter, S> ScaleByNovogradState<P, S> {
+impl<P: Parameter, S> ScaleByNovoGradState<P, S> {
     /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
     #[inline]
     pub fn count(&self) -> &P {
@@ -760,7 +795,7 @@ impl<P: Parameter, S> ScaleByNovogradState<P, S> {
 /// `m = g / (√(v + ε̄) + ε) + λ · θ` at the first update and `m = β₁ · m + g / (√(v + ε̄) + ε) + λ · θ` afterwards, and
 /// returns `m`. The defaults are `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-8`, `ε̄ = 0`, and a weight decay `λ = 0`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScaleByNovograd {
+pub struct ScaleByNovoGrad {
     /// Decay rate `β₁` of the first moments.
     beta1: f64,
 
@@ -780,8 +815,8 @@ pub struct ScaleByNovograd {
     first_moment_data_type: Option<DataType>,
 }
 
-impl ScaleByNovograd {
-    /// Creates a new [`ScaleByNovograd`] with the default hyperparameters.
+impl ScaleByNovoGrad {
+    /// Creates a new [`ScaleByNovoGrad`] with the default hyperparameters.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -851,8 +886,8 @@ impl ScaleByNovograd {
         Ok(self)
     }
 
-    /// Returns this transformation with its first moments stored in `data_type` (refer to
-    /// [`ScaleByAdam::with_first_moment_data_type`](crate::ScaleByAdam::with_first_moment_data_type)).
+    /// Returns this transformation with its first moments stored in `data_type`. The update is the stored first
+    /// moment converted back to the gradient data type.
     ///
     /// # Errors
     ///
@@ -901,14 +936,14 @@ impl ScaleByNovograd {
     }
 }
 
-impl Default for ScaleByNovograd {
+impl Default for ScaleByNovoGrad {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
-    type State<S: Parameterized<P>> = ScaleByNovogradState<P, S>;
+impl<P: OptimizerValue> Optimizer<P> for ScaleByNovoGrad {
+    type State<S: Parameterized<P>> = ScaleByNovoGradState<P, S>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let second_moments = parameters
@@ -917,8 +952,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
                 Ok(convert_to(&zero_count_like(parameter)?, statistic_data_type(parameter.r#type().data_type()))?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
-        Ok(ScaleByNovogradState {
-            count: initial_count("ScaleByNovograd", parameters)?,
+        Ok(ScaleByNovoGradState {
+            count: initial_count("ScaleByNovoGrad", parameters)?,
             first_moments: filled_statistics(parameters, 0.0, self.first_moment_data_type)?,
             second_moments: S::from_parameters(parameters.parameter_structure(), second_moments)?,
         })
@@ -931,21 +966,20 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_novograd`, whose two branches for the first update and
-        // the later ones are both computed and selected. The squared norm is the square of `jnp.linalg.norm`, so the
-        // square root of the sum of squares is squared again.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
+
         let count = increment_count(&state.count)?;
         let first_update = count.compare(&count.fill_like(1i32)?, ComparisonDirection::Equal)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut first_moments = Vec::with_capacity(paths.len());
         let mut second_moments = Vec::with_capacity(paths.len());
         let statistics = state.first_moments.into_parameters().zip(state.second_moments.into_parameters());
+
         for ((gradient, parameter), (first_moment, second_moment)) in
             gradients.into_parameters().zip(parameters.parameters()).zip(statistics)
         {
@@ -953,9 +987,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
             let statistic_type = statistic_data_type(data_type);
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
-            let norm = Mul::mul(&gradient, &gradient)?.reduce(&all_axes(&gradient), ReductionKind::Sum)?.sqrt()?;
-            let squared_norm = Mul::mul(&norm, &norm)?;
+
+            // Computing the squared norm directly keeps its derivative finite at a zero gradient.
+            let squared_norm = Mul::mul(&gradient, &gradient)?.reduce(&all_axes(&gradient), ReductionKind::Sum)?;
             let second_moment = first_update.select(
                 &squared_norm,
                 &update_moment(&squared_norm, &convert_to(&second_moment, statistic_type)?, self.beta2)?,
@@ -966,11 +1002,14 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
                 Add::add(&second_moment, &second_moment.fill_like(self.epsilon_root)?)?
             };
             let denominator = Add::add(&shifted.sqrt()?, &second_moment.fill_like(self.epsilon)?)?;
-            let parameter = convert_to(parameter, statistic_type)?;
-            let addition = Add::add(
-                &Div::div(&gradient, &denominator)?,
-                &Mul::mul(&parameter.fill_like(self.weight_decay)?, &parameter)?,
-            )?;
+
+            let normalized = Div::div(&gradient, &denominator)?;
+            let addition = if self.weight_decay == 0.0 {
+                normalized
+            } else {
+                let parameter = convert_to(parameter, statistic_type)?;
+                Add::add(&normalized, &Mul::mul(&parameter.fill_like(self.weight_decay)?, &parameter)?)?
+            };
             let first_moment = convert_to(&first_moment, statistic_type)?;
             let accumulated = Add::add(&Mul::mul(&first_moment.fill_like(self.beta1)?, &first_moment)?, &addition)?;
             let first_moment = first_update.select(&addition, &accumulated)?;
@@ -981,7 +1020,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
             first_moments.push(first_moment);
             second_moments.push(convert_to(&second_moment, second_moment_type)?);
         }
-        let state = ScaleByNovogradState {
+
+        let state = ScaleByNovoGradState {
             count,
             first_moments: S::from_parameters(structure.clone(), first_moments)?,
             second_moments: S::from_parameters(structure.clone(), second_moments)?,
@@ -1005,9 +1045,9 @@ fn inverse_root<P: OptimizerValue>(value: &P, epsilon: f64, epsilon_in_sqrt: boo
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, ArrayType, Typed};
+    use ryft_core::{Array, ArrayType, Typed, differentiate_at};
 
-    use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
+    use crate::tests::{PARITY_GRADIENTS, assert_parity, parity_updates, state_paths, vector_updates};
 
     use super::*;
 
@@ -1062,210 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_stddev_new() {
-        let stddev = ScaleByStddev::new();
-        assert_eq!((stddev.decay(), stddev.epsilon(), stddev.initial_scale()), (0.9, 1e-8, 0.0));
-        assert!(stddev.epsilon_in_sqrt());
-        assert!(!stddev.bias_correction());
-        assert_eq!(ScaleByStddev::default(), stddev);
-        let stddev = stddev
-            .with_decay(0.5)
-            .unwrap()
-            .with_epsilon(1.0)
-            .unwrap()
-            .with_initial_scale(2.0)
-            .unwrap()
-            .with_epsilon_in_sqrt(false)
-            .with_bias_correction(true);
-        assert_eq!((stddev.decay(), stddev.epsilon(), stddev.initial_scale()), (0.5, 1.0, 2.0));
-        assert!(!stddev.epsilon_in_sqrt());
-        assert!(stddev.bias_correction());
-        assert!(matches!(
-            ScaleByStddev::new().with_decay(-0.5),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`decay` must be in `[0, 1)` but got `-0.5`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_stddev_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByStddev::new()),
-            vec![
-                "$.count",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_stddev_update() {
-        // With `β = 0.5` and `ε = 0` outside the square root, the gradient `2` gives `m = 1` and `v = 2`, so the
-        // variance is `1` and the update is `2`. The gradient `4` gives `m = 2.5` and `v = 9`, so the variance is
-        // `2.75`.
-        let stddev =
-            ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
-        assert_eq!(
-            vector_updates(&stddev, &[0.0], &[&[2.0], &[4.0]]),
-            vec![vec![2.0], vec![1.0f32 / 2.75f32.sqrt() * 4.0],],
-        );
-
-        // With bias correction, `m̂ = 2` and `v̂ = 4`, so the variance is `0` and the update is
-        // `(1 / √(0 + 4)) · 2 = 1`.
-        let stddev = stddev.with_epsilon(4.0).unwrap().with_epsilon_in_sqrt(true).with_bias_correction(true);
-        assert_eq!(vector_updates(&stddev, &[0.0], &[&[2.0]]), vec![vec![1.0]]);
-    }
-
-    #[test]
-    fn test_scale_by_rss_new() {
-        let rss = ScaleByRss::new();
-        assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.1, 1e-7));
-        assert_eq!(ScaleByRss::default(), rss);
-        let rss = rss.with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.0, 0.0));
-        assert!(matches!(
-            ScaleByRss::new().with_epsilon(f64::INFINITY),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`epsilon` must be finite and non-negative but got `inf`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_rss_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByRss::new()),
-            vec!["$.sum_of_squares[\"bias\"]", "$.sum_of_squares[\"weights\"]"],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_rss_update() {
-        // Without an initial value or `ε`, the gradient `2` gives `s = 4` and the update `2 / √4 = 1`, and the gradient
-        // `3` gives `s = 13` and the update `3 / √13`. An element whose sum is still zero gets a zero update.
-        let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(
-            vector_updates(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
-            vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0],],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_adadelta_new() {
-        let adadelta = ScaleByAdadelta::new();
-        assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.9, 1e-6));
-        assert_eq!(ScaleByAdadelta::default(), adadelta);
-        let adadelta = adadelta.with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
-        assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.5, 1.0));
-        assert!(matches!(
-            ScaleByAdadelta::new().with_rho(1.0),
-            Err(OptimizerError::InvalidConfiguration { message }) if message == "`rho` must be in `[0, 1)` but got `1`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_adadelta_initialize() {
-        assert_eq!(
-            state_paths(&ScaleByAdadelta::new()),
-            vec![
-                "$.squared_gradient_averages[\"bias\"]",
-                "$.squared_gradient_averages[\"weights\"]",
-                "$.squared_update_averages[\"bias\"]",
-                "$.squared_update_averages[\"weights\"]",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_adadelta_update() {
-        // With `ρ = 0.5` and `ε = 1`, the gradient `2` gives `E[g²] = 2` and the update `u₁ = (√1 / √3) · 2`, after
-        // which `E[Δ²] = 0.5 · u₁²`. The gradient `1` gives `E[g²] = 1.5` and the update `(√(E[Δ²] + 1) / √2.5) · 1`.
-        let adadelta = ScaleByAdadelta::new().with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
-        let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
-        let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
-        let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
-        assert_eq!(vector_updates(&adadelta, &[0.0], &[&[2.0], &[1.0]]), vec![vec![first], vec![second]]);
-    }
-
-    #[test]
-    fn test_scale_by_novograd_new() {
-        let novograd = ScaleByNovograd::new();
-        assert_eq!(
-            (novograd.beta1(), novograd.beta2(), novograd.epsilon(), novograd.epsilon_root(), novograd.weight_decay()),
-            (0.9, 0.25, 1e-8, 0.0, 0.0),
-        );
-        assert_eq!(novograd.first_moment_data_type(), None);
-        assert_eq!(ScaleByNovograd::default(), novograd);
-        let novograd = novograd
-            .with_beta1(0.5)
-            .unwrap()
-            .with_beta2(0.6)
-            .unwrap()
-            .with_epsilon(0.0)
-            .unwrap()
-            .with_epsilon_root(1e-3)
-            .unwrap()
-            .with_weight_decay(0.5)
-            .unwrap()
-            .with_first_moment_data_type(DataType::F64)
-            .unwrap();
-        assert_eq!(
-            (novograd.beta1(), novograd.beta2(), novograd.epsilon(), novograd.epsilon_root(), novograd.weight_decay()),
-            (0.5, 0.6, 0.0, 1e-3, 0.5),
-        );
-        assert_eq!(novograd.first_moment_data_type(), Some(DataType::F64));
-        assert!(matches!(
-            ScaleByNovograd::new().with_weight_decay(f64::NAN),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`weight_decay` must be finite but got `NaN`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_novograd_initialize() {
-        // The second moments are rank-0 for every leaf.
-        assert_eq!(
-            state_paths(&ScaleByNovograd::new()),
-            vec![
-                "$.count",
-                "$.first_moments[\"bias\"]",
-                "$.first_moments[\"weights\"]",
-                "$.second_moments[\"bias\"]",
-                "$.second_moments[\"weights\"]",
-            ],
-        );
-        let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
-        let state = ScaleByNovograd::new().initialize(&parameters).unwrap();
-        assert_eq!(state.second_moments()[0].r#type().as_ref(), &ArrayType::scalar(DataType::F32));
-    }
-
-    #[test]
-    fn test_scale_by_novograd_update() {
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `[3, 4]` has the squared norm `25`, so `v = 25` and the first
-        // update is `m = [3, 4] / 5`. The gradient `[0, 1]` has the squared norm `1`, so `v = 0.5 + 12.5 = 13` and the
-        // second update is `m = 0.5 · [0.6, 0.8] + [0, 1] / √13`.
-        let novograd =
-            ScaleByNovograd::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!(
-            vector_updates(&novograd, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
-            vec![
-                vec![3.0f32 / 5.0, 4.0f32 / 5.0],
-                vec![0.5f32 * (3.0f32 / 5.0) + 0.0, 0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt()],
-            ],
-        );
-
-        // The weight decay adds `0.5 · θ` to the normalized gradients.
-        let novograd = novograd.with_weight_decay(0.5).unwrap();
-        assert_eq!(
-            vector_updates(&novograd, &[1.0, 2.0], &[&[3.0, 4.0]]),
-            vec![vec![3.0f32 / 5.0 + 0.5, 4.0f32 / 5.0 + 1.0,]],
-        );
-    }
-
-    #[test]
-    fn test_scale_by_rms_optax_parity() {
+    fn test_scale_by_rms_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_rms(decay=0.8, eps=1e-3, initial_scale=0.5)`.
         const SCALE_BY_RMS: [[f32; 9]; 4] = [
             [
@@ -1323,7 +1160,82 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_stddev_optax_parity() {
+    fn test_scale_by_stddev_new() {
+        let stddev = ScaleByStddev::new();
+        assert_eq!((stddev.decay(), stddev.epsilon(), stddev.initial_scale()), (0.9, 1e-8, 0.0));
+        assert!(stddev.epsilon_in_sqrt());
+        assert!(!stddev.bias_correction());
+        assert_eq!(ScaleByStddev::default(), stddev);
+        let stddev = stddev
+            .with_decay(0.5)
+            .unwrap()
+            .with_epsilon(1.0)
+            .unwrap()
+            .with_initial_scale(2.0)
+            .unwrap()
+            .with_epsilon_in_sqrt(false)
+            .with_bias_correction(true);
+        assert_eq!((stddev.decay(), stddev.epsilon(), stddev.initial_scale()), (0.5, 1.0, 2.0));
+        assert!(!stddev.epsilon_in_sqrt());
+        assert!(stddev.bias_correction());
+        assert!(matches!(
+            ScaleByStddev::new().with_decay(-0.5),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`decay` must be in `[0, 1)` but got `-0.5`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_stddev_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByStddev::new()),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_stddev_update() {
+        // With `β = 0.5`, the first gradient gives a mean and variance of `1`. The second gives a mean of `2.5`
+        // and a variance of `0.5 · (1 + 0.5 · (4 − 1)²) = 2.75`.
+        let stddev =
+            ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
+        assert_eq!(
+            vector_updates(&stddev, &[0.0], &[&[2.0], &[4.0]]),
+            vec![vec![2.0], vec![1.0f32 / 2.75f32.sqrt() * 4.0],],
+        );
+
+        // Bias correction also scales the contribution of a nonzero initial second moment.
+        let stddev = stddev.with_initial_scale(4.0).unwrap().with_bias_correction(true);
+        assert_eq!(vector_updates(&stddev, &[0.0], &[&[2.0]]), vec![vec![1.0]]);
+    }
+
+    #[test]
+    fn test_scale_by_stddev_update_constant_gradient() {
+        // For a constant gradient g and zero initialization the variance is g² · βᵗ · (1 − βᵗ). Computing it
+        // from two separately rounded moments gave a negative result for 5.5 and a spurious positive one for 1.
+        let updates = vector_updates(&ScaleByStddev::new(), &[0.0, 0.0], &[&[5.5, 1.0][..]; 300]);
+        for (step, update) in updates.iter().enumerate() {
+            let weight = 0.9f64.powi(step as i32 + 1);
+            for (&value, gradient) in update.iter().zip([5.5, 1.0]) {
+                let variance = gradient * gradient * weight * (1.0 - weight);
+                let expected = gradient / (variance + 1e-8).sqrt();
+                assert!((f64::from(value) / expected - 1.0).abs() < 1e-3);
+            }
+        }
+
+        // With bias correction every variance is exactly zero, starting with the first observation.
+        let stddev = ScaleByStddev::new().with_decay(0.99).unwrap().with_bias_correction(true);
+        assert_eq!(vector_updates(&stddev, &[0.0], &[&[9.1], &[9.1]]), vec![vec![91_000.0]; 2]);
+    }
+
+    #[test]
+    fn test_scale_by_stddev_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_stddev(decay=0.8, eps=1e-3, initial_scale=0.5)`.
         const SCALE_BY_STDDEV: [[f32; 9]; 4] = [
             [
@@ -1372,8 +1284,7 @@ mod tests {
 
         // Optax 9ecde04b: `optax.scale_by_stddev(decay=0.8, eps=1e-3, initial_scale=0.0, eps_in_sqrt=True,
         // bias_correction=True)`.
-        const SCALE_BY_STDDEV_BIAS_CORRECTED: [[f32; 9]; 4] = [
-            [3.162282, -6.3245907, 9.486904, 12.649393, -3.162282, 6.3245907, -9.486904, 15.811624, -18.97423],
+        const SCALE_BY_STDDEV_BIAS_CORRECTED: [[f32; 9]; 3] = [
             [-0.6175402, 1.1070186, 0.9588588, 1.9177179, 1.4905984, -1.334157, 0.49686614, -0.57262725, 0.73977494],
             [1.948894, -0.5274106, -0.95994276, -0.6489998, 0.31264213, 1.2213022, 1.1146809, 1.3145647, -0.2745156],
             [1.5330614, 0.8667279, -1.4135908, 0.5294052, -1.3183607, 0.16592452, -1.4910911, 0.8047948, 0.8622698],
@@ -1387,11 +1298,48 @@ mod tests {
             .unwrap()
             .with_epsilon_in_sqrt(true)
             .with_bias_correction(true);
-        assert_parity(&parity_updates(&optimizer), &SCALE_BY_STDDEV_BIAS_CORRECTED);
+
+        // Use the exact zero variance on the first step. The reference subtracts separately rounded moments.
+        let updates = parity_updates(&optimizer);
+        assert_eq!(updates[0], PARITY_GRADIENTS[0].map(|gradient| gradient * 1e-3f32.sqrt().recip()));
+        assert_parity(&updates[1..], &SCALE_BY_STDDEV_BIAS_CORRECTED);
     }
 
     #[test]
-    fn test_scale_by_rss_optax_parity() {
+    fn test_scale_by_rss_new() {
+        let rss = ScaleByRss::new();
+        assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.1, 1e-7));
+        assert_eq!(ScaleByRss::default(), rss);
+        let rss = rss.with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!((rss.initial_accumulator_value(), rss.epsilon()), (0.0, 0.0));
+        assert!(matches!(
+            ScaleByRss::new().with_epsilon(f64::INFINITY),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`epsilon` must be finite and non-negative but got `inf`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_rss_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByRss::new()),
+            vec!["$.sum_of_squares[\"bias\"]", "$.sum_of_squares[\"weights\"]"],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_rss_update() {
+        // Without an initial value or `ε`, the gradient `2` gives `s = 4` and the update `2 / √4 = 1`, and the gradient
+        // `3` gives `s = 13` and the update `3 / √13`. An element whose sum is still zero gets a zero update.
+        let rss = ScaleByRss::new().with_initial_accumulator_value(0.0).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(
+            vector_updates(&rss, &[0.0, 0.0], &[&[2.0, 0.0], &[3.0, 0.0]]),
+            vec![vec![1.0, 0.0], vec![13.0f32.sqrt().recip() * 3.0, 0.0],],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_rss_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_rss(initial_accumulator_value=0.2, eps=1e-3)`.
         const SCALE_BY_RSS: [[f32; 9]; 4] = [
             [0.21770017, -0.40740043, 0.556128, 0.6657427, -0.21770017, 0.40740043, -0.556128, 0.74452925, -0.80106884],
@@ -1424,7 +1372,44 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_adadelta_optax_parity() {
+    fn test_scale_by_adadelta_new() {
+        let adadelta = ScaleByAdadelta::new();
+        assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.9, 1e-6));
+        assert_eq!(ScaleByAdadelta::default(), adadelta);
+        let adadelta = adadelta.with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
+        assert_eq!((adadelta.rho(), adadelta.epsilon()), (0.5, 1.0));
+        assert!(matches!(
+            ScaleByAdadelta::new().with_rho(1.0),
+            Err(OptimizerError::InvalidConfiguration { message }) if message == "`rho` must be in `[0, 1)` but got `1`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_adadelta_initialize() {
+        assert_eq!(
+            state_paths(&ScaleByAdadelta::new()),
+            vec![
+                "$.squared_gradient_averages[\"bias\"]",
+                "$.squared_gradient_averages[\"weights\"]",
+                "$.squared_update_averages[\"bias\"]",
+                "$.squared_update_averages[\"weights\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_adadelta_update() {
+        // With `ρ = 0.5` and `ε = 1`, the gradient `2` gives `E[g²] = 2` and the update `u₁ = (√1 / √3) · 2`, after
+        // which `E[Δ²] = 0.5 · u₁²`. The gradient `1` gives `E[g²] = 1.5` and the update `(√(E[Δ²] + 1) / √2.5) · 1`.
+        let adadelta = ScaleByAdadelta::new().with_rho(0.5).unwrap().with_epsilon(1.0).unwrap();
+        let first = 1.0f32.sqrt() / 3.0f32.sqrt() * 2.0;
+        let update_average = 0.5f32 * (first * first) + 0.5 * 0.0;
+        let second = (update_average + 1.0).sqrt() / 2.5f32.sqrt() * 1.0;
+        assert_eq!(vector_updates(&adadelta, &[0.0], &[&[2.0], &[1.0]]), vec![vec![first], vec![second]]);
+    }
+
+    #[test]
+    fn test_scale_by_adadelta_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_adadelta(rho=0.8, eps=1e-3)`.
         const SCALE_BY_ADADELTA: [[f32; 9]; 4] = [
             [
@@ -1477,7 +1462,106 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_novograd_optax_parity() {
+    fn test_scale_by_novo_grad_new() {
+        let novograd = ScaleByNovoGrad::new();
+        assert_eq!(
+            (novograd.beta1(), novograd.beta2(), novograd.epsilon(), novograd.epsilon_root(), novograd.weight_decay()),
+            (0.9, 0.25, 1e-8, 0.0, 0.0),
+        );
+        assert_eq!(novograd.first_moment_data_type(), None);
+        assert_eq!(ScaleByNovoGrad::default(), novograd);
+        let novograd = novograd
+            .with_beta1(0.5)
+            .unwrap()
+            .with_beta2(0.6)
+            .unwrap()
+            .with_epsilon(0.0)
+            .unwrap()
+            .with_epsilon_root(1e-3)
+            .unwrap()
+            .with_weight_decay(0.5)
+            .unwrap()
+            .with_first_moment_data_type(DataType::F64)
+            .unwrap();
+        assert_eq!(
+            (novograd.beta1(), novograd.beta2(), novograd.epsilon(), novograd.epsilon_root(), novograd.weight_decay()),
+            (0.5, 0.6, 0.0, 1e-3, 0.5),
+        );
+        assert_eq!(novograd.first_moment_data_type(), Some(DataType::F64));
+        assert!(matches!(
+            ScaleByNovoGrad::new().with_weight_decay(f64::NAN),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`weight_decay` must be finite but got `NaN`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_novo_grad_initialize() {
+        // The second moments are rank-0 for every leaf.
+        assert_eq!(
+            state_paths(&ScaleByNovoGrad::new()),
+            vec![
+                "$.count",
+                "$.first_moments[\"bias\"]",
+                "$.first_moments[\"weights\"]",
+                "$.second_moments[\"bias\"]",
+                "$.second_moments[\"weights\"]",
+            ],
+        );
+        let parameters = vec![Array::vector(vec![1.0f32, 2.0]).unwrap()];
+        let state = ScaleByNovoGrad::new().initialize(&parameters).unwrap();
+        assert_eq!(state.second_moments()[0].r#type().as_ref(), &ArrayType::scalar(DataType::F32));
+    }
+
+    #[test]
+    fn test_scale_by_novo_grad_update() {
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the gradient `[3, 4]` has the squared norm `25`, so `v = 25` and the first
+        // update is `m = [3, 4] / 5`. The gradient `[0, 1]` has the squared norm `1`, so `v = 0.5 + 12.5 = 13` and the
+        // second update is `m = 0.5 · [0.6, 0.8] + [0, 1] / √13`.
+        let novograd =
+            ScaleByNovoGrad::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!(
+            vector_updates(&novograd, &[1.0, 1.0], &[&[3.0, 4.0], &[0.0, 1.0]]),
+            vec![
+                vec![3.0f32 / 5.0, 4.0f32 / 5.0],
+                vec![0.5f32 * (3.0f32 / 5.0) + 0.0, 0.5f32 * (4.0f32 / 5.0) + 1.0 / 13.0f32.sqrt()],
+            ],
+        );
+
+        // The weight decay adds `0.5 · θ` to the normalized gradients.
+        let novograd = novograd.with_weight_decay(0.5).unwrap();
+        assert_eq!(
+            vector_updates(&novograd, &[1.0, 2.0], &[&[3.0, 4.0]]),
+            vec![vec![3.0f32 / 5.0 + 0.5, 4.0f32 / 5.0 + 1.0,]],
+        );
+    }
+
+    #[test]
+    fn test_scale_by_novo_grad_update_without_weight_decay() {
+        // The parameter would overflow if converted to the gradient data type.
+        let parameter = Array::scalar(1e100f64).unwrap();
+        let gradient = Array::scalar(1.0f32).unwrap();
+        let novograd = ScaleByNovoGrad::new();
+        let state = novograd.initialize(&parameter).unwrap();
+        let (update, _) = novograd.update(gradient.clone(), state, &parameter, &UpdateArguments::new()).unwrap();
+        assert_eq!(update, gradient);
+    }
+
+    #[test]
+    fn test_scale_by_novo_grad_update_derivative_at_zero() {
+        // The first scalar update is `g / √(g² + 1)`, whose derivative at zero is one.
+        let novograd = ScaleByNovoGrad::new().with_epsilon(0.0).unwrap().with_epsilon_root(1.0).unwrap();
+        let derivative = differentiate_at(Array::scalar(0.0f32).unwrap())
+            .gradient(|gradient| {
+                let state = novograd.initialize(&gradient).unwrap();
+                Ok(novograd.update(gradient.clone(), state, &gradient, &UpdateArguments::new()).unwrap().0)
+            })
+            .unwrap();
+        assert_eq!(derivative, Array::scalar(1.0f32).unwrap());
+    }
+
+    #[test]
+    fn test_scale_by_novo_grad_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_novograd(b1=0.8, b2=0.5, eps=1e-3, eps_root=1e-4, weight_decay=0.1)`.
         const SCALE_BY_NOVOGRAD: [[f32; 9]; 4] = [
             [0.31645396, -0.6329079, 0.9993619, 0.5188519, -0.15471296, 0.23442593, -0.5141389, 0.6735648, -0.5532778],
@@ -1495,7 +1579,7 @@ mod tests {
             [1.0962481, -0.36545405, 0.9962599, 0.6813044, 0.15567619, 0.4203881, -0.40959767, 1.2085596, -0.113124676],
             [1.5941248, -0.10250023, 0.4486553, 0.9865061, -0.3300337, 0.47248536, -1.3071405, 1.6378456, 0.33967584],
         ];
-        let optimizer = ScaleByNovograd::new()
+        let optimizer = ScaleByNovoGrad::new()
             .with_beta1(0.8)
             .unwrap()
             .with_beta2(0.5)

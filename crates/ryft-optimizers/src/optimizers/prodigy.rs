@@ -1,13 +1,15 @@
-//! Prodigy optimizer of [Mishchenko and Defazio (2024)](https://arxiv.org/abs/2306.06101), which is Adam with a
+//! Prodigy optimizer of [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101), which is Adam with a
 //! learning rate that is estimated from the distance between the parameters and their initial values.
 
-use ryft_core::{Add, DataType, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
+use ryft_core::{Add, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
 
 use crate::macros::parameterized_state;
+use crate::transformations::normalization::safe_sqrt;
 use crate::{
     AddDecayedWeights, Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, all_axes, bias_correction,
     convert_to, filled_statistics, increment_count, initial_count, inner_product, statistic_data_type,
-    validate_decay_rate, validate_finite, validate_non_negative, validate_positive, validate_structure,
+    validate_decay_rate, validate_finite, validate_non_negative, validate_parameters, validate_positive,
+    validate_scalar, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -97,6 +99,8 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 /// dₜ = max(dₜ₋₁, κ · ρₜ / ‖sₜ‖₁)
 /// uₜ = −γₜ · (mₜ / (√vₜ + dₜ · ε) + λ · θₜ₋₁)
 /// ```
+///
+/// When `‖sₜ‖₁ = 0` (e.g., at the start of a learning rate warmup), the estimate stays at `dₜ₋₁`.
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
@@ -228,7 +232,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `learning_rate_estimate_coefficient` as the coefficient `c` of its estimate.
+    /// Returns this optimizer with `learning_rate_estimate_coefficient` as the coefficient `κ` of its estimate.
     ///
     /// # Errors
     ///
@@ -305,7 +309,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         self.initial_learning_rate_estimate
     }
 
-    /// Returns the coefficient `c` of the estimate of this optimizer.
+    /// Returns the coefficient `κ` of the estimate of this optimizer.
     #[inline]
     pub fn learning_rate_estimate_coefficient(&self) -> f64 {
         self.learning_rate_estimate_coefficient
@@ -335,6 +339,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             .parameters()
             .map(|parameter| convert_to(parameter, statistic_data_type(parameter.r#type().data_type())))
             .collect::<Result<Vec<_>, _>>()?;
+
         Ok(ProdigyState {
             first_moments: filled_statistics(parameters, 0.0, None)?,
             second_moments: filled_statistics(parameters, 0.0, None)?,
@@ -353,13 +358,12 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.contrib.prodigy`.
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
         validate_structure("gradient_sum", &paths, &state.gradient_sum)?;
         validate_structure("initial_parameters", &paths, &state.initial_parameters)?;
+
         let ProdigyState {
             first_moments,
             second_moments,
@@ -369,14 +373,14 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             weighted_numerator,
             count,
         } = state;
+        let learning_rate = self.learning_rate.value(&count)?;
+        validate_scalar("learning_rate", &learning_rate)?;
+
         let data_type = estimate.r#type().data_type();
         let next_count = increment_count(&count)?;
-        let step = convert_to(&next_count, DataType::F32)?;
-        let learning_rate = convert_to(&self.learning_rate.value(&count)?, data_type)?;
-        let correction = Div::div(
-            &convert_to(&bias_correction(&step, self.beta2)?, data_type)?.sqrt()?,
-            &convert_to(&bias_correction(&step, self.beta1)?, data_type)?,
-        )?;
+        let step = convert_to(&next_count, data_type)?;
+        let learning_rate = convert_to(&learning_rate, data_type)?;
+        let correction = Div::div(&bias_correction(&step, self.beta2)?.sqrt()?, &bias_correction(&step, self.beta1)?)?;
         let step_size = Mul::mul(&Mul::mul(&estimate, &learning_rate)?, &correction)?;
         let beta3 = self.beta3();
         let initial_estimate = estimate.fill_like(self.initial_learning_rate_estimate)?;
@@ -388,15 +392,15 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
         let differences = initial_parameters
             .parameters()
             .zip(parameters.parameters())
-            .zip(&gradient_leaves)
-            .map(|((initial, parameter), gradient)| {
-                let data_type = gradient.r#type().data_type();
-                Ok(Sub::sub(&convert_to(initial, data_type)?, &convert_to(parameter, data_type)?)?)
+            .map(|(initial, parameter)| {
+                let data_type = initial.r#type().data_type();
+                Ok(Sub::sub(initial, &convert_to(parameter, data_type)?)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         let accumulated_numerator =
             convert_to(&inner_product("numerator", &gradient_leaves, &differences)?, data_type)?;
         let sum_scale = if self.safeguard_warmup { estimate.clone() } else { step_size.clone() };
+
         let structure = gradients.parameter_structure();
         let mut next_first_moments = Vec::with_capacity(paths.len());
         let mut next_second_moments = Vec::with_capacity(paths.len());
@@ -404,6 +408,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
         let mut stored_first_moments = Vec::with_capacity(paths.len());
         let mut stored_second_moments = Vec::with_capacity(paths.len());
         let mut denominator: Option<P> = None;
+
         for (((gradient, first_moment), second_moment), sum) in gradient_leaves
             .iter()
             .zip(first_moments.into_parameters())
@@ -414,6 +419,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             let first_moment_type = first_moment.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
             let sum_type = sum.r#type().data_type();
+
             let scaled = Mul::mul(&convert_to(&estimate, leaf_type)?, gradient)?;
             let first_moment = Add::add(
                 &Mul::mul(&scaled.fill_like(self.beta1)?, &convert_to(&first_moment, leaf_type)?)?,
@@ -435,6 +441,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                 None => leaf_denominator,
                 Some(denominator) => Add::add(&denominator, &leaf_denominator)?,
             });
+
             // The state keeps the data types of the statistics that it replaces, as `initialize` created them from the
             // parameters, while the update is computed from the statistics in the data types of the gradients.
             stored_first_moments.push(convert_to(&first_moment, first_moment_type)?);
@@ -443,15 +450,21 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             next_second_moments.push(second_moment);
             next_gradient_sum.push(convert_to(&sum, sum_type)?);
         }
+
         let weighted_numerator = Add::add(
             &Mul::mul(&weighted_numerator.fill_like(beta3)?, &weighted_numerator)?,
             &Mul::mul(&Mul::mul(&Div::div(&estimate, &initial_estimate)?, &step_size)?, &accumulated_numerator)?,
         )?;
+
+        // A zero accumulated gradient carries no information about the distance. Guard the division itself because
+        // both branches of the selection are evaluated, including when differentiating through the update.
+        let denominator = denominator.unwrap();
+        let zero = denominator.equal(&denominator.fill_like(0f64)?)?;
         let estimated = Div::div(
             &Mul::mul(&weighted_numerator.fill_like(self.learning_rate_estimate_coefficient)?, &weighted_numerator)?,
-            &denominator.unwrap(),
+            &zero.select(&denominator.fill_like(1f64)?, &denominator)?,
         )?;
-        let estimate = estimate.max(&estimated)?;
+        let estimate = zero.select(&estimate, &estimate.max(&estimated)?)?;
 
         let ascent = next_first_moments
             .iter()
@@ -459,7 +472,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             .map(|(first_moment, second_moment)| {
                 let leaf_type = first_moment.r#type().data_type();
                 let epsilon = Mul::mul(&convert_to(&estimate, leaf_type)?, &first_moment.fill_like(self.epsilon)?)?;
-                Ok(Div::div(first_moment, &Add::add(&second_moment.sqrt()?, &epsilon)?)?)
+                Ok(Div::div(first_moment, &Add::add(&safe_sqrt(second_moment)?, &epsilon)?)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         let (ascent, ()) =
@@ -474,6 +487,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                 Ok(convert_to(&Mul::mul(&convert_to(&factor, leaf_type)?, &ascent)?, gradient.r#type().data_type())?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
+
         let state = ProdigyState {
             first_moments: S::from_parameters(structure.clone(), stored_first_moments)?,
             second_moments: S::from_parameters(structure.clone(), stored_second_moments)?,
@@ -493,17 +507,35 @@ mod tests {
 
     use ryft_core::Array;
 
-    use crate::apply_updates;
     use crate::tests::{
         PARITY_PARAMETERS, assert_parity, parity_elements, parity_parameters, parity_quadratic, state_data_types,
         state_paths,
     };
+    use crate::{LinearSchedule, apply_updates};
 
     use super::*;
 
     /// Returns the single `f32` element of the rank-0 or single element `value`.
     fn element(value: &Array) -> f32 {
         value.elements::<f32>().unwrap()[0]
+    }
+
+    /// Returns the updates of four steps of `optimizer` on the quadratic of
+    /// [`parity_quadratic`](crate::tests::parity_quadratic) and the learning rate estimate after every step.
+    fn prodigy_parity_updates<Sc: Schedule>(optimizer: &Prodigy<Sc>) -> (Vec<Vec<f32>>, Vec<f32>) {
+        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
+        let mut state = optimizer.initialize(&parameters).unwrap();
+        let (mut updates, mut estimates) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let (_, gradients) = parity_quadratic(&parameters).unwrap();
+            let (step_updates, next_state) =
+                optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+            updates.push(parity_elements(&step_updates));
+            estimates.push(next_state.learning_rate_estimate().elements::<f32>().unwrap()[0]);
+            parameters = apply_updates(parameters, step_updates).unwrap();
+            state = next_state;
+        }
+        (updates, estimates)
     }
 
     #[test]
@@ -607,26 +639,43 @@ mod tests {
         assert_eq!(updated_data_types, initial_data_types);
     }
 
-    /// Returns the updates of `steps` steps of `optimizer` on the quadratic of
-    /// [`parity_quadratic`](crate::tests::parity_quadratic) and the learning rate estimate after every step.
-    fn prodigy_parity_updates<Sc: Schedule>(optimizer: &Prodigy<Sc>) -> (Vec<Vec<f32>>, Vec<f32>) {
-        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
-        let mut state = optimizer.initialize(&parameters).unwrap();
-        let (mut updates, mut estimates) = (Vec::new(), Vec::new());
-        for _ in 0..4 {
-            let (_, gradients) = parity_quadratic(&parameters).unwrap();
-            let (step_updates, next_state) =
-                optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
-            updates.push(parity_elements(&step_updates));
-            estimates.push(next_state.learning_rate_estimate().elements::<f32>().unwrap()[0]);
-            parameters = apply_updates(parameters, step_updates).unwrap();
-            state = next_state;
-        }
-        (updates, estimates)
+    #[test]
+    fn test_prodigy_update_zero_gradient() {
+        let optimizer = Prodigy::new(1.0);
+        let parameters = Array::scalar(0f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let (update, state) = optimizer.update(parameters.clone(), state, &parameters, &arguments).unwrap();
+        assert_eq!(element(&update), 0.0);
+        assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+
+        // Only the second gradient contributes to the moments, but both steps count toward the bias correction.
+        let (update, state) = optimizer.update(Array::scalar(1f32).unwrap(), state, &parameters, &arguments).unwrap();
+        assert!((element(&update) + 1e-6 * 1.999f32.sqrt() / 1.9).abs() < 1e-10);
+        assert_eq!(element(state.learning_rate_estimate()), 1e-6);
     }
 
     #[test]
-    fn test_prodigy_optax_parity() {
+    fn test_prodigy_update_learning_rate_warmup() {
+        let optimizer = Prodigy::new(LinearSchedule::new(0.0, 1.0, 1).unwrap());
+        let parameters = Array::scalar(0f32).unwrap();
+        let gradient = Array::scalar(1f32).unwrap();
+        let arguments = UpdateArguments::new();
+        let state = optimizer.initialize(&parameters).unwrap();
+
+        let (update, state) = optimizer.update(gradient.clone(), state, &parameters, &arguments).unwrap();
+        assert_eq!(element(&update), 0.0);
+        assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+
+        // The warmup holds the parameters still on the first step, but both gradients enter the moments.
+        let (update, state) = optimizer.update(gradient, state, &parameters, &arguments).unwrap();
+        assert!((element(&update) + 1e-6).abs() < 1e-10);
+        assert_eq!(element(state.learning_rate_estimate()), 1e-6);
+    }
+
+    #[test]
+    fn test_prodigy_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.contrib.prodigy(1.0, estim_lr0=0.1)` on the gradients of the parity quadratic, which
         // stay correlated with the distance travelled, so the learning rate estimate grows at the fourth step (it does
         // not grow over the four parity gradients).

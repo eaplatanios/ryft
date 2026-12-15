@@ -5,14 +5,15 @@
 //! [`Freeze`] is the [`Masked`] [`SetToZero`] transformation, which freezes the selected leaves.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use ryft_core::{Parameter, ParameterPath, Parameterized};
+use ryft_core::{Parameter, ParameterError, ParameterPath, Parameterized};
 
 use crate::macros::parameterized_state;
-use crate::{Optimizer, OptimizerError, OptimizerValue, SetToZero, UpdateArguments, validate_structure};
+use crate::{Optimizer, OptimizerError, SetToZero, UpdateArguments, validate_structure};
 
 // TODO(eaplatanios): Review this module.
 
@@ -74,8 +75,9 @@ impl<P: Parameter, S> MaskedState<P, S> {
 }
 
 /// Optimizer that applies a wrapped optimizer to selected leaves and passes all other updates through unchanged. The
-/// mask is a predicate on the [`ParameterPath`]s returned by [`Parameterized::named_parameters`]. It can run several
-/// times per update and must give the same answer for a given path throughout initialization and subsequent updates.
+/// mask is a predicate on the [`ParameterPath`]s returned by [`Parameterized::named_parameters`]. It must give the same
+/// answer for a given path throughout initialization and subsequent updates. If two selected leaves share a path,
+/// [`Masked`] returns [`ParameterError::DuplicateParameterPaths`] because it cannot distinguish their statistics.
 ///
 /// The inner optimizer receives the selected parameters and gradients as [`SelectedLeaves`] maps. [`MaskedState`] holds
 /// statistics only for those leaves. A nested [`Masked`] optimizer sees paths in the outer map (e.g., `$[$.weights]`
@@ -113,35 +115,28 @@ impl<O> Masked<O> {
         (self.mask)(path)
     }
 
-    /// Returns the [`SelectedLeaves`] of `structure`, cloning the selected leaves.
-    fn select<P: Parameter + Clone, S: Parameterized<P>>(&self, structure: &S) -> SelectedLeaves<P> {
-        structure
-            .named_parameters()
-            .filter(|(path, _)| self.selects(path))
-            .map(|(path, leaf)| (LeafPath(path), leaf.clone()))
-            .collect()
-    }
+    /// Clones the leaves of `structure` selected by `mask`, rejecting ambiguous paths before they overwrite a leaf.
+    fn select<P: Clone + Parameter, S: Parameterized<P>>(
+        structure: &S,
+        mask: impl Fn(&LeafPath) -> bool,
+    ) -> Result<SelectedLeaves<P>, OptimizerError> {
+        let mut selected = SelectedLeaves::new();
+        for (path, leaf) in structure.named_parameters() {
+            let path = LeafPath(path);
+            if !mask(&path) {
+                continue;
+            }
 
-    /// Returns the structure `structure` with the leaves `leaves` (i.e., the named leaves of a structure with that
-    /// structure), where every selected leaf is replaced with the leaf that `selected` returns for its path.
-    fn merge<P: Parameter, S: Parameterized<P>>(
-        &self,
-        structure: S::ParameterStructure,
-        leaves: impl Iterator<Item = (ParameterPath, P)>,
-        mut selected: impl FnMut(&LeafPath) -> Option<P>,
-    ) -> Result<S, OptimizerError> {
-        let leaves = leaves
-            .map(|(path, leaf)| {
-                if !self.selects(&path) {
-                    return Ok(leaf);
+            match selected.entry(path) {
+                Entry::Vacant(entry) => {
+                    entry.insert(leaf.clone());
                 }
-                let path = LeafPath(path);
-                selected(&path).ok_or_else(|| OptimizerError::StructureMismatch {
-                    message: format!("expected the selected leaves to contain the leaf at `{path}`"),
-                })
-            })
-            .collect::<Result<Vec<_>, OptimizerError>>()?;
-        Ok(S::from_parameters(structure, leaves)?)
+                Entry::Occupied(entry) => {
+                    return Err(ParameterError::DuplicateParameterPaths { paths: vec![entry.key().to_string()] }.into());
+                }
+            }
+        }
+        Ok(selected)
     }
 }
 
@@ -161,46 +156,65 @@ impl<O: Debug> Debug for Masked<O> {
     }
 }
 
-impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for Masked<O> {
+impl<P: Clone + Parameter, O: Optimizer<P>> Optimizer<P> for Masked<O> {
     type State<S: Parameterized<P>> = MaskedState<P, O::State<SelectedLeaves<P>>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        Ok(MaskedState { inner_state: self.inner.initialize(&self.select(parameters))?, leaf: PhantomData })
+        let selected = Self::select(parameters, |path| self.selects(path.path()))?;
+        Ok(MaskedState { inner_state: self.inner.initialize(&selected)?, leaf: PhantomData })
     }
 
     fn update<S: Parameterized<P>>(
         &self,
-        gradients: S,
+        mut gradients: S,
         state: Self::State<S>,
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows `optax.masked`, with the extra arguments restricted to the selected leaves.
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
-        let selected_gradients = self.select(&gradients);
-        let selected_parameters = self.select(parameters);
-        let selected_argument_gradients = arguments.gradients().map(|gradients| self.select(gradients));
-        let objective = arguments.objective();
-        let selected_objective = |selected: &SelectedLeaves<P>| -> Result<P, OptimizerError> {
-            let objective = objective.ok_or_else(|| OptimizerError::MissingArgument {
-                message: "`Masked` requires the `objective` update argument, which was not provided".to_string(),
-            })?;
-            let leaves = parameters.named_parameters().map(|(path, leaf)| (path, leaf.clone()));
-            objective(&self.merge(parameters.parameter_structure(), leaves, |path| selected.get(path).cloned())?)
+        let paths = gradients.parameter_paths().collect::<Vec<_>>();
+        validate_structure("parameters", &paths, parameters)?;
+        let selected_parameters = Self::select(parameters, |path| self.selects(path.path()))?;
+
+        // Reuse the selection for gradients and remember where the updates go. The unselected leaves stay in place.
+        let mut selected_gradients = SelectedLeaves::new();
+        let mut destinations = Vec::with_capacity(selected_parameters.len());
+        for (path, gradient) in paths.into_iter().map(LeafPath).zip(gradients.parameters_mut()) {
+            if let Some((key, _)) = selected_parameters.get_key_value(&path) {
+                selected_gradients.insert(path, gradient.clone());
+                destinations.push((key, gradient));
+            }
+        }
+
+        // A trial point replaces only the selected leaves of the current parameters.
+        let candidate = |selected: &SelectedLeaves<P>| -> Result<S, OptimizerError> {
+            let leaves = parameters.named_parameters().map(|(path, leaf)| {
+                let path = LeafPath(path);
+                if selected_parameters.contains_key(&path) {
+                    selected.get(&path).cloned().ok_or_else(|| OptimizerError::StructureMismatch {
+                        message: format!("expected the selected leaves to contain the leaf at `{path}`"),
+                    })
+                } else {
+                    Ok(leaf.clone())
+                }
+            });
+            Ok(S::from_parameters(parameters.parameter_structure(), leaves.collect::<Result<Vec<_>, _>>()?)?)
         };
-        let objective_with_gradients = arguments.objective_with_gradients();
-        let selected_objective_with_gradients =
+
+        let selected_objective = |selected: &SelectedLeaves<P>| -> Result<P, OptimizerError> {
+            arguments.validate_objective("Masked")?(&candidate(selected)?)
+        };
+
+        let selected_value_and_gradient_function =
             |selected: &SelectedLeaves<P>| -> Result<(P, SelectedLeaves<P>), OptimizerError> {
-                let objective = objective_with_gradients.ok_or_else(|| OptimizerError::MissingArgument {
-                    message: "`Masked` requires the `objective_with_gradients` update argument, which was not provided"
-                        .to_string(),
-                })?;
-                let leaves = parameters.named_parameters().map(|(path, leaf)| (path, leaf.clone()));
-                let (value, gradients) = objective(
-                    &self.merge(parameters.parameter_structure(), leaves, |path| selected.get(path).cloned())?,
-                )?;
-                Ok((value, self.select(&gradients)))
+                let objective = arguments.validate_value_and_gradient_function("Masked")?;
+                let (value, gradients) = objective(&candidate(selected)?)?;
+                Ok((value, Self::select(&gradients, |path| selected_parameters.contains_key(path))?))
             };
+
+        let selected_argument_gradients = arguments
+            .gradients()
+            .map(|gradients| Self::select(gradients, |path| selected_parameters.contains_key(path)))
+            .transpose()?;
         let mut selected_arguments = UpdateArguments::new();
         if let Some(value) = arguments.value() {
             selected_arguments = selected_arguments.with_value(value);
@@ -208,19 +222,24 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for Masked<O> {
         if let Some(gradients) = &selected_argument_gradients {
             selected_arguments = selected_arguments.with_gradients(gradients);
         }
-        if objective.is_some() {
+        if arguments.objective().is_some() {
             selected_arguments = selected_arguments.with_objective(&selected_objective);
         }
-        if objective_with_gradients.is_some() {
-            selected_arguments = selected_arguments.with_objective_with_gradients(&selected_objective_with_gradients);
+        if arguments.value_and_gradient_function().is_some() {
+            selected_arguments =
+                selected_arguments.with_value_and_gradient_function(&selected_value_and_gradient_function);
         }
 
         let (mut selected_updates, inner_state) =
             self.inner
                 .update(selected_gradients, state.inner_state, &selected_parameters, &selected_arguments)?;
-        let structure = gradients.parameter_structure();
-        let updates = self.merge(structure, gradients.into_named_parameters(), |path| selected_updates.remove(path))?;
-        Ok((updates, MaskedState { inner_state, leaf: PhantomData }))
+
+        for (path, destination) in destinations {
+            *destination = selected_updates.remove(path).ok_or_else(|| OptimizerError::StructureMismatch {
+                message: format!("expected the selected leaves to contain the leaf at `{path}`"),
+            })?;
+        }
+        Ok((gradients, MaskedState { inner_state, leaf: PhantomData }))
     }
 }
 
@@ -230,19 +249,18 @@ pub type Freeze = Masked<SetToZero>;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use pretty_assertions::assert_eq;
 
     use ryft_core::{Add, Array, Mul, Reduce, ReductionKind};
 
-    use crate::tests::{ArgumentProbe, assert_parity, parity_updates, state_paths};
-    use crate::{Chain, ScaleBySchedule, ScaleByZoomLinesearch, Sgd, Trace};
+    use crate::combinators::chain::Chain;
+    use crate::tests::{ArgumentProbe, RedactedKey, assert_parity, parity_updates, state_paths};
+    use crate::{ScaleBySchedule, ScaleByZoomLinesearch, Sgd, Trace};
 
     use super::*;
 
     #[test]
-    fn test_leaf_path() {
+    fn test_leaf_path_new() {
         let path = ParameterPath::root().field("weights");
         let leaf_path = LeafPath::new(path.clone());
         assert_eq!(leaf_path.path(), &path);
@@ -270,8 +288,22 @@ mod tests {
         let gradients = (Array::scalar(3.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
         let state = freeze.initialize(&parameters).unwrap();
         assert_eq!(state.named_parameters().count(), 0);
+
         let (updates, _) = freeze.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         assert_eq!(updates, (Array::scalar(0f32).unwrap(), Array::scalar(4.0f32).unwrap()));
+    }
+
+    #[test]
+    fn test_masked_freeze_reference_trajectory() {
+        // Optax 9ecde04b: `optax.chain(optax.sgd(0.1), optax.transforms.freeze({'bias': True, 'weights': False}))`.
+        const EXPECTED: [[f32; 9]; 4] = [
+            [0.0, 0.0, 0.0, -0.040000003, 0.010000001, -0.020000001, 0.030000001, -0.05, 0.060000002],
+            [0.0, 0.0, 0.0, -0.020000001, -0.030000001, 0.040000003, -0.010000001, 0.020000001, -0.035],
+            [0.0, 0.0, 0.0, 0.015000001, -0.0050000004, -0.044999998, -0.025, -0.040000003, 0.010000001],
+            [0.0, 0.0, 0.0, -0.010000001, 0.030000001, -0.0050000004, 0.044999998, -0.020000001, -0.030000001],
+        ];
+        let optimizer = Chain::new(Sgd::new(0.1), Masked::freeze(|path| path.to_string().contains("bias")));
+        assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 
     #[test]
@@ -279,12 +311,28 @@ mod tests {
         // The state of the wrapped optimizer holds statistics for the selected leaves only, named by their paths.
         let masked = Masked::new(Trace::new(0.5).unwrap(), |path| path.to_string().contains("weights"));
         assert_eq!(state_paths(&masked), vec!["$.inner_state.trace[$[\"weights\"]]"]);
+
         let masked = Masked::new(ScaleBySchedule::new(1.0f64), |_| false);
         assert!(matches!(
             masked.initialize(&vec![Array::scalar(1.0f32).unwrap()]),
             Err(OptimizerError::StructureMismatch { message })
                 if message == "`ScaleBySchedule` requires at least one parameter to create its step count",
         ));
+    }
+
+    #[test]
+    fn test_masked_initialize_duplicate_paths() {
+        let masked = Masked::new(Trace::new(0.5).unwrap(), |_| true);
+        let parameters = BTreeMap::from([
+            (RedactedKey(0), Array::scalar(1f32).unwrap()),
+            (RedactedKey(1), Array::scalar(2f32).unwrap()),
+        ]);
+        assert_eq!(
+            masked.initialize(&parameters),
+            Err(OptimizerError::Parameter(ParameterError::DuplicateParameterPaths {
+                paths: vec!["$[[private]]".to_string()],
+            })),
+        );
     }
 
     #[test]
@@ -295,6 +343,7 @@ mod tests {
         let parameters = (Array::vector(vec![0.0f32, 0.0]).unwrap(), Array::scalar(0.0f32).unwrap());
         let arguments = UpdateArguments::new();
         let state = masked.initialize(&parameters).unwrap();
+
         let gradients = (Array::vector(vec![1.0f32, -1.0]).unwrap(), Array::scalar(2.0f32).unwrap());
         let (updates, state) = masked.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::vector(vec![1.0f32, -1.0]).unwrap(), Array::scalar(2.0f32).unwrap()));
@@ -302,6 +351,7 @@ mod tests {
             state.inner_state().trace(),
             &BTreeMap::from([(LeafPath::new(ParameterPath::root().tuple_index(1)), Array::scalar(2.0f32).unwrap())]),
         );
+
         let gradients = (Array::vector(vec![3.0f32, 4.0]).unwrap(), Array::scalar(1.0f32).unwrap());
         let (updates, _) = masked.update(gradients, state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::vector(vec![3.0f32, 4.0]).unwrap(), Array::scalar(2.0f32).unwrap()));
@@ -347,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_update_objective_with_gradients() {
+    fn test_masked_update_value_and_gradient_function() {
         // The zoom line search sees the objective `f(x) = x₀² + x₁₁² + x₁₂²` as a function of the selected leaf `$.1`,
         // with the selected gradients, so it finds the step size `0.5` along `-∇f = (-2, -4)` (refer to the tests of
         // `ScaleByZoomLinesearch`), while the update of `$.0` passes through.
@@ -365,7 +415,7 @@ mod tests {
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&gradients)
-            .with_objective_with_gradients(&objective);
+            .with_value_and_gradient_function(&objective);
         let direction = (Array::scalar(7.0f32).unwrap(), Array::vector(vec![-2.0f32, -4.0]).unwrap());
         let state = masked.initialize(&parameters).unwrap();
         let (updates, state) = masked.update(direction, state, &parameters, &arguments).unwrap();
@@ -374,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_optax_parity() {
+    fn test_masked_update_reference_values() {
         // Optax 9ecde04b: `optax.masked(optax.sgd(0.1, momentum=0.9), {'bias': False, 'weights': True})`. The leaves
         // that are not selected keep their gradients as updates.
         const EXPECTED: [[f32; 9]; 4] = [
@@ -385,19 +435,6 @@ mod tests {
         ];
         let optimizer =
             Masked::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), |path| path.to_string().contains("weights"));
-        assert_parity(&parity_updates(&optimizer), &EXPECTED);
-    }
-
-    #[test]
-    fn test_freeze_optax_parity() {
-        // Optax 9ecde04b: `optax.chain(optax.sgd(0.1), optax.transforms.freeze({'bias': True, 'weights': False}))`.
-        const EXPECTED: [[f32; 9]; 4] = [
-            [0.0, 0.0, 0.0, -0.040000003, 0.010000001, -0.020000001, 0.030000001, -0.05, 0.060000002],
-            [0.0, 0.0, 0.0, -0.020000001, -0.030000001, 0.040000003, -0.010000001, 0.020000001, -0.035],
-            [0.0, 0.0, 0.0, 0.015000001, -0.0050000004, -0.044999998, -0.025, -0.040000003, 0.010000001],
-            [0.0, 0.0, 0.0, -0.010000001, 0.030000001, -0.0050000004, 0.044999998, -0.020000001, -0.030000001],
-        ];
-        let optimizer = Chain::new(Sgd::new(0.1), Masked::freeze(|path| path.to_string().contains("bias")));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 }

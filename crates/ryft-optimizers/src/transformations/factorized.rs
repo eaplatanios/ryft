@@ -8,14 +8,15 @@
 use std::marker::PhantomData;
 
 use ryft_core::{
-    Add, ComparisonDirection, Concatenate, DataType, Div, Mul, Parameter, Parameterized, ReductionKind, Sub,
+    Add, ComparisonDirection, Concatenate, DataType, Div, Fill, Mul, Operation, Parameter, Parameterized, ProgramError,
+    ReduceOperation, ReductionKind, Sub,
 };
 
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, increment_count,
-    initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_non_negative, validate_structure,
-    zero_count_like,
+    initial_count, statistic_data_type, update_moment, validate_decay_rate, validate_non_negative, validate_parameters,
+    validate_real, validate_structure, zero_count_like,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -70,8 +71,8 @@ impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
 /// implements the Adafactor rescaling of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
 ///
 /// At the step count `t` (i.e., the number of updates before the current one) with the step offset `o`, the decay is
-/// `β = 1 - (t - o + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is factored
-/// over its largest axis `a₀` and its second largest axis `a₁` if the extent of `a₁` meets the minimum. For its
+/// `β = 1 - (max(t - o, 0) + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is
+/// factored over its largest axis `a₀` and second largest axis `a₁` if the extent of `a₁` meets the minimum. For its
 /// gradient `g`, the row and column statistics are updated as `r = β · r + (1 - β) · mean(g² + ε, a₀)` and
 /// `c = β · c + (1 - β) · mean(g² + ε, a₁)`, and the update is `g · (r / mean(r))^(-1/2) · c^(-1/2)` with `r` and `c`
 /// broadcast back along the axes that they were averaged over. Every other leaf keeps full statistics
@@ -120,7 +121,8 @@ impl ScaleByFactoredRms {
         Ok(self)
     }
 
-    /// Returns this transformation with `step_offset` as the step offset of its decay schedule.
+    /// Returns this transformation with its decay schedule delayed by `step_offset` updates. During the delay the
+    /// decay stays at zero, so only the current gradient contributes to the second moments.
     #[inline]
     pub fn with_step_offset(mut self, step_offset: usize) -> Self {
         self.step_offset = step_offset;
@@ -179,10 +181,11 @@ impl ScaleByFactoredRms {
     /// Returns the axes `(a₁, a₀)` over which `value` is factored (i.e., its second largest and largest axes), or
     /// [`None`] if it is not factored. A stable sort by extent places the higher axis index last in a tie.
     fn factored_axes<P: OptimizerValue>(&self, value: &P) -> Result<Option<(usize, usize)>, OptimizerError> {
-        let dimensions = static_dimensions("ScaleByFactoredRms", value)?;
-        if !self.factored || dimensions.len() < 2 {
+        if !self.factored || value.r#type().rank() < 2 {
             return Ok(None);
         }
+
+        let dimensions = static_dimensions("ScaleByFactoredRms", value)?;
         let mut sorted_axes = (0..dimensions.len()).collect::<Vec<_>>();
         sorted_axes.sort_by_key(|&axis| dimensions[axis]);
         let (second_largest, largest) = (sorted_axes[sorted_axes.len() - 2], sorted_axes[sorted_axes.len() - 1]);
@@ -206,23 +209,25 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         let mut rows = Vec::new();
         let mut columns = Vec::new();
         let mut full = Vec::new();
+
         for parameter in parameters.parameters() {
+            validate_real(parameter)?;
             let statistic_type = statistic_data_type(parameter.r#type().data_type());
-            let parameter = convert_to(parameter, statistic_type)?;
-            let unused = convert_to(&zero_count_like(&parameter)?, statistic_type)?.reshape([1])?;
-            match self.factored_axes(&parameter)? {
+            let unused = convert_to(&zero_count_like(parameter)?, statistic_type)?.reshape([1])?;
+            match self.factored_axes(parameter)? {
                 Some((second_largest, largest)) => {
-                    rows.push(parameter.reduce(&[largest], ReductionKind::Sum)?.fill_like(0f64)?);
-                    columns.push(parameter.reduce(&[second_largest], ReductionKind::Sum)?.fill_like(0f64)?);
+                    rows.push(zero_reduction(parameter, vec![largest])?);
+                    columns.push(zero_reduction(parameter, vec![second_largest])?);
                     full.push(unused);
                 }
                 None => {
                     rows.push(unused.clone());
                     columns.push(unused);
-                    full.push(parameter.fill_like(0f64)?);
+                    full.push(convert_to(parameter, statistic_type)?.fill_like(0f64)?);
                 }
             }
         }
+
         let structure = parameters.parameter_structure();
         Ok(ScaleByFactoredRmsState {
             count: initial_count("ScaleByFactoredRms", parameters)?,
@@ -239,17 +244,24 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_factored_rms` with its default decay rate function, which
-        // evaluates the decay at the step count before the update.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("row_second_moments", &paths, &state.row_second_moments)?;
         validate_structure("column_second_moments", &paths, &state.column_second_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
-        let step = convert_to(&state.count, DataType::F32)?;
-        let step = Add::add(&Sub::sub(&step, &step.fill_like(self.step_offset as f64)?)?, &step.fill_like(1f64)?)?;
+
+        // Subtract the delay in integer precision so that even a large offset starts the schedule at step one.
+        let count = increment_count(&state.count)?;
+        let step = if self.step_offset == 0 {
+            convert_to(&count, DataType::F32)?
+        } else {
+            let offset = i32::try_from(self.step_offset).unwrap_or(i32::MAX);
+            let elapsed =
+                Sub::sub(&state.count, &state.count.fill_like(offset)?)?.max(&state.count.fill_like(0i32)?)?;
+            convert_to(&increment_count(&elapsed)?, DataType::F32)?
+        };
         let decay = Sub::sub(&step.fill_like(1f64)?, &step.pow(&step.fill_like(-self.decay_rate)?)?)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut rows = Vec::with_capacity(paths.len());
@@ -260,17 +272,19 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
             .into_parameters()
             .zip(state.column_second_moments.into_parameters())
             .zip(state.second_moments.into_parameters());
+
         for (gradient, ((row, column), second_moment)) in gradients.into_parameters().zip(statistics) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let row_type = row.r#type().data_type();
             let column_type = column.r#type().data_type();
             let second_moment_type = second_moment.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let decay = convert_to(&decay, statistic_type)?;
             let remaining = Sub::sub(&decay.fill_like(1f64)?, &decay)?;
             let squared = Add::add(&Mul::mul(&gradient, &gradient)?, &gradient.fill_like(self.epsilon)?)?;
-            let negative_half = gradient.fill_like(-0.5f64)?;
+
             match self.factored_axes(&gradient)? {
                 Some((second_largest, largest)) => {
                     let rank = gradient.r#type().rank();
@@ -282,11 +296,13 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                         &Mul::mul(&decay, &convert_to(&column, statistic_type)?)?,
                         &Mul::mul(&remaining, &squared.reduce(&[second_largest], ReductionKind::Mean)?)?,
                     )?;
+
+                    // The reduction over the largest axis shifts all later axis indices down by one.
                     let reduced_axis = if second_largest > largest { second_largest - 1 } else { second_largest };
                     let row_axes = (0..rank - 1).filter(|&axis| axis != reduced_axis).collect::<Vec<_>>();
                     let row_mean = row.reduce(&[reduced_axis], ReductionKind::Mean)?.broadcast_like(&row, &row_axes)?;
-                    let row_factor = Div::div(&row, &row_mean)?.pow(&row.fill_like(-0.5f64)?)?;
-                    let column_factor = column.pow(&column.fill_like(-0.5f64)?)?;
+                    let row_factor = Div::div(&row, &row_mean)?.rsqrt()?;
+                    let column_factor = column.rsqrt()?;
                     let without = |removed: usize| (0..rank).filter(|&axis| axis != removed).collect::<Vec<_>>();
                     let update = Mul::mul(
                         &Mul::mul(&gradient, &row_factor.broadcast_like(&gradient, &without(largest))?)?,
@@ -295,23 +311,24 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                     updates.push(convert_to(&update, data_type)?);
                     rows.push(convert_to(&row, row_type)?);
                     columns.push(convert_to(&column, column_type)?);
-                    full.push(convert_to(&second_moment, second_moment_type)?.fill_like(0f64)?);
+                    full.push(second_moment);
                 }
                 None => {
                     let second_moment = Add::add(
                         &Mul::mul(&decay, &convert_to(&second_moment, statistic_type)?)?,
                         &Mul::mul(&remaining, &squared)?,
                     )?;
-                    let update = Mul::mul(&gradient, &second_moment.pow(&negative_half)?)?;
+                    let update = Mul::mul(&gradient, &second_moment.rsqrt()?)?;
                     updates.push(convert_to(&update, data_type)?);
-                    rows.push(convert_to(&row, row_type)?.fill_like(0f64)?);
-                    columns.push(convert_to(&column, column_type)?.fill_like(0f64)?);
+                    rows.push(row);
+                    columns.push(column);
                     full.push(convert_to(&second_moment, second_moment_type)?);
                 }
             }
         }
+
         let state = ScaleByFactoredRmsState {
-            count: increment_count(&state.count)?,
+            count,
             row_second_moments: S::from_parameters(structure.clone(), rows)?,
             column_second_moments: S::from_parameters(structure.clone(), columns)?,
             second_moments: S::from_parameters(structure.clone(), full)?,
@@ -452,13 +469,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                         message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
                     });
                 }
-                // The zero accumulator of every axis is the sum over the other axes filled with zeros.
-                let parameter = convert_to(parameter, statistic_data_type(parameter.r#type().data_type()))?;
+
                 let rank = dimensions.len();
                 let zeros = (0..rank)
                     .map(|axis| {
                         let other_axes = (0..rank).filter(|&other| other != axis).collect::<Vec<_>>();
-                        Ok(parameter.reduce(&other_axes, ReductionKind::Sum)?.fill_like(0f64)?)
+                        zero_reduction(parameter, other_axes)
                     })
                     .collect::<Result<Vec<_>, OptimizerError>>()?;
                 Ok(Concatenate::concatenate(&zeros, 0)?)
@@ -478,25 +494,28 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_sm3`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("accumulators", &paths, &state.accumulators)?;
         validate_structure("momenta", &paths, &state.momenta)?;
+
         let gradient_coefficient = if self.beta2 == 1.0 { 1.0 } else { 1.0 - self.beta2 };
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut accumulators = Vec::with_capacity(paths.len());
         let mut momenta = Vec::with_capacity(paths.len());
         let statistics = state.accumulators.into_parameters().zip(state.momenta.into_parameters());
+
         for (gradient, (accumulator, momentum)) in gradients.into_parameters().zip(statistics) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let accumulator_type = accumulator.r#type().data_type();
             let momentum_type = momentum.r#type().data_type();
+
             let gradient = convert_to(&gradient, statistic_type)?;
             let accumulator = convert_to(&accumulator, statistic_type)?;
+
             let dimensions = static_dimensions("ScaleBySm3", &gradient)?;
             let rank = dimensions.len();
             let mut offset = 0;
@@ -513,6 +532,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
             let minimum = minimum.ok_or_else(|| OptimizerError::StructureMismatch {
                 message: "`ScaleBySm3` does not support rank-0 leaves".to_string(),
             })?;
+
             let estimate = Add::add(
                 &Mul::mul(&gradient.fill_like(gradient_coefficient)?, &Mul::mul(&gradient, &gradient)?)?,
                 &Mul::mul(&gradient.fill_like(self.beta2)?, &minimum)?,
@@ -523,6 +543,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
                 .select(&Add::add(&estimate, &gradient.fill_like(self.epsilon)?)?.rsqrt()?, &zero)?;
             let update = Mul::mul(&gradient, &inverse)?;
             let momentum = update_moment(&update, &convert_to(&momentum, statistic_type)?, self.beta1)?;
+
             let accumulator = if rank < 2 {
                 estimate
             } else {
@@ -538,6 +559,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
             accumulators.push(convert_to(&accumulator, accumulator_type)?);
             momenta.push(convert_to(&momentum, momentum_type)?);
         }
+
         let state = ScaleBySm3State {
             accumulators: S::from_parameters(structure.clone(), accumulators)?,
             momenta: S::from_parameters(structure.clone(), momenta)?,
@@ -545,6 +567,17 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
         };
         Ok((S::from_parameters(structure, updates)?, state))
     }
+}
+
+/// Creates a zero statistic with the shape, memory and sharding of the sum over `axes` of `parameter`. Inferring the
+/// type avoids reading the whole parameter for each axis during initialization.
+fn zero_reduction<P: OptimizerValue>(parameter: &P, axes: Vec<usize>) -> Result<P, OptimizerError> {
+    let input = parameter.r#type().into_owned();
+    let data_type = statistic_data_type(input.data_type());
+    let outputs = ReduceOperation::new(axes, ReductionKind::Sum)
+        .infer_output_types(&[input.with_data_type(data_type)], &[])
+        .map_err(ProgramError::from)?;
+    Ok(parameter.domain().fill(&outputs[0], 0i32)?)
 }
 
 /// Returns the static extents of `value`, or an error naming `optimizer` when its shape is dynamic, which the
@@ -559,7 +592,7 @@ fn static_dimensions<P: OptimizerValue>(optimizer: &str, value: &P) -> Result<Ve
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::Array;
+    use ryft_core::{Array, bf16};
 
     use crate::tests::{assert_parity, parity_updates, state_paths, vector_updates};
 
@@ -620,7 +653,7 @@ mod tests {
         );
 
         // A `2 × 3` matrix is factored over its rows and columns once the minimum extent to factor is `2`.
-        let parameters = vec![Array::matrix(2, 3, vec![1.0f32; 6]).unwrap()];
+        let parameters = vec![Array::matrix(2, 3, vec![bf16::from_f32(1.0); 6]).unwrap()];
         let state = ScaleByFactoredRms::new().with_minimum_dimension_size_to_factor(2).initialize(&parameters).unwrap();
         assert_eq!(state.row_second_moments(), &vec![Array::vector(vec![0.0f32, 0.0]).unwrap()]);
         assert_eq!(state.column_second_moments(), &vec![Array::vector(vec![0.0f32, 0.0, 0.0]).unwrap()]);
@@ -636,7 +669,7 @@ mod tests {
         let second_moment = decay * 4.0 + (1.0 - decay) * 1.0;
         assert_eq!(
             vector_updates(&factored, &[0.0], &[&[2.0], &[1.0]]),
-            vec![vec![2.0 * 4.0f32.powf(-0.5)], vec![1.0 * second_moment.powf(-0.5)],],
+            vec![vec![1.0], vec![second_moment.sqrt().recip()]],
         );
 
         // The `2 × 3` matrix `[[1, 1, 1], [2, 2, 2]]` has the row statistics `[1, 4]` (whose mean is `2.5`) and the
@@ -645,64 +678,25 @@ mod tests {
         let gradients = vec![Array::matrix(2, 3, vec![1.0f32, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap()];
         let state = factored.initialize(&gradients).unwrap();
         let (updates, state) = factored.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
-        let first = 1.0 * (1.0f32 / 2.5).powf(-0.5) * 2.5f32.powf(-0.5);
-        let second = 2.0 * (4.0f32 / 2.5).powf(-0.5) * 2.5f32.powf(-0.5);
+        let first = (1.0f32 / 2.5).sqrt().recip() * 2.5f32.sqrt().recip();
+        let second = 2.0 * (4.0f32 / 2.5).sqrt().recip() * 2.5f32.sqrt().recip();
         assert_eq!(updates, vec![Array::matrix(2, 3, vec![first, first, first, second, second, second]).unwrap()]);
         assert_eq!(state.row_second_moments(), &vec![Array::vector(vec![1.0f32, 4.0]).unwrap()]);
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
     }
 
     #[test]
-    fn test_scale_by_sm3_new() {
-        let sm3 = ScaleBySm3::new();
-        assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.9, 1.0, 1e-8));
-        assert_eq!(ScaleBySm3::default(), sm3);
-        let sm3 = sm3.with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
-        assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.5, 0.5, 0.0));
-        assert!(matches!(
-            ScaleBySm3::new().with_beta2(1.5),
-            Err(OptimizerError::InvalidConfiguration { message })
-                if message == "`beta2` must be in `[0, 1]` but got `1.5`",
-        ));
-    }
-
-    #[test]
-    fn test_scale_by_sm3_initialize() {
-        let parameters = vec![Array::matrix(2, 3, vec![1.0f32; 6]).unwrap()];
-        let state = ScaleBySm3::new().initialize(&parameters).unwrap();
-        assert_eq!(state.accumulators(), &vec![Array::vector(vec![0.0f32; 5]).unwrap()]);
+    fn test_scale_by_factored_rms_update_with_step_offset() {
+        // A two-step delay keeps the decay zero through step three. At step four the decay is one half.
+        let factored = ScaleByFactoredRms::new().with_decay_rate(1.0).unwrap().with_step_offset(2);
         assert_eq!(
-            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
-            vec!["$.accumulators[0]", "$.momenta[0]"],
+            vector_updates(&factored, &[0.0], &[&[3.0], &[1.0], &[2.0], &[1.0]]),
+            vec![vec![1.0], vec![1.0], vec![1.0], vec![2.5f32.sqrt().recip()]],
         );
-        assert!(matches!(
-            Optimizer::<Array>::initialize(&ScaleBySm3::new(), &vec![Array::scalar(1.0f32).unwrap()]),
-            Err(OptimizerError::StructureMismatch { message })
-                if message == "`ScaleBySm3` does not support rank-0 leaves",
-        ));
     }
 
     #[test]
-    fn test_scale_by_sm3_update() {
-        // With `β₁ = 0.5`, `β₂ = 1`, and `ε = 0`, the gradient `[2, 0]` of a vector gives `v = [4, 0]` and
-        // `u = [1, 0]`, so the momentum is `[0.5, 0]`. The gradient `[1, 3]` gives `v = [5, 9]` and
-        // `u = [1 / √5, 3 / √9]`.
-        let sm3 = ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap();
-        let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
-        assert_eq!(
-            vector_updates(&sm3, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]),
-            vec![vec![0.5, 0.0], vec![0.5 * second[0] + 0.5 * 0.5, 0.5 * second[1] + 0.5 * 0.0],],
-        );
-
-        // For a matrix, the new accumulators are the maxima of `v = g²` over the rows and over the columns.
-        let gradients = vec![Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap()];
-        let state = sm3.initialize(&gradients).unwrap();
-        let (_, state) = sm3.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
-        assert_eq!(state.accumulators(), &vec![Array::vector(vec![4.0f32, 16.0, 9.0, 16.0]).unwrap()]);
-    }
-
-    #[test]
-    fn test_scale_by_factored_rms_optax_parity() {
+    fn test_scale_by_factored_rms_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_factored_rms(factored=True, decay_rate=0.8, step_offset=0,
         // min_dim_size_to_factor=2, epsilon=1e-3)`.
         const SCALE_BY_FACTORED_RMS: [[f32; 9]; 4] = [
@@ -741,7 +735,56 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_sm3_optax_parity() {
+    fn test_scale_by_sm3_new() {
+        let sm3 = ScaleBySm3::new();
+        assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.9, 1.0, 1e-8));
+        assert_eq!(ScaleBySm3::default(), sm3);
+        let sm3 = sm3.with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
+        assert_eq!((sm3.beta1(), sm3.beta2(), sm3.epsilon()), (0.5, 0.5, 0.0));
+        assert!(matches!(
+            ScaleBySm3::new().with_beta2(1.5),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`beta2` must be in `[0, 1]` but got `1.5`",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_sm3_initialize() {
+        let parameters = vec![Array::matrix(2, 3, vec![1.0f64; 6]).unwrap()];
+        let state = ScaleBySm3::new().initialize(&parameters).unwrap();
+        assert_eq!(state.accumulators(), &vec![Array::vector(vec![0.0f64; 5]).unwrap()]);
+        assert_eq!(
+            state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
+            vec!["$.accumulators[0]", "$.momenta[0]"],
+        );
+        assert!(matches!(
+            Optimizer::<Array>::initialize(&ScaleBySm3::new(), &vec![Array::scalar(1.0f32).unwrap()]),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "`ScaleBySm3` does not support rank-0 leaves",
+        ));
+    }
+
+    #[test]
+    fn test_scale_by_sm3_update() {
+        // With `β₁ = 0.5`, `β₂ = 1`, and `ε = 0`, the gradient `[2, 0]` of a vector gives `v = [4, 0]` and
+        // `u = [1, 0]`, so the momentum is `[0.5, 0]`. The gradient `[1, 3]` gives `v = [5, 9]` and
+        // `u = [1 / √5, 3 / √9]`.
+        let sm3 = ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap();
+        let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
+        assert_eq!(
+            vector_updates(&sm3, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]),
+            vec![vec![0.5, 0.0], vec![0.5 * second[0] + 0.5 * 0.5, 0.5 * second[1] + 0.5 * 0.0],],
+        );
+
+        // For a matrix, the new accumulators are the maxima of `v = g²` over the rows and over the columns.
+        let gradients = vec![Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap()];
+        let state = sm3.initialize(&gradients).unwrap();
+        let (_, state) = sm3.update(gradients.clone(), state, &gradients, &UpdateArguments::new()).unwrap();
+        assert_eq!(state.accumulators(), &vec![Array::vector(vec![4.0f32, 16.0, 9.0, 16.0]).unwrap()]);
+    }
+
+    #[test]
+    fn test_scale_by_sm3_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_sm3(b1=0.8, b2=0.95, eps=1e-3)`.
         const SCALE_BY_SM3: [[f32; 9]; 4] = [
             [

@@ -76,7 +76,7 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// the zoom line search with at most `20` steps and [`InitialGuessStrategy::One`]. [`Self::with_learning_rate`] sets
 /// the learning rate schedule, [`Self::with_memory_size`] sets `M`, [`Self::with_scale_initial_preconditioner`] with
 /// `false` uses `γₜ = 1`, and [`Self::with_linesearch`] replaces the line search (e.g., with
-/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch)) or removes it.
+/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch)). [`Self::without_linesearch`] removes it.
 ///
 /// The optimizer chains [`ScaleByLbfgs`], [`ScaleBySchedule::learning_rate`], and the optional line search. The
 /// schedule keeps a step count in the state even at the default constant learning rate of `1`, which simply negates the
@@ -155,6 +155,13 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
         Lbfgs { lbfgs: self.lbfgs, learning_rate: self.learning_rate, linesearch }
     }
 
+    /// Returns this optimizer without a line search. Its schedule alone determines the learning rate.
+    #[inline]
+    pub fn without_linesearch(mut self) -> Self {
+        self.linesearch = None;
+        self
+    }
+
     /// Returns the [`ScaleByLbfgs`] transformation of this optimizer.
     #[inline]
     pub fn lbfgs(&self) -> &ScaleByLbfgs {
@@ -196,16 +203,21 @@ impl<P: OptimizerValue, Sc: Schedule, L: Optimizer<P>> Optimizer<P> for Lbfgs<Sc
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        let LbfgsState { lbfgs, learning_rate, linesearch } = state;
+        let LbfgsState { lbfgs, learning_rate, mut linesearch } = state;
+        if linesearch.len() != usize::from(self.linesearch.is_some()) {
+            return Err(OptimizerError::StructureMismatch {
+                message: "the line search state of `Lbfgs` does not match its configuration".to_string(),
+            });
+        }
+
         let (updates, lbfgs) = self.lbfgs.update(gradients, lbfgs, parameters, arguments)?;
         let (mut updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
-        let mut linesearch_states = Vec::with_capacity(linesearch.len());
-        if let (Some(search), Some(linesearch)) = (&self.linesearch, linesearch.into_iter().next()) {
-            let (searched, linesearch) = search.update(updates, linesearch, parameters, arguments)?;
+        if let Some(search) = &self.linesearch {
+            let (searched, state) = search.update(updates, linesearch.pop().unwrap(), parameters, arguments)?;
             updates = searched;
-            linesearch_states.push(linesearch);
+            linesearch.push(state);
         }
-        Ok((updates, LbfgsState { lbfgs, learning_rate, linesearch: linesearch_states }))
+        Ok((updates, LbfgsState { lbfgs, learning_rate, linesearch }))
     }
 }
 
@@ -241,7 +253,7 @@ mod tests {
                 .with_value(&value)
                 .with_gradients(&gradients)
                 .with_objective(&value_objective)
-                .with_objective_with_gradients(&objective);
+                .with_value_and_gradient_function(&objective);
             let (updates, next_state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
             parameters = apply_updates(parameters, updates).unwrap();
             state = next_state;
@@ -254,7 +266,8 @@ mod tests {
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let state = Lbfgs::new().initialize(&parameters).unwrap();
         assert!(state.linesearch().is_some());
-        let state = Lbfgs::new().with_linesearch(None::<ScaleByZoomLinesearch>).initialize(&parameters).unwrap();
+
+        let state = Lbfgs::new().without_linesearch().initialize(&parameters).unwrap();
         assert!(state.linesearch().is_none());
     }
 
@@ -282,11 +295,17 @@ mod tests {
         assert_eq!(optimizer.lbfgs().memory_size(), 3);
         assert!(!optimizer.lbfgs().scale_initial_preconditioner());
         assert_eq!(optimizer.linesearch(), Some(&ScaleByBacktrackingLinesearch::new(10)));
+
         assert!(matches!(
             Lbfgs::new().with_memory_size(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`memory_size` must be positive but got `0`",
         ));
+    }
+
+    #[test]
+    fn test_lbfgs_without_linesearch() {
+        assert_eq!(Lbfgs::new().without_linesearch().linesearch(), None);
     }
 
     #[test]
@@ -301,7 +320,7 @@ mod tests {
     #[test]
     fn test_lbfgs_update() {
         // Without a line search, the first update is `-(1, 2) / √5` (refer to `ScaleByLbfgs`).
-        let (parameters, _) = minimize(&Lbfgs::new().with_linesearch(None::<ScaleByZoomLinesearch>), 1);
+        let (parameters, _) = minimize(&Lbfgs::new().without_linesearch(), 1);
         assert!((parameters[0] - (1.0 - 1.0 / 5f32.sqrt())).abs() < 1e-6);
         assert!((parameters[1] - (1.0 - 2.0 / 5f32.sqrt())).abs() < 1e-6);
 
@@ -318,7 +337,29 @@ mod tests {
     }
 
     #[test]
-    fn test_lbfgs_optax_parity() {
+    fn test_lbfgs_update_mismatched_linesearch_state() {
+        let parameters = Array::scalar(1f32).unwrap();
+        let with_search = Lbfgs::new();
+        let without_search = Lbfgs::new().without_linesearch();
+        let arguments = UpdateArguments::new();
+
+        let state = without_search.initialize(&parameters).unwrap();
+        assert!(matches!(
+            with_search.update(parameters.clone(), state, &parameters, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "the line search state of `Lbfgs` does not match its configuration",
+        ));
+
+        let state = with_search.initialize(&parameters).unwrap();
+        assert!(matches!(
+            without_search.update(parameters.clone(), state, &parameters, &arguments),
+            Err(OptimizerError::StructureMismatch { message })
+                if message == "the line search state of `Lbfgs` does not match its configuration",
+        ));
+    }
+
+    #[test]
+    fn test_lbfgs_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.lbfgs()`, on the parity quadratic.
         const LBFGS: [[f32; 9]; 4] = [
             [0.061134644, 0.48907715, -0.36680788, -0.0, 0.18340394, 0.13755295, 0.73361576, -0.1528366, 0.09170197],
@@ -365,7 +406,7 @@ mod tests {
             [0.036414057, 0.14189716, -0.07148985, -0.0, 0.109242104, 0.05426351, 0.2128458, -0.035216924, 0.017872429],
         ];
         assert_parity(&parity_quadratic_updates(&Lbfgs::new(), 4), &LBFGS);
-        let optimizer = Lbfgs::new().with_learning_rate(0.1).with_linesearch(None::<ScaleByZoomLinesearch>);
+        let optimizer = Lbfgs::new().with_learning_rate(0.1).without_linesearch();
         assert_parity(&parity_quadratic_updates(&optimizer, 5), &LBFGS_WITHOUT_LINESEARCH);
     }
 }

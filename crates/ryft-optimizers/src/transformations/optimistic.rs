@@ -5,7 +5,7 @@ use ryft_core::{ComparisonDirection, Mul, Parameter, Parameterized, Sub};
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, filled_statistics, initial_count,
-    statistic_data_type, validate_finite, validate_structure,
+    statistic_data_type, validate_finite, validate_parameters, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -116,21 +116,22 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.scale_by_optimistic_gradient`, in which `α + β` is computed on the
-        // host.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("previous_gradients", &paths, &state.previous_gradients)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut previous_gradients = Vec::with_capacity(paths.len());
+
         for (gradient, previous_gradient) in gradients.into_parameters().zip(state.previous_gradients.into_parameters())
         {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let previous_gradient_type = previous_gradient.r#type().data_type();
             let gradient = convert_to(&gradient, statistic_type)?;
+
+            // Using the current gradient as its own predecessor cancels the extrapolation on the first step.
             let previous_gradient =
                 state.initial_step.select(&gradient, &convert_to(&previous_gradient, statistic_type)?)?;
             let update = Sub::sub(
@@ -140,6 +141,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByOptimisticGradient {
             updates.push(convert_to(&update, data_type)?);
             previous_gradients.push(convert_to(&gradient, previous_gradient_type)?);
         }
+
         let state = ScaleByOptimisticGradientState {
             initial_step: state.initial_step.compare(&state.initial_step, ComparisonDirection::NotEqual)?,
             previous_gradients: S::from_parameters(structure.clone(), previous_gradients)?,
@@ -163,8 +165,10 @@ mod tests {
         let optimistic = ScaleByOptimisticGradient::new();
         assert_eq!((optimistic.alpha(), optimistic.beta()), (1.0, 1.0));
         assert_eq!(ScaleByOptimisticGradient::default(), optimistic);
+
         let optimistic = optimistic.with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         assert_eq!((optimistic.alpha(), optimistic.beta()), (0.5, 2.0));
+
         assert!(matches!(
             ScaleByOptimisticGradient::new().with_beta(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`beta` must be finite but got `NaN`",
@@ -191,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_by_optimistic_gradient_optax_parity() {
+    fn test_scale_by_optimistic_gradient_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.scale_by_optimistic_gradient()`.
         const OPTIMISTIC: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
@@ -199,6 +203,7 @@ mod tests {
             [0.65000004, -0.45, -0.5, -0.5, -0.20000002, 1.3, 0.4, 1.0, -0.55],
             [0.099999994, 0.4, -0.5, 0.35000002, -0.65000004, -0.35, -1.15, 0.0, 0.70000005],
         ];
+
         // Optax 9ecde04b: `optax.scale_by_optimistic_gradient(alpha=0.5, beta=0.8)`.
         const OPTIMISTIC_CONFIGURED: [[f32; 9]; 4] = [
             [0.04999999, -0.09999998, 0.15, 0.19999996, -0.04999999, 0.09999998, -0.15, 0.24999997, -0.3],
@@ -206,6 +211,7 @@ mod tests {
             [0.43, -0.32999998, -0.34, -0.35500002, -0.17500001, 0.905, 0.24499997, 0.68, -0.41],
             [0.01999998, 0.275, -0.29499996, 0.25, -0.43, -0.295, -0.78499997, -0.060000032, 0.47000003],
         ];
+
         assert_parity(&parity_updates(&ScaleByOptimisticGradient::new()), &OPTIMISTIC);
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(0.8).unwrap();
         assert_parity(&parity_updates(&optimistic), &OPTIMISTIC_CONFIGURED);

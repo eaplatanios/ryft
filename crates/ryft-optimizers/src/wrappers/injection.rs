@@ -10,7 +10,7 @@ use ryft_core::{Mul, Neg, Parameter, Parameterized};
 use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, Schedule, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite,
+    statistic_data_type, validate_finite, validate_scalar,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -35,7 +35,7 @@ parameterized_state! {
 impl<P: Parameter, S> InjectLearningRateState<P, S> {
     /// Returns this state with `learning_rate` as its learning rate, which [`InjectLearningRate`] applies at the next
     /// update unless its learning rate follows a schedule. `learning_rate` must be a rank-0 floating-point array (e.g.,
-    /// `Array::scalar(0.01f32)`).
+    /// `Array::scalar(0.01f32)`). The optimizer validates its rank and data type when it uses it.
     #[inline]
     pub fn with_learning_rate(mut self, learning_rate: P) -> Self {
         self.learning_rate = learning_rate;
@@ -127,11 +127,9 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
         let count = initial_count("InjectLearningRate", parameters)?;
-        Ok(InjectLearningRateState {
-            learning_rate: self.learning_rate.value(&count)?,
-            count,
-            inner_state: self.inner.initialize(parameters)?,
-        })
+        let learning_rate = self.learning_rate.value(&count)?;
+        validate_scalar("learning_rate", &learning_rate)?;
+        Ok(InjectLearningRateState { learning_rate, count, inner_state: self.inner.initialize(parameters)? })
     }
 
     fn update<S: Parameterized<P>>(
@@ -141,9 +139,10 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows `optax.inject_hyperparams`, which computes the hyperparameters before the inner update.
         let InjectLearningRateState { count, learning_rate, inner_state } = state;
         let learning_rate = if self.scheduled { self.learning_rate.value(&count)? } else { learning_rate };
+        validate_scalar("learning_rate", &learning_rate)?;
+
         let (updates, inner_state) = self.inner.update(gradients, inner_state, parameters, arguments)?;
         let factor = Neg::neg(&learning_rate)?;
         let structure = updates.parameter_structure();
@@ -156,6 +155,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for InjectLe
                 Ok(convert_to(&update, data_type)?)
             })
             .collect::<Result<Vec<_>, OptimizerError>>()?;
+
         let state = InjectLearningRateState { count: increment_count(&count)?, learning_rate, inner_state };
         Ok((S::from_parameters(structure, updates)?, state))
     }
@@ -171,14 +171,14 @@ mod tests {
         ArgumentProbe, PARITY_GRADIENTS, PARITY_PARAMETERS, assert_parity, parity_parameters, parity_updates,
         state_paths, vector_updates,
     };
+    use crate::wrappers::tests::argument_probe_update;
     use crate::{LinearSchedule, Scale, ScaleByAdam, Trace};
 
     use super::*;
 
     #[test]
     fn test_inject_learning_rate_state_with_learning_rate() {
-        // The learning rate that a caller stores in the state is applied at the next update: `-0.5 · 2` and then
-        // `-0.25 · 2`.
+        // The next update uses the rate stored in the state, giving `-0.5 · 2` and then `-0.25 · 2`.
         let optimizer = InjectLearningRate::new(Scale::new(1.0).unwrap(), 0.5).unwrap();
         let parameters = vec![Array::scalar(0.0f32).unwrap()];
         let gradients = vec![Array::scalar(2.0f32).unwrap()];
@@ -192,6 +192,29 @@ mod tests {
         assert_eq!(updates, vec![Array::scalar(-0.5f32).unwrap()]);
         assert_eq!(state.learning_rate(), &Array::scalar(0.25f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
+    }
+
+    #[test]
+    fn test_inject_learning_rate_state_with_learning_rate_invalid_type() {
+        let optimizer = InjectLearningRate::new(Scale::new(1.0).unwrap(), 0.5).unwrap();
+        let parameters = Array::scalar(1f32).unwrap();
+        let state = optimizer.initialize(&parameters).unwrap();
+        let arguments = UpdateArguments::new();
+
+        // A vector rate would broadcast a scalar update to a vector.
+        let vector = state.clone().with_learning_rate(Array::vector(vec![0.5f32, 1.0]).unwrap());
+        assert!(matches!(
+            optimizer.update(parameters.clone(), vector, &parameters, &arguments),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 floating-point array but got `f32[2]`",
+        ));
+
+        let integer = state.with_learning_rate(Array::scalar(1i32).unwrap());
+        assert!(matches!(
+            optimizer.update(parameters.clone(), integer, &parameters, &arguments),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "expected `learning_rate` to be a rank-0 floating-point array but got `i32[]`",
+        ));
     }
 
     #[test]
@@ -238,31 +261,19 @@ mod tests {
 
     #[test]
     fn test_inject_learning_rate_update() {
-        // With `μ = 0.5` and `η = 0.1`, the gradients `2` and `1` give the traces `2` and `2`, so both updates are
-        // `-0.2`.
+        // With `μ = 0.5`, gradients `2` and `1` both give a trace of `2`, so `η = 0.1` gives two updates of `-0.2`.
         let optimizer = InjectLearningRate::new(Trace::new(0.5).unwrap(), 0.1).unwrap();
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-0.2], vec![-0.2]]);
     }
 
     #[test]
     fn test_inject_learning_rate_update_arguments() {
-        // The wrapped optimizer receives the arguments: `-(10 + 0.5 + 1)`.
         let optimizer = InjectLearningRate::new(ArgumentProbe, 1.0).unwrap();
-        let parameters = vec![Array::scalar(1.0f32).unwrap()];
-        let value = Array::scalar(0.5f32).unwrap();
-        let argument_gradients = vec![Array::scalar(10.0f32).unwrap()];
-        let objective = |parameters: &Vec<Array>| -> Result<Array, OptimizerError> { Ok(parameters[0].clone()) };
-        let arguments = UpdateArguments::new()
-            .with_value(&value)
-            .with_gradients(&argument_gradients)
-            .with_objective(&objective);
-        let state = optimizer.initialize(&parameters).unwrap();
-        let (updates, _) = optimizer.update(parameters.clone(), state, &parameters, &arguments).unwrap();
-        assert_eq!(updates, vec![Array::scalar(-11.5f32).unwrap()]);
+        assert_eq!(argument_probe_update(&optimizer), Array::scalar(-11.5f32).unwrap());
     }
 
     #[test]
-    fn test_inject_learning_rate_optax_parity() {
+    fn test_inject_learning_rate_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.inject_hyperparams(optax.adam)(learning_rate=0.1)`.
         const INJECTED: [[f32; 9]; 4] = [
             [-0.099999994, 0.099999994, -0.1, -0.1, 0.099999994, -0.099999994, 0.1, -0.1, 0.1],

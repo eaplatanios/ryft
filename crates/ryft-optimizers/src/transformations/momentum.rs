@@ -12,7 +12,7 @@ use crate::macros::parameterized_state;
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, bias_corrected, bias_correction, convert_to,
     filled_statistics, increment_count, initial_count, statistic_data_type, update_moment, validate_decay_rate,
-    validate_finite, validate_floating_point, validate_structure,
+    validate_finite, validate_floating_point, validate_parameters, validate_structure,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -114,25 +114,28 @@ impl<P: OptimizerValue> Optimizer<P> for Trace {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.trace`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("trace", &paths, &state.trace)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut traces = Vec::with_capacity(paths.len());
+
         for (gradient, trace) in gradients.into_parameters().zip(state.trace.into_parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let trace_type = trace.r#type().data_type();
             let gradient = convert_to(&gradient, statistic_type)?;
+
+            // Nesterov momentum uses the updated trace before rounding it to the storage type.
             let decay = gradient.fill_like(self.decay)?;
             let trace = Add::add(&gradient, &Mul::mul(&decay, &convert_to(&trace, statistic_type)?)?)?;
             let update = if self.nesterov { Add::add(&gradient, &Mul::mul(&decay, &trace)?)? } else { trace.clone() };
             updates.push(convert_to(&update, data_type)?);
             traces.push(convert_to(&trace, trace_type)?);
         }
+
         let state = TraceState { trace: S::from_parameters(structure.clone(), traces)?, leaf: PhantomData };
         Ok((S::from_parameters(structure, updates)?, state))
     }
@@ -247,26 +250,32 @@ impl<P: OptimizerValue> Optimizer<P> for Ema {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows the operation order of `optax.ema`.
         let _ = arguments;
-        let paths = gradients.parameter_paths().collect::<Vec<_>>();
-        validate_structure("parameters", &paths, parameters)?;
+        let paths = validate_parameters(&gradients, parameters)?;
         validate_structure("ema", &paths, &state.ema)?;
+
         let count = increment_count(&state.count)?;
-        let correction = bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?;
+        let correction =
+            if self.debias { Some(bias_correction(&convert_to(&count, DataType::F32)?, self.decay)?) } else { None };
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut averages = Vec::with_capacity(paths.len());
+
         for (gradient, average) in gradients.into_parameters().zip(state.ema.into_parameters()) {
             let data_type = gradient.r#type().data_type();
             let statistic_type = statistic_data_type(data_type);
             let average_type = average.r#type().data_type();
             let gradient = convert_to(&gradient, statistic_type)?;
             let average = update_moment(&gradient, &convert_to(&average, statistic_type)?, self.decay)?;
-            let update = if self.debias { bias_corrected(&average, &correction)? } else { average.clone() };
+            let update = match &correction {
+                Some(correction) => bias_corrected(&average, correction)?,
+                None => average.clone(),
+            };
             updates.push(convert_to(&update, data_type)?);
             averages.push(convert_to(&average, average_type)?);
         }
+
         let state = EmaState { count, ema: S::from_parameters(structure.clone(), averages)? };
         Ok((S::from_parameters(structure, updates)?, state))
     }
@@ -288,6 +297,7 @@ mod tests {
         assert_eq!(trace.decay(), 0.9);
         assert!(!trace.nesterov());
         assert_eq!(trace.accumulator_data_type(), None);
+
         assert!(matches!(
             Trace::new(f64::NAN),
             Err(OptimizerError::InvalidConfiguration { message }) if message == "`decay` must be finite but got `NaN`",
@@ -305,6 +315,7 @@ mod tests {
         assert_eq!(trace.accumulator_data_type(), Some(DataType::BF16));
         let parameters = vec![Array::vector(vec![1.0f32]).unwrap()];
         assert_eq!(trace.initialize(&parameters).unwrap().trace()[0].r#type().data_type(), DataType::BF16);
+
         assert!(matches!(
             Trace::new(0.5).unwrap().with_accumulator_data_type(DataType::Boolean),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -327,11 +338,37 @@ mod tests {
     }
 
     #[test]
+    fn test_trace_update_reference_trajectory() {
+        // Optax 9ecde04b: `optax.trace(decay=0.8)`.
+        const TRACE: [[f32; 9]; 4] = [
+            [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
+            [0.030000005, 0.08999999, 0.34, 0.52000004, 0.22, -0.24, -0.14000002, 0.2, -0.13000003],
+            [0.324, -0.028000012, 0.07200001, 0.26600003, 0.226, 0.258, 0.13799998, 0.56, -0.20400003],
+            [0.45920002, 0.1276, -0.29239997, 0.31280002, -0.119200006, 0.2564, -0.3396, 0.648, 0.13679999],
+        ];
+
+        let optimizer = Trace::new(0.8).unwrap();
+        assert_parity(&parity_updates(&optimizer), &TRACE);
+
+        // Optax 9ecde04b: `optax.trace(decay=0.8, nesterov=True)`.
+        const TRACE_NESTEROV: [[f32; 9]; 4] = [
+            [0.18, -0.36, 0.54, 0.72, -0.18, 0.36, -0.54, 0.9, -1.08],
+            [-0.025999997, 0.322, 0.372, 0.61600006, 0.476, -0.592, -0.012000009, -0.03999999, 0.24599996],
+            [0.55920005, -0.122400016, -0.1424, 0.06280002, 0.2308, 0.65639997, 0.3604, 0.84800005, -0.2632],
+            [0.56736004, 0.25208002, -0.58392, 0.35024002, -0.39536002, 0.25512, -0.72168, 0.7184, 0.40944],
+        ];
+
+        let optimizer = Trace::new(0.8).unwrap().with_nesterov(true);
+        assert_parity(&parity_updates(&optimizer), &TRACE_NESTEROV);
+    }
+
+    #[test]
     fn test_ema_new() {
         let ema = Ema::new(0.9).unwrap();
         assert_eq!(ema.decay(), 0.9);
         assert!(ema.debias());
         assert_eq!(ema.accumulator_data_type(), None);
+
         assert!(matches!(
             Ema::new(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -352,7 +389,7 @@ mod tests {
 
     #[test]
     fn test_ema_initialize() {
-        assert_eq!(state_paths(&Ema::new(0.9).unwrap()), vec!["$.count", "$.ema[\"bias\"]", "$.ema[\"weights\"]"],);
+        assert_eq!(state_paths(&Ema::new(0.9).unwrap()), vec!["$.count", "$.ema[\"bias\"]", "$.ema[\"weights\"]"]);
     }
 
     #[test]
@@ -365,30 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn test_trace_optax_parity() {
-        // Optax 9ecde04b: `optax.trace(decay=0.8)`.
-        const TRACE: [[f32; 9]; 4] = [
-            [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
-            [0.030000005, 0.08999999, 0.34, 0.52000004, 0.22, -0.24, -0.14000002, 0.2, -0.13000003],
-            [0.324, -0.028000012, 0.07200001, 0.26600003, 0.226, 0.258, 0.13799998, 0.56, -0.20400003],
-            [0.45920002, 0.1276, -0.29239997, 0.31280002, -0.119200006, 0.2564, -0.3396, 0.648, 0.13679999],
-        ];
-        let optimizer = Trace::new(0.8).unwrap();
-        assert_parity(&parity_updates(&optimizer), &TRACE);
-
-        // Optax 9ecde04b: `optax.trace(decay=0.8, nesterov=True)`.
-        const TRACE_NESTEROV: [[f32; 9]; 4] = [
-            [0.18, -0.36, 0.54, 0.72, -0.18, 0.36, -0.54, 0.9, -1.08],
-            [-0.025999997, 0.322, 0.372, 0.61600006, 0.476, -0.592, -0.012000009, -0.03999999, 0.24599996],
-            [0.55920005, -0.122400016, -0.1424, 0.06280002, 0.2308, 0.65639997, 0.3604, 0.84800005, -0.2632],
-            [0.56736004, 0.25208002, -0.58392, 0.35024002, -0.39536002, 0.25512, -0.72168, 0.7184, 0.40944],
-        ];
-        let optimizer = Trace::new(0.8).unwrap().with_nesterov(true);
-        assert_parity(&parity_updates(&optimizer), &TRACE_NESTEROV);
-    }
-
-    #[test]
-    fn test_ema_optax_parity() {
+    fn test_ema_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.ema(decay=0.8, debias=True)`.
         const EMA: [[f32; 9]; 4] = [
             [
@@ -436,6 +450,7 @@ mod tests {
                 0.046341456,
             ],
         ];
+
         let optimizer = Ema::new(0.8).unwrap().with_debias(true);
         assert_parity(&parity_updates(&optimizer), &EMA);
 
@@ -456,6 +471,7 @@ mod tests {
             [0.0648, -0.0056000017, 0.014400002, 0.0532, 0.0452, 0.05159999, 0.027599998, 0.112, -0.04080001],
             [0.09184001, 0.02552, -0.05848, 0.06256, -0.023839999, 0.051279996, -0.06792, 0.1296, 0.027359996],
         ];
+
         let optimizer = Ema::new(0.8).unwrap().with_debias(false);
         assert_parity(&parity_updates(&optimizer), &EMA_BIASED);
     }

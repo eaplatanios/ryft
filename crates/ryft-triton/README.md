@@ -26,7 +26,8 @@ Enable the `triton` feature of `ryft` to use the compiler and its XLA integratio
 For the CUDA target below, run `cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can
 supply another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support.
 CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires
-no executable path and does not initialize a GPU runtime.
+no executable path and does not initialize a GPU runtime. It captures the linked toolchain versions once. A
+CUDA-enabled archive can run `ptxas --version` during this step. Configuration queries use the captured versions.
 
 This kernel squares 1,003 samples in tiles of 256. The final tile holds 235 samples. The padded load supplies
 zeros for the missing elements and the masked store writes only the valid results.
@@ -77,6 +78,9 @@ has no Triton or AMD operation family, and the macro-authored portable definitio
 
 ## Supported Contract
 
+The compiler accepts CUDA compute capabilities `8.0`, `10.0` and `12.1` and ROCm processors `gfx90a` and `gfx942`.
+The HIP launcher can also load prebuilt `gfx908` images. The current compiler cannot target that processor.
+
 The table records earlier compiler and hardware qualification. The [GPU adapter checks][results] distinguish
 verification of the generated IR from native compilation and numerical execution for the portable kernel suite.
 ROCm compilation depends on [which targets the archive supports](#verification-and-examples).
@@ -98,7 +102,8 @@ exact ABI contract. A full native build with CUDA configuration disabled has not
 The portable subset uses static, unsharded, dense row-major `F16`, `BF16`, `F32`, `I32` and `U32` device parameters.
 Each logical parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit
 one through 64 physical parameters. Intermediate values can also use `I64` and `Boolean` elements. The compiler supports
-static parallel and sequential grid axes, conditions and bounded loops, including [runtime predicates][loop].
+static parallel and sequential grid axes, conditions and bounded loops with scalar [runtime predicates][loop].
+Loops with a separate termination decision for each batch element are unsupported.
 
 ### Array Operations
 
@@ -106,9 +111,12 @@ The compiler supports arithmetic, comparisons, selection, broadcasting, transpos
 A reshape can also insert or remove singleton axes when other axes need padding. Admission checks each
 operation's element types and precision before generating code.
 
-- `F32` operations include division, exponential, reciprocal square root and maximum. The exponential uses default
-  `F32` accuracy. A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask
-  physical padding before combining values, even when an exponential has turned padded zeros into ones.
+- Division, exponential and reciprocal square root use the target's default `F32` accuracy. Division does not
+  guarantee correctly rounded results. Floating-point maximum propagates NaNs and orders negative zero below
+  positive zero. The target may canonicalize NaN payloads.
+- A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask physical
+  padding before combining values, even when an exponential has turned padded zeros into ones. A sum over one
+  or more axes includes positive zero in its accumulator, including when the tile needs no padding.
 - `argmax` on a non-empty `F32` axis returns the first NaN's `I32` index if there is a NaN. Otherwise it returns the
   lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
 - `F16` tiles support masked loads and stores, comparisons, conversions to and from `F32`, sums and maxima. Reductions
@@ -162,9 +170,10 @@ Native failures retain bounded diagnostics.
 ## Persistence and Deployment
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
-architecture, warp count, pipeline stages and scratch budget. The lowering digest covers the compiler and the
-shared kernel analyses for private scratch, counted loops and block mappings. It contains no executable hash or
-subprocess protocol.
+architecture, warp count, pipeline stages, scratch budget and the construction and output limits. The lowering
+digest covers the compiler and the shared kernel analyses for private scratch, counted loops and block mappings.
+It contains no executable hash or subprocess protocol.
+
 The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages.
 Triton accepts one through eight stages and rejects explicit buffering depth. The comparison also tries
 `Options::with_warp_count(8)` with the default schedule. This option controls the total number of warps.
@@ -172,7 +181,10 @@ Triton ignores `KernelSchedule::with_producer_warps`, which requests dedicated c
 
 The schema stays at 1 until the first release, so records from earlier development builds are rejected by their
 contents and must be regenerated, together with any AOT bundle or tuning record that depends on them.
-Cancellation and output-capture limits do not change emitted-code identity.
+Restore checks all limits. Construction limits are omitted from the tuning key because admission checks them.
+Native output limits can still cause compilation to fail, so they distinguish trials. Compiler clones share the
+cancellation signal, which is excluded from persisted identity.
+
 Concrete artifacts validate entry symbols, exact pointer arguments, target formats and resources before custom call
 construction. XLA includes its runtime and device facts and the custom call adapter's ABI in compatibility checks for
 compiler bindings and AOT bundles.

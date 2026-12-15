@@ -4,7 +4,7 @@ use ryft_core::{Add, ComparisonDirection, Div, Mul, Not, Parameter, Parameterize
 
 use crate::{
     Optimizer, OptimizerError, OptimizerValue, UpdateArguments, convert_to, increment_count, initial_count,
-    statistic_data_type, validate_finite, validate_structure,
+    statistic_data_type, validate_parameters,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -77,9 +77,9 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 ///
 /// ```text
 /// v̄ₖ = mean of the values f of the A updates of accumulation k
-/// bₖ = v̄ₖ                    if v̄ₖ < (1 − δ) · bₖ₋₁ − ε
+/// bₖ = v̄ₖ                    if v̄ₖ < bₖ₋₁ − δ · |bₖ₋₁| − ε
 /// bₖ = bₖ₋₁                  otherwise
-/// pₖ = 0                     if v̄ₖ < (1 − δ) · bₖ₋₁ − ε
+/// pₖ = 0                     if v̄ₖ < bₖ₋₁ − δ · |bₖ₋₁| − ε
 /// pₖ = pₖ₋₁ + 1              otherwise
 /// σₖ = max(ρ · σₖ₋₁, σₘᵢₙ)   if pₖ = P
 /// σₖ = σₖ₋₁                  otherwise
@@ -93,6 +93,9 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 /// the minimum scale. A reduction resets `pₖ` to zero and starts a cooldown of `C` accumulations, during which `pₖ = 0`
 /// and `σₖ = σₖ₋₁` (while `bₖ` is still updated). The scaling is element-wise. The defaults are `ρ = 0.1`, `P = 10`,
 /// `δ = 1e-4`, `ε = 0`, `C = 0`, `A = 1`, and `σₘᵢₙ = 0`.
+///
+/// The first finite average establishes the baseline. A non-finite average never counts as an improvement. The
+/// relative tolerance uses the magnitude of the best average so an unchanged negative objective counts as a plateau.
 ///
 /// The decisions are made with array operations (i.e., both outcomes are computed and selected), so they are staged
 /// inside compiled training steps. This transformation is not a chain, and it is typically placed after an optimizer
@@ -156,9 +159,14 @@ impl ReduceOnPlateau {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `patience` is greater than `i32::MAX`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `patience` is zero or greater than `i32::MAX`.
     pub fn with_patience(mut self, patience: usize) -> Result<Self, OptimizerError> {
         validate_count("patience", patience)?;
+        if patience == 0 {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: "`patience` must be positive but got `0`".to_string(),
+            });
+        }
         self.patience = patience;
         Ok(self)
     }
@@ -231,9 +239,13 @@ impl ReduceOnPlateau {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is outside `[0, 1]` or not finite.
     pub fn with_minimum_scale(mut self, minimum_scale: f64) -> Result<Self, OptimizerError> {
-        validate_finite("minimum_scale", minimum_scale)?;
+        if !(0.0..=1.0).contains(&minimum_scale) {
+            return Err(OptimizerError::InvalidConfiguration {
+                message: format!("`minimum_scale` must be in `[0, 1]` but got `{minimum_scale}`"),
+            });
+        }
         self.minimum_scale = minimum_scale;
         Ok(self)
     }
@@ -312,10 +324,9 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // This follows `optax.contrib.reduce_on_plateau`, except that both branches of its `lax.cond`s are computed and
-        // selected.
         let value = arguments.validate_value("ReduceOnPlateau")?;
-        validate_structure("parameters", &gradients.parameter_paths().collect::<Vec<_>>(), parameters)?;
+        validate_parameters(&gradients, parameters)?;
+
         let data_type = state.average_value.r#type().data_type();
         let count = increment_count(&state.count)?;
         let average_value = Div::div(
@@ -327,13 +338,16 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         )?;
         let complete = count.compare(&count.fill_like(self.accumulation_size as i32)?, ComparisonDirection::Equal)?;
 
-        // Update of the scale at the end of an accumulation (i.e., `_update_scale`).
-        let threshold = Sub::sub(
-            &Mul::mul(&state.best_value.fill_like(1.0 - self.relative_tolerance)?, &state.best_value)?,
-            &state.best_value.fill_like(self.absolute_tolerance)?,
-        )?;
-        let improved = average_value.compare(&threshold, ComparisonDirection::LessThan)?;
+        // Keep the initial infinity out of the relative tolerance calculation, including when the tolerance is zero.
+        let infinity = state.best_value.fill_like(f64::INFINITY)?;
+        let initial = state.best_value.compare(&infinity, ComparisonDirection::Equal)?;
+        let baseline = initial.select(&state.best_value.fill_like(0f64)?, &state.best_value)?;
+        let margin = Mul::mul(&baseline.fill_like(self.relative_tolerance)?, &baseline.abs()?)?;
+        let threshold = Sub::sub(&Sub::sub(&baseline, &margin)?, &baseline.fill_like(self.absolute_tolerance)?)?;
+        let finite = average_value.abs()?.compare(&infinity, ComparisonDirection::LessThan)?;
+        let improved = finite.and(&initial.or(&average_value.compare(&threshold, ComparisonDirection::LessThan)?)?)?;
         let best_value = improved.select(&average_value, &state.best_value)?;
+
         let zero = count.fill_like(0i32)?;
         let plateau_count = improved.select(&zero, &increment_count(&state.plateau_count)?)?;
         let in_cooldown = state.cooldown_count.compare(&zero, ComparisonDirection::GreaterThan)?;
@@ -357,6 +371,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
             count: accumulating.select(&count, &zero)?,
             average_value: accumulating.select(&average_value, &average_value.fill_like(0f64)?)?,
         };
+
         let structure = gradients.parameter_structure();
         let updates = gradients
             .into_parameters()
@@ -396,8 +411,7 @@ mod tests {
 
     use super::*;
 
-    /// Returns the scales and the updates of the gradient `2` that `optimizer` returns for the objective values
-    /// `values` in order.
+    /// Returns the updates for a constant gradient of `2` and the final state after consuming the objective `values`.
     fn scales(optimizer: &ReduceOnPlateau, values: &[f32]) -> (Vec<f32>, ReduceOnPlateauState<Array>) {
         let parameters = vec![Array::scalar(0.0f32).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -411,6 +425,41 @@ mod tests {
             state = next_state;
         }
         (updates, state)
+    }
+
+    /// Returns the updates of `optimizer` for the parity gradients (refer to [`parity_updates`](
+    /// crate::tests::parity_updates)) with the objective values `values`, and the scale, the best value, the plateau
+    /// count, the cooldown count, and the average value of the state after every step, as `f32`s.
+    fn reduce_on_plateau_parity_updates(
+        optimizer: &ReduceOnPlateau,
+        values: [f32; 4],
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let scalar = |value: &Array| -> f32 {
+            match value.r#type().data_type() {
+                DataType::I32 => value.elements::<i32>().unwrap()[0] as f32,
+                _ => value.elements::<f32>().unwrap()[0],
+            }
+        };
+        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
+        let mut state = optimizer.initialize(&parameters).unwrap();
+        let (mut updates, mut states) = (Vec::new(), Vec::new());
+        for (gradients, value) in PARITY_GRADIENTS.iter().zip(values) {
+            let value = Array::scalar(value).unwrap();
+            let arguments = UpdateArguments::new().with_value(&value);
+            let (step_updates, next_state) =
+                optimizer.update(parity_parameters(gradients), state, &parameters, &arguments).unwrap();
+            updates.push(parity_elements(&step_updates));
+            states.push(vec![
+                scalar(next_state.scale()),
+                scalar(next_state.best_value()),
+                scalar(next_state.plateau_count()),
+                scalar(next_state.cooldown_count()),
+                scalar(next_state.average_value()),
+            ]);
+            parameters = apply_updates(parameters, step_updates).unwrap();
+            state = next_state;
+        }
+        (updates, states)
     }
 
     #[test]
@@ -446,10 +495,16 @@ mod tests {
         assert_eq!(optimizer.cooldown(), 1);
         assert_eq!(optimizer.accumulation_size(), 3);
         assert_eq!(optimizer.minimum_scale(), 0.2);
+
         assert!(matches!(
             ReduceOnPlateau::new().with_factor(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`factor` must be in `(0, 1)` but got `1`",
+        ));
+        assert!(matches!(
+            ReduceOnPlateau::new().with_patience(0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`patience` must be positive but got `0`",
         ));
         assert!(matches!(
             ReduceOnPlateau::new().with_tolerances(0.0, 0.0),
@@ -465,6 +520,11 @@ mod tests {
             ReduceOnPlateau::new().with_accumulation_size(0),
             Err(OptimizerError::InvalidConfiguration { message })
                 if message == "`accumulation_size` must be positive but got `0`",
+        ));
+        assert!(matches!(
+            ReduceOnPlateau::new().with_minimum_scale(2.0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`minimum_scale` must be in `[0, 1]` but got `2`",
         ));
     }
 
@@ -503,6 +563,20 @@ mod tests {
     }
 
     #[test]
+    fn test_reduce_on_plateau_update_negative_objective() {
+        let optimizer = ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(1).unwrap();
+        let (updates, state) = scales(&optimizer, &[-1.0, -1.0, -2.0]);
+        assert_eq!(updates, vec![2.0, 1.0, 1.0]);
+        assert_eq!(state.best_value(), &Array::scalar(-2f32).unwrap());
+
+        // The first finite observation sets the baseline even at a relative tolerance of one.
+        let optimizer = optimizer.with_tolerances(1.0, 0.0).unwrap();
+        let (updates, state) = scales(&optimizer, &[f32::NEG_INFINITY, -1.0, -2.0, -2.5]);
+        assert_eq!(updates, vec![1.0, 1.0, 0.5, 0.5]);
+        assert_eq!(state.best_value(), &Array::scalar(-2.5f32).unwrap());
+    }
+
+    #[test]
     fn test_reduce_on_plateau_update_accumulation() {
         // With the accumulation size `2`, the values are compared in pairs: the average `(4 + 2) / 2 = 3` improves on
         // the infinite best value, and the average `(3 + 5) / 2 = 4` does not, so with the patience `1` the scale
@@ -518,6 +592,7 @@ mod tests {
         assert_eq!(updates, vec![2.0, 2.0, 2.0, 1.0]);
         assert_eq!(state.best_value(), &Array::scalar(3.0f32).unwrap());
         assert_eq!(state.count(), &Array::scalar(0i32).unwrap());
+
         let (_, state) = scales(&optimizer, &[4.0]);
         assert_eq!(state.count(), &Array::scalar(1i32).unwrap());
         assert_eq!(state.average_value(), &Array::scalar(4.0f32).unwrap());
@@ -536,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reduce_on_plateau_optax_parity() {
+    fn test_reduce_on_plateau_update_reference_trajectory() {
         // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=1e-4, atol=0.0)` with the
         // values `[1.0, 1.0, 0.5, 0.6]`. Each row holds the scale, the best value, the plateau count, the cooldown
         // count, and the average value of the state after a step.
@@ -594,40 +669,5 @@ mod tests {
         let (updates, states) = reduce_on_plateau_parity_updates(&optimizer, [1.0, 1.0, 1.0, 0.98]);
         assert_parity(&updates, &VARIANT);
         assert_parity(&states, &VARIANT_STATES);
-    }
-
-    /// Returns the updates of `optimizer` for the parity gradients (refer to [`parity_updates`](
-    /// crate::tests::parity_updates)) with the objective values `values`, and the scale, the best value, the plateau
-    /// count, the cooldown count, and the average value of the state after every step, as `f32`s.
-    fn reduce_on_plateau_parity_updates(
-        optimizer: &ReduceOnPlateau,
-        values: [f32; 4],
-    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let scalar = |value: &Array| -> f32 {
-            match value.r#type().data_type() {
-                DataType::I32 => value.elements::<i32>().unwrap()[0] as f32,
-                _ => value.elements::<f32>().unwrap()[0],
-            }
-        };
-        let mut parameters = parity_parameters(&PARITY_PARAMETERS);
-        let mut state = optimizer.initialize(&parameters).unwrap();
-        let (mut updates, mut states) = (Vec::new(), Vec::new());
-        for (gradients, value) in PARITY_GRADIENTS.iter().zip(values) {
-            let value = Array::scalar(value).unwrap();
-            let arguments = UpdateArguments::new().with_value(&value);
-            let (step_updates, next_state) =
-                optimizer.update(parity_parameters(gradients), state, &parameters, &arguments).unwrap();
-            updates.push(parity_elements(&step_updates));
-            states.push(vec![
-                scalar(next_state.scale()),
-                scalar(next_state.best_value()),
-                scalar(next_state.plateau_count()),
-                scalar(next_state.cooldown_count()),
-                scalar(next_state.average_value()),
-            ]);
-            parameters = apply_updates(parameters, step_updates).unwrap();
-            state = next_state;
-        }
-        (updates, states)
     }
 }
