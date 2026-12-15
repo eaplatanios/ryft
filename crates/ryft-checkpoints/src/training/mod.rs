@@ -4,14 +4,14 @@
 //! [`StepNameFormat`], and optionally the [`RootMetadata`] of the whole run. It saves every step atomically with
 //! [`save_checkpointables`] and the [`Context`] that it owns, decides which steps to save with a
 //! [`SaveDecisionPolicy`], and decides which checkpoints to keep with a [`PreservationPolicy`]. It remembers the
-//! [`CheckpointMetadata`] of every checkpoint (i.e., its step, path, timestamps, custom metadata, and metrics), so
-//! that policies, [`Checkpointer::latest`], and [`Checkpointer::checkpoints`] do not touch the file system.
+//! [`CheckpointMetadata`] of every checkpoint (i.e., its step, path, timestamps, custom metadata, and metrics), so that
+//! policies, [`Checkpointer::latest`], and [`Checkpointer::checkpoints`] do not touch the file system.
 //! [`Checkpointer::reload`] scans the root directory again after other processes changed it.
 //!
 //! The root directory is a [`CheckpointPath`], so it may live on any [`FileSystem`](crate::filesystems::FileSystem)
-//! (e.g., an object store), and steps are finalized in the [`Atomicity`](crate::paths::Atomicity) mode that the
-//! context selects or, by default, that the file system supports. On file systems without real directories, an empty
-//! root directory does not exist, and creating it does nothing.
+//! (e.g., an object store), and steps are finalized in the [`Atomicity`](crate::paths::Atomicity) mode that the context
+//! selects or, by default, that the file system supports. On file systems without real directories, an empty root
+//! directory does not exist, and creating it does nothing.
 //!
 //! [`Checkpointer::save_async`] runs one save at a time on a background thread. Its step appears immediately in
 //! [`Checkpointer::checkpoints`] and [`Checkpointer::latest`]. Loading, reading step metadata, deleting, reloading, and
@@ -55,8 +55,8 @@ pub use save_decision_policies::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Name of the subdirectory of a root directory that holds its [`RootMetadata`]. Step names never parse from this
-/// name, so the directory is never mistaken for a step.
+/// Name of the subdirectory of a root directory that holds its [`RootMetadata`]. Step names never parse from this name,
+/// so the directory is never mistaken for a step.
 pub const ROOT_METADATA_DIRECTORY_NAME: &str = "metadata";
 
 /// Name of the file in the [`ROOT_METADATA_DIRECTORY_NAME`] directory that holds the [`RootMetadata`].
@@ -242,8 +242,8 @@ impl RootMetadata {
         &self.custom_metadata
     }
 
-    /// Writes this metadata into the root directory `root`, creating the [`ROOT_METADATA_DIRECTORY_NAME`]
-    /// subdirectory if necessary and replacing an existing file.
+    /// Writes this metadata into the root directory `root`, creating the [`ROOT_METADATA_DIRECTORY_NAME`] subdirectory
+    /// if necessary and replacing an existing file.
     ///
     /// # Errors
     ///
@@ -339,9 +339,8 @@ impl CheckpointerOptions {
     }
 
     /// Returns these options with `preemption_signal` reported to the save decision policy as
-    /// [`DecisionContext::reached_preemption`]. The configured policy stays the sole authority, so a policy that
-    /// should save on preemption must include a [`PreemptionCheckpointingPolicy`] (e.g., through an
-    /// [`AnySavePolicy`]).
+    /// [`DecisionContext::reached_preemption`]. The configured policy stays the sole authority, so a policy that should
+    /// save on preemption must include a [`PreemptionCheckpointingPolicy`] (e.g., through an [`AnySavePolicy`]).
     #[inline]
     pub fn with_preemption_signal(mut self, preemption_signal: PreemptionSignal) -> Self {
         self.preemption_signal = Some(preemption_signal);
@@ -429,8 +428,8 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] for an invalid step name format, [`CheckpointError::Io`] if the
-    /// root directory cannot be created, listed, or cleaned up, the errors of synchronizing cleanup, and the errors
-    /// of [`StepMetadata::read`] for a finalized checkpoint whose step metadata is invalid.
+    /// root directory cannot be created, listed, or cleaned up, the errors of synchronizing cleanup, and the errors of
+    /// [`StepMetadata::read`] for a finalized checkpoint whose step metadata is invalid.
     pub fn new<P: Into<CheckpointPath>>(
         directory: P,
         context: Context<L>,
@@ -571,8 +570,8 @@ impl<L: LeafHandler> Checkpointer<L> {
             return Err(CheckpointError::ExistingCheckpoint { path: path.to_string() });
         }
 
-        // A failure at the final barrier or during pruning can leave a published checkpoint. Reload to determine
-        // which steps survived. Keep the original history if that also fails.
+        // A failure at the final barrier or during pruning can leave a published checkpoint. Reload to determine which
+        // steps survived. Keep the original history if that also fails.
         let previous_count = self.checkpoints.len();
         let primary = self.context.multiprocessing_options().is_primary();
         if let Err(error) = save_checkpointables(&path, checkpointables, options, &self.context).and_then(|()| {
@@ -584,10 +583,10 @@ impl<L: LeafHandler> Checkpointer<L> {
         Ok(true)
     }
 
-    /// Starts saving `state` as the checkpoint of `step` on a background thread and returns whether the save started.
-    /// A single process can skip a step while a previous save is still running. If it decides to save, it waits for
-    /// that save before starting the next one. Processes that synchronize at barriers wait before deciding, so a
-    /// difference in local completion times cannot cause one process to skip a step that the others save.
+    /// Starts saving `state` as the checkpoint of `step` on a background thread and returns whether the save started. A
+    /// single process can skip a step while a previous save is still running. If it decides to save, it waits for that
+    /// save before starting the next one. Processes that synchronize at barriers wait before deciding, so a difference
+    /// in local completion times cannot cause one process to skip a step that the others save.
     ///
     /// [`Self::checkpoints`] and [`Self::latest`] include the new step immediately. After publication, the background
     /// thread deletes older checkpoints according to the preservation policy. Call [`Self::wait`] to observe the result
@@ -608,6 +607,7 @@ impl<L: LeafHandler> Checkpointer<L> {
         } else {
             self.check_for_errors()?;
         }
+
         if !self.accepts(step, options.force()) {
             return Ok(false);
         }
@@ -618,8 +618,8 @@ impl<L: LeafHandler> Checkpointer<L> {
             return Err(CheckpointError::ExistingCheckpoint { path: path.to_string() });
         }
 
-        // The worker owns a snapshot of the previous steps. Only the new entry is provisional in our copy, so a
-        // failed save can roll it back by removing the last entry.
+        // The worker owns a snapshot of the previous steps. Only the new entry is provisional in our copy, so a failed
+        // save can roll it back by removing the last entry.
         let provisional = CheckpointMetadata::new(step, path.clone(), timestamp_nanoseconds())
             .with_custom_metadata(options.custom_metadata().clone())
             .with_metrics(options.metrics().cloned());
@@ -656,6 +656,7 @@ impl<L: LeafHandler> Checkpointer<L> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
+
         match pending
             .thread
             .join()
@@ -672,8 +673,8 @@ impl<L: LeafHandler> Checkpointer<L> {
         }
     }
 
-    /// Returns the error of the asynchronous save in flight if it has finished and failed, without waiting for it,
-    /// and otherwise behaves like [`Self::wait`] for a finished save.
+    /// Returns the error of the asynchronous save in flight if it has finished and failed, without waiting for it, and
+    /// otherwise behaves like [`Self::wait`] for a finished save.
     ///
     /// # Errors
     ///
@@ -770,8 +771,8 @@ impl<L: LeafHandler> Checkpointer<L> {
     }
 
     /// Waits for any pending save and deletes the checkpoint of `step` with [`delete`]. Processes that save together
-    /// wait for deletion to finish before reusing the step. On failure the checkpointer reloads its history because
-    /// the checkpoint may already have lost its publication marker.
+    /// wait for deletion to finish before reusing the step. On failure the checkpointer reloads its history because the
+    /// checkpoint may already have lost its publication marker.
     ///
     /// # Errors
     ///
@@ -780,15 +781,19 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// [`CheckpointError::Recovery`] reports both errors.
     pub fn delete(&mut self, step: u64) -> Result<(), CheckpointError> {
         let path = self.checkpoint_path(Some(step))?;
+
         // Finish reading the previous save's metadata on every process before the primary removes it.
         let multiprocessing = self.context.multiprocessing_options();
         if self.saves_together() {
             multiprocessing.synchronize(&format!("delete_start:{path}"))?;
         }
+
         if let Err(error) = delete(&path, &self.context) {
             return Err(error.with_recovery(self.reload()));
         }
         self.checkpoints.retain(|checkpoint| checkpoint.step() != step);
+
+        // Keep peers from reusing this step until the primary has removed its directory.
         if self.saves_together() {
             multiprocessing.synchronize(&format!("delete_complete:{path}"))?;
         }
@@ -815,6 +820,7 @@ impl<L: LeafHandler> Checkpointer<L> {
                 Err(error) => return Err(error),
             }
         }
+
         self.checkpoints = checkpoints;
         Ok(())
     }
@@ -949,8 +955,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the metadata of a checkpoint of `step` saved `seconds` after the Unix epoch, with a `loss` metric if
-    /// one is provided, which the tests of the policies decide on.
+    /// Returns the metadata of a checkpoint of `step` saved `seconds` after the Unix epoch, with a `loss` metric if one
+    /// is provided, which the tests of the policies decide on.
     pub(super) fn checkpoint(step: u64, seconds: u64, loss: Option<f64>) -> CheckpointMetadata {
         CheckpointMetadata::new(step, CheckpointPath::local(step.to_string()), seconds * 1_000_000_000)
             .with_metrics(loss.map(|loss| BTreeMap::from([("loss".to_string(), loss)])))
@@ -1088,6 +1094,7 @@ mod tests {
             .with_custom_metadata(json!(1))
             .with_cleanup_temporary_directories(true)
             .with_preemption_signal(PreemptionSignal::new());
+
         assert_eq!(options.step_name_format(), &StepNameFormat::new().with_prefix("step"));
         assert!(options.cleanup_temporary_directories());
         assert_eq!(options.custom_metadata(), Some(&json!(1)));
@@ -1158,6 +1165,7 @@ mod tests {
                 Box::new(PreemptionCheckpointingPolicy),
             ]))
             .with_preemption_signal(signal.clone());
+
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), options).unwrap();
         assert!(!checkpointer.reached_preemption());
         assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(false));
@@ -1215,8 +1223,8 @@ mod tests {
 
     #[test]
     fn test_checkpointer_save_failure() {
-        // A save that fails after its checkpoint was finalized keeps the step, which is read back from storage, so
-        // the step is not saved again and preservation accounts for it.
+        // A save that fails after its checkpoint was finalized keeps the step, which is read back from storage, so the
+        // step is not saved again and preservation accounts for it.
         let root = tempfile::tempdir().unwrap();
         let context = failing_context(root.path(), &[("commit_complete", "2"), ("write_complete", "4")]);
         let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
@@ -1298,6 +1306,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("1")).unwrap();
         let barrier = Arc::new(LocalProcessBarrier::new(2));
+
         thread::scope(|scope| {
             for index in 0..2 {
                 let multiprocessing = MultiprocessingOptions::new(index, 2)
@@ -1315,6 +1324,7 @@ mod tests {
                 });
             }
         });
+
         assert_eq!(load(root.path().join("1"), abstract_number(), &test_context()), Ok(number(2)));
     }
 
@@ -1421,8 +1431,8 @@ mod tests {
 
     #[test]
     fn test_checkpointer_save_async_with_default_options() {
-        // The default policy declines while a save is running, and saves again once it has finished, without the
-        // caller having to wait for it explicitly.
+        // The default policy declines while a save is running, and saves again once it has finished, without the caller
+        // having to wait for it explicitly.
         let root = tempfile::tempdir().unwrap();
         let timeout = Some(Duration::from_secs(10));
         let delayed = Arc::new(DelayedBarrier {
@@ -1462,6 +1472,7 @@ mod tests {
             key: format!("commit_complete:{}", root.path().join("1").display()),
             release: LocalProcessBarrier::new(2),
         });
+
         let [mut first, mut second] = [0, 1].map(|index| {
             let multiprocessing = MultiprocessingOptions::new(index, 2)
                 .unwrap()
@@ -1472,6 +1483,7 @@ mod tests {
             Checkpointer::new(root.path(), context, options).unwrap()
         });
 
+        // Delay the second process after the commit barrier so only the first has finished its local save.
         assert_eq!(first.save_async(1, number(1), SaveOptions::new()), Ok(true));
         assert_eq!(second.save_async(1, number(1), SaveOptions::new()), Ok(true));
         first.wait().unwrap();
@@ -1516,6 +1528,7 @@ mod tests {
                 message: format!("`{}` holds no checkpoint", root.path().display()),
             }),
         );
+
         checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
         checkpointer.save(2, &number(2), &SaveOptions::new()).unwrap();
         assert_eq!(checkpointer.load(None, abstract_number()), Ok(number(2)));
@@ -1617,9 +1630,11 @@ mod tests {
         let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
         checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
         checkpointer.save(2, &number(2), &SaveOptions::new()).unwrap();
+
         assert_eq!(checkpointer.delete(1), Ok(()));
         assert_eq!(steps(&checkpointer), vec![2]);
         assert!(!root.path().join("1").exists());
+
         assert_eq!(
             checkpointer.delete(1),
             Err(CheckpointError::MissingCheckpoint {

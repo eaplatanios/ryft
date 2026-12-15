@@ -24,8 +24,8 @@
 //! A [`training::Checkpointer`](crate::training::Checkpointer) evaluates its save policy independently in each process.
 //! When processes save together, each waits for the previous asynchronous save before deciding whether to start the
 //! next one. The default policy then agrees across processes. The primary process does not broadcast its decision.
-//! Custom policies must also agree (e.g., [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) uses only
-//! the step). A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes.
+//! Custom policies must also agree (e.g., [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) uses only the
+//! step). A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes.
 //! Skipping a step on only some processes leaves the others waiting at a barrier.
 //!
 //! Set a timeout for production barriers. If one process fails before reaching a barrier, the others wait until the
@@ -44,8 +44,8 @@ use crate::CheckpointError;
 /// Barrier across the processes that save one checkpoint together. Implementations typically wrap the barrier of a
 /// distributed runtime (e.g., the key value store of a coordination service).
 pub trait ProcessBarrier: Debug + Send + Sync {
-    /// Returns once every participating process has called this function with the same `key`, or fails when
-    /// `timeout` passes first.
+    /// Returns once every participating process has called this function with the same `key`, or fails when `timeout`
+    /// passes first.
     ///
     /// # Errors
     ///
@@ -103,6 +103,7 @@ impl ProcessBarrier for LocalProcessBarrier {
             return Ok(());
         }
 
+        // A later round may have started by the time a waiter reacquires the lock.
         loop {
             let round = rounds.get_mut(key).unwrap();
             if round.generation != generation {
@@ -165,9 +166,9 @@ impl MultiprocessingOptions {
         Ok(Self { process_index, process_count, primary_process: Some(0), barrier: None, barrier_timeout: None })
     }
 
-    /// Returns these options with `primary_process` as the primary process, or with every process acting as the
-    /// primary process when it is [`None`]. Without a primary process every process creates, finalizes, and deletes
-    /// checkpoint directories, so every process must then save to a directory of its own (e.g., on its local disk).
+    /// Returns these options with `primary_process` as the primary process, or with every process acting as the primary
+    /// process when it is [`None`]. Without a primary process every process creates, finalizes, and deletes checkpoint
+    /// directories, so every process must then save to a directory of its own (e.g., on its local disk).
     ///
     /// # Errors
     ///

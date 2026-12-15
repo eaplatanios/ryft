@@ -5,13 +5,13 @@
 //! checkpointable directory and each array has its own subdirectory. Every directory representing a group or array
 //! contains a `zarr.json` metadata document.
 //!
-//!   - The group document records the names of the arrays in the order in which they were written under the
-//!     attribute `ryft.arrays`, which is the order in which [`ZarrCheckpoint`] lists them.
+//!   - The group document records the names of the arrays in the order in which they were written under the attribute
+//!     `ryft.arrays`, which is the order in which [`ZarrCheckpoint`] lists them.
 //!   - Every array document has the `regular` chunk grid, the `default` chunk key encoding with the `/` separator, the
-//!     fill value that the specification prescribes for zero of its data type, and the `bytes` codec with
-//!     little-endian byte order as its only codec, so chunks are not compressed. A compressing codec (e.g., `zstd`)
-//!     would be a further entry in the same codec pipeline. The original array name is recorded under the attribute
-//!     `ryft.name`, and `dimension_names` are omitted.
+//!     fill value that the specification prescribes for zero of its data type, and the `bytes` codec with little-endian
+//!     byte order as its only codec, so chunks are not compressed. A compressing codec (e.g., `zstd`) would be a
+//!     further entry in the same codec pipeline. The original array name is recorded under the attribute `ryft.name`,
+//!     and `dimension_names` are omitted.
 //!
 //! # Data Types
 //!
@@ -19,10 +19,10 @@
 //! `float32`, `float64`, `complex64`, and `complex128`), and `bf16` maps to the registered extension data type
 //! `bfloat16`. Data types without a Zarr name that have a data type tag in this crate (e.g., `f8e4m3fn`) are stored as
 //! the raw bits data type `r<bits>`, sized by the host storage width of one element (i.e., the bit width rounded up to
-//! whole bytes, which is how host arrays store elements), and the tag is recorded under the attribute
-//! `ryft.data_type`, so that reading restores the exact data type. The fill value of a raw bits data type is written
-//! as one zero per byte. The specification states that its length equals `<N>`, which reads as the number of bits,
-//! but every integer of the array describes one byte, so this format writes one integer per byte.
+//! whole bytes, which is how host arrays store elements), and the tag is recorded under the attribute `ryft.data_type`,
+//! so that reading restores the exact data type. The fill value of a raw bits data type is written as one zero per
+//! byte. The specification states that its length equals `<N>`, which reads as the number of bits, but every integer of
+//! the array describes one byte, so this format writes one integer per byte.
 //!
 //! # Chunks
 //!
@@ -60,8 +60,8 @@
 //! # Byte Ranges
 //!
 //! The [`ArrayDescriptor`]s of a [`ZarrCheckpoint`] carry virtual byte ranges, because the arrays do not share one
-//! file. The range of every array starts where the range of the previous array ends, in the listed order, so the
-//! ranges describe the sizes of the arrays and a consistent layout of the whole checkpointable.
+//! file. The range of every array starts where the range of the previous array ends, in the listed order, so the ranges
+//! describe the sizes of the arrays and a consistent layout of the whole checkpointable.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -87,8 +87,8 @@ pub const ZARR_METADATA_FILE_NAME: &str = "zarr.json";
 /// thread that produces the arrays, which bounds the bytes that wait to be written.
 pub const CONCURRENT_WRITE_BYTE_LIMIT: usize = 8 << 20;
 
-/// Default limit on threads writing [`ZarrFormat`] files concurrently. Writer threads mostly wait for storage, so
-/// the number is not tied to the number of processor cores.
+/// Default limit on threads writing [`ZarrFormat`] files concurrently. Writer threads mostly wait for storage, so the
+/// number is not tied to the number of processor cores.
 pub const DEFAULT_WRITE_CONCURRENCY: usize = 32;
 
 /// [`ArrayFormat`] that stores the arrays of a checkpointable as a Zarr v3 group. Refer to the
@@ -118,8 +118,8 @@ impl ZarrFormat {
         self
     }
 
-    /// Returns this format with files written on up to `write_concurrency` threads at the same time. With a
-    /// concurrency of one (or zero, which behaves like one), every file is written by the calling thread.
+    /// Returns this format with files written on up to `write_concurrency` threads at the same time. With a concurrency
+    /// of one (or zero, which behaves like one), every file is written by the calling thread.
     #[inline]
     pub fn with_write_concurrency(mut self, write_concurrency: usize) -> Self {
         self.write_concurrency = write_concurrency.max(1);
@@ -212,12 +212,13 @@ impl ArrayFormat for ZarrFormat {
             return write_arrays(directory, specifications, &layouts, produce, &mut |path, bytes| path.write(&bytes));
         }
 
-        // The channel has no buffer, so the files that wait to be written are the ones that the writer threads hold
-        // and the one that is being handed over. Writer threads keep receiving after a failure, so that handing a
-        // file over never blocks forever, and the first failure is returned once the calling thread notices it.
+        // The channel has no buffer, so the files that wait to be written are the ones that the writer threads hold and
+        // the one that is being handed over. Writer threads keep receiving after a failure, so that handing a file over
+        // never blocks forever, and the first failure is returned once the calling thread notices it.
         let (sender, receiver) = sync_channel::<(CheckpointPath, Vec<u8>)>(0);
         let receiver = Arc::new(Mutex::new(receiver));
         let failure = OnceLock::new();
+
         let written = thread::scope(|scope| {
             let failure = &failure;
             for _ in 0..worker_count {
@@ -248,6 +249,7 @@ impl ArrayFormat for ZarrFormat {
                 if let Some(error) = failure.get() {
                     return Err(error.clone());
                 }
+
                 if bytes.len() > CONCURRENT_WRITE_BYTE_LIMIT {
                     return path.write(&bytes);
                 }
@@ -256,9 +258,12 @@ impl ArrayFormat for ZarrFormat {
                     message: "the threads that write Zarr files have stopped".to_string(),
                 })
             });
+
+            // Close the channel before the scope joins the workers waiting for the next file.
             drop(sender);
             written
         });
+
         written?;
         failure.into_inner().map_or(Ok(()), Err)
     }
@@ -287,10 +292,10 @@ pub struct ZarrCheckpoint {
 }
 
 impl ZarrCheckpoint {
-    /// Opens the Zarr v3 group rooted at `directory` and validates the metadata of all of its arrays. Arrays are
-    /// listed in the order that the group attribute `ryft.arrays` records, or, when the group has no such attribute
-    /// (e.g., because another tool wrote it), in the order of their node names. In the latter case an array's
-    /// `ryft.name` attribute supplies the logical name when present. Otherwise the node name is used verbatim.
+    /// Opens the Zarr v3 group rooted at `directory` and validates the metadata of all of its arrays. Arrays are listed
+    /// in the order that the group attribute `ryft.arrays` records, or, when the group has no such attribute (e.g.,
+    /// because another tool wrote it), in the order of their node names. In the latter case an array's `ryft.name`
+    /// attribute supplies the logical name when present. Otherwise the node name is used verbatim.
     ///
     /// # Errors
     ///
@@ -342,6 +347,7 @@ impl ZarrCheckpoint {
             if name.is_none() && !node.is_directory()? {
                 continue;
             }
+
             let (descriptor, storage) = ZarrArrayStorage::open(node, name, offset)?;
             if indices.insert(descriptor.name().to_string(), arrays.len()).is_some() {
                 return Err(invalid(format!("array name `{}` appears more than once", descriptor.name())));
@@ -522,6 +528,7 @@ impl ZarrArrayStorage {
             .or_else(|| document.pointer("/attributes/ryft/name").and_then(Value::as_str))
             .or_else(|| node.file_name())
             .ok_or_else(|| invalid("missing array name".to_string()))?;
+
         let extents = |value: Option<&Value>, field: &str| {
             value
                 .and_then(Value::as_array)
@@ -529,6 +536,7 @@ impl ZarrArrayStorage {
                 .ok_or_else(|| invalid(format!("field `{field}` must be an array of non-negative integers")))
         };
         let shape: Vec<usize> = extents(document.get("shape"), "shape")?;
+
         let data_type_name = document
             .get("data_type")
             .and_then(Value::as_str)
@@ -588,6 +596,7 @@ impl ZarrArrayStorage {
         if codecs.len() != 1 {
             return Err(invalid("exactly one `bytes` codec is supported".to_string()));
         }
+
         if document
             .get("storage_transformers")
             .and_then(Value::as_array)
@@ -618,6 +627,7 @@ impl ZarrArrayStorage {
             }
             self.node.join(key)
         };
+
         let first = byte_range.start / self.chunk_byte_count;
         let last = (byte_range.end - 1) / self.chunk_byte_count;
         let mut start = byte_range.start % self.chunk_byte_count;
@@ -625,8 +635,8 @@ impl ZarrArrayStorage {
             return chunk_path(first).read_range(start..byte_range.end - first * self.chunk_byte_count);
         }
 
-        // Fill the result directly, clipping each chunk to the remaining output. The padded last chunk can extend
-        // past the largest representable file offset, so all offsets within a chunk are relative to its start.
+        // Fill the result directly, clipping each chunk to the remaining output. The padded last chunk can extend past
+        // the largest representable file offset, so all offsets within a chunk are relative to its start.
         let byte_count = (byte_range.end - byte_range.start) as usize;
         let mut bytes = read_buffer(&self.node, byte_count)?;
         let mut remaining = bytes.as_mut_slice();
@@ -643,8 +653,8 @@ impl ZarrArrayStorage {
 }
 
 /// Writes the metadata documents and the chunks of the arrays that `specifications` describe into the existing group
-/// `directory`, producing the arrays one at a time and in order. Directories are created here, and every file is
-/// handed to `write` together with its contents, which either writes it immediately or passes it to a writer thread.
+/// `directory`, producing the arrays one at a time and in order. Directories are created here, and every file is handed
+/// to `write` together with its contents, which either writes it immediately or passes it to a writer thread.
 fn write_arrays<'o>(
     directory: &CheckpointPath,
     specifications: &[ArraySpecification],
@@ -689,14 +699,15 @@ fn write_arrays<'o>(
             }
             Ok(chunk_path)
         };
+
         if bytes.len() == chunk_byte_count {
             // Pass ownership through to the writer when a layout conversion already produced the entire chunk.
             write(chunk_path(0)?, bytes)?;
             continue;
         }
 
-        // Complete chunks can borrow the array until handed to a worker. The last chunk needs zero padding when
-        // the leading extent is not a multiple of the chunk size.
+        // Complete chunks can borrow the array until handed to a worker. The last chunk needs zero padding when the
+        // leading extent is not a multiple of the chunk size.
         for (chunk, contents) in bytes.chunks(chunk_byte_count).enumerate() {
             let contents = if contents.len() == chunk_byte_count {
                 Cow::Borrowed(contents)
@@ -741,6 +752,7 @@ fn encode_node_name(name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("array names must not be empty".to_string());
     }
+
     let only_periods = name.bytes().all(|byte| byte == b'.');
     let reserved = name == ZARR_METADATA_FILE_NAME;
     let mut encoded = String::with_capacity(name.len());
@@ -865,11 +877,13 @@ mod tests {
             write(ZarrFormat::new().with_chunk_byte_size(Some(13)), &directory, &[("rows", rows.clone())]),
             Ok(()),
         );
+
         let node = temporary.path().join("rows");
         assert_eq!(
             document(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
             Some(&json!([2, 3])),
         );
+
         let bytes = |values: &[u16]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
         assert_eq!(std::fs::read(node.join("c").join("0").join("0")).unwrap(), bytes(&[1, 2, 3, 4, 5, 6]));
         assert_eq!(std::fs::read(node.join("c").join("1").join("0")).unwrap(), bytes(&[7, 8, 9, 0, 0, 0]));
@@ -898,8 +912,8 @@ mod tests {
         arrays.push(("large".to_string(), Array::vector(vec![7u8; CONCURRENT_WRITE_BYTE_LIMIT + 1]).unwrap()));
         let arrays = arrays.iter().map(|(name, array)| (name.as_str(), array.clone())).collect::<Vec<_>>();
 
-        // Writer threads write every file except the group document, which is written first, and files that exceed
-        // the limit, which the calling thread writes so that they never wait in memory.
+        // Writer threads write every file except the group document, which is written first, and files that exceed the
+        // limit, which the calling thread writes so that they never wait in memory.
         let temporary = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         let directory = CheckpointPath::new(filesystem.clone(), temporary.path().join("concurrent"));
@@ -955,6 +969,7 @@ mod tests {
             write(ZarrFormat::new().with_chunk_byte_size(Some(8)), &directory, &[("empty", empty.clone())]),
             Ok(()),
         );
+
         let node = temporary.path().join("empty");
         assert_eq!(
             document(&node.join("zarr.json")).pointer("/chunk_grid/configuration/chunk_shape"),
@@ -979,6 +994,8 @@ mod tests {
                 message: "array names must not be empty".to_string(),
             }),
         );
+
+        // Each array needs a distinct directory even on file systems that ignore case.
         assert_eq!(
             write(ZarrFormat::new(), &directory, &[("a", scalar.clone()), ("a", scalar.clone())]),
             Err(CheckpointError::InvalidArray {
@@ -1010,8 +1027,8 @@ mod tests {
 
     #[test]
     fn test_zarr_format_write_parameter_types() {
-        // Every data type family round trips, including a narrow floating-point type stored as raw bits, arrays
-        // without elements, and rank-0 arrays.
+        // Every data type family round trips, including a narrow floating-point type stored as raw bits, arrays without
+        // elements, and rank-0 arrays.
         let narrow = Array::from_elements(
             ArrayType::new_static(DataType::F8E4M3FN, [2]),
             &[f8e4m3fn::from_f32(1.5).unwrap(), f8e4m3fn::from_f32(-2.0).unwrap()],
@@ -1038,6 +1055,7 @@ mod tests {
             Array::scalar(Complex::new(1.0f64, -2.0)).unwrap(),
         ];
         let abstract_state = state.iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let options = ParameterizedOptions::new();
@@ -1051,6 +1069,7 @@ mod tests {
         assert_eq!(metadata.format(), "zarr");
         assert_eq!(metadata.leaves().last().unwrap().data_type(), "c128");
 
+        // The Ryft tag preserves the element type when the Zarr node stores the elements as bytes.
         let narrow = document(&temporary.path().join("$[14]").join("zarr.json"));
         assert_eq!(narrow.pointer("/attributes/ryft/data_type"), Some(&json!("F8_E4M3")));
         assert_eq!(narrow["data_type"], json!("r8"));

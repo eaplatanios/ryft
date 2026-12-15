@@ -18,8 +18,8 @@
 //!   - [`handlers`] saves and loads the checkpointables of a checkpoint ([`CheckpointableHandler`],
 //!     [`CheckpointableSaver`], [`CheckpointableLoader`], [`StatefulCheckpointable`], [`ParameterizedHandler`],
 //!     [`LeafHandler`], [`ArrayLeafHandler`], [`JsonHandler`], [`StatefulHandler`]).
-//!   - [`training`] keeps the step checkpoints of a training run in one root directory, deciding when to save and
-//!     which checkpoints to keep ([`training::Checkpointer`], [`training::CheckpointerOptions`],
+//!   - [`training`] keeps the step checkpoints of a training run in one root directory, deciding when to save and which
+//!     checkpoints to keep ([`training::Checkpointer`], [`training::CheckpointerOptions`],
 //!     [`training::CheckpointMetadata`], [`training::RootMetadata`], and the policies of
 //!     [`training::save_decision_policies`] and [`training::preservation_policies`]).
 //!   - [`metadata`](mod@metadata) describes checkpoints and saved parameter structures ([`CheckpointMetadata`],
@@ -32,8 +32,7 @@
 //!     [`LocalFileSystem`], and, with the `object-store` feature, `ObjectStoreFileSystem`).
 //!   - [`formats`] abstracts the storage format of the arrays of one checkpointable ([`ArrayFormat`]).
 //!   - `safetensors` reads and writes the safetensors file format (`SafetensorsCheckpoint`, `SafetensorsFormat`,
-//!     `write_safetensors`, `stream_safetensors`). It requires the `safetensors` feature, which is enabled by
-//!     default.
+//!     `write_safetensors`, `stream_safetensors`). It requires the `safetensors` feature, which is enabled by default.
 //!   - `zarr` stores the arrays of a checkpointable as a Zarr version 3 group (`ZarrFormat`, `ZarrCheckpoint`). It
 //!     requires the `zarr` feature.
 //!   - `xla` loads leaves directly into the buffers of XLA devices and reads them back for saving (`XlaLeafHandler`),
@@ -42,8 +41,8 @@
 //!     features of `ryft-xla` (e.g., `cuda-13` and `mps`) are forwarded under the same names and enable `xla`.
 //!   - [`multiprocessing`] coordinates the processes that save one checkpoint together ([`MultiprocessingOptions`],
 //!     [`ProcessBarrier`]).
-//!   - [`codecs`] decodes and encodes the packed block-scaled formats that released checkpoints store (i.e., NVFP4
-//!     and MXFP8).
+//!   - [`codecs`] decodes and encodes the packed block-scaled formats that released checkpoints store (i.e., NVFP4 and
+//!     MXFP8).
 //!   - [`manifests`] pins the files and arrays of released checkpoints ([`Manifest`]).
 //!   - [`importers`] defines how model code maps a checkpoint that another system wrote to its parameters
 //!     ([`Importer`], [`import_arrays`]).

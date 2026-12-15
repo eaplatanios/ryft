@@ -9,9 +9,9 @@ use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape
 
 // TODO(eaplatanios): Review this module.
 
-/// Exact pinned LLVM intrinsic for the native 16-by-8-by-64 E2M1 / unsigned-E4M3 instruction. Mosaic's stable
-/// dialect decoder does not reconstruct `mma.block_scale` attributes; the LLVM intrinsic retains the same typed
-/// operand/result contract without introducing an assembly-level interface or a second execution path.
+/// Exact pinned LLVM intrinsic for the native 16-by-8-by-64 E2M1 / unsigned-E4M3 instruction. Mosaic's stable dialect
+/// decoder cannot reconstruct `mma.block_scale` attributes. The intrinsic retains the same typed operands and results
+/// without introducing an assembly interface or a second execution path.
 const NVFP4_INTRINSIC: &str = "llvm.nvvm.mma.block.scale.m16n8k64.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
 
 /// Exact pinned ordered-metadata sparse intrinsic, with four packed A and B fragments and one metadata register.
@@ -19,9 +19,9 @@ const NVFP4_SPARSE_INTRINSIC: &str =
     "llvm.nvvm.mma.sp.ordered.metadata.block.scale.m16n8k128.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Evaluates complete 16-by-8 tiles using one warp and 64-element contraction fragments. Source types and
-    /// geometry are admitted before construction. Signed scale bits move into each matching FP4 block, while
-    /// the instruction receives unsigned scale magnitudes. Tensor scaling precedes the final accumulator add.
+    /// Evaluates complete 16-by-8 tiles using one warp and 64-element contraction fragments. Admission checks source
+    /// types and shapes. Signed scale bits move into each matching FP4 block, while the instruction receives unsigned
+    /// scale magnitudes. Tensor scaling precedes the final accumulator add.
     pub(super) fn nvfp4(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -32,7 +32,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.nvfp4_product(block, inputs, output, tensor_scale, false)
     }
 
-    /// Validates all ordered pair selectors before evaluating native pair-wise sparse instruction tiles.
+    /// Validates all ordered pair selectors before evaluating native pairwise sparse instruction tiles.
     pub(super) fn nvfp4_sparse(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -40,10 +40,11 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &Buffer<'c, 't>,
         tensor_scale: bool,
     ) -> Result<(), Error> {
-        let count = shape(&inputs[5].r#type)?.into_iter().product();
+        let count = inputs[5].r#type.element_count()?.unwrap();
         let zero = self.index(block, 0)?;
         let one = self.index(block, 1)?;
         let count = self.index(block, count)?;
+
         // Every thread scans the same metadata range, so both assertion branches are uniform across the warp.
         let mut body = self.context.block(&[(self.context.index_type().as_ref(), self.location)]);
         let index = body.argument(0)?.as_ref();
@@ -62,6 +63,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 None => equal,
             });
         }
+
         let mut success = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
         success.append_operation(scf::r#yield(&[], self.location)?)?;
         let mut failure = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
@@ -79,7 +81,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.nvfp4_product(block, inputs, output, tensor_scale, true)
     }
 
-    /// Shares fragment packing and final FP32 scaling across the two explicitly selected native contracts.
+    /// Shares fragment packing and final F32 scaling across the two explicitly selected native contracts.
     fn nvfp4_product(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -126,6 +128,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let contraction_base = append(&mut contraction_body, arith::muli(chunk, sixty_four, self.location)?)?;
         let lane_base = append(&mut contraction_body, arith::muli(within, eight, self.location)?)?;
         let base = append(&mut contraction_body, arith::addi(contraction_base, lane_base, self.location)?)?;
+
         let mut operands = Vec::with_capacity(if sparse { 20 } else { 16 });
         for register in 0..4 {
             let row_offset = self.index(&mut contraction_body, (register % 2) * 8)?;
@@ -193,6 +196,7 @@ impl<'c, 't> Lowering<'c, 't> {
             operands.push(metadata);
             operands.push(self.literal(&mut contraction_body, DataType::U32, 0)?);
         }
+
         let scale_base = append(&mut contraction_body, arith::muli(chunk, four, self.location)?)?;
         let scale_a = self.nvfp4_scales(
             &mut contraction_body,
@@ -294,8 +298,8 @@ impl<'c, 't> Lowering<'c, 't> {
         contraction: usize,
         scale_span: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let sixteen = self.index(block, scale_span)?;
-        let group = append(block, arith::divui(base, sixteen, self.location)?)?;
+        let scale_width = self.index(block, scale_span)?;
+        let group = append(block, arith::divui(base, scale_width, self.location)?)?;
         let scale_address = self.nvfp4_address(block, row, contraction / scale_span, group)?;
         let scale = self.load(block, scales, scale_address)?;
         let scale = append(block, arith::extui(scale, self.context.signless_integer_type(32), self.location)?)?;
@@ -303,6 +307,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let sign = append(block, arith::shrui(scale, seven, self.location)?)?;
         let mask = self.literal(block, DataType::U32, 0x88)?;
         let sign = append(block, arith::muli(sign, mask, self.location)?)?;
+
         let two = self.index(block, 2)?;
         let byte_base = append(block, arith::divui(base, two, self.location)?)?;
         let mut result = self.literal(block, DataType::U32, 0)?;
@@ -372,8 +377,7 @@ mod tests {
         KernelParameter, KernelParameterAccess, KernelSchedule,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_pass_manager;
-    use ryft_mlir::{Context, DialectHandle, WalkOrder, WalkResult};
+    use ryft_mlir::{Context, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
     use ryft_xla::{Constant, KernelCompilerBinding, Operation as XlaOperation, Tracer};
 
@@ -512,6 +516,7 @@ mod tests {
         };
         assert_eq!(operation, &GpuOperation::Nvfp4 { tensor_scale: true });
         assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
+
         let kernel = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         let result = Compiler.module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default());
@@ -526,16 +531,18 @@ mod tests {
                 if reason == "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 \
                               threads per block",
         ));
+
         let module = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
-        assert!(module.verify().unwrap());
+        assert_eq!(module.verify(), Ok(true));
+
         let mut instructions = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str() == Ok("llvm.call_intrinsic") {
                 assert_eq!(
                     operation.attribute("intrin").unwrap().unwrap().to_string(),
-                    format!("\"{NVFP4_INTRINSIC}\"")
+                    format!("\"{NVFP4_INTRINSIC}\""),
                 );
                 instructions.push((
                     operation
@@ -552,13 +559,13 @@ mod tests {
             vec![(
                 vec![
                     "i32", "i32", "i32", "i32", "i32", "i32", "f32", "f32", "f32", "f32", "i32", "i16", "i16", "i32",
-                    "i16", "i16"
+                    "i16", "i16",
                 ]
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
-                "!llvm.struct<(f32, f32, f32, f32)>".to_owned()
-            )]
+                "!llvm.struct<(f32, f32, f32, f32)>".to_owned(),
+            )],
         );
     }
 
@@ -589,6 +596,7 @@ mod tests {
         assert_ne!(products[0].0, entry.id());
         assert_eq!(products[0].1, &GpuOperation::Nvfp4 { tensor_scale: true });
         assert_eq!(definition.operation().output_types(), dense_definition().operation().output_types());
+
         let context = Context::new();
         let module = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -602,7 +610,7 @@ mod tests {
             WalkResult::Advance
         });
         assert_eq!(products, vec![format!("\"{NVFP4_INTRINSIC}\"")]);
-        assert!(!module::serialize(&module).unwrap().is_empty());
+        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
     }
 
     #[cfg(feature = "xla")]
@@ -646,6 +654,7 @@ mod tests {
             1,
         )
         .unwrap();
+
         // Family identity remains distinct even when target and compiler configuration agree.
         assert_eq!(binding.configuration(), portable.configuration());
         assert_ne!(binding, portable);
@@ -659,7 +668,8 @@ mod tests {
         let source = Compiler
             .module(&context, &kernel, &Target::new(12, 1).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
-        assert!(source.verify().unwrap());
+        assert_eq!(source.verify(), Ok(true));
+
         let mut ordered = Vec::new();
         source.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str() == Ok("llvm.intr.trap") {
@@ -668,7 +678,7 @@ mod tests {
             if operation.name().as_str() == Ok("llvm.call_intrinsic") {
                 assert_eq!(
                     operation.attribute("intrin").unwrap().unwrap().to_string(),
-                    format!("\"{NVFP4_SPARSE_INTRINSIC}\"")
+                    format!("\"{NVFP4_SPARSE_INTRINSIC}\""),
                 );
                 assert_eq!(
                     operation
@@ -677,9 +687,9 @@ mod tests {
                         .collect::<Vec<_>>(),
                     [
                         "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "f32", "f32", "f32", "f32", "i32",
-                        "i32", "i32", "i16", "i16", "i32", "i16", "i16"
+                        "i32", "i32", "i16", "i16", "i32", "i16", "i16",
                     ]
-                    .map(str::to_owned)
+                    .map(str::to_owned),
                 );
                 assert_eq!(operation.result_type(0).unwrap().to_string(), "!llvm.struct<(f32, f32, f32, f32)>");
                 ordered.push("sparse".to_owned());
@@ -691,37 +701,12 @@ mod tests {
 
     #[test]
     fn test_lowering_nvfp4_serialization() {
-        let context = Context::new();
+        let target = Target::new(12, 1).unwrap();
         for sparse in [false, true] {
             let definition = definition(false, sparse);
             let kernel = definition.verify().unwrap();
-            let source = Compiler
-                .module(
-                    &context,
-                    &kernel,
-                    &Target::new(12, 1).unwrap(),
-                    &Options::default(),
-                    &KernelSchedule::default(),
-                )
-                .unwrap();
-            let bytes = module::serialize(&source).unwrap();
-            let restored_context = Context::new();
-            restored_context.allow_unregistered_dialects();
-            for dialect in [
-                DialectHandle::arith().unwrap(),
-                DialectHandle::func().unwrap(),
-                DialectHandle::gpu().unwrap(),
-                DialectHandle::llvm().unwrap(),
-                DialectHandle::memref().unwrap(),
-                DialectHandle::scf().unwrap(),
-            ] {
-                restored_context.load_dialect(dialect).unwrap();
-            }
-            let restored = restored_context.parse_module_from_bytes(&bytes).unwrap();
-            restored_context.load_dialect(DialectHandle::nvvm().unwrap()).unwrap();
-            let manager = mosaic_gpu_serde_pass_manager(&restored_context, false, None).unwrap();
-            assert!(manager.run(&restored.as_operation().unwrap()).is_success());
-            assert!(restored.verify().unwrap());
+            let compiled = kernel.compile(&Compiler, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            module::tests::assert_deserializes(compiled.module());
         }
     }
 }

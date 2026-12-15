@@ -77,8 +77,8 @@ impl SaveOptions {
     }
 
     /// Returns these options with the provided `force` flag, which makes a
-    /// [`training::Checkpointer`](crate::training::Checkpointer) save regardless of its save decision policy when it
-    /// is set. The saving functions of this module ignore it.
+    /// [`training::Checkpointer`](crate::training::Checkpointer) save regardless of its save decision policy when it is
+    /// set. The saving functions of this module ignore it.
     #[inline]
     pub fn with_force(mut self, force: bool) -> Self {
         self.force = force;
@@ -127,10 +127,10 @@ impl SaveOptions {
 
 /// Named values to save together, each bound to the [`CheckpointableSaver`] that writes it.
 ///
-/// Names are validated when the checkpointables are saved. A name must be a single non-empty path component other
-/// than `.` and `..`, must not be a reserved file name of checkpoints (i.e., [`STEP_METADATA_FILE_NAME`] and
-/// [`COMMIT_SUCCESS_FILE`]), and must be unique within one save. Names are compared in lowercase so checkpoints
-/// can be moved between file systems with different case sensitivity.
+/// Names are validated when the checkpointables are saved. A name must be a single non-empty path component other than
+/// `.` and `..`, must not be a reserved file name of checkpoints (i.e., [`STEP_METADATA_FILE_NAME`] and
+/// [`COMMIT_SUCCESS_FILE`]), and must be unique within one save. Names are compared in lowercase so checkpoints can be
+/// moved between file systems with different case sensitivity.
 #[derive(Default)]
 pub struct Checkpointables<'o> {
     /// Name of every checkpointable together with the checkpointable bound to its saver, in insertion order.
@@ -249,12 +249,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidArgument`] for an invalid name (see [`Checkpointables`]), a destination ending
-/// in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case, or [`Atomicity::Rename`] without atomic rename support.
-/// Returns [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten or the temporary path
-/// collides with another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for file system
-/// failures, and [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`] reports
-/// a failed cleanup together with the original error.
+/// Returns [`CheckpointError::InvalidArgument`] for an invalid name (see [`Checkpointables`]), a destination ending in
+/// [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case, or [`Atomicity::Rename`] without atomic rename support. Returns
+/// [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten or the temporary path collides with
+/// another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for file system failures, and
+/// [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`] reports a failed cleanup
+/// together with the original error.
 pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
     path: P,
     checkpointables: &Checkpointables<'_>,
@@ -284,6 +284,7 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
             message: format!("the file system of `{directory}` does not support atomic renames"),
         });
     }
+
     let working = match atomicity {
         Atomicity::Rename => temporary_path(&directory),
         Atomicity::CommitFile => directory.clone(),
@@ -296,8 +297,8 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
             return Err(CheckpointError::ExistingCheckpoint { path: directory.to_string() });
         }
 
-        // A case-insensitive lookup may find an older checkpoint with a differently capitalized suffix.
-        // Only remove a directory whose name matches exactly. The `.` also handles a bare relative destination.
+        // A case-insensitive lookup may find an older checkpoint with a differently capitalized suffix. Only remove a
+        // directory whose name matches exactly. The `.` also handles a bare relative destination.
         if atomicity == Atomicity::Rename && working.exists()? {
             let siblings = working.parent().unwrap().join(".").list()?;
             let name = working.file_name();
@@ -317,6 +318,7 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
         }
     }
 
+    // Every process calls the handlers in the same order, even if only the primary writes the data.
     let initialization_timestamp_nanoseconds = timestamp_nanoseconds();
     let written = multiprocessing.synchronize(&format!("directory_created:{directory}")).and_then(|()| {
         for (name, checkpointable) in &checkpointables.entries {
@@ -324,15 +326,18 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
         }
         multiprocessing.synchronize(&format!("write_complete:{directory}"))
     });
+
     if !primary {
         written?;
         return multiprocessing.synchronize(&format!("commit_complete:{directory}"));
     }
 
+    // Only the primary publishes the checkpoint or cleans up an incomplete save.
     let published = written.and_then(|()| {
         let metadata = StepMetadata::new(checkpointables.handlers(), initialization_timestamp_nanoseconds)
             .with_metrics(options.metrics().cloned())
             .with_custom_metadata(options.custom_metadata().clone());
+
         match atomicity {
             Atomicity::Rename => {
                 metadata.with_commit_timestamp_nanoseconds(timestamp_nanoseconds()).write(&working)?;
@@ -344,13 +349,14 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
             }
         }
     });
+
     if let Err(error) = published {
         // A commit file may already be visible when synchronizing its contents fails. Remove the markers first.
         return Err(error.with_recovery(remove_checkpoint(&working)));
     }
 
-    // Release peers before running the hooks. Publication is complete, so every handler gets its callback even
-    // when the barrier or an earlier hook failed.
+    // Release peers before running the hooks. Publication is complete, so every handler gets its callback even when the
+    // barrier or an earlier hook failed.
     let mut result = multiprocessing.synchronize(&format!("commit_complete:{directory}"));
     for (name, checkpointable) in &checkpointables.entries {
         result = result.and(checkpointable.finalize(&directory.join(name)));
@@ -569,6 +575,7 @@ mod tests {
             existing.result(None),
             Err(CheckpointError::ExistingCheckpoint { path: root.path().join("1").display().to_string() }),
         );
+
         drop(save_async(root.path().join("2"), state, SaveOptions::new(), &context).unwrap());
         assert!(is_finalized(&root.path().join("2")));
     }
@@ -581,16 +588,19 @@ mod tests {
         let options = SaveOptions::new()
             .with_metrics(BTreeMap::from([("accuracy".to_string(), 0.75)]))
             .with_custom_metadata(json!({"epoch": 2}));
+
         let handler = JsonHandler::default();
         let config = json!([1, 2]);
         let state = vec![Array::scalar(1u8).unwrap()];
         let parameterized = context.parameterized_handler();
         let checkpointables =
             Checkpointables::new().with("config", &handler, &config).with("state", &parameterized, &state);
+
         assert_eq!(save_checkpointables(&directory, &checkpointables, &options, &context), Ok(()));
         assert!(is_finalized(&directory));
         assert!(!temporary(&directory).exists());
         assert!(!directory.join(COMMIT_SUCCESS_FILE).exists());
+
         assert_eq!(load_json(&directory), Ok(json!([1, 2])));
         assert_eq!(load(&directory, vec![ArrayType::scalar(DataType::U8)], &context), Ok(state.clone()));
 
@@ -675,6 +685,7 @@ mod tests {
         let directory = CheckpointPath::from(root.path().join("1"));
         let handler = FinalizingHandler::default();
         let checkpointables = Checkpointables::new().with("zero", &handler, &0u32).with("next", &handler, &1u32);
+
         assert_eq!(
             save_checkpointables(&directory, &checkpointables, &SaveOptions::new(), &test_context()),
             Err(CheckpointError::InvalidArgument { message: "cannot finalize 0".to_string() }),
@@ -692,6 +703,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("1");
         let context = test_context().with_atomicity(Atomicity::CommitFile);
+
         assert_eq!(save_json(&directory, &json!("committed"), &SaveOptions::new(), &context), Ok(()));
         assert!(is_finalized(&directory));
         assert!(directory.join(COMMIT_SUCCESS_FILE).is_file());
@@ -721,8 +733,8 @@ mod tests {
 
     #[test]
     fn test_save_checkpointables_multiprocessing() {
-        // Three threads play the role of processes that save one checkpoint together, in both atomicity modes. Only
-        // the primary process writes, so exactly one set of files exists.
+        // Three threads play the role of processes that save one checkpoint together, in both atomicity modes. Only the
+        // primary process writes, so exactly one set of files exists.
         for atomicity in [Atomicity::Rename, Atomicity::CommitFile] {
             let root = tempfile::tempdir().unwrap();
             let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
@@ -740,6 +752,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
+
             for thread in threads {
                 assert_eq!(thread.join().unwrap(), Ok(()));
             }

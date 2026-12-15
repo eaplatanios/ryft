@@ -261,14 +261,15 @@ impl<O> Lookahead<O> {
             let current_fast = convert_to(fast, precision)?;
             let current_slow = convert_to(slow, precision)?;
             let update = convert_to(&update, precision)?;
+
             let proposed = Add::add(&current_fast, &update)?;
             let target = if self.slow_step_size == 0.0 {
                 current_slow.clone()
             } else if self.slow_step_size == 1.0 {
                 proposed
             } else {
-                // Scale both endpoints by at most one half before subtracting. This keeps the difference finite
-                // even for opposite extremes and exactly zero when the endpoints coincide.
+                // Scale both endpoints by at most one half before subtracting. This keeps the difference finite even
+                // for opposite extremes and exactly zero when the endpoints coincide.
                 let (start, end, weight) = if self.slow_step_size <= 0.5 {
                     (&current_slow, &proposed, self.slow_step_size)
                 } else {
@@ -278,6 +279,7 @@ impl<O> Lookahead<O> {
                 let delta = Sub::sub(&Mul::mul(end, &weight)?, &Mul::mul(start, &weight)?)?;
                 Add::add(start, &delta)?
             };
+
             let target = convert_to(&target, fast.r#type().data_type())?;
             let target = convert_to(&convert_to(&target, slow.r#type().data_type())?, precision)?;
             let fast_update = synchronize.select(&Sub::sub(&target, &current_fast)?, &update)?;
@@ -298,6 +300,7 @@ impl<O> Lookahead<O> {
         } else {
             fast_state
         };
+
         let updates = LookaheadParameters::new(
             S::from_parameters(structure.clone(), fast_updates)?,
             S::from_parameters(structure, slow_updates)?,

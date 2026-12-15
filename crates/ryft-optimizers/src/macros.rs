@@ -12,9 +12,9 @@
 /// [`Parameterized<P>`](ryft_core::Parameterized) whenever the structure parameters are, such as `P` itself for a
 /// rank-0 step count, `S` for per-leaf statistics, or another state type of this crate. States that hold both per-leaf
 /// statistics and the state of an inner optimizer declare two structure parameters (e.g., `<P, S, I>`). Structure
-/// parameters must not be named `T` or `Remainder`, which the generated implementations use. The derive macro
-/// of [`Parameterized`](ryft_core::Parameterized) cannot be used for such structs, because it recognizes parameter
-/// fields only by whether their types mention `P`, and so it would treat a field of type `S` as non-parameter data.
+/// parameters must not be named `T` or `Remainder`, which the generated implementations use. The derive macro of
+/// [`Parameterized`](ryft_core::Parameterized) cannot be used for such structs, because it recognizes parameter fields
+/// only by whether their types mention `P`, and so it would treat a field of type `S` as non-parameter data.
 ///
 /// The generated implementation follows the one that `ryft-core` provides for [`Vec`]. Its family is the zero sized
 /// marker struct that the invocation names after `with family`, whose reparameterization to a leaf type `T` replaces
@@ -25,8 +25,7 @@
 /// A state whose fields do not mention `P` and every structure parameter (e.g., one that holds only per-leaf statistics
 /// of type `S`, or only states that do not depend on the parameter structure) names a marker field after `and marker`,
 /// which the macro declares with type `PhantomData<fn() -> (P, (S,))>` (with every structure parameter in the inner
-/// tuple) and which holds no leaves. Such states are constructed with
-/// `PhantomData` as the value of that field.
+/// tuple) and which holds no leaves. Such states are constructed with `PhantomData` as the value of that field.
 ///
 /// # Example
 ///

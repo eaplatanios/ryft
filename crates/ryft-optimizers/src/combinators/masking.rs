@@ -302,6 +302,7 @@ mod tests {
             [0.0, 0.0, 0.0, 0.015000001, -0.0050000004, -0.044999998, -0.025, -0.040000003, 0.010000001],
             [0.0, 0.0, 0.0, -0.010000001, 0.030000001, -0.0050000004, 0.044999998, -0.020000001, -0.030000001],
         ];
+
         let optimizer = Chain::new(Sgd::new(0.1), Masked::freeze(|path| path.to_string().contains("bias")));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
@@ -369,8 +370,8 @@ mod tests {
 
     #[test]
     fn test_masked_update_arguments() {
-        // The probe sees the argument gradient `20` of the selected leaf `$.1`, the value `0.5`, and the objective
-        // `1 + 2` at the full parameters, so its update is `23.5`, and the gradient of `$.0` passes through.
+        // The probe sees the argument gradient `20` of the selected leaf `$.1`, the value `0.5`, and the objective `1 +
+        // 2` at the full parameters, so its update is `23.5`, and the gradient of `$.0` passes through.
         let masked = Masked::new(ArgumentProbe, |path| path.to_string() == "$.1");
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let gradients = (Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap());
@@ -383,6 +384,7 @@ mod tests {
             .with_value(&value)
             .with_gradients(&argument_gradients)
             .with_objective(&objective);
+
         let state = masked.initialize(&parameters).unwrap();
         let (updates, _) = masked.update(gradients.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::scalar(5.0f32).unwrap(), Array::scalar(23.5f32).unwrap()));
@@ -403,6 +405,7 @@ mod tests {
         // `ScaleByZoomLinesearch`), while the update of `$.0` passes through.
         let masked = Masked::new(ScaleByZoomLinesearch::new(20).unwrap(), |path| path.to_string() == "$.1");
         let parameters = (Array::scalar(3.0f32).unwrap(), Array::vector(vec![1.0f32, 2.0]).unwrap());
+
         let objective = |parameters: &(Array, Array)| -> Result<(Array, (Array, Array)), OptimizerError> {
             let value = Add::add(
                 &Mul::mul(&parameters.0, &parameters.0)?,
@@ -416,6 +419,7 @@ mod tests {
             .with_value(&value)
             .with_gradients(&gradients)
             .with_value_and_gradient_function(&objective);
+
         let direction = (Array::scalar(7.0f32).unwrap(), Array::vector(vec![-2.0f32, -4.0]).unwrap());
         let state = masked.initialize(&parameters).unwrap();
         let (updates, state) = masked.update(direction, state, &parameters, &arguments).unwrap();
@@ -433,6 +437,7 @@ mod tests {
             [0.3, -0.1, -0.2, -0.0354, -0.0239, -0.025199998, -0.009699999, -0.0625, 0.027100002],
             [0.2, 0.15, -0.35, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
+
         let optimizer =
             Masked::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), |path| path.to_string().contains("weights"));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);

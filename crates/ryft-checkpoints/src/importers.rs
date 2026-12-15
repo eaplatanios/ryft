@@ -1,12 +1,11 @@
-//! Importers, which map the arrays of a [`Checkpoint`] that some other system wrote to the leaves of a model
-//! parameter structure.
+//! Importers, which map the arrays of a [`Checkpoint`] that some other system wrote to the leaves of a model parameter
+//! structure.
 //!
 //! Model specific code owns the knowledge about a released checkpoint (i.e., array names, storage formats, and
 //! layouts). That mapping is an [`Importer`], which hands every imported host [`Array`] to a caller provided function
 //! together with the [`ParameterPath`] of its leaf. The function decides where the leaf lives (e.g., it uploads the
 //! array to an accelerator and drops the host copy), which keeps exactly one copy of every parameter alive. Importers
-//! usually describe a model as a parameter structure of [`ArraySpecification`]s and stream it with
-//! [`import_arrays`].
+//! usually describe a model as a parameter structure of [`ArraySpecification`]s and stream it with [`import_arrays`].
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
@@ -14,9 +13,9 @@ use crate::{ArraySpecification, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
-/// Mapping from the arrays of a [`Checkpoint`] to the leaves of a model parameter structure. An importer owns the
-/// model specific knowledge about a checkpoint (i.e., array names, storage formats, and layouts), while the caller
-/// owns the placement of the imported leaves.
+/// Mapping from the arrays of a [`Checkpoint`] to the leaves of a model parameter structure. An importer owns the model
+/// specific knowledge about a checkpoint (i.e., array names, storage formats, and layouts), while the caller owns the
+/// placement of the imported leaves.
 pub trait Importer {
     /// Family of the parameter structure that this importer produces, instantiated with the leaf type of the caller
     /// (e.g., a model parameter struct that is generic over its [`Parameter`] type).
@@ -35,8 +34,8 @@ pub trait Importer {
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if the checkpoint does not contain exactly the arrays that this importer
-    /// expects with the expected data types and shapes, if an array cannot be read or decoded, or if `place` fails.
+    /// Returns a [`CheckpointError`] if the checkpoint does not contain exactly the arrays that this importer expects
+    /// with the expected data types and shapes, if an array cannot be read or decoded, or if `place` fails.
     fn import<C: Checkpoint, P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
         checkpoint: &C,
@@ -112,6 +111,7 @@ mod tests {
                 Ok(array)
             },
         );
+
         assert_eq!(imported, Ok((Array::scalar(3u8).unwrap(), vec![Array::vector(vec![1f32, 2.0]).unwrap()])));
         assert_eq!(placed, vec!["$.0".to_string(), "$.1[0]".to_string()]);
     }

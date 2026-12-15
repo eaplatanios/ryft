@@ -37,9 +37,9 @@ impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
     }
 }
 
-/// Transformation that extrapolates from the previous gradient using the optimistic gradient method of
-/// [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511). Given the current gradient `g` and the previous gradient
-/// `g₋₁`, it returns `(α + β) · g - β · g₋₁`. The first update uses `g₋₁ = g`. The defaults are `α = 1` and `β = 1`.
+/// Transformation that extrapolates from the previous gradient using the optimistic gradient method of [Mokhtari et al.
+/// (2019)](https://arxiv.org/abs/1901.08511). Given the current gradient `g` and the previous gradient `g₋₁`, it
+/// returns `(α + β) · g - β · g₋₁`. The first update uses `g₋₁ = g`. The defaults are `α = 1` and `β = 1`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByOptimisticGradient {
     /// Coefficient `α` of the current gradient.
@@ -188,8 +188,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_optimistic_gradient_update() {
-        // With `α = 0.5` and `β = 2`, the first gradient `2` is its own previous gradient, so the update is
-        // `2.5 · 2 - 2 · 2 = 1`, and the second gradient `1` gives `2.5 · 1 - 2 · 2 = -1.5`.
+        // With `α = 0.5` and `β = 2`, the first gradient `2` is its own previous gradient, so the update is `2.5 · 2 -
+        // 2 · 2 = 1`, and the second gradient `1` gives `2.5 · 1 - 2 · 2 = -1.5`.
         let optimistic = ScaleByOptimisticGradient::new().with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         assert_eq!(vector_updates(&optimistic, &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![-1.5]]);
     }

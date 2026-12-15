@@ -2,32 +2,32 @@
 //!
 //! Every parameter is a typed global pointer, and each access of a window in global memory loads or stores a pointer
 //! tensor under the validity mask of that window, which excludes its physical tile padding, its elements beyond the
-//! enclosing window, and its elements beyond the array. Reference reads and tile loads lower to `tt.load` with
-//! that mask and an explicit `other` value. Reference writes and tile stores lower to `tt.store` under the same
-//! mask. Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view.
-//! A dynamic reference index is relative to its enclosing view and clamps to its extent after wrapping a negative
-//! index once. Tile coordinates are checked separately. Repeated direct tile stores must target disjoint intervals
-//! on a common axis of the same view, with no other accesses to that mutable parameter.
+//! enclosing window, and its elements beyond the array. Reference reads and tile loads lower to `tt.load` with that
+//! mask and an explicit `other` value. Reference writes and tile stores lower to `tt.store` under the same mask.
+//! Admission checks that tile starts rule out overflow and that in-bounds accesses stay in their view. A dynamic
+//! reference index is relative to its enclosing view and clamps to its extent after wrapping a negative index once.
+//! Tile coordinates are checked separately. Repeated direct tile stores must target disjoint intervals on a common axis
+//! of the same view, with no other accesses to that mutable parameter.
 //!
-//! Dot products accumulate in F32. The arithmetic lowering checks both operand precision and the requested algorithm.
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation) and
-//! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect that mask with their explicit mask, so
-//! they never touch padding, and a masked load takes the corresponding element of its `other` input for every element
-//! outside that intersection. A [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity mask
-//! itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or a
-//! reference swap through global memory on an active grid requires a dead old value and lowers as a
-//! [store](ryft_kernels::KernelSwapLowering::Store). Promoted windows can yield a live old value.
-//! A reference add update loads its window under the validity mask, adds the update, and stores the sum under the same
-//! mask. A reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope,
-//! and a scalar update of either is broadcast to the window.
+//! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation) intersect the window validity mask with their explicit
+//! mask, so they never touch padding, and a masked load takes the corresponding element of its `other` input for every
+//! element outside that intersection. A [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity
+//! mask itself, which is false on the physical padding. A [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation) or
+//! a reference swap through global memory on an active grid requires a dead old value and lowers as a
+//! [store](ryft_kernels::KernelSwapLowering::Store). Promoted windows can yield a live old value. A reference add
+//! update loads its window under the validity mask, adds the update, and stores the sum under the same mask. A
+//! reference atomic add update is one masked `tt.atomic_rmw fadd` with `acq_rel` semantics at `gpu` scope, and a scalar
+//! update of either is broadcast to the window.
 //!
 //! Sequential grid axes become `scf.for` loops inside each program, nested in declared axis order, so every program
-//! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat
-//! block index such as `worker + workers * step` tiles both axes when
-//! [`BlockMapping::has_mixed_radix_tiling`](ryft_kernels::BlockMapping::has_mixed_radix_tiling) proves that every
-//! grid point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded
-//! `while` loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations.
+//! visits its steps in the lexicographic order of the grid. The launch grid covers only the parallel axes. A flat block
+//! index such as `worker + workers * step` tiles both axes when
+//! [`BlockMapping::has_mixed_radix_tiling`](ryft_kernels::BlockMapping::has_mixed_radix_tiling) proves that every grid
+//! point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded `while`
+//! loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations.
 //!
+//! Dot products accumulate in F32. The arithmetic lowering checks both operand precision and the requested algorithm.
 //! The exponential takes and produces F32. Explicit conversions can widen an F32 tile for an F64 sum and narrow the
 //! result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
 //! element to a nonzero value (e.g., `exp(0)`). An F32 argmax reduces values paired with I32 indices. It selects the
@@ -42,16 +42,16 @@
 //!
 //! Some windows of mutable parameters live in SSA values instead of global memory, like the accumulator tile of a
 //! hand-written Triton kernel. Admission promotes a window when accessing it through global memory would need ordering
-//! that Triton does not provide (refer to the next section) and every access of it uses its whole window (i.e., it is
-//! a reference read, write, swap, or add update, or a masked load, store, or swap, without reference transforms). The
-//! SSA value is one tile of the physical window shape that holds the current contents of the window, and every access
-//! becomes a pure operation on it:
+//! that Triton does not provide (refer to the next section) and every access of it uses its whole window (i.e., it is a
+//! reference read, write, swap, or add update, or a masked load, store, or swap, without reference transforms). The SSA
+//! value is one tile of the physical window shape that holds the current contents of the window, and every access
+//! becomes a pure operation on it.
 //!
 //!   - A write replaces the value, and an add update adds the update to it.
 //!   - A masked store selects the stored value where its mask and the window validity both hold, and it keeps the
 //!     current value elsewhere.
-//!   - A read returns the value, and a masked load selects the value under the same intersection and its `other`
-//!     input elsewhere. A window mask is the validity mask, as for windows in global memory.
+//!   - A read returns the value, and a masked load selects the value under the same intersection and its `other` input
+//!     elsewhere. A window mask is the validity mask, as for windows in global memory.
 //!   - A swap returns the previous value, which a masked swap selects like a masked load, and then acts like the
 //!     corresponding store.
 //!
@@ -60,35 +60,39 @@
 //!
 //! The scope of the value begins at the grid axis that follows the last sequential axis that the window tiles, so every
 //! later sequential axis leaves the window unchanged. A window that a sequential axis tiles inside the loop of an axis
-//! along which it repeats changes inside that loop and is not promoted. At the beginning of its scope, a read-write
-//! window is loaded once under its validity mask, and a write-only window starts from zeros. No read observes those
-//! zeros, because the verifier proves that every read follows a definite write (including through the first step rule
-//! of a carry axis), so they stand for the uninitialized storage of a write-only parameter. Every
-//! `scf.for` loop, `while` loop, and condition inside the scope carries the value. The loops carry it after their
+//! along which it repeats changes inside that loop and is not promoted.
+//!
+//! At the beginning of its scope, a read-write window is loaded once under its validity mask, and a write-only window
+//! starts from zeros. No read observes those zeros, because the verifier proves that every read follows a definite
+//! write (including through the first step rule of a carry axis), so they stand for the uninitialized storage of a
+//! write-only parameter.
+//!
+//! Every `scf.for` loop, `while` loop, and condition inside the scope carries the value. The loops carry it after their
 //! ordinary carries and before the iteration counter of a `while` loop, the bounded condition of a `while` loop yields
-//! it next to its predicate, and both branches of a condition yield it after their ordinary outputs. The scope ends
-//! with one store of the value under the validity mask, so no padding element and no element beyond the array is ever
-//! stored, and the verifier proves that a write-only window is completely written whenever its scope ends. When a grid
-//! extent is zero, admission promotes nothing (refer to the next section), so the initial zeros of a write-only window
-//! can never be stored.
+//! it next to its predicate, and both branches of a condition yield it after their ordinary outputs.
+//!
+//! The scope ends with one store of the value under the validity mask, so no padding element and no element beyond the
+//! array is ever stored, and the verifier proves that a write-only window is completely written whenever its scope
+//! ends. When a grid extent is zero, admission promotes nothing (refer to the next section), so the initial zeros of a
+//! write-only window can never be stored.
 //!
 //! # Memory Ordering
 //!
 //! The original NVIDIA analysis used Triton `67860883`. At the current [Triton revision](super::TRITON_VERSION),
-//! `5155a9a3`, both targets use the global memory effects of `tt.load` and `tt.store`. Triton's loop-invariant
-//! code motion can hoist a load only when the loop has no effects other than reads. NVIDIA lowers ordinary global
-//! accesses to side-effecting inline PTX. AMD uses predicated loads and stores. Admission relies on preservation
-//! of dependent accesses within a thread and makes no assumption about the relative progress of different threads.
+//! `5155a9a3`, both targets use the global memory effects of `tt.load` and `tt.store`. Triton's loop-invariant code
+//! motion can hoist a load only when the loop has no effects other than reads. NVIDIA lowers ordinary global accesses
+//! to side-effecting inline PTX. AMD uses predicated loads and stores. Admission relies on preservation of dependent
+//! accesses within a thread and makes no assumption about the relative progress of different threads.
 //!
-//! Different operations can distribute the same tensor over different threads. Several threads can load a copy
-//! of an element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable
-//! masks. For a scalar all lane and warp bits are free, so only lane zero of warp zero stores it. A subsequent
-//! read can run on another thread before that store, and two stores by different threads can land in either order.
+//! Different operations can distribute the same tensor over different threads. Several threads can load a copy of an
+//! element. The NVIDIA and AMD store lowerings suppress redundant writers using the layout's free-variable masks. For a
+//! scalar all lane and warp bits are free, so only lane zero of warp zero stores it. A subsequent read can run on
+//! another thread before that store, and two stores by different threads can land in either order.
 //!
-//! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the
-//! program. Triton's common conversion lowers it to `gpu.barrier`. The two cases below require a straight-line
-//! parallel grid without assertions, so every thread reaches the barrier. One orders a whole write before a
-//! sliced read of the same write-only window. The other orders the loads of a masked exchange before its stores.
+//! A CTA-scoped `ttg.barrier` with both global read and write address spaces orders those accesses across the program.
+//! Triton's common conversion lowers it to `gpu.barrier`. The two cases below require a straight-line parallel grid
+//! without assertions, so every thread reaches the barrier. One orders a whole write before a sliced read of the same
+//! write-only window. The other orders the loads of a masked exchange before its stores.
 //!
 //! Software pipelining can move eligible loads, including those feeding dots, into earlier iterations of an inner
 //! `scf.for`. Triton's loop scheduler excludes loops containing barriers or assertions and does not schedule
@@ -101,39 +105,39 @@
 //!   - A write-only window stays in global memory when it is never read and, unless it is a scalar, which only the
 //!     first thread of a program ever stores, it is written by at most one access of the entry region, outside control
 //!     flow. A mutated read-write window stays in global memory when only the entry region accesses it, all reads
-//!     precede its only write, and no swap uses its old value. Each such non-scalar window changes at every
-//!     step of each sequential axis with more than one step (i.e., its mapping tiles that axis).
-//!   - A parameter used exclusively by direct tile stores also stays in global memory when every pair of stores
-//!     targets disjoint intervals on a common axis of one view and every grid axis is parallel.
+//!     precede its only write, and no swap uses its old value. Each such non-scalar window changes at every step of
+//!     each sequential axis with more than one step (i.e., its mapping tiles that axis).
+//!   - A parameter used exclusively by direct tile stores also stays in global memory when every pair of stores targets
+//!     disjoint intervals on a common axis of one view and every grid axis is parallel.
 //!   - Every other mutable window that is not accumulated atomically is promoted. A window that cannot be promoted
 //!     (i.e., one with a partial access, or one that a sequential axis tiles inside the loop of an axis along which it
 //!     repeats) is rejected with the reason why global memory would need ordering.
 //!   - A promoted write-only window is never loaded, so nothing can observe its store out of order, and one thread
 //!     stores each of its elements once per scope. The scopes of one program store distinct windows, because the axes
-//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint.
-//!     The old value of a swap of such a window is an SSA value, so it may flow anywhere.
+//!     outside a scope tile the window and the verifier proves that the windows of parallel programs are disjoint. The
+//!     old value of a swap of such a window is an SSA value, so it may flow anywhere.
 //!   - Apart from those tile stores, a mutated read-write parameter is accessed only through its whole window. Every
-//!     value read from it normally reaches memory only through elementwise updates of that parameter. The
-//!     values read from it include the old values of its swaps, and they may neither enter nor leave a region, which
-//!     also keeps them out of every predicate. The thread that stores an element then computes it from a load of the
-//!     same element, whose value the store depends on (in its own program order or through a layout conversion), so
-//!     that load cannot observe the store, and every other load of that element feeds no memory. For a promoted
-//!     window, that load is its entry load, that store is its exit store, and every update of the SSA value between
-//!     them is elementwise, so the argument is unchanged.
-//!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output.
-//!     A workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it,
-//!     the thread computing the output could load the element after a different thread had overwritten it.
+//!     value read from it normally reaches memory only through elementwise updates of that parameter. The values read
+//!     from it include the old values of its swaps, and they may neither enter nor leave a region, which also keeps
+//!     them out of every predicate. The thread that stores an element then computes it from a load of the same element,
+//!     whose value the store depends on (in its own program order or through a layout conversion), so that load cannot
+//!     observe the store, and every other load of that element feeds no memory. For a promoted window, that load is its
+//!     entry load, that store is its exit store, and every update of the SSA value between them is elementwise, so the
+//!     argument is unchanged.
+//!   - The old value of a promoted masked swap may also be stored directly to a whole, distinct write-only output. A
+//!     workgroup barrier before the swap orders the entry load of every thread before the exit store. Without it, the
+//!     thread computing the output could load the element after a different thread had overwritten it.
 //!   - A parameter that is accumulated atomically has no other access and is never promoted. Atomic updates are atomic
 //!     among themselves in every order, and the interpreter admits every order of floating-point accumulation.
 //!   - No non-atomic load in a sequential loop reads memory that another iteration of that loop stores. A mutated
-//!     window read through global memory changes at every step. A promoted window is loaded and stored outside
-//!     the loops of the axes along which it repeats and at a different window for every step of the axes that
-//!     tile it. Moving a load into an earlier iteration therefore never moves it past a store of the same memory.
-//!     Within a step, the entry load of a promoted read-write window precedes its exit store.
+//!     window read through global memory changes at every step. A promoted window is loaded and stored outside the
+//!     loops of the axes along which it repeats and at a different window for every step of the axes that tile it.
+//!     Moving a load into an earlier iteration therefore never moves it past a store of the same memory. Within a step,
+//!     the entry load of a promoted read-write window precedes its exit store.
 //!
-//! The verifier proves that different programs mutate disjoint windows or use only atomic accumulation. When a
-//! grid extent is zero, no body invocation is active. Admission still validates the body but skips ordering and
-//! promotion. Swaps can yield unobservable placeholders so that nested regions still have well-typed outputs.
+//! The verifier proves that different programs mutate disjoint windows or use only atomic accumulation. When a grid
+//! extent is zero, no body invocation is active. Admission still validates the body but skips ordering and promotion.
+//! Swaps can yield unobservable placeholders so that nested regions still have well-typed outputs.
 
 use std::collections::{HashMap, HashSet};
 
@@ -273,7 +277,7 @@ struct PromotedWindow<'c, 't> {
     value: Native<'c, 't>,
 }
 
-/// Bounded construction state; it owns no runtime buffers or compiler resources.
+/// Bounded construction state. It owns no runtime buffers or compiler resources.
 struct Lowering<'c, 't> {
     /// Context owning the complete generated module.
     context: &'c Context<'t>,
@@ -346,6 +350,7 @@ pub(super) fn lower_for_target<'c, 't>(
     };
     lowering.charge(call.parameters().len() + call.grid().rank())?;
     lowering.validate_scratch(kernel, schedule)?;
+
     let mut parameter_types = Vec::new();
     for parameter in call.parameters() {
         let r#type = parameter.r#type().into_owned();
@@ -362,6 +367,7 @@ pub(super) fn lower_for_target<'c, 't>(
         .collect::<Result<Vec<_>, Error>>()?;
     let arguments = pointer_types.iter().map(|pointer| (*pointer, location)).collect::<Vec<_>>();
     let mut block = context.block(&arguments);
+
     let count = call
         .grid()
         .parallel_count()
@@ -393,6 +399,7 @@ pub(super) fn lower_for_target<'c, 't>(
         .collect::<Result<Vec<_>, _>>()?;
     lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
     block.append_operation(tt::r#return(&[], location)?)?;
+
     let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
     module.body()?.append_operation(tt::func(
         "ryft_kernel",
@@ -403,6 +410,7 @@ pub(super) fn lower_for_target<'c, 't>(
         block.try_into()?,
         location,
     )?)?;
+
     if !module.verify()? {
         return Err(unsupported("kernel_call", "constructed Triton module failed native verification"));
     }
@@ -424,6 +432,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if shape.len() > 4 {
             return Err(unsupported("array", "tile rank exceeds four"));
         }
+
         let mut count = 1usize;
         let mut physical = Vec::new();
         for extent in shape {
@@ -512,6 +521,8 @@ impl<'c, 't> Lowering<'c, 't> {
         if bytes.chunks_exact(size).any(|chunk| chunk != &bytes[..size]) {
             return Err(unsupported("constant", "nonuniform array constants are not yet supported"));
         }
+
+        // Bitcast floating literals from integers to preserve signed zeros and NaN payloads.
         let mut bits = [0u8; 8];
         if !bytes.is_empty() {
             bits[..size].copy_from_slice(&bytes[..size]);
@@ -555,6 +566,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 validate_dimension(r#type)?;
             }
         }
+
         let mut values = vec![None; program.atoms().len()];
         for (id, value) in program.input_ids().iter().zip(inputs) {
             values[id.index()] = Some(*value);
@@ -564,6 +576,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 values[index] = Some(self.integer(block, value.extent() as i64)?);
             }
         }
+
         for instruction in program.instructions() {
             self.charge(1)?;
             let ArrayIrOperation::Dimension(operation) = instruction.operation() else { unreachable!() };
@@ -573,7 +586,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(program.output_ids().iter().map(|id| values[id.index()].unwrap()).collect())
     }
 
-    /// Emits total checked dimension arithmetic; effectful operations retain explicit unsupported diagnostics.
+    /// Emits total checked dimension arithmetic. Reports effectful operations as unsupported.
     fn dimension(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -583,6 +596,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if operation.effects().has_execution_effects() {
             return Err(unsupported(operation.name(), "dimension arithmetic must be proven total"));
         }
+
         let location = self.location;
         Ok(match operation {
             DimensionOperation::Constant(operation) => self.integer(block, operation.value().extent() as i64)?,
@@ -651,8 +665,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Nests the sequential grid axes from `axis` onward as `scf.for` loops in declared axis order, and lowers the body
     /// once at the innermost step over windows evaluated at `coordinates`. Parallel coordinates are already bound. The
-    /// promoted windows whose scope begins at `axis` start before those loops and are stored after them, and every
-    /// loop carries the values of all promoted windows whose scope encloses it.
+    /// promoted windows whose scope begins at `axis` start before those loops and are stored after them, and every loop
+    /// carries the values of all promoted windows whose scope encloses it.
     fn grid(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -664,6 +678,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let call = kernel.definition().operation();
         let opened = self.open_windows(block, call, pointers, coordinates, active, axis)?;
+
         if let Some(grid_axis) = call.grid().axes().get(axis) {
             if grid_axis.execution() == GridExecution::Parallel {
                 self.grid(block, kernel, pointers, coordinates, active, axis + 1)?;
@@ -677,14 +692,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 for value in &carried {
                     arguments.push((value.r#type()?, self.location));
                 }
+
                 let mut body = self.context.block(&arguments);
                 coordinates[axis] = body.argument(0)?.as_ref();
                 for (index, window) in self.windows.iter_mut().enumerate() {
                     window.value = body.argument(index + 1)?.as_ref();
                 }
+
                 self.grid(&mut body, kernel, pointers, coordinates, active, axis + 1)?;
                 let yielded = self.windows.iter().map(|window| window.value).collect::<Vec<_>>();
                 body.append_operation(scf::r#yield(&yielded, self.location)?)?;
+
                 let operation = block.append_operation(scf::r#for(
                     lower,
                     upper,
@@ -729,6 +747,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (id, value) in region.input_ids().iter().zip(inputs) {
             values[id.index()] = Some(value.clone());
         }
+
         for (index, atom) in region.atoms().iter().enumerate() {
             if let ArrayIrType::Dimension(r#type) = atom.r#type().as_ref() {
                 validate_dimension(r#type)?;
@@ -745,8 +764,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         // A folded path may be repeated by many accesses. Cache only its immutable address calculations, never the
-        // loaded value or memory effect. Atom and binding identities are local to this region, and the complete
-        // ordered path is part of the key; separate region invocations construct independent caches and native SSA.
+        // loaded value or memory effect. Atom and binding identities are local to this region, and the complete ordered
+        // path is part of the key. Each region invocation constructs its own cache and native SSA values.
         let mut views = HashMap::<_, Reference<'c, 't>>::new();
 
         // Only whole, direct uses survive scratch validation. A copy loads its source now but leaves the slot
@@ -772,6 +791,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 values[id.index()].as_ref().ok_or_else(|| unsupported(operation.name(), "expected a bound input"))
             };
             let operands = instruction.inputs();
+
             match operation {
                 KernelOperation::Scratch(_) => {
                     scratch.insert(instruction.outputs()[0], None);
@@ -814,6 +834,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 if descriptor.transforms().is_empty() {
                     continue;
                 }
+
                 let key = (
                     instruction.inputs()[input_index],
                     descriptor.transforms(),
@@ -843,6 +864,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
                 inputs[input_index] = LoweringValue::Reference(reference);
             }
+
+            // The transformed views now include the dynamic indices. Only the base operands belong to the operation.
             if descriptors.iter().any(Option::is_some) {
                 inputs.truncate(operation.base_input_count());
             }
@@ -904,6 +927,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             append(block, arith::extsi(value, wide, location)?)?
                         };
                     }
+
                     if !operation.is_infallible_for(data_type)
                         && scalar_values.get_or_insert_with(|| known_scalars(region))[instruction.outputs()[0].index()]
                             .is_none()
@@ -929,8 +953,9 @@ impl<'c, 't> Lowering<'c, 't> {
                             )?,
                         )?;
                         let valid = append(block, arith::andi(above, below, location)?)?;
-                        // A zero-sized parallel grid still launches one inactive program. Keep validating
-                        // the region, but that program must neither touch memory nor report a bounds failure.
+
+                        // A zero-sized parallel grid still launches one inactive program. Keep validating the region,
+                        // but that program must neither touch memory nor report a bounds failure.
                         if !empty_grid {
                             block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
                         }
@@ -946,6 +971,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     })?;
                     vec![LoweringValue::Native(self.integer(block, extent as i64)?)]
                 }
+
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
@@ -964,8 +990,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![LoweringValue::Native(std::mem::replace(&mut self.windows[window].value, native(1)?))]
                 }
 
-                // Empty grids skip promotion. A nested region can still yield a swap result, so bind an
-                // unobservable value of the right type without issuing a load or store.
+                // Empty grids skip promotion. A nested region can still yield a swap result, so bind an unobservable
+                // value of the right type without issuing a load or store.
                 KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) if empty_grid => vec![inputs[1].clone()],
                 KernelOperation::MaskedSwap(_) if empty_grid => vec![inputs[3].clone()],
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
@@ -994,6 +1020,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?;
                     let zero = self.splat(block, zero, DataType::F32, &reference.shape)?;
                     let r#type = self.r#type(DataType::F32, &reference.shape)?;
+
                     let old =
                         append(block, tt::load(pointer, Some(valid), Some(zero), None, false, r#type, location)?)?;
                     let sum = append(block, arith::addf(old, update, location)?)?;
@@ -1016,6 +1043,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?)?;
                     vec![]
                 }
+
                 KernelOperation::TileLoad(_) | KernelOperation::TileStore(_) => {
                     let (shape, proof) = match operation {
                         KernelOperation::TileLoad(load) => {
@@ -1030,11 +1058,13 @@ impl<'c, 't> Lowering<'c, 't> {
                         TileLoadWindowError::Type(error) => Error::Type(error),
                         TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
                     })?;
+
                     let mut reference = inputs[0].reference()?.clone();
                     reference.shape = shape.to_vec();
                     for (axis, start) in reference.starts.iter_mut().enumerate() {
                         *start = append(block, arith::addi(*start, native(axis + 1)?, location)?)?;
                     }
+
                     let value = native(inputs.len() - 1)?;
                     if matches!(operation, KernelOperation::TileStore(_)) {
                         self.write(block, &reference, value, None)?;
@@ -1044,6 +1074,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         vec![LoweringValue::Native(self.read(block, &reference, None, other)?)]
                     }
                 }
+
                 KernelOperation::MaskedLoad(_) if let Some(window) = self.promoted(inputs[0].reference()?) => {
                     let mask = self.intersect_mask(block, inputs[0].reference()?, native(1)?)?;
                     let value = self.windows[window].value;
@@ -1092,6 +1123,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     vec![LoweringValue::Native(self.validity(block, inputs[0].reference()?)?.1)]
                 }
+
                 KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
                     let branches =
                         [region.with_id(instruction.regions()[0])?, region.with_id(instruction.regions()[1])?];
@@ -1143,13 +1175,14 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         let location = self.location;
 
-        // Both branches start from the values of the promoted windows before the condition and yield their
-        // ordinary outputs followed by the values of those windows.
+        // Both branches start from the values of the promoted windows before the condition and yield their ordinary
+        // outputs followed by the values of those windows.
         let carried = self.windows.iter().map(|window| window.value).collect::<Vec<_>>();
         let mut lower_branch = |branch_region| -> Result<_, Error> {
             for (window, value) in self.windows.iter_mut().zip(&carried) {
                 window.value = *value;
             }
+
             let mut branch = self.context.block_with_no_arguments();
             let outputs = self.region(&mut branch, branch_region, &inputs[1..], empty_grid)?;
             let mut yielded = outputs
@@ -1163,6 +1196,7 @@ impl<'c, 't> Lowering<'c, 't> {
             branch.append_operation(scf::r#yield(&yielded, location)?)?;
             Ok((branch, outputs, yielded))
         };
+
         let [then_region, else_region] = regions;
         let (then_branch, then_outputs, yielded) = lower_branch(then_region)?;
         let (else_branch, else_outputs, _) = lower_branch(else_region)?;
@@ -1176,6 +1210,7 @@ impl<'c, 't> Lowering<'c, 't> {
             location,
         )?)?;
 
+        // A reference shared by both branches keeps its binding and consumes no `scf.if` result.
         let mut position = 0;
         let mut results = Vec::new();
         for (then_output, else_output) in then_outputs.iter().zip(&else_outputs) {
@@ -1195,6 +1230,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
         }
+
         for window in &mut self.windows {
             window.value = operation.result(position)?.as_ref();
             position += 1;
@@ -1218,8 +1254,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
         let location = self.location;
 
-        // The loop carries its ordinary inputs, then the values of the promoted windows, and then its
-        // iteration counter.
+        // The loop carries its ordinary inputs, the promoted window values and the iteration counter, in that order.
         let mut initial = inputs
             .iter()
             .filter_map(|input| match input {
@@ -1245,8 +1280,8 @@ impl<'c, 't> Lowering<'c, 't> {
             arith::cmpi(counter, limit, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
         )?;
 
-        // The semantic bound is checked before the condition, including reference writes or assertions
-        // in that condition. A Boolean conjunction would evaluate the condition once too often.
+        // The semantic bound is checked before the condition, including reference writes or assertions in that
+        // condition. A Boolean conjunction would evaluate the condition once too often.
         for (window, value) in self.windows.iter_mut().zip(&entering) {
             window.value = *value;
         }
@@ -1285,6 +1320,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (index, window) in self.windows.iter_mut().enumerate() {
             window.value = after.argument(count + index)?.as_ref();
         }
+
         let next = self.region(&mut after, body_region, &after_values, empty_grid)?;
         let mut yielded = Vec::new();
         for (input, value) in inputs.iter().zip(&next) {
@@ -1299,6 +1335,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
         }
+
         yielded.extend(self.windows.iter().map(|window| window.value));
         let counter = after.argument(types.len() - 1)?.as_ref();
         let one = self.integer(&mut after, 1)?;
@@ -1372,8 +1409,8 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
 
 /// Bounds symbolic indexing so window-origin additions remain representable before masking.
 fn validate_dimension(r#type: &ryft_core::DimensionType) -> Result<(), Error> {
-    // Indirect tile indices can use the full U32 range before clipping. All offsets and products are I64,
-    // with each checked dimension result validated independently before it becomes another operand.
+    // Indirect tile indices can use the full U32 range before clipping. All offsets and products are I64, with each
+    // checked dimension result validated independently before it becomes another operand.
     if r#type.bounds().upper().is_none_or(|upper| upper as u64 > u64::from(u32::MAX) + 1) {
         return Err(unsupported("dimension", "dimension bounds must fit the unsigned 32-bit indexing domain"));
     }
@@ -1784,7 +1821,7 @@ mod tests {
         }
     }
 
-    /// The condition writes one and the body writes two; a bound of one must leave two in the output.
+    /// The condition writes one and the body writes two. A bound of one must leave two in the output.
     fn condition_write_definition() -> ryft_kernels::KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -1794,6 +1831,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = condition.add_input(call.parameters()[0].body_type());
         let one = condition.add_constant(ArrayIrValue::Array(Array::scalar(1.0f32).unwrap()));
@@ -1808,6 +1846,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = body.add_input(call.parameters()[0].body_type());
         let two = body.add_constant(ArrayIrValue::Array(Array::scalar(2.0f32).unwrap()));
@@ -1819,6 +1858,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = entry.add_input(call.parameters()[0].body_type());
         let condition = entry.import_region(condition.entry_region_ref());
@@ -1841,9 +1881,8 @@ mod tests {
     const IN_BOUNDS_REASON: &str =
         "in-bounds tile loads require start bounds that prove the window lies inside the source view";
 
-    /// Builds a tile load that reads two elements with the padding value −1 at the constant element
-    /// start `start` of the view that `transforms` select from the four element input, and stores them in the two
-    /// element output.
+    /// Builds a tile load that reads two elements with the padding value −1 at the constant element start `start` of
+    /// the view that `transforms` select from the four element input, and stores them in the two element output.
     fn tile_load_definition(
         boundary: BoundaryPolicy,
         start: usize,
@@ -1865,6 +1904,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()));
@@ -1899,6 +1939,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let untaken_branch = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -1911,6 +1952,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let load = |builder: &mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation>, source| {
             let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap()));
             let other = builder.add_constant(ArrayIrValue::Array(Array::scalar(-1f32).unwrap()));
@@ -1941,6 +1983,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut padding = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         padding.add_input(untaken_branch.parameters()[0].body_type());
         let fill = padding.add_constant(ArrayIrValue::Array(Array::vector(vec![-1f32, -1.0]).unwrap()));
@@ -1951,6 +1994,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = untaken_branch
             .body_input_types()
@@ -1997,6 +2041,7 @@ mod tests {
             references[2].write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
         })
         .unwrap();
+
         let diagonal = |value: f32| {
             let elements = (0..32 * 32).map(|index| if index % 33 == 0 { value } else { 0.0 }).collect::<Vec<_>>();
             Array::from_elements(r#type.clone(), &elements).unwrap()
@@ -2072,12 +2117,15 @@ mod tests {
         let synchronous = scratch_copy::definition(&r#type).unwrap();
         let asynchronous = async_copy::definition(&r#type).unwrap();
         let context = Context::new();
+
+        // The 67 F32 elements occupy 268 bytes. Aligning the copy destination to 16 bytes rounds this up to 272.
         for (definition, bytes) in [(&synchronous, 268), (&asynchronous, 272)] {
             assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input.clone()]));
             let module = lowered_module(definition);
             assert_eq!(module.matches("tt.load").count(), 1);
             assert_eq!(module.matches("tt.store").count(), 1);
             assert!(module.contains("tensor<128xf32>"));
+
             let kernel = definition.verify().unwrap();
             let options = Options::default();
             let schedule = KernelSchedule::new().with_maximum_scratch_bytes(bytes);
@@ -2086,11 +2134,13 @@ mod tests {
             assert!(matches!(lower(&context, &kernel, &options, &limited).map_err(Error::into_cause),
                 Err(Error::Unsupported { operation: "scratch", reason })
                 if reason == "aligned allocations exceed the scratch budget"));
+
             let small = options.with_construction_limits(1024, 127).unwrap();
             assert!(matches!(lower(&context, &kernel, &small, &schedule).map_err(Error::into_cause),
                 Err(Error::Unsupported { operation: "array", reason })
                 if reason == "physical tile exceeds the element budget"));
         }
+
         assert_eq!(lowered_module(&synchronous), lowered_module(&asynchronous));
     }
 
@@ -2104,6 +2154,7 @@ mod tests {
         let shared = copy.batched(2, &[None, Some(0)], 10).unwrap();
         let empty = copy.batched(0, &[Some(0), Some(0)], 10).unwrap();
         let context = Context::new();
+
         for (definition, shape, batches, shared_input) in [
             (&leading, vec![2, 67], 2, false),
             (&interior, vec![67, 2], 2, false),
@@ -2119,6 +2170,7 @@ mod tests {
             let expected = if shared_input { input_values.repeat(2) } else { values };
             let expected = Array::from_elements(output_type.clone(), &expected).unwrap();
             assert_eq!(definition.interpret(vec![input], 10), Ok(vec![expected]));
+
             let kernel = definition.verify().unwrap();
             let schedule = KernelSchedule::new().with_maximum_scratch_bytes(272);
             let lowered = lower(&context, &kernel, &Options::default(), &schedule).unwrap();
@@ -2147,17 +2199,22 @@ mod tests {
             let b = context.async_copy(&references[1], &second)?;
             context.wait(&b)?;
             context.wait(&a)?;
+
+            // Overwriting the first slot after the read must leave the saved value intact.
             let snapshot = first.read()?;
             first.write(&second.read()?)?;
             references[2].write(&snapshot)
         })
         .unwrap();
+
         let input = Array::vector(vec![1f32, 2.0, 3.0]).unwrap();
         let other = Array::vector(vec![4f32, 5.0, 6.0]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone(), other], 1), Ok(vec![input]));
+
         let context = Context::new();
         let kernel = definition.verify().unwrap();
         let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+
         let mut loads = Vec::new();
         let mut stores = Vec::new();
         lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
@@ -2277,11 +2334,13 @@ mod tests {
         let negatives = Array::vector(values.iter().map(|x| x.min(0.0)).collect::<Vec<_>>()).unwrap();
         let input = Array::vector(values).unwrap();
         assert_eq!(extract_negatives(&input), Ok((retained, negatives)));
+
         let definition = extract_negatives::definition(&input.r#type()).unwrap();
         let verified = definition.verify().unwrap();
         let ordering = validate_memory_ordering(&verified).unwrap();
         assert_eq!(ordering.promotions, [Promotion { parameter: 0, axis: 0 }]);
         assert_eq!(ordering.barriers_before.len(), 1);
+
         let context = Context::new();
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default());
         if DialectHandle::triton_ttg().is_err() {
@@ -2315,6 +2374,7 @@ mod tests {
         let grid = Grid::new(vec![GridAxis::sequential(3usize)]).unwrap();
         let sequential = KernelCallOperation::new(grid, parallel.parameters().to_vec()).unwrap();
         let mutable = definition.with_parameter_access(1, KernelParameterAccess::ReadWrite).unwrap();
+
         for (call, computed, checked) in [
             (&sequential, false, false),
             (parallel, true, false),
@@ -2323,6 +2383,7 @@ mod tests {
         ] {
             let rejected = KernelDefinition::trace(call.clone(), |(references, _)| {
                 let context = references[0].context();
+
                 // An unrelated checked conversion can stop a thread before it reaches the barrier.
                 if checked {
                     let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
@@ -2335,6 +2396,7 @@ mod tests {
                         &[scalar],
                     )?;
                 }
+
                 let value = references[0].read()?;
                 let mask = context.window_mask(&references[0])?;
                 let previous = context.masked_swap(&references[0], &value, &mask, 0.0f32)?;
@@ -2342,6 +2404,7 @@ mod tests {
                 references[1].write(&output)
             })
             .unwrap();
+
             assert_eq!(rejected.body().effects().classes().contains(EffectClass::OrderedAssertion), checked);
             assert_eq!(
                 rejection(&rejected),
@@ -2359,10 +2422,12 @@ mod tests {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
+
         let compiler = Compiler::new();
         let vector = ArrayType::new_static(DataType::F32, [67]);
         let options = Options::default();
         let schedule = KernelSchedule::default();
+
         for definition in [
             scratch_copy::definition(&vector).unwrap(),
             async_copy::definition(&vector).unwrap(),
@@ -2557,6 +2622,7 @@ mod tests {
             definition.interpret(vec![Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap()], 1),
             Ok(vec![Array::matrix(2, 3, vec![2f32, 4.0, 6.0, 8.0, 10.0, 12.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -2736,6 +2802,7 @@ mod tests {
             ),
             Ok(vec![Array::vector(vec![11f32, 22.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -2882,6 +2949,7 @@ mod tests {
             ),
             Ok(vec![Array::vector(vec![11f32, 22.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3017,6 +3085,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1f32, 2.0, 3.0, 4.0]).unwrap()], 2),
             Ok(vec![Array::vector(vec![4f32, 6.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3142,9 +3211,9 @@ mod tests {
 
     #[test]
     fn test_lower_promoted_carried_accumulation_masked_edges() {
-        // The second output window and the input windows of the last row and column cross the ends of their arrays.
-        // The masked accumulation selects only valid elements of the promoted value, and its final store is masked by
-        // the window validity, so the padding element of the output is never stored.
+        // The second output window and the input windows of the last row and column cross the ends of their arrays. The
+        // masked accumulation selects only valid elements of the promoted value, and its final store is masked by the
+        // window validity, so the padding element of the output is never stored.
         let definition = row_sums::definition(&ArrayType::new_static(DataType::F32, [3, 3])).unwrap();
         assert_eq!(
             definition
@@ -3183,6 +3252,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
             Ok(vec![Array::vector(vec![2f32, 4.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3363,13 +3433,13 @@ mod tests {
 
     #[test]
     fn test_lower_promoted_read_after_write() {
-        // The reads of the output return the value that the first write left in its promoted value, so the output is
-        // never loaded.
+        // Both reads use the value from the first write, so the promoted output never needs a load.
         let definition = copy_and_double::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
             Ok(vec![Array::vector(vec![2f32, 4.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3480,6 +3550,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1f32, 2.0, 3.0, 4.0]).unwrap()], 1),
             Ok(vec![Array::vector(vec![0f32, 0.0, 3.0, 4.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3609,6 +3680,7 @@ mod tests {
             ),
             Ok(vec![Array::vector(vec![14f32, 26.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -3757,13 +3829,14 @@ mod tests {
 
     #[test]
     fn test_lower_promoted_read_write_loop() {
-        // The `while` loop carries the promoted value after its ordinary carries and before its iteration counter,
-        // and its condition yields the value unchanged.
+        // The `while` loop carries the promoted value after its ordinary carries and before its iteration counter, and
+        // its condition yields the value unchanged.
         let definition = double_repeatedly::definition(&ArrayType::new_static(DataType::F32, [2])).unwrap();
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
             Ok(vec![Array::vector(vec![4f32, 8.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4035,6 +4108,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
+
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 if body_assertion {
@@ -4051,6 +4125,7 @@ mod tests {
                 references[0].write(&references[0].read()?)
             })
             .unwrap();
+
             let verified = definition.verify().unwrap();
             assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
             assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
@@ -4071,6 +4146,7 @@ mod tests {
         let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
         let definition = tile_load_definition(BoundaryPolicy::Masked, 3, vec![]);
         assert_eq!(definition.interpret(vec![source.clone()], 1), Ok(vec![Array::vector(vec![9f32, -1.0]).unwrap()]));
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4240,6 +4316,7 @@ mod tests {
         assert_eq!(rejection(&empty_grid), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
         assert_eq!(untaken_branch.interpret(vec![source], 1), Ok(vec![Array::vector(vec![-1f32, -1.0]).unwrap()]));
         assert_eq!(rejection(&untaken_branch), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = builder.add_input(
             KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly)
@@ -4273,6 +4350,7 @@ mod tests {
             definition.interpret(vec![Array::vector(vec![1f32, 2.0]).unwrap()], 1),
             Ok(vec![Array::vector(vec![1f32, 2.0, -1.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4392,6 +4470,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap()]));
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4473,6 +4552,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap()]));
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4561,6 +4641,7 @@ mod tests {
             definition.interpret(vec![], 1),
             Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap(), Array::vector(vec![5f32, 5.0, -1.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4769,6 +4850,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![5f32, 5.0]).unwrap()]));
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -4878,6 +4960,7 @@ mod tests {
             ),
             Ok(vec![Array::vector(vec![1f32, 0.0, 3.0]).unwrap()]),
         );
+
         assert_eq!(
             lowered_module(&definition),
             indoc! {"
@@ -5044,6 +5127,7 @@ mod tests {
                     vec![],
                 )
                 .unwrap();
+
             let context = Context::new();
             let mut lowering = lowering(&context);
             let mut block = context.block_with_no_arguments();

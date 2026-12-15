@@ -35,15 +35,14 @@ impl<P: Parameter> AddNoiseState<P> {
     }
 }
 
-/// Transformation that adds annealed Gaussian noise to the updates, following
-/// [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807). At step `t`, counting from `1`, it replaces each
-/// update `g` with `g + σ · n`, where `σ = √(η / tᵞ)` is the standard deviation and `n` is standard normal noise with
-/// the shape of `g`.
+/// Transformation that adds annealed Gaussian noise to the updates, following [Neelakantan et al.
+/// (2015)](https://arxiv.org/abs/1511.06807). At step `t`, counting from `1`, it replaces each update `g` with `g + σ ·
+/// n`, where `σ = √(η / tᵞ)` is the standard deviation and `n` is standard normal noise with the shape of `g`.
 ///
 /// The ThreeFry generator starts at `[seed, 0]`. Each update splits its state in two, keeping one state for the next
 /// update and splitting the other into one sampling state per leaf. A zero variance scale skips sampling and returns
-/// the input unchanged, but still advances the step count and generator state. A seed gives deterministic results.
-/// The key derivation differs from that of JAX, so the same seed can give different samples across the two libraries.
+/// the input unchanged, but still advances the step count and generator state. A seed gives deterministic results. The
+/// key derivation differs from that of JAX, so the same seed can give different samples across the two libraries.
 /// Sampling uses the statistic data type of each leaf (i.e., `f32`, or `f64` for `f64` leaves) and requires the
 /// [`Random`] capability.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,8 +112,8 @@ impl<P: OptimizerValue + Random> Optimizer<P> for AddNoise {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
 
-        // Advance the count and generator even when the variance is zero. Bypass the power and sampling entirely
-        // in that case so that a large negative exponent cannot turn the zero scale into a NaN.
+        // Advance the count and generator even when the variance is zero. Bypass the power and sampling entirely in
+        // that case so that a large negative exponent cannot turn the zero scale into a NaN.
         let count = increment_count(&state.count)?;
         let (_, mut keys) = state.random_state.split_rng_key(2)?;
         let sampling_state = keys.remove(1);

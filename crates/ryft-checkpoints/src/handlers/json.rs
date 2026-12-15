@@ -110,6 +110,7 @@ mod tests {
         let directory = CheckpointPath::from(temporary.path());
         let handler = JsonHandler::new("state.json").unwrap();
         let checkpointable = json!({"step": 3, "names": ["a", "b"]});
+
         assert_eq!(handler.save(&directory, &checkpointable, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(
             std::fs::read_to_string(temporary.path().join("state.json")).unwrap(),

@@ -53,9 +53,9 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 /// ```
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
-/// `t − 1`. The momentum `mₜ` starts at zero and decays with the rate `β`. The function `sign` maps each real element
-/// to `−1`, `0`, or `1` and preserves NaNs. All operations are element-wise.
+/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at `t
+/// − 1`. The momentum `mₜ` starts at zero and decays with the rate `β`. The function `sign` maps each real element to
+/// `−1`, `0`, or `1` and preserves NaNs. All operations are element-wise.
 ///
 /// By default, the optimizer chains [`ScaleBySign`] and [`ScaleBySchedule::learning_rate`] without momentum.
 /// [`Self::with_momentum`] sets `β` (e.g., `0.9` for Signum) and prepends an [`Ema`] without bias correction.
@@ -78,8 +78,8 @@ pub struct SignSgd<Sc: Schedule> {
 }
 
 impl<Sc: Schedule> SignSgd<Sc> {
-    /// Creates a new [`SignSgd`] without momentum with the learning rate schedule `learning_rate` (e.g., an `f64` for
-    /// a constant learning rate).
+    /// Creates a new [`SignSgd`] without momentum with the learning rate schedule `learning_rate` (e.g., an `f64` for a
+    /// constant learning rate).
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             momentum: None,
@@ -158,6 +158,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for SignSgd<Sc> {
                 });
             }
         };
+
         let (updates, ()) = ScaleBySign::new().update(updates, (), parameters, arguments)?;
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
         Ok((updates, SignSgdState { momentum, learning_rate }))
@@ -205,10 +206,10 @@ impl<P: Parameter, S> LionState<P, S> {
 /// the `t − 1` updates applied before the current one. The momentum `mₜ` starts at zero and decays with the rate `β₂`,
 /// `β₁` is the interpolation coefficient of the update, which reads the momentum before it is updated, and `λ` is the
 /// rate of the decoupled weight decay. All operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.99`, and
-/// `λ = 1e-3`, with [`LionMode::Hard`]. [`Self::with_mode`] replaces the sign of the interpolation `x` with
-/// `tanh(κ · x)` for the sharpness `κ` of [`LionMode::Smooth`], or with `x` itself where `|x| < 1` and `sign(x)`
-/// elsewhere for [`LionMode::Refined`]. [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that
-/// the mask selects, and [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is stored.
+/// `λ = 1e-3`, with [`LionMode::Hard`]. [`Self::with_mode`] replaces the sign of the interpolation `x` with `tanh(κ ·
+/// x)` for the sharpness `κ` of [`LionMode::Smooth`], or with `x` itself where `|x| < 1` and `sign(x)` elsewhere for
+/// [`LionMode::Refined`]. [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask
+/// selects, and [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is stored.
 ///
 /// It is the chain of [`ScaleByLion`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`].
 ///
@@ -379,9 +380,9 @@ impl<P: Parameter, S> RpropState<P, S> {
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
 /// is the update added to them. The initial step size is the constant learning rate `η` clipped to the configured
-/// bounds (i.e., `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`). A nonzero product `pₜ` scales each step size by the growth factor `η₊`
-/// or the shrinkage factor `η₋` and clips the result to the same bounds. A zero product keeps the previous step size.
-/// All operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
+/// bounds (i.e., `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`). A nonzero product `pₜ` scales each step size by the growth factor `η₊` or
+/// the shrinkage factor `η₋` and clips the result to the same bounds. A zero product keeps the previous step size. All
+/// operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
 ///
 /// The stored step `dₜ` starts at zero and resets to zero where the gradient changes sign. This implementation applies
 /// the previous step `dₜ₋₁` where `pₜ ≥ 0`, so its updates lag those in the paper by one step and the first update is
@@ -432,8 +433,8 @@ impl Rprop {
         Ok(self)
     }
 
-    /// Returns this optimizer with all step sizes, including the initial one, clipped to
-    /// `[minimum_step_size, maximum_step_size]`.
+    /// Returns this optimizer with all step sizes, including the initial one, clipped to `[minimum_step_size,
+    /// maximum_step_size]`.
     ///
     /// # Errors
     ///

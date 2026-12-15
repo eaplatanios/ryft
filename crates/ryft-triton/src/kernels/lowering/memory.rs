@@ -170,6 +170,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
             None => valid,
         };
+
         append(
             block,
             tt::load(
@@ -207,6 +208,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
             None => valid,
         };
+
         block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
         Ok(())
     }
@@ -262,7 +264,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         }
 
                         // Resolve relative indices within the current view before applying its origin. Widen before
-                        // adding the extent, and add it only for negative values so even I64::MAX cannot overflow.
+                        // adding the extent, and add it only for negative values so even `i64::MAX` cannot overflow.
                         let wide = self.context.signless_integer_type(64);
                         let index = match data_type {
                             DataType::I32 => append(block, arith::extsi(index, wide, location)?)?,
@@ -270,6 +272,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             DataType::I64 => index,
                             _ => return Err(unsupported(operation, "requires an I32, U32 or I64 reference index")),
                         };
+
                         let zero = self.integer(block, 0)?;
                         let extent_value = self.integer(block, extent as i64)?;
                         let negative = append(
@@ -295,6 +298,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?,
                 )?;
                 reference.valid = append(block, arith::andi(reference.valid, valid, location)?)?;
+
+                // Keep the coordinate for address calculation after removing the axis from the view.
                 reference.fixed[reference.axes.remove(axis)] = Some(coordinate);
                 reference.starts.remove(axis);
                 reference.limits.remove(axis);
@@ -304,6 +309,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 if axes.iter().any(|axis| axis.stride() != 1) {
                     return Err(unsupported(operation, "strided reference transforms are unsupported"));
                 }
+
                 for (axis, selection) in axes.iter().enumerate() {
                     let offset = self.integer(block, selection.start() as i64)?;
                     let size = self.integer(block, selection.size() as i64)?;
@@ -383,6 +389,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let extent = self.integer(block, *extent as i64)?;
             limits.push(append(block, arith::addi(*start, extent, self.location)?)?);
         }
+
         let allocation = shape(&parameter.r#type())?;
         Ok(Reference {
             data_type: parameter.r#type().data_type(),
@@ -416,7 +423,7 @@ impl<'c, 't> Lowering<'c, 't> {
 }
 
 /// Follows scalar constants through checked tile coordinates. Unknown inputs and unsuccessful bounds checks never
-/// produce facts. In particular a clipped reference index does not prove that an unrelated tile coordinate is valid.
+/// produce facts. In particular, a clipped reference index does not prove that an unrelated tile coordinate is valid.
 pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>) -> Vec<Option<i64>> {
     let mut values = region
         .atoms()
@@ -434,6 +441,7 @@ pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOpe
             _ => None,
         })
         .collect::<Vec<_>>();
+
     for instruction in region.instructions() {
         let [output] = instruction.outputs() else { continue };
         values[output.index()] = known_scalar(region, instruction, &values);
@@ -469,9 +477,9 @@ fn known_scalar(
     }
 }
 
-/// The verifier separates writable program windows. Within one program, direct stores into a common view require
-/// no cross-thread ordering if their intervals on at least one axis are disjoint. Use the entire logical tile,
-/// including masked lanes, so the proof is independent of the runtime row and the number of valid tail lanes.
+/// The verifier separates writable program windows. Within one program, direct stores into a common view require no
+/// cross-thread ordering if their intervals on at least one axis are disjoint. Use the entire logical tile, including
+/// masked lanes, so the proof is independent of the runtime row and the number of valid tail lanes.
 fn validate_disjoint_tile_stores(
     body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     accesses: &[(InstructionId, ReferenceAccess)],
@@ -508,6 +516,7 @@ fn validate_disjoint_tile_stores(
             };
             intervals.push(interval);
         }
+
         intervals.sort_unstable();
         let Some(pair) = intervals.windows(2).find(|pair| pair[0].1 > pair[1].0) else {
             return Ok(());
@@ -517,16 +526,16 @@ fn validate_disjoint_tile_stores(
     Err(conflict)
 }
 
-/// Selects the windows to promote to SSA values and the accesses that need workgroup barriers. Rejects the kernel
-/// when neither mechanism can order dependent accesses across threads of one program.
+/// Selects the windows to promote to SSA values and the accesses that need workgroup barriers. Rejects the kernel when
+/// neither mechanism can order dependent accesses across threads of one program.
 pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
     let call = kernel.definition().operation();
     let body = kernel.definition().body().entry_region_ref();
     let references = kernel.definition().references();
     let analysis = references.analysis().analysis();
 
-    // A grid with a zero extent runs the body at no grid point, and the single program that its launch still runs
-    // masks every memory access by its inactive grid point, so no access needs ordering and nothing is promoted.
+    // A zero extent leaves no active grid points. The launch either skips the loop body or masks every memory access,
+    // so no window needs ordering or promotion.
     if call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0))) {
         return Ok(MemoryOrdering::default());
     }
@@ -565,6 +574,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
     let mut read_write = HashSet::new();
     let mut scalar_values = None;
+
     for (index, (parameter, summary)) in call.parameters().iter().zip(references.parameters()).enumerate() {
         let Some(summary) = summary else { continue };
 
@@ -590,6 +600,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                 accesses.iter().filter(|(_, accessed)| *accessed == root).map(|(access, _)| (*instruction, *access))
             })
             .collect::<Vec<_>>();
+
         if let Some((id, _)) = parameter_accesses
             .iter()
             .find(|(id, _)| matches!(instruction_at(*id).operation(), KernelOperation::TileStore(_)))
@@ -651,9 +662,9 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             continue;
         }
 
-        // A separable tiling identifies the axes along which this window changes. A mixed-radix tiling uses
-        // every varying grid coordinate, so no two steps can address the same window, even when several
-        // coordinates contribute to a single block index.
+        // A separable tiling identifies the axes along which this window changes. A mixed-radix tiling uses every
+        // varying grid coordinate, so no two steps can address the same window, even when several coordinates
+        // contribute to a single block index.
         let tiling = parameter.mapping().tiling_axes();
         let mixed_radix = tiling.is_none() && parameter.mapping().has_mixed_radix_tiling(call.grid());
         let tiles = |index| mixed_radix || tiling.as_ref().is_some_and(|axes| axes.contains(&Some(index)));
@@ -717,9 +728,9 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             None => {}
             Some(reason) if partial.is_some() || (tiling.is_none() && !mixed_radix) => return Err(reason),
             Some(reason) => {
-                // The window stays the same along every sequential axis from the axis that follows the last one that
-                // it tiles, so one SSA value can hold it across those axes. A window that some sequential axis tiles
-                // inside the loop of an axis along which it repeats changes inside that loop and keeps its reason.
+                // One SSA value can hold the window across all sequential axes after the last one that tiles it. If an
+                // outer axis repeats the window and an inner axis tiles it, the window changes within the outer loop
+                // and promotion cannot resolve the ordering conflict.
                 let mut axis = 0;
                 let mut repeats = false;
                 for (position, grid_axis) in call.grid().axes().iter().enumerate() {
@@ -739,6 +750,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                 ordering.promotions.push(Promotion { parameter: index, axis });
             }
         }
+
         if read_write_parameter {
             read_write.insert(root);
         }
@@ -757,9 +769,9 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
     Ok(ordering)
 }
 
-/// Restricts reads of a read-write parameter to elementwise updates of the same parameter. Only a direct store of
-/// the old value of a promoted masked exchange to a distinct output can use a workgroup barrier instead. Such values
-/// may not enter or leave a region, so `owner` names the operation attaching a nested region that cannot return them.
+/// Restricts reads of a read-write parameter to elementwise updates of the same parameter. Only a direct store of the
+/// old value of a promoted masked exchange to a distinct output can use a workgroup barrier instead. Such values may
+/// not enter or leave a region, so `owner` names the operation attaching a nested region that cannot return them.
 fn validate_read_write_values(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
     owner: Option<&'static str>,
@@ -849,9 +861,9 @@ fn validate_read_write_values(
             continue;
         }
 
-        // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry
-        // and reaches the barrier before any thread can store the final value. The verifier proves that the
-        // two parameters have disjoint storage and that parallel programs write disjoint windows of each.
+        // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry and
+        // reaches the barrier before any thread can store the final value. The verifier proves that the two parameters
+        // have disjoint storage and that parallel programs write disjoint windows of each.
         if let Some(barriers) = barriers_before.as_deref_mut()
             && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
             && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
@@ -866,6 +878,7 @@ fn validate_read_write_values(
             return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
         }
     }
+
     match owner {
         Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => Err(flow(owner)),
         _ => Ok(()),
@@ -940,8 +953,8 @@ mod tests {
         output.store(input.load_or(0u32));
     }
 
-    /// Doubles the same read-write window twice at each grid point. The second read needs the first write, so
-    /// lowering must either promote the window or reject the mapping.
+    /// Doubles the same read-write window twice at each grid point. The second read needs the first write, so lowering
+    /// must either promote the window or reject the mapping.
     fn flat_updates(axes: Vec<GridAxis>, stride: usize) -> KernelDefinition {
         let worker = MappingExpression::GridCoordinate(0);
         let step = MappingExpression::GridCoordinate(1);
@@ -965,8 +978,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Returns the launch grid and the memory accesses in loop order. The number of inputs distinguishes
-    /// masked accesses from unmasked accesses and loops with carried values from those without.
+    /// Returns the launch grid and the memory accesses in loop order. The number of inputs distinguishes masked
+    /// accesses from unmasked accesses and loops with carried values from those without.
     fn loop_accesses(kernel: &VerifiedKernel<'_>) -> ([u32; 3], Vec<String>) {
         let context = Context::new();
         let lowered = lower(&context, kernel, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1075,8 +1088,8 @@ mod tests {
 
     #[test]
     fn test_validate_memory_ordering_flat_workers() {
-        // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and
-        // the remaining workers in the final round have no elements to access.
+        // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and the
+        // remaining workers in the final round have no elements to access.
         let definition = copy_flat::definition(&ArrayType::new_static(DataType::U32, [320_001])).unwrap();
         let verified = definition.verify().unwrap();
         let ordering = validate_memory_ordering(&verified).unwrap();
@@ -1125,8 +1138,8 @@ mod tests {
         let colliding = flat_updates(vec![GridAxis::sequential(2usize), GridAxis::sequential(2usize)], 1);
         assert_eq!(colliding.verify().err(), Some(KernelInitializationError::OverlappingWindows { parameter: 0 }));
 
-        // Portable execution can enumerate these small read-write mappings. Neither a hole in the strides nor
-        // an unaccounted repetition qualifies for promotion through the mixed-radix proof.
+        // Portable execution can enumerate these small read-write mappings. Neither a hole in the strides nor an
+        // unaccounted repetition qualifies for promotion through the mixed-radix proof.
         let gapped = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)], 3);
         let repeated = flat_updates(
             vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize), GridAxis::sequential(2usize)],

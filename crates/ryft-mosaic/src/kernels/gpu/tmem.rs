@@ -20,55 +20,54 @@ const TMEM_COMPLETION_PROTOCOL: KernelExtensionCompletionProtocol =
 /// A datacenter Blackwell tensor-memory allocation and its ordered asynchronous operations.
 ///
 /// Tensor memory uses canonical reference types for logical contents and lifetime analysis. Its physical placement
-/// is established by `Allocate` and retained by the GPU compiler; an ordinary array or scratch reference cannot be
-/// substituted for that allocation. An accumulator has 128 rows for one CTA or 256 rows for a two-CTA cooperative
-/// program.
-/// Native target admission checks that the selected launch geometry implements those logical rows.
+/// is established by [`Self::Allocate`] or [`Self::AllocateScales`] and retained by the GPU compiler. An ordinary
+/// array or scratch reference cannot replace that allocation. An accumulator has 128 rows for one CTA or 256 rows
+/// for a two-CTA cooperative program. Native target admission checks that the launch geometry supports these rows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TmemOperation {
     /// Allocates uninitialized block scales with `F8E8M0FNU` or signed `F8E4M3FN` elements. Logical rows are multiples
-    /// of 32 in [32, 256]; each row contains `blocks` values. Native scale magnitudes and any allocation-owned sign
-    /// storage are physical components of the same reference and become initialized together after a copy wait.
+    /// of 32 from 32 through 256. Each row contains `blocks` values. Scale magnitudes and any sign storage belong
+    /// to the same reference and become initialized together after a copy wait.
     AllocateScales { rows: u16, blocks: u16, data_type: DataType },
 
-    /// Copies an immutable scale array into the second operand's allocation of the same type, returning a completion
-    /// token. Signed E4M3 scale signs are preserved separately from native magnitudes. Padding is zero-filled
-    /// physically; it is not part of the logical scale array. Neither physical component grants initialization before
-    /// the completion token is committed and awaited.
+    /// Copies an immutable scale array into the second input's allocation of the same type, returning a completion
+    /// token. Signed E4M3 scale signs are preserved separately from native magnitudes. The physical arrays include
+    /// zero padding outside the logical scale array. Both become initialized after [`Self::Commit`] and [`Self::Wait`].
     CopyScales,
 
-    /// Issues MXFP8 matrix multiplication using F8E4M3FN operands, unsigned exponent-only block32 scale references,
-    /// and the fifth operand's FP32 destination. Scale references have shapes `[M, K / 32]` and `[N, K / 32]`, with
-    /// `M` equal to 128 or 256. Native multiplication and FP32 accumulation define rounding; no BF16 prescaling or
-    /// scalar fallback is implied.
+    /// Issues MXFP8 matrix multiplication using F8E4M3FN inputs, unsigned exponent-only block32 scale references,
+    /// and the fifth input's F32 destination. Scale references have shapes `[M, K / 32]` and `[N, K / 32]`, with
+    /// `M` equal to 128 or 256. Native multiplication and F32 accumulation define rounding. This operation does
+    /// not prescale to BF16 or fall back to scalar arithmetic.
     MmaBlockScaled { accumulate: bool },
 
     /// Issues packed E2M1 matrix multiplication using signed E4M3FN block16 scale references. Inputs are packed U8
-    /// arrays `[M, K / 2]` and `[N, K / 2]`, scale references `[M, K / 16]` and `[N, K / 16]`, and an FP32 destination
+    /// arrays `[M, K / 2]` and `[N, K / 2]`, scale references `[M, K / 16]` and `[N, K / 16]`, and an F32 destination
     /// reference `[M, N]`. Negative scale signs move into the packed multiplicands without changing their magnitude.
     /// Within each byte, the low nibble stores the earlier contraction element. `M` is 128 or 256, `N` is a power of
-    /// two in [32, 256], and `K` is positive and divisible by 64. Native multiplication and FP32 accumulation define
-    /// rounding. `accumulate` requires an already initialized destination; tensor-wide scales and addends use
-    /// ordinary array operations after load.
+    /// two from 32 through 256, and `K` is positive and divisible by 64. Native multiplication and F32 accumulation
+    /// define rounding. `accumulate` requires an initialized destination. Tensor-wide scales and addends use ordinary
+    /// array operations after load.
     MmaNvfp4 { accumulate: bool },
 
-    /// Allocates an uninitialized FP32 tensor-memory matrix with 128 or 256 rows and a power-of-two column count in
-    /// 32..=512. Each participating CTA physically owns 128 rows.
+    /// Allocates an uninitialized F32 tensor-memory matrix with 128 or 256 rows and a power-of-two column count in
+    /// `32..=512`. Each participating CTA physically owns 128 rows.
     Allocate { rows: u16, columns: u16 },
 
-    /// Issues F16 or BF16 matrix multiplication into the third operand's FP32 tensor-memory reference. The first two
-    /// operands are immutable arrays shaped `[M, K]` and `[K, N]`, with `M` equal to 128 or 256. Returns a completion
+    /// Issues F16 or BF16 matrix multiplication into the third input's F32 tensor-memory reference. The first two
+    /// inputs are immutable arrays shaped `[M, K]` and `[K, N]`, with `M` equal to 128 or 256. Returns a completion
     /// token reference. With `accumulate`, the destination must already be initialized and its values are added to
     /// the product.
     Mma { accumulate: bool },
 
-    /// Associates the pending multiplication with its completion barrier without publishing destination writes.
+    /// Associates a pending matrix product or scale copy with its completion barrier. [`Self::Wait`] publishes
+    /// the destination writes.
     Commit,
 
-    /// Waits for a committed multiplication, publishes its writes, and consumes its completion-token reference.
+    /// Waits for a committed matrix product or scale copy, publishes its writes, and consumes its completion token.
     Wait,
 
-    /// Loads the initialized tensor-memory reference into an ordinary FP32 array, waiting for native loads to finish.
+    /// Loads the initialized tensor-memory reference into an ordinary F32 array, waiting for native loads to finish.
     Load,
 
     /// Releases a tensor-memory allocation after all its outstanding operations have completed.
@@ -142,7 +141,7 @@ impl Operation for TmemOperation {
             Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } => {
                 let (ArrayIrType::Array(left), ArrayIrType::Array(right)) = (&inputs[0], &inputs[1]) else {
                     return Err(TypeError::invalid(
-                        "block-scaled tensor-memory multiplication requires immutable array operands",
+                        "block-scaled tensor-memory multiplication requires immutable array inputs",
                     ));
                 };
                 let scale_left = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
@@ -188,13 +187,13 @@ impl Operation for TmemOperation {
                         concat!(
                             "nvfp4 tensor-memory multiplication requires packed U8 [M, K / 2] and [N, K / 2] arrays, ",
                             "F8E4M3FN block16 scales, and an F32 [M, N] destination, with M in {128, 256}, ",
-                            "positive K divisible by 64, and power-of-two N in [32, 256]"
+                            "positive K divisible by 64, and power-of-two N in [32, 256]",
                         )
                     } else {
                         concat!(
                             "block-scaled tensor-memory multiplication requires F8E4M3FN [M, K] and [K, N] arrays, ",
                             "F8E8M0FNU block32 scales, and an F32 [M, N] destination, with M in {128, 256}, ",
-                            "positive K divisible by 32, and power-of-two N in [32, 256]"
+                            "positive K divisible by 32, and power-of-two N in [32, 256]",
                         )
                     }));
                 }
@@ -215,18 +214,9 @@ impl Operation for TmemOperation {
                     .into(),
                 ])
             }
-            Self::Commit | Self::Wait => {
-                if inputs[0] != token {
-                    return Err(TypeError::invalid(format!("`{}` requires a completion-token reference", self.name())));
-                }
-                Ok(vec![])
-            }
             Self::Mma { .. } => {
-                let ArrayIrType::Array(left) = &inputs[0] else {
-                    return Err(TypeError::invalid("tensor-memory multiplication requires immutable array operands"));
-                };
-                let ArrayIrType::Array(right) = &inputs[1] else {
-                    return Err(TypeError::invalid("tensor-memory multiplication requires immutable array operands"));
+                let (ArrayIrType::Array(left), ArrayIrType::Array(right)) = (&inputs[0], &inputs[1]) else {
+                    return Err(TypeError::invalid("tensor-memory multiplication requires immutable array inputs"));
                 };
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
                 let left_shape = left.static_shape().map(|shape| shape.dimensions().to_vec());
@@ -249,6 +239,12 @@ impl Operation for TmemOperation {
                     )));
                 }
                 Ok(vec![token])
+            }
+            Self::Commit | Self::Wait => {
+                if inputs[0] != token {
+                    return Err(TypeError::invalid(format!("`{}` requires a completion-token reference", self.name())));
+                }
+                Ok(vec![])
             }
             Self::Load | Self::Release => {
                 let reference = <&ReferenceType<ArrayType>>::try_from(&inputs[0])?;
@@ -290,7 +286,8 @@ impl Operation for TmemOperation {
                 ReferenceEffect::Allocate { output_index: 0 },
             ])
         });
-        // Multiplication lists are indexed by `accumulate`: accumulating multiplications also read their accumulator.
+
+        // An accumulating multiplication also reads its destination. Index the lists by `accumulate`.
         static SCALED_MMA: LazyLock<[Effects; 2]> = LazyLock::new(|| {
             [ReferenceAccessMode::Write, ReferenceAccessMode::ReadWrite].map(|mode| {
                 declare(vec![
@@ -390,7 +387,8 @@ impl ReferenceAccessOperation for TmemOperation {
 }
 
 impl KernelExtension for TmemOperation {
-    fn semantic_key(&self, _identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+        let _ = identity;
         let mut key = b"ryft-mosaic.gpu.tmem.v2\0".to_vec();
         match self {
             Self::AllocateScales { rows, blocks, data_type } => {
@@ -450,13 +448,57 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{Context, InstructionId, ReferenceRead, ReferenceRoot, RegionId};
     use ryft_kernels::{
-        AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelInitializationError, KernelOperation,
-        KernelParameter, KernelParameterAccess, ScratchOperation, WaitOperation,
+        AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelError, KernelInitializationError,
+        KernelOperation, KernelParameter, KernelParameterAccess, ScratchOperation, WaitOperation,
     };
 
-    use crate::kernels::gpu::GpuOperation;
+    use crate::kernels::gpu::operations::GpuOperation;
 
     use super::*;
+
+    /// Stages a matrix product with explicit completion and lifetime operations to exercise the kernel verifier.
+    fn product_with_steps(steps: &[TmemOperation]) -> Result<KernelDefinition<GpuOperation>, KernelError> {
+        let parameters = [[128, 16], [16, 32]].map(|shape| {
+            KernelParameter::whole_array(ArrayType::new_static(DataType::F16, shape), KernelParameterAccess::ReadOnly)
+                .unwrap()
+        });
+        let operation = KernelCallOperation::new(Grid::empty(), parameters.into())?;
+        KernelDefinition::trace(operation, |(references, _)| {
+            let context = references[0].context();
+            let left = references[0].read()?;
+            let right = references[1].read()?;
+            let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
+            let allocation =
+                context.bind(KernelOperation::Extension(GpuOperation::Tmem(allocate)), vec![], &[])?.remove(0);
+            let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Mma { accumulate: false }));
+            let token = context.bind(operation, vec![], &[left, right, allocation.clone()])?.remove(0);
+            for &step in steps {
+                let input = match step {
+                    TmemOperation::Commit | TmemOperation::Wait => &token,
+                    TmemOperation::Release | TmemOperation::Load => &allocation,
+                    _ => panic!("expected an operation on the token or its destination"),
+                };
+                context.bind(
+                    KernelOperation::Extension(GpuOperation::Tmem(step)),
+                    vec![],
+                    std::slice::from_ref(input),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_tmem_operation() {
+        let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
+        let different = TmemOperation::Allocate { rows: 128, columns: 64 };
+        assert_eq!(allocate.to_string(), "mosaic_gpu.tmem.allocate [rows=128, columns=32]");
+        assert_eq!(format!("{allocate:?}"), "Allocate { rows: 128, columns: 32 }");
+        assert_eq!(allocate, TmemOperation::Allocate { rows: 128, columns: 32 });
+        assert_ne!(allocate, different);
+        let values = HashMap::from([(allocate, 1), (different, 2)]);
+        assert_eq!(values[&TmemOperation::Allocate { rows: 128, columns: 32 }], 1);
+    }
 
     #[test]
     fn test_tmem_operation_type_inference() {
@@ -464,8 +506,9 @@ mod tests {
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         assert_eq!(
             TmemOperation::Allocate { rows: 128, columns: 32 }.infer_output_types(&[], &[]),
-            Ok(vec![destination.clone()])
+            Ok(vec![destination.clone()]),
         );
+
         let inputs = [
             ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [128, 16])),
             ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [16, 32])),
@@ -477,13 +520,18 @@ mod tests {
         assert_eq!(TmemOperation::Wait.infer_output_types(&[token], &[]), Ok(vec![]));
         assert_eq!(
             TmemOperation::Load.infer_output_types(std::slice::from_ref(&destination), &[]),
-            Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [128, 32]))])
+            Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [128, 32]))]),
         );
         assert_eq!(TmemOperation::Release.infer_output_types(&[destination], &[]), Ok(vec![]));
-        assert!(matches!(TmemOperation::Allocate { rows: 128, columns: 48 }.infer_output_types(&[], &[]),
-            Err(TypeError::Invalid { message }) if message == "tensor-memory columns must be a power of two in [32, 512]"));
-        assert!(matches!(TmemOperation::Wait.infer_output_types(&inputs[..1], &[]),
-            Err(TypeError::Invalid { message }) if message == "`mosaic_gpu.tmem.wait` requires a completion-token reference"));
+
+        assert_eq!(
+            TmemOperation::Allocate { rows: 128, columns: 48 }.infer_output_types(&[], &[]),
+            Err(TypeError::invalid("tensor-memory columns must be a power of two in [32, 512]")),
+        );
+        assert_eq!(
+            TmemOperation::Wait.infer_output_types(&inputs[..1], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.tmem.wait` requires a completion-token reference")),
+        );
     }
 
     #[test]
@@ -495,10 +543,11 @@ mod tests {
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         assert_eq!(
             TmemOperation::CopyScales
-                .infer_output_types(&[scale_left.clone().into(), ReferenceType::new(scale_left.clone()).into(),], &[]),
-            Ok(vec![token.clone()])
+                .infer_output_types(&[scale_left.clone().into(), ReferenceType::new(scale_left.clone()).into()], &[]),
+            Ok(vec![token.clone()]),
         );
-        let mut inputs = vec![
+
+        let mut inputs = [
             ArrayType::new_static(DataType::F8E4M3FN, [128, 32]).into(),
             ArrayType::new_static(DataType::F8E4M3FN, [32, 32]).into(),
             ReferenceType::new(scale_left).into(),
@@ -507,46 +556,20 @@ mod tests {
         ];
         assert_eq!(
             TmemOperation::MmaBlockScaled { accumulate: false }.infer_output_types(&inputs, &[]),
-            Ok(vec![token])
+            Ok(vec![token]),
         );
         inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [32, 1])).into();
-        assert!(matches!(
+        assert_eq!(
             TmemOperation::MmaBlockScaled { accumulate: false }.infer_output_types(&inputs, &[]),
-            Err(TypeError::Invalid { message }) if message == concat!(
+            Err(TypeError::invalid(concat!(
                 "block-scaled tensor-memory multiplication requires F8E4M3FN [M, K] and [K, N] arrays, ",
                 "F8E8M0FNU block32 scales, and an F32 [M, N] destination, with M in {128, 256}, ",
                 "positive K divisible by 32, and power-of-two N in [32, 256]",
-            )
-        ));
+            ))),
+        );
         assert_eq!(
             TmemOperation::Release.infer_output_types(&[ReferenceType::new(scale_right).into()], &[]),
-            Ok(vec![])
-        );
-        assert_eq!(
-            TmemOperation::CopyScales.memory_semantics(),
-            Ok(KernelExtensionMemorySemantics::Asynchronous {
-                completion_output_index: 0,
-                protocol: TMEM_COMPLETION_PROTOCOL
-            })
-        );
-        assert_eq!(
-            TmemOperation::MmaBlockScaled { accumulate: false }.effects().reference_effects(),
-            &[
-                ReferenceEffect::Access { input_index: 2, mode: ReferenceAccessMode::Read },
-                ReferenceEffect::Access { input_index: 3, mode: ReferenceAccessMode::Read },
-                ReferenceEffect::Access { input_index: 4, mode: ReferenceAccessMode::Write },
-                ReferenceEffect::Allocate { output_index: 0 },
-            ]
-        );
-        assert_ne!(
-            allocation.semantic_key(&mut |_| 0).unwrap(),
-            TmemOperation::AllocateScales { rows: 128, blocks: 2, data_type: DataType::F8E8M0FNU }
-                .semantic_key(&mut |_| 0)
-                .unwrap()
-        );
-        assert_ne!(
-            TmemOperation::CopyScales.semantic_key(&mut |_| 0).unwrap(),
-            TmemOperation::MmaBlockScaled { accumulate: false }.semantic_key(&mut |_| 0).unwrap()
+            Ok(vec![]),
         );
     }
 
@@ -555,7 +578,7 @@ mod tests {
         let allocation = TmemOperation::AllocateScales { rows: 128, blocks: 8, data_type: DataType::F8E4M3FN };
         assert_eq!(
             allocation.infer_output_types(&[], &[]),
-            Ok(vec![ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [128, 8])).into(),])
+            Ok(vec![ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [128, 8])).into()]),
         );
         let signed = ArrayType::new_static(DataType::F8E4M3FN, [128, 8]);
         assert_eq!(
@@ -563,13 +586,15 @@ mod tests {
                 .infer_output_types(&[signed.clone().into(), ReferenceType::new(signed.clone()).into()], &[]),
             Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into()]),
         );
-        assert!(matches!(
-            TmemOperation::CopyScales.infer_output_types(&[
-                signed.into(), ReferenceType::new(ArrayType::new_static(DataType::F8E8M0FNU, [128, 8])).into(),
-            ], &[]),
-            Err(TypeError::Invalid { message }) if message == "tensor-memory scale copy requires identical F8E8M0FNU or F8E4M3FN array and reference types",
-        ));
-        let mut inputs = vec![
+        let unsigned = ReferenceType::new(ArrayType::new_static(DataType::F8E8M0FNU, [128, 8]));
+        assert_eq!(
+            TmemOperation::CopyScales.infer_output_types(&[signed.into(), unsigned.into()], &[]),
+            Err(TypeError::invalid(
+                "tensor-memory scale copy requires identical F8E8M0FNU or F8E4M3FN array and reference types",
+            )),
+        );
+
+        let mut inputs = [
             ArrayType::new_static(DataType::U8, [128, 64]).into(),
             ArrayType::new_static(DataType::U8, [32, 64]).into(),
             ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [128, 8])).into(),
@@ -579,7 +604,7 @@ mod tests {
         let operation = TmemOperation::MmaNvfp4 { accumulate: true };
         assert_eq!(
             operation.infer_output_types(&inputs, &[]),
-            Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into(),])
+            Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into()]),
         );
         let diagnostic = concat!(
             "nvfp4 tensor-memory multiplication requires packed U8 [M, K / 2] and [N, K / 2] arrays, ",
@@ -587,33 +612,59 @@ mod tests {
             "positive K divisible by 64, and power-of-two N in [32, 256]",
         );
         inputs[1] = ArrayType::new_static(DataType::U8, [64, 32]).into();
-        assert!(
-            matches!(operation.infer_output_types(&inputs, &[]), Err(TypeError::Invalid { message }) if message == diagnostic)
-        );
+        assert_eq!(operation.infer_output_types(&inputs, &[]), Err(TypeError::invalid(diagnostic)));
         inputs[1] = ArrayType::new_static(DataType::U8, [32, 64]).into();
         inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E8M0FNU, [32, 8])).into();
-        assert!(
-            matches!(operation.infer_output_types(&inputs, &[]), Err(TypeError::Invalid { message }) if message == diagnostic)
-        );
-        assert_eq!(
-            operation.effects().reference_effects(),
-            &[
+        assert_eq!(operation.infer_output_types(&inputs, &[]), Err(TypeError::invalid(diagnostic)));
+    }
+
+    #[test]
+    fn test_tmem_operation_effects() {
+        for (accumulate, mode) in [(false, ReferenceAccessMode::Write), (true, ReferenceAccessMode::ReadWrite)] {
+            let scaled = [
                 ReferenceEffect::Access { input_index: 2, mode: ReferenceAccessMode::Read },
                 ReferenceEffect::Access { input_index: 3, mode: ReferenceAccessMode::Read },
-                ReferenceEffect::Access { input_index: 4, mode: ReferenceAccessMode::ReadWrite },
+                ReferenceEffect::Access { input_index: 4, mode },
                 ReferenceEffect::Allocate { output_index: 0 },
-            ]
-        );
-        assert_ne!(
-            allocation.semantic_key(&mut |_| 0).unwrap(),
-            TmemOperation::AllocateScales { rows: 128, blocks: 8, data_type: DataType::F8E8M0FNU }
-                .semantic_key(&mut |_| 0)
-                .unwrap()
-        );
-        assert_ne!(
-            operation.semantic_key(&mut |_| 0).unwrap(),
-            TmemOperation::MmaBlockScaled { accumulate: true }.semantic_key(&mut |_| 0).unwrap()
-        );
+            ];
+            assert_eq!(TmemOperation::MmaBlockScaled { accumulate }.effects().reference_effects(), &scaled);
+            assert_eq!(TmemOperation::MmaNvfp4 { accumulate }.effects().reference_effects(), &scaled);
+            assert_eq!(
+                TmemOperation::Mma { accumulate }.effects().reference_effects(),
+                &[ReferenceEffect::Access { input_index: 2, mode }, ReferenceEffect::Allocate { output_index: 0 }],
+            );
+        }
+    }
+
+    #[test]
+    fn test_tmem_operation_semantic_key() {
+        let unsigned = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E8M0FNU };
+        let signed = TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E4M3FN };
+        let cases: &[(TmemOperation, &[u8])] = &[
+            (unsigned, &[6, 0, 128, 0, 1, 0]),
+            (signed, &[6, 1, 128, 0, 1, 0]),
+            (
+                TmemOperation::AllocateScales { rows: 256, blocks: 2, data_type: DataType::F8E8M0FNU },
+                &[6, 0, 0, 1, 2, 0],
+            ),
+            (TmemOperation::CopyScales, &[7]),
+            (TmemOperation::MmaBlockScaled { accumulate: false }, &[8, 0]),
+            (TmemOperation::MmaBlockScaled { accumulate: true }, &[8, 1]),
+            (TmemOperation::MmaNvfp4 { accumulate: false }, &[9, 0]),
+            (TmemOperation::MmaNvfp4 { accumulate: true }, &[9, 1]),
+            (TmemOperation::Allocate { rows: 128, columns: 32 }, &[0, 128, 0, 32, 0]),
+            (TmemOperation::Allocate { rows: 256, columns: 512 }, &[0, 0, 1, 0, 2]),
+            (TmemOperation::Mma { accumulate: false }, &[1, 0]),
+            (TmemOperation::Mma { accumulate: true }, &[1, 1]),
+            (TmemOperation::Commit, &[2]),
+            (TmemOperation::Wait, &[3]),
+            (TmemOperation::Load, &[4]),
+            (TmemOperation::Release, &[5]),
+        ];
+        for &(operation, payload) in cases {
+            let expected = [b"ryft-mosaic.gpu.tmem.v2\0".as_slice(), payload].concat();
+            assert_eq!(operation.semantic_key(&mut |_| 0), Ok(expected));
+        }
     }
 
     #[test]
@@ -637,20 +688,6 @@ mod tests {
             assert_eq!(GpuOperation::Tmem(operation).memory_semantics(), Ok(expected));
         }
         assert_eq!(GpuOperation::Tmem(TmemOperation::Commit).replay_cost(), None);
-        assert_eq!(
-            TmemOperation::Mma { accumulate: true }.effects().reference_effects(),
-            &[
-                ReferenceEffect::Access { input_index: 2, mode: ReferenceAccessMode::ReadWrite },
-                ReferenceEffect::Allocate { output_index: 0 },
-            ]
-        );
-        assert_eq!(
-            TmemOperation::Mma { accumulate: false }.effects().reference_effects(),
-            &[
-                ReferenceEffect::Access { input_index: 2, mode: ReferenceAccessMode::Write },
-                ReferenceEffect::Allocate { output_index: 0 },
-            ]
-        );
     }
 
     #[test]
@@ -664,7 +701,7 @@ mod tests {
                 ArrayType::new_static(DataType::I32, [4])
             };
             let operation = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
             )
             .unwrap();
@@ -718,18 +755,38 @@ mod tests {
     }
 
     #[test]
-    fn test_tmem_operation_semantic_key() {
-        let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
-        let different = TmemOperation::Allocate { rows: 128, columns: 64 };
-        assert_ne!(allocate.semantic_key(&mut |_| 0).unwrap(), different.semantic_key(&mut |_| 0).unwrap());
-        assert_ne!(
-            TmemOperation::Mma { accumulate: false }.semantic_key(&mut |_| 0).unwrap(),
-            TmemOperation::Mma { accumulate: true }.semantic_key(&mut |_| 0).unwrap()
+    fn test_tmem_operation_memory_semantics_matrix_lifetime() {
+        let region = RegionId::new(0);
+        let token = ReferenceRoot::Allocation { instruction: InstructionId::new(region, 3), output_index: 0 };
+        let wait = TmemOperation::Wait;
+        let commit = TmemOperation::Commit;
+        let load = TmemOperation::Load;
+        let release = TmemOperation::Release;
+        assert_eq!(
+            product_with_steps(&[commit]).unwrap().verify().unwrap_err(),
+            KernelInitializationError::UnwaitedCopy { token },
         );
-        assert_eq!(TmemOperation::Commit.semantic_key(&mut |_| 0), Ok(b"ryft-mosaic.gpu.tmem.v2\0\x02".to_vec()));
-        let values = HashMap::from([(allocate, 1), (different, 2)]);
-        assert_eq!(values[&TmemOperation::Allocate { rows: 128, columns: 32 }], 1);
-        assert_eq!(allocate.to_string(), "mosaic_gpu.tmem.allocate [rows=128, columns=32]");
-        assert_eq!(format!("{allocate:?}"), "Allocate { rows: 128, columns: 32 }");
+        assert_eq!(
+            product_with_steps(&[commit, load, wait, release]).unwrap().verify().unwrap_err(),
+            KernelInitializationError::PendingCopyAccess { instruction: InstructionId::new(region, 5), token },
+        );
+        assert_eq!(
+            product_with_steps(&[commit, release, wait]).unwrap().verify().unwrap_err(),
+            KernelInitializationError::PendingCopyAccess { instruction: InstructionId::new(region, 5), token },
+        );
+        assert_eq!(
+            product_with_steps(&[commit, wait, wait]).unwrap_err(),
+            KernelError::Program(ProgramError::MalformedProgram(
+                "`mosaic_gpu.tmem.wait` consumes a reference whose alias family `mosaic_gpu.tmem.wait` already consumed"
+                    .to_owned(),
+            )),
+        );
+        assert_eq!(
+            product_with_steps(&[commit, wait, release, load]).unwrap_err(),
+            KernelError::Program(ProgramError::MalformedProgram(
+                "`mosaic_gpu.tmem.load` reads a reference whose alias family `mosaic_gpu.tmem.release` already consumed"
+                    .to_owned(),
+            )),
+        );
     }
 }

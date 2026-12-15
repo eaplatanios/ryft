@@ -1,4 +1,4 @@
-//! Hopper WGMMA lowering with explicit FP32 accumulation and 32-byte-swizzled shared-memory operands.
+//! Hopper WGMMA lowering with explicit F32 accumulation and 32-byte-swizzled shared-memory operands.
 //!
 //! The [PTX instruction reference](https://docs.nvidia.com/cuda/parallel-thread-execution/#wgmma-mma) defines the
 //! operand shapes, descriptor encoding, asynchronous groups and accumulator register distribution. The compiler packs
@@ -18,9 +18,9 @@ use crate::kernels::gpu::synchronization::SynchronizationEvent;
 
 // TODO(eaplatanios): Review this module.
 
-/// Checks the exact first WGMMA geometry and returns the two flat shared transport allocation types. The native
-/// caller must provide one complete 128-thread warpgroup and align both allocations to 256 bytes. Plain half-type
-/// contractions are not silently widened: the canonical operation must explicitly request FP32 accumulation.
+/// Checks the WGMMA operand shapes and data types and returns the two flat shared buffer types. The operation must
+/// explicitly request F32 accumulation. The caller must provide one complete 128-thread warpgroup and align both
+/// allocations to 256 bytes.
 pub(super) fn requirements(
     operation: &DotOperation,
     inputs: &[ArrayType],
@@ -53,7 +53,8 @@ pub(super) fn requirements(
     {
         return Err(unsupported("wgmma requires M=64, N divisible by 8 in [8, 256], and positive K divisible by 16"));
     }
-    // Each descriptor stride is 16*K bytes; the encoding retains exactly bits [4,18).
+
+    // Each descriptor stride is 16*K bytes. Its encoding retains bits [4, 18).
     if left[1] >= 16_384 {
         return Err(unsupported("wgmma shared-memory stride exceeds the descriptor encoding"));
     }
@@ -63,8 +64,8 @@ pub(super) fn requirements(
     ])
 }
 
-/// Checks canonical scaled-dot inference and the BF16 operand/scale subset with explicit F32 accumulation.
-/// Scale expansion is fused into shared-memory packing; the canonical BF16 product rounding is retained.
+/// Checks scaled dot inference for BF16 operands and scales with explicit F32 accumulation. Packing into shared
+/// memory expands the scales and rounds each scaled operand to BF16.
 pub(super) fn scaled_requirements(
     operation: &ScaledDotOperation,
     inputs: &[ArrayType],
@@ -90,10 +91,10 @@ pub(super) fn scaled_requirements(
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Packs operands into K-fastest 8-by-16 atoms, issues bounded committed WGMMA groups, and publishes the FP32
-    /// accumulator only after a final wait for all groups. `scratch` contains two admission-sized, 256-byte-aligned
-    /// shared memrefs. `stages` bounds outstanding committed groups and must be between one and eight. Each optional
-    /// BF16 scale is expanded along its operand's contracting dimension and multiplied before transport packing.
+    /// Packs operands into K-fastest 8-by-16 atoms, issues WGMMA groups and publishes the F32 accumulator after all
+    /// groups complete. `scratch` contains two 256-byte-aligned shared memrefs sized by [`requirements`]. `stages`
+    /// bounds outstanding committed groups and must be between one and eight. Packing expands each optional BF16
+    /// scale along its operand's contracting dimension.
     pub(super) fn wgmma(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -137,7 +138,8 @@ impl<'c, 't> Lowering<'c, 't> {
                     let scale_start = append(body, arith::muli(scale_row, scale_width, lowering.location)?)?;
                     let scale_index = append(body, arith::addi(scale_start, scale_column, lowering.location)?)?;
                     let scale_value = lowering.load(body, scale, scale_index)?;
-                    // A BF16 product is exact in F32 before its single canonical BF16 rounding.
+
+                    // Multiply in F32 and round the scaled operand to BF16 before the matrix multiply.
                     let float = lowering.context.float32_type();
                     let element = append(body, arith::extf(value, float, lowering.location)?)?;
                     let scale_value = append(body, arith::extf(scale_value, float, lowering.location)?)?;
@@ -148,6 +150,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 Ok(())
             })?;
         }
+
         block.append_operation(nvvm::fence_proxy(
             &[],
             &[],
@@ -160,6 +163,7 @@ impl<'c, 't> Lowering<'c, 't> {
         )?)?;
         self.wgmma_event(SynchronizationEvent::AsyncProxyFence)?;
         self.barrier(block)?;
+
         let descriptors = [
             self.wgmma_descriptor(block, scratch[0], contraction)?,
             self.wgmma_descriptor(block, scratch[1], contraction)?,
@@ -180,6 +184,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?,
             )?;
         }
+
         block.append_operation(nvvm::wgmma_fence_aligned(&[], &[], &[], false, self.location)?)?;
         self.wgmma_event(SynchronizationEvent::WgmmaFence { accumulator: output.owner })?;
         let input_type = match inputs[0].r#type.data_type() {
@@ -187,8 +192,9 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::BF16 => nvvm::WgmmaType::Bf16,
             _ => unreachable!(),
         };
-        for group in 0..contraction / 16 {
-            // Consecutive K atoms are 256 bytes apart; the descriptor encodes addresses in units of 16 bytes.
+        let groups = contraction / 16;
+        for group in 0..groups {
+            // Consecutive K atoms are 256 bytes apart. The descriptor encodes addresses in units of 16 bytes.
             let offset = self.wgmma_integer(block, (group * 16) as u64)?;
             let left = append(block, arith::addi(descriptors[0], offset, self.location)?)?;
             let right = append(block, arith::addi(descriptors[1], offset, self.location)?)?;
@@ -234,13 +240,12 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
             block.append_operation(nvvm::wgmma_commit_group_sync_aligned(&[], &[], &[], false, self.location)?)?;
             self.wgmma_event(SynchronizationEvent::WgmmaCommit)?;
-            if group + 1 >= stages {
+            if group + 1 >= stages && group + 1 < groups {
                 self.wgmma_wait(block, stages - 1)?;
             }
         }
-        if stages != 1 {
-            self.wgmma_wait(block, 0)?;
-        }
+        self.wgmma_wait(block, 0)?;
+
         let warp_size = self.index(block, 32)?;
         let four = self.index(block, 4)?;
         let sixteen = self.index(block, 16)?;
@@ -309,6 +314,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let row_offset = append(block, arith::muli(major_lane, row_elements, self.location)?)?;
         let local = append(block, arith::addi(row_offset, reduction_lane, self.location)?)?;
         let packed = append(block, arith::addi(atom_start, local, self.location)?)?;
+
         // XOR the 16-byte sector with bit 7 of the byte address.
         let group_elements = self.index(block, 128 / element_bytes)?;
         let sector_elements = self.index(block, 16 / element_bytes)?;
@@ -376,13 +382,15 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
+        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
+        KernelSchedule,
     };
     use ryft_mlir::{Context, Operation, Value, WalkOrder, WalkResult};
 
+    use crate::kernels::gpu::lowering::module;
+    use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
@@ -464,15 +472,22 @@ mod tests {
 
     #[test]
     fn test_lowering_wgmma() {
-        for (data_type, stages) in [(DataType::F16, 1), (DataType::BF16, 1), (DataType::F16, 2), (DataType::F16, 8)] {
+        // Each entry in `waits` specifies the wait, if any, immediately after committing a 16-element K group.
+        for (data_type, stages, explicit, waits) in [
+            (DataType::F16, 1, false, &[Some(0), Some(0)][..]),
+            (DataType::F16, 2, false, &[None, Some(0)]),
+            (DataType::BF16, 2, false, &[None, Some(1), Some(0)]),
+            (DataType::F16, 8, true, &[None, Some(0)]),
+        ] {
+            let contraction = waits.len() * 16;
             let parameters = [
                 KernelParameter::whole_array(
-                    ArrayType::new_static(data_type, [64, 32]),
+                    ArrayType::new_static(data_type, [64, contraction]),
                     KernelParameterAccess::ReadOnly,
                 )
                 .unwrap(),
                 KernelParameter::whole_array(
-                    ArrayType::new_static(data_type, [32, 8]),
+                    ArrayType::new_static(data_type, [contraction, 8]),
                     KernelParameterAccess::ReadOnly,
                 )
                 .unwrap(),
@@ -483,35 +498,40 @@ mod tests {
                 .unwrap(),
             ];
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters.to_vec()).unwrap();
-            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let definition = KernelDefinition::trace(call, |(references, _)| {
                 let left = references[0].read()?;
                 let right = references[1].read()?;
-                let result = left
-                    .context()
-                    .bind(
-                        ArrayIrOperation::Array(ArrayOperation::Dot(
-                            DotOperation::matmul().with_accumulation_type(DataType::F32),
-                        )),
-                        vec![],
-                        &[left.clone(), right],
-                    )?
-                    .remove(0);
+                let operation = if explicit {
+                    KernelOperation::Extension(GpuOperation::Wgmma)
+                } else {
+                    let dot = DotOperation::matmul().with_accumulation_type(DataType::F32);
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Dot(dot)))
+                };
+                let result = left.context().bind(operation, vec![], &[left.clone(), right])?.remove(0);
                 references[2].write(&result)
             })
             .unwrap();
+
             let context = Context::new();
             let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
             let kernel = definition.verify().unwrap();
-            let module = Compiler
-                .module(
-                    &context,
-                    &kernel,
-                    &target,
-                    &Options::default().with_mma(Mma::Wgmma),
-                    &KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap()),
-                )
-                .unwrap();
+            let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
+            let options = if explicit {
+                // A valid operation on an unsupported target is a located diagnostic.
+                let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+                let result = Compiler.module(&context, &kernel, &target, &Options::default(), &schedule);
+                let Err(Error::Instruction { location, source }) = result else {
+                    panic!("expected a diagnostic on the explicit warpgroup product");
+                };
+                assert_eq!(location.instruction().index(), 2);
+                assert!(matches!(*source, Error::Unsupported { operation: "mosaic_gpu.wgmma", .. }));
+                Options::default()
+            } else {
+                Options::default().with_mma(Mma::Wgmma)
+            };
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             assert!(module.verify().unwrap());
+
             let mut operations = Vec::new();
             let mut shapes = Vec::new();
             let mut layouts = Vec::new();
@@ -533,52 +553,29 @@ mod tests {
                 }
                 WalkResult::Advance
             });
-            let expected = match stages {
-                1 => vec![
-                    "nvvm.fence.proxy",
-                    "nvvm.wgmma.fence.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.wait.group.sync.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.wait.group.sync.aligned",
-                ],
-                2 => vec![
-                    "nvvm.fence.proxy",
-                    "nvvm.wgmma.fence.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.wait.group.sync.aligned",
-                    "nvvm.wgmma.wait.group.sync.aligned",
-                ],
-                8 => vec![
-                    "nvvm.fence.proxy",
-                    "nvvm.wgmma.fence.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.mma_async",
-                    "nvvm.wgmma.commit.group.sync.aligned",
-                    "nvvm.wgmma.wait.group.sync.aligned",
-                ],
-                _ => unreachable!(),
-            };
-            assert_eq!(operations, expected);
-            assert_eq!(shapes, vec!["#nvvm.shape<m = 64, n = 8, k = 16>", "#nvvm.shape<m = 64, n = 8, k = 16>"]);
-            assert_eq!(layouts, vec![("#nvvm.mma_layout<row>".to_owned(), "#nvvm.mma_layout<col>".to_owned()); 2]);
-            assert_eq!(
-                groups,
-                match stages {
-                    1 => vec!["0 : i64", "0 : i64"],
-                    2 => vec!["1 : i64", "0 : i64"],
-                    8 => vec!["0 : i64"],
-                    _ => unreachable!(),
+
+            let mut expected = vec!["nvvm.fence.proxy", "nvvm.wgmma.fence.aligned"];
+            let mut expected_groups = Vec::new();
+            for wait in waits {
+                expected.extend(["nvvm.wgmma.mma_async", "nvvm.wgmma.commit.group.sync.aligned"]);
+                if let Some(remaining) = wait {
+                    expected.push("nvvm.wgmma.wait.group.sync.aligned");
+                    expected_groups.push(format!("{remaining} : i64"));
                 }
+            }
+            assert_eq!(operations, expected);
+            assert_eq!(groups, expected_groups);
+            assert_eq!(shapes, vec!["#nvvm.shape<m = 64, n = 8, k = 16>"; waits.len()]);
+            assert_eq!(
+                layouts,
+                vec![("#nvvm.mma_layout<row>".to_owned(), "#nvvm.mma_layout<col>".to_owned()); waits.len()]
             );
+
+            let output = kernel.compile(&Compiler, &target, &options, &schedule).unwrap();
+            module::tests::assert_deserializes(output.module());
         }
     }
+
     #[test]
     fn test_lowering_wgmma_scaled_operands() {
         let types = [
@@ -618,13 +615,15 @@ mod tests {
             references[4].write(&result)
         })
         .unwrap();
+
         let context = Context::new();
         let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
         let kernel = definition.verify().unwrap();
-        let module = Compiler
-            .module(&context, &kernel, &target, &Options::default().with_mma(Mma::Wgmma), &KernelSchedule::default())
-            .unwrap();
+        let options = Options::default().with_mma(Mma::Wgmma);
+        let schedule = KernelSchedule::default();
+        let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
         assert!(module.verify().unwrap());
+
         let mut operations = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             let name = operation.name().to_string();
@@ -648,7 +647,8 @@ mod tests {
                 ("nvvm.wgmma.mma_async".to_owned(), "!llvm.struct<(f32, f32, f32, f32)>".to_owned()),
             ]
         );
-        let bytes = crate::kernels::gpu::lowering::module::serialize(&module).unwrap();
-        assert_eq!(&bytes[..4], b"ML\xefR");
+
+        let output = kernel.compile(&Compiler, &target, &options, &schedule).unwrap();
+        module::tests::assert_deserializes(output.module());
     }
 }

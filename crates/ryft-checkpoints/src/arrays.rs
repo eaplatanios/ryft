@@ -3,8 +3,8 @@
 //! A [`Checkpoint`] exposes the arrays of one collection through [`ArrayDescriptor`]s and reads their contents on
 //! demand, either completely or as a range of leading axis entries, so that large arrays (e.g., the stacked expert
 //! projections of a mixture of experts layer) can be streamed to their destination without holding a second copy in
-//! host memory. The `safetensors` and `zarr` features provide `SafetensorsCheckpoint` and `ZarrCheckpoint`.
-//! An [`ArraySpecification`] names an array together with the type that a consumer expects it to have, and parameter
+//! host memory. The `safetensors` and `zarr` features provide `SafetensorsCheckpoint` and `ZarrCheckpoint`. An
+//! [`ArraySpecification`] names an array together with the type that a consumer expects it to have, and parameter
 //! structures of specifications describe what importers and handlers read.
 
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
@@ -125,6 +125,7 @@ impl ArrayDescriptor {
                 ),
             });
         }
+
         if end - start > isize::MAX as u64 {
             return Err(CheckpointError::InvalidArray {
                 name: self.name.clone(),
@@ -135,10 +136,10 @@ impl ArrayDescriptor {
     }
 }
 
-/// Leaf of a parameter structure that describes where the leaf comes from and what it must look like once imported.
-/// A structure of specifications is the single description of the parameters of a model that importers, exporters,
-/// and initializers share. It names the checkpoint array of every leaf and states the [`ArrayType`] of the imported
-/// leaf, which may differ from the stored type of the array when an importer decodes or converts the array.
+/// Leaf of a parameter structure that describes where the leaf comes from and what it must look like once imported. A
+/// structure of specifications is the single description of the parameters of a model that importers, exporters, and
+/// initializers share. It names the checkpoint array of every leaf and states the [`ArrayType`] of the imported leaf,
+/// which may differ from the stored type of the array when an importer decodes or converts the array.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArraySpecification {
     /// Name of the checkpoint array that the leaf is imported from.
@@ -170,8 +171,8 @@ impl ArraySpecification {
 
 impl Parameter for ArraySpecification {}
 
-/// Named collection of arrays on durable storage. Implementations validate descriptors and require unique array
-/// names when opening a checkpoint. Reads can still fail if a file is missing, truncated, or contains invalid elements.
+/// Named collection of arrays on durable storage. Implementations validate descriptors and require unique array names
+/// when opening a checkpoint. Reads can still fail if a file is missing, truncated, or contains invalid elements.
 pub trait Checkpoint {
     /// Returns the descriptors of all arrays of this checkpoint in the order of their byte ranges.
     fn arrays(&self) -> &[ArrayDescriptor];
@@ -203,8 +204,8 @@ pub trait Checkpoint {
     }
 
     /// Reads the entries `range` along the leading axis of the array named `name` into a host [`Array`] whose leading
-    /// extent is the length of `range` and whose remaining extents are those of the array. This is how stacked
-    /// arrays (e.g., one projection per expert) are streamed in bounded pieces.
+    /// extent is the length of `range` and whose remaining extents are those of the array. This is how stacked arrays
+    /// (e.g., one projection per expert) are streamed in bounded pieces.
     ///
     /// # Errors
     ///
@@ -218,6 +219,7 @@ pub trait Checkpoint {
                 message: "a rank-0 array has no leading axis to read a range of".to_string(),
             });
         };
+
         if range.start > range.end || range.end > leading_extent {
             return Err(CheckpointError::InvalidArray {
                 name: name.to_string(),
@@ -283,8 +285,8 @@ fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
     bytes
 }
 
-/// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag. Manifests use these tags
-/// even without the `safetensors` feature. Leaf metadata falls back to the Ryft name for types without such a tag.
+/// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag. Manifests use these tags even
+/// without the `safetensors` feature. Leaf metadata falls back to the Ryft name for types without such a tag.
 pub(crate) fn data_type_from_tag(tag: &str) -> Option<DataType> {
     Some(match tag {
         "BOOL" => DataType::Boolean,
@@ -369,6 +371,7 @@ pub(crate) mod tests {
             ),
             ("scalar".to_string(), Array::scalar(7u8).unwrap()),
         ];
+
         let mut bytes = Vec::new();
         write_safetensors(&mut bytes, &arrays, &BTreeMap::new()).unwrap();
         SafetensorsCheckpoint::from_reader(Cursor::new(bytes), "memory").unwrap()
@@ -411,6 +414,7 @@ pub(crate) mod tests {
             .unwrap()),
         );
         assert_eq!(checkpoint.read("scalar"), Ok(Array::scalar(7u8).unwrap()));
+
         assert_eq!(checkpoint.read("missing"), Err(CheckpointError::UnknownArray { name: "missing".to_string() }));
     }
 

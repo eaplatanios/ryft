@@ -278,8 +278,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_polyak_update_reference_values() {
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(max_learning_rate=0.5, eps=1e-3), optax.scale(-1.0))`
-        // on the parity quadratic.
+        // Optax 9ecde04b: `optax.chain(optax.scale_by_polyak(max_learning_rate=0.5, eps=1e-3), optax.scale(-1.0))` on
+        // the parity quadratic.
         const POLYAK_SPS: [[f32; 9]; 3] = [
             [0.123917796, 0.99134237, -0.7435068, -0.0, 0.3717534, 0.27881503, 1.4870136, -0.3097945, 0.1858767],
             [0.101808265, 0.5461024, -0.2083039, -0.0, 0.30542478, 0.19132996, 0.8191535, -0.12872519, 0.05207595],

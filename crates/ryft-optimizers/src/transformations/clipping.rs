@@ -66,16 +66,16 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
             return Ok((S::from_parameters(structure, gradients)?, state));
         };
 
-        // Keep the scale separate from the norm. Two successive divisions let XLA multiply the divisors,
-        // which can overflow even though the normalized update is representable.
+        // Keep the scale separate from the norm. Two successive divisions let XLA multiply the divisors, which can
+        // overflow even though the normalized update is representable.
         let one = norm.fill_like(1f64)?;
         let zero = norm.equal(&norm.fill_like(0f64)?)?;
         let bound = norm.fill_like(self.maximum_norm)?;
         let unclipped = zero.or(&norm.less_than(&Div::div(&bound, &scale)?)?)?;
         let norm = unclipped.select(&one, &norm)?;
 
-        // For a large bound, shrink the divisor before scaling the updates. Otherwise a small component can
-        // underflow before the bound restores its magnitude.
+        // For a large bound, shrink the divisor before scaling the updates. Otherwise a small component can underflow
+        // before the bound restores its magnitude.
         let (divisor, multiplier) = if self.maximum_norm > 1.0 {
             let gain = Div::div(&bound, &norm)?;
             let divisor = Div::div(&scale, &gain.max(&one)?)?;
@@ -297,6 +297,7 @@ impl AdaptiveGradientClip {
                 }
             }
         };
+
         let kept_axes = (0..rank).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
         let norms = reduced_norm(value, &axes, ReductionKind::Sum)?;
         Ok(norms.broadcast_like(value, &kept_axes)?)
@@ -327,6 +328,7 @@ impl<P: OptimizerValue> Optimizer<P> for AdaptiveGradientClip {
                 &parameter_norms.max(&parameter_norms.fill_like(self.epsilon)?)?,
                 &parameter_norms.fill_like(self.clipping)?,
             )?;
+
             let denominator = update_norms.max(&update_norms.fill_like(1e-6f64)?)?;
             let clipped = update.mul(&Div::div(&maximum_norms, &denominator)?)?;
             let unclipped = update_norms.less_than(&maximum_norms)?;
@@ -405,10 +407,10 @@ mod tests {
         let (updates, ()) = clip.update(gradients.clone(), (), &gradients, &UpdateArguments::new()).unwrap();
         assert_eq!(updates, vec![Array::scalar(0.5f32).unwrap(); 4]);
 
-        // The small component survives halving even though dividing it by the sum of magnitudes gives zero.
+        // Normalizing first would lose the small component before the clipping bound could restore its magnitude.
         let clip = ClipByGlobalNorm::new(2f64.powi(61)).unwrap();
         let mut gradient = [2f32.powi(60); 17];
-        gradient[16] = 2f32.powi(-87);
+        gradient[16] = 2f32.powi(-91);
         assert_eq!(vector_updates(&clip, &[0.0; 17], &[&gradient]), vec![gradient.map(|value| value * 0.5)]);
     }
 
@@ -460,6 +462,7 @@ mod tests {
                 0.1905002,
             ],
         ];
+
         assert_parity(&parity_updates(&ClipByGlobalNorm::new(0.5).unwrap()), &EXPECTED);
     }
 
@@ -490,6 +493,7 @@ mod tests {
             [0.25, -0.1, -0.2, -0.15, 0.05, 0.25, 0.25, 0.25, -0.1],
             [0.2, 0.15, -0.25, 0.1, -0.25, 0.05, -0.25, 0.2, 0.25],
         ];
+
         assert_parity(&parity_updates(&Clip::new(0.25).unwrap()), &EXPECTED);
     }
 
@@ -544,6 +548,7 @@ mod tests {
                 0.22283442,
             ],
         ];
+
         assert_parity(&parity_updates(&ClipByBlockRms::new(0.2).unwrap()), &EXPECTED);
     }
 
@@ -581,8 +586,8 @@ mod tests {
             vec![vec![0.0, 2.0], vec![6.0 * (2.5 / 10.0), 8.0 * (2.5 / 10.0)]],
         );
 
-        // For a matrix, the unit norms are the norms of its columns, so only the second column is clipped, to
-        // `0.5 · max(1, 1e-3) = 0.5`.
+        // For a matrix, the unit norms are the norms of its columns, so only the second column is clipped, to `0.5 ·
+        // max(1, 1e-3) = 0.5`.
         let parameters = vec![Array::matrix(2, 2, vec![3.0f32, 1.0, 4.0, 0.0]).unwrap()];
         let gradients = vec![Array::matrix(2, 2, vec![0.6f32, 2.0, 0.8, 0.0]).unwrap()];
         assert_eq!(
@@ -631,6 +636,7 @@ mod tests {
                 0.075488284,
             ],
         ];
+
         assert_parity(&parity_updates(&AdaptiveGradientClip::new(0.1).unwrap().with_epsilon(1e-3).unwrap()), &EXPECTED);
     }
 }

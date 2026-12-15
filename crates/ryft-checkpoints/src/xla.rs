@@ -8,9 +8,9 @@
 //!
 //! [`XlaProcessBarrier`] synchronizes the processes of a distributed XLA runtime while they save one checkpoint
 //! together (refer to [`MultiprocessingOptions`](crate::multiprocessing::MultiprocessingOptions)), through the key
-//! value store of the coordination service of that runtime. Every process counts how often it has waited at each
-//! key, and the processes meet at equal counts. A save that fails in one process can therefore leave the counts of
-//! the processes apart, so the job should end after a failed save instead of retrying it (refer to the
+//! value store of the coordination service of that runtime. Every process counts how often it has waited at each key,
+//! and the processes meet at equal counts. A save that fails in one process can therefore leave the counts of the
+//! processes apart, so the job should end after a failed save instead of retrying it (refer to the
 //! [`multiprocessing`](crate::multiprocessing) module).
 
 use std::borrow::Cow;
@@ -27,13 +27,13 @@ use crate::{CheckpointError, LeafHandler, ProcessBarrier};
 
 // TODO(eaplatanios): Review this module.
 
-/// [`LeafHandler`] for structures whose leaves are [`ryft_xla::Array`]s on the devices of one [`DeviceMesh`].
-/// Loading uses [`Array::from_host_buffer`] with the sharding selected by [`Self::with_shardings`]. Without a
-/// selection, XLA uses the sharding of the requested type or replicates the leaf if the type has none. A layout in
-/// that type is a device layout and must be supported by the backend.
+/// [`LeafHandler`] for structures whose leaves are [`ryft_xla::Array`]s on the devices of one [`DeviceMesh`]. Loading
+/// uses [`Array::from_host_buffer`] with the sharding selected by [`Self::with_shardings`]. Without a selection, XLA
+/// uses the sharding of the requested type or replicates the leaf if the type has none. A layout in that type is a
+/// device layout and must be supported by the backend.
 ///
-/// Saving reads each leaf back with [`Array::copy_to_host`], which synchronizes that leaf. Leaves are stored as
-/// dense host arrays without their placement, so a checkpoint can be loaded onto another mesh or backend.
+/// Saving reads each leaf back with [`Array::copy_to_host`], which synchronizes that leaf. Leaves are stored as dense
+/// host arrays without their placement, so a checkpoint can be loaded onto another mesh or backend.
 pub struct XlaLeafHandler<'s> {
     /// Session whose devices hold the leaves.
     session: &'s Session,
@@ -57,9 +57,9 @@ impl<'s> XlaLeafHandler<'s> {
         Self { session, mesh, shardings: Box::new(|_, _| None) }
     }
 
-    /// Returns this handler with `shardings` selecting the runtime [`Sharding`] over the mesh of every loaded leaf
-    /// from its [`ParameterPath`] and the type of its host array (e.g., to split the leading dimension of large
-    /// projections across devices). Returning [`None`] leaves placement to [`Array::from_host_buffer`].
+    /// Returns this handler with `shardings` selecting the runtime [`Sharding`] over the mesh of every loaded leaf from
+    /// its [`ParameterPath`] and the type of its host array (e.g., to split the leading dimension of large projections
+    /// across devices). Returning [`None`] leaves placement to [`Array::from_host_buffer`].
     #[inline]
     pub fn with_shardings<F: 's + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>>(mut self, shardings: F) -> Self {
         self.shardings = Box::new(shardings);
@@ -113,11 +113,11 @@ impl LeafHandler for XlaLeafHandler<'_> {
 const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// [`ProcessBarrier`] across the processes of a [`DistributedRuntime`], which uses the key value store of the
-/// coordination service of that runtime. A process that reaches the barrier announces itself under a key that names
-/// the barrier, the round, and its process index, and then waits until every process of the runtime has announced
-/// itself for the same round. The store never overwrites a key, so every wait on the same barrier key is a new round,
-/// which this barrier counts per key. Processes therefore stay synchronized as long as each of them waits on the
-/// same keys the same number of times, which is the case for processes that save the same checkpoints.
+/// coordination service of that runtime. A process that reaches the barrier announces itself under a key that names the
+/// barrier, the round, and its process index, and then waits until every process of the runtime has announced itself
+/// for the same round. The store never overwrites a key, so every wait on the same barrier key is a new round, which
+/// this barrier counts per key. Processes therefore stay synchronized as long as each of them waits on the same keys
+/// the same number of times, which is the case for processes that save the same checkpoints.
 pub struct XlaProcessBarrier {
     /// Runtime whose key value store the processes announce themselves in.
     runtime: DistributedRuntime,
@@ -161,6 +161,8 @@ impl ProcessBarrier for XlaProcessBarrier {
         let start = Instant::now();
         let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
         let barrier_error = |message: String| CheckpointError::Barrier { key: key.to_string(), message };
+
+        // Include the round in each key so an announcement from a previous wait cannot satisfy this one.
         let round = {
             let mut rounds =
                 self.rounds.lock().map_err(|_| barrier_error("the barrier lock was poisoned".to_string()))?;
@@ -196,8 +198,8 @@ impl ProcessBarrier for XlaProcessBarrier {
     }
 }
 
-/// Function that selects the runtime [`Sharding`] of a loaded leaf from its [`ParameterPath`] and the type of its
-/// host array, or [`None`] to use the placement that [`Array::from_host_buffer`] infers from the type.
+/// Function that selects the runtime [`Sharding`] of a loaded leaf from its [`ParameterPath`] and the type of its host
+/// array, or [`None`] to use the placement that [`Array::from_host_buffer`] infers from the type.
 type ShardingSelector<'s> = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + 's;
 
 /// Returns the [`CheckpointError`] for a failed conversion of the leaf at `path`.
@@ -241,6 +243,7 @@ mod tests {
             move |path, r#type| (path.to_string() == "$.0" && r#type.rank() == 2).then(|| sharding.clone())
         });
         assert_eq!(leaf_handler.mesh(), &mesh);
+
         let device = host.clone().try_map_named_parameters(|path, leaf| leaf_handler.deserialize(path, leaf)).unwrap();
         assert_eq!(device.0.sharding(), &sharding);
         assert_eq!(device.1[0].sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
@@ -266,6 +269,7 @@ mod tests {
         };
         let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         drop(listener);
+
         let plugin = load_cpu_plugin().unwrap();
         thread::scope(|scope| {
             for index in 0..2 {
@@ -279,6 +283,8 @@ mod tests {
                     for _ in 0..2 {
                         assert_eq!(barrier.wait("save_start", Some(Duration::from_secs(10))), Ok(()));
                     }
+
+                    // The second process never announces this key. A zero timeout makes the lookup return immediately.
                     if index == 0 {
                         assert!(matches!(
                             barrier.wait("commit", Some(Duration::ZERO)),
@@ -286,6 +292,7 @@ mod tests {
                                 if key == "commit" && message.starts_with("process 1 did not reach the barrier"),
                         ));
                     }
+
                     runtime.shutdown().unwrap();
                 });
             }

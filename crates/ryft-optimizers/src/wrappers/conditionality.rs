@@ -26,8 +26,8 @@ parameterized_state! {
         /// update.
         not_finite_count: P,
 
-        /// Rank-0 boolean array that holds whether the gradients of the last update were finite, which is `true`
-        /// before the first update.
+        /// Rank-0 boolean array that holds whether the gradients of the last update were finite, which is `true` before
+        /// the first update.
         last_finite: P,
 
         /// Rank-0 `i32` array that counts all updates with non-finite gradients.
@@ -86,8 +86,7 @@ pub struct ApplyIfFinite<O> {
 
 impl<O> ApplyIfFinite<O> {
     /// Creates a new [`ApplyIfFinite`] that applies `inner` when all gradients are finite, or when more than
-    /// `maximum_consecutive_errors` consecutive updates (including the current one) had gradients that were not
-    /// finite.
+    /// `maximum_consecutive_errors` consecutive updates (including the current one) had gradients that were not finite.
     ///
     /// # Errors
     ///
@@ -606,8 +605,10 @@ mod tests {
                 0.026016414,
             ],
         ];
+
         // The values of `notfinite_count`, `last_finite`, and `total_notfinite` of the Optax state after every step.
         const COUNTS: [(i32, bool, i32); 4] = [(0, true, 0), (1, false, 1), (0, true, 1), (0, true, 1)];
+
         let optimizer = ApplyIfFinite::new(Adam::new(0.1), 2).unwrap();
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -713,8 +714,8 @@ mod tests {
 
     #[test]
     fn test_conditionally_transform_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.conditionally_transform(optax.sgd(0.1, momentum=0.9),
-        // lambda step: step % 2 == 0)`. The gradients pass through unchanged at odd steps.
+        // Optax 9ecde04b: `optax.transforms.conditionally_transform(optax.sgd(0.1, momentum=0.9), lambda step: step % 2
+        // == 0)`. The gradients pass through unchanged at odd steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.010000001,
@@ -731,6 +732,7 @@ mod tests {
             [-0.039, 0.028, -0.007, -0.021, 0.004, -0.063, 0.0020000003, -0.085, 0.064],
             [0.2, 0.15, -0.35, 0.1, -0.3, 0.05, -0.45, 0.2, 0.3],
         ];
+
         let optimizer = ConditionallyTransform::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
@@ -785,8 +787,8 @@ mod tests {
 
     #[test]
     fn test_conditionally_mask_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.conditionally_mask(optax.sgd(0.1, momentum=0.9),
-        // lambda step: step % 2 == 0)`. The updates are zero at odd steps.
+        // Optax 9ecde04b: `optax.transforms.conditionally_mask(optax.sgd(0.1, momentum=0.9), lambda step: step % 2 ==
+        // 0)`. The updates are zero at odd steps.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.010000001,
@@ -803,6 +805,7 @@ mod tests {
             [-0.039, 0.028, -0.007, -0.021, 0.004, -0.063, 0.0020000003, -0.085, 0.064],
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         ];
+
         let optimizer = ConditionallyMask::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), EvenStep);
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }

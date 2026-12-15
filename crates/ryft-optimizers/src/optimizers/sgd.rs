@@ -41,9 +41,9 @@ impl<P: Parameter, S> SgdState<P, S> {
     }
 }
 
-/// Stochastic gradient descent, optionally with the heavy ball momentum of
-/// [Polyak (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or the Nesterov momentum of
-/// [Sutskever et al. (2013)](https://proceedings.mlr.press/v28/sutskever13.html). Its update with momentum is
+/// Stochastic gradient descent, optionally with the heavy ball momentum of [Polyak
+/// (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or the Nesterov momentum of [Sutskever et al.
+/// (2013)](https://proceedings.mlr.press/v28/sutskever13.html). Its update with momentum is
 ///
 /// ```text
 /// mₜ = gₜ + μ · mₜ₋₁
@@ -180,6 +180,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Sgd<Sc> {
                 });
             }
         };
+
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
         Ok((updates, SgdState { momentum, learning_rate }))
     }
@@ -221,9 +222,9 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 /// ```
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
-/// `t − 1`. Each leaf receives independent standard normal samples `ξₜ` of the same shape as its gradient. The noise
-/// has standard deviation `σₜ`, with variance scale `ν` and decay exponent `γ`. All operations are element-wise.
+/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at `t
+/// − 1`. Each leaf receives independent standard normal samples `ξₜ` of the same shape as its gradient. The noise has
+/// standard deviation `σₜ`, with variance scale `ν` and decay exponent `γ`. All operations are element-wise.
 ///
 /// Pass an [`AddNoise`] transformation to [`Self::new`] to specify `ν`, `γ`, and the seed. The optimizer requires leaf
 /// values with the [`Random`] capability.

@@ -47,8 +47,8 @@ impl<P: Parameter, S> MuonState<P, S> {
         self.muon.first()
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate to the matrix
-    /// leaves, if there are any.
+    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate to the matrix leaves,
+    /// if there are any.
     #[inline]
     pub fn learning_rate(&self) -> Option<&ScaleByScheduleState<P>> {
         self.learning_rate.first()
@@ -99,8 +99,8 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// AdamW. [`Self::with_adam`] replaces the AdamW optimizer (e.g., to change its decay rates, weight decay, or learning
 /// rate). Muon selects leaves itself because the default selection depends on their ranks, while
 /// [`Partition`](crate::Partition) selects leaves by path. Neither part requires [`UpdateArguments`], so Muon passes
-/// empty arguments to both. The weight decay masks of both parts see the original parameter paths. Distinct leaves
-/// with the same path (e.g., map keys with identical [`Debug`] output) are rejected with
+/// empty arguments to both. The weight decay masks of both parts see the original parameter paths. Distinct leaves with
+/// the same path (e.g., map keys with identical [`Debug`] output) are rejected with
 /// [`ParameterError::DuplicateParameterPaths`].
 ///
 /// The matrix leaves are updated with the chain of [`ScaleByMuon`], the shape scaling, [`AddDecayedWeights`], and
@@ -389,6 +389,7 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
                 };
                 (updates, ()) = decay.update(updates, (), &matrix_parameters, &empty)?;
             }
+
             let (updates, learning_rate) =
                 self.learning_rate.update(updates, learning_rate, &matrix_parameters, &empty)?;
             matrix_updates = updates;
@@ -622,6 +623,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Dimuon<Sc> {
             Some(clipping) => clipping.update(gradients, (), parameters, arguments)?.0,
             None => gradients,
         };
+
         let (updates, dimuon) = self.dimuon.update(gradients, dimuon, parameters, arguments)?;
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
         Ok((updates, DimuonState { dimuon, learning_rate }))
@@ -728,8 +730,8 @@ mod tests {
     fn test_muon_update() {
         // The matrix leaf `diag(3, 4)` of shape `[2, 2]` (with the shape scaling `1`) gets `-η · (O + λ · θ)` with its
         // orthogonalization `O` (refer to `test_scale_by_muon_update`), the weight decay `λ = 0.1`, and the parameter
-        // `θ = I`, and the scalar leaf gets the AdamW update of its gradient `2` with Nesterov momentum, which is
-        // `-η · (0.9 · 0.1 / (1 - 0.9²) + 1)` at the first step.
+        // `θ = I`, and the scalar leaf gets the AdamW update of its gradient `2` with Nesterov momentum, which is `-η ·
+        // (0.9 · 0.1 / (1 - 0.9²) + 1)` at the first step.
         let optimizer = Muon::new(0.5).with_weight_decay(0.1).unwrap();
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(0.0f32).unwrap()),
@@ -739,15 +741,17 @@ mod tests {
             ("bias", Array::scalar(2.0f32).unwrap()),
             ("weights", Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()),
         ]);
+
         let state = optimizer.initialize(&parameters).unwrap();
         let (updates, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
         let (first, second) = (iterate(0.6, &standard()), iterate(0.8, &standard()));
+
         assert_close(&updates["weights"], &[-0.5 * (first + 0.1), 0.0, 0.0, -0.5 * (second + 0.1)]);
         assert_close(&updates["bias"], &[-0.5 * (0.9 * 0.1 / (1.0 - 0.81) + 1.0)]);
         assert_eq!(state.muon().unwrap().count(), &Array::scalar(1i32).unwrap());
 
-        // With a consistent root mean square `0.2`, the shape scaling of a `[2, 3]` leaf is `0.2 · √3`, and without
-        // it, the width transfer scaling of a `[2, 3]` leaf is `√(3 / 2)`.
+        // With a consistent root mean square `0.2`, the shape scaling of a `[2, 3]` leaf is `0.2 · √3`, and without it,
+        // the width transfer scaling of a `[2, 3]` leaf is `√(3 / 2)`.
         let parameters = vec![Array::matrix(2, 3, vec![0.0f32; 6]).unwrap()];
         let gradients = vec![Array::matrix(2, 3, vec![1.0f32, 2.0, 2.0, 2.0, 4.0, 4.0]).unwrap()];
         let scale = iterate(1.0, &standard()) / 45f64.sqrt();
@@ -797,8 +801,8 @@ mod tests {
 
     #[test]
     fn test_muon_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.contrib.muon(0.1)`. The `weights` matrix goes through the Newton–Schulz iterations
-        // and the `bias` vector through Adam with Nesterov momentum.
+        // Optax 9ecde04b: `optax.contrib.muon(0.1)`. The `weights` matrix goes through the Newton–Schulz iterations and
+        // the `bias` vector through Adam with Nesterov momentum.
         const DEFAULT: [[f32; 9]; 4] = [
             [
                 -0.14736742,
@@ -845,6 +849,7 @@ mod tests {
                 -0.06271963,
             ],
         ];
+
         assert_parity(&parity_updates(&Muon::new(0.1)), &DEFAULT);
 
         // Optax 9ecde04b: `optax.contrib.muon(0.1, weight_decay=0.01, nesterov=False, consistent_rms=0.2)`.
@@ -894,6 +899,7 @@ mod tests {
                 -0.0065846415,
             ],
         ];
+
         let optimizer = Muon::new(0.1)
             .with_weight_decay(0.01)
             .unwrap()
@@ -974,9 +980,9 @@ mod tests {
 
     #[test]
     fn test_dimuon_update() {
-        // `dimuon_reference.py`: `Dimuon` with the learning rate `0.02`, `β₁ = 0.8`, and the clipping norm `1`, on
-        // the three reference leaves together, so that the global norm covers all of them. The clipping is active in
-        // all steps but the third, whose gradients are scaled by `0.05`.
+        // `dimuon_reference.py`: `Dimuon` with the learning rate `0.02`, `β₁ = 0.8`, and the clipping norm `1`, on the
+        // three reference leaves together, so that the global norm covers all of them. The clipping is active in all
+        // steps but the third, whose gradients are scaled by `0.05`.
         const DIMUON_UPDATES: [[[f32; 12]; 3]; 4] = [
             [
                 [
@@ -1155,6 +1161,7 @@ mod tests {
                 ],
             ],
         ];
+
         let optimizer = Dimuon::new(0.02).with_beta1(0.8).unwrap().with_gradient_clipping_norm(Some(1.0)).unwrap();
         let updates = reference_updates(&optimizer, DataType::F32);
         let precise = reference_updates(&optimizer, DataType::F64);
@@ -1184,11 +1191,13 @@ mod tests {
             let state = optimizer.initialize(&parameters).unwrap();
             optimizer.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap()
         };
+
         let (clipped_updates, clipped_state) = step(&clipped, &large);
         let (unclipped_updates, unclipped_state) = step(&unclipped, &large);
         let (small_updates, small_state) = step(&clipped, &small);
         let moments =
             |state: &DimuonState<Array, Vec<Array>>| state.dimuon().first_moments()[0].elements::<f32>().unwrap();
+
         assert_parity_with_tolerance(&[moments(&clipped_state)], &[[0.06f32, 0.0, 0.0, 0.08]], 1e-6);
         assert_parity_with_tolerance(&[moments(&unclipped_state)], &[[0.3f32, 0.0, 0.0, 0.4]], 1e-6);
         assert_parity_with_tolerance(&[moments(&small_state)], &[[0.03f32, 0.0, 0.0, 0.04]], 1e-6);

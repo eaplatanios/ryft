@@ -1,4 +1,8 @@
-//! Native global-to-shared copy groups and their emitted CTA communication contract.
+//! Native copies from global to shared memory.
+//!
+//! Ordinary transfers form per-thread groups. Waiting publishes a completed prefix of those groups to the block.
+//! A TMA copy uses a separate transaction barrier and must complete before the next transfer. Both paths record the
+//! destination's storage owner so that reads through aliases participate in synchronization checks.
 
 use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
@@ -9,10 +13,12 @@ use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, Grid, KernelExtension, KernelOperation, KernelParameter,
     KernelParameterAccess, VerifiedKernel,
 };
-use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm, scf};
-use ryft_mlir::{Attribute, Block, DetachedBlock, TypeRef, UnknownLocationRef};
+use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm};
+use ryft_mlir::{Attribute, Block, DetachedBlock};
 
-use crate::kernels::gpu::lowering::{KernelValue, Lowered, Lowering, Reference, Storage, append};
+use crate::kernels::gpu::lowering::{
+    KernelValue, Lowered, Lowering, Reference, Storage, append, element_count, is_whole_slice, shape,
+};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Options, Target};
 
@@ -22,16 +28,33 @@ use crate::kernels::gpu::{Error, Options, Target};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TmaCopyPlan {
     /// Canonical asynchronous-copy result, also identifying its auxiliary shared barrier storage.
-    pub(super) token: ValueId,
+    token: ValueId,
 
     /// Index in the kernel call's reference parameter list.
-    pub(super) source_parameter: usize,
+    source_parameter: usize,
 
-    /// Canonical scratch root receiving the tensor transfer; native TMA requires 128-byte base alignment.
-    pub(super) destination: ValueId,
+    /// Canonical scratch root receiving the tensor transfer.
+    destination: ValueId,
 }
 
-/// Native completion representation; neither form escapes into the portable value family.
+impl TmaCopyPlan {
+    /// Returns the token that owns the transaction barrier.
+    pub(super) fn token(&self) -> ValueId {
+        self.token
+    }
+
+    /// Returns the parameter whose global address initializes the descriptor.
+    pub(super) fn source_parameter(&self) -> usize {
+        self.source_parameter
+    }
+
+    /// Returns the scratch allocation that requires 128-byte alignment.
+    pub(super) fn destination(&self) -> ValueId {
+        self.destination
+    }
+}
+
+/// Native completion state kept local to lowering.
 #[derive(Copy, Clone)]
 pub(super) enum CopyToken<'c, 't> {
     /// Ordinary copy owner. A completed or entirely scalar copy needs only the publication barrier.
@@ -49,6 +72,7 @@ pub(super) fn plan<Extension: KernelExtension>(
     if target.compute_capability().0 < 9 {
         return Err(copy_error("TMA requires compute capability 9.0 or newer"));
     }
+
     let body = kernel.definition().body();
     let entry = body.entry_region_ref();
     let plan = |id: InstructionId, instruction: &Instruction<KernelOperation<Extension>>| {
@@ -69,7 +93,8 @@ pub(super) fn plan<Extension: KernelExtension>(
         {
             return Err(copy_error("TMA source must be a full read-only global reference parameter"));
         }
-        validate_tma_type(&parameter.r#type())?;
+        validate_tma_type(&parameter_type)?;
+
         let destination =
             entry.instructions().iter().find(|candidate| candidate.outputs().contains(&instruction.inputs()[1]));
         if !destination.is_some_and(|instruction| matches!(instruction.operation(), KernelOperation::Scratch(_))) {
@@ -189,6 +214,7 @@ pub(super) fn validate_group(
     if axes.iter().any(|axis| axis.size() == 0) || axes.iter().all(|axis| axis.size() == 1) {
         return Ok(());
     }
+
     // No packed transfer crosses a row boundary. A final scalar is possible on a single row.
     let shape = r#type.static_shape().unwrap();
     let mut odd_stride = true;
@@ -287,15 +313,16 @@ pub(super) fn validate_loop_copy<Extension: KernelExtension>(
     {
         return Err(copy_error("loop copies require a leading dynamic I64 index and complete F32, F16 or BF16 tiles"));
     }
-    // Prove alignment and bounds for every possible row, not just for the first iteration.
+
+    // Prove alignment and bounds for every row the loop can select.
     validate_group(parameter, &[], definition.operation().grid())
 }
 
 /// Selects one aligned transfer within the mapped source or scratch box. Program zero represents every
 /// CTA because the grid changes only the origin of an immutable source with a proven aligned translation.
 fn copy_element(mut index: usize, axes: &[ArraySliceAxis], width: usize) -> ArrayReferenceTransform {
-    let mut selection = axes.to_vec();
     // An identity projection may have dropped trailing singleton axes of the scratch allocation.
+    let mut selection = axes.to_vec();
     let contiguous = axes.iter().rposition(|axis| axis.size() > 1);
     for (dimension, axis) in selection.iter_mut().enumerate().rev() {
         let start = axis.start() + index % axis.size();
@@ -306,8 +333,9 @@ fn copy_element(mut index: usize, axes: &[ArraySliceAxis], width: usize) -> Arra
     ArrayReferenceTransform::Slice { axes: selection }
 }
 
-/// The portable verifier reserves the complete pending scratch destination, including aliases. This permits
-/// unrelated work before an ordinary group wait. TMA has a separate whole-CTA publication protocol.
+/// The portable verifier reserves the complete pending scratch destination, including aliases. This permits unrelated
+/// work before an ordinary group wait. Initializing another TMA barrier requires a block rendezvous, so each TMA
+/// transfer must complete before the next issue.
 pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
     operations: impl IntoIterator<Item = &'o KernelOperation<Extension>>,
     tma: bool,
@@ -318,7 +346,7 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
     let mut last_issue = 0;
     for (index, operation) in operations.into_iter().enumerate() {
         match operation {
-            KernelOperation::AsyncCopy(_) => {
+            KernelOperation::AsyncCopy(_) if !tma || pending == 0 => {
                 pending += 1;
                 last_issue = index;
             }
@@ -337,7 +365,7 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
             _ if tma && pending != 0 => {
                 let error = Error::Unsupported {
                     operation: operation.name(),
-                    reason: "cooperative work between TMA issue and wait requires separate transaction barriers"
+                    reason: "wait for the pending TMA copy before issuing another copy or doing cooperative work"
                         .to_owned(),
                 };
                 return Err((index, error));
@@ -364,7 +392,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if !self.copy_destinations.contains(&value) {
             return Ok(());
         }
-        let shape = super::shape(&reference.buffer.r#type)?;
+        let shape = shape(&reference.buffer.r#type)?;
         let axes = shape.into_iter().map(|size| ArraySliceAxis::new(0, size, 1)).collect();
         let event = SynchronizationEvent::Access {
             value,
@@ -372,7 +400,7 @@ impl<'c, 't> Lowering<'c, 't> {
             mode: ReferenceAccessMode::Read,
         };
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
-        let count = reference.shape.iter().product::<usize>().min(participants as usize);
+        let count = element_count(&reference.shape).min(participants as usize);
         for thread in 0..count as u32 {
             self.record_synchronization(None, thread, event.clone())?;
         }
@@ -396,9 +424,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 view = self.apply_transform(block, &view, transform, indices)?;
                 bindings = remaining;
             }
-            // Synchronization checks one aligned element range per physical transfer. Every
-            // possible tile has the same layout and an immutable source, so tile zero represents
-            // these reads. The actual address uses the offset and strides computed above.
+
+            // Every tile has the same layout and an immutable source, so tile zero represents the transfer for
+            // synchronization checks. The actual address uses the offset and strides computed above.
             let mut representative = transforms.to_vec();
             *representative.last_mut().unwrap() =
                 ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
@@ -407,7 +435,7 @@ impl<'c, 't> Lowering<'c, 't> {
             return Ok(view);
         }
         let axes = source_axes(source.buffer.r#type.data_type(), &source.shape, transforms)?;
-        let mut view = if super::is_whole_slice(&axes, &source.shape) {
+        let mut view = if is_whole_slice(&axes, &source.shape) {
             source.clone()
         } else {
             let starts = axes.iter().map(|axis| self.index(block, axis.start())).collect::<Result<Vec<_>, _>>()?;
@@ -445,26 +473,28 @@ impl<'c, 't> Lowering<'c, 't> {
         {
             return Err(copy_error("native async copies require a global source and a shared destination"));
         }
-        let count = source.shape.iter().product::<usize>();
+        let count = element_count(&source.shape);
         let data_type = source.buffer.r#type.data_type();
-        if data_type != destination.buffer.r#type.data_type() || count != destination.shape.iter().product::<usize>() {
+        if data_type != destination.buffer.r#type.data_type() || count != element_count(&destination.shape) {
             return Err(copy_error("native async copies require matching element counts and types"));
         }
+
+        self.copy_destinations.insert(destination.buffer.owner);
         if let Some(descriptor) = self.tma_descriptors.get(&token).copied() {
             return self.tma_copy(block, source, destination, token, descriptor);
         }
-        self.copy_destinations.insert(destination.buffer.owner);
         let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a verified source selection"));
         };
         let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a static scratch destination"));
         };
+
         // Complete F16 and BF16 matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
         // so a physical row stride divisible by eight also aligns every program's origin to a 16-byte sector.
         let width = if !matches!(data_type, DataType::F16 | DataType::BF16) {
             1
-        } else if matrix_producers.is_some() && super::shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
+        } else if matrix_producers.is_some() && shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
             8
         } else {
             2
@@ -473,6 +503,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if transfers != 0 && self.copy_groups.len() == self.copy_depth {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
+
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
         let producers = matrix_producers.unwrap_or(participants);
         let start = participants - producers;
@@ -529,6 +560,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 Ok(())
             })?;
         }
+
         if !count.is_multiple_of(width) {
             // Do not round the physical read up to another pair. The same publication barrier that
             // follows the wait makes this disjoint scalar write visible to all consumers.
@@ -550,8 +582,9 @@ impl<'c, 't> Lowering<'c, 't> {
             // A purely scalar selection needs publication at its lexical wait, but no hardware group.
             return Ok(CopyToken::Group(token));
         }
-        // Commit outside the strided loop, including on lanes with no copies. PTX commit_group captures
-        // every preceding uncommitted transfer in the issuing thread.
+
+        // Commit outside the strided loop, including on lanes with no copies. PTX `commit_group` captures every
+        // preceding uncommitted transfer in the issuing thread.
         for thread in 0..participants {
             self.record_synchronization(None, thread, SynchronizationEvent::CommitGroup)?;
         }
@@ -577,18 +610,20 @@ impl<'c, 't> Lowering<'c, 't> {
             block,
             llvm::addrspacecast(destination_pointer, self.context.llvm_pointer_type(7)?, self.location)?,
         )?;
+
         self.record_synchronization(
             None,
             0,
             SynchronizationEvent::InitializeBarrier { barrier: owner, arrival_count: 1 },
         )?;
-        self.tma_leader(block, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             let one = lowering.tma_i32(body, 1)?;
             body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
         self.barrier(block)?;
+
         self.record_synchronization(None, 0, SynchronizationEvent::ArriveExpectTransaction { barrier: owner, bytes })?;
         self.record_synchronization(
             None,
@@ -599,9 +634,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 destination: (destination.buffer.owner, destination.static_transform.clone().unwrap()),
             },
         )?;
-        self.tma_leader(block, |lowering, body| {
-            let bytes = lowering.tma_i32(body, bytes as i32)?;
+        self.with_participants(block, false, false, |lowering, body| {
             // The barrier address and transaction count are present. This arrival has no multicast mask or predicate.
+            let bytes = lowering.tma_i32(body, bytes as i32)?;
             let segments = lowering.context.dense_i32_array_attribute(&[1, 1, 0, 0])?;
             body.append_operation(nvvm::mbarrier_arrive_expect_tx(
                 &[barrier, bytes],
@@ -610,6 +645,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 lowering.location,
             )?)?;
+
             let zero = lowering.tma_i32(body, 0)?;
             let mut operands = vec![destination_pointer, descriptor];
             operands.extend(std::iter::repeat_n(zero, source.shape.len()));
@@ -636,7 +672,7 @@ impl<'c, 't> Lowering<'c, 't> {
         owner: ValueId,
     ) -> Result<(), Error> {
         self.record_synchronization(None, 0, SynchronizationEvent::WaitBarrier { barrier: owner, generation: 0 })?;
-        self.tma_leader(block, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             let phase = lowering.tma_i32(body, 0)?;
             let ticks = lowering.tma_i32(body, 10_000_000)?;
             body.append_operation(nvvm::mbarrier_try_wait_parity(
@@ -649,8 +685,9 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
         self.barrier(block)?;
+
         self.record_synchronization(None, 0, SynchronizationEvent::InvalidateBarrier { barrier: owner })?;
-        self.tma_leader(block, |lowering, body| {
+        self.with_participants(block, false, false, |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
@@ -678,21 +715,6 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?,
         )
-    }
-
-    /// Restricts transaction-engine issue and lifecycle operations to the first CUDA thread.
-    fn tma_leader<F>(&mut self, block: &mut DetachedBlock<'c, 't>, function: F) -> Result<(), Error>
-    where
-        F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>) -> Result<(), Error>,
-    {
-        let zero = self.index(block, 0)?;
-        let predicate =
-            append(block, arith::cmpi(self.thread, zero, arith::IntegerComparisonPredicate::Equal, self.location)?)?;
-        let mut leader = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-        function(self, &mut leader)?;
-        leader.append_operation(scf::r#yield(&[], self.location)?)?;
-        block.append_operation(scf::r#if(predicate, &[], leader.try_into()?, None, self.location)?)?;
-        Ok(())
     }
 
     /// Completes the smallest FIFO prefix that contains the requested token. A wait for a later copy
@@ -723,7 +745,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::num::NonZeroU32;
 
     use pretty_assertions::assert_eq;
@@ -737,7 +759,7 @@ mod tests {
     };
     use ryft_mlir::{Block, Context, Module, Operation, Value, WalkOrder, WalkResult};
 
-    use crate::kernels::gpu::Target;
+    use crate::kernels::gpu::lowering::tests::lowering;
     use crate::kernels::gpu::lowering::{Buffer, module};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
 
@@ -777,34 +799,22 @@ mod tests {
                     HashMap::from([(source_id, r#type.clone()), (destination_id, r#type.clone())]),
                 )
                 .unwrap();
-                let mut lowering = Lowering {
-                    context,
-                    location: context.unknown_location(),
-                    thread: block.argument(3)?.as_ref(),
-                    threads: block.argument(9)?.as_ref(),
-                    storage: if tma {
-                        HashMap::from([(
-                            token,
-                            Buffer {
-                                owner: token,
-                                storage: Storage::Shared(shared[1]),
-                                r#type: ArrayType::scalar(DataType::U64),
-                            },
-                        )])
-                    } else {
-                        HashMap::new()
-                    },
-                    tma_descriptors: if tma { HashMap::from([(token, descriptors[0])]) } else { HashMap::new() },
-                    cluster_rank: None,
-                    synchronization: Some(vec![synchronization]),
-                    current_instruction: Some(InstructionId::new(RegionId::new(0), 0)),
-                    next_barrier: 0,
-                    instruction_scratch: HashMap::new(),
-                    copy_depth: 1,
-                    copy_groups: Vec::new(),
-                    copy_destinations: HashSet::new(),
-                    mma_stages: 1,
-                };
+
+                let mut lowering = lowering(context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
+                lowering.synchronization = Some(vec![synchronization]);
+                lowering.current_instruction = Some(InstructionId::new(RegionId::new(0), 0));
+                if tma {
+                    lowering.storage.insert(
+                        token,
+                        Buffer {
+                            owner: token,
+                            storage: Storage::Shared(shared[1]),
+                            r#type: ArrayType::scalar(DataType::U64),
+                        },
+                    );
+                    lowering.tma_descriptors.insert(token, descriptors[0]);
+                }
+
                 let source = lowering.reference(
                     block,
                     Buffer { owner: source_id, storage: Storage::Global(globals[0]), r#type: r#type.clone() },
@@ -816,6 +826,115 @@ mod tests {
                 body(&mut lowering, block, &source, &destination)
             },
         )
+    }
+
+    #[test]
+    fn test_validate_tma_type() {
+        assert!(validate_tma_type(&ArrayType::new_static(DataType::F32, [128])).is_ok());
+        assert!(validate_tma_type(&ArrayType::new_static(DataType::F32, [8, 16])).is_ok());
+        assert!(validate_tma_type(&ArrayType::new_static(DataType::U64, [64])).is_ok());
+        assert!(validate_tma_type(&ArrayType::new_static(DataType::F16, [128])).is_ok());
+        assert!(validate_tma_type(&ArrayType::new_static(DataType::BF16, [8, 16])).is_ok());
+    }
+
+    #[test]
+    fn test_validate_tma_type_rejects_partial_transaction() {
+        assert!(matches!(validate_tma_type(&ArrayType::new_static(DataType::F32, [67])),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "TMA dense byte strides and innermost window bytes must be multiples of 16 below 2^40"));
+    }
+
+    #[test]
+    fn test_validate_tma_type_rejects_invalid_shape() {
+        for shape in [vec![], vec![0], vec![260], vec![1, 1, 1, 1, 1, 4]] {
+            assert!(matches!(validate_tma_type(&ArrayType::new_static(DataType::F32, shape)),
+                Err(Error::Unsupported { operation: "async_copy", reason })
+                    if reason == "TMA whole-window shapes require rank 1 through 5 and extents 1 through 256"));
+        }
+    }
+
+    #[test]
+    fn test_validate_group() {
+        let grid = Grid::new(vec![GridAxis::parallel(2usize)]).unwrap();
+        let source = |rows, width| {
+            KernelCallOperation::from_windows(
+                grid.clone(),
+                vec![(
+                    ArrayType::new_static(DataType::BF16, [2, rows, width]),
+                    KernelParameterAccess::ReadOnly,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![1, rows, width],
+                        boundary: BoundaryPolicy::InBounds,
+                        indices: vec![
+                            MappingExpression::GridCoordinate(0),
+                            MappingExpression::Constant(0),
+                            MappingExpression::Constant(0),
+                        ],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        let index = |index| ArrayReferenceTransform::Index { axis: 0, index };
+        let row = |i| [index(ArrayReferenceTransformIndex::Static(0)), index(ArrayReferenceTransformIndex::Static(i))];
+        let complete = source(3, 128);
+        let parameter = &complete.parameters()[0];
+        assert!(validate_source_window(parameter, &[], &grid).is_ok());
+        assert!(validate_group(parameter, &row(2), &grid).is_ok());
+        assert!(validate_group(parameter, &[], &grid).is_ok());
+        assert!(matches!(
+            validate_group(parameter, &[index(ArrayReferenceTransformIndex::Dynamic)], &grid),
+            Err(Error::Unsupported { reason, .. }) if reason == "native async copies require static source selections"
+        ));
+
+        // Program zero starts on a pair boundary. The next program advances by an odd number of BF16s.
+        let unaligned = source(3, 127);
+        assert!(matches!(
+            validate_group(&unaligned.parameters()[0], &row(0), &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
+        ));
+
+        // An even stride between programs permits a selected odd row length and scalar cleanup.
+        let padded = source(2, 127);
+        assert!(validate_group(&padded.parameters()[0], &row(0), &grid).is_ok());
+        assert!(validate_group(&padded.parameters()[0], &row(1), &grid).is_err());
+        assert!(validate_group(&padded.parameters()[0], &[], &grid).is_err());
+    }
+
+    #[test]
+    fn test_validate_group_cyclic() {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).unwrap();
+        let source = |rows, width| {
+            let task = MappingExpression::GridCoordinate(1) * MappingExpression::Constant(2)
+                + MappingExpression::GridCoordinate(0);
+            KernelCallOperation::from_windows(
+                grid.clone(),
+                vec![(
+                    ArrayType::new_static(DataType::BF16, [rows, width]),
+                    KernelParameterAccess::ReadOnly,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![1, width],
+                        boundary: BoundaryPolicy::Masked,
+                        indices: vec![task, MappingExpression::Constant(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        assert!(validate_group(&source(6, 128).parameters()[0], &[], &grid).is_ok());
+        assert!(matches!(
+            validate_group(&source(5, 128).parameters()[0], &[], &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "native async copies require complete statically bounded source windows"
+        ));
+        assert!(matches!(
+            validate_group(&source(6, 127).parameters()[0], &[], &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
+        ));
     }
 
     #[test]
@@ -883,114 +1002,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_async_copies() {
-        let copy: KernelOperation = KernelOperation::AsyncCopy(AsyncCopyOperation::new());
-        let wait = KernelOperation::Wait(WaitOperation);
-        let compute = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(
-            ConstantOperation::new(Array::vector(vec![1i32]).unwrap()),
-        )));
-        assert!(validate_async_copies([&compute, &copy, &wait, &compute], true).is_ok());
-        assert!(validate_async_copies([&copy, &copy, &wait, &wait, &compute], false).is_ok());
-        assert!(validate_async_copies([&copy, &copy, &wait, &compute, &wait], false).is_ok());
-        assert!(matches!(
-            validate_async_copies([&copy, &copy, &wait, &compute, &wait], true),
-            Err((3, Error::Unsupported { operation: "constant", .. }))
-        ));
-        assert!(matches!(validate_async_copies([&copy, &compute, &wait], true),
-            Err((1, Error::Unsupported { operation: "constant", reason }))
-                if reason == "cooperative work between TMA issue and wait requires separate transaction barriers"));
-        assert!(matches!(validate_async_copies([&copy], false),
-            Err((0, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason }))
-                if reason == "native async copies must be waited before region exit"));
-        assert!(matches!(validate_async_copies([&copy, &wait, &wait], false),
-            Err((2, Error::Unsupported { operation: "wait", reason }))
-                if reason == "native waits require a pending copy in the same region"));
-    }
-
-    #[test]
-    fn test_validate_group() {
-        let grid = Grid::new(vec![GridAxis::parallel(2usize)]).unwrap();
-        let source = |rows, width| {
-            KernelCallOperation::from_windows(
-                grid.clone(),
-                vec![(
-                    ArrayType::new_static(DataType::BF16, [2, rows, width]),
-                    KernelParameterAccess::ReadOnly,
-                    ParameterWindow::BlockIndices {
-                        block_shape: vec![1, rows, width],
-                        boundary: BoundaryPolicy::InBounds,
-                        indices: vec![
-                            MappingExpression::GridCoordinate(0),
-                            MappingExpression::Constant(0),
-                            MappingExpression::Constant(0),
-                        ],
-                    },
-                )],
-                vec![],
-            )
-            .unwrap()
-        };
-        let index = |index| ArrayReferenceTransform::Index { axis: 0, index };
-        let row = |i| [index(ArrayReferenceTransformIndex::Static(0)), index(ArrayReferenceTransformIndex::Static(i))];
-        let complete = source(3, 128);
-        let parameter = &complete.parameters()[0];
-        assert!(validate_source_window(parameter, &[], &grid).is_ok());
-        assert!(validate_group(parameter, &row(2), &grid).is_ok());
-        assert!(validate_group(parameter, &[], &grid).is_ok());
-        assert!(matches!(
-            validate_group(parameter, &[index(ArrayReferenceTransformIndex::Dynamic)], &grid),
-            Err(Error::Unsupported { reason, .. }) if reason == "native async copies require static source selections"
-        ));
-
-        // Program zero starts on a pair boundary. The next program advances by an odd number of BF16s.
-        let unaligned = source(3, 127);
-        assert!(matches!(
-            validate_group(&unaligned.parameters()[0], &row(0), &grid),
-            Err(Error::Unsupported { reason, .. })
-                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
-        ));
-        // An even stride between programs permits a selected odd row length and scalar cleanup.
-        let padded = source(2, 127);
-        assert!(validate_group(&padded.parameters()[0], &row(0), &grid).is_ok());
-        assert!(validate_group(&padded.parameters()[0], &row(1), &grid).is_err());
-        assert!(validate_group(&padded.parameters()[0], &[], &grid).is_err());
-    }
-
-    #[test]
-    fn test_validate_group_cyclic() {
-        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).unwrap();
-        let source = |rows, width| {
-            let task = MappingExpression::GridCoordinate(1) * MappingExpression::Constant(2)
-                + MappingExpression::GridCoordinate(0);
-            KernelCallOperation::from_windows(
-                grid.clone(),
-                vec![(
-                    ArrayType::new_static(DataType::BF16, [rows, width]),
-                    KernelParameterAccess::ReadOnly,
-                    ParameterWindow::BlockIndices {
-                        block_shape: vec![1, width],
-                        boundary: BoundaryPolicy::Masked,
-                        indices: vec![task, MappingExpression::Constant(0)],
-                    },
-                )],
-                vec![],
-            )
-            .unwrap()
-        };
-        assert!(validate_group(&source(6, 128).parameters()[0], &[], &grid).is_ok());
-        assert!(matches!(
-            validate_group(&source(5, 128).parameters()[0], &[], &grid),
-            Err(Error::Unsupported { reason, .. })
-                if reason == "native async copies require complete statically bounded source windows"
-        ));
-        assert!(matches!(
-            validate_group(&source(6, 127).parameters()[0], &[], &grid),
-            Err(Error::Unsupported { reason, .. })
-                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
-        ));
-    }
-
-    #[test]
     fn test_copy_element() {
         let axes = [ArraySliceAxis::new(2, 1, 1), ArraySliceAxis::new(4, 6, 1), ArraySliceAxis::new(0, 1, 1)];
         assert_eq!(
@@ -1002,27 +1013,61 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_tma_type() {
-        assert!(validate_tma_type(&ArrayType::new_static(DataType::F32, [128])).is_ok());
-        assert!(validate_tma_type(&ArrayType::new_static(DataType::F32, [8, 16])).is_ok());
-        assert!(validate_tma_type(&ArrayType::new_static(DataType::U64, [64])).is_ok());
-        assert!(validate_tma_type(&ArrayType::new_static(DataType::F16, [128])).is_ok());
-        assert!(validate_tma_type(&ArrayType::new_static(DataType::BF16, [8, 16])).is_ok());
+    fn test_validate_async_copies() {
+        let copy: KernelOperation = KernelOperation::AsyncCopy(AsyncCopyOperation::new());
+        let wait = KernelOperation::Wait(WaitOperation);
+        let compute = KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Constant(
+            ConstantOperation::new(Array::vector(vec![1i32]).unwrap()),
+        )));
+
+        // Ordinary groups can overlap. A TMA copy must finish before the next cooperative operation.
+        assert!(validate_async_copies([&copy, &wait, &compute, &copy, &wait], true).is_ok());
+        let overlap = [&copy, &copy, &wait, &compute, &wait];
+        assert!(validate_async_copies(overlap, false).is_ok());
+        let expected = "wait for the pending TMA copy before issuing another copy or doing cooperative work";
+        assert!(matches!(
+            validate_async_copies(overlap, true),
+            Err((1, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })) if reason == expected,
+        ));
+        assert!(matches!(
+            validate_async_copies([&copy, &compute, &wait], true),
+            Err((1, Error::Unsupported { operation: "constant", reason })) if reason == expected,
+        ));
+
+        assert!(matches!(validate_async_copies([&copy], false),
+            Err((0, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason }))
+                if reason == "native async copies must be waited before region exit"));
+        assert!(matches!(validate_async_copies([&copy, &wait, &wait], false),
+            Err((2, Error::Unsupported { operation: "wait", reason }))
+                if reason == "native waits require a pending copy in the same region"));
     }
 
     #[test]
-    fn test_validate_tma_type_rejects_partial_transaction() {
-        assert!(matches!(validate_tma_type(&ArrayType::new_static(DataType::F32, [67])),
-            Err(Error::Unsupported { operation: "async_copy", reason })
-                if reason == "TMA dense byte strides and innermost window bytes must be multiples of 16 below 2^40"));
-    }
+    fn test_lowering_record_copy_read() {
+        let context = Context::new();
+        for tma in [false, true] {
+            copy_module(&context, tma, |lowering, block, source, destination| {
+                let owner = ValueId::new(RegionId::new(0), AtomId::new(2));
+                lowering.async_copy(block, source, destination, owner)?;
 
-    #[test]
-    fn test_validate_tma_type_rejects_invalid_shape() {
-        for shape in [vec![], vec![0], vec![260], vec![1, 1, 1, 1, 1, 4]] {
-            assert!(matches!(validate_tma_type(&ArrayType::new_static(DataType::F32, shape)),
-                Err(Error::Unsupported { operation: "async_copy", reason })
-                    if reason == "TMA whole-window shapes require rank 1 through 5 and extents 1 through 256"));
+                // Projecting away a dimension cannot make an uncompleted copy visible.
+                let transform =
+                    ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
+                let alias = lowering.apply_transform(block, destination, &transform, &[])?;
+                let instruction = InstructionId::new(RegionId::new(0), 1);
+                lowering.current_instruction = Some(instruction);
+                lowering.record_copy_read(&alias)?;
+                assert_eq!(
+                    lowering.synchronization.as_ref().unwrap()[0].simulate(),
+                    Err(SynchronizationError::PendingAccess {
+                        thread: 0,
+                        instruction,
+                        value: destination.buffer.owner
+                    }),
+                );
+                Ok(())
+            })
+            .unwrap();
         }
     }
 
@@ -1038,7 +1083,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(module.verify().unwrap());
+        assert_eq!(module.verify(), Ok(true));
+
         let mut names = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str().unwrap().starts_with("nvgpu.") {
@@ -1047,27 +1093,6 @@ mod tests {
             WalkResult::Advance
         });
         assert_eq!(names, ["nvgpu.device_async_copy", "nvgpu.device_async_create_group"]);
-    }
-
-    #[test]
-    fn test_lowering_record_copy_read() {
-        let context = Context::new();
-        copy_module(&context, false, |lowering, block, source, destination| {
-            let owner = ValueId::new(RegionId::new(0), AtomId::new(2));
-            let _ = lowering.async_copy(block, source, destination, owner)?;
-            // Projecting away a dimension cannot make an uncompleted copy visible.
-            let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
-            let alias = lowering.apply_transform(block, destination, &transform, &[])?;
-            let instruction = InstructionId::new(RegionId::new(0), 1);
-            lowering.current_instruction = Some(instruction);
-            lowering.record_copy_read(&alias)?;
-            assert_eq!(
-                lowering.synchronization.as_ref().unwrap()[0].simulate(),
-                Err(SynchronizationError::PendingAccess { thread: 0, instruction, value: destination.buffer.owner })
-            );
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[test]
@@ -1094,7 +1119,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(module.verify().unwrap());
+        assert_eq!(module.verify(), Ok(true));
+
         let mut names = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             if operation.name().as_str().unwrap().starts_with("nvgpu.")
@@ -1106,9 +1132,10 @@ mod tests {
         });
         assert_eq!(
             names,
-            ["nvgpu.device_async_copy", "nvgpu.device_async_create_group", "nvgpu.device_async_wait", "gpu.barrier"]
+            ["nvgpu.device_async_copy", "nvgpu.device_async_create_group", "nvgpu.device_async_wait", "gpu.barrier"],
         );
     }
+
     #[test]
     fn test_lowering_wait_tma() {
         let context = Context::new();
@@ -1121,7 +1148,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(module.verify().unwrap());
+        assert_eq!(module.verify(), Ok(true));
+
         let mut names = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
             let name = operation.name().as_str().unwrap().to_owned();
@@ -1141,9 +1169,10 @@ mod tests {
                 "nvvm.mbarrier.try_wait.parity",
                 "gpu.barrier",
                 "nvvm.mbarrier.inval",
-                "gpu.barrier"
-            ]
+                "gpu.barrier",
+            ],
         );
-        assert!(!module::serialize(&module).unwrap().is_empty());
+
+        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
     }
 }

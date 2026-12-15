@@ -115,8 +115,8 @@ impl FileSystem for LocalFileSystem {
     }
 }
 
-/// [`FileWriter`] of a local file, which buffers writes, and flushes and synchronizes them to durable storage when
-/// it is finished.
+/// [`FileWriter`] of a local file, which buffers writes, and flushes and synchronizes them to durable storage when it
+/// is finished.
 struct LocalFileWriter {
     /// Path of the file, which is used in diagnostics.
     path: String,
@@ -161,8 +161,8 @@ fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
     Ok(file)
 }
 
-/// Synchronizes the contents and the metadata of `file` to durable storage, as the
-/// [module documentation](self) describes.
+/// Synchronizes the contents and the metadata of `file` to durable storage, as the [module documentation](self)
+/// describes.
 #[cfg(not(target_vendor = "apple"))]
 fn synchronize(file: &File) -> std::io::Result<()> {
     file.sync_all()
@@ -173,8 +173,8 @@ fn synchronize(file: &File) -> std::io::Result<()> {
 #[cfg(target_vendor = "apple")]
 fn synchronize(file: &File) -> std::io::Result<()> {
     loop {
-        // SAFETY: `file` is open for the duration of the call, so its descriptor is valid, and `fsync` neither
-        // retains the descriptor nor accesses memory of this process.
+        // SAFETY: `file` is open for the duration of the call, so its descriptor is valid, and `fsync` neither retains
+        // the descriptor nor accesses memory of this process.
         if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
             return Ok(());
         }

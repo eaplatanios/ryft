@@ -1,9 +1,9 @@
 //! Step directory names, checkpoint finalization, and deletion.
 //!
 //! The checkpoints of a training run live in one root directory that holds one directory per saved step. A
-//! [`StepNameFormat`] names these directories (e.g., `42`, `00000042`, or `checkpoint_42`) and recovers the step from
-//! a name, accepting only names that it would build itself, so that other entries of the root directory (e.g., the
-//! root metadata directory) are never mistaken for steps.
+//! [`StepNameFormat`] names these directories (e.g., `42`, `00000042`, or `checkpoint_42`) and recovers the step from a
+//! name, accepting only names that it would build itself, so that other entries of the root directory (e.g., the root
+//! metadata directory) are never mistaken for steps.
 //!
 //! # Atomicity
 //!
@@ -80,8 +80,8 @@ impl StepNameFormat {
         Self::default()
     }
 
-    /// Returns this format with the provided prefix (e.g., `checkpoint` names step 42 `checkpoint_42`). A prefix
-    /// must keep the step directory directly under the root. The checkpointer checks this before creating its root.
+    /// Returns this format with the provided prefix (e.g., `checkpoint` names step 42 `checkpoint_42`). A prefix must
+    /// keep the step directory directly under the root. The checkpointer checks this before creating its root.
     #[inline]
     pub fn with_prefix<P: Into<String>>(mut self, prefix: P) -> Self {
         self.prefix = Some(prefix.into());
@@ -132,13 +132,13 @@ impl StepNameFormat {
     }
 
     /// Returns the step and path of every finalized checkpoint in `root`, sorted by step. Entries whose names this
-    /// format does not parse, temporary directories, and directories that are not finalized are skipped. A missing
-    /// root holds no checkpoints on file systems without real directories.
+    /// format does not parse, temporary directories, and directories that are not finalized are skipped. A missing root
+    /// holds no checkpoints on file systems without real directories.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root`
-    /// cannot be listed or an entry cannot be inspected.
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root` cannot
+    /// be listed or an entry cannot be inspected.
     pub fn find_all(&self, root: &CheckpointPath) -> Result<Vec<(u64, CheckpointPath)>, CheckpointError> {
         let mut steps = Vec::new();
         for (step, path) in self.step_paths(root)? {
@@ -213,8 +213,8 @@ pub fn is_checkpoint_finalized(path: &CheckpointPath) -> Result<bool, Checkpoint
 }
 
 /// Removes the checkpoint at `path`. For a symbolic link this removes only the link. Otherwise it first removes
-/// [`COMMIT_SUCCESS_FILE`] and [`STEP_METADATA_FILE_NAME`], so that discovery skips a checkpoint whose deletion
-/// was interrupted after some of its arrays were removed.
+/// [`COMMIT_SUCCESS_FILE`] and [`STEP_METADATA_FILE_NAME`], so that discovery skips a checkpoint whose deletion was
+/// interrupted after some of its arrays were removed.
 ///
 /// # Errors
 ///
@@ -258,8 +258,8 @@ pub fn delete<P: Into<CheckpointPath>, L: LeafHandler>(path: P, context: &Contex
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root` cannot
-/// be listed or an entry cannot be inspected.
+/// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix and [`CheckpointError::Io`] if `root` cannot be
+/// listed or an entry cannot be inspected.
 pub fn temporary_paths(
     root: &CheckpointPath,
     step_name_format: &StepNameFormat,
@@ -308,8 +308,8 @@ pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, 
     }
 }
 
-/// Checks publication and returns any metadata read in the process. A commit file alone confirms publication even
-/// if the metadata later proves unreadable. Without it a partial metadata write must be treated as an unfinished save.
+/// Checks publication and returns any metadata read in the process. A commit file alone confirms publication even if
+/// the metadata later proves unreadable. Without it a partial metadata write must be treated as an unfinished save.
 fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
     let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
     if is_temporary_path(path) || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
@@ -335,8 +335,8 @@ mod tests {
 
     use super::*;
 
-    /// Creates a directory named `name` in `root` with step metadata that records a commit timestamp if `committed`
-    /// is `true`, and with the commit file if `commit_file` is `true`.
+    /// Creates a directory named `name` in `root` with step metadata that records a commit timestamp if `committed` is
+    /// `true`, and with the commit file if `commit_file` is `true`.
     fn create_checkpoint(root: &CheckpointPath, name: &str, committed: bool, commit_file: bool) -> CheckpointPath {
         let path = root.join(name);
         path.create_directory().unwrap();
@@ -439,20 +439,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
 
-        // Checkpoints finalized by renaming record a commit timestamp, and those finalized by a commit file carry it.
+        // A commit timestamp or a commit file suffices when the directory contains step metadata.
         assert_eq!(is_checkpoint_finalized(&create_checkpoint(&root, "1", true, false)), Ok(true));
         assert_eq!(is_checkpoint_finalized(&create_checkpoint(&root, "2", false, true)), Ok(true));
         assert_eq!(is_checkpoint_finalized(&create_checkpoint(&root, "3", true, true)), Ok(true));
 
-        // A commit file mode save that was interrupted before its commit file, temporary directories, missing
-        // directories, directories without step metadata, and invalid step metadata are not finalized.
+        // A save interrupted before publication, a temporary directory, and a missing path are all unfinalized.
         assert_eq!(is_checkpoint_finalized(&create_checkpoint(&root, "4", false, false)), Ok(false));
         assert_eq!(is_checkpoint_finalized(&create_checkpoint(&root, "5.ryft-checkpoint-tmp", true, true)), Ok(false));
         assert_eq!(is_checkpoint_finalized(&root.join("6")), Ok(false));
+
+        // Without a commit file, the reader must be able to parse the metadata to find a commit timestamp.
         root.join("7").create_directory().unwrap();
         assert_eq!(is_checkpoint_finalized(&root.join("7")), Ok(false));
         root.join("7").join(STEP_METADATA_FILE_NAME).write(b"{").unwrap();
         assert_eq!(is_checkpoint_finalized(&root.join("7")), Ok(false));
+
+        // With a commit file, the metadata file must exist but need not parse for the checkpoint to count as finalized.
         root.join("7").join(COMMIT_SUCCESS_FILE).write(b"").unwrap();
         assert_eq!(is_checkpoint_finalized(&root.join("7")), Ok(true));
     }
@@ -486,6 +489,7 @@ mod tests {
         let secondary = test_context().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
         assert_eq!(delete(checkpoint.clone(), &secondary), Ok(()));
         assert_eq!(is_checkpoint_finalized(&checkpoint), Ok(true));
+
         assert_eq!(delete(checkpoint.clone(), &test_context()), Ok(()));
         assert_eq!(checkpoint.exists(), Ok(false));
         assert_eq!(
@@ -506,6 +510,7 @@ mod tests {
         empty.create_directory().unwrap();
         root.join("4.ryft-checkpoint-tmp").write(b"").unwrap();
         create_checkpoint(&root, "metadata", false, false);
+
         assert_eq!(temporary_paths(&root, &format), Ok(vec![renaming, uncommitted, empty]));
     }
 
@@ -517,6 +522,7 @@ mod tests {
         let finalized = create_checkpoint(&root, "1", false, true);
         create_checkpoint(&root, "2.ryft-checkpoint-tmp", true, false);
         create_checkpoint(&root, "3", false, false);
+
         assert_eq!(cleanup_temporary_paths(&root, &format), Ok(()));
         assert_eq!(temporary_paths(&root, &format), Ok(Vec::new()));
         assert_eq!(root.list(), Ok(vec!["1".to_string()]));

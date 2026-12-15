@@ -11,7 +11,7 @@ use crate::kernels::gpu::lowering::{KernelValue, Lowering, append};
 // TODO(eaplatanios): Review this module.
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Lowers arithmetic whose canonical type bounds prove that no runtime assertion is necessary. Potentially failing arithmetic are rejected until native device failure propagation is supported.
+    /// Lowers dimension arithmetic when the type bounds prove that it cannot fail at runtime.
     pub(super) fn dimension(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -95,8 +95,6 @@ pub(super) fn validate_dimension(operation: &DimensionOperation<DimensionValue>)
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
     use pretty_assertions::assert_eq;
     use ryft_core::{
         Array, ArrayIrType, ConstantOperation, DimensionAddOperation, DimensionBounds, DimensionSubOperation,
@@ -104,6 +102,8 @@ mod tests {
     };
     use ryft_kernels::BoundaryPolicy;
     use ryft_mlir::{Block, Context, Operation as MlirOperation, Value};
+
+    use crate::kernels::gpu::lowering::tests::{lowering, producer};
 
     use super::*;
 
@@ -114,23 +114,8 @@ mod tests {
         let mut block = context.block(&[(context.index_type(), location); 2]);
         let left = block.argument(0).unwrap().as_ref();
         let right = block.argument(1).unwrap().as_ref();
-        let lowering = Lowering {
-            context: &context,
-            location,
-            thread: left,
-            threads: right,
-            storage: HashMap::new(),
-            tma_descriptors: HashMap::new(),
-            instruction_scratch: HashMap::new(),
-            copy_depth: 1,
-            copy_groups: Vec::new(),
-            copy_destinations: HashSet::new(),
-            mma_stages: 1,
-            cluster_rank: None,
-            synchronization: None,
-            current_instruction: None,
-            next_barrier: 0,
-        };
+        let lowering = lowering(&context, left, right);
+
         let left_type = DimensionType::new("left", DimensionBounds::new(0, Some(8)).unwrap());
         let right_type = DimensionType::new("right", DimensionBounds::new(0, Some(4)).unwrap());
         let add = DimensionOperation::Add(DimensionAddOperation::new(&left_type, &right_type).unwrap());
@@ -158,23 +143,8 @@ mod tests {
         let location = context.unknown_location();
         let mut block = context.block(&[(context.index_type(), location)]);
         let coordinate = block.argument(0).unwrap().as_ref();
-        let lowering = Lowering {
-            context: &context,
-            location,
-            thread: coordinate,
-            threads: coordinate,
-            storage: HashMap::new(),
-            tma_descriptors: HashMap::new(),
-            instruction_scratch: HashMap::new(),
-            copy_depth: 1,
-            copy_groups: Vec::new(),
-            copy_destinations: HashSet::new(),
-            mma_stages: 1,
-            cluster_rank: None,
-            synchronization: None,
-            current_instruction: None,
-            next_barrier: 0,
-        };
+        let lowering = lowering(&context, coordinate, coordinate);
+
         let r#type = DimensionType::new("coordinate", DimensionBounds::new(0, Some(4)).unwrap());
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let input = builder.add_input(ArrayIrType::Dimension(r#type));
@@ -190,6 +160,8 @@ mod tests {
         let values = lowering.mapping(&mut block, &mapping, &[coordinate]).unwrap();
         assert_eq!(values.len(), 2);
         assert_eq!(values[0], coordinate);
+        assert_eq!(producer(values[1]).attribute("value").unwrap().unwrap().to_string(), "0 : index");
+
         assert!(matches!(lowering.mapping(&mut block, &mapping, &[]), Err(Error::Invalid { message })
             if message == "block mapping coordinate count does not match its signature"));
     }

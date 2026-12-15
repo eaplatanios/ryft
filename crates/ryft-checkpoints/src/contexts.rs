@@ -177,17 +177,17 @@ impl<L: LeafHandler> Context<L> {
         self
     }
 
-    /// Returns this context configured to save together with other processes in the role that
-    /// `multiprocessing_options` describes. Refer to the [`multiprocessing`](crate::multiprocessing) module for the
-    /// phases of a save across processes.
+    /// Returns this context configured to save together with other processes in the role that `multiprocessing_options`
+    /// describes. Refer to the [`multiprocessing`](crate::multiprocessing) module for the phases of a save across
+    /// processes.
     #[inline]
     pub fn with_multiprocessing_options(mut self, multiprocessing_options: MultiprocessingOptions) -> Self {
         self.multiprocessing_options = multiprocessing_options;
         self
     }
 
-    /// Returns this context configured to save in the `atomicity` mode. Saving with [`Atomicity::Rename`] requires
-    /// a file system that supports atomic renames.
+    /// Returns this context configured to save in the `atomicity` mode. Saving with [`Atomicity::Rename`] requires a
+    /// file system that supports atomic renames.
     #[inline]
     pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
         self.atomicity = Some(atomicity);

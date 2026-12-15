@@ -1,11 +1,11 @@
-//! Rescaling by running averages or sums of the squared gradients, which is the core of RMSProp, Adagrad, Adadelta,
-//! and NovoGrad.
+//! Rescaling by running averages or sums of the squared gradients, which is the core of RMSProp, Adagrad, Adadelta, and
+//! NovoGrad.
 //!
 //! [`ScaleByRms`] divides the gradients by the root mean square of their recent values and [`ScaleByStddev`] by their
 //! recent standard deviation, which are the plain and the centered rescalings of RMSProp. [`ScaleByRss`] divides them
 //! by the root of the sum of all their squares, which is the rescaling of Adagrad. [`ScaleByAdadelta`] scales them by
-//! the ratio of the root mean squares of the recent updates and gradients, and [`ScaleByNovoGrad`] normalizes them by
-//! a running average of their squared norms per leaf.
+//! the ratio of the root mean squares of the recent updates and gradients, and [`ScaleByNovoGrad`] normalizes them by a
+//! running average of their squared norms per leaf.
 
 use std::marker::PhantomData;
 
@@ -225,8 +225,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRms {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByStddev`], which holds the update count, the running means of the gradients, and their
-    /// centered second moments, with the structure `S` of the parameters.
+    /// State of [`ScaleByStddev`], which holds the update count, the running means of the gradients, and their centered
+    /// second moments, with the structure `S` of the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByStddevState<P, S> with family ScaleByStddevStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -263,11 +263,10 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
 /// Transformation that divides gradients by their recent standard deviation. It implements the centered RMSProp
 /// rescaling of [Graves (2013)](https://arxiv.org/abs/1308.0850).
 ///
-/// For a gradient `g`, it updates `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v` and returns
-/// `g / √(v̂ - m̂² + ε)`, or `g / (√(v̂ - m̂²) + ε)` when `ε` is added outside the square root, where the estimates are
-/// the moving averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. To preserve
-/// small variances, the state tracks the mean and the centered second moment directly. The defaults are those of
-/// [`ScaleByRms`].
+/// For a gradient `g`, it updates `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v` and returns `g / √(v̂ - m̂²
+/// + ε)`, or `g / (√(v̂ - m̂²) + ε)` when `ε` is added outside the square root, where the estimates are the moving
+/// averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. To preserve small variances,
+/// the state tracks the mean and the centered second moment directly. The defaults are those of [`ScaleByRms`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByStddev {
     /// Decay rate `β` of the moving averages.
@@ -403,8 +402,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
         validate_structure("first_moments", &paths, &state.first_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
 
-        // The previous samples have total weight β · (1 − βᵗ⁻¹). Adding the current sample's weight gives
-        // 1 − βᵗ and makes the first sample's share exactly one, even with a decay close to one.
+        // The previous samples have total weight β · (1 − βᵗ⁻¹). Adding the current sample's weight gives 1 − βᵗ and
+        // makes the first sample's share exactly one, even with a decay close to one.
         let count = increment_count(&state.count)?;
         let weights = if self.bias_correction {
             let previous = bias_correction(&convert_to(&state.count, DataType::F32)?, self.decay)?;
@@ -438,8 +437,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByStddev {
                 None => (gradient.fill_like(1.0 - self.decay)?, gradient.fill_like(self.decay)?),
             };
 
-            // Update the centered moment with the squared distance from the old mean. Subtracting the squared
-            // mean from the raw second moment would lose the variance of nearly constant gradients.
+            // Update the centered moment with the squared distance from the old mean. Subtracting the squared mean from
+            // the raw second moment would lose the variance of nearly constant gradients.
             let first_moment = Add::add(&mean, &Mul::mul(&current, &delta)?)?;
             let deviation = Mul::mul(&Mul::mul(&previous, &delta)?, &delta)?;
             let second_moment = update_moment(&deviation, &convert_to(&second_moment, statistic_type)?, self.decay)?;
@@ -622,9 +621,9 @@ impl<P: Parameter, S> ScaleByAdadeltaState<P, S> {
 /// Transformation that scales gradients by the ratio of the root mean squares of recent updates and gradients. It
 /// implements the Adadelta rescaling of [Zeiler (2012)](https://arxiv.org/abs/1212.5701).
 ///
-/// For a gradient `g`, it updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`, returns the update
-/// `u = (√(E[Δ²] + ε) / √(E[g²] + ε)) · g` with the average `E[Δ²]` of the previous squared updates, and then updates
-/// `E[Δ²] = (1 - ρ) · u² + ρ · E[Δ²]`. The defaults are `ρ = 0.9` and `ε = 1e-6`.
+/// For a gradient `g`, it updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`, returns the update `u = (√(E[Δ²] + ε) / √(E[g²] +
+/// ε)) · g` with the average `E[Δ²]` of the previous squared updates, and then updates `E[Δ²] = (1 - ρ) · u² + ρ ·
+/// E[Δ²]`. The defaults are `ρ = 0.9` and `ε = 1e-6`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdadelta {
     /// Decay rate `ρ` of the moving averages.
@@ -727,6 +726,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
                 &convert_to(&gradient_average, statistic_type)?,
                 self.rho,
             )?;
+
             let update_average = convert_to(&update_average, statistic_type)?;
             let ratio = Div::div(
                 &Add::add(&update_average, &epsilon)?.sqrt()?,
@@ -734,6 +734,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdadelta {
             )?;
             let update = Mul::mul(&ratio, &gradient)?;
             let update_average = update_moment(&Mul::mul(&update, &update)?, &update_average, self.rho)?;
+
             updates.push(convert_to(&update, data_type)?);
             gradient_averages.push(convert_to(&gradient_average, gradient_average_type)?);
             update_averages.push(convert_to(&update_average, update_average_type)?);
@@ -787,13 +788,13 @@ impl<P: Parameter, S> ScaleByNovoGradState<P, S> {
 }
 
 /// Transformation that normalizes each gradient leaf using a moving average of its squared norm and accumulates the
-/// normalized gradients with momentum. It implements the NovoGrad rescaling of
-/// [Ginsburg et al. (2019)](https://arxiv.org/abs/1905.11286).
+/// normalized gradients with momentum. It implements the NovoGrad rescaling of [Ginsburg et al.
+/// (2019)](https://arxiv.org/abs/1905.11286).
 ///
 /// For a gradient leaf `g` with the norm `‖g‖` and the parameter `θ`, it updates the rank-0 second moment as `v = ‖g‖²`
-/// at the first update and `v = (1 - β₂) · ‖g‖² + β₂ · v` afterwards, and the first moment as
-/// `m = g / (√(v + ε̄) + ε) + λ · θ` at the first update and `m = β₁ · m + g / (√(v + ε̄) + ε) + λ · θ` afterwards, and
-/// returns `m`. The defaults are `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-8`, `ε̄ = 0`, and a weight decay `λ = 0`.
+/// at the first update and `v = (1 - β₂) · ‖g‖² + β₂ · v` afterwards, and the first moment as `m = g / (√(v + ε̄) + ε)
+/// + λ · θ` at the first update and `m = β₁ · m + g / (√(v + ε̄) + ε) + λ · θ` afterwards, and returns `m`. The
+/// defaults are `β₁ = 0.9`, `β₂ = 0.25`, `ε = 1e-8`, `ε̄ = 0`, and a weight decay `λ = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByNovoGrad {
     /// Decay rate `β₁` of the first moments.
@@ -886,8 +887,8 @@ impl ScaleByNovoGrad {
         Ok(self)
     }
 
-    /// Returns this transformation with its first moments stored in `data_type`. The update is the stored first
-    /// moment converted back to the gradient data type.
+    /// Returns this transformation with its first moments stored in `data_type`. The update is the stored first moment
+    /// converted back to the gradient data type.
     ///
     /// # Errors
     ///
@@ -1120,6 +1121,7 @@ mod tests {
             [0.5703381, -0.19099836, -0.37923977, -0.2793243, 0.09566334, 0.78547066, 0.47026053, 0.69907, -0.17549802],
             [0.41744286, 0.3169357, -0.70395887, 0.20721038, -0.61656904, 0.097446084, -0.87121, 0.3848147, 0.56903976],
         ];
+
         let optimizer = ScaleByRms::new()
             .with_decay(0.8)
             .unwrap()
@@ -1147,6 +1149,7 @@ mod tests {
             [1.4864877, -0.5310623, -0.95677614, -0.58920366, 0.27309397, 1.17486, 1.0863482, 1.0503683, -0.2678028],
             [0.9923525, 0.84959054, -1.3168156, 0.4645519, -1.3047079, 0.15973875, -1.3956803, 0.6041104, 0.8557635],
         ];
+
         let optimizer = ScaleByRms::new()
             .with_decay(0.8)
             .unwrap()
@@ -1201,8 +1204,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_stddev_update() {
-        // With `β = 0.5`, the first gradient gives a mean and variance of `1`. The second gives a mean of `2.5`
-        // and a variance of `0.5 · (1 + 0.5 · (4 − 1)²) = 2.75`.
+        // With `β = 0.5`, the first gradient gives a mean and variance of `1`. The second gives a mean of `2.5` and a
+        // variance of `0.5 · (1 + 0.5 · (4 − 1)²) = 2.75`.
         let stddev =
             ScaleByStddev::new().with_decay(0.5).unwrap().with_epsilon(0.0).unwrap().with_epsilon_in_sqrt(false);
         assert_eq!(
@@ -1217,8 +1220,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_stddev_update_constant_gradient() {
-        // For a constant gradient g and zero initialization the variance is g² · βᵗ · (1 − βᵗ). Computing it
-        // from two separately rounded moments gave a negative result for 5.5 and a spurious positive one for 1.
+        // For a constant gradient g and zero initialization the variance is g² · βᵗ · (1 − βᵗ). Computing it from two
+        // separately rounded moments gave a negative result for 5.5 and a spurious positive one for 1.
         let updates = vector_updates(&ScaleByStddev::new(), &[0.0, 0.0], &[&[5.5, 1.0][..]; 300]);
         for (step, update) in updates.iter().enumerate() {
             let weight = 0.9f64.powi(step as i32 + 1);
@@ -1273,6 +1276,7 @@ mod tests {
                 0.5698076,
             ],
         ];
+
         let optimizer = ScaleByStddev::new()
             .with_decay(0.8)
             .unwrap()
@@ -1289,6 +1293,7 @@ mod tests {
             [1.948894, -0.5274106, -0.95994276, -0.6489998, 0.31264213, 1.2213022, 1.1146809, 1.3145647, -0.2745156],
             [1.5330614, 0.8667279, -1.4135908, 0.5294052, -1.3183607, 0.16592452, -1.4910911, 0.8047948, 0.8622698],
         ];
+
         let optimizer = ScaleByStddev::new()
             .with_decay(0.8)
             .unwrap()
@@ -1367,6 +1372,7 @@ mod tests {
                 0.33892354,
             ],
         ];
+
         let optimizer = ScaleByRss::new().with_initial_accumulator_value(0.2).unwrap().with_epsilon(1e-3).unwrap();
         assert_parity(&parity_updates(&optimizer), &SCALE_BY_RSS);
     }
@@ -1457,6 +1463,7 @@ mod tests {
                 0.051659364,
             ],
         ];
+
         let optimizer = ScaleByAdadelta::new().with_rho(0.8).unwrap().with_epsilon(1e-3).unwrap();
         assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADADELTA);
     }
@@ -1579,6 +1586,7 @@ mod tests {
             [1.0962481, -0.36545405, 0.9962599, 0.6813044, 0.15567619, 0.4203881, -0.40959767, 1.2085596, -0.113124676],
             [1.5941248, -0.10250023, 0.4486553, 0.9865061, -0.3300337, 0.47248536, -1.3071405, 1.6378456, 0.33967584],
         ];
+
         let optimizer = ScaleByNovoGrad::new()
             .with_beta1(0.8)
             .unwrap()

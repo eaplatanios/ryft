@@ -1,5 +1,5 @@
-//! NVFP4 codec, which stores every value as a 4-bit `e2m1` element with one `e4m3` scale per block of 16 values and
-//! one `f32` outer scale per group of blocks. Refer to the [module documentation](super) for the shared conventions.
+//! NVFP4 codec, which stores every value as a 4-bit `e2m1` element with one `e4m3` scale per block of 16 values and one
+//! `f32` outer scale per group of blocks. Refer to the [module documentation](super) for the shared conventions.
 
 use std::sync::LazyLock;
 
@@ -15,20 +15,20 @@ pub const NVFP4_BLOCK_SIZE: usize = 16;
 /// Rule that selects the block scale of an NVFP4 block from the largest magnitude of its values.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nvfp4ScaleSelection {
-    /// The block scale maps the largest magnitude of the block to `6`, the largest element magnitude. Released
-    /// NVFP4 weights use this rule.
+    /// The block scale maps the largest magnitude of the block to `6`, the largest element magnitude. Released NVFP4
+    /// weights use this rule.
     Six,
 
     /// Both the scale that maps the largest magnitude of the block to `6` and the one that maps it to `4` are tried,
-    /// and the latter is kept only when the sum of the absolute reconstruction errors of the block is strictly
-    /// smaller with it. This is the "four over six" rule with the mean absolute error criterion that native kernels
-    /// apply to activations.
+    /// and the latter is kept only when the sum of the absolute reconstruction errors of the block is strictly smaller
+    /// with it. This is the "four over six" rule with the mean absolute error criterion that native kernels apply to
+    /// activations.
     FourOverSix,
 }
 
-/// Outer scale of one NVFP4 group of blocks (e.g., one expert or one token), together with the two derived factors
-/// that the encoder multiplies by. The three factors are kept separately because the reference kernels compute each
-/// of them with one rounded `f32` operation, and deriving one from another would round differently.
+/// Outer scale of one NVFP4 group of blocks (e.g., one expert or one token), together with the two derived factors that
+/// the encoder multiplies by. The three factors are kept separately because the reference kernels compute each of them
+/// with one rounded `f32` operation, and deriving one from another would round differently.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Nvfp4OuterScale {
     /// Factor that decoded values are multiplied by.
@@ -42,9 +42,9 @@ pub struct Nvfp4OuterScale {
 }
 
 impl Nvfp4OuterScale {
-    /// Creates the outer scale of a weight group whose largest magnitude is `amax`, as released checkpoints store
-    /// it. The outer scale is `amax / denominator`, where the released denominator `2688 = 6 · 448` maps `amax` to
-    /// the product of the largest element and block scale magnitudes.
+    /// Creates the outer scale of a weight group whose largest magnitude is `amax`, as released checkpoints store it.
+    /// The outer scale is `amax / denominator`, where the released denominator `2688 = 6 · 448` maps `amax` to the
+    /// product of the largest element and block scale magnitudes.
     ///
     /// # Errors
     ///
@@ -90,8 +90,8 @@ impl Nvfp4OuterScale {
     }
 }
 
-/// Unpacks NVFP4 element bytes, which hold two 4-bit codes each with the first one in the low nibble, into one code
-/// per byte. The result is the host storage of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array.
+/// Unpacks NVFP4 element bytes, which hold two 4-bit codes each with the first one in the low nibble, into one code per
+/// byte. The result is the host storage of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array.
 pub fn unpack_nvfp4_elements(packed: &[u8]) -> Vec<u8> {
     packed.iter().flat_map(|&byte| [byte & 0x0f, byte >> 4]).collect()
 }
@@ -101,8 +101,8 @@ pub fn unpack_nvfp4_elements(packed: &[u8]) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::InvalidLayout`] if the number of codes is odd, and
-/// [`CodecError::InvalidEncoding`] if a code does not fit in 4 bits.
+/// Returns [`CodecError::InvalidLayout`] if the number of codes is odd, and [`CodecError::InvalidEncoding`] if a code
+/// does not fit in 4 bits.
 pub fn pack_nvfp4_elements(codes: &[u8]) -> Result<Vec<u8>, CodecError> {
     if !codes.len().is_multiple_of(2) {
         return Err(CodecError::InvalidLayout {
@@ -128,8 +128,8 @@ pub fn pack_nvfp4_elements(codes: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// # Errors
 ///
 /// Returns [`CodecError::InvalidLayout`] if the number of values is not 16 times the number of block scales,
-/// [`CodecError::InvalidEncoding`] if a block scale is negative or not finite, and
-/// [`CodecError::InvalidValue`] if `outer_scale` is negative or not finite.
+/// [`CodecError::InvalidEncoding`] if a block scale is negative or not finite, and [`CodecError::InvalidValue`] if
+/// `outer_scale` is negative or not finite.
 pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Result<Vec<f32>, CodecError> {
     if block_scales.len().checked_mul(NVFP4_BLOCK_SIZE / 2) != Some(packed.len()) {
         return Err(CodecError::InvalidLayout {
@@ -166,8 +166,8 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
 
 /// Encodes `f32` values that share one outer scale as packed NVFP4, returning the packed element bytes and the `e4m3`
 /// block scale bytes. Elements round to the nearest `e2m1` value with ties to even and saturate at `±6`, and the sign
-/// of zero is kept. The arithmetic mirrors the native reference kernels in `f32` operation by operation, including
-/// the pairwise summation order of the reconstruction errors that [`Nvfp4ScaleSelection::FourOverSix`] compares.
+/// of zero is kept. The arithmetic mirrors the native reference kernels in `f32` operation by operation, including the
+/// pairwise summation order of the reconstruction errors that [`Nvfp4ScaleSelection::FourOverSix`] compares.
 ///
 /// # Parameters
 ///
@@ -254,8 +254,8 @@ mod tests {
 
     use super::*;
 
-    /// Leading two blocks of the packed elements and block scales of one output row of the first expert projection
-    /// of layer 0, expert 3, of the Inkling 2 Mini release, which is stored as NVFP4.
+    /// Leading two blocks of the packed elements and block scales of one output row of the first expert projection of
+    /// layer 0, expert 3, of the Inkling 2 Mini release, which is stored as NVFP4.
     const NVFP4_W13_ROW: &[u8] =
         &[0xba, 0x02, 0x2e, 0x40, 0xf5, 0xbc, 0x4d, 0x54, 0x38, 0x1e, 0xd9, 0x64, 0xf8, 0x66, 0x6f, 0xb9];
     const NVFP4_W13_ROW_SCALES: &[u8] = &[0x72, 0x6f];
@@ -299,6 +299,8 @@ mod tests {
                     .to_string(),
             }),
         );
+
+        // A positive finite denominator can still produce an infinite outer scale.
         assert_eq!(
             Nvfp4OuterScale::for_weights(f32::MAX, 0.5),
             Err(CodecError::InvalidValue {
@@ -356,6 +358,8 @@ mod tests {
                     .to_string(),
             }),
         );
+
+        // A block scale must be finite and non-negative.
         assert_eq!(
             decode_nvfp4(&packed, &[0xb8], 0.5),
             Err(CodecError::InvalidEncoding {
@@ -368,6 +372,7 @@ mod tests {
                 message: "NVFP4 block scale byte 0x7f is negative or not finite".to_string(),
             }),
         );
+
         assert_eq!(
             decode_nvfp4(&packed, &[0x38], f32::INFINITY),
             Err(CodecError::InvalidValue {
@@ -382,8 +387,8 @@ mod tests {
         let values = decode_nvfp4(NVFP4_W13_ROW, NVFP4_W13_ROW_SCALES, outer_scale.scale()).unwrap();
         assert_eq!(values.len(), 32);
 
-        // The first packed byte is 0xba and the first block scale byte is 0x72 (i.e., 160), so the first two values
-        // are -1 and -1.5 times the block scale times the outer scale.
+        // The first packed byte is 0xba and the first block scale byte is 0x72 (i.e., 160), so the first two values are
+        // -1 and -1.5 times the block scale times the outer scale.
         assert_eq!(values[0], -160.0 * (NVFP4_W13_AMAX / 2688.0));
         assert_eq!(values[1], -1.5 * 160.0 * (NVFP4_W13_AMAX / 2688.0));
         assert!(values.iter().all(|value| value.abs() <= NVFP4_W13_AMAX));
@@ -445,6 +450,7 @@ mod tests {
         values[0] = 4.0;
         values[1] = 2.0;
         values[2] = 1.0;
+
         let outer_scale = Nvfp4OuterScale::for_weights(2688.0, 2688.0).unwrap();
         let (six_packed, six_scales) = encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::Six).unwrap();
         let (four_packed, four_scales) = encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
@@ -463,8 +469,8 @@ mod tests {
 
     #[test]
     fn test_encode_nvfp4_released_weights() {
-        // Decoding released weights and encoding them again with the released outer scale reproduces the released
-        // bytes exactly, for both expert projections.
+        // Decoding released weights and encoding them again with the released outer scale reproduces the released bytes
+        // exactly, for both expert projections.
         for (packed, scales, amax) in
             [(NVFP4_W13_ROW, NVFP4_W13_ROW_SCALES, NVFP4_W13_AMAX), (NVFP4_W2_ROW, NVFP4_W2_ROW_SCALES, NVFP4_W2_AMAX)]
         {

@@ -18,19 +18,19 @@
 `ryft-optimizers` provides gradient-based optimizers for [`ryft-core`][ryft-core] parameter structures. Its design is
 inspired by [Optax](https://optax.readthedocs.io/en/latest/).
 
-An optimizer takes gradients, the current state, and the parameters and returns updates and the next state.
-You can use a ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum,
-and apply a learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
+An optimizer takes gradients, the current state, and the parameters and returns updates and the next state. You can use
+a ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum, and apply a
+learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
 
 ## Example
 
 Use `AdamW` with weight decay disabled to minimize the sum of `(x - 3)²` over the elements of a vector. For this host
-example, run `cargo add ryft --no-default-features` and `cargo add ryft-optimizers`, then put the following in
-`src/main.rs` and run `cargo run`.
+example, run `cargo add ryft --no-default-features --features optimizers`, put the following in `src/main.rs`, and run
+`cargo run`.
 
 ```rust
+use ryft::optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
 use ryft::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
-use ryft_optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
@@ -53,8 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Both elements approach `3`. The optimizer keeps the moment estimates and step count in `state`. Each call to
-`update` returns a new state for the next iteration, and `apply_updates` adds the updates to the parameters.
+Both elements approach `3`. The optimizer keeps the moment estimates and step count in `state`. Each call to `update`
+returns a new state for the next iteration, and `apply_updates` adds the updates to the parameters.
 
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
@@ -69,6 +69,6 @@ Licensed under either
 <br>
 
 <sub>
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
-as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as
+defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 </sub>

@@ -1,5 +1,5 @@
-//! MXFP8 codec, which stores every value as an 8-bit `e4m3` element with one power of two scale per block of 32
-//! values. Refer to the [module documentation](super) for the shared conventions.
+//! MXFP8 codec, which stores every value as an 8-bit `e4m3` element with one power of two scale per block of 32 values.
+//! Refer to the [module documentation](super) for the shared conventions.
 
 use ryft_core::f8e4m3fn;
 
@@ -19,9 +19,8 @@ pub const MXFP8_BLOCK_SIZE: usize = 32;
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::InvalidLayout`] if the number of values is not 32 times the number of block scales,
-/// and [`CodecError::InvalidEncoding`] if an element is not finite or if a scale exponent byte is `255`, which
-/// encodes NaN.
+/// Returns [`CodecError::InvalidLayout`] if the number of values is not 32 times the number of block scales, and
+/// [`CodecError::InvalidEncoding`] if an element is not finite or if a scale exponent byte is `255`, which encodes NaN.
 pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>, CodecError> {
     if scale_exponents.len().checked_mul(MXFP8_BLOCK_SIZE) != Some(elements.len()) {
         return Err(CodecError::InvalidLayout {
@@ -81,8 +80,8 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let maximum = block.iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
         let raw_scale = maximum * (1.0 / E4M3_MAXIMUM);
 
-        // Adding the mantissa mask to the bits of a positive value carries into the exponent exactly when the
-        // mantissa is not zero, which rounds the value up to a power of two.
+        // Adding the mantissa mask to the bits of a positive value carries into the exponent exactly when the mantissa
+        // is not zero, which rounds the value up to a power of two.
         let exponent = ((raw_scale.to_bits().wrapping_add(0x007f_ffff)) & 0x7f80_0000) >> 23;
         let exponent = if raw_scale <= minimum_scale { 0 } else { exponent.min(254) };
         let scale = f32::from_bits(exponent << 23).max(minimum_scale);
@@ -104,8 +103,8 @@ mod tests {
 
     use super::*;
 
-    /// Leading two blocks of the elements and scale exponents of one output row of both expert projections of layer
-    /// 20, expert 3, of the Inkling 2 Mini release, which are stored as MXFP8.
+    /// Leading two blocks of the elements and scale exponents of one output row of both expert projections of layer 20,
+    /// expert 3, of the Inkling 2 Mini release, which are stored as MXFP8.
     const MXFP8_W13_ROW: &[u8] = &[
         0xc0, 0x67, 0xee, 0x6d, 0x67, 0xdc, 0xe8, 0x70, 0x66, 0x6a, 0xea, 0xd8, 0x6c, 0x69, 0x6a, 0x67, 0x63, 0xf4,
         0x68, 0x66, 0x64, 0x7a, 0x70, 0xd3, 0x5d, 0xe8, 0xe4, 0x6d, 0xf4, 0x68, 0xf3, 0x52, 0xf7, 0x66, 0xe3, 0xec,
@@ -113,6 +112,7 @@ mod tests {
         0xeb, 0x61, 0x6d, 0xf9, 0x5e, 0xe7, 0xf2, 0x79, 0xfa, 0xe8,
     ];
     const MXFP8_W13_ROW_SCALES: &[u8] = &[0x73, 0x72];
+
     const MXFP8_W2_ROW: &[u8] = &[
         0x5a, 0xf9, 0xdf, 0xeb, 0xf2, 0xef, 0xf8, 0x6c, 0x68, 0x69, 0xe0, 0xee, 0x5a, 0xfa, 0xf0, 0x6b, 0xbb, 0x74,
         0xd6, 0xf3, 0x4d, 0xdb, 0x70, 0xea, 0xeb, 0x48, 0xd4, 0x6b, 0xda, 0x39, 0x53, 0xde, 0xc1, 0xd2, 0xf1, 0xe8,

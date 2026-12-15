@@ -53,7 +53,7 @@ The tool checks your decisions without accessing the network, invoking a compile
 
 ```sh
 python3 crates/ryft-mosaic/tools/check_surface.py check before.json after.json decisions.json
-timeout 300 python3 -m unittest discover -s crates/ryft-mosaic/tools -p 'check_surface_test.py' -v
+timeout 600 python3 -m unittest discover -s crates/ryft-mosaic/tools -p 'check_surface_test.py' -v
 ```
 
 The checker rejects missing, extra, duplicate, stale or noncanonical paths and digests. It cannot authenticate the

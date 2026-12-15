@@ -169,8 +169,8 @@ impl<P: Parameter, S> EmaState<P, S> {
 }
 
 /// Transformation that replaces updates with their exponential moving average. Given an update `g` and decay `β`, it
-/// updates the average as `m = (1 - β) · g + β · m`. After `t` updates, including the current one, it returns
-/// `m / (1 - βᵗ)` or `m` itself when debiasing is disabled.
+/// updates the average as `m = (1 - β) · g + β · m`. After `t` updates, including the current one, it returns `m / (1 -
+/// βᵗ)` or `m` itself when debiasing is disabled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ema {
     /// Decay `β` of the moving average.
@@ -225,8 +225,8 @@ impl Ema {
         self.debias
     }
 
-    /// Returns the data type in which this transformation stores its moving average, or [`None`] if it stores it in
-    /// the statistic data type of each leaf.
+    /// Returns the data type in which this transformation stores its moving average, or [`None`] if it stores it in the
+    /// statistic data type of each leaf.
     #[inline]
     pub fn accumulator_data_type(&self) -> Option<DataType> {
         self.accumulator_data_type
@@ -394,8 +394,8 @@ mod tests {
 
     #[test]
     fn test_ema_update() {
-        // With `β = 0.5`, the gradients `2` and `1` give the averages `1` and `0.5 + 0.5 = 1`, which are debiased to
-        // `1 / 0.5 = 2` and `1 / 0.75`.
+        // With `β = 0.5`, the gradients `2` and `1` give the averages `1` and `0.5 + 0.5 = 1`, which are debiased to `1
+        // / 0.5 = 2` and `1 / 0.75`.
         let ema = Ema::new(0.5).unwrap();
         assert_eq!(vector_updates(&ema, &[0.0], &[&[2.0], &[1.0]]), vec![vec![2.0], vec![1.0f32 / 0.75]]);
         assert_eq!(vector_updates(&ema.with_debias(false), &[0.0], &[&[2.0], &[1.0]]), vec![vec![1.0], vec![1.0]]);

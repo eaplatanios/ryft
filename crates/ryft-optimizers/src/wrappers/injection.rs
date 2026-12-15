@@ -311,6 +311,7 @@ mod tests {
                 -0.004276451,
             ],
         ];
+
         let optimizer = InjectLearningRate::new(ScaleByAdam::new(), 0.1).unwrap();
         assert_parity(&parity_updates(&optimizer), &INJECTED);
 
@@ -333,6 +334,7 @@ mod tests {
             [-0.002, -0.0015, 0.0034999999, -0.001, 0.003, -0.0005, 0.0045, -0.002, -0.003],
         ];
         const LEARNING_RATES: [f32; 4] = [0.1, 0.07, 0.04, 0.01];
+
         let optimizer =
             InjectLearningRate::scheduled(Scale::new(1.0).unwrap(), LinearSchedule::new(0.1, 0.01, 3).unwrap());
         assert_parity(&parity_updates(&optimizer), &SCHEDULED);

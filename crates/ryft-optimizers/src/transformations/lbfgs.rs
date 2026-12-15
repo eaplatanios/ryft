@@ -84,10 +84,10 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
 /// Transformation that multiplies the updates by a limited memory BFGS approximation `Pₖ` of the inverse Hessian. Given
 /// parameters `wₖ` and updates (i.e., gradients) `uₖ` at step `k`, it records the differences `δwₖ = wₖ - wₖ₋₁` and
 /// `δuₖ = uₖ - uₖ₋₁` and their weight `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`, with zero weight when the inner product is zero. It
-/// computes `Pₖ uₖ` from the last `m` pairs of differences using the two-loop recursion in Algorithm 7.4 of
-/// [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The recursion starts from the scaled
-/// identity `γₖ I`, where `γ₀ = min(1, 1 / ‖u₀‖)` at the first update and `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²` thereafter. After
-/// the first update, a zero `δuₖ` gives `γₖ = 1`. Disabling scaling sets `γₖ = 1` at every step.
+/// computes `Pₖ uₖ` from the last `m` pairs of differences using the two-loop recursion in Algorithm 7.4 of [Nocedal
+/// and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The recursion starts from the scaled identity `γₖ I`,
+/// where `γ₀ = min(1, 1 / ‖u₀‖)` at the first update and `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²` thereafter. After the first update,
+/// a zero `δuₖ` gives `γₖ = 1`. Disabling scaling sets `γₖ = 1` at every step.
 ///
 /// To minimize the objective, follow this transformation with a negative scaling and usually a line search (refer to
 /// [`Lbfgs`](crate::Lbfgs)). Each update drops the oldest pair of differences and appends the newest pair. The default
@@ -173,6 +173,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             .map(|zero| Ok(Concatenate::concatenate(std::iter::repeat_n(&stacked(zero)?, self.memory_size), 0)?))
             .collect::<Result<Vec<_>, OptimizerError>>()?;
         let weight = convert_to(&count, weight_data_type(&zeros))?.fill_like(0f64)?.reshape([1])?;
+
         Ok(ScaleByLbfgsState {
             count,
             parameters: S::from_parameters(structure.clone(), zeros.clone())?,
@@ -453,11 +454,11 @@ mod tests {
         assert!((iterates[0][0] + 0.3).abs() < 1e-6);
         assert!(iterates[1][0].abs() < 1e-6);
 
-        // On `f(w) = ½ · (w₁² + 2 · w₂²)` from `w = (1, 1)`, the first update is `u / ‖u‖ = (1, 2) / √5`, so
-        // `w = (0.55279, 0.10557)`. The second update uses `δw = (-0.44721, -0.89443)`, `δu = (-0.44721, -1.78885)`,
-        // `ρ = 1 / 1.8`, and `γ = 1.8 / 3.4`. The first loop gives `α = ρ · ⟨δw, u⟩ = -0.24225` and
-        // `v = γ · (u - α · δu) = (0.23530, -0.11766)`, and the second one gives `β = ρ · ⟨δu, v⟩ = 0.05847` and
-        // `v + (α - β) · δw = (0.36978, 0.15131)`, so `w = (0.18301, -0.04575)`, whatever the memory size is.
+        // On `f(w) = ½ · (w₁² + 2 · w₂²)` from `w = (1, 1)`, the first update is `u / ‖u‖ = (1, 2) / √5`, so `w =
+        // (0.55279, 0.10557)`. The second update uses `δw = (-0.44721, -0.89443)`, `δu = (-0.44721, -1.78885)`, `ρ = 1
+        // / 1.8`, and `γ = 1.8 / 3.4`. The first loop gives `α = ρ · ⟨δw, u⟩ = -0.24225` and `v = γ · (u - α · δu) =
+        // (0.23530, -0.11766)`, and the second one gives `β = ρ · ⟨δu, v⟩ = 0.05847` and `v + (α - β) · δw = (0.36978,
+        // 0.15131)`, so `w = (0.18301, -0.04575)`, whatever the memory size is.
         for memory_size in [1, 5] {
             let lbfgs = ScaleByLbfgs::new().with_memory_size(memory_size).unwrap();
             let iterates = quadratic_iterates(&lbfgs, &[1.0, 1.0], &[1.0, 2.0], 2);
@@ -503,9 +504,9 @@ mod tests {
             [0.03860979, 0.15870826, -0.07738377, -0.0, 0.11582937, 0.060231682, 0.23806217, -0.039662324, 0.019345937],
             [0.036424335, 0.141905, -0.07143996, -0.0, 0.10927295, 0.054276194, 0.21285756, -0.035207745, 0.017859958],
         ];
+
         // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3, scale_init_precond=False),
-        // optax.scale(-0.1))`,
-        // on the parity quadratic.
+        // optax.scale(-0.1))`, on the parity quadratic.
         const SCALE_BY_LBFGS_IDENTITY: [[f32; 9]; 5] = [
             [0.05, 0.4, -0.3, -0.0, 0.15, 0.112500004, 0.6, -0.125, 0.075],
             [
@@ -543,6 +544,7 @@ mod tests {
                 0.02355096,
             ],
         ];
+
         let lbfgs = ScaleByLbfgs::new().with_memory_size(3).unwrap();
         let optimizer = Chain::new(lbfgs.clone(), Scale::new(-0.1).unwrap());
         assert_parity(&parity_quadratic_updates(&optimizer, 5), &SCALE_BY_LBFGS);

@@ -78,15 +78,15 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// With factoring enabled, a leaf of rank 2 or higher is factored when its second largest extent is at least the
 /// minimum extent to factor, in which case `j` indexes its largest axis, `i` indexes its second largest axis, any other
 /// axes keep separate statistics, and the row statistics `r` and the column statistics `c` start at zero. Every other
-/// leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at zero, and is rescaled as
-/// `aₜ = gₜ / √vₜ`. The offset `o` delays the decay schedule by `o` updates, during which `β̂ₜ = 0`. The decay then
-/// grows towards one at rate `d`. The squared gradients include `ε`. Here `rms` is the root mean square of a leaf,
-/// `τ` is the clipping threshold, `mₜ` is the optional momentum that starts at zero and decays at rate `β₁`, and `λ`
-/// is the weight decay rate.
+/// leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at zero, and is rescaled as `aₜ =
+/// gₜ / √vₜ`. The offset `o` delays the decay schedule by `o` updates, during which `β̂ₜ = 0`. The decay then grows
+/// towards one at rate `d`. The squared gradients include `ε`. Here `rms` is the root mean square of a leaf, `τ` is the
+/// clipping threshold, `mₜ` is the optional momentum that starts at zero and decays at rate `β₁`, and `λ` is the weight
+/// decay rate.
 ///
 /// The defaults are `d = 0.8`, `o = 0`, a minimum extent to factor of `128`, `ε = 1e-30`, and `τ = 1`, with the
-/// parameter scale `max(rms(θₜ₋₁), 10⁻³)`, without a learning rate (i.e., `ηₜ = 1`), without momentum (i.e.,
-/// `mₜ = bₜ`), and without weight decay (i.e., `λ = 0`). [`Self::with_factored_rms`] changes the statistics,
+/// parameter scale `max(rms(θₜ₋₁), 10⁻³)`, without a learning rate (i.e., `ηₜ = 1`), without momentum (i.e., `mₜ =
+/// bₜ`), and without weight decay (i.e., `λ = 0`). [`Self::with_factored_rms`] changes the statistics,
 /// [`Self::with_clipping_threshold`] with [`None`] disables the clipping (i.e., `âₜ = aₜ`),
 /// [`Self::with_learning_rate`] sets the learning rate schedule, which is not negated,
 /// [`Self::with_multiply_by_parameter_scale`] with `false` removes the parameter scale, [`Self::with_momentum`] sets
@@ -373,13 +373,13 @@ impl<P: Parameter, S> Sm3State<P, S> {
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` (written `g`) is the gradient at the parameters
 /// `θₜ₋₁`, `uₜ` is the update that is added to them, and `η` is the constant learning rate. The row accumulators `rᵢ`
-/// and the column accumulators `cⱼ` start at zero, `νᵢⱼ` is the second moment estimate, `β₂` is its decay with
-/// `κ = 1 − β₂` (or `κ = 1` when `β₂ = 1`), `ε` is added for numerical stability, and the momentum `mₜ` starts at zero
-/// and decays with the rate `β₁`.
+/// and the column accumulators `cⱼ` start at zero, `νᵢⱼ` is the second moment estimate, `β₂` is its decay with `κ = 1 −
+/// β₂` (or `κ = 1` when `β₂ = 1`), `ε` is added for numerical stability, and the momentum `mₜ` starts at zero and
+/// decays with the rate `β₁`.
 ///
 /// For higher ranks, the estimate uses the minimum over all axes, and each axis tracks the maximum of `ν` over the
-/// other axes. A vector stores `ν` directly. Rank-0 leaves are rejected. The defaults are `β₁ = 0.9`, `β₂ = 1`, and
-/// `ε = 1e-8`.
+/// other axes. A vector stores `ν` directly. Rank-0 leaves are rejected. The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε
+/// = 1e-8`.
 ///
 /// This optimizer chains [`ScaleBySm3`] and [`Scale`] with the negated constant learning rate.
 ///
@@ -534,8 +534,8 @@ mod tests {
 
     #[test]
     fn test_adafactor_update_with_weight_decay_mask() {
-        // The learning rate scales both updates to one quarter of each parameter. Only the second leaf decays,
-        // adding half of its value after the learning rate has been applied.
+        // The learning rate scales both updates to one quarter of each parameter. Only the second leaf decays, adding
+        // half of its value after the learning rate has been applied.
         let parameters = (Array::scalar(2.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
         let gradients = (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap());
         let optimizer = Adafactor::new().with_learning_rate(0.25);
@@ -580,6 +580,7 @@ mod tests {
                 -1.0457053,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adafactor(0.1, min_dim_size_to_factor=2)`.
         const ADAFACTOR_FACTORED: [[f32; 9]; 4] = [
             [
@@ -627,6 +628,7 @@ mod tests {
                 -0.09122155,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adafactor(0.1, min_dim_size_to_factor=2, multiply_by_parameter_scale=False,
         // clipping_threshold=None, momentum=0.9, weight_decay_rate=0.01)`.
         const ADAFACTOR_VARIANT: [[f32; 9]; 4] = [
@@ -675,6 +677,7 @@ mod tests {
                 -0.011717108,
             ],
         ];
+
         assert_parity(&parity_updates(&Adafactor::new()), &ADAFACTOR);
         assert_parity(
             &parity_updates(
@@ -777,6 +780,7 @@ mod tests {
                 0.00056036003,
             ],
         ];
+
         assert_parity(&parity_updates(&Sm3::new(0.1).unwrap()), &SM3);
     }
 }

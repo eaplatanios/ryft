@@ -1,12 +1,12 @@
 //! Gradient transformations that can be combined into optimizers.
 //!
-//! Each transformation implements [`Optimizer`](crate::Optimizer) and has its own state. In a
-//! [`Chain`](crate::Chain), the first transformation receives gradients and each subsequent transformation receives
-//! the updates of its predecessor. Each submodule covers one family of transformations.
+//! Each transformation implements [`Optimizer`](crate::Optimizer) and has its own state. In a [`Chain`](crate::Chain),
+//! the first transformation receives gradients and each subsequent transformation receives the updates of its
+//! predecessor. Each submodule covers one family of transformations.
 //!
 //!   - **Adam family:** [`ScaleByAdam`] in [`adam`] rescales gradients by bias corrected estimates of their first and
-//!     second moments, and [`ScaleByAmsgrad`], [`ScaleByAdamax`], [`ScaleByRadam`], [`ScaleByYogi`],
-//!     [`ScaleByBelief`], and [`ScaleByAdan`] are its variants.
+//!     second moments, and [`ScaleByAmsgrad`], [`ScaleByAdamax`], [`ScaleByRadam`], [`ScaleByYogi`], [`ScaleByBelief`],
+//!     and [`ScaleByAdan`] are its variants.
 //!   - **Root mean squares:** [`ScaleByRms`], [`ScaleByStddev`], [`ScaleByRss`], [`ScaleByAdadelta`], and
 //!     [`ScaleByNovoGrad`] in [`rms`] divide gradients by running averages or sums of their squares.
 //!   - **Factored statistics:** [`ScaleByFactoredRms`] and [`ScaleBySm3`] in [`factorized`] keep second moment
@@ -38,8 +38,8 @@
 //!   - **Additions:** [`AddDecayedWeights`] in [`adding`] adds a multiple of the parameters to the updates, which is
 //!     the decoupled weight decay of AdamW, and [`AddNoise`] in [`noise`] adds annealed Gaussian noise.
 //!
-//! For example, the following chain clips the gradients, rescales them with Adam, and applies a negative learning
-//! rate. See [`combinators`](crate::combinators) for ways to apply transformations to selected parameters.
+//! For example, the following chain clips the gradients, rescales them with Adam, and applies a negative learning rate.
+//! See [`combinators`](crate::combinators) for ways to apply transformations to selected parameters.
 //!
 //! ```rust
 //! use ryft_optimizers::{Chain, ClipByGlobalNorm, Scale, ScaleByAdam};

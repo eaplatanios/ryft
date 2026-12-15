@@ -43,8 +43,8 @@ impl<T: 'static + Send> AsyncResponse<T> {
             .spawn(move || {
                 let result = operation();
 
-                // Dropping the response joins this thread before dropping the receiver. The single signal fits
-                // even when nobody is waiting for it.
+                // Dropping the response joins this thread before dropping the receiver. The single signal fits even
+                // when nobody is waiting for it.
                 sender.send(()).unwrap();
                 result
             })

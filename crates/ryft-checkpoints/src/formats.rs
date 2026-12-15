@@ -25,9 +25,9 @@ pub trait ArrayFormat: Send + Sync {
     /// parameter structure.
     fn name(&self) -> &'static str;
 
-    /// Writes the arrays that `specifications` describe into `directory`, in order. Implementations may use the
-    /// names and types of all arrays before they produce any of them, and then call `produce` with the index of every
-    /// entry of `specifications` exactly once and in order, dropping each produced array before producing the next.
+    /// Writes the arrays that `specifications` describe into `directory`, in order. Implementations may use the names
+    /// and types of all arrays before they produce any of them, and then call `produce` with the index of every entry
+    /// of `specifications` exactly once and in order, dropping each produced array before producing the next.
     ///
     /// # Parameters
     ///

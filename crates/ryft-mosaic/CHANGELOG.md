@@ -12,7 +12,8 @@
 - Enabled native asynchronous copies from complete cyclic windows. The compiler checks source bounds and
   the alignment of F16 or BF16 pairs across all workers, rounds and offsets.
 - Added `with_tmem_accumulator` and `TmemAccumulator` to accumulate multiple products before loading and releasing
-  one tensor memory allocation. Each additional product waits for the previous one.
+  one tensor memory allocation. Each additional product waits for the previous one. Use `TmemAccumulator::wait`
+  to finish a pending product before staging work that needs a block barrier.
 - Added asynchronous copies from statically selected batched windows to private scratch across programs with
   disjoint writes.
 - Added F32 `argmax` with I32 results, selecting the first NaN or first maximum.
@@ -32,6 +33,8 @@
 
 ### Changed
 
+- Avoided reading discarded swap results and repeated searches through array literals. Limited the effective
+  buffering depth to the number of copy groups that can overlap.
 - Forwarded single-use tensor memory operands and final results directly between complete, aligned global
   windows and the native matrix operations, including across two-dimensional grids.
   Grouped tensor memory loads to reduce the number of waits. Consecutive, equally shaped products with eligible
@@ -45,5 +48,9 @@
 
 ### Fixed
 
+- Preserved WGMMA layouts across serialization and checked the source kernel identity at the XLA boundary.
+- Ordered shared predicate reuse and clustered updates. Partitioned left scales by block in cooperative products.
+- Checked tensor memory allocation order, unsupported transfer overlap, transformed masks and explicit exponential
+  tolerances during admission. Handled empty shapes without multiplying unused strides.
 - Preserved tensor memory matrix instruction settings across Mosaic GPU serialization. The runtime can now
   reconstruct the product on Blackwell without relying on unsupported NVVM attribute deserialization.

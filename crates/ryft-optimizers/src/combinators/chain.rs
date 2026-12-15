@@ -115,6 +115,7 @@ mod tests {
         let arguments = UpdateArguments::new();
         let scale_then_clip = Chain::new(Scale::new(2.0).unwrap(), ClipByGlobalNorm::new(1.0).unwrap());
         let clip_then_scale = Chain::new(ClipByGlobalNorm::new(1.0).unwrap(), Scale::new(2.0).unwrap());
+
         assert_eq!(
             scale_then_clip.update(gradients.clone(), ((), ()), &gradients, &arguments).unwrap(),
             (vec![Array::vector(vec![6.0f32 / 10.0, 8.0f32 / 10.0]).unwrap()], ((), ())),
@@ -141,6 +142,7 @@ mod tests {
             .with_value(&value)
             .with_gradients(&argument_gradients)
             .with_objective(&objective);
+
         let (updates, ((), ())) = chain.update(gradients.clone(), ((), ()), &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::scalar(13.5f32).unwrap(), Array::scalar(23.5f32).unwrap()]);
 
@@ -202,6 +204,7 @@ mod tests {
                 -0.015267737,
             ],
         ];
+
         let optimizer =
             Chain::new(ClipByGlobalNorm::new(0.5).unwrap(), ScaleByAdam::new()).then(Scale::new(-0.1).unwrap());
         assert_parity(&parity_updates(&optimizer), &EXPECTED);

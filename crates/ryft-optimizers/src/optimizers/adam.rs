@@ -53,9 +53,9 @@ impl<P: Parameter, S> AdamWState<P, S> {
     }
 }
 
-/// [`Adam`] with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
-/// With learning rate `ηₜ`, weight decay rate `λ`, parameters `θₜ₋₁`, and the bias corrected moment estimates `m̂ₜ`
-/// and `v̂ₜ` of [`Adam`], the update is
+/// [`Adam`] with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101). With
+/// learning rate `ηₜ`, weight decay rate `λ`, parameters `θₜ₋₁`, and the bias corrected moment estimates `m̂ₜ` and
+/// `v̂ₜ` of [`Adam`], the update is
 ///
 /// ```text
 /// uₜ = −ηₜ · (m̂ₜ / (√(v̂ₜ + ε̄) + ε) + λ · θₜ₋₁)
@@ -266,12 +266,12 @@ impl<P: Parameter, S> AdamState<P, S> {
 /// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
 /// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the
 /// square root for numerical stability, and `λ` is the rate of the decoupled weight decay. All operations, including
-/// the squares and the square root, are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and
-/// `ε̄ = 0`, without Nesterov momentum and without weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] selects the
-/// Nesterov estimate of the second block, which is the NAdam of Dozat (2016). [`Self::with_weight_decay`] sets `λ`,
-/// which turns Adam into AdamW (or NAdam into NAdamW), and [`Self::with_weight_decay_mask`] restricts the weight decay
-/// to the leaves that the mask selects. [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ`
-/// is stored.
+/// the squares and the square root, are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and `ε̄ =
+/// 0`, without Nesterov momentum and without weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] selects the Nesterov
+/// estimate of the second block, which is the NAdam of Dozat (2016). [`Self::with_weight_decay`] sets `λ`, which turns
+/// Adam into AdamW (or NAdam into NAdamW), and [`Self::with_weight_decay_mask`] restricts the weight decay to the
+/// leaves that the mask selects. [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is
+/// stored.
 ///
 /// This optimizer chains [`ScaleByAdam`], [`AddDecayedWeights`] when weight decay is enabled, and
 /// [`ScaleBySchedule::learning_rate`]. [`AdamW`] uses the same chain with a default weight decay of `1e-4`.
@@ -825,10 +825,10 @@ impl<P: Parameter, S> RadamState<P, S> {
 /// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
 /// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ρₜ` is the length of the approximated simple
 /// moving average with its limit `ρ∞`, and `ε` and `ε̄` are added outside and inside the square root for numerical
-/// stability. The variance rectification `rₜ` requires `ρₜ > 4` even if the threshold `ρ₀` is lower. All operations
-/// on `mₜ`, `vₜ`, and `gₜ` are element-wise, while `ρₜ` and `rₜ` are scalars. The defaults are `β₁ = 0.9`,
-/// `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and `ρ₀ = 5`, without Nesterov momentum. [`Self::with_nesterov`] replaces `m̂ₜ`
-/// with the Nesterov estimate `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)` in both cases.
+/// stability. The variance rectification `rₜ` requires `ρₜ > 4` even if the threshold `ρ₀` is lower. All operations on
+/// `mₜ`, `vₜ`, and `gₜ` are element-wise, while `ρₜ` and `rₜ` are scalars. The defaults are `β₁ = 0.9`, `β₂ = 0.999`,
+/// `ε = 1e-8`, `ε̄ = 0`, and `ρ₀ = 5`, without Nesterov momentum. [`Self::with_nesterov`] replaces `m̂ₜ` with the
+/// Nesterov estimate `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)` in both cases.
 ///
 /// It is the chain of [`ScaleByRadam`] and [`ScaleBySchedule::learning_rate`].
 ///
@@ -896,8 +896,8 @@ impl<Sc: Schedule> Radam<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the adaptive learning rate enabled when the approximated simple moving average
-    /// has length at least `threshold` and greater than `4` (refer to [`ScaleByRadam::with_threshold`]).
+    /// Returns this optimizer with the adaptive learning rate enabled when the approximated simple moving average has
+    /// length at least `threshold` and greater than `4` (refer to [`ScaleByRadam::with_threshold`]).
     ///
     /// # Errors
     ///
@@ -1156,10 +1156,10 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
 /// stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise.
 ///
 /// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without Nesterov momentum and without
-/// weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] replaces `m̂ₜ` with the Nesterov estimate
-/// `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)`, [`Self::with_weight_decay`] sets `λ`, and
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. For example,
-/// setting `ε = 1e-8` and `ε̄ = 0` adds a stability term only outside the square root.
+/// weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] replaces `m̂ₜ` with the Nesterov estimate `β₁ · mₜ / (1 −
+/// β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)`, [`Self::with_weight_decay`] sets `λ`, and [`Self::with_weight_decay_mask`]
+/// restricts the weight decay to the leaves that the mask selects. For example, setting `ε = 1e-8` and `ε̄ = 0` adds a
+/// stability term only outside the square root.
 ///
 /// It is the chain of [`ScaleByBelief`], [`AddDecayedWeights`] (only when a weight decay is set), and
 /// [`ScaleBySchedule::learning_rate`].
@@ -1687,8 +1687,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the quadratic loss `Σ (w - 1.5)² + (b + 0.5)²` of the vector `weights` (i.e., `w`) and the scalar
-    /// `bias` (i.e., `b`), whose minimum is `0`.
+    /// Returns the quadratic loss `Σ (w - 1.5)² + (b + 0.5)²` of the vector `weights` (i.e., `w`) and the scalar `bias`
+    /// (i.e., `b`), whose minimum is `0`.
     fn quadratic_loss<V: ArrayOperations>(weights: &V, bias: &V) -> Result<V, ProgramError> {
         let weights = Sub::sub(weights, &weights.fill_like(1.5f32)?)?;
         let bias = Sub::sub(bias, &bias.fill_like(-0.5f32)?)?;
@@ -1922,6 +1922,7 @@ mod tests {
                 -0.004285374,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adamw(0.1, b1=0.8, b2=0.99, eps=1e-6, eps_root=1e-8, weight_decay=0.05,
         // nesterov=True)`.
         const ADAMW_NESTEROV: [[f32; 9]; 4] = [
@@ -1970,6 +1971,7 @@ mod tests {
                 -0.039676674,
             ],
         ];
+
         assert_parity(&parity_updates(&AdamW::new(0.1)), &ADAMW_DEFAULT);
         assert_parity(
             &parity_updates(
@@ -2115,7 +2117,9 @@ mod tests {
                 -0.0042764237,
             ],
         ];
+
         assert_parity(&parity_updates(&Adam::new(0.1)), &EXPECTED);
+
         // Optax 9ecde04b: `optax.nadam(0.1)`.
         const NADAM: [[f32; 9]; 4] = [
             [
@@ -2163,6 +2167,7 @@ mod tests {
                 -0.026100714,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adamw(0.1, weight_decay=0.01)`.
         const ADAMW: [[f32; 9]; 4] = [
             [
@@ -2210,6 +2215,7 @@ mod tests {
                 -0.005169006,
             ],
         ];
+
         // Optax 9ecde04b: `optax.nadamw(0.1, weight_decay=0.01)`.
         const NADAMW: [[f32; 9]; 4] = [
             [
@@ -2257,6 +2263,7 @@ mod tests {
                 -0.026997525,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adamw(0.1, weight_decay=0.5, mask={'bias': False, 'weights': True})`.
         const ADAMW_MASKED: [[f32; 9]; 4] = [
             [
@@ -2304,6 +2311,7 @@ mod tests {
                 -0.04314211,
             ],
         ];
+
         assert_parity(&parity_updates(&Adam::new(0.1).with_nesterov(true)), &NADAM);
         assert_parity(&parity_updates(&Adam::new(0.1).with_weight_decay(0.01).unwrap()), &ADAMW);
         assert_parity(&parity_updates(&Adam::new(0.1).with_nesterov(true).with_weight_decay(0.01).unwrap()), &NADAMW);
@@ -2404,6 +2412,7 @@ mod tests {
                 -0.0027187965,
             ],
         ];
+
         // Optax 9ecde04b: `optax.amsgrad(0.1, bias_correction_mu=False, bias_correction_nu=False)`.
         const AMSGRAD_UNCORRECTED: [[f32; 9]; 4] = [
             [
@@ -2451,6 +2460,7 @@ mod tests {
                 -0.023270873,
             ],
         ];
+
         assert_parity(&parity_updates(&Amsgrad::new(0.1)), &AMSGRAD);
         assert_parity(
             &parity_updates(
@@ -2551,6 +2561,7 @@ mod tests {
                 -0.0027269865,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adamaxw(0.1, weight_decay=0.01)`.
         const ADAMAXW: [[f32; 9]; 4] = [
             [
@@ -2598,6 +2609,7 @@ mod tests {
                 -0.0036079057,
             ],
         ];
+
         assert_parity(&parity_updates(&Adamax::new(0.1)), &ADAMAX);
         assert_parity(&parity_updates(&Adamax::new(0.1).with_weight_decay(0.01).unwrap()), &ADAMAXW);
     }
@@ -2676,11 +2688,12 @@ mod tests {
                 -0.0016312884,
             ],
         ];
+
         assert_parity(&parity_updates(&Radam::new(0.1)), &RADAM);
 
-        // This trajectory crosses the rectification threshold at the fifth step. A smaller second moment decay
-        // keeps the reference calculation of `ρₜ` well conditioned.
-        // Optax 9ecde04b: `optax.radam(0.1, b2=0.9, threshold=4.5, nesterov=True)`.
+        // This trajectory crosses the rectification threshold at the fifth step. A smaller second moment decay keeps
+        // the reference calculation of `ρₜ` well conditioned. Optax 9ecde04b: `optax.radam(0.1, b2=0.9, threshold=4.5,
+        // nesterov=True)`.
         const RADAM_ADAPTED: [[f32; 9]; 6] = [
             [
                 -0.014736839,
@@ -2749,6 +2762,7 @@ mod tests {
                 -0.0030358788,
             ],
         ];
+
         let optimizer = Radam::new(0.1).with_beta2(0.9).unwrap().with_threshold(4.5).unwrap().with_nesterov(true);
         assert_parity(&repeated_parity_updates(&optimizer, RADAM_ADAPTED.len()), &RADAM_ADAPTED);
     }
@@ -2838,6 +2852,7 @@ mod tests {
                 -0.0042567262,
             ],
         ];
+
         assert_parity(&parity_updates(&Yogi::new(0.1)), &YOGI);
     }
 
@@ -2926,6 +2941,7 @@ mod tests {
                 -0.004527089,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adabelief(0.1, weight_decay=0.01, nesterov=True)`.
         const ADABELIEF_VARIANT: [[f32; 9]; 4] = [
             [
@@ -2973,6 +2989,7 @@ mod tests {
                 -0.028544014,
             ],
         ];
+
         assert_parity(&parity_updates(&AdaBelief::new(0.1)), &ADABELIEF);
         assert_parity(
             &parity_updates(&AdaBelief::new(0.1).with_weight_decay(0.01).unwrap().with_nesterov(true)),
@@ -3061,6 +3078,7 @@ mod tests {
                 -0.0026923318,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adan(0.1, weight_decay=0.01)`.
         const ADAN_WEIGHT_DECAY: [[f32; 9]; 4] = [
             [
@@ -3108,6 +3126,7 @@ mod tests {
                 -0.0035788415,
             ],
         ];
+
         assert_parity(&parity_updates(&Adan::new(0.1)), &ADAN);
         assert_parity(&parity_updates(&Adan::new(0.1).with_weight_decay(0.01).unwrap()), &ADAN_WEIGHT_DECAY);
     }
@@ -3187,6 +3206,7 @@ mod tests {
                 -0.07882206,
             ],
         ];
+
         assert_parity(&parity_updates(&OptimisticAdam::new(0.1)), &OPTIMISTIC_ADAM);
 
         // With stronger extrapolation, subtracting nearly equal terms amplifies any error in Adam's bias correction.

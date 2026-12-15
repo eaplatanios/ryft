@@ -58,8 +58,7 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
         &self.cooldown_count
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of values accumulated since the last complete
-    /// accumulation.
+    /// Returns the rank-0 `i32` array that holds the number of values accumulated since the last complete accumulation.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
@@ -91,11 +90,11 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
 /// are the relative and absolute tolerances of an improvement, `pₖ` counts the accumulations without an improvement,
 /// `P` is the patience, `σₖ` is the scale, which starts at `1`, `ρ` is the factor by which it is reduced, and `σₘᵢₙ` is
 /// the minimum scale. A reduction resets `pₖ` to zero and starts a cooldown of `C` accumulations, during which `pₖ = 0`
-/// and `σₖ = σₖ₋₁` (while `bₖ` is still updated). The scaling is element-wise. The defaults are `ρ = 0.1`, `P = 10`,
-/// `δ = 1e-4`, `ε = 0`, `C = 0`, `A = 1`, and `σₘᵢₙ = 0`.
+/// and `σₖ = σₖ₋₁` (while `bₖ` is still updated). The scaling is element-wise. The defaults are `ρ = 0.1`, `P = 10`, `δ
+/// = 1e-4`, `ε = 0`, `C = 0`, `A = 1`, and `σₘᵢₙ = 0`.
 ///
-/// The first finite average establishes the baseline. A non-finite average never counts as an improvement. The
-/// relative tolerance uses the magnitude of the best average so an unchanged negative objective counts as a plateau.
+/// The first finite average establishes the baseline. A non-finite average never counts as an improvement. The relative
+/// tolerance uses the magnitude of the best average so an unchanged negative objective counts as a plateau.
 ///
 /// The decisions are made with array operations (i.e., both outcomes are computed and selected), so they are staged
 /// inside compiled training steps. This transformation is not a chain, and it is typically placed after an optimizer
@@ -218,8 +217,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with `accumulation_size` as the number of values that it averages before it
-    /// compares them with the best average.
+    /// Returns this transformation with `accumulation_size` as the number of values that it averages before it compares
+    /// them with the best average.
     ///
     /// # Errors
     ///
@@ -540,8 +539,8 @@ mod tests {
     fn test_reduce_on_plateau_update() {
         // With the patience `2` and the factor `0.5`, the value `1` improves on the infinite best value, the next two
         // values `1` do not improve on it (`1 < 0.9999 · 1` is false), so the scale halves at the third value. The
-        // cooldown `1` then skips the plateau count of the fourth value, and the fifth and sixth values count again,
-        // so the scale halves once more at the sixth value. The updates are the gradient `2` times the scale.
+        // cooldown `1` then skips the plateau count of the fourth value, and the fifth and sixth values count again, so
+        // the scale halves once more at the sixth value. The updates are the gradient `2` times the scale.
         let optimizer =
             ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(2).unwrap().with_cooldown(1).unwrap();
         let (updates, state) = scales(&optimizer, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
@@ -627,6 +626,7 @@ mod tests {
             [0.5, 0.5, 0.0, 0.0, 0.0],
             [0.25, 0.5, 0.0, 0.0, 0.0],
         ];
+
         let optimizer = ReduceOnPlateau::new()
             .with_factor(0.5)
             .unwrap()
@@ -653,6 +653,7 @@ mod tests {
             [1.0, 1.0, 0.0, 0.0, 1.0],
             [0.6, 1.0, 0.0, 1.0, 0.0],
         ];
+
         let optimizer = ReduceOnPlateau::new()
             .with_factor(0.5)
             .unwrap()

@@ -1,7 +1,7 @@
 //! Wrappers that accumulate gradients or updates over several steps.
 //!
-//! [`MultiSteps`] accumulates gradients over several mini-steps and applies another optimizer to their average (or
-//! sum) once per gradient step, optionally rejecting mini-steps whose gradients an [`UpdateSkipCriterion`] flags.
+//! [`MultiSteps`] accumulates gradients over several mini-steps and applies another optimizer to their average (or sum)
+//! once per gradient step, optionally rejecting mini-steps whose gradients an [`UpdateSkipCriterion`] flags.
 //! [`ApplyEvery`] accumulates the updates and emits their sum every few steps.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Not, Parameter, Parameterized, ReductionKind, Sub};
@@ -166,8 +166,8 @@ pub struct MultiSteps<O, Sc: Schedule = f64> {
 }
 
 impl<O> MultiSteps<O> {
-    /// Creates a new [`MultiSteps`] that applies `inner` to the average of the gradients of every `every_k`
-    /// consecutive mini-steps, without a skip criterion.
+    /// Creates a new [`MultiSteps`] that applies `inner` to the average of the gradients of every `every_k` consecutive
+    /// mini-steps, without a skip criterion.
     ///
     /// # Errors
     ///
@@ -190,8 +190,8 @@ impl<O> MultiSteps<O> {
 }
 
 impl<O, Sc: Schedule> MultiSteps<O, Sc> {
-    /// Returns this optimizer with a window length given by `schedule` at the number of completed gradient steps.
-    /// The length is rounded toward zero. Values outside `[1, i32::MAX]`, including NaN, select a single mini-step.
+    /// Returns this optimizer with a window length given by `schedule` at the number of completed gradient steps. The
+    /// length is rounded toward zero. Values outside `[1, i32::MAX]`, including NaN, select a single mini-step.
     #[inline]
     pub fn with_every_k_schedule<T: Schedule>(self, schedule: T) -> MultiSteps<O, T> {
         MultiSteps {
@@ -291,6 +291,7 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
                         Some(count) => Add::add(&count, &leaf_count)?,
                     });
                 }
+
                 let count = count.ok_or_else(|| OptimizerError::StructureMismatch {
                     message: "`MultiSteps` requires at least one gradient to evaluate its skip criterion".to_string(),
                 })?;
@@ -302,6 +303,8 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
                 let squared_norm = global_squared_norm(&leaves)?.ok_or_else(|| OptimizerError::StructureMismatch {
                     message: "`MultiSteps` requires at least one gradient to evaluate its skip criterion".to_string(),
                 })?;
+
+                // Negating the comparison also rejects a NaN norm.
                 let maximum = squared_norm.fill_like(*maximum_squared_norm)?;
                 let should_skip = Not::not(&squared_norm.compare(&maximum, ComparisonDirection::LessThan)?)?;
                 Ok((vec![should_skip], Vec::new(), vec![squared_norm]))
@@ -317,8 +320,8 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         let mini_step = initial_count("MultiSteps", parameters)?;
         let accumulated_gradients = filled_statistics(parameters, 0.0, self.accumulator_data_type)?;
 
-        // Record the decision on zero gradients in the statistic precision of the parameters, even when the
-        // accumulator uses a different storage type.
+        // Record the decision on zero gradients in the statistic precision of the parameters, even when the accumulator
+        // uses a different storage type.
         let (should_skip, not_finite_count, squared_norm) = if self.accumulator_data_type.is_some()
             && matches!(self.skip_criterion, Some(UpdateSkipCriterion::LargeUpdates { .. }))
         {
@@ -355,6 +358,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
             squared_norm: previous_squared_norm,
             ..
         } = state;
+
         let every_k = if let Some(length) = self.fixed_every_k {
             mini_step.fill_like(length)?
         } else {
@@ -391,6 +395,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
             let statistic_type = statistic_data_type(update_data_type(&previous, &gradient)?);
             let gradient = convert_to(&gradient, statistic_type)?;
             let accumulator = convert_to(&previous, statistic_type)?;
+
             let candidate = if self.gradient_mean {
                 let difference = Sub::sub(&gradient, &accumulator)?;
                 Add::add(&accumulator, &Div::div(&difference, &convert_to(&count, statistic_type)?)?)?
@@ -521,6 +526,7 @@ impl<P: OptimizerValue> Optimizer<P> for ApplyEvery {
         let reset = state.count.compare(&zero_count, ComparisonDirection::Equal)?;
         let count = increment_count(&state.count)?;
         let emit = count.compare(&count.fill_like(self.every_k as i32)?, ComparisonDirection::GreaterThanOrEqual)?;
+
         let structure = gradients.parameter_structure();
         let mut updates = Vec::with_capacity(paths.len());
         let mut accumulated = Vec::with_capacity(paths.len());
@@ -816,6 +822,7 @@ mod tests {
                 0.0058124424,
             ],
         ];
+
         assert_parity(&parity_updates(&MultiSteps::new(Adam::new(0.1), 2).unwrap()), &MEAN);
 
         // Optax 9ecde04b: `optax.MultiSteps(optax.sgd(0.1, momentum=0.9), every_k_schedule=3, use_grad_mean=False)`.
@@ -835,6 +842,7 @@ mod tests {
             ],
             [-0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0],
         ];
+
         let optimizer =
             MultiSteps::new(Sgd::new(0.1).with_momentum(0.9).unwrap(), 3).unwrap().with_gradient_mean(false);
         assert_parity(&parity_updates(&optimizer), &SUM);
@@ -858,6 +866,7 @@ mod tests {
             ],
             [-0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, -0.0],
         ];
+
         let optimizer = MultiSteps::new(Adam::new(0.1), 2)
             .unwrap()
             .with_skip_criterion(Some(UpdateSkipCriterion::LargeUpdates { maximum_squared_norm: 1.0 }))
@@ -915,6 +924,7 @@ mod tests {
             [-0.035, 0.0050000018, -0.020000001, -0.045, -0.025, -0.024999997, -0.005000001, -0.07, 0.035000004],
             [-0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, -0.0],
         ];
+
         assert_parity(&parity_updates(&Chain::new(Sgd::new(0.1), ApplyEvery::new(3).unwrap())), &EXPECTED);
     }
 }

@@ -5,57 +5,20 @@ use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
-    InstructionId, Memory, Operation, RegionId, RegionRef, Typed, ValueId,
+    DimensionOperation, Instruction, InstructionId, Memory, Operation, RegionId, RegionRef, Typed, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel};
+use ryft_kernels::{
+    GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, KernelSwapLowering,
+    VerifiedKernel,
+};
 
-use crate::kernels::gpu::lowering::memory::{TmaCopyPlan, plan as plan_tma_copies};
-use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperation};
+use crate::kernels::gpu::lowering::memory::plan as plan_tma_copies;
+use crate::kernels::gpu::lowering::{MatrixPlan, Plan};
+use crate::kernels::gpu::operations::GpuOperation;
+use crate::kernels::gpu::tmem::TmemOperation;
+use crate::kernels::gpu::{Error, Mma, Options, Target};
 
 // TODO(eaplatanios): Review this module.
-
-/// Complete immutable resource plan. A single-use expression or the update of an exclusively owned
-/// accumulator can avoid allocating a second copy of the same elements.
-pub(in crate::kernels::gpu) struct Plan {
-    /// All private array values and scratch roots in canonical region/atom order.
-    pub(super) storage: Vec<(ValueId, ArrayType)>,
-
-    /// Proven trip ranges. Other loops must execute the original condition and check the semantic bound.
-    ranges: HashMap<InstructionId, (usize, Range<usize>)>,
-
-    /// The entering array that can hold an elementwise sum in its own loop body.
-    accumulators: HashMap<ValueId, AtomId>,
-
-    /// Native arguments in logical-input then logical-output order, retaining alias duplicates.
-    pub(super) argument_types: Vec<ArrayType>,
-
-    /// Native argument slot of each body reference parameter.
-    pub(super) parameter_slots: Vec<usize>,
-
-    /// Conservative aligned byte count for all private storage.
-    pub(super) shared_memory_bytes: usize,
-
-    /// Static extents of the logical grid axes in source order.
-    pub(super) grid_extents: Vec<usize>,
-
-    /// Number of parallel programs in the flattened launch, before expanding each program to its cluster.
-    parallel_count: usize,
-
-    /// TMA descriptor and transaction-barrier owners in canonical instruction order.
-    pub(super) tma_copies: Vec<TmaCopyPlan>,
-
-    /// Aligned operand transport allocations for each native matrix or scale-transfer instruction.
-    pub(super) instruction_scratch: Vec<(InstructionId, Vec<ArrayType>)>,
-
-    /// Whether the final CTA epilogue must relinquish its tensor-memory allocation permit.
-    pub(super) uses_tmem: bool,
-
-    /// Physical storage decisions for single-block tensor memory products.
-    pub(in crate::kernels::gpu) matrix: MatrixPlan,
-
-    /// Number of threads assigned to each prefetched operand. Warp zero issues the matrix work.
-    pub(super) producers: u32,
-}
 
 impl Plan {
     /// Checks source work, native integer limits, ABI layout, and the complete private storage footprint.
@@ -65,21 +28,19 @@ impl Plan {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Self, Error> {
-        if options.mma().is_some()
-            || kernel.definition().body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
-                matches!(instruction.operation(), KernelOperation::Extension(extension)
-                    if matches!(extension.clone().into(), GpuOperation::Wgmma))
-            })
-        {
-            if target.compute_capability() != (9, 0) || target.threads_per_block() != 128 {
+        let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
+        let stages = schedule.pipeline_stages().map_or(1, |stages| stages.get());
+        if options.mma().is_some() {
+            if !wgmma_target {
                 return Err(Error::Invalid {
                     message: "wgmma requires compute capability 9.0 and exactly 128 threads per block".to_owned(),
                 });
             }
-            if !(1..=8).contains(&schedule.pipeline_stages().map(|stages| stages.get()).unwrap_or(1)) {
+            if stages > 8 {
                 return Err(Error::Invalid { message: "wgmma stages must be in [1, 8]".to_owned() });
             }
         }
+
         let logical = kernel.definition().operation();
         if !logical.prefetch_types().is_empty() {
             return Err(Error::Unsupported {
@@ -119,8 +80,7 @@ impl Plan {
         let mut work = 0usize;
         let mut storage = Vec::new();
         let mut instruction_scratch = Vec::new();
-        let mut tmem_allocations = HashMap::<ValueId, usize>::new();
-        let mut tmem_pending = HashMap::<ValueId, bool>::new();
+        let mut matrix = MatrixPlan::default();
         let mut uses_tmem = false;
         let mut ranges = HashMap::new();
         let mut accumulators = HashMap::new();
@@ -128,6 +88,23 @@ impl Plan {
         let mut uses = vec![0; body.regions().len()];
         let mut counted = vec![None; body.regions().len()];
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
+            if let KernelOperation::Extension(extension) = instruction.operation()
+                && let GpuOperation::Tmem(operation) = extension.clone().into()
+            {
+                if id.region() != body.entry_region_ref().id() {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "tensor-memory operations must remain in the kernel entry region".to_owned(),
+                    }
+                    .at_instruction(id, instruction.provenance()));
+                }
+                uses_tmem = true;
+                if target.blocks_per_cluster() == 2
+                    && matches!(operation, TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. })
+                {
+                    matrix.partitioned.insert(ValueId::new(id.region(), instruction.inputs()[2]));
+                }
+            }
             for nested in instruction.regions() {
                 uses[nested.index()] += 1;
             }
@@ -141,10 +118,16 @@ impl Plan {
                 }
             }
         }
+
+        if uses_tmem && target.blocks_per_cluster() == 1 {
+            matrix = matrix_plan(kernel);
+        }
+
         for (region_index, region) in body.regions().iter().enumerate() {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
             let region = body.region_ref(RegionId::new(region_index))?;
             let views = scalar_views(region, options);
+
             // A shared body can have different physical arguments at different call sites.
             let exclusive = counted[region_index].filter(|_| uses[region_index] == 1);
             let induction = exclusive.filter(|_| loop_bodies[region_index]);
@@ -153,17 +136,33 @@ impl Plan {
                 plan_accumulators(region, position, &mut accumulators);
             }
             let indices = uniform_indices(region, induction, &ranges);
+            if uses_tmem && region.id() == body.entry_region_ref().id() {
+                plan_tensor_memory(kernel, target, &matrix, &indices, &views, &mut storage, &mut instruction_scratch)?;
+            }
+
             // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an
             // old input into another position. Multiple consumers of that input share the same snapshot.
-            let mut borrowed = vec![false; region.atoms().len()];
+            let mut skip_storage = vec![false; region.atoms().len()];
             for input in region.input_ids() {
-                borrowed[input.index()] = true;
+                skip_storage[input.index()] = true;
             }
             if loop_bodies[region_index] {
                 for (input, output) in region.input_ids().iter().zip(region.output_ids()) {
                     if input != output {
-                        borrowed[output.index()] = false;
+                        skip_storage[output.index()] = false;
                     }
+                }
+            }
+
+            // A swap whose old value is unused is a store, including the first write to an uninitialized output.
+            for (index, instruction) in region.instructions().iter().enumerate() {
+                if matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) | KernelOperation::MaskedSwap(_)
+                ) && kernel.definition().references().swap_lowering(InstructionId::new(region.id(), index))
+                    == Some(KernelSwapLowering::Store)
+                {
+                    skip_storage[instruction.outputs()[0].index()] = true;
                 }
             }
             for (atom_index, atom) in region.atoms().iter().enumerate() {
@@ -182,7 +181,7 @@ impl Plan {
                     checked_array(r#type)?;
                     let id = ValueId::new(region.id(), AtomId::new(atom_index));
                     if !predicate
-                        && !borrowed[atom_index]
+                        && !skip_storage[atom_index]
                         && views[atom_index] == 0
                         && !indices[atom_index]
                         && !accumulators.contains_key(&id)
@@ -193,6 +192,15 @@ impl Plan {
             }
             let mut validate = |instruction_index: usize| {
                 let instruction = &region.instructions()[instruction_index];
+                if matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(
+                        ArrayIrOperation::Dimension(DimensionOperation::Constant(_))
+                            | ArrayIrOperation::Array(ArrayOperation::FillLike(_))
+                    )
+                ) {
+                    work = checked_work(work, 1, options.maximum_instructions())?;
+                }
                 if let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() {
                     if let ArrayOperation::Constant(operation) = operation {
                         work = checked_work(
@@ -234,161 +242,20 @@ impl Plan {
                         super::arrays::validate(operation, &inputs, output)?;
                     }
                 }
-                let is_tmem = matches!(instruction.operation(), KernelOperation::Extension(extension)
-                    if matches!(extension.clone().into(), GpuOperation::Tmem(_)));
-                if !is_tmem
-                    && instruction.inputs().iter().any(|input| {
-                        let owner = ValueId::new(RegionId::new(region_index), *input);
-                        tmem_allocations.contains_key(&owner) || tmem_pending.contains_key(&owner)
-                    })
-                {
-                    return Err(Error::Unsupported {
-                        operation: instruction.operation().name(),
-                        reason: "tensor-memory allocations and completion tokens require explicit TMEM operations"
-                            .to_owned(),
-                    });
-                }
                 if let KernelOperation::Extension(extension) = instruction.operation() {
                     match extension.clone().into() {
-                        GpuOperation::Tmem(operation) => {
-                            super::tmem::admit(target)?;
-                            if RegionId::new(region_index) != body.entry_region_ref().id() {
+                        GpuOperation::Tmem(_) => {}
+                        GpuOperation::Wgmma => {
+                            if !wgmma_target {
                                 return Err(Error::Unsupported {
-                                    operation: operation.name(),
-                                    reason: "tensor-memory operations must remain in the kernel entry region"
+                                    operation: GpuOperation::Wgmma.name(),
+                                    reason: "wgmma requires compute capability 9.0 and exactly 128 threads per block"
                                         .to_owned(),
                                 });
                             }
-                            uses_tmem = true;
-                            let owner =
-                                |index: usize| ValueId::new(RegionId::new(region_index), instruction.inputs()[index]);
-                            match operation {
-                                TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. } => {
-                                    let columns = match operation {
-                                        TmemOperation::Allocate { rows, columns } => {
-                                            if u32::from(rows) != 128 * target.blocks_per_cluster() {
-                                                return Err(Error::Unsupported {
-                                                    operation: operation.name(),
-                                                    reason: "tensor-memory accumulator rows must equal 128 times the blocks per cluster".to_owned(),
-                                                });
-                                            }
-                                            usize::from(columns)
-                                        }
-                                        TmemOperation::AllocateScales { rows, blocks, data_type } => {
-                                            if data_type == DataType::F8E4M3FN {
-                                                instruction_scratch.push((
-                                                    InstructionId::new(RegionId::new(region_index), instruction_index),
-                                                    vec![ArrayType::new_static(
-                                                        DataType::U8,
-                                                        [usize::from(rows), usize::from(blocks)],
-                                                    )],
-                                                ));
-                                            }
-                                            super::tmem::scale_columns(usize::from(rows), usize::from(blocks))?
-                                        }
-                                        _ => unreachable!(),
-                                    };
-                                    let result = ValueId::new(RegionId::new(region_index), instruction.outputs()[0]);
-                                    if tmem_allocations.values().sum::<usize>() + columns > 512 {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "live tensor-memory allocations exceed 512 columns per CTA"
-                                                .to_owned(),
-                                        });
-                                    }
-                                    tmem_allocations.insert(result, columns);
-                                    storage.push((result, ArrayType::scalar(DataType::U32)));
-                                }
-                                TmemOperation::Mma { .. }
-                                | TmemOperation::MmaBlockScaled { .. }
-                                | TmemOperation::MmaNvfp4 { .. } => {
-                                    let scaled = !matches!(operation, TmemOperation::Mma { .. });
-                                    if !tmem_allocations.contains_key(&owner(if scaled { 4 } else { 2 })) {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "matrix destination must be a live direct tensor-memory allocation"
-                                                .to_owned(),
-                                        });
-                                    }
-                                    if scaled
-                                        && [2, 3].iter().any(|index| !tmem_allocations.contains_key(&owner(*index)))
-                                    {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "matrix scales must be live direct tensor-memory allocations"
-                                                .to_owned(),
-                                        });
-                                    }
-                                    let result = ValueId::new(RegionId::new(region_index), instruction.outputs()[0]);
-                                    let inputs = instruction.inputs()[..2]
-                                        .iter()
-                                        .map(|input| {
-                                            let r#type = region.atoms()[input.index()].r#type();
-                                            let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
-                                            r#type.clone()
-                                        })
-                                        .collect::<Vec<_>>();
-                                    let types = super::tmem::requirements(&inputs)?;
-                                    instruction_scratch.push((
-                                        InstructionId::new(RegionId::new(region_index), instruction_index),
-                                        types.to_vec(),
-                                    ));
-                                    storage.push((result, ArrayType::scalar(DataType::U64)));
-                                    tmem_pending.insert(result, false);
-                                }
-                                TmemOperation::CopyScales => {
-                                    if !tmem_allocations.contains_key(&owner(1)) {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "scale destination must be a live direct tensor-memory allocation"
-                                                .to_owned(),
-                                        });
-                                    }
-                                    let input_type = region.atoms()[instruction.inputs()[0].index()].r#type();
-                                    let ArrayIrType::Array(input_type) = input_type.as_ref() else { unreachable!() };
-                                    let transport = super::tmem::scale_requirements(input_type)?;
-                                    instruction_scratch.push((
-                                        InstructionId::new(RegionId::new(region_index), instruction_index),
-                                        vec![transport],
-                                    ));
-                                    let result = ValueId::new(RegionId::new(region_index), instruction.outputs()[0]);
-                                    storage.push((result, ArrayType::scalar(DataType::U64)));
-                                    tmem_pending.insert(result, false);
-                                }
-                                TmemOperation::Commit => {
-                                    if tmem_pending.get(&owner(0)) != Some(&false) {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason:
-                                                "tensor-memory completion must be committed exactly once after issue"
-                                                    .to_owned(),
-                                        });
-                                    }
-                                    tmem_pending.insert(owner(0), true);
-                                }
-                                TmemOperation::Wait => {
-                                    if tmem_pending.remove(&owner(0)) != Some(true) {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "tensor-memory completion must be committed before waiting"
-                                                .to_owned(),
-                                        });
-                                    }
-                                }
-                                TmemOperation::Load | TmemOperation::Release => {
-                                    if !tmem_allocations.contains_key(&owner(0)) {
-                                        return Err(Error::Unsupported {
-                                            operation: operation.name(),
-                                            reason: "tensor-memory access requires a live direct allocation".to_owned(),
-                                        });
-                                    }
-                                    if operation == TmemOperation::Release {
-                                        tmem_allocations.remove(&owner(0));
-                                    }
-                                }
+                            if stages > 8 {
+                                return Err(Error::Invalid { message: "wgmma stages must be in [1, 8]".to_owned() });
                             }
-                        }
-                        GpuOperation::Wgmma => {
                             let inputs = instruction
                                 .inputs()
                                 .iter()
@@ -416,7 +283,9 @@ impl Plan {
                             {
                                 return Err(Error::Unsupported {
                                     operation: native.name(),
-                                    reason: "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 threads per block".to_owned(),
+                                    reason: "native block-scaled warp MMA requires compute capability 12.0 or 12.1 \
+                                             and exactly 32 threads per block"
+                                        .to_owned(),
                                 });
                             }
                             let left = region.atoms()[instruction.inputs()[0].index()].r#type();
@@ -466,12 +335,6 @@ impl Plan {
                 validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
         }
-        if !tmem_allocations.is_empty() {
-            return Err(Error::Unsupported {
-                operation: "mosaic_gpu.tmem.release",
-                reason: "every tensor-memory allocation must be explicitly released before kernel exit".to_owned(),
-            });
-        }
         let tma_copies = if options.tma() { plan_tma_copies(kernel, target)? } else { Vec::new() };
         if !tma_copies.is_empty() {
             // A flat memref carries two pointers, an offset, a size, and a stride. Reserve descriptor alignment
@@ -489,22 +352,18 @@ impl Plan {
                     message: "tma kernel arguments exceed the conservative 4096-byte parameter limit".to_owned(),
                 });
             }
-            storage.extend(tma_copies.iter().map(|copy| (copy.token, ArrayType::scalar(DataType::U64))));
+            storage.extend(tma_copies.iter().map(|copy| (copy.token(), ArrayType::scalar(DataType::U64))));
         }
         storage.sort_by_key(|(value, _)| *value);
-        // TMA applies to explicit copies. The implicit reads of an MMA pair still use ordinary copy groups.
-        let matrix = if uses_tmem && target.blocks_per_cluster() == 1 {
-            let plan = matrix_plan(kernel);
-            storage.retain(|(id, _)| !plan.direct.contains_key(id) && !plan.slots.contains_key(id));
-            instruction_scratch.retain(|(id, _)| !plan.transports.contains_key(id));
-            plan
-        } else {
-            MatrixPlan::default()
-        };
+
+        // Reused barriers and packed operands have a single physical owner.
+        storage.retain(|(id, _)| !matrix.direct.contains_key(id) && !matrix.slots.contains_key(id));
+        instruction_scratch.retain(|(id, _)| !matrix.transports.contains_key(id));
+
         let maximum = schedule.maximum_scratch_bytes().unwrap_or(usize::MAX).min(target.maximum_shared_memory_bytes());
         let mut shared_memory_bytes = 0usize;
         for (owner, r#type) in &storage {
-            let alignment = if tma_copies.iter().any(|copy| copy.destination == *owner) { 128 } else { 16 };
+            let alignment = if tma_copies.iter().any(|copy| copy.destination() == *owner) { 128 } else { 16 };
             let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
             let aligned = bytes
                 .checked_add(alignment - 1)
@@ -521,6 +380,7 @@ impl Plan {
         for (_, types) in &instruction_scratch {
             for r#type in types {
                 let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
+
                 // Outlining may reorder shared globals; reserve the worst gap from a 16-byte-aligned predecessor.
                 let aligned = bytes
                     .checked_add(255)
@@ -562,6 +422,32 @@ impl Plan {
         })
     }
 
+    /// Returns the snapshots that use copy groups even when TMA handles explicit copies.
+    pub(in crate::kernels::gpu) fn prefetches(&self) -> &HashSet<ValueId> {
+        &self.matrix.prefetches
+    }
+
+    /// Native instructions and nested regions start with no pending groups. In a cluster, publishing
+    /// any shared result also drains earlier groups before the blocks rendezvous.
+    pub(in crate::kernels::gpu) fn drains_copy_groups<Extension: KernelExtension>(
+        &self,
+        target: &Target,
+        id: InstructionId,
+        instruction: &Instruction<KernelOperation<Extension>>,
+    ) -> bool {
+        if !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::Extension(_)) {
+            return true;
+        }
+        if target.blocks_per_cluster() == 1 || matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
+            return false;
+        }
+        requires_barrier(instruction, |atom| {
+            let result = ValueId::new(id.region(), atom);
+            !self.accumulators.contains_key(&result)
+                && self.storage.binary_search_by_key(&result, |(id, _)| *id).is_err()
+        })
+    }
+
     /// Returns the induction position and range if lowering may omit the loop predicate.
     pub(super) fn counted_loop(&self, instruction: InstructionId) -> Option<(usize, Range<usize>)> {
         self.ranges.get(&instruction).cloned()
@@ -578,20 +464,214 @@ impl Plan {
     }
 }
 
-/// Single-block matrix transfers. All unrecognized inputs, effects and schedules retain separate storage.
-#[derive(Default)]
-pub(in crate::kernels::gpu) struct MatrixPlan {
-    /// Matrix operands and results that use a complete global window directly.
-    pub(super) direct: HashMap<ValueId, AtomId>,
+/// Returns whether ordinary lowering needs a block barrier. Scalar indices and deferred array expressions
+/// do not publish a result. Copy groups and native extensions handle their own synchronization protocols.
+fn requires_barrier<Extension: KernelExtension>(
+    instruction: &Instruction<KernelOperation<Extension>>,
+    deferred: impl FnOnce(AtomId) -> bool,
+) -> bool {
+    match instruction.operation() {
+        KernelOperation::Scratch(_)
+        | KernelOperation::Portable(
+            ArrayIrOperation::Dimension(_)
+            | ArrayIrOperation::DimensionSize(_)
+            | ArrayIrOperation::DimensionFromScalar(_),
+        ) => false,
+        KernelOperation::Portable(ArrayIrOperation::Array(_) | ArrayIrOperation::ReferenceRead(_))
+        | KernelOperation::TileLoad(_) => !instruction.outputs().first().is_some_and(|output| deferred(*output)),
+        _ => true,
+    }
+}
 
-    /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
-    pub(in crate::kernels::gpu) prefetches: HashSet<ValueId>,
+/// Plans native allocations and completion barriers in entry-region execution order. The portable verifier
+/// checks token pairing. Native placement also requires direct operands and ordered physical allocations.
+fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    target: &Target,
+    matrix: &MatrixPlan,
+    indices: &[bool],
+    views: &[u8],
+    storage: &mut Vec<(ValueId, ArrayType)>,
+    scratch: &mut Vec<(InstructionId, Vec<ArrayType>)>,
+) -> Result<(), Error> {
+    let region = kernel.definition().body().entry_region_ref();
+    let grid = kernel.definition().operation().grid();
+    let repeated = grid
+        .axes()
+        .iter()
+        .zip(grid.static_extents().unwrap())
+        .any(|(axis, extent)| axis.execution() == GridExecution::Sequential && extent > 1);
+    let mut allocations = HashMap::<ValueId, usize>::new();
+    let mut pending = None;
+    let mut previous_columns = None;
 
-    /// Physical owner of an operand snapshot or completion barrier reused after its previous lifetime.
-    pub(super) slots: HashMap<ValueId, ValueId>,
+    let mut validate = |index: usize| {
+        let instruction = &region.instructions()[index];
+        let id = InstructionId::new(region.id(), index);
+        let operation = match instruction.operation() {
+            KernelOperation::Extension(extension) => Some(extension.clone().into()),
+            _ => None,
+        };
 
-    /// Instruction owning the two swizzled shared operands used by another product after a full wait.
-    pub(super) transports: HashMap<InstructionId, InstructionId>,
+        // A second issue or publication of shared results would reach a barrier before the wait.
+        if pending.is_some()
+            && !matches!(operation, Some(GpuOperation::Tmem(TmemOperation::Commit | TmemOperation::Wait)))
+            && requires_barrier(instruction, |atom| {
+                let result = ValueId::new(region.id(), atom);
+                indices[atom.index()]
+                    || views[atom.index()] != 0
+                    || matrix.prefetches.contains(&result)
+                    || matrix.direct.contains_key(&result)
+            })
+        {
+            return Err(Error::Unsupported {
+                operation: instruction.operation().name(),
+                reason: "wait for the pending tensor-memory operation before publishing shared results".to_owned(),
+            });
+        }
+
+        let Some(GpuOperation::Tmem(operation)) = operation else {
+            if instruction.inputs().iter().any(|input| {
+                let owner = ValueId::new(region.id(), *input);
+                allocations.contains_key(&owner) || pending == Some(owner)
+            }) {
+                return Err(Error::Unsupported {
+                    operation: instruction.operation().name(),
+                    reason: "tensor-memory allocations and completion tokens require explicit TMEM operations"
+                        .to_owned(),
+                });
+            }
+            return Ok(());
+        };
+        super::tmem::admit(target)?;
+        let owner = |index: usize| ValueId::new(region.id(), instruction.inputs()[index]);
+        match operation {
+            TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. } => {
+                let columns = match operation {
+                    TmemOperation::Allocate { rows, columns } => {
+                        if u32::from(rows) != 128 * target.blocks_per_cluster() {
+                            return Err(Error::Unsupported {
+                                operation: operation.name(),
+                                reason: "tensor-memory accumulator rows must equal 128 times the blocks per cluster"
+                                    .to_owned(),
+                            });
+                        }
+                        usize::from(columns)
+                    }
+                    TmemOperation::AllocateScales { rows, blocks, data_type } => {
+                        if data_type == DataType::F8E4M3FN {
+                            scratch.push((
+                                id,
+                                vec![ArrayType::new_static(DataType::U8, [usize::from(rows), usize::from(blocks)])],
+                            ));
+                        }
+                        super::tmem::scale_columns(usize::from(rows), usize::from(blocks))?
+                    }
+                    _ => unreachable!(),
+                };
+                let result = ValueId::new(region.id(), instruction.outputs()[0]);
+
+                // Widths cannot increase even across releases. A repeated sequence must also satisfy this
+                // on the backedge, which makes every allocation in it the same width.
+                if let Some(previous) = previous_columns
+                    && (columns > previous || repeated && columns != previous)
+                {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "tensor-memory allocation widths must not increase, including across sequential grid iterations".to_owned(),
+                    });
+                }
+                previous_columns = Some(columns);
+                if allocations.values().sum::<usize>() + columns > 512 {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "live tensor-memory allocations exceed 512 columns per CTA".to_owned(),
+                    });
+                }
+                allocations.insert(result, columns);
+                storage.push((result, ArrayType::scalar(DataType::U32)));
+            }
+            TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. } => {
+                let scaled = !matches!(operation, TmemOperation::Mma { .. });
+                if !allocations.contains_key(&owner(if scaled { 4 } else { 2 })) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "matrix destination must be a live direct tensor-memory allocation".to_owned(),
+                    });
+                }
+                if scaled && [2, 3].iter().any(|index| !allocations.contains_key(&owner(*index))) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "matrix scales must be live direct tensor-memory allocations".to_owned(),
+                    });
+                }
+                let result = ValueId::new(region.id(), instruction.outputs()[0]);
+                if scaled && matrix.partitioned.contains(&owner(3)) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason:
+                            "left and right scales in a two-block product require separate tensor-memory allocations"
+                                .to_owned(),
+                    });
+                }
+                let inputs = instruction.inputs()[..2]
+                    .iter()
+                    .map(|input| {
+                        let r#type = region.atoms()[input.index()].r#type();
+                        let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
+                        r#type.clone()
+                    })
+                    .collect::<Vec<_>>();
+                let types = super::tmem::requirements(&inputs)?;
+                scratch.push((id, types.to_vec()));
+                storage.push((result, ArrayType::scalar(DataType::U64)));
+                pending = Some(result);
+            }
+            TmemOperation::CopyScales => {
+                if !allocations.contains_key(&owner(1)) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "scale destination must be a live direct tensor-memory allocation".to_owned(),
+                    });
+                }
+                let input_type = region.atoms()[instruction.inputs()[0].index()].r#type();
+                let ArrayIrType::Array(input_type) = input_type.as_ref() else { unreachable!() };
+                let transport = super::tmem::scale_requirements(input_type, matrix.partitioned.contains(&owner(1)))?;
+                scratch.push((id, vec![transport]));
+                let result = ValueId::new(region.id(), instruction.outputs()[0]);
+                storage.push((result, ArrayType::scalar(DataType::U64)));
+                pending = Some(result);
+            }
+            TmemOperation::Commit => {}
+            TmemOperation::Wait => {
+                pending = None;
+            }
+            TmemOperation::Load | TmemOperation::Release => {
+                if !allocations.contains_key(&owner(0)) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "tensor-memory access requires a live direct allocation".to_owned(),
+                    });
+                }
+                if operation == TmemOperation::Release {
+                    allocations.remove(&owner(0));
+                }
+            }
+        }
+
+        Ok(())
+    };
+    for (index, instruction) in region.instructions().iter().enumerate() {
+        let id = InstructionId::new(region.id(), index);
+        validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+    }
+    if !allocations.is_empty() {
+        return Err(Error::Unsupported {
+            operation: "mosaic_gpu.tmem.release",
+            reason: "every tensor-memory allocation must be explicitly released before kernel exit".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Forwards a complete, immutable tile directly to operand packing and a final load directly to its sole store.
@@ -616,6 +696,7 @@ fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
     let complete = |input, access| {
         let Some(index) = entry.input_ids().iter().position(|id| *id == input) else { return false };
         let parameter = &call.parameters()[index];
+
         // All admitted vectors divide a tile row. A physical row containing a whole number
         // of tiles keeps every vector aligned, including at nonzero column offsets.
         let columns = parameter.mapping().block_shape()[1];
@@ -704,7 +785,6 @@ fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &Verifie
             };
             let source = &call.parameters()[index];
             read.outputs() == [*operand]
-                && uses[operand.index()] == 1
                 && operation.transforms().is_empty()
                 && source.access() == KernelParameterAccess::ReadOnly
                 && matches!(source.r#type().data_type(), DataType::F16 | DataType::BF16)
@@ -736,13 +816,12 @@ fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &Verifie
         plan.slots.insert(value(accumulate.outputs()[0]), barrier);
 
         // During a prefetch the current product still owns its operands. Only reuse snapshots from
-        // two products back in the same uninterrupted chain. They had exactly one consumer and its
-        // matching wait completed before the current issue.
+        // two products back in the same chain if their sole consumer has completed its wait.
         if let Some((expected, previous)) = preceding
             && expected == current
         {
             for (input, old) in inputs.into_iter().zip(previous) {
-                if plan.prefetches.contains(&old) {
+                if plan.prefetches.contains(&old) && uses[old.atom().index()] == 1 {
                     let slot = plan.slots.get(&old).copied().unwrap_or(old);
                     plan.slots.insert(input, slot);
                 }
@@ -789,6 +868,7 @@ fn uniform_indices<Extension: KernelExtension>(
             indices[instruction.outputs()[0].index()] = true;
         }
     }
+
     // The input itself can still require a physical snapshot when forwarded into a different carry.
     if let Some(position) = induction {
         indices[region.input_ids()[position].index()] = false;
@@ -847,7 +927,16 @@ fn scalar_views<Extension: KernelExtension>(
     options: &Options,
 ) -> Vec<u8> {
     let mut depth = vec![0; region.atoms().len()];
-    if options.mma().is_some() {
+    if options.mma().is_some()
+        && region.instructions().iter().any(|instruction| {
+            matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Array(
+                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_)
+                ))
+            )
+        })
+    {
         return depth;
     }
     let mut defer_tiles = region
@@ -988,13 +1077,14 @@ pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, Array, ArrayIrOperation, ArrayIrValue, Context, Dimension, DotOperation, ExpOperation, Layout,
-        Placeholder, ProgramBuilder, ReferenceRead, ReferenceRoot, ReferenceWrite, TiledLayout,
+        AddOperation, Array, ArrayIrOperation, ArrayIrValue, ConstantOperation, Context, Dimension, DimensionValue,
+        DotOperation, ExpOperation, FillLikeOperation, Layout, Placeholder, ProgramBuilder, ReferenceRead,
+        ReferenceWrite, TiledLayout,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
-        KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess, ScratchOperation,
-        WaitOperation,
+        KernelDefinition, KernelParameter, KernelParameterAccess, ParameterWindow, ScratchOperation,
+        TileStoreOperation, WaitOperation,
     };
 
     use super::*;
@@ -1047,13 +1137,19 @@ mod tests {
     }
 
     /// Builds explicit allocations so compiler ownership and live column limits are tested independently of MMA.
-    fn tmem_definition(columns: &[u16]) -> KernelDefinition<GpuOperation> {
-        let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly)
-                    .unwrap(),
-            ],
+    fn tmem_definition(grid: Grid, columns: &[u16]) -> KernelDefinition<GpuOperation> {
+        let operation = KernelCallOperation::from_windows(
+            grid,
+            vec![(
+                ArrayType::scalar(DataType::F32),
+                KernelParameterAccess::ReadOnly,
+                ParameterWindow::BlockIndices {
+                    block_shape: vec![],
+                    boundary: BoundaryPolicy::InBounds,
+                    indices: vec![],
+                },
+            )],
+            vec![],
         )
         .unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
@@ -1087,7 +1183,7 @@ mod tests {
 
     /// Builds one asynchronous scale transfer to exercise physical packing and the native completion contract. The
     /// scales are released at the end only with `release`.
-    fn scale_definition(data_type: DataType, commit: bool, release: bool) -> KernelDefinition<GpuOperation> {
+    fn scale_definition(data_type: DataType, release: bool) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -1120,13 +1216,11 @@ mod tests {
                     &[source, destination.clone()],
                 )?
                 .remove(0);
-            if commit {
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit)),
-                    vec![],
-                    std::slice::from_ref(&token),
-                )?;
-            }
+            context.bind(
+                KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit)),
+                vec![],
+                std::slice::from_ref(&token),
+            )?;
             context.bind(KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)), vec![], &[token])?;
             if release {
                 context.bind(
@@ -1175,7 +1269,7 @@ mod tests {
         assert_eq!(plan.shared_memory_bytes, 384);
         assert_eq!(plan.storage.len(), 2);
         assert_eq!(
-            plan.storage.iter().find(|(owner, _)| *owner == plan.tma_copies[0].token).unwrap().1,
+            plan.storage.iter().find(|(owner, _)| *owner == plan.tma_copies[0].token()).unwrap().1,
             ArrayType::scalar(DataType::U64),
         );
         assert!(matches!(
@@ -1203,7 +1297,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_resources() {
-        let definition = tmem_definition(&[256, 256]);
+        let definition = tmem_definition(Grid::empty(), &[256, 256]);
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1217,7 +1311,7 @@ mod tests {
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default().with_maximum_scratch_bytes(31)),
             Err(Error::SharedMemory { required: 32, maximum: 31 }),
         ));
-        let definition = tmem_definition(&[512, 32]);
+        let definition = tmem_definition(Grid::empty(), &[512, 32]);
         let kernel = definition.verify().unwrap();
         let result = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default());
         let Err(Error::Instruction { location, source }) = result else {
@@ -1232,8 +1326,31 @@ mod tests {
     }
 
     #[test]
+    fn test_plan_new_tmem_allocation_order() {
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let repeated = Grid::new(vec![GridAxis::sequential(2usize)]).unwrap();
+        for (grid, columns, supported) in [
+            (Grid::empty(), [32, 64], false),
+            (Grid::empty(), [64, 32], true),
+            (repeated.clone(), [64, 32], false),
+            (repeated, [32, 32], true),
+        ] {
+            let definition = tmem_definition(grid, &columns);
+            let kernel = definition.verify().unwrap();
+            let result = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default());
+            if supported {
+                result.unwrap();
+            } else {
+                assert!(matches!(result.map_err(Error::into_cause),
+                    Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
+                        if reason.contains("allocation widths must not increase")));
+            }
+        }
+    }
+
+    #[test]
     fn test_plan_new_tmem_cluster_membership() {
-        let definition = tmem_definition(&[32]);
+        let definition = tmem_definition(Grid::empty(), &[32]);
         let kernel = definition.verify().unwrap();
         let target =
             Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
@@ -1246,7 +1363,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_scale_copy() {
-        let definition = scale_definition(DataType::F8E8M0FNU, true, true);
+        let definition = scale_definition(DataType::F8E8M0FNU, true);
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1256,23 +1373,11 @@ mod tests {
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
             vec![vec![ArrayType::new_static(DataType::U8, [512])]]
         );
-        // The tensor memory completion protocol requires exactly one commit before the wait, so verification rejects
-        // the wait of an uncommitted copy. The planner keeps its own commit checks as a defense, but they cannot be
-        // reached through a verified kernel, and `Plan::new` accepts only a verified kernel.
-        let definition = scale_definition(DataType::F8E8M0FNU, false, true);
-        let region = RegionId::new(0);
-        assert_eq!(
-            definition.verify().map(|_| ()),
-            Err(KernelInitializationError::IncompatibleCompletion {
-                instruction: InstructionId::new(region, 3),
-                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 2), output_index: 0 },
-            }),
-        );
     }
 
     #[test]
     fn test_plan_new_tmem_signed_scale_storage() {
-        let definition = scale_definition(DataType::F8E4M3FN, true, true);
+        let definition = scale_definition(DataType::F8E4M3FN, true);
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1296,7 +1401,7 @@ mod tests {
     fn test_plan_new_tmem_requires_release() {
         // The scales are written and never released. An allocation that nothing accesses is dead work, which a
         // definition does not hold.
-        let definition = scale_definition(DataType::F8E8M0FNU, true, false);
+        let definition = scale_definition(DataType::F8E8M0FNU, false);
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         assert!(matches!(
@@ -1324,10 +1429,10 @@ mod tests {
 
     #[test]
     fn test_plan_new_counts_each_literal_element() {
-        for (operation_constant, required) in [(false, 5), (true, 6)] {
+        for (operation_constant, required) in [(false, 5), (true, 10)] {
             let parameter = KernelParameter::whole_array(
                 ArrayType::new_static(DataType::I32, [4]),
-                KernelParameterAccess::WriteOnly,
+                KernelParameterAccess::ReadWrite,
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(
@@ -1335,20 +1440,20 @@ mod tests {
                 |(references, _)| {
                     let context = references[0].context();
                     let constant = Array::vector(vec![1i32, 2, 3, 4])?;
-                    let value = if operation_constant {
-                        context
-                            .bind(
-                                ArrayIrOperation::from(ArrayOperation::Constant(ryft_core::ConstantOperation::new(
-                                    constant,
-                                ))),
-                                vec![],
-                                &[],
-                            )?
-                            .remove(0)
+                    if operation_constant {
+                        // Three operations embed six literal elements. The final store costs one more unit.
+                        let dimension =
+                            DimensionOperation::Constant(ConstantOperation::new(DimensionValue::constant(0)?));
+                        let start = context.bind(ArrayIrOperation::Dimension(dimension), vec![], &[])?.remove(0);
+                        let constant = ArrayOperation::Constant(ConstantOperation::new(constant));
+                        let input = context.bind(ArrayIrOperation::Array(constant), vec![], &[])?.remove(0);
+                        let fill = ArrayOperation::FillLike(FillLikeOperation::new(Array::scalar(7i32)?)?);
+                        let value = context.bind(ArrayIrOperation::Array(fill), vec![], &[input])?.remove(0);
+                        let store = TileStoreOperation::new(vec![4], BoundaryPolicy::InBounds).unwrap();
+                        context.bind(store, vec![], &[references[0].clone(), start, value])?;
                     } else {
-                        context.lift(ArrayIrValue::Array(constant))?
-                    };
-                    references[0].write(&value)?;
+                        references[0].write(&context.lift(ArrayIrValue::Array(constant))?)?;
+                    }
                     Ok(())
                 },
             )

@@ -119,8 +119,8 @@ pub fn lowering_sha256() -> String {
 /// Version of the typed lowering, native bridge and physical argument contract.
 ///
 /// This version stays at 1 until the first release of this crate, and unreleased format changes reuse it. Recorded
-/// configurations from earlier development builds are rejected by their contents (e.g., their source revisions),
-/// not by this number. After the first release, every incompatible change to the recorded configuration increments it.
+/// configurations from earlier development builds are rejected by their contents (e.g., their source revisions), not by
+/// this number. After the first release, every incompatible change to the recorded configuration increments it.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
 /// Source revision that owns the native pipeline and its Triton patches.
@@ -157,6 +157,7 @@ impl Target {
             Self::Cuda { major, minor } => {
                 Err(Error::Invalid { message: format!("unqualified CUDA compute capability `{major}.{minor}`") })
             }
+
             // The HIP launcher can also load prebuilt `gfx908` images. Triton cannot lower to that processor.
             Self::Rocm { architecture } if matches!(architecture.as_str(), "gfx90a" | "gfx942") => Ok(()),
             Self::Rocm { architecture } => {
@@ -168,8 +169,8 @@ impl Target {
 
 /// Compiler options for a [`Target`]. The warp count affects generated code. The size limits can change whether
 /// admission or compilation succeeds, so the [configuration key](CompiledKernel::configuration_key) records them
-/// alongside the warp count. The [schedule](ryft_kernels::KernelSchedule) selects the pipeline depth, which defaults
-/// to two stages.
+/// alongside the warp count. The [schedule](ryft_kernels::KernelSchedule) selects the pipeline depth, which defaults to
+/// two stages.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Requested warps per program. Native compilation may require additional warps.
@@ -227,8 +228,8 @@ impl Options {
         Ok(self)
     }
 
-    /// Limits the native artifact and diagnostic sizes in bytes. The defaults are 64 MiB for the artifact and 1 MiB
-    /// for diagnostics. Exceeding either limit during native compilation fails the request.
+    /// Limits the native artifact and diagnostic sizes in bytes. The defaults are 64 MiB for the artifact and 1 MiB for
+    /// diagnostics. Exceeding either limit during native compilation fails the request.
     ///
     /// # Errors
     ///
@@ -369,8 +370,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Recorded schema 1 configuration of the subprocess compiler at `7197043f1`, including its protocol and
-    /// executable hash. The linked compiler reuses schema 1 for a different record until the first release.
+    /// Recorded schema 1 configuration of the subprocess compiler at `7197043f1`, including its protocol and executable
+    /// hash. The linked compiler reuses schema 1 for a different record until the first release.
     pub(crate) fn historical_configuration() -> Value {
         json!({
             "schema": 1,

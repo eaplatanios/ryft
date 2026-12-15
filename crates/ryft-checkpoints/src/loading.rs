@@ -50,8 +50,8 @@ where
 ///
 /// Returns [`CheckpointError::InvalidArgument`] if `name` cannot name a checkpointable,
 /// [`CheckpointError::UnfinalizedCheckpoint`] if `path` is not a finalized checkpoint (e.g., because it does not exist
-/// or because its save was interrupted), [`CheckpointError::MissingCheckpoint`] if the checkpoint has no
-/// checkpointable named `name`, the errors of [`StepMetadata::read`], and the errors of the handler.
+/// or because its save was interrupted), [`CheckpointError::MissingCheckpoint`] if the checkpoint has no checkpointable
+/// named `name`, the errors of [`StepMetadata::read`], and the errors of the handler.
 pub fn load_checkpointable<P: Into<CheckpointPath>, A, H: CheckpointableLoader<A>>(
     path: P,
     name: &str,
@@ -102,8 +102,8 @@ pub fn checkpointables_metadata<P: Into<CheckpointPath>>(
     Ok(CheckpointMetadata::new(path, handlers, &step_metadata))
 }
 
-/// Reads the [`ParameterizedMetadata`] of the [`STATE_CHECKPOINTABLE_NAME`] checkpointable of the checkpoint at
-/// `path`, whose step metadata is `step_metadata`.
+/// Reads the [`ParameterizedMetadata`] of the [`STATE_CHECKPOINTABLE_NAME`] checkpointable of the checkpoint at `path`,
+/// whose step metadata is `step_metadata`.
 ///
 /// # Errors
 ///
@@ -152,6 +152,7 @@ mod tests {
         let first = (ArrayType::new_static(DataType::F32, [2]),);
         let partial = context.with_parameterized_options(ParameterizedOptions::new().with_partial_load(true));
         assert_eq!(load(root.path().join("1"), first, &partial), Ok((state.0,)));
+
         assert_eq!(
             load(root.path().join("2"), abstract_state, &partial),
             Err(CheckpointError::UnfinalizedCheckpoint { path: root.path().join("2").display().to_string() }),
@@ -172,6 +173,7 @@ mod tests {
             r#"{"item_handlers": {"config": "JsonHandler"}, "init_timestamp_nsecs": 0}"#,
         )
         .unwrap();
+
         assert_eq!(
             load_checkpointable(&unfinalized, "config", &handler, ()),
             Err(CheckpointError::UnfinalizedCheckpoint { path: unfinalized.display().to_string() }),
@@ -224,6 +226,7 @@ mod tests {
         let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
         save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new(), &context).unwrap();
+
         assert_eq!(
             metadata(root.path().join("3")),
             Err(CheckpointError::MissingCheckpoint {
@@ -242,6 +245,7 @@ mod tests {
         let config = json!({"layers": 2});
         let checkpointables = Checkpointables::new().with("config", &handler, &config);
         save_checkpointables(root.path().join("1"), &checkpointables, &SaveOptions::new(), &test_context()).unwrap();
+
         assert_eq!(
             checkpointables_metadata(root.path().join("1")).map(CheckpointMetadata::into_metadata),
             Ok(BTreeMap::from([("config".to_string(), "JsonHandler".to_string())])),

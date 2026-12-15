@@ -22,47 +22,50 @@ which steps to keep. You can save on a background thread and coordinate saves ac
 weights, use a manifest to verify the files and an importer to map their arrays to model parameters. The crate also
 provides codecs for packed `NVFP4` and `MXFP8` weights.
 
-By default, the crate works with host arrays on the local file system and depends only on `ryft-core` among the Ryft
-crates. Cargo features enable additional formats, storage systems, and device support.
+The default configuration enables only `safetensors` and works with host arrays on the local file system. Its only Ryft
+dependency is `ryft-core`.
 
-- `safetensors` (enabled by default) stores all arrays of a parameter structure in one file. Without this feature, pass
-  an `ArrayFormat` to `Context::new` to select a format explicitly.
-- `xla` adds a dependency on [`ryft-xla`][ryft-xla], a leaf handler that loads checkpoints directly into the
-  buffers of XLA devices, with a sharding per leaf, and reads them back for saving, and a process barrier over the
-  coordination service of a distributed XLA runtime. The platform features of `ryft-xla` (i.e., `cuda-12`, `cuda-13`,
-  `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) are forwarded under the same names and enable `xla`.
-- `object-store` (disabled by default) adds a dependency on [`object_store`](https://docs.rs/object_store) and a file
-  system that stores checkpoints in S3, GCS, Azure Blob Storage, or any other object store, finalizing them with commit
-  files because object stores cannot rename atomically. Cloud backends are enabled through the `aws`, `gcp`, and `azure`
-  features of `object_store` in the depending crate. The writer buffers each file in host memory before uploading it.
-- `zarr` (disabled by default) stores the arrays of each parameter structure in an uncompressed
-  [Zarr](https://zarr.dev/) version 3 group with one array per leaf. Large arrays can be split into chunks along the
-  leading dimension.
+- `safetensors` stores all arrays of a parameter structure in one file. Without this feature, pass an `ArrayFormat` to
+  `Context::new` to select a format explicitly.
+- `xla` adds a dependency on [`ryft-xla`][ryft-xla]. Its leaf handler loads each array directly into XLA device buffers
+  with the requested sharding and reads it back for saving. A process barrier coordinates saves through the distributed
+  XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and
+  `mps`) is available under the same name and enables `xla`.
+- `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
+  Azure Blob Storage, and other object stores. The writer buffers each file in host memory before uploading it and
+  publishes the checkpoint with a commit file because object stores cannot rename directories atomically. To use a cloud
+  backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
+- `zarr` stores the arrays of each parameter structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with
+  one array per leaf. Large arrays can be split into chunks along the leading dimension.
+
+The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
+safetensors support. Enable `checkpoints-object-store` or `checkpoints-zarr` for the corresponding storage options.
+Enabling both `checkpoints` and `xla` also enables the XLA leaf handler and process barrier.
 
 ## Example
 
-The `examples/hugging_face.rs` example imports the arrays of a GPT-2 safetensors file, saves three steps,
-keeps the latest two, and reloads the last one. The run directory must be empty or absent so that the retention
-policy cannot delete checkpoints from a previous run. Run these commands from a Ryft checkout.
+The `examples/hugging_face.rs` example imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
+latest two, and reloads the last one. The run directory must be empty or absent so that the retention policy cannot
+delete checkpoints from a previous run. Run these commands from a Ryft checkout.
 
 ```sh
 hf download openai-community/gpt2 model.safetensors --local-dir gpt2
 cargo run --release -p ryft-checkpoints --example hugging_face -- gpt2/model.safetensors runs/gpt2
 ```
 
-In your own project, add `ryft-checkpoints` with its default `safetensors` feature and `ryft` with
-`default-features = false`. The example uses host arrays and needs no XLA runtime.
+In your own project, add `ryft` with `default-features = false` and `features = ["checkpoints"]`. The example uses host
+arrays and needs no XLA runtime.
 
 ```rust
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft::{Array, ArrayType};
-use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-use ryft_checkpoints::{
+use ryft::checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
+use ryft::checkpoints::{
     ArraySpecification, Checkpoint, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
+use ryft::{Array, ArrayType};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let (model_path, run_directory) = ("gpt2/model.safetensors", "runs/gpt2");
@@ -78,9 +81,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads
-    // one array at a time, checks its type, and hands it to the last function, which decides where the leaf lives
-    // (e.g., it could upload the array to an accelerator and drop the host copy).
+    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads one
+    // array at a time, checks its type, and hands it to the last function, which decides where the leaf lives (e.g., it
+    // could upload the array to an accelerator and drop the host copy).
     let specifications = checkpoint
         .arrays()
         .iter()
@@ -92,8 +95,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which
-    // steps are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
+    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which steps
+    // are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
     let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
 
@@ -106,8 +109,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(state);
 
-    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of
-    // every leaf. With `None` for the step, the latest checkpoint is loaded.
+    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of every
+    // leaf. With `None` for the step, the latest checkpoint is loaded.
     let abstract_state = checkpoint
         .arrays()
         .iter()
@@ -119,12 +122,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-Every checkpoint is a directory of named checkpointables that is finalized atomically, so the run directory above
-holds `<step>/_CHECKPOINT_METADATA` and `<step>/state/` for each kept step. A real model describes its parameters as
-a struct that derives `Parameterized` instead of a map, and maps the array names of a released checkpoint to its
-leaves in an `Importer`. Checkpoints that are not tied to training steps are saved and loaded with the `save` and
-`load` functions, and `save_checkpointables` stores further named values (e.g., a JSON configuration) next to the
-parameters.
+Every checkpoint is a directory of named checkpointables that is finalized atomically, so the run directory above holds
+`<step>/_CHECKPOINT_METADATA` and `<step>/state/` for each kept step. A real model describes its parameters as a struct
+that derives `Parameterized` instead of a map, and maps the array names of a released checkpoint to its leaves in an
+`Importer`. Checkpoints that are not tied to training steps are saved and loaded with the `save` and `load` functions,
+and `save_checkpointables` stores further named values (e.g., a JSON configuration) next to the parameters.
 
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md

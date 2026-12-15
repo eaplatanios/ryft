@@ -241,8 +241,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         self.weight_learning_rate_power
     }
 
-    /// Returns the data type in which this optimizer stores the iterates `z`, or [`None`] if it stores them in the
-    /// data type of each parameter.
+    /// Returns the data type in which this optimizer stores the iterates `z`, or [`None`] if it stores them in the data
+    /// type of each parameter.
     #[inline]
     pub fn state_data_type(&self) -> Option<DataType> {
         self.state_data_type
@@ -252,8 +252,8 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
 impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
     /// Creates a new [`ScheduleFreeSgd`] with learning rate schedule `learning_rate` (e.g., `1.0`) and no weight decay.
     /// Its base optimizer applies [`AddDecayedWeights`] followed by [`Sgd`]. Given the gradient `gₜ` at the training
-    /// parameters `yₜ₋₁`, learning rate schedule `η`, and weight decay `λ`, the base update at step `t ≥ 1` is
-    /// `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
+    /// parameters `yₜ₋₁`, learning rate schedule `η`, and weight decay `λ`, the base update at step `t ≥ 1` is `Δₜ =
+    /// −η(t − 1) · (gₜ + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
     pub fn sgd(learning_rate: Sc) -> Self {
         Self::new(Chain::new(AddDecayedWeights::new(0.0).unwrap(), Sgd::new(learning_rate.clone())), learning_rate)
     }
@@ -277,8 +277,8 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeight
     /// root, followed by [`AddDecayedWeights`] with no weight decay by default and [`ScaleBySchedule::learning_rate`].
     ///
     /// Given the gradient `gₜ` at the training parameters `yₜ₋₁`, the bias corrected moving average `v̂ₜ` of squared
-    /// gradients, the learning rate schedule `η`, and the weight decay `λ`, the base update at step `t ≥ 1` is
-    /// `Δₜ = −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
+    /// gradients, the learning rate schedule `η`, and the weight decay `λ`, the base update at step `t ≥ 1` is `Δₜ =
+    /// −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
     pub fn adamw(learning_rate: Sc) -> Self {
         let rms = ScaleByRms::new()
             .with_decay(0.999)
@@ -342,6 +342,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
                 convert_to(parameter, self.state_data_type.unwrap_or_else(|| parameter.r#type().data_type()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         Ok(ScheduleFreeState {
             b1: scalar.fill_like(self.beta1)?,
             weight_sum: scalar.fill_like(0f64)?,
@@ -396,6 +397,9 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
             let beta1 = convert_to(&beta1, statistic_type)?;
             let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, &beta1)?;
             let coefficient = convert_to(&coefficient, statistic_type)?;
+
+            // Recover the previous average from the training parameters and the stored iterate. This saves a full copy
+            // of the parameters in the optimizer state.
             let previous_x = interpolate_back(&y, &convert_to(&previous_z, statistic_type)?, &beta1)?;
             let z_next = convert_to(&next_z, statistic_type)?;
             let x = Add::add(
@@ -403,6 +407,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
                 &Mul::mul(&coefficient, &z_next)?,
             )?;
             let new_y = Add::add(&Mul::mul(&beta1, &x)?, &Mul::mul(&one_minus_beta1, &z_next)?)?;
+
             updates.push(convert_to(&Sub::sub(&new_y, &y)?, update_type)?);
             iterates.push(next_z);
         }
@@ -426,8 +431,8 @@ pub type ScheduleFreeSgd<Sc = f64> = ScheduleFree<Chain<AddDecayedWeights, Sgd<S
 pub type ScheduleFreeAdamW<Sc = f64> =
     ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc>;
 
-/// Returns the averaged iterate `(y - (1 - β₁) · z) / β₁` of the training parameter `y` and the iterate `z` of the
-/// base optimizer, for the rank-0 coefficient `beta1`.
+/// Returns the averaged iterate `(y - (1 - β₁) · z) / β₁` of the training parameter `y` and the iterate `z` of the base
+/// optimizer, for the rank-0 coefficient `beta1`.
 fn interpolate_back<P: OptimizerValue>(y: &P, z: &P, beta1: &P) -> Result<P, OptimizerError> {
     let one_minus_beta1 = Sub::sub(&beta1.fill_like(1f64)?, beta1)?;
     Ok(Div::div(&Sub::sub(y, &Mul::mul(&one_minus_beta1, z)?)?, beta1)?)
@@ -598,9 +603,9 @@ mod tests {
     fn test_schedule_free_update() {
         // Schedule-free SGD with `η = 1` from `y = z = 1`. The first gradient `2` gives `z = -1`, the weight `1² = 1`
         // with the coefficient `c = 1 / 1`, `x = (1 - 0.1 · 1) / 0.9 = 1` before and `x = -1` after the interpolation,
-        // and `y = 0.9 · -1 + 0.1 · -1 = -1`, so the update is `-2`. The second gradient `1` gives `z = -2` and
-        // `c = 1 / 2`, `x = (-1 + 0.1) / 0.9 = -1` before and `x = 0.5 · -1 + 0.5 · -2 = -1.5` after the
-        // interpolation, and `y = 0.9 · -1.5 + 0.1 · -2 = -1.55`, so the update is `-0.55`.
+        // and `y = 0.9 · -1 + 0.1 · -1 = -1`, so the update is `-2`. The second gradient `1` gives `z = -2` and `c = 1
+        // / 2`, `x = (-1 + 0.1) / 0.9 = -1` before and `x = 0.5 · -1 + 0.5 · -2 = -1.5` after the interpolation, and `y
+        // = 0.9 · -1.5 + 0.1 · -2 = -1.55`, so the update is `-0.55`.
         let optimizer = ScheduleFree::sgd(1.0);
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let arguments = UpdateArguments::new();
@@ -671,6 +676,7 @@ mod tests {
             [0.44220173, -1.0287795, 2.0133882, 0.9845401, -0.5754212, 0.23759672, -2.0688524, 1.4488046, 0.69127387],
             [0.3850734, -1.0428851, 2.0785096, 0.9778434, -0.5346948, 0.19420913, -2.0167565, 1.3819021, 0.64896727],
         ];
+
         let optimizer = ScheduleFree::sgd(LinearSchedule::new(0.0, 0.5, 2).unwrap())
             .with_beta1(0.9)
             .unwrap()
@@ -724,6 +730,7 @@ mod tests {
             [0.45555204, -1.0252148, 2.0195055, 0.9954968, -0.57116985, 0.25137338, -2.065839, 1.4760983, 0.7286457],
             [0.39607123, -1.0428911, 2.0756073, 0.99057424, -0.535738, 0.22757247, -2.0381267, 1.4410149, 0.7070889],
         ];
+
         let optimizer = ScheduleFree::adamw(LinearSchedule::new(0.0, 0.1, 2).unwrap())
             .with_beta1(0.9)
             .unwrap()
@@ -791,6 +798,7 @@ mod tests {
             [0.38809136, -0.9564012, 1.901047, 0.87619627, -0.49844155, 0.19337155, -1.9656291, 1.4005919, 0.81071824],
             [0.33984098, -0.9774118, 1.9469045, 0.8697331, -0.47994697, 0.17951077, -1.950029, 1.3734654, 0.7892331],
         ];
+
         let (updates, evaluation_parameters) = schedule_free_parity_updates(&ScheduleFree::adamw(0.1));
         assert_parity(&updates, &ADAMW_DEFAULT);
         assert_parity(&evaluation_parameters, &ADAMW_DEFAULT_EVALUATION);

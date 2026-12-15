@@ -57,8 +57,8 @@ impl Schedule for f64 {
 }
 
 /// [`Schedule`] that interpolates linearly between two values after an optional delay. It holds the initial value
-/// before the transition and the end value afterwards. One use is the gradual learning rate warmup of
-/// [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677). Its value is
+/// before the transition and the end value afterwards. One use is the gradual learning rate warmup of [Goyal et al.
+/// (2017)](https://arxiv.org/abs/1706.02677). Its value is
 ///
 /// ```text
 /// τ    = clip(t − b, 0, T)
@@ -158,8 +158,8 @@ impl Schedule for LinearSchedule {
     }
 }
 
-/// [`Schedule`] that decays an initial value along half a cosine period. It uses the cosine annealing of
-/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983) without restarts. Its value is
+/// [`Schedule`] that decays an initial value along half a cosine period. It uses the cosine annealing of [Loshchilov
+/// and Hutter (2017)](https://arxiv.org/abs/1608.03983) without restarts. Its value is
 ///
 /// ```text
 /// τ    = min(t, T)
@@ -306,8 +306,8 @@ pub struct WarmupCosineDecaySchedule {
 }
 
 impl WarmupCosineDecaySchedule {
-    /// Creates a new [`WarmupCosineDecaySchedule`] whose decay ends at zero. Use [`Self::with_end_value`] to decay
-    /// to another value instead.
+    /// Creates a new [`WarmupCosineDecaySchedule`] whose decay ends at zero. Use [`Self::with_end_value`] to decay to
+    /// another value instead.
     ///
     /// # Parameters
     ///
@@ -318,8 +318,8 @@ impl WarmupCosineDecaySchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when a value is not finite or when `decay_steps` is not
-    /// greater than `warmup_steps`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when a value is not finite or when `decay_steps` is not greater
+    /// than `warmup_steps`.
     pub fn new(
         initial_value: f64,
         peak_value: f64,
@@ -411,6 +411,7 @@ impl Schedule for WarmupCosineDecaySchedule {
             transition_steps: self.warmup_steps,
             transition_begin: 0,
         };
+
         let boundary = step.fill_like(self.warmup_steps as f64)?;
         let elapsed = Sub::sub(step, &boundary)?.max(&step.fill_like(0f64)?)?;
         let decay = cosine_decay(
@@ -420,6 +421,7 @@ impl Schedule for WarmupCosineDecaySchedule {
             self.peak_value,
             self.end_value,
         )?;
+
         let in_warmup = step.compare(&boundary, ComparisonDirection::LessThan)?;
         Ok(in_warmup.select(&warmup.value(step)?, &decay)?)
     }
@@ -462,8 +464,8 @@ pub struct PolynomialSchedule {
 }
 
 impl PolynomialSchedule {
-    /// Creates a new [`PolynomialSchedule`] whose transition begins at step `0`. Use [`Self::with_transition_begin`]
-    /// to hold the initial value for a number of steps first.
+    /// Creates a new [`PolynomialSchedule`] whose transition begins at step `0`. Use [`Self::with_transition_begin`] to
+    /// hold the initial value for a number of steps first.
     ///
     /// # Parameters
     ///
@@ -554,10 +556,10 @@ impl Schedule for PolynomialSchedule {
 /// Here `t` is the step count (i.e., the number of updates applied so far, starting at `0`), which optimizers pass as
 /// the count before the increment of their current update. The initial value is `η₀`, `b` is the transition begin
 /// (i.e., the number of steps for which `η₀` is held), `T` is the number of transition steps, and `r` is the decay
-/// rate, by which the value is multiplied every `T` steps (so a rate above `1` grows the value). The defaults are
-/// `b = 0`, a continuous decay, and no bound. [`Self::with_transition_begin`] sets `b`, [`Self::with_staircase`] rounds
-/// the exponent down to `⌊(t − b) / T⌋` so that the value decays at discrete intervals, and [`Self::with_end_value`]
-/// bounds the value by an end value `ηₑ` (i.e., `max(η(t), ηₑ)` when `r < 1` and `min(η(t), ηₑ)` otherwise).
+/// rate, by which the value is multiplied every `T` steps (so a rate above `1` grows the value). The defaults are `b =
+/// 0`, a continuous decay, and no bound. [`Self::with_transition_begin`] sets `b`, [`Self::with_staircase`] rounds the
+/// exponent down to `⌊(t − b) / T⌋` so that the value decays at discrete intervals, and [`Self::with_end_value`] bounds
+/// the value by an end value `ηₑ` (i.e., `max(η(t), ηₑ)` when `r < 1` and `min(η(t), ηₑ)` otherwise).
 ///
 /// This schedule is a closed form expression of the step count rather than a chain of other schedules. It has no
 /// originating paper.
@@ -751,12 +753,12 @@ impl Schedule for PiecewiseConstantSchedule {
 /// Interpolation that [`PiecewiseInterpolateSchedule`] uses between the values at consecutive boundaries.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Interpolation {
-    /// Linear interpolation, which at the fraction `f` of an interval from `start` to `end` is
-    /// `(end - start) · f + start`.
+    /// Linear interpolation, which at the fraction `f` of an interval from `start` to `end` is `(end - start) · f +
+    /// start`.
     Linear,
 
-    /// Cosine interpolation, which at the fraction `f` of an interval from `start` to `end` is
-    /// `end + (start - end) / 2 · (cos(π · f) + 1)` and so has zero slope at both ends.
+    /// Cosine interpolation, which at the fraction `f` of an interval from `start` to `end` is `end + (start - end) / 2
+    /// · (cos(π · f) + 1)` and so has zero slope at both ends.
     Cosine,
 }
 
@@ -771,9 +773,9 @@ pub enum Interpolation {
 /// ```
 ///
 /// Here `t` is the step count (i.e., the number of updates applied so far, starting at `0`), which optimizers pass as
-/// the count before the increment of their current update. The initial value is `η₀`, the boundaries are
-/// `0 = b₀ ≤ b₁ < … < bₙ` with the scales `sᵢ`, `vᵢ` is the value at boundary `bᵢ`, which is computed in `f32` in
-/// boundary order, and `fᵢ(t)` is the fraction of the interval from `bᵢ` to `bᵢ₊₁` that the step count has covered.
+/// the count before the increment of their current update. The initial value is `η₀`, the boundaries are `0 = b₀ ≤ b₁ <
+/// … < bₙ` with the scales `sᵢ`, `vᵢ` is the value at boundary `bᵢ`, which is computed in `f32` in boundary order, and
+/// `fᵢ(t)` is the fraction of the interval from `bᵢ` to `bᵢ₊₁` that the step count has covered.
 /// [`Interpolation::Linear`] interpolates linearly and [`Interpolation::Cosine`] interpolates along half a cosine
 /// period, which has zero slope at both ends. Note that the values are interpolated between the accumulated values `vᵢ`
 /// rather than between the scales themselves.
@@ -924,8 +926,8 @@ impl LinearOneCycleSchedule {
         self.validate_phases()
     }
 
-    /// Returns this schedule with `final_fraction` as the fraction of the cycle that its rising and falling phases
-    /// span together.
+    /// Returns this schedule with `final_fraction` as the fraction of the cycle that its rising and falling phases span
+    /// together.
     ///
     /// # Errors
     ///
@@ -1032,8 +1034,8 @@ impl Schedule for LinearOneCycleSchedule {
     }
 }
 
-/// [`Schedule`] that rises and then falls along half cosine periods. This variant of the one-cycle schedule of
-/// [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120) interpolates between
+/// [`Schedule`] that rises and then falls along half cosine periods. This variant of the one-cycle schedule of [Smith
+/// and Topin (2017)](https://arxiv.org/abs/1708.07120) interpolates between
 ///
 /// ```text
 /// η(0)       = ηₚ / d
@@ -1043,9 +1045,9 @@ impl Schedule for LinearOneCycleSchedule {
 ///
 /// The cycle lasts `T` steps and holds its final value thereafter. The fraction `s` sets when the schedule reaches its
 /// peak `ηₚ`. The division factors `d` and `D` set the initial and final values, respectively. Between consecutive
-/// boundaries `t₀ < t₁`, the value at the fraction `φ = (t − t₀) / (t₁ − t₀)` is
-/// `η(t₁) + (η(t₀) − η(t₁)) · (cos(π · φ) + 1) / 2`. The defaults are `s = 0.3`, `d = 25`, and `D = 1e4`, which
-/// [`Self::with_start_fraction`], [`Self::with_division_factor`], and [`Self::with_final_division_factor`] change.
+/// boundaries `t₀ < t₁`, the value at the fraction `φ = (t − t₀) / (t₁ − t₀)` is `η(t₁) + (η(t₀) − η(t₁)) · (cos(π · φ)
+/// + 1) / 2`. The defaults are `s = 0.3`, `d = 25`, and `D = 1e4`, which [`Self::with_start_fraction`],
+/// [`Self::with_division_factor`], and [`Self::with_final_division_factor`] change.
 ///
 /// It is the [`PiecewiseInterpolateSchedule`] with [`Interpolation::Cosine`], the initial value `ηₚ / d`, and the
 /// scales `d` and `1 / (d · D)` at the boundaries `⌊s · T⌋` and `T`. Both phases must span at least one step.
@@ -1092,8 +1094,8 @@ impl CosineOneCycleSchedule {
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] unless the peak falls strictly inside the cycle after
-    /// rounding down and converting the step to `f32`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] unless the peak falls strictly inside the cycle after rounding
+    /// down and converting the step to `f32`.
     pub fn with_start_fraction(mut self, start_fraction: f64) -> Result<Self, OptimizerError> {
         validate_phase_step("start_fraction", start_fraction, 0, self.transition_steps)?;
         self.start_fraction = start_fraction;
@@ -1438,8 +1440,8 @@ impl<Sc: Schedule> Schedule for &Sc {
     }
 }
 
-/// Computes `weight · first + (1 − weight) · second`. Weighting the endpoints separately preserves a small
-/// endpoint that would be lost when subtracting a much larger one in `f32`.
+/// Computes `weight · first + (1 − weight) · second`. Weighting the endpoints separately preserves a small endpoint
+/// that would be lost when subtracting a much larger one in `f32`.
 fn weighted_sum<P: OptimizerValue>(weight: &P, first: f64, second: f64) -> Result<P, OptimizerError> {
     let weighted = Mul::mul(&weight.fill_like(first)?, weight)?;
     if second == 0.0 {
@@ -1495,9 +1497,11 @@ fn interpolate<P: OptimizerValue>(
                 }
                 Interpolation::Cosine => cosine_decay(&elapsed, size, 1.0, start as f64, end as f64)?,
             };
+
             let reached = lower.compare(step, ComparisonDirection::LessThanOrEqual)?;
             value = reached.select(&interpolated, &value)?;
         }
+
         begin = boundary;
         start = end;
     }
@@ -1914,8 +1918,8 @@ mod tests {
 
     #[test]
     fn test_exponential_decay_schedule_value() {
-        // With `b = 1` and `T = 2`, the exponent at step `t` is `(t - 1) / 2`, so the value at step `2` is
-        // `2 · 0.5^0.5` and the value at step `3` is `2 · 0.5 = 1`.
+        // With `b = 1` and `T = 2`, the exponent at step `t` is `(t - 1) / 2`, so the value at step `2` is `2 ·
+        // 0.5^0.5` and the value at step `3` is `2 · 0.5 = 1`.
         let schedule = ExponentialDecaySchedule::new(2.0, 2, 0.5).unwrap().with_transition_begin(1);
         assert_eq!(value_at(&schedule, 0), 2.0);
         assert_eq!(value_at(&schedule, 1), 2.0);
@@ -2161,8 +2165,8 @@ mod tests {
 
     #[test]
     fn test_linear_one_cycle_schedule_value() {
-        // With `T = 10`, the boundaries are `3`, `8`, and `10`, and the values there are `1 / 25 · 25`,
-        // `(1 / 25 · 25) · (1 / 25)`, and that times `1e-4`.
+        // With `T = 10`, the boundaries are `3`, `8`, and `10`, and the values there are `1 / 25 · 25`, `(1 / 25 · 25)
+        // · (1 / 25)`, and that times `1e-4`.
         let schedule = LinearOneCycleSchedule::new(10, 1.0).unwrap();
         let initial = (1.0f64 / 25.0) as f32;
         let peak = initial * 25.0;
@@ -2276,6 +2280,7 @@ mod tests {
             0.04000002, 0.28000003, 0.76000005, 1.0, 0.9504846, 0.81174564, 0.61126196, 0.3887419, 0.18825826,
             0.04951935, 4.0e-6, 4.0e-6, 4.0e-6,
         ];
+
         assert_parity(&[values_at(&CosineOneCycleSchedule::new(10, 1.0).unwrap(), 0..13)], &[COSINE_ONE_CYCLE]);
 
         // Optax 9ecde04b: `optax.cosine_onecycle_schedule(10, 1.0, pct_start=0.4, div_factor=5.0,
@@ -2295,6 +2300,7 @@ mod tests {
             0.004,
             0.004,
         ];
+
         assert_parity(
             &[values_at(
                 &CosineOneCycleSchedule::new(10, 1.0)
@@ -2368,6 +2374,7 @@ mod tests {
             0.0625,
             0.044194173,
         ];
+
         assert_parity(
             &[values_at(&WarmupExponentialDecaySchedule::new(0.1, 1.0, 3, 2, 0.5).unwrap(), 0..13)],
             &[WARMUP_EXPONENTIAL_DECAY],
@@ -2435,8 +2442,8 @@ mod tests {
         ];
 
         // Optax 9ecde04b: `optax.sgdr_schedule([{'init_value': 0.0, 'peak_value': 1.0, 'warmup_steps': 1,
-        // 'decay_steps': 4}, {'init_value': 0.1, 'peak_value': 0.5, 'warmup_steps': 2,
-        // 'decay_steps': 5, 'end_value': 0.05}])`.
+        // 'decay_steps': 4}, {'init_value': 0.1, 'peak_value': 0.5, 'warmup_steps': 2, 'decay_steps': 5, 'end_value':
+        // 0.05}])`.
         const SGDR: [f32; 12] =
             [0.0, 1.0, 0.75, 0.24999997, 0.099999994, 0.3, 0.5, 0.3875, 0.16249998, 0.05, 0.05, 0.05];
         assert_parity(&[values_at(&SgdrSchedule::new(cycles).unwrap(), 0..12)], &[SGDR]);

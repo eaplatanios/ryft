@@ -9,8 +9,8 @@ use crate::CodecError;
 
 // TODO(eaplatanios): Review this module.
 
-/// Error returned when saving, restoring, validating, importing, or deleting a checkpoint, or when synchronizing
-/// the threads or processes that participate in a save.
+/// Error returned when saving, restoring, validating, importing, or deleting a checkpoint, or when synchronizing the
+/// threads or processes that participate in a save.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]

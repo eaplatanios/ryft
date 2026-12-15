@@ -1,18 +1,22 @@
 //! Datacenter Blackwell tensor-memory transport through native NVVM instructions.
 //!
-//! Instruction and shared descriptors follow PTX 9.2 sections 9.7.16.4.1–2. Operand packing uses eight-row atoms
-//! with 32 bytes per row, the 32-byte swizzle, and 256-byte base alignment. All 32 lanes of warp zero allocate and
-//! deallocate collectively; the elected CTA's thread zero issues MMA and commits its completion barriers. After
-//! completion, each CTA's four warps load their own 128 accumulator rows using `tcgen05.ld.32x32b` and `wait::ld`.
-//! Cooperative kernels then exchange row halves through cluster shared memory. Scale copies preserve the separate
-//! replicated `32x128b.warpx4` layout and become readable only after their explicit completion wait.
+//! Instruction and shared descriptors follow PTX 9.2 sections 9.7.16.4.1–2. Operand packing uses eight-row atoms with
+//! 32 bytes per row, the 32-byte swizzle, and 256-byte base alignment. All lanes of warp zero allocate and deallocate
+//! collectively. The elected CTA's thread zero issues MMA and commits its completion barriers. After completion, each
+//! CTA's four warps load their own 128 accumulator rows using `tcgen05.ld.32x32b` and `wait::ld`. Cooperative kernels
+//! then exchange row halves through cluster shared memory.
+//!
+//! Each CTA needs the left scales for its own 128 rows and the right scales for every output column. The native
+//! `32x128b.warpx4` copy replicates these scales across all four warps within the CTA. They become readable after
+//! the explicit completion wait.
 
 use ryft_core::{ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, ValueId};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Reference, append, element_type, shape};
+use crate::kernels::gpu::lowering::module::element_type;
+use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Reference, append, shape};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
@@ -22,29 +26,29 @@ use crate::kernels::gpu::{Error, Target};
 #[derive(Clone)]
 pub(super) struct Tmem<'c, 't> {
     /// Canonical allocation result used by lifetime and synchronization analysis.
-    pub(super) owner: ValueId,
+    owner: ValueId,
 
     /// Native address-space-six pointer returned by tensor-memory allocation.
-    pub(super) address: KernelValue<'c, 't>,
+    address: KernelValue<'c, 't>,
 
-    /// Allocated columns; every column holds 128 FP32 elements.
-    pub(super) columns: usize,
+    /// Number of allocated columns, each with space for 128 `F32` elements.
+    columns: usize,
 
-    /// Signed scale bits owned by this same logical allocation; native scale storage holds their magnitudes.
-    pub(super) scale_signs: Option<Buffer<'c, 't>>,
+    /// Sign bits of the scales whose magnitudes reside in tensor memory.
+    scale_signs: Option<Buffer<'c, 't>>,
 }
 
-/// One pending multiplication and its shared completion barrier.
+/// One pending multiplication or scale copy and its shared completion barrier.
 #[derive(Clone)]
 pub(super) struct TmemToken<'c, 't> {
     /// Canonical completion-token result.
-    pub(super) owner: ValueId,
+    owner: ValueId,
 
     /// Shared mbarrier initialized for one completion arrival.
-    pub(super) barrier: KernelValue<'c, 't>,
+    barrier: KernelValue<'c, 't>,
 
-    /// Whether the issuing thread has attached the multiplication to this barrier.
-    pub(super) committed: bool,
+    /// Whether the issuing thread has attached the operation to this barrier.
+    committed: bool,
 }
 
 /// Checks the architecture and full participating CTA required by the initial pinned NVVM instruction set.
@@ -82,14 +86,16 @@ pub(super) fn scale_columns(rows: usize, blocks: usize) -> Result<usize, Error> 
     Ok((rows.div_ceil(128) * blocks.div_ceil(4) * 4).max(32).next_power_of_two())
 }
 
-/// Returns the flat byte transport for row-padded, four-scale groups in native `32x128b.warpx4` copy order.
-pub(super) fn scale_requirements(source: &ArrayType) -> Result<ArrayType, Error> {
+/// Returns the flat byte transport for four-scale groups in native `32x128b.warpx4` copy order. A partitioned
+/// scale allocation only needs one 128-row tile per group in each CTA's shared memory.
+pub(super) fn scale_requirements(source: &ArrayType, partition_rows: bool) -> Result<ArrayType, Error> {
     let dimensions = shape(source)?;
     if !matches!(source.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN) || dimensions.len() != 2 {
-        return Err(unsupported("scale transport requires a rank-two F8E8M0FNU or F8E4M3FN array"));
+        return Err(unsupported("scale transport requires a rank-2 `F8E8M0FNU` or `F8E4M3FN` array"));
     }
     scale_columns(dimensions[0], dimensions[1])?;
-    Ok(ArrayType::new_static(DataType::U8, [dimensions[0].div_ceil(128) * dimensions[1].div_ceil(4) * 512]))
+    let row_tiles = if partition_rows { 1 } else { dimensions[0].div_ceil(128) };
+    Ok(ArrayType::new_static(DataType::U8, [row_tiles * dimensions[1].div_ceil(4) * 512]))
 }
 
 /// Constructs an exact compiler-owned admission or protocol error.
@@ -159,6 +165,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let local_major = if operand == 0 { 128 } else { columns / if collective { 2 } else { 1 } };
             let window = &operands[operand];
             let local_columns = if contraction_minor { contraction } else { local_major };
+
             // The swizzle preserves each 16-byte sector. Move a full sector of the left matrix and transpose
             // four adjacent right elements per thread. Block-scaled formats retain their own packing.
             let lanes = if scales.is_some() {
@@ -331,6 +338,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let left = append(body, arith::addi(descriptors[0], offset, lowering.location)?)?;
                 let right = append(body, arith::addi(descriptors[1], offset, lowering.location)?)?;
                 let enabled = lowering.tmem_integer(body, 1, u64::from(accumulate || group != 0))?;
+
                 // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the
                 // corresponding LLVM intrinsics with explicit CTA count and discard both operand collectors.
                 let mut arguments = vec![destination.address, left, right, descriptor, enabled];
@@ -444,8 +452,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(TmemToken { owner, barrier, committed: false })
     }
 
-    /// Packs logical scale rows into four-scale groups, pads absent lanes, and copies them into the replicated scale
-    /// layout with native `tcgen05.cp.32x128b.warpx4`. Completion remains pending until explicit commit and wait.
+    /// Packs logical scale rows into four-scale groups, pads absent lanes, and copies them with
+    /// `tcgen05.cp.32x128b.warpx4`. Completion remains pending until explicit commit and wait.
     pub(super) fn tmem_scale_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -453,19 +461,24 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Tmem<'c, 't>,
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
-        transport: KernelValue<'c, 't>,
+        partition_rows: bool,
     ) -> Result<TmemToken<'c, 't>, Error> {
+        let transport = self.instruction_scratch[&self.current_instruction.unwrap()][0];
         let dimensions = shape(&source.r#type)?;
         let rows = dimensions[0];
         let blocks = dimensions[1];
         let row_tiles = rows.div_ceil(128);
         let block_tiles = blocks.div_ceil(4);
-        self.distributed(block, row_tiles * block_tiles * 512, |lowering, body, index| {
+        let local_row_tiles = if partition_rows { 1 } else { row_tiles };
+
+        // Both CTAs read the same tensor memory address in their own allocation. Select the left operand's 128
+        // rows while packing each CTA's shared source. Right scales stay replicated even for 256 output columns.
+        self.distributed(block, local_row_tiles * block_tiles * 512, |lowering, body, index| {
             let tile_bytes = lowering.index(body, 512)?;
             let sixteen = lowering.index(body, 16)?;
             let four = lowering.index(body, 4)?;
             let thirty_two = lowering.index(body, 32)?;
-            let one_twenty_eight = lowering.index(body, 128)?;
+            let tile_rows = lowering.index(body, 128)?;
             let block_tiles = lowering.index(body, block_tiles)?;
             let tile = append(body, arith::divui(index, tile_bytes, lowering.location)?)?;
             let within = append(body, arith::remui(index, tile_bytes, lowering.location)?)?;
@@ -473,9 +486,13 @@ impl<'c, 't> Lowering<'c, 't> {
             let packed_column = append(body, arith::remui(within, sixteen, lowering.location)?)?;
             let quarter = append(body, arith::divui(packed_column, four, lowering.location)?)?;
             let block_lane = append(body, arith::remui(packed_column, four, lowering.location)?)?;
-            let row_tile = append(body, arith::divui(tile, block_tiles, lowering.location)?)?;
+            let row_tile = if partition_rows {
+                lowering.cluster_rank.unwrap()
+            } else {
+                append(body, arith::divui(tile, block_tiles, lowering.location)?)?
+            };
             let block_tile = append(body, arith::remui(tile, block_tiles, lowering.location)?)?;
-            let row_base = append(body, arith::muli(row_tile, one_twenty_eight, lowering.location)?)?;
+            let row_base = append(body, arith::muli(row_tile, tile_rows, lowering.location)?)?;
             let quarter_base = append(body, arith::muli(quarter, thirty_two, lowering.location)?)?;
             let row = append(body, arith::addi(row_base, quarter_base, lowering.location)?)?;
             let row = append(body, arith::addi(row, lane, lowering.location)?)?;
@@ -528,6 +545,7 @@ impl<'c, 't> Lowering<'c, 't> {
             body.append_operation(memref::store(value, transport, &[index], false, None, lowering.location)?)?;
             Ok(())
         })?;
+
         let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
         self.with_participants(block, false, false, |lowering, body| {
             let one = lowering.tmem_integer(body, 32, 1)?;
@@ -550,7 +568,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let fields = self.tmem_integer(block, 64, (1 << 46) | (8 << 32))?;
         let descriptor = append(block, arith::ori(address, fields, self.location)?)?;
         self.with_participants(block, false, true, |lowering, body| {
-            for row_tile in 0..row_tiles {
+            // Keep the allocation's full group stride used by the MMA descriptors. A partitioned copy populates
+            // the first four columns of each group in both CTAs from their respective shared tiles.
+            for row_tile in 0..local_row_tiles {
                 for block_tile in 0..block_tiles {
                     let offset =
                         lowering.tmem_integer(body, 64, ((row_tile * block_tiles + block_tile) * 32) as u64)?;
@@ -584,40 +604,25 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             Ok(())
         })?;
+
+        // Reserve the logical scale array in each reading CTA. The physical transport can be smaller.
+        let source = (
+            source.owner,
+            ArrayReferenceTransform::Slice {
+                axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(0, blocks, 1)],
+            },
+        );
+        let destination = destination.owner;
         if self.cluster_rank.is_some() {
-            self.record_synchronization(
-                Some(0),
-                0,
-                SynchronizationEvent::CopyTensorMemoryCluster {
-                    token: owner,
-                    destination: destination.owner,
-                    source: (
-                        source.owner,
-                        ArrayReferenceTransform::Slice {
-                            axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(0, blocks, 1)],
-                        },
-                    ),
-                },
-            )?;
+            let event = SynchronizationEvent::CopyTensorMemoryCluster { token: owner, source, destination };
+            self.record_synchronization(Some(0), 0, event)?;
         } else {
-            self.tmem_event(
-                0,
-                SynchronizationEvent::CopyTensorMemory {
-                    token: owner,
-                    destination: destination.owner,
-                    source: (
-                        source.owner,
-                        ArrayReferenceTransform::Slice {
-                            axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(0, blocks, 1)],
-                        },
-                    ),
-                },
-            )?;
+            self.tmem_event(0, SynchronizationEvent::CopyTensorMemory { token: owner, source, destination })?;
         }
         Ok(TmemToken { owner, barrier, committed: false })
     }
 
-    /// Attaches the issuing thread's pending multiplication to the token's completion barrier exactly once.
+    /// Attaches the issuing thread's pending operation to the token's completion barrier exactly once.
     pub(super) fn tmem_commit(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -653,7 +658,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(())
     }
 
-    /// Waits for the committed multiplication before retiring its native barrier and publishing writes to the CTA.
+    /// Waits for the committed operation before retiring its native barrier and publishing writes to the CTA.
     pub(super) fn tmem_wait(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -725,6 +730,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
         let integer = self.context.signless_integer_type(32);
+
         // Every admitted tile has a multiple of 32 columns. Group the loads to amortize the per-thread wait.
         const WIDTH: usize = 16;
         let dimensions = [VectorTypeDimension::Fixed(WIDTH)];
@@ -771,6 +777,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 self.location,
             )?)?;
+
             // Each lane owns a full row and every row contains a whole number of vectors.
             let values = append(block, arith::bitcast(values, floats, self.location)?)?;
             let column = self.index(block, column)?;
@@ -903,7 +910,7 @@ mod tests {
     use ryft_core::{
         AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, Context as CoreContext,
         MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext,
-        Tracer as CoreTracer, bf16, f16,
+        Tracer as CoreTracer, Transpose, ValueProjection, bf16, f16,
     };
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelOperation,
@@ -912,11 +919,12 @@ mod tests {
     #[cfg(feature = "xla")]
     use ryft_kernels::{KernelCallContext, KernelExtension};
     use ryft_macros::kernel;
-    use ryft_mlir::{Context, Operation, OperationResultRef, Value, WalkOrder, WalkResult};
+    use ryft_mlir::{BlockArgumentRef, Context, Operation, Value, WalkOrder, WalkResult};
     #[cfg(feature = "xla")]
     use ryft_xla::{Constant, Operation as XlaOperation, Tracer};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
+    use crate::kernels::gpu::lowering::tests::producer;
     use crate::kernels::gpu::lowering::{module, validate};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tmem::TmemOperation;
@@ -1022,6 +1030,28 @@ mod tests {
         );
         assert!(matches!(requirements(&inputs[..1]),
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason }) if reason == "tcgen05 requires two multiplicand arrays"));
+    }
+
+    #[test]
+    fn test_scale_columns() {
+        assert_eq!(scale_columns(128, 1).unwrap(), 32);
+        assert_eq!(scale_columns(256, 17).unwrap(), 64);
+        assert_eq!(scale_columns(256, 128).unwrap(), 256);
+        assert!(matches!(scale_columns(31, 4), Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+            if reason == "scale storage requires rows divisible by 32 in [32, 256] and blocks in [1, 128]"));
+    }
+
+    #[test]
+    fn test_scale_requirements() {
+        assert_eq!(
+            scale_requirements(&ArrayType::new_static(DataType::F8E8M0FNU, [32, 1]), false).unwrap(),
+            ArrayType::new_static(DataType::U8, [512])
+        );
+
+        // Even identically shaped scales need different transports for the two operands of a collective product.
+        let scales = ArrayType::new_static(DataType::F8E8M0FNU, [256, 5]);
+        assert_eq!(scale_requirements(&scales, true).unwrap(), ArrayType::new_static(DataType::U8, [1024]));
+        assert_eq!(scale_requirements(&scales, false).unwrap(), ArrayType::new_static(DataType::U8, [2048]));
     }
 
     #[test]
@@ -1168,6 +1198,7 @@ mod tests {
                 .unwrap()
                 .with_blocks_per_cluster((rows / 128) as u32)
                 .unwrap();
+
             // The two-block case stages two full-height left matrices. The shared storage for both operands,
             // result and transports needs more than the default 48 KiB budget.
             let target = if rows == 256 {
@@ -1191,13 +1222,7 @@ mod tests {
                 match name.as_str() {
                     "llvm.call_intrinsic" => {
                         // Operand four selects whether this issue adds the prior accumulator contents.
-                        let enabled = operation
-                            .operand_value(4)
-                            .unwrap()
-                            .cast::<OperationResultRef>()
-                            .unwrap()
-                            .operation()
-                            .unwrap()
+                        let enabled = producer(operation.operand_value(4).unwrap())
                             .integer_attribute("value")
                             .unwrap()
                             .signless_value();
@@ -1279,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tmem_matmul_sum() {
+    fn test_tmem_prefetch_and_storage_reuse() {
         let left = ArrayType::new_static(DataType::BF16, [128, 16]);
         let right = ArrayType::new_static(DataType::BF16, [16, 32]);
         let definition = series::definition(&left, &right, &left, &right).unwrap();
@@ -1288,6 +1313,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
+
         // One pair of swizzled operands, two alternating input pairs and a single reinitialized barrier.
         let plan = validate(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 1);
@@ -1327,7 +1353,40 @@ mod tests {
     }
 
     #[test]
-    fn test_tmem_matmul_sum_schedule() {
+    fn test_tmem_prefetch_multiple_uses() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let series = series::definition(&left, &right, &left, &right).unwrap();
+        let definition = KernelDefinition::trace(series.operation().clone(), |(references, _)| {
+            let read = |index: usize| -> Result<_, ProgramError> {
+                Ok(ValueProjection::<ArrayType>::into_projected(references[index].read()?)?)
+            };
+            let result = with_tmem_accumulator(&read(0)?, &read(1)?, |accumulator| {
+                let left = read(2)?;
+                let right = read(3)?;
+                accumulator.accumulate(&left, &right)?;
+                accumulator.accumulate(&read(0)?, &read(1)?)?;
+                accumulator.accumulate(&read(0)?, &read(1)?)?;
+                accumulator.accumulate(&left, &right)
+            })?;
+            references[4].write(result.value())
+        })
+        .unwrap();
+        let verified = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let plan = validate(&verified, &target, &options, &schedule).unwrap();
+
+        // The first pair remains live through the final product. Neither of the next two pairs can overwrite it.
+        assert_eq!(plan.prefetches().len(), 6);
+        assert!(plan.prefetches().iter().all(|id| !plan.matrix.slots.contains_key(id)));
+        let context = Context::new();
+        Compiler.module(&context, &verified, &target, &options, &schedule).unwrap();
+    }
+
+    #[test]
+    fn test_tmem_prefetch_schedule() {
         let left = ArrayType::new_static(DataType::BF16, [128, 16]);
         let right = ArrayType::new_static(DataType::BF16, [16, 32]);
         let definition = series::definition(&left, &right, &left, &right).unwrap();
@@ -1398,6 +1457,39 @@ mod tests {
             Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
                 if reason == "tensor-memory accumulator rows must equal 128 times the blocks per cluster",
         ));
+    }
+
+    #[test]
+    fn test_tmem_wait_before_publication() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let product = product::definition::<bf16>(&left, &right).unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        for wait in [false, true] {
+            let definition = KernelDefinition::trace(product.operation().clone(), |(references, _)| {
+                let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+                let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+                let result = with_tmem_accumulator(&left, &right, |accumulator| {
+                    if wait {
+                        accumulator.wait()?;
+                    }
+                    accumulator.accumulate(&left, &right.matrix_transpose()?)
+                })?;
+                references[2].write(result.value())
+            })
+            .unwrap();
+            let kernel = definition.verify().unwrap();
+            if wait {
+                let context = Context::new();
+                Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            } else {
+                let result = validate(&kernel, &target, &options, &schedule);
+                assert!(matches!(result, Err(Error::Instruction { location, source })
+                    if location.instruction().index() == 5 && matches!(*source, Error::Unsupported { operation: "transpose", .. })));
+            }
+        }
     }
 
     #[test]
@@ -1478,27 +1570,6 @@ mod tests {
             assert_eq!(staged.inputs(), original.inputs());
             assert_eq!(staged.outputs(), original.outputs());
         }
-    }
-
-    #[test]
-    fn test_scale_columns() {
-        assert_eq!(scale_columns(128, 1).unwrap(), 32);
-        assert_eq!(scale_columns(256, 17).unwrap(), 64);
-        assert_eq!(scale_columns(256, 128).unwrap(), 256);
-        assert!(matches!(scale_columns(31, 4), Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
-            if reason == "scale storage requires rows divisible by 32 in [32, 256] and blocks in [1, 128]"));
-    }
-
-    #[test]
-    fn test_scale_requirements() {
-        assert_eq!(
-            scale_requirements(&ArrayType::new_static(DataType::F8E8M0FNU, [32, 1])).unwrap(),
-            ArrayType::new_static(DataType::U8, [512])
-        );
-        assert_eq!(
-            scale_requirements(&ArrayType::new_static(DataType::F8E8M0FNU, [256, 5])).unwrap(),
-            ArrayType::new_static(DataType::U8, [2048])
-        );
     }
 
     #[test]
@@ -1648,25 +1719,56 @@ mod tests {
                 .unwrap()
                 .with_blocks_per_cluster((rows / 128) as u32)
                 .unwrap();
-            let target = if packed {
-                target.with_maximum_shared_memory_bytes(131_072).unwrap()
-            } else if rows == 256 {
-                assert!(matches!(
-                    Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()),
-                    Err(Error::SharedMemory { required: 49_472, maximum: 49_152 }),
-                ));
-                target.with_maximum_shared_memory_bytes(65_536).unwrap()
-            } else {
-                target
-            };
+            let target = if packed { target.with_maximum_shared_memory_bytes(131_072).unwrap() } else { target };
+
+            // Packing just the local left scales lets the two-block MXFP8 product fit the default 48 KiB budget.
+            if rows == 256 && !packed {
+                let plan = validate(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+                assert_eq!(plan.shared_memory_bytes, 48_960);
+            }
+
             let module = Compiler
                 .module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())
                 .unwrap();
             assert_eq!(module.verify(), Ok(true));
+
             let mut operations = Vec::new();
             let mut post_operations = Vec::new();
+            let mut scale_tiles = Vec::new();
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 let name = operation.name().as_str().unwrap().to_owned();
+
+                // Trace the first two shared byte reads to the 128-row tile selection for each set of scales.
+                // A collective left read starts at `(block_id % 2) * 128`. All other reads enumerate the tiles.
+                if name == "memref.load"
+                    && scale_tiles.len() < 2
+                    && operation.operand_value(0).unwrap().is::<BlockArgumentRef>()
+                    && operation.result_type(0).unwrap().to_string() == "i8"
+                {
+                    let index = producer(operation.operand_value(1).unwrap());
+                    let row_start = producer(index.operand_value(0).unwrap());
+                    let row = producer(row_start.operand_value(0).unwrap());
+                    let quarter = producer(row.operand_value(0).unwrap());
+                    let row_base = producer(quarter.operand_value(0).unwrap());
+                    assert_eq!(row_base.name().as_str(), Ok("arith.muli"));
+                    assert_eq!(
+                        producer(row_base.operand_value(1).unwrap()).attribute("value").unwrap().unwrap().to_string(),
+                        "128 : index",
+                    );
+                    let tile = producer(row_base.operand_value(0).unwrap());
+                    if tile.name().as_str() == Ok("arith.remui") {
+                        assert_eq!(
+                            tile.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(),
+                            0
+                        );
+                        assert_eq!(
+                            producer(tile.operand_value(1).unwrap()).attribute("value").unwrap().unwrap().to_string(),
+                            "2 : index",
+                        );
+                    }
+                    scale_tiles.push(tile.name().as_str().unwrap().to_owned());
+                }
+
                 if matches!(name.as_str(), "arith.mulf" | "arith.addf") {
                     post_operations.push(name.clone());
                 }
@@ -1685,11 +1787,13 @@ mod tests {
                 }
                 WalkResult::Advance
             });
+
             module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_eq!(scale_tiles, [if rows == 256 { "arith.remui" } else { "arith.divui" }, "arith.divui"]);
             assert_eq!(post_operations, if post_scale { vec!["arith.mulf", "arith.addf"] } else { vec![] });
             assert_eq!(
                 operations,
-                if packed && rows == 128 {
+                if packed {
                     vec![
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.cp",
@@ -1698,35 +1802,11 @@ mod tests {
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
                         "llvm.call_intrinsic",
-                        "llvm.call_intrinsic",
-                        "nvvm.tcgen05.commit",
-                    ]
-                } else if packed {
-                    vec![
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.commit",
-                        "llvm.call_intrinsic",
-                        "llvm.call_intrinsic",
-                        "nvvm.tcgen05.commit",
-                    ]
-                } else if rows == 128 {
-                    vec![
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.commit",
-                        "nvvm.tcgen05.cp",
-                        "nvvm.tcgen05.commit",
                         "llvm.call_intrinsic",
                         "nvvm.tcgen05.commit",
                     ]
                 } else {
                     vec![
-                        "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.cp",
                         "nvvm.tcgen05.commit",
                         "nvvm.tcgen05.cp",

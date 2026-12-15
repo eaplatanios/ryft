@@ -65,12 +65,11 @@ impl<P: Parameter, S> ScaleByAdamState<P, S> {
 /// the adaptive rescaling of Adam by [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980).
 ///
 /// For a gradient `g` at the step count `t` (i.e., the number of updates including the current one), it updates the
-/// moments as `m = β₁ · m + (1 - β₁) · g` and `v = β₂ · v + (1 - β₂) · g²`, corrects their initialization bias as
-/// `m̂ = m / (1 - β₁ᵗ)` and `v̂ = v / (1 - β₂ᵗ)`, and returns the update `m̂ / (√(v̂ + ε̄) + ε)`. With Nesterov
-/// momentum, which is the NAdam rescaling of Dozat (2016), the first moment estimate is
-/// `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)` instead. The update does not include the learning rate or its
-/// sign, which a following transformation applies (e.g.,
-/// [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate)).
+/// moments as `m = β₁ · m + (1 - β₁) · g` and `v = β₂ · v + (1 - β₂) · g²`, corrects their initialization bias as `m̂ =
+/// m / (1 - β₁ᵗ)` and `v̂ = v / (1 - β₂ᵗ)`, and returns the update `m̂ / (√(v̂ + ε̄) + ε)`. With Nesterov momentum,
+/// which is the NAdam rescaling of Dozat (2016), the first moment estimate is `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g
+/// / (1 - β₁ᵗ)` instead. The update does not include the learning rate or its sign, which a following transformation
+/// applies (e.g., [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate)).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdam {
     /// Decay rate `β₁` of the first moment estimates.
@@ -93,8 +92,8 @@ pub struct ScaleByAdam {
 }
 
 impl ScaleByAdam {
-    /// Creates a new [`ScaleByAdam`] with the default hyperparameters of Adam, which are `β₁ = 0.9`, `β₂ = 0.999`,
-    /// `ε = 1e-8`, and `ε̄ = 0`, without Nesterov momentum.
+    /// Creates a new [`ScaleByAdam`] with the default hyperparameters of Adam, which are `β₁ = 0.9`, `β₂ = 0.999`, `ε =
+    /// 1e-8`, and `ε̄ = 0`, without Nesterov momentum.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -335,14 +334,14 @@ impl<P: Parameter, S> ScaleByAmsgradState<P, S> {
     }
 }
 
-/// Transformation that implements the AMSGrad rescaling of
-/// [Reddi et al. (2018)](https://openreview.net/forum?id=ryQu7f-RZ). It modifies [`ScaleByAdam`] by keeping the running
-/// maximum of the second moment estimates.
+/// Transformation that implements the AMSGrad rescaling of [Reddi et al.
+/// (2018)](https://openreview.net/forum?id=ryQu7f-RZ). It modifies [`ScaleByAdam`] by keeping the running maximum of
+/// the second moment estimates.
 ///
-/// With the moments `m` and `v` of [`ScaleByAdam`] and the step count `t`, it computes `m̂ = m / (1 - β₁ᵗ)` and
-/// `v̂ = v / (1 - β₂ᵗ)` (where either bias correction can be disabled), updates the running maximum as
-/// `v̂ₘₐₓ = max(v̂ₘₐₓ, v̂)`, and returns the update `m̂ / (√(v̂ₘₐₓ + ε̄) + ε)`. The defaults are `β₁ = 0.9`,
-/// `β₂ = 0.999`, `ε = 1e-8`, and `ε̄ = 0`, with both bias corrections.
+/// With the moments `m` and `v` of [`ScaleByAdam`] and the step count `t`, it computes `m̂ = m / (1 - β₁ᵗ)` and `v̂ = v
+/// / (1 - β₂ᵗ)` (where either bias correction can be disabled), updates the running maximum as `v̂ₘₐₓ = max(v̂ₘₐₓ,
+/// v̂)`, and returns the update `m̂ / (√(v̂ₘₐₓ + ε̄) + ε)`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, and
+/// `ε̄ = 0`, with both bias corrections.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAmsgrad {
     /// Decay rate `β₁` of the first moment estimates.
@@ -416,8 +415,8 @@ impl ScaleByAmsgrad {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the maximum second moment
-    /// estimates inside the square root.
+    /// Returns this transformation with `epsilon_root` as the term that is added to the maximum second moment estimates
+    /// inside the square root.
     ///
     /// # Errors
     ///
@@ -737,11 +736,11 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
 /// rectifies the adaptive learning rate of [`ScaleByAdam`].
 ///
 /// With the moments `m` and `v` and the estimates `m̂` and `v̂` of [`ScaleByAdam`] (including its optional Nesterov
-/// momentum) at the step count `t`, it computes the length of the approximated simple moving average
-/// `ρ = ρ∞ - 2 · t · β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ > 4` and `ρ` reaches the threshold,
-/// the update is `r · m̂ / (√(v̂ + ε̄) + ε)` with `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`, and
-/// otherwise it is `m̂`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and a threshold of `5`,
-/// without Nesterov momentum. Its state is a [`ScaleByAdamState`].
+/// momentum) at the step count `t`, it computes the length of the approximated simple moving average `ρ = ρ∞ - 2 · t ·
+/// β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ > 4` and `ρ` reaches the threshold, the update is `r · m̂ /
+/// (√(v̂ + ε̄) + ε)` with `r = √((ρ - 4) · (ρ - 2) · ρ∞ / ((ρ∞ - 4) · (ρ∞ - 2) · ρ))`, and otherwise it is `m̂`. The
+/// defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and a threshold of `5`, without Nesterov momentum. Its
+/// state is a [`ScaleByAdamState`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRadam {
     /// Decay rate `β₁` of the first moment estimates.
@@ -881,8 +880,8 @@ impl ScaleByRadam {
         let tail = Div::div(&Mul::mul(&Mul::mul(&two, step)?, &power)?, correction)?;
         let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
 
-        // When β₂ is close to one, both terms in ρ are close to 2 / (1 - β₂). Expand their difference around
-        // a = -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below f32 precision.
+        // When β₂ is close to one, both terms in ρ are close to 2 / (1 - β₂). Expand their difference around a =
+        // -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below f32 precision.
         if self.beta2 >= (-0.25f64).exp() {
             let a = -self.beta2.ln();
             let squared = Mul::mul(step, step)?;
@@ -998,8 +997,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
 ///
 /// For a gradient `g`, it updates the second moments as `v = v - (1 - β₂) · sign(v - g²) · g²`, so that they change by
 /// at most `(1 - β₂) · g²` per step, and otherwise computes the update `m̂ / (√(v̂ + ε̄) + ε)` of [`ScaleByAdam`]. The
-/// second moments start at an initial accumulator value. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`,
-/// `ε̄ = 0`, and an initial accumulator value of `1e-6`. Its state is a [`ScaleByAdamState`].
+/// second moments start at an initial accumulator value. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`, `ε̄ =
+/// 0`, and an initial accumulator value of `1e-6`. Its state is a [`ScaleByAdamState`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByYogi {
     /// Decay rate `β₁` of the first moment estimates.
@@ -1187,8 +1186,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByYogi {
 
 parameterized_state! {
     /// State of [`ScaleByBelief`], which holds the number of updates applied so far, exponential moving averages of the
-    /// gradients, and exponential moving averages of the squared differences between the gradients and those
-    /// averages, with the structure `S` of the parameters.
+    /// gradients, and exponential moving averages of the squared differences between the gradients and those averages,
+    /// with the structure `S` of the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByBeliefState<P, S> with family ScaleByBeliefStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -1477,10 +1476,9 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
 /// Nesterov-corrected moment estimates.
 ///
 /// For a gradient `g`, the gradient difference `d = g - g₋₁` (which is zero at the first update), and the step count
-/// `t`, it updates `m = β₁ · m + (1 - β₁) · g`, `v = β₂ · v + (1 - β₂) · d`, and
-/// `n = β₃ · n + (1 - β₃) · (g + (1 - β₂) · d)²`, and returns the update `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)` with
-/// the bias corrected estimates `m̂`, `v̂`, and `n̂`. The defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`,
-/// `ε = 1e-8`, and `ε̄ = 0`.
+/// `t`, it updates `m = β₁ · m + (1 - β₁) · g`, `v = β₂ · v + (1 - β₂) · d`, and `n = β₃ · n + (1 - β₃) · (g + (1 - β₂)
+/// · d)²`, and returns the update `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)` with the bias corrected estimates `m̂`,
+/// `v̂`, and `n̂`. The defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8`, and `ε̄ = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdan {
     /// Decay rate `β₁` of the first moment estimates.
@@ -1626,6 +1624,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
         validate_structure("difference_moments", &paths, &state.difference_moments)?;
         validate_structure("second_moments", &paths, &state.second_moments)?;
         validate_structure("previous_gradients", &paths, &state.previous_gradients)?;
+
         let first_update = state.count.compare(&state.count.fill_like(0i32)?, ComparisonDirection::Equal)?;
         let count = increment_count(&state.count)?;
         let step = convert_to(&count, DataType::F32)?;
@@ -1710,8 +1709,8 @@ fn moment_corrections<P: OptimizerValue>(
 
 /// Returns the bias corrected first moment estimate of the Adam family for the first moment `first_moment` and the
 /// gradient `gradient`, given the rank-0 bias `correction` at the current step count `t`. With the correction
-/// `next_correction` at step `t + 1`, it uses Nesterov momentum and returns
-/// `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)`. Otherwise, it returns `m / (1 - β₁ᵗ)`.
+/// `next_correction` at step `t + 1`, it uses Nesterov momentum and returns `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 -
+/// β₁ᵗ)`. Otherwise, it returns `m / (1 - β₁ᵗ)`.
 fn first_moment_estimate<P: OptimizerValue>(
     first_moment: &P,
     gradient: &P,
@@ -1858,8 +1857,8 @@ mod tests {
                 if message == "`epsilon_root` must be finite and non-negative but got `-1`",
         ));
 
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m̂ = 2` and `v̂ = 4`, so it is
-        // `2 / √(4 + 5) = 2 / 3`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m̂ = 2` and `v̂ = 4`, so it is `2
+        // / √(4 + 5) = 2 / 3`.
         let adam = ScaleByAdam::new()
             .with_beta1(0.5)
             .unwrap()
@@ -1877,9 +1876,9 @@ mod tests {
         assert!(!ScaleByAdam::new().nesterov());
         assert!(ScaleByAdam::new().with_nesterov(true).nesterov());
 
-        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m = 1`, `v = 2`, and
-        // `m̂ = 0.5 · 1 / (1 - 0.5²) + 0.5 · 2 / (1 - 0.5)`, and `v̂ = 2 / 0.5 = 4`. The second update of the gradient
-        // `1` has `m = 1`, `v = 1.5`, `m̂ = 0.5 · 1 / (1 - 0.5³) + 0.5 · 1 / (1 - 0.5²)`, and `v̂ = 1.5 / 0.75`.
+        // With `β₁ = β₂ = 0.5` and `ε = 0`, the first update of the gradient `2` has `m = 1`, `v = 2`, and `m̂ = 0.5 ·
+        // 1 / (1 - 0.5²) + 0.5 · 2 / (1 - 0.5)`, and `v̂ = 2 / 0.5 = 4`. The second update of the gradient `1` has `m =
+        // 1`, `v = 1.5`, `m̂ = 0.5 · 1 / (1 - 0.5³) + 0.5 · 1 / (1 - 0.5²)`, and `v̂ = 1.5 / 0.75`.
         let adam = ScaleByAdam::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2027,6 +2026,7 @@ mod tests {
             [0.6995922, -0.059288487, 0.13705069, 0.404963, 0.4987779, 0.28486985, 0.2427534, 0.59381217, -0.20960678],
             [0.8061629, 0.23602392, -0.3823491, 0.44883022, -0.18121804, 0.27271813, -0.3741584, 0.6335372, 0.12355825],
         ];
+
         let optimizer = ScaleByAdam::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2055,6 +2055,7 @@ mod tests {
             [1.1103735, -0.25094885, -0.290072, 0.0394178, 0.44016427, 0.68523526, 0.6002906, 0.8168078, -0.24135017],
             [0.9174639, 0.44326973, -0.7262771, 0.45880127, -0.5833955, 0.24477282, -0.7586477, 0.6406103, 0.35776362],
         ];
+
         let optimizer = ScaleByAdam::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2155,6 +2156,7 @@ mod tests {
             ],
             [0.8061629, 0.1893829, -0.3288927, 0.26416224, -0.17779686, 0.23400132, -0.3741584, 0.4380608, 0.077096574],
         ];
+
         let optimizer = ScaleByAmsgrad::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2184,6 +2186,7 @@ mod tests {
             [0.8888558, -0.07536419, 0.1746234, 0.51796126, 0.6257005, 0.36567962, 0.30977136, 0.7625224, -0.26540864],
             [1.0911834, 0.31914994, -0.5197769, 0.6090913, -0.24586974, 0.36341187, -0.5095288, 0.8635908, 0.16851917],
         ];
+
         let optimizer = ScaleByAmsgrad::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2274,6 +2277,7 @@ mod tests {
                 0.089934096,
             ],
         ];
+
         let optimizer =
             ScaleByAdamax::new().with_beta1(0.8).unwrap().with_beta2(0.95).unwrap().with_epsilon(1e-3).unwrap();
         assert_parity(&parity_updates(&optimizer), &SCALE_BY_ADAMAX);
@@ -2311,8 +2315,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_radam_update() {
-        // With β₂ = 0.75 the length first exceeds four at step six (ρ ≈ 4.40184). A lower threshold must not
-        // enable rectification before the variance exists. For unit gradients both corrected moments are one.
+        // With β₂ = 0.75 the length first exceeds four at step six (ρ ≈ 4.40184). A lower threshold must not enable
+        // rectification before the variance exists. For unit gradients both corrected moments are one.
         let radam = ScaleByRadam::new().with_beta2(0.75).unwrap().with_threshold(1.5).unwrap();
         let updates = vector_updates(&radam, &[0.0], &[&[1.0][..]; 6]);
         assert_parity(&updates, &[[1.0], [1.0], [1.0], [1.0], [1.0], [0.31987897]]);
@@ -2437,6 +2441,7 @@ mod tests {
                 0.034139074,
             ],
         ];
+
         let optimizer = ScaleByRadam::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2542,6 +2547,7 @@ mod tests {
                 0.07936459,
             ],
         ];
+
         let optimizer = ScaleByRadam::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2586,9 +2592,9 @@ mod tests {
 
     #[test]
     fn test_scale_by_yogi_update() {
-        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and
-        // `v = 1 - 0.5 · sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives
-        // `m = 1` and `v = 3 - 0.5 · sign(3 - 1) · 1 = 2.5`, so the second update is `(1 / 0.75) / √(2.5 / 0.75)`.
+        // With `β₁ = β₂ = 0.5`, `ε = 0`, and `v = 1` initially, the gradient `2` gives `m = 1` and `v = 1 - 0.5 ·
+        // sign(1 - 4) · 4 = 3`, so the first update is `(1 / 0.5) / √(3 / 0.5)`. The gradient `1` gives `m = 1` and `v
+        // = 3 - 0.5 · sign(3 - 1) · 1 = 2.5`, so the second update is `(1 / 0.75) / √(2.5 / 0.75)`.
         let yogi = ScaleByYogi::new()
             .with_beta1(0.5)
             .unwrap()
@@ -2644,6 +2650,7 @@ mod tests {
                 0.10196876,
             ],
         ];
+
         let optimizer = ScaleByYogi::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2724,6 +2731,7 @@ mod tests {
             [0.843601, -0.06465335, 0.15327366, 0.47624275, 0.5724257, 0.3222524, 0.271371, 0.7203175, -0.23751134],
             [1.052211, 0.25924006, -0.43995258, 0.5348233, -0.20093, 0.3085031, -0.42918217, 0.79564875, 0.13894428],
         ];
+
         let optimizer = ScaleByBelief::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2752,6 +2760,7 @@ mod tests {
             [1.3389401, -0.27365658, -0.3244084, 0.046355944, 0.5051574, 0.77515644, 0.67105734, 0.99082, -0.27348065],
             [1.1974821, 0.4868713, -0.8356957, 0.54670477, -0.6468542, 0.2768909, -0.87021446, 0.80453175, 0.40231392],
         ];
+
         let optimizer = ScaleByBelief::new()
             .with_beta1(0.8)
             .unwrap()
@@ -2812,8 +2821,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_adan_update() {
-        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` has no difference, so `m = 1`, `v = 0`, and
-        // `n = 0.5 · 2² = 2`, and the first update is `(1 / 0.5) / √(2 / 0.5) = 1`. The gradient `1` then has the
+        // With `β₁ = β₂ = β₃ = 0.5` and `ε = 0`, the first gradient `2` has no difference, so `m = 1`, `v = 0`, and `n
+        // = 0.5 · 2² = 2`, and the first update is `(1 / 0.5) / √(2 / 0.5) = 1`. The gradient `1` then has the
         // difference `-1`, so `m = 1`, `v = -0.5`, and `n = 0.5 · (1 - 0.5)² + 0.5 · 2 = 1.125`, and the second update
         // is `(1 / 0.75 + 0.5 · (-0.5 / 0.75)) / √(1.125 / 0.75)`.
         let adan = ScaleByAdan::new()
@@ -2870,6 +2879,7 @@ mod tests {
                 0.13354705,
             ],
         ];
+
         let optimizer = ScaleByAdan::new()
             .with_beta1(0.9)
             .unwrap()

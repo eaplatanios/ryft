@@ -87,8 +87,8 @@ impl LeafHandler for ArrayLeafHandler {
 }
 
 /// [`CheckpointableHandler`] for parameter structures. It converts leaves with a borrowed [`LeafHandler`], stores
-/// arrays with an [`ArrayFormat`], and applies the borrowed [`ParameterizedOptions`] when loading. See the [module
-/// documentation](self) for the stored layout and loading rules.
+/// arrays with an [`ArrayFormat`], and applies the borrowed [`ParameterizedOptions`] when loading. See the
+/// [module documentation](self) for the stored layout and loading rules.
 #[derive(Clone)]
 pub struct ParameterizedHandler<'o, L: LeafHandler> {
     /// Conversion between leaves and host arrays.
@@ -158,6 +158,7 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
         let mut leaves = Vec::with_capacity(count);
         let mut specifications = Vec::with_capacity(count);
         let mut leaf_metadata = Vec::with_capacity(count);
+
         for (path, leaf) in parameters {
             let name = path.to_string();
             let r#type = self.leaf_handler.r#type(&path, leaf)?;
@@ -165,6 +166,7 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
                 name: name.clone(),
                 message: format!("type `{type}` does not have a static shape"),
             })?;
+
             let tag = data_type_tag(r#type.data_type()).map_or_else(|| r#type.data_type().to_string(), str::to_string);
             leaves.push(leaf);
             leaf_metadata.push(LeafMetadata::new(path, tag, shape));
@@ -203,6 +205,7 @@ where
         let count = parameters.size_hint().0;
         let mut leaves = Vec::with_capacity(count);
         let mut requested = HashSet::with_capacity(count);
+
         for (path, r#type) in parameters {
             let name = self.options.array_name(&path);
             let Some(descriptor) = checkpoint.array(&name) else {
@@ -211,6 +214,7 @@ where
                     name,
                 });
             };
+
             let (stored, target) = (descriptor.data_type(), r#type.data_type());
             let convertible = self.options.convert_data_types()
                 && !stored.is_token()
@@ -230,6 +234,7 @@ where
             if r#type.layout().is_some() {
                 ArrayAddressing::new(r#type.clone())?;
             }
+
             if !requested.insert(descriptor.name()) && !self.options.has_name_mapping() {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
             }
@@ -598,6 +603,7 @@ mod tests {
             handler.load(&directory, ArrayType::new_static(DataType::BF16, [2])),
             Ok(Array::vector(vec![bf16::from_f32(1.5), bf16::from_f32(-2.0)]).unwrap()),
         );
+
         assert_eq!(
             handler.load(&directory, ArrayType::new_static(DataType::BF16, [1, 2])),
             Err(CheckpointError::InvalidArray {
@@ -642,6 +648,7 @@ mod tests {
         let options = ParameterizedOptions::new();
         let handler = ParameterizedHandler::new(&ValuesLeafHandler, &TestFormat, &options);
         let state = (Values(vec![1.0, 2.0]), vec![Values(vec![3.0])]);
+
         assert_eq!(handler.save(&directory, &state, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(
             handler.load(

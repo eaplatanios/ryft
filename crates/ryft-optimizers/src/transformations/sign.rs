@@ -19,8 +19,8 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 /// Stateless transformation that replaces each element of the updates with its sign. For real inputs, it returns `-1`,
-/// `0`, or `1` and preserves NaNs. This is the rescaling used in sign SGD by
-/// [Bernstein et al. (2018)](https://arxiv.org/abs/1802.04434).
+/// `0`, or `1` and preserves NaNs. This is the rescaling used in sign SGD by [Bernstein et al.
+/// (2018)](https://arxiv.org/abs/1802.04434).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleBySign;
 
@@ -101,11 +101,11 @@ impl<P: Parameter, S> ScaleByLionState<P, S> {
     }
 }
 
-/// Transformation that computes the update direction for the Lion optimizer of
-/// [Chen et al. (2023)](https://arxiv.org/abs/2302.06675). Given the gradient `g` and momentum `m`, it applies the
-/// function selected by [`LionMode`] to the interpolation `(1 - β₁) · g + β₁ · m`, then updates the momentum as
-/// `m = (1 - β₂) · g + β₂ · m`. The defaults are `β₁ = 0.9` and `β₂ = 0.99` with [`LionMode::Hard`], which returns the
-/// sign of the interpolation.
+/// Transformation that computes the update direction for the Lion optimizer of [Chen et al.
+/// (2023)](https://arxiv.org/abs/2302.06675). Given the gradient `g` and momentum `m`, it applies the function selected
+/// by [`LionMode`] to the interpolation `(1 - β₁) · g + β₁ · m`, then updates the momentum as `m = (1 - β₂) · g + β₂ ·
+/// m`. The defaults are `β₁ = 0.9` and `β₂ = 0.99` with [`LionMode::Hard`], which returns the sign of the
+/// interpolation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLion {
     /// Interpolation rate `β₁` between the gradient and its momentum.
@@ -353,8 +353,8 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Returns this transformation with all step sizes, including the initial one, clipped to
-    /// `[minimum_step_size, maximum_step_size]`.
+    /// Returns this transformation with all step sizes, including the initial one, clipped to `[minimum_step_size,
+    /// maximum_step_size]`.
     ///
     /// # Errors
     ///
@@ -545,8 +545,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lion_update() {
-        // With `β₁ = β₂ = 0.5`, the gradient `[2, -0.5]` gives the interpolation `[1, -0.25]` and the momentum
-        // `[1, -0.25]`. The gradient `[-0.5, 0.25]` then gives the interpolation `[0.25, 0]`.
+        // With `β₁ = β₂ = 0.5`, the gradient `[2, -0.5]` gives the interpolation `[1, -0.25]` and the momentum `[1,
+        // -0.25]`. The gradient `[-0.5, 0.25]` then gives the interpolation `[0.25, 0]`.
         let lion = ScaleByLion::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
         assert_eq!(vector_updates(&lion, &[0.0, 0.0], &gradients), vec![vec![1.0, -1.0], vec![1.0, 0.0]]);
@@ -690,8 +690,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_rprop_update() {
-        // The first two gradients grow the step to the upper bound, visible on the third update. A reversal
-        // cancels both steps and shrinks the next step to the lower bound.
+        // The first two gradients grow the step to the upper bound, visible on the third update. A reversal cancels
+        // both steps and shrinks the next step to the lower bound.
         let rprop = ScaleByRprop::new(0.5)
             .unwrap()
             .with_eta_minus(0.125)

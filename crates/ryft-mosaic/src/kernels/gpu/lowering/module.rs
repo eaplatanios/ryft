@@ -4,7 +4,7 @@ use ryft_core::{ArrayAddressing, ArrayType, DataType};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};
 use ryft_mlir::dialects::llvm::Linkage;
 use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
-use ryft_mlir::dialects::{arith, builtin, func, gpu, llvm};
+use ryft_mlir::dialects::{arith, builtin, func, gpu, llvm, nvvm};
 use ryft_mlir::{
     Attribute, Block, Context, DetachedBlock, DialectHandle, Module, Operation, Size, SymbolVisibility, Type, TypeRef,
     UnknownLocationRef, Value, WalkOrder, WalkResult,
@@ -19,6 +19,7 @@ use crate::kernels::gpu::{Error, Target};
 
 /// Attribute identifying a native buffer argument in the pinned Mosaic lowering.
 const KERNEL_ARGUMENT_INDEX_ATTRIBUTE: &str = "mosaic_gpu.from_kernel_arg_idx";
+
 /// Attribute identifying the original host memref cast before native lowering.
 const ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE: &str = "mosaic_gpu.original_kernel_arg";
 
@@ -86,17 +87,18 @@ fn kernel_argument<'c, 't>(
 /// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
 ///
 /// `body` receives the launch block, global argument memrefs, shared attribution memrefs, and TMA descriptor pointers
-/// in declaration order. Each `tma_sources` entry indexes `arguments`; host initialization captures its checked whole
-/// window descriptor by value through the pinned native Mosaic ABI.
-/// The first twelve block arguments are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and
-/// `block_dim.{x,y,z}`, respectively. Clustered launches append cluster IDs and the grid dimensions in clusters
-/// before shared attributions. In particular, arguments 15–17 lower to PTX `%nclusterid`, not the number of CTAs
-/// per cluster. Physical grid dimensions count CTAs and must be divisible by the target's cluster dimensions.
-/// This function terminates the body.
+/// in declaration order. Each `tma_sources` entry indexes `arguments`. The host captures its checked whole window
+/// descriptor by value through the pinned native Mosaic ABI. This function terminates the launch block.
+///
+/// Block arguments 0–11 are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and `block_dim.{x,y,z}`.
+/// Clustered launches append cluster IDs and grid dimensions in clusters before shared attributions. Arguments 15–17
+/// lower to PTX `%nclusterid`, which counts clusters along each axis. Physical grid dimensions count CTAs and must be
+/// divisible by the target's cluster dimensions.
+///
 /// Each global argument pairs its native pointer-array slot with its static dense row-major type. Untiled explicit
-/// row-major layouts are accepted. Global and shared memrefs are flattened to one dimension, including scalar arrays
-/// as a one-element memref. `shared_alignments` supplies one validated alignment per attribution, or an empty slice
-/// for the 16-byte baseline. Alignment is transferred to the actual outlined shared-memory globals.
+/// row-major layouts are accepted. Global and shared memrefs are flat, with one element for scalar arrays.
+/// `shared_alignments` supplies one validated alignment per attribution, or an empty slice for the 16-byte baseline.
+/// [`serialize`] transfers these alignments to the outlined kernel's shared-memory globals.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build<'c, 't, B>(
     context: &'c Context<'t>,
@@ -153,8 +155,7 @@ where
     module_operation
         .set_attribute("mosaic_gpu.arch_minor", context.integer_attribute(i32_type, compute_capability.1 as i64));
 
-    // Runtime declarations shared by every Mosaic GPU kernel: the TMA descriptor initializer and the constant-memory
-    // scratch global whose size the runtime fills in.
+    // Every kernel declares the TMA descriptor initializer and a constant-memory scratch global sized by the runtime.
     let init_tma_desc_arguments =
         [pointer_type, pointer_type, i64_type, i64_type, pointer_type, pointer_type, i64_type, pointer_type];
     module.body()?.append_operation(func::func(
@@ -189,7 +190,7 @@ where
         location,
     )?)?;
 
-    // Host entry point: the first argument is the XLA stream token and the second is the kernel-argument pointer array.
+    // The host entry point takes the XLA stream token followed by the kernel argument pointer array.
     let mut function_block = context.block(&[(pointer_type, location), (pointer_type, location)]);
     let token_pointer = function_block.argument(0)?.as_ref();
     let buffers = function_block.argument(1)?.as_ref();
@@ -364,9 +365,8 @@ fn tma_descriptors<'c, 't>(
     Ok(descriptors)
 }
 
-/// Converts an admitted scalar data type to its native storage element type. Integer signedness remains an operation
-/// property; all integer memrefs use signless MLIR integers. Boolean storage uses `i1`, whose memref allocation uses
-/// one byte per element rather than packed bits.
+/// Converts an admitted scalar data type to its native storage element type. Integer signedness is an operation
+/// property, so all integer memrefs use signless MLIR integers. Boolean storage uses `i1` with one byte per element.
 pub(super) fn element_type<'c, 't>(context: &'c Context<'t>, data_type: DataType) -> Result<TypeRef<'c, 't>, Error> {
     Ok(match data_type {
         DataType::Boolean => context.signless_integer_type(1).as_ref(),
@@ -405,21 +405,25 @@ pub(super) fn memref_type<'c, 't>(
         .as_ref())
 }
 
-/// Serializes verified typed IR with the exact pinned Mosaic source version. Serialization mutates the module into
-/// stable dialect operations; callers retain binary bytes, not a second mutable source representation.
+/// Serializes verified IR with the pinned Mosaic source version. This replaces the module's operations with their
+/// stable serialized forms in place. Callers retain the resulting bytecode.
 pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
     if !module.verify()? {
         return Err(ryft_mlir::Error::internal("mosaic GPU source module failed verification").into());
     }
     let context = module.context();
-    // The native pipeline repeats outlining, which is a no-op once launches have been replaced. Explicit function
-    // attribution alignment survives GPU-to-NVVM conversion as alignment on the actual shared-memory globals.
-    // GPU outlining does not forward attribution dictionaries. This builder owns exactly one launch; carry its
-    // canonical alignment attributes across that pass rather than assuming every shared allocation has one alignment.
+
+    // GPU outlining drops the launch's attribution dictionaries. Preserve each alignment so GPU-to-NVVM conversion
+    // applies it to the corresponding shared-memory global. The runtime skips launches that are already outlined.
     let mut launch_alignments = Vec::new();
+    let mut has_wgmma = false;
     module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
-        if operation.name().as_str() == Ok("gpu.launch") {
-            launch_alignments.push(operation.attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE));
+        match operation.name().as_str() {
+            Ok("gpu.launch") => {
+                launch_alignments.push(operation.attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE));
+            }
+            Ok(nvvm::WGMMA_MMA_ASYNC_OPERATION) => has_wgmma = true,
+            _ => {}
         }
         WalkResult::Advance
     });
@@ -427,6 +431,7 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
     if launch_alignments.len() > 1 {
         return Err(ryft_mlir::Error::internal("Mosaic GPU source must contain at most one launch").into());
     }
+
     let mut outlining = context.pass_manager()?;
     outlining.add_pass(gpu::create_gpu_kernel_outlining_pass()?);
     if !outlining.run(&module.as_operation()?).is_success() {
@@ -444,15 +449,18 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
             function.set_attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE, *alignments);
         }
     }
-    // The pinned runtime loads NVGPU only after parsing bytecode, so its token types would remain opaque during
-    // deserialization. Lower them to the native NVVM copy/group/wait instructions before versioned transport.
-    let mut asynchronous = context.pass_manager()?;
-    asynchronous.add_pass(builtin::create_conversion_nvgpu_to_nvvm_pass()?);
-    if !asynchronous.run(&module.as_operation()?).is_success() {
-        return Err(
-            ryft_mlir::Error::internal("failed to lower Mosaic GPU asynchronous tokens before serialization").into()
-        );
+
+    // The runtime loads NVGPU and NVVM after parsing bytecode. Lower NVGPU tokens to NVVM instructions and let LLVM
+    // encode WGMMA as inline PTX before its shape, layout and scale attributes become opaque.
+    let mut lowering = context.pass_manager()?;
+    lowering.add_pass(builtin::create_conversion_nvgpu_to_nvvm_pass()?);
+    if has_wgmma {
+        lowering.add_pass(builtin::create_conversion_nvvm_to_llvm_pass()?);
     }
+    if !lowering.run(&module.as_operation()?).is_success() {
+        return Err(ryft_mlir::Error::internal("failed to lower Mosaic GPU operations before serialization").into());
+    }
+
     context.allow_unregistered_dialects();
     let manager = mosaic_gpu_serde_pass_manager(context, true, None)?;
     if !manager.run(&module.as_operation()?).is_success() {
@@ -484,13 +492,17 @@ pub(super) mod tests {
 
     use super::*;
 
-    /// Match the runtime's dialect loading order. NVVM attributes must survive parsing as opaque attributes
-    /// until the Mosaic deserialization pass reconstructs their typed properties.
+    /// Checks that a fresh context can deserialize the module with the runtime's dialect loading order.
     pub(in crate::kernels::gpu::lowering) fn assert_deserializes(bytes: &[u8]) {
         let restored_context = Context::new();
         restored_context.allow_unregistered_dialects();
         for dialect in [
             DialectHandle::arith().unwrap(),
+            DialectHandle::cf().unwrap(),
+            DialectHandle::math().unwrap(),
+            DialectHandle::scf().unwrap(),
+            DialectHandle::vector().unwrap(),
+            DialectHandle::mosaic_gpu().unwrap(),
             DialectHandle::func().unwrap(),
             DialectHandle::gpu().unwrap(),
             DialectHandle::llvm().unwrap(),
@@ -498,8 +510,11 @@ pub(super) mod tests {
         ] {
             restored_context.load_dialect(dialect).unwrap();
         }
+
         let restored = restored_context.parse_module_from_bytes(bytes).unwrap();
         restored_context.load_dialect(DialectHandle::nvgpu().unwrap()).unwrap();
+        restored_context.load_dialect(DialectHandle::nvvm().unwrap()).unwrap();
+
         let manager = mosaic_gpu_serde_pass_manager(&restored_context, false, None).unwrap();
         assert!(manager.run(&restored.as_operation().unwrap()).is_success());
         assert!(restored.verify().unwrap());

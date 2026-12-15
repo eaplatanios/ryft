@@ -5,9 +5,13 @@
 
 //! Mosaic compilers over backend-independent Ryft kernel definitions.
 //!
-//! The GPU compiler emits verified MLIR for Mosaic GPU. Execution, buffers, native compilation caches, and executable
-//! persistence belong to the execution integration. The optional `xla` feature adds the XLA integration in the `xla`
-//! module. Without it, this crate does not depend on XLA execution or PJRT.
+//! Use the GPU [compiler](kernels::gpu::Compiler) to lower a [verified kernel](ryft_kernels::VerifiedKernel)
+//! for a specific [target](kernels::gpu::Target). The execution integration owns device buffers, native compilation
+//! caches and executable persistence. The default build has no dependency on XLA execution or PJRT.
+#![cfg_attr(
+    feature = "xla",
+    doc = "The `xla` feature provides the [custom call adapter](xla::MosaicGpuCustomCallAdapter)."
+)]
 
 // TODO(eaplatanios): Review this module.
 

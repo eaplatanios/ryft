@@ -105,15 +105,15 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
 /// the `t − 1` updates applied before the current one. The distance estimate `dₜ` starts at `d₀` and never decreases,
-/// `γₜ` is the step size with the bias correction of Adam, the moments `mₜ` and `vₜ` of the scaled gradients
-/// `dₜ₋₁ · gₜ` start at zero and decay with the rates `β₁` and `β₂`, the sums `sₜ` and `ρₜ` start at zero and decay
-/// with the rate `β₃`, `θ₀` are the initial parameters, `⟨·, ·⟩` is the inner product over all leaves, `‖sₜ‖₁` is the
-/// sum of the absolute values of `sₜ` over all leaves, `κ` is the coefficient of the estimate, `ε` is scaled by the new
-/// estimate `dₜ`, and `λ` is the rate of the decoupled weight decay. The other operations are element-wise. The
-/// defaults are `ηₜ = 1` for the learning rate `1.0`, `β₁ = 0.9`, `β₂ = 0.999`, `β₃ = √β₂`, `ε = 1e-8`, `d₀ = 1e-6`,
-/// `κ = 1`, and `λ = 0`, without the safeguarded warmup. [`Self::with_safeguard_warmup`] replaces `γₜ` with `dₜ₋₁` in
-/// the update of `sₜ`, which avoids overestimates of `dₜ` during a warmup of the learning rate, and
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects.
+/// `γₜ` is the step size with the bias correction of Adam, the moments `mₜ` and `vₜ` of the scaled gradients `dₜ₋₁ ·
+/// gₜ` start at zero and decay with the rates `β₁` and `β₂`, the sums `sₜ` and `ρₜ` start at zero and decay with the
+/// rate `β₃`, `θ₀` are the initial parameters, `⟨·, ·⟩` is the inner product over all leaves, `‖sₜ‖₁` is the sum of the
+/// absolute values of `sₜ` over all leaves, `κ` is the coefficient of the estimate, `ε` is scaled by the new estimate
+/// `dₜ`, and `λ` is the rate of the decoupled weight decay. The other operations are element-wise. The defaults are `ηₜ
+/// = 1` for the learning rate `1.0`, `β₁ = 0.9`, `β₂ = 0.999`, `β₃ = √β₂`, `ε = 1e-8`, `d₀ = 1e-6`, `κ = 1`, and `λ =
+/// 0`, without the safeguarded warmup. [`Self::with_safeguard_warmup`] replaces `γₜ` with `dₜ₋₁` in the update of `sₜ`,
+/// which avoids overestimates of `dₜ` during a warmup of the learning rate, and [`Self::with_weight_decay_mask`]
+/// restricts the weight decay to the leaves that the mask selects.
 ///
 /// It is a single transformation rather than a chain, because the estimate couples all leaves, and it applies its
 /// weight decay with [`AddDecayedWeights`].
@@ -429,6 +429,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                 &Mul::mul(&scaled.fill_like(self.beta2)?, &convert_to(&second_moment, leaf_type)?)?,
                 &Mul::mul(&Mul::mul(&scaled.fill_like(1.0 - self.beta2)?, &scaled)?, &scaled)?,
             )?;
+
             let sum = Add::add(
                 &Mul::mul(&scaled.fill_like(beta3)?, &convert_to(&sum, leaf_type)?)?,
                 &Div::div(
@@ -436,6 +437,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                     &convert_to(&initial_estimate, leaf_type)?,
                 )?,
             )?;
+
             let leaf_denominator = convert_to(&sum.abs()?.reduce(&all_axes(&sum), ReductionKind::Sum)?, data_type)?;
             denominator = Some(match denominator {
                 None => leaf_denominator,
@@ -456,8 +458,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             &Mul::mul(&Mul::mul(&Div::div(&estimate, &initial_estimate)?, &step_size)?, &accumulated_numerator)?,
         )?;
 
-        // A zero accumulated gradient carries no information about the distance. Guard the division itself because
-        // both branches of the selection are evaluated, including when differentiating through the update.
+        // A zero accumulated gradient carries no information about the distance. Guard the division itself because both
+        // branches of the selection are evaluated, including when differentiating through the update.
         let denominator = denominator.unwrap();
         let zero = denominator.equal(&denominator.fill_like(0f64)?)?;
         let estimated = Div::div(
@@ -526,6 +528,7 @@ mod tests {
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
         let (mut updates, mut estimates) = (Vec::new(), Vec::new());
+
         for _ in 0..4 {
             let (_, gradients) = parity_quadratic(&parameters).unwrap();
             let (step_updates, next_state) =
@@ -569,6 +572,7 @@ mod tests {
             .unwrap()
             .with_weight_decay_mask(|_| false)
             .with_safeguard_warmup(true);
+
         assert_eq!((optimizer.beta1(), optimizer.beta2(), optimizer.beta3()), (0.8, 0.99, 0.5));
         assert_eq!(optimizer.epsilon(), 1e-6);
         assert_eq!(optimizer.initial_learning_rate_estimate(), 1e-3);
@@ -576,6 +580,7 @@ mod tests {
         assert_eq!(optimizer.weight_decay().rate(), 0.1);
         assert!(!optimizer.weight_decay().decays(&ParameterPath::root()));
         assert!(optimizer.safeguard_warmup());
+
         assert!(matches!(
             Prodigy::new(1.0).with_beta1(1.0),
             Err(OptimizerError::InvalidConfiguration { message })
@@ -623,10 +628,10 @@ mod tests {
         assert_eq!(state.learning_rate_estimate(), &Array::scalar(1e-6f32).unwrap());
         assert!((element(&state.gradient_sum()[0]) - 3.16228e-7).abs() < 1e-11);
 
-        // At `θ = -10`, the second step has `b = √0.001999 / 0.19` and `dη = 2.35317e-7`, the numerator
-        // `r = dη · 1 · 10 = 2.35317e-6` and the sum `Σ|s| = 0.9995 · 3.16228e-7 + 2.35317e-7 = 5.51387e-7`, so the
-        // estimate grows to `d = 4.26774`. With `m = 1.9e-7` and `v = 1.999e-15`, the update is
-        // `-dη · m / (√v + 4.26774e-8) = -5.1163e-7`.
+        // At `θ = -10`, the second step has `b = √0.001999 / 0.19` and `dη = 2.35317e-7`, the numerator `r = dη · 1 ·
+        // 10 = 2.35317e-6` and the sum `Σ|s| = 0.9995 · 3.16228e-7 + 2.35317e-7 = 5.51387e-7`, so the estimate grows to
+        // `d = 4.26774`. With `m = 1.9e-7` and `v = 1.999e-15`, the update is `-dη · m / (√v + 4.26774e-8) =
+        // -5.1163e-7`.
         let parameters = vec![Array::scalar(-10.0f32).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert!((element(state.learning_rate_estimate()) - 4.26774).abs() < 1e-3);
@@ -686,6 +691,7 @@ mod tests {
             [0.09195509, 0.09911754, -0.097646296, -0.0, 0.098702975, 0.09622519, 0.09946704, -0.09195511, 0.062929966],
         ];
         const DEFAULT_ESTIMATES: [f32; 4] = [0.1, 0.1, 0.1, 0.11452645];
+
         let (updates, estimates) =
             prodigy_parity_updates(&Prodigy::new(1.0).with_initial_learning_rate_estimate(0.1).unwrap());
         assert_parity(&updates, &DEFAULT);
@@ -740,6 +746,7 @@ mod tests {
             ],
         ];
         const VARIANT_ESTIMATES: [f32; 4] = [0.1, 0.1, 0.1, 0.1];
+
         let optimizer = Prodigy::new(0.5)
             .with_beta1(0.8)
             .unwrap()

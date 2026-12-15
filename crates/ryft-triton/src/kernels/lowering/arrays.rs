@@ -47,8 +47,8 @@ impl<'c, 't> Lowering<'c, 't> {
         self.splat(block, scalar, data_type, shape)
     }
 
-    /// Emits the coordinates of a tile of type `output` along `axis`. Coordinates in the physical padding exceed
-    /// the logical extent, which is harmless because padding never reaches global memory.
+    /// Emits the coordinates of a tile of type `output` along `axis`. Coordinates in the physical padding exceed the
+    /// logical extent, which is harmless because padding never reaches global memory.
     fn iota(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -88,6 +88,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if output_axes.windows(2).any(|axes| axes[0] >= axes[1]) {
             return Err(unsupported(operation.name(), "broadcast axes must preserve source order"));
         }
+
         let source = shape(input_type)?;
         let mut expanded = vec![1; output_shape.len()];
         for (axis, output_axis) in output_axes.iter().enumerate() {
@@ -100,9 +101,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, tt::broadcast(reshaped, self.r#type(output.data_type(), &output_shape)?, self.location)?)
     }
 
-    /// Triton replaces a single F32 maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family
-    /// or architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction
-    /// with this explicit combiner for both F32 and widened F16 inputs.
+    /// Triton replaces a single F32 maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family or
+    /// architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction with this
+    /// explicit combiner for both F32 and widened F16 inputs.
     fn maximum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -132,9 +133,9 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, arith::select(equal, tied, selected, location)?)
     }
 
-    /// Reduces pairs of values and logical indices. A NaN wins against every number, and equal candidates
-    /// (including two NaNs or signed zeros) keep the lower index. Padded lanes take negative infinity with an
-    /// index larger than any valid index, so even a row of negative infinities selects its first element.
+    /// Reduces pairs of values and logical indices. A NaN wins against every number, and equal candidates (including
+    /// two NaNs or signed zeros) keep the lower index. Padded lanes take negative infinity with an index larger than
+    /// any valid index, so even a row of negative infinities selects its first element.
     fn argmax(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -173,6 +174,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let left_index = combine.argument(1)?.as_ref();
         let right = combine.argument(2)?.as_ref();
         let right_index = combine.argument(3)?.as_ref();
+
         let left_nan = append(&mut combine, arith::cmpf(left, left, FloatPredicate::NotEqual, location)?)?;
         let right_nan = append(&mut combine, arith::cmpf(right, right, FloatPredicate::NotEqual, location)?)?;
         let greater = append(&mut combine, arith::cmpf(left, right, FloatPredicate::GreaterThan, location)?)?;
@@ -211,8 +213,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Native<'c, 't>, Error> {
         let output_shape = shape(output)?;
 
-        // Keep F64 local to explicit widening, sum and narrowing. In particular, a new floating type must never
-        // reach the integer comparison or Boolean constant fallbacks below.
+        // Keep F64 local to explicit widening, sum and narrowing. In particular, a new floating type must never reach
+        // the integer comparison or Boolean constant fallbacks below.
         if (output.data_type() == DataType::F64 || types.iter().any(|input| input.data_type() == DataType::F64))
             && !matches!(operation, ArrayOperation::ConvertElementType(_) | ArrayOperation::Reduce(_))
         {
@@ -234,8 +236,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ArrayOperation::Select(_)
         ) {
             // Canonical inference broadcasts elementwise operands and promotes their element types, but the native
-            // operations require operands of one type and shape. Splat scalars and expand singleton dimensions
-            // before arithmetic. The predicate of a select is Boolean by construction.
+            // operations require operands of one type and shape. Splat scalars and expand singleton dimensions before
+            // arithmetic. The predicate of a select is Boolean by construction.
             for (value, r#type) in values.iter_mut().zip(types) {
                 if r#type.rank() == 0 && !output_shape.is_empty() {
                     *value = self.splat(block, *value, r#type.data_type(), &output_shape)?;
@@ -267,6 +269,7 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Iota(iota) => self.iota(block, operation, iota.dimension(), output)?,
             ArrayOperation::IotaLike(iota) => self.iota(block, operation, iota.dimension(), output)?,
             ArrayOperation::ArgMax(reduction) => self.argmax(block, inputs[0], &types[0], reduction.axis(), output)?,
+
             ArrayOperation::Add(_) if output.data_type() == DataType::F32 => {
                 append(block, arith::addf(values[0], values[1], location)?)?
             }
@@ -305,6 +308,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 append(block, math::exp(inputs[0], location)?)?
             }
+
             ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
                 match (types[0].data_type(), output.data_type()) {
                     (DataType::F16 | DataType::BF16, DataType::F32) | (DataType::F32, DataType::F64) => {
@@ -339,15 +343,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Select(_) => append(block, arith::select(values[0], values[1], values[2], location)?)?,
+
             ArrayOperation::Reshape(_) => {
                 let input_shape = shape(&types[0])?;
 
-                // A singleton has no physical padding. Inserting or removing one leaves every padded and valid
-                // lane at the same linear position, even when another axis has a non-power-of-two extent.
+                // A singleton has no physical padding. Inserting or removing one leaves every padded and valid lane at
+                // the same linear position, even when another axis has a non-power-of-two extent.
                 let unpadded = input_shape.iter().chain(&output_shape).all(|extent| extent.is_power_of_two());
                 if !unpadded && input_shape.iter().filter(|&&n| n != 1).ne(output_shape.iter().filter(|&&n| n != 1)) {
                     return Err(unsupported(operation.name(), "reshape would change the positions of padded lanes"));
                 }
+
                 if types[0].rank() == 0 {
                     self.splat(block, inputs[0], output.data_type(), &output_shape)?
                 } else if output_shape.is_empty() {
@@ -381,6 +387,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?,
                 )?
             }
+
             ArrayOperation::Reduce(operation)
                 if matches!(
                     (operation.kind(), output.data_type()),
@@ -403,9 +410,9 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Reduces the selected axes in descending order so that removing an axis preserves the remaining indices.
-    /// F16 sums accumulate in F32 and round only once, after the last reduction. Widening also preserves the
-    /// ordering of F16 values for the maximum reduction.
+    /// Reduces the selected axes in descending order so that removing an axis preserves the remaining indices. F16 sums
+    /// accumulate in F32 and round only once, after the last reduction. Widening also preserves the ordering of F16
+    /// values for the maximum reduction.
     fn reduce(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -468,12 +475,13 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
         }
 
-        // The eager sum starts from positive zero. Include it even when there are no padded lanes, so a sum of
-        // negative zeros has the same sign for every tile width.
+        // The eager sum starts from positive zero. Include it even when there are no padded lanes, so a sum of negative
+        // zeros has the same sign for every tile width.
         if !maximum {
             let zero = self.splat(block, identity, accumulator, &current_shape)?;
             result = append(block, arith::addf(zero, result, location)?)?;
         }
+
         if accumulator != input_type.data_type() {
             let narrow = self.r#type(input_type.data_type(), &current_shape)?;
             result = append(block, arith::truncf(result, narrow, location)?)?;
@@ -481,9 +489,8 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(result)
     }
 
-    /// Computes a rank-2 matrix product with F32 accumulation. For F16 and BF16, repeat short row tiles up to
-    /// the minimum height of 16, then select the original rows. Rows are independent, so repeating a row adds no
-    /// terms to any sum.
+    /// Computes a rank-2 matrix product with F32 accumulation. For F16 and BF16, repeat short tiles to reach 16 rows,
+    /// then select the original rows. Each row is independent, so repetition adds no terms to a sum.
     fn dot(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -547,8 +554,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Accepts only a single product of the original operands with F32 accumulation. An algorithm that would
-/// additionally round its operands, decompose them, or permit imprecise accumulation requires a different lowering.
+/// Accepts only a single product of the original operands with F32 accumulation. An algorithm that would additionally
+/// round its operands, decompose them, or permit imprecise accumulation requires a different lowering.
 pub(in crate::kernels) fn validate_dot(
     operation: &DotOperation,
     types: &[ArrayType],
@@ -557,6 +564,7 @@ pub(in crate::kernels) fn validate_dot(
     if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
         return Err(unsupported(DOT_OPERATION_NAME, "only rank-2 matrix multiplications are supported"));
     }
+
     let element = types[0].data_type();
     if !matches!(element, DataType::F16 | DataType::BF16 | DataType::F32)
         || types[1].data_type() != element
@@ -568,6 +576,7 @@ pub(in crate::kernels) fn validate_dot(
             "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
         ));
     }
+
     let ieee = match operation.precision() {
         DotPrecision::Inputs { lhs, rhs } => [lhs, rhs]
             .into_iter()
@@ -587,6 +596,7 @@ pub(in crate::kernels) fn validate_dot(
             &format!("precision `{precision}` requires conversions or accumulation other than an IEEE F32 dot"),
         ));
     }
+
     if operation.output_sharding().is_some() {
         return Err(unsupported(DOT_OPERATION_NAME, "output shardings are unsupported"));
     }
@@ -747,6 +757,7 @@ mod tests {
             let definition = indices::definition(&input.r#type()).unwrap();
             let expected = Array::vector(expected).unwrap();
             assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![expected.clone()]));
+
             let kernel = definition.verify().unwrap();
             let lowered = lower(&context, &kernel, &Options::default(), &KernelSchedule::default()).unwrap();
             assert_eq!(lowered.parameter_types, vec![input.r#type().into_owned(), expected.r#type().into_owned()]);
@@ -848,8 +859,8 @@ mod tests {
             ),
         );
 
-        // Floating literals are emitted as integer bits, which preserves signs and NaN payloads exactly. Rank-0
-        // outputs keep the scalar itself.
+        // Floating literals are emitted as integer bits, which preserves signs and NaN payloads exactly. Rank-0 outputs
+        // keep the scalar itself.
         let nan = Array::scalar(f32::from_bits(0xffc0_0001)).unwrap();
         let fill = ArrayOperation::FillLike(FillLikeOperation::new(nan).unwrap());
         assert_eq!(
@@ -874,6 +885,7 @@ mod tests {
                 names.push("arith.sitofp");
             }
             let lowered = (names.into_iter().map(str::to_owned).collect::<Vec<_>>(), vec![0, 4]);
+
             assert_eq!(
                 lowered_array(ArrayOperation::Iota(IotaOperation::new(output, 1).unwrap()), vec![]).unwrap(),
                 lowered,
@@ -934,6 +946,7 @@ mod tests {
         ] {
             let output = ArrayType::new_static(value.data_type(), [2, 4]);
             let lowered = (vec!["tt.reshape".to_owned(), "tt.broadcast".to_owned()], vec![]);
+
             assert_eq!(
                 lowered_array(
                     ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(output_axes.clone())),
@@ -1045,8 +1058,8 @@ mod tests {
             ));
         }
 
-        // F32 is the default accumulation type for F32 operands. The compiler can represent F16 and I64 tiles,
-        // but it cannot use either type as a dot accumulator.
+        // F32 is the default accumulation type for F32 operands. The compiler can represent F16 and I64 tiles, but it
+        // cannot use either type as a dot accumulator.
         let explicit = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
         assert_eq!(lowered_array(explicit, inputs.clone()).unwrap(), default);
 
@@ -1261,12 +1274,14 @@ mod tests {
         let output = ArrayType::new_static(DataType::F32, [16, 16]);
         let inputs = [matrix.clone(), matrix.clone()];
         let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
+
         for precision in [
             DotPrecision::from(DotAlgorithmPreset::F16_F16_F32),
             DotPrecision::from(DotAlgorithm::new(DataType::F16, DataType::F16, DataType::F32)),
         ] {
             validate_dot(&operation.clone().with_precision(precision), &inputs, &output).unwrap();
         }
+
         for preset in [DotAlgorithmPreset::F16_F16_F16, DotAlgorithmPreset::BF16_BF16_F32] {
             assert!(matches!(
                 validate_dot(&operation.clone().with_precision(preset), &inputs, &output),
@@ -1275,6 +1290,7 @@ mod tests {
                                           IEEE F32 dot"),
             ));
         }
+
         for (operation, right, result) in [
             (operation.clone(), ArrayType::new_static(DataType::BF16, [16, 16]), &output),
             (operation.clone(), output.clone(), &output),
@@ -1298,6 +1314,7 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
         let target = Target::Cuda { major: 12, minor: 1 };
+
         for definition in [
             indices::definition(&ArrayType::new_static(DataType::F32, [2, 3])).unwrap(),
             product::definition(

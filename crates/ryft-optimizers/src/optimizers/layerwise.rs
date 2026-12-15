@@ -61,9 +61,9 @@ impl<P: Parameter, S> LambState<P, S> {
 /// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
 /// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the
 /// square root for numerical stability, `λ` is the weight decay rate, and `rₜ` is the trust ratio of the leaf, whose
-/// norms `‖·‖` are taken over that leaf. The other operations are element-wise. The defaults are `β₁ = 0.9`,
-/// `β₂ = 0.999`, `ε = 1e-6`, `ε̄ = 0`, and `λ = 0`. [`Self::with_adam`] replaces the Adam rescaling (e.g., to change
-/// its decay rates or to use Nesterov momentum), and [`Self::with_weight_decay_mask`] restricts the weight decay to the
+/// norms `‖·‖` are taken over that leaf. The other operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ =
+/// 0.999`, `ε = 1e-6`, `ε̄ = 0`, and `λ = 0`. [`Self::with_adam`] replaces the Adam rescaling (e.g., to change its
+/// decay rates or to use Nesterov momentum), and [`Self::with_weight_decay_mask`] restricts the weight decay to the
 /// leaves that the mask selects.
 ///
 /// It chains [`ScaleByAdam`] and [`AddDecayedWeights`] with the default [`ScaleByTrustRatio`] and the learning rate
@@ -618,6 +618,7 @@ mod tests {
                 -0.011660854,
             ],
         ];
+
         // Optax 9ecde04b: `optax.lamb(0.1, weight_decay=0.01, mask={'bias': False, 'weights': True})`.
         const LAMB_WEIGHT_DECAY: [[f32; 9]; 4] = [
             [
@@ -665,6 +666,7 @@ mod tests {
                 -0.013931001,
             ],
         ];
+
         assert_parity(&parity_updates(&Lamb::new(0.1)), &LAMB);
         assert_parity(
             &parity_updates(
@@ -724,8 +726,8 @@ mod tests {
 
     #[test]
     fn test_lars_update() {
-        // The trust ratio gives `[0, 5]`. The second rate applies only to the current gradient, so the second
-        // momentum is `-0.25 · 5 + 0.5 · (-2.5) = -2.5`.
+        // The trust ratio gives `[0, 5]`. The second rate applies only to the current gradient, so the second momentum
+        // is `-0.25 · 5 + 0.5 · (-2.5) = -2.5`.
         let schedule = LinearSchedule::new(0.5, 0.25, 1).unwrap();
         let optimizer = Lars::new(schedule).with_trust_coefficient(1.0).unwrap().with_momentum(0.5).unwrap();
         assert_eq!(
@@ -791,8 +793,9 @@ mod tests {
                 -7.993995e-5,
             ],
         ];
-        // Optax 9ecde04b: `optax.lars(0.1, weight_decay=0.01, trust_coefficient=0.5, eps=1e-3,
-        // momentum=0.8, nesterov=True)`.
+
+        // Optax 9ecde04b: `optax.lars(0.1, weight_decay=0.01, trust_coefficient=0.5, eps=1e-3, momentum=0.8,
+        // nesterov=True)`.
         const LARS_VARIANT: [[f32; 9]; 4] = [
             [
                 -0.054418165,
@@ -839,6 +842,7 @@ mod tests {
                 -0.09803556,
             ],
         ];
+
         assert_parity(&parity_updates(&Lars::new(0.1)), &LARS);
         assert_parity(
             &parity_updates(
@@ -932,6 +936,7 @@ mod tests {
                 -0.1273831,
             ],
         ];
+
         assert_parity(&parity_updates(&Fromage::new(0.1).unwrap()), &FROMAGE);
     }
 }

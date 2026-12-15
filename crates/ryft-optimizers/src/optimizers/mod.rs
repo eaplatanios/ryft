@@ -1,15 +1,15 @@
 //! Gradient-based optimizers grouped by family. Each implements [`Optimizer`], so callers can use the same training
 //! loop with different update rules.
 //!
-//! Most optimizers combine the building blocks in [`transformations`](crate::transformations). Their named states
-//! hold the statistics of each transformation under stable paths that follow the parameter structure. For example,
+//! Most optimizers combine the building blocks in [`transformations`](crate::transformations). Their named states hold
+//! the statistics of each transformation under stable paths that follow the parameter structure. For example,
 //! [`AdamWState`] stores the moments of [`AdamW`] separately from the step count of its learning rate schedule.
 //! Optimizers that accept a [`Schedule`](crate::Schedule) also accept an `f64` for a constant learning rate.
 //! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) negates the rate to produce a descent
 //! step. Builder functions select variants within a family, such as Nesterov momentum for [`Adam`].
 //!
-//!   - **Adam family:** [`Adam`], [`AdamW`], [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`], [`AdaBelief`], [`Adan`],
-//!     and [`OptimisticAdam`] in [`adam`].
+//!   - **Adam family:** [`Adam`], [`AdamW`], [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`], [`AdaBelief`], [`Adan`], and
+//!     [`OptimisticAdam`] in [`adam`].
 //!   - **Factored statistics:** [`Adafactor`] and [`Sm3`] in [`factorized`].
 //!   - **Layer-wise adaptation:** [`Lamb`], [`Lars`], and [`Fromage`] in [`layerwise`].
 //!   - **Quasi-Newton methods:** [`Lbfgs`] in [`lbfgs`], with a line search.
@@ -19,8 +19,8 @@
 //!     unofficial reconstruction of the optimizer of Thinking Machines, whose formulation is unpublished.
 //!   - **Learning rate estimation:** [`Prodigy`] in [`prodigy`] estimates its learning rate from the distance to the
 //!     initial parameters.
-//!   - **Root mean squares:** [`RmsProp`] (which covers centered RMSProp and momentum), [`Adagrad`], [`Adadelta`],
-//!     and [`NovoGrad`] in [`rms`].
+//!   - **Root mean squares:** [`RmsProp`] (which covers centered RMSProp and momentum), [`Adagrad`], [`Adadelta`], and
+//!     [`NovoGrad`] in [`rms`].
 //!   - **Stochastic gradient descent:** [`Sgd`] (with optional momentum), [`NoisySgd`], [`OptimisticGradientDescent`],
 //!     and [`PolyakSgd`] in [`sgd`].
 //!   - **Signs:** [`SignSgd`] (which covers Signum), [`Lion`], and [`Rprop`] in [`sign`].

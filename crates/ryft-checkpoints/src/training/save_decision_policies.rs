@@ -2,13 +2,12 @@
 //!
 //! A [`SaveDecisionPolicy`] decides whether to save a step, given the [`CheckpointMetadata`] of the checkpoints that
 //! already exist, ordered from the oldest to the newest, and a [`DecisionContext`] that says whether a save is in
-//! progress and whether the process is about to be preempted. Policies combine with [`AnySavePolicy`], which saves
-//! when any of its policies would.
+//! progress and whether the process is about to be preempted. Policies combine with [`AnySavePolicy`], which saves when
+//! any of its policies would.
 //!
-//! A [`PreemptionSignal`] is the flag through which a process tells its checkpointer that it is about to be
-//! preempted. This crate installs no signal handler. The process sets the flag itself (e.g., from its own `SIGTERM`
-//! handler or when its scheduler announces a preemption), and a [`PreemptionCheckpointingPolicy`] then saves the next
-//! step.
+//! A [`PreemptionSignal`] is the flag through which a process tells its checkpointer that it is about to be preempted.
+//! This crate installs no signal handler. The process sets the flag itself (e.g., from its own `SIGTERM` handler or
+//! when its scheduler announces a preemption), and a [`PreemptionCheckpointingPolicy`] then saves the next step.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -185,8 +184,8 @@ impl SaveDecisionPolicy for SpecificStepsPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves when there is no checkpoint yet, so that training that resumes from scratch has
-/// a checkpoint to restart from.
+/// [`SaveDecisionPolicy`] that saves when there is no checkpoint yet, so that training that resumes from scratch has a
+/// checkpoint to restart from.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InitialSavePolicy;
 
@@ -267,6 +266,7 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
         let Some(latest) = previous.last() else {
             return true;
         };
+
         if let (Some(interval), Some(window)) = (self.target_interval_steps, self.deferral_window_steps) {
             let steps_to_target = interval - step.step() % interval;
             if steps_to_target <= window {
@@ -419,8 +419,8 @@ mod tests {
         assert!(policy.should_save(&checkpoint(10, 101, None), &previous, &busy));
         assert!(policy.should_save(&checkpoint(20, 101, None), &previous, &idle));
 
-        // Other steps are skipped while a save is in progress and within the deferral window before a target step,
-        // and otherwise follow the minimum interval.
+        // Other steps are skipped while a save is in progress and within the deferral window before a target step, and
+        // otherwise follow the minimum interval.
         assert!(!policy.should_save(&checkpoint(5, 500, None), &previous, &busy));
         assert!(policy.should_save(&checkpoint(5, 500, None), &[], &idle));
         assert!(!policy.should_save(&checkpoint(8, 500, None), &previous, &idle));

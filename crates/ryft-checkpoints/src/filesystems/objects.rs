@@ -1,5 +1,5 @@
-//! Object stores, which store checkpoints through the [`object_store`] crate and are available with the
-//! `object-store` feature.
+//! Object stores, which store checkpoints through the [`object_store`] crate and are available with the `object-store`
+//! feature.
 //!
 //! [`ObjectStoreFileSystem`] adapts any [`ObjectStore`] (e.g., Amazon S3, Google Cloud Storage, or Azure Blob Storage,
 //! which downstream crates enable through the `aws`, `gcp`, and `azure` features of `object_store`) to the
@@ -10,9 +10,9 @@
 //! directory removes or copies every object below it. Renames are therefore not atomic, and checkpoints in object
 //! stores are finalized with commit files (see [`Atomicity::CommitFile`](crate::Atomicity::CommitFile)).
 //!
-//! The `object_store` API is asynchronous, while the API of this crate is synchronous. Every file system owns a
-//! private single threaded [Tokio](https://tokio.rs) runtime that it runs each operation on to completion. A call made
-//! from within the asynchronous context of another Tokio runtime (where blocking that runtime would panic) runs the
+//! The `object_store` API is asynchronous, while the API of this crate is synchronous. Every file system owns a private
+//! single threaded [Tokio](https://tokio.rs) runtime that it runs each operation on to completion. A call made from
+//! within the asynchronous context of another Tokio runtime (where blocking that runtime would panic) runs the
 //! operation on a scoped helper thread instead, so the file system can be used from anywhere, but callers inside an
 //! asynchronous context should still prefer to move checkpointing to a blocking task, because the call blocks its
 //! thread until the operation completes.
@@ -34,8 +34,8 @@ use crate::filesystems::{FileSystem, FileWriter, buffer_range, validate_range, v
 // TODO(eaplatanios): Review this module.
 
 /// [`FileSystem`] over an [`ObjectStore`], which stores every file as one object. Refer to the
-/// [module documentation](self) for how paths map to keys, what is not atomic, and how the asynchronous object store
-/// is driven.
+/// [module documentation](self) for how paths map to keys, what is not atomic, and how the asynchronous object store is
+/// driven.
 #[derive(Clone)]
 pub struct ObjectStoreFileSystem {
     /// Object store that holds the objects.
@@ -66,8 +66,8 @@ impl ObjectStoreFileSystem {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if `prefix` is not a valid object key (e.g., because it has
-    /// empty segments).
+    /// Returns [`CheckpointError::InvalidArgument`] if `prefix` is not a valid object key (e.g., because it has empty
+    /// segments).
     pub fn with_prefix(mut self, prefix: &str) -> Result<Self, CheckpointError> {
         self.prefix = ObjectPath::parse(prefix).map_err(|error| CheckpointError::InvalidArgument {
             message: format!("`{prefix}` is not a valid object key prefix: {error}"),
@@ -87,8 +87,8 @@ impl ObjectStoreFileSystem {
         self.prefix.as_ref()
     }
 
-    /// Returns the key of the object at `path`, which appends one key segment per normal path component to the
-    /// prefix. Root and current directory components are ignored.
+    /// Returns the key of the object at `path`, which appends one key segment per normal path component to the prefix.
+    /// Root and current directory components are ignored.
     fn key(&self, path: &Path) -> Result<ObjectPath, CheckpointError> {
         let mut key = self.prefix.clone();
         for component in path.components() {
@@ -125,8 +125,8 @@ impl ObjectStoreFileSystem {
         let length = validate_range(path, &range)?;
         let key = self.key(path)?;
 
-        // The store rejects empty requests and can truncate a read that extends beyond the end of the object.
-        // Only an empty request needs a separate size query.
+        // The store rejects empty requests and can truncate a read that extends beyond the end of the object. Only an
+        // empty request needs a separate size query.
         if length == 0 {
             let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
             if range.end > size {
@@ -143,8 +143,8 @@ impl ObjectStoreFileSystem {
         Ok(bytes)
     }
 
-    /// Runs `future` to completion on the runtime of this file system. Within the asynchronous context of another
-    /// Tokio runtime, the runtime runs on a scoped helper thread, because blocking that context would panic.
+    /// Runs `future` to completion on the runtime of this file system. Within the asynchronous context of another Tokio
+    /// runtime, the runtime runs on a scoped helper thread, because blocking that context would panic.
     fn block_on<F: Send + Future<Output: Send>>(&self, future: F) -> F::Output {
         let runtime = self.runtime.as_ref().unwrap();
         if Handle::try_current().is_ok() {
@@ -236,6 +236,8 @@ impl FileSystem for ObjectStoreFileSystem {
     fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
         let key = self.key(path)?;
         let mut keys = self.keys_below(&key).map_err(|error| self.error(path, error))?;
+
+        // An object can exist at the prefix itself as well as below it.
         if !key.is_root() {
             match self.block_on(self.store.head(&key)) {
                 Ok(_) => keys.push(key),
@@ -266,6 +268,7 @@ impl FileSystem for ObjectStoreFileSystem {
             Err(ObjectStoreError::NotFound { .. }) => {}
             Err(error) => return Err(self.error(from, error)),
         }
+
         for key in self.keys_below(&from_key).map_err(|error| self.error(from, error))? {
             let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), |key, part| key.join(part));
             moves.push((key, destination));
@@ -278,6 +281,7 @@ impl FileSystem for ObjectStoreFileSystem {
         for (source, destination) in &moves {
             self.block_on(self.store.copy(source, destination)).map_err(|error| self.error(to, error))?;
         }
+
         for (source, _) in &moves {
             self.block_on(self.store.delete(source)).map_err(|error| self.error(from, error))?;
         }
@@ -321,8 +325,8 @@ impl FileSystem for ObjectStoreFileSystem {
 }
 
 /// [`FileWriter`] of one object, which buffers the whole object in memory and uploads it with one request when it is
-/// finished. Streaming multipart uploads are not used yet, so writing a file needs as much host memory as the file
-/// is large.
+/// finished. Streaming multipart uploads are not used yet, so writing a file needs as much host memory as the file is
+/// large.
 struct ObjectWriter {
     /// File system that uploads the object.
     filesystem: ObjectStoreFileSystem,

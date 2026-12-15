@@ -1,5 +1,5 @@
-//! [`RmsProp`], [`Adagrad`], [`Adadelta`], and [`NovoGrad`] rescale gradients using running averages or sums
-//! of their squares.
+//! [`RmsProp`], [`Adagrad`], [`Adadelta`], and [`NovoGrad`] rescale gradients using running averages or sums of their
+//! squares.
 
 use ryft_core::{Parameter, ParameterPath, Parameterized};
 
@@ -59,8 +59,8 @@ impl<P: Parameter, S> RmsPropState<P, S> {
     }
 }
 
-/// RMSProp optimizer of Hinton (2012). It divides each gradient by the root mean square of its recent values. With
-/// bias correction and momentum, the update is
+/// RMSProp optimizer of Hinton (2012). It divides each gradient by the root mean square of its recent values. With bias
+/// correction and momentum, the update is
 ///
 /// ```text
 /// vₜ = β · vₜ₋₁ + (1 − β) · gₜ²
@@ -328,8 +328,8 @@ impl<P: Parameter, S> AdagradState<P, S> {
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
 /// the `t − 1` updates applied before the current one. The sum of squares `sₜ` starts at the initial accumulator value
-/// `s₀`, and `ε` is added for numerical stability. All operations are element-wise. The defaults are `s₀ = 0.1` and
-/// `ε = 1e-7`.
+/// `s₀`, and `ε` is added for numerical stability. All operations are element-wise. The defaults are `s₀ = 0.1` and `ε
+/// = 1e-7`.
 ///
 /// It is the chain of [`ScaleByRss`] and [`ScaleBySchedule::learning_rate`].
 ///
@@ -886,6 +886,7 @@ mod tests {
                 -0.13977472,
             ],
         ];
+
         // Optax 9ecde04b: `optax.rmsprop(0.1, centered=True)`.
         const RMSPROP_CENTERED: [[f32; 9]; 4] = [
             [
@@ -933,6 +934,7 @@ mod tests {
                 -0.13982248,
             ],
         ];
+
         // Optax 9ecde04b: `optax.rmsprop(0.1, momentum=0.9)`.
         const RMSPROP_MOMENTUM: [[f32; 9]; 4] = [
             [
@@ -980,6 +982,7 @@ mod tests {
                 0.00093722343,
             ],
         ];
+
         // Optax 9ecde04b: `optax.rmsprop(0.1, centered=True, momentum=0.9, nesterov=True)`.
         const RMSPROP_NESTEROV: [[f32; 9]; 4] = [
             [
@@ -1027,6 +1030,7 @@ mod tests {
                 -0.12792943,
             ],
         ];
+
         // Optax 9ecde04b: `optax.rmsprop(0.1, decay=0.8, eps=1e-3, initial_scale=0.5, eps_in_sqrt=False,
         // bias_correction=True)`.
         const RMSPROP_BIAS_CORRECTION: [[f32; 9]; 4] = [
@@ -1075,6 +1079,7 @@ mod tests {
                 -0.043738592,
             ],
         ];
+
         assert_parity(&parity_updates(&RmsProp::new(0.1)), &RMSPROP);
         assert_parity(&parity_updates(&RmsProp::new(0.1).with_centered(true)), &RMSPROP_CENTERED);
         assert_parity(&parity_updates(&RmsProp::new(0.1).with_momentum(0.9).unwrap()), &RMSPROP_MOMENTUM);
@@ -1169,6 +1174,7 @@ mod tests {
                 -0.03631365,
             ],
         ];
+
         assert_parity(&parity_updates(&Adagrad::new(0.1)), &ADAGRAD);
     }
 
@@ -1259,6 +1265,7 @@ mod tests {
                 -0.00021487172,
             ],
         ];
+
         // Optax 9ecde04b: `optax.adadelta(0.1, rho=0.8, eps=1e-4, weight_decay=0.01)`.
         const ADADELTA_WEIGHT_DECAY: [[f32; 9]; 4] = [
             [
@@ -1306,6 +1313,7 @@ mod tests {
                 -0.001691835,
             ],
         ];
+
         assert_parity(&parity_updates(&Adadelta::new(0.1)), &ADADELTA);
         assert_parity(
             &parity_updates(
@@ -1395,6 +1403,7 @@ mod tests {
                 -0.023480708,
             ],
         ];
+
         // Optax 9ecde04b: `optax.novograd(0.1, weight_decay=0.01)`.
         const NOVOGRAD_WEIGHT_DECAY: [[f32; 9]; 4] = [
             [
@@ -1442,6 +1451,7 @@ mod tests {
                 -0.026266888,
             ],
         ];
+
         assert_parity(&parity_updates(&NovoGrad::new(0.1)), &NOVOGRAD);
         assert_parity(&parity_updates(&NovoGrad::new(0.1).with_weight_decay(0.01).unwrap()), &NOVOGRAD_WEIGHT_DECAY);
     }

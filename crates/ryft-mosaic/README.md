@@ -130,23 +130,31 @@ where
 
 The first product initializes the accumulator. The closure borrows a `TmemAccumulator` after the commit. It can
 stage independent work before `accumulate` waits for the previous product, adds the next product and commits it.
-Actual overlap depends on hardware. The helper waits for the final product, loads the result once and releases the
-allocation. The handle and completion tokens stay local to the scope. Propagate errors to abort the trace. A failed
+You can reuse prefetched inputs in later products. Call `accumulator.wait()?` before staging work that needs a
+block barrier, including loads that cannot be prefetched. Repeated waits are harmless. The helper waits for the
+final product, loads the result once and releases the allocation. Propagate errors to abort the trace. A failed
 accumulation still invalidates the result if the callback catches the error.
 
 Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use
 different element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128
 or 256, `K` is a positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires
 compute capability 10.0, 10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10
-at compute capability 12.1 rejects this protocol. Use explicit tracing for resource lifetimes outside this scope.
+at compute capability 12.1 rejects this protocol.
+
+For explicit tensor memory operations, allocate in order of nonincreasing physical column count, even after
+a release. Include the rounded widths of scale allocations. Repeating the body on a sequential grid requires
+equal widths. In a two-block scaled product, use separate left and right scale allocations. Each block packs
+its own 128 rows of left scales and the full set of right scales.
 
 ## Compiling for Mosaic GPU
 
-The GPU compiler maps each parallel logical grid point to one CUDA thread block and traverses sequential grid axes
-inside that block. Threads share the work for each array result and synchronize before consuming one another's values.
+The GPU compiler maps each parallel logical grid point to one CUDA thread block or a two-block cluster and
+traverses sequential grid axes within it. Threads share the work for each array result and synchronize before
+consuming one another's values.
 Ordinary dot and sum use scalar accumulation loops. If a dot feeds only the next addition and both addends have
 the same shape, each lane can add its result directly without storing the intermediate matrix in shared memory.
 The contraction starts from zero and the addition follows it, preserving the rounding of each step.
+Exponential supports default and highest accuracy. The compiler rejects explicit error tolerances.
 
 For a dynamically indexed `BF16` matrix in global memory, a lane can issue its loads together before writing
 any results to shared memory. This applies when each lane reads the same number of elements, from two through
@@ -199,9 +207,9 @@ commits a group, even when it has no elements to copy. A scalar-only tile requir
 Each wait completes the oldest groups through its named token.
 A block-wide barrier publishes those results while newer groups retain their reservations. Nested regions,
 native extensions and cluster publication require a full drain. Portable verification enforces initialization
-and reference lifetimes. The compiler simulates the emitted transfers, waits, scratch reads and barriers.
-TMA, warpgroup and cluster communication have separate type, geometry, architecture and lifetime requirements
-documented in the [GPU module][gpu].
+and reference lifetimes. The compiler simulates recorded transfers, waits, selected scratch reads and barriers.
+When using TMA, wait for each copy before issuing another. See the [GPU module][gpu] for further constraints
+on TMA, warpgroup and cluster communication.
 
 For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an `F32` scalar to an
 in-bounds, naturally aligned global `F32` scalar declared as `inout`. The accumulator must have exclusively atomic
@@ -213,7 +221,8 @@ programs can vary, so choose comparisons that account for floating-point roundin
 The compiler reports conservative shared-memory requirements for all live source allocations and temporary arrays.
 `Target` and `KernelSchedule` constrain these allocations before compilation. Generated shared allocations have explicit
 native alignment. The XLA integration admits at most 48 KiB of shared memory per block and checks exact compute
-capability, pinned CUDA/PJRT compatibility and the physical argument layout. The native compilation provider validates
+capability, pinned CUDA/PJRT compatibility and the physical argument layout. The adapter also checks that the
+compiled source belongs to the supplied kernel definition. The native compilation provider validates
 the installed PTX assembler and driver. The source configuration key includes the pinned XLA/JAX revisions and Mosaic
 serialization versions.
 

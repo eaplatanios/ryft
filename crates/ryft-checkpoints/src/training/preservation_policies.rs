@@ -1,9 +1,9 @@
 //! Policies that decide which checkpoints a [`training::Checkpointer`](crate::training::Checkpointer) keeps.
 //!
 //! A [`PreservationPolicy`] sees the [`CheckpointMetadata`] of all checkpoints, ordered from the oldest to the newest,
-//! and decides which of them to keep. A checkpointer deletes every checkpoint that its policy does not preserve,
-//! except the one that it just saved. Policies combine with [`AnyPreservationPolicy`], which preserves a checkpoint
-//! when any of its policies would.
+//! and decides which of them to keep. A checkpointer deletes every checkpoint that its policy does not preserve, except
+//! the one that it just saved. Policies combine with [`AnyPreservationPolicy`], which preserves a checkpoint when any
+//! of its policies would.
 
 use std::cmp::Ordering;
 use std::time::{Duration, SystemTime};
@@ -139,8 +139,8 @@ impl MetricMode {
 }
 
 /// [`PreservationPolicy`] that keeps the checkpoints with the best values of one metric. Among checkpoints with equal
-/// values the newer ones are preferred. Every finite value ranks ahead of `NaN` and either infinity, which tie for
-/// last place. [`Self::with_keep_checkpoints_without_metrics`] decides whether to keep checkpoints without the metric.
+/// values the newer ones are preferred. Every finite value ranks ahead of `NaN` and either infinity, which tie for last
+/// place. [`Self::with_keep_checkpoints_without_metrics`] decides whether to keep checkpoints without the metric.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BestN {
     /// Name of the metric.
@@ -277,6 +277,7 @@ mod tests {
             checkpoint(4, 0, Some(0.75)),
             checkpoint(5, 0, Some(0.25)),
         ];
+
         assert_eq!(
             BestN::new("loss", MetricMode::Minimize, 2).should_preserve(&checkpoints),
             vec![false, true, true, false, true],

@@ -205,8 +205,8 @@ mod tests {
             )
             .unwrap();
 
-            // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI.
-            // The test owns the device context through teardown and never captures a CUDA graph.
+            // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI. The
+            // test owns the device context through teardown and never captures a CUDA graph.
             let provider = unsafe { ryft_cuda::xla::runtime_provider() };
             let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
             let session = Session::builder()
@@ -239,6 +239,7 @@ mod tests {
                     1024,
                 )
                 .unwrap();
+
                 let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
                     |_, _, inputs: Vec<CompilationTracer<Session>>| {
                         Ok(inputs[0].context().call_kernel(&definition, &inputs)?)
@@ -249,6 +250,7 @@ mod tests {
                 )
                 .unwrap();
                 let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+
                 let outputs = compiled.executable().execute(&session, vec![Value::Array(input.clone())]).unwrap();
                 let [Value::Array(intermediate), Value::Array(output)] = outputs.as_slice() else {
                     panic!("expected two array outputs")
@@ -516,6 +518,7 @@ mod tests {
             budget,
         )
         .unwrap();
+
         let fresh = KernelTuningRequest::new(
             &kernel,
             &Compiler::from_configuration(&serde_json::to_vec(&recorded_configuration()).unwrap()).unwrap(),

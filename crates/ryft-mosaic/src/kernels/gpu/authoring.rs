@@ -14,7 +14,7 @@ use crate::kernels::gpu::tmem::TmemOperation;
 
 /// Stages the dense [`GpuOperation::Nvfp4`] product with a tensor scale and an F32 accumulator. The packed E2M1
 /// inputs are U8 arrays of shapes `[M, K / 2]` and `[N, K / 2]`. Their F8E4M3FN scales have shapes `[M, K / 16]` and
-/// `[N, K / 16]`. Store the right operand and its scales transposed. The product is multiplied by the scalar F32
+/// `[N, K / 16]`. Store the right input and its scales transposed. The product is multiplied by the scalar F32
 /// `tensor_scale` before adding `accumulator` of shape `[M, N]`. The native instruction requires complete
 /// 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
 ///
@@ -68,9 +68,9 @@ where
 /// For example, `tmem_matmul_sum([&a, &c], [&b, &d])` in a kernel computes `a × b + c × d`. Each corresponding
 /// pair must satisfy the [`tmem_matmul`] contract and produce the same output shape.
 ///
-/// The array length is fixed at staging time. Each pair loads after the previous product commits and before
-/// its completion wait. This lets the compiler overlap eligible reads with matrix execution. Use
-/// [`with_tmem_accumulator`] to stage custom work between products or supply previously loaded values.
+/// The array length is fixed at staging time. Each subsequent pair loads between the previous product's commit and
+/// wait. Native lowering requires these reads to qualify for prefetch as described in [`with_tmem_accumulator`].
+/// Use that function to supply previously loaded values or to wait explicitly before loading a pair.
 ///
 /// # Errors
 ///
@@ -100,10 +100,15 @@ where
 /// Each pair of matrices must satisfy the [`tmem_matmul`] contract and yield the same F32 shape. The contraction
 /// length and choice of F16 or BF16 can change between products.
 ///
-/// The first multiplication initializes one private allocation. Each multiplication commits immediately and waits
-/// just before the next multiplication or the final load. This lets `function` stage independent work (e.g., prepare
-/// the next pair of matrices) before waiting. The hardware determines how much of that work overlaps. On success,
-/// the helper loads the sum once, releases the allocation and returns the resulting immutable array.
+/// The first multiplication initializes one private allocation. Each multiplication commits immediately.
+/// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the
+/// final product, loads the sum once, releases the allocation and returns the resulting immutable array.
+///
+/// With one block per cluster, the compiler can prefetch the next pair of inputs while the previous product runs.
+/// Immediately after a commit, load two complete windows directly from read-only parameters in left-to-right order.
+/// Each row must start on a four-byte boundary. Pass both values immediately to [`TmemAccumulator::accumulate`]
+/// to enable prefetch. Reusing either input later keeps its snapshot live. Call [`TmemAccumulator::wait`] before
+/// any other work that needs a block barrier, including reads that do not qualify for prefetch.
 ///
 /// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example,
 /// the following helper computes the sum of two matrix products.
@@ -141,10 +146,12 @@ where
     let columns = matrix_extent(&right.r#type(), 1).map_err(|error| context.error(error.into()))?;
     let allocation = Allocation::allocate(context, rows, columns)?;
     let token = allocation.issue(left.value(), right.value(), false)?;
-    let mut accumulator = TmemAccumulator { allocation: &allocation, pending: Ok(token) };
+    let mut accumulator = TmemAccumulator { allocation: &allocation, pending: Ok(Some(token)) };
+
     // The callback can return a user error independently of the builder. Record it so that catching the
     // error outside this scope cannot leave a trace with an outstanding product and an unreleased allocation.
     function(&mut accumulator).map_err(|error| context.error(error))?;
+
     accumulator.wait()?;
     let result = allocation.load()?;
     allocation.release()?;
@@ -194,8 +201,8 @@ pub struct TmemAccumulator<'o, C: StagingContext> {
     /// The scope retains ownership so even a nested helper cannot move the allocation out of it.
     allocation: &'o Allocation<C>,
 
-    /// The current product's committed token, or the first error that prevented staging the next product.
-    pending: Result<Tracer<C>, ProgramError>,
+    /// The committed token until its wait, or the first error that prevented a wait or a new product.
+    pending: Result<Option<Tracer<C>>, ProgramError>,
 }
 
 impl<C> TmemAccumulator<'_, C>
@@ -215,18 +222,26 @@ where
         left: &ProjectedValue<ArrayType, Tracer<C>>,
         right: &ProjectedValue<ArrayType, Tracer<C>>,
     ) -> Result<(), ProgramError> {
-        // Remember a failed transition even if the callback catches its error. Retrying could consume the
-        // previous completion token twice or silently return a partial sum.
-        self.pending = self.wait().and_then(|()| self.allocation.issue(left.value(), right.value(), true));
+        self.wait()?;
+
+        // Retain the first failure so a callback that catches it cannot publish a partial sum.
+        self.pending = self.allocation.issue(left.value(), right.value(), true).map(Some);
         self.pending.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
-    /// Waits once before replacing the token or ending the scope.
-    fn wait(&self) -> Result<(), ProgramError> {
-        let token = self.pending.as_ref().map_err(Clone::clone)?;
+    /// Stages a wait for the current product, keeping its allocation available for further accumulation. Call this
+    /// before staging work that needs a block barrier. Repeated calls without an intervening [`Self::accumulate`]
+    /// stage just one wait, including the automatic wait at the end of the scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ProgramError`] encountered while waiting or accumulating. Subsequent calls and the
+    /// enclosing scope return the same error.
+    pub fn wait(&mut self) -> Result<(), ProgramError> {
+        let Some(token) = self.pending.as_ref().map_err(Clone::clone)? else { return Ok(()) };
         let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait));
-        token.context().bind(operation, vec![], std::slice::from_ref(token))?;
-        Ok(())
+        self.pending = token.context().bind(operation, vec![], std::slice::from_ref(token)).map(|_| None);
+        self.pending.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 }
 
@@ -286,17 +301,17 @@ fn matrix_extent(input: &ArrayType, axis: usize) -> Result<u16, TypeError> {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, Context, DataType, InstructionId, ReferenceRead,
-        ReferenceRoot, RegionId, TracingContext,
-    };
+    use ryft_core::{Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, ReferenceRead, TracingContext};
+    use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelInitializationError, KernelParameter,
-        KernelParameterAccess, WaitOperation,
+        Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess,
     };
     use ryft_macros::kernel;
 
     use super::*;
+
+    /// Context for a kernel trace with Mosaic operations.
+    type TestContext = TracingContext<ArrayIrValue<Array>, KernelOperation<GpuOperation>>;
 
     /// Array argument of a helper that also works inside nested regions.
     type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
@@ -361,34 +376,26 @@ mod tests {
             .into_iter()
             .map(|input| KernelParameter::whole_array(input, KernelParameterAccess::ReadOnly).unwrap())
             .collect();
-        KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap()
+        KernelCallOperation::new(Grid::empty(), parameters).unwrap()
     }
 
-    /// Bypasses the private ownership protocol after issue to test the verifier's handling of malformed traces.
-    fn product_with_steps(steps: &[TmemOperation]) -> Result<KernelDefinition<GpuOperation>, KernelError> {
-        let operation =
-            call([ArrayType::new_static(DataType::F16, [128, 16]), ArrayType::new_static(DataType::F16, [16, 32])]);
-        KernelDefinition::trace(operation, |(references, _)| {
-            let context = references[0].context();
-            let left = references[0].read()?;
-            let right = references[1].read()?;
-            let allocation = Allocation::allocate(context, 128, 32)?;
-            let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Mma { accumulate: false }));
-            let token = context.bind(operation, vec![], &[left, right, allocation.root.clone()])?.remove(0);
-            for &step in steps {
-                let input = match step {
-                    TmemOperation::Commit | TmemOperation::Wait => &token,
-                    TmemOperation::Release | TmemOperation::Load => &allocation.root,
-                    _ => panic!("expected an operation on the token or its destination"),
-                };
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(step)),
-                    vec![],
-                    std::slice::from_ref(input),
-                )?;
-            }
-            Ok(())
-        })
+    /// Calls the Mosaic helper directly.
+    #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn direct(
+        #[input(data_type = F16, rank = 2)] left: &Array,
+        #[input(data_type = F16, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+    ) {
+        output.store(tmem_matmul(left.load(), right.load()));
+    }
+
+    /// Checks that staging through another helper preserves the entire direct product.
+    fn assert_same_product(definition: &KernelDefinition<GpuOperation>, direct: &KernelDefinition<GpuOperation>) {
+        definition.verify().unwrap();
+        assert_eq!(definition.body().to_string(), direct.body().to_string());
+        assert_eq!(definition.effects(), direct.effects());
+        assert_eq!(definition.references(), direct.references());
+        assert_eq!(definition.semantic_key().unwrap(), direct.semantic_key().unwrap());
     }
 
     #[test]
@@ -490,6 +497,7 @@ mod tests {
                 "tensor memory multiplication requires two statically shaped matrices",
             ))),
         );
+
         // Truncating this extent would silently request a valid 128-row allocation.
         assert_eq!(
             product(ArrayType::new_static(DataType::F16, [65536 + 128, 16]), right.clone()).unwrap_err(),
@@ -509,16 +517,6 @@ mod tests {
 
     #[test]
     fn test_tmem_matmul_inline() {
-        /// Calls the Mosaic helper directly.
-        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
-        fn direct(
-            #[input(data_type = F16, rank = 2)] left: &Array,
-            #[input(data_type = F16, rank = 2)] right: &Array,
-            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
-        ) {
-            output.store(tmem_matmul(left.load(), right.load()));
-        }
-
         /// Calls an ordinary helper with an explicit constraint on the operation family.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn ordinary(
@@ -527,16 +525,6 @@ mod tests {
             #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
         ) {
             output.store(product(left.load(), right.load()));
-        }
-
-        /// A singleton series has the operation sequence of a direct product.
-        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
-        fn single(
-            #[input(data_type = F16, rank = 2)] left: &Array,
-            #[input(data_type = F16, rank = 2)] right: &Array,
-            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
-        ) {
-            output.store(tmem_matmul_sum([&left], [&right]));
         }
 
         /// Calls an inline helper with the same constraint.
@@ -553,17 +541,32 @@ mod tests {
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
         let direct = direct::definition(&left, &right).unwrap();
         direct.verify().unwrap();
-        for definition in [
-            ordinary::definition(&left, &right).unwrap(),
-            single::definition(&left, &right).unwrap(),
-            wrapped::definition(&left, &right).unwrap(),
-        ] {
-            definition.verify().unwrap();
-            assert_eq!(definition.body().to_string(), direct.body().to_string());
-            assert_eq!(definition.effects(), direct.effects());
-            assert_eq!(definition.references(), direct.references());
-            assert_eq!(definition.semantic_key().unwrap(), direct.semantic_key().unwrap());
+        assert_same_product(&ordinary::definition(&left, &right).unwrap(), &direct);
+        assert_same_product(&wrapped::definition(&left, &right).unwrap(), &direct);
+    }
+
+    #[test]
+    fn test_tmem_matmul_sum() {
+        /// A singleton series has the operation sequence of a direct product.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn single(
+            #[input(data_type = F16, rank = 2)] left: &Array,
+            #[input(data_type = F16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul_sum([&left], [&right]));
         }
+
+        let left = ArrayType::new_static(DataType::F16, [128, 16]);
+        let right = ArrayType::new_static(DataType::F16, [16, 32]);
+        let direct = direct::definition(&left, &right).unwrap();
+        assert_same_product(&single::definition(&left, &right).unwrap(), &direct);
+
+        let empty: [&KernelReference<'_, TestContext>; 0] = [];
+        assert_eq!(
+            tmem_matmul_sum(empty, empty).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("tensor memory accumulation requires at least one product")),
+        );
     }
 
     #[test]
@@ -647,6 +650,7 @@ mod tests {
                 Err(failure.clone())
             });
             assert_eq!(result.unwrap_err(), failure);
+
             // Catching the callback's error must not let the enclosing trace succeed.
             Ok(())
         });
@@ -695,6 +699,7 @@ mod tests {
             with_tmem_accumulator(&left, &right, |accumulator| {
                 // Catching a failure cannot revive the accumulator or publish a partial sum.
                 let error = accumulator.accumulate(&left, &wider).unwrap_err();
+                assert_eq!(accumulator.wait(), Err(error.clone()));
                 assert_eq!(accumulator.accumulate(&left, &right), Err(error));
                 Ok(())
             })?;
@@ -714,7 +719,7 @@ mod tests {
     fn test_tmem_accumulator_accumulate_foreign_trace() {
         let left = ArrayType::new_static(DataType::F16, [128, 16]);
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
-        let foreign = TracingContext::<ArrayIrValue<Array>, KernelOperation<GpuOperation>>::new();
+        let foreign = TestContext::new();
         let other = ValueProjection::<ArrayType>::into_projected(foreign.input(right.clone().into())).unwrap();
         let definition = KernelDefinition::trace(call([left, right]), |(references, _)| {
             let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
@@ -727,68 +732,41 @@ mod tests {
 
     #[test]
     fn test_tmem_accumulator_wait() {
-        let region = RegionId::new(0);
-        let token = ReferenceRoot::Allocation { instruction: InstructionId::new(region, 3), output_index: 0 };
-        let wait = TmemOperation::Wait;
-        let commit = TmemOperation::Commit;
-        let load = TmemOperation::Load;
-        let release = TmemOperation::Release;
-        assert_eq!(
-            product_with_steps(&[commit]).unwrap().verify().unwrap_err(),
-            KernelInitializationError::UnwaitedCopy { token },
-        );
-        assert_eq!(
-            product_with_steps(&[commit, commit, wait]).unwrap().verify().unwrap_err(),
-            KernelInitializationError::IncompatibleCompletion { instruction: InstructionId::new(region, 5), token },
-        );
-        assert_eq!(
-            product_with_steps(&[wait]).unwrap().verify().unwrap_err(),
-            KernelInitializationError::IncompatibleCompletion { instruction: InstructionId::new(region, 4), token },
-        );
-        assert_eq!(
-            product_with_steps(&[commit, load, wait, release]).unwrap().verify().unwrap_err(),
-            KernelInitializationError::PendingCopyAccess { instruction: InstructionId::new(region, 5), token },
-        );
-        assert_eq!(
-            product_with_steps(&[commit, release, wait]).unwrap().verify().unwrap_err(),
-            KernelInitializationError::PendingCopyAccess { instruction: InstructionId::new(region, 5), token },
-        );
-        assert_eq!(
-            product_with_steps(&[commit, wait, wait]).unwrap_err(),
-            KernelError::Program(ProgramError::MalformedProgram(
-                "`mosaic_gpu.tmem.wait` consumes a reference whose alias family `mosaic_gpu.tmem.wait` already consumed"
-                    .to_owned(),
-            )),
-        );
-        assert_eq!(
-            product_with_steps(&[commit, wait, release, load]).unwrap_err(),
-            KernelError::Program(ProgramError::MalformedProgram(
-                "`mosaic_gpu.tmem.load` reads a reference whose alias family `mosaic_gpu.tmem.release` already consumed"
-                    .to_owned(),
-            )),
-        );
-    }
-
-    #[test]
-    fn test_tmem_accumulator_wait_rejects_portable_wait() {
         let operation =
             call([ArrayType::new_static(DataType::F16, [128, 16]), ArrayType::new_static(DataType::F16, [16, 32])]);
         let definition = KernelDefinition::trace(operation, |(references, _)| {
-            let context = references[0].context();
-            let left = references[0].read()?;
-            let right = references[1].read()?;
-            let allocation = Allocation::allocate(context, 128, 32)?;
-            let token = allocation.issue(&left, &right, false)?;
-            context.bind(KernelOperation::Wait(WaitOperation), vec![], &[token])?;
+            let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+            with_tmem_accumulator(&left, &right, |accumulator| {
+                accumulator.wait()?;
+                accumulator.wait()?;
+                let next = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+                accumulator.accumulate(&next, &right)?;
+                accumulator.wait()
+            })?;
             Ok(())
         })
         .unwrap();
-        let region = RegionId::new(0);
+
+        // Each token is consumed once, and the first wait precedes the ordinary read.
+        definition.verify().unwrap();
         assert_eq!(
-            definition.verify().unwrap_err(),
-            KernelInitializationError::IncompatibleCompletion {
-                instruction: InstructionId::new(region, 5),
-                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 3), output_index: 0 },
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<f16[128, 16]>, %1:ref<f16[16, 32]> .
+                let %2:f16[128, 16] = reference_read %0
+                    %3:f16[16, 32] = reference_read %1
+                    %4:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32]
+                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
+                    () = mosaic_gpu.tmem.commit %5
+                    () = mosaic_gpu.tmem.wait %5
+                    %6:f16[128, 16] = reference_read %0
+                    %7:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %6 %3 %4
+                    () = mosaic_gpu.tmem.commit %7
+                    () = mosaic_gpu.tmem.wait %7
+                    %8:f32[128, 32] = mosaic_gpu.tmem.load %4
+                    () = mosaic_gpu.tmem.release %4
+                in ()"
             },
         );
     }

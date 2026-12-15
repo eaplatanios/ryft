@@ -2,8 +2,8 @@
 //!
 //! [`ScaleByTrustRatio`] scales every leaf by the ratio of the norms of its parameter and its update.
 //! [`ScaleByParameterBlockNorm`] and [`ScaleByParameterBlockRms`] scale each leaf by the norm or root mean square of
-//! its parameter. [`NormalizeByUpdateNorm`] divides all updates by their global norm, and [`Centralize`] subtracts
-//! the mean over all axes but the first from every leaf of rank-2 or higher.
+//! its parameter. [`NormalizeByUpdateNorm`] divides all updates by their global norm, and [`Centralize`] subtracts the
+//! mean over all axes but the first from every leaf of rank-2 or higher.
 
 use ryft_core::{Add, DataType, Div, Mul, Parameterized, ReductionKind};
 
@@ -18,8 +18,8 @@ use crate::{
 /// This transformation scales each update leaf by the ratio of its parameter norm to its update norm.
 ///
 /// For an update `u` and its parameter `θ`, the transformation clamps both norms `‖u‖` and `‖θ‖` from below at a
-/// minimum norm. If either clamped norm is zero, it returns `u` unchanged. Otherwise, it returns
-/// `u · c · ‖θ‖ / (‖u‖ + ε)` with trust coefficient `c`. The defaults are a minimum norm of `0`, `c = 1`, and `ε = 0`.
+/// minimum norm. If either clamped norm is zero, it returns `u` unchanged. Otherwise, it returns `u · c · ‖θ‖ / (‖u‖ +
+/// ε)` with trust coefficient `c`. The defaults are a minimum norm of `0`, `c = 1`, and `ε = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByTrustRatio {
     /// Smallest norm, at which the norms of the parameters and updates are clamped from below.
@@ -96,8 +96,8 @@ impl ScaleByTrustRatio {
         let parameter_norm = clamped_norm(&parameter, ReductionKind::Sum, self.minimum_norm)?;
         let update_norm = clamped_norm(update, ReductionKind::Sum, self.minimum_norm)?;
 
-        // Normalize before multiplying because the ratio itself can overflow. When either norm vanishes, use
-        // one for both factors so the update passes through and the division stays finite in reverse mode.
+        // Normalize before multiplying because the ratio itself can overflow. When either norm vanishes, use one for
+        // both factors so the update passes through and the division stays finite in reverse mode.
         let zero = parameter_norm.fill_like(0f64)?;
         let one = parameter_norm.fill_like(1f64)?;
         let zero_norm = parameter_norm.equal(&zero)?.or(&update_norm.equal(&zero)?)?;
@@ -198,8 +198,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParameterBlockNorm {
     }
 }
 
-/// Transformation that scales each update leaf by the root mean square of its parameter, clamped from below at
-/// `1e-3` by default. This gives [`Adafactor`](crate::Adafactor) its relative step size.
+/// Transformation that scales each update leaf by the root mean square of its parameter, clamped from below at `1e-3`
+/// by default. This gives [`Adafactor`](crate::Adafactor) its relative step size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByParameterBlockRms {
     /// Smallest scale, at which the root mean squares of the parameters are clamped from below.
@@ -345,8 +345,8 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
             return Ok((S::from_parameters(structure, gradients)?, state));
         };
 
-        // Keep the numerator and denominator in the same units. Multiplying by the reciprocal prevents XLA
-        // from combining two successive divisions into one division by the potentially overflowing norm.
+        // Keep the numerator and denominator in the same units. Multiplying by the reciprocal prevents XLA from
+        // combining two successive divisions into one division by the potentially overflowing norm.
         let denominator = Add::add(&norm, &Div::div(&norm.fill_like(self.epsilon)?, &scale)?)?;
         let zero = denominator.equal(&denominator.fill_like(0f64)?)?;
         let one = denominator.fill_like(1f64)?;
@@ -401,6 +401,7 @@ impl<P: OptimizerValue> Optimizer<P> for Centralize {
             if rank < 2 {
                 return Ok(update.clone());
             }
+
             let mean =
                 update.reduce(&(1..rank).collect::<Vec<_>>(), ReductionKind::Mean)?.broadcast_like(update, &[0])?;
             Ok(update.sub(&mean)?)
@@ -418,6 +419,7 @@ pub(super) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
     function: impl Fn(&P, &P) -> Result<P, OptimizerError>,
 ) -> Result<S, OptimizerError> {
     validate_parameters(&gradients, parameters)?;
+
     let structure = gradients.parameter_structure();
     let updates = gradients
         .into_parameters()
@@ -443,8 +445,8 @@ pub(crate) fn global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Opt
 pub(super) fn scaled_global_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Option<(P, P)>, OptimizerError> {
     let mut maximum: Option<P> = None;
     for leaf in leaves {
-        let leaf = convert_to(leaf, statistic_data_type(leaf.r#type().data_type()))?;
-        let magnitude = norm_scale(&leaf, &all_axes(&leaf))?;
+        let magnitude = leaf.stop_gradient()?.abs()?.reduce_max(&all_axes(leaf))?;
+        let magnitude = convert_to(&magnitude, statistic_data_type(leaf.r#type().data_type()))?;
         maximum = Some(match maximum {
             None => magnitude,
             Some(maximum) => maximum.max(&magnitude)?,
@@ -452,7 +454,7 @@ pub(super) fn scaled_global_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Opti
     }
     let Some(maximum) = maximum else { return Ok(None) };
 
-    let scale = nonzero_scale(&maximum)?;
+    let scale = norm_scale(&maximum)?;
     let squared_norm = sum_of_squares(leaves, Some(&scale))?.unwrap();
     Ok(Some((scale, safe_sqrt(&squared_norm)?)))
 }
@@ -498,7 +500,9 @@ pub(super) fn reduced_norm<P: OptimizerValue>(
     axes: &[usize],
     kind: ReductionKind,
 ) -> Result<P, OptimizerError> {
-    let scale = nonzero_scale(&norm_scale(value, axes)?)?;
+    let maximum = value.stop_gradient()?.abs()?.reduce_max(axes)?;
+    let scale = norm_scale(&maximum)?;
+
     let rank = value.r#type().rank();
     let scaled = if axes.len() == rank {
         value.div(&scale)?
@@ -510,38 +514,13 @@ pub(super) fn reduced_norm<P: OptimizerValue>(
     Ok(Mul::mul(&scale, &safe_sqrt(&squared)?)?)
 }
 
-/// Returns a scale for a sum of squares. A sum of magnitudes is cheaper to reduce than a floating-point maximum
-/// on XLA CPU. For `n` elements, `‖x‖₁ / √n ≤ ‖x‖₂ ≤ ‖x‖₁`. Halving the lower bound leaves room to round to a
-/// power of two without exceeding the norm. This avoids rounding each element during rescaling.
-fn norm_scale<P: OptimizerValue>(value: &P, axes: &[usize]) -> Result<P, OptimizerError> {
-    let magnitude = value.stop_gradient()?.abs()?;
-    let r#type = value.r#type();
-    let count = axes
-        .iter()
-        .map(|&axis| r#type.shape().dimensions().get(axis)?.value().map(|size| size as f64))
-        .product::<Option<f64>>();
-    let Some(count) = count else { return Ok(magnitude.reduce_max(axes)?) };
-    let sum = magnitude.reduce(axes, ReductionKind::Sum)?;
-
-    // Keep the scale normal even when a sum of finite magnitudes overflows or the slice is nearly zero.
-    let (minimum, maximum, exponent_bits) = if r#type.data_type() == DataType::F64 {
-        (f64::MIN_POSITIVE, f64::MAX, 11)
-    } else {
-        (f64::from(f32::MIN_POSITIVE), f64::from(f32::MAX), 8)
-    };
-    let divisor = 2.0 * count.max(1.0).sqrt();
-    let bounded = sum.clamp(&sum.fill_like(minimum * divisor)?, &sum.fill_like(maximum)?)?;
-    let scale = Mul::mul(&bounded, &sum.fill_like(divisor.recip())?)?.reduce_precision(exponent_bits, 0)?;
-
-    // A zero leaf must not set the scale of other leaves in a global norm.
-    Ok(sum.equal(&sum.fill_like(0f64)?)?.select(&sum, &scale)?)
-}
-
-/// Replaces a zero or non-finite scale with one before division.
-fn nonzero_scale<P: OptimizerValue>(scale: &P) -> Result<P, OptimizerError> {
-    let positive = scale.greater_than(&scale.fill_like(0f64)?)?;
-    let finite = scale.less_than(&scale.fill_like(f64::INFINITY)?)?;
-    Ok(positive.and(&finite)?.select(scale, &scale.fill_like(1f64)?)?)
+/// Returns `maximum` if it is positive and finite, or one otherwise. For finite, nonzero inputs, dividing by the
+/// largest magnitude keeps all squares at most one and at least one square exactly one. The scale cancels out of the
+/// result, so the callers stop gradients before computing the maximum.
+fn norm_scale<P: OptimizerValue>(maximum: &P) -> Result<P, OptimizerError> {
+    let positive = maximum.greater_than(&maximum.fill_like(0f64)?)?;
+    let finite = maximum.less_than(&maximum.fill_like(f64::INFINITY)?)?;
+    Ok(positive.and(&finite)?.select(maximum, &maximum.fill_like(1f64)?)?)
 }
 
 /// Returns the square root of `value` with a zero derivative at zero. Masking the input before taking the square root
@@ -615,6 +594,7 @@ mod tests {
             [4.689134, -1.5630447, -3.1260893, -1.189078, 0.39635932, 3.5672338, 1.9817966, 3.1708746, -0.79271865],
             [2.5673616, 1.9255213, -4.4928827, 0.8867108, -2.6601326, 0.4433554, -3.9901986, 1.7734216, 2.6601326],
         ];
+
         // Optax 9ecde04b: `optax.scale_by_trust_ratio(min_norm=1.5, trust_coefficient=0.5, eps=1e-3)`.
         const TRUST_RATIO_CONFIGURED: [[f32; 9]; 4] = [
             [
@@ -662,6 +642,7 @@ mod tests {
                 0.33062312,
             ],
         ];
+
         assert_parity(&parity_updates(&ScaleByTrustRatio::new()), &TRUST_RATIO);
         let trust_ratio = ScaleByTrustRatio::new()
             .with_minimum_norm(1.5)
@@ -712,6 +693,7 @@ mod tests {
             ],
             [0.5965884, 0.4474413, -1.0440296, 0.48576012, -1.4572804, 0.24288006, -2.1859205, 0.97152025, 1.4572804],
         ];
+
         assert_parity(&parity_updates(&ScaleByParameterBlockNorm::new().with_minimum_scale(1e-3).unwrap()), &EXPECTED);
     }
 
@@ -782,6 +764,7 @@ mod tests {
                 0.42100123,
             ],
         ];
+
         assert_parity(&parity_updates(&ScaleByParameterBlockRms::new().with_minimum_scale(1e-3).unwrap()), &EXPECTED);
     }
 
@@ -835,7 +818,7 @@ mod tests {
         let normalize = NormalizeByUpdateNorm::new().with_epsilon(0.0).unwrap();
         assert_eq!(vector_updates(&normalize, &[0.0], &[&[-1e-30]]), vec![vec![-1.0]]);
 
-        // Both the sum of magnitudes and the norm overflow, but the direction is exactly representable.
+        // The norm overflows, but the direction is exactly representable.
         assert_eq!(vector_updates(&normalize, &[0.0; 4], &[&[f32::MAX; 4]]), vec![vec![0.5; 4]]);
     }
 
@@ -888,6 +871,7 @@ mod tests {
                 0.19049996,
             ],
         ];
+
         let normalize = NormalizeByUpdateNorm::new().with_scale_factor(0.5).unwrap().with_epsilon(1e-6).unwrap();
         assert_parity(&parity_updates(&normalize), &EXPECTED);
     }
@@ -912,6 +896,7 @@ mod tests {
             [0.3, -0.1, -0.2, -0.26666665, -0.06666666, 0.3333333, 0.06666668, 0.21666668, -0.28333333],
             [0.2, 0.15, -0.35, 0.15, -0.25, 0.10000001, -0.46666667, 0.18333332, 0.28333333],
         ];
+
         assert_parity(&parity_updates(&Centralize::new()), &EXPECTED);
     }
 }

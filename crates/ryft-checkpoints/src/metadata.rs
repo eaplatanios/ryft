@@ -7,8 +7,8 @@
 //!     [`save_checkpointables`](crate::saving::save_checkpointables) writes it after every checkpointable has been
 //!     saved. Readers also check the directory name and look for a commit timestamp or commit file (see
 //!     [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized)).
-//!   - [`ParameterizedMetadata`] in [`PARAMETERIZED_METADATA_FILE_NAME`] describes one parameter structure. It lives
-//!     in that checkpointable's directory and lists the format and the path, data type, and shape of every leaf.
+//!   - [`ParameterizedMetadata`] in [`PARAMETERIZED_METADATA_FILE_NAME`] describes one parameter structure. It lives in
+//!     that checkpointable's directory and lists the format and the path, data type, and shape of every leaf.
 //!
 //! [`metadata`](crate::loading::metadata) and [`checkpointables_metadata`](crate::loading::checkpointables_metadata)
 //! return [`CheckpointMetadata`], which pairs the requested information with the path, timestamps, metrics, and custom
@@ -57,8 +57,8 @@ pub struct CheckpointMetadata<M> {
 }
 
 impl<M> CheckpointMetadata<M> {
-    /// Creates a new [`CheckpointMetadata`] for the checkpoint at `path` with the timestamps, the custom metadata,
-    /// and the metrics that its `step_metadata` records.
+    /// Creates a new [`CheckpointMetadata`] for the checkpoint at `path` with the timestamps, the custom metadata, and
+    /// the metrics that its `step_metadata` records.
     ///
     /// # Parameters
     ///
@@ -269,8 +269,8 @@ impl LeafMetadata {
         &self.path
     }
 
-    /// Returns the data type tag of the stored leaf. Types with a safetensors tag retain that tag (e.g., `BF16`).
-    /// Other types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
+    /// Returns the data type tag of the stored leaf. Types with a safetensors tag retain that tag (e.g., `BF16`). Other
+    /// types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
     #[inline]
     pub fn data_type(&self) -> &str {
         &self.data_type
@@ -382,6 +382,7 @@ fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
     let Some(stored) = Option::<BTreeMap<String, StoredMetric>>::deserialize(deserializer)? else {
         return Ok(None);
     };
+
     let mut metrics = BTreeMap::new();
     for (name, value) in stored {
         let value = match value {
@@ -426,6 +427,7 @@ mod tests {
             .with_commit_timestamp_nanoseconds(20)
             .with_custom_metadata(json!("note"));
         let metadata = CheckpointMetadata::new(CheckpointPath::local("root/1"), 3, &step_metadata);
+
         assert_eq!(metadata.path(), &CheckpointPath::local("root/1"));
         assert_eq!(metadata.metadata(), &3);
         assert_eq!(metadata.initialization_timestamp_nanoseconds(), 10);
@@ -495,6 +497,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap()["metrics"],
             json!({"loss": "NaN", "norm": "Infinity", "score": "-Infinity", "step": 2.0}),
         );
+
         let metrics = StepMetadata::read(&directory).unwrap().metrics().cloned().unwrap();
         assert!(metrics["loss"].is_nan());
         assert_eq!((metrics["norm"], metrics["score"], metrics["step"]), (f64::INFINITY, f64::NEG_INFINITY, 2.0));

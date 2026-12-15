@@ -1,8 +1,8 @@
-//! Imports the arrays of a Hugging Face safetensors checkpoint and keeps step checkpoints of a training run that
-//! starts from them.
+//! Imports the arrays of a Hugging Face safetensors checkpoint and keeps step checkpoints of a training run that starts
+//! from them.
 //!
-//! Start with an empty or missing run directory and a single `model.safetensors` file. For example, download GPT-2
-//! from the Hugging Face Hub and save three steps under `runs/gpt2`.
+//! Start with an empty or missing run directory and a single `model.safetensors` file. For example, download GPT-2 from
+//! the Hugging Face Hub and save three steps under `runs/gpt2`.
 //!
 //! ```sh
 //! hf download openai-community/gpt2 model.safetensors --local-dir gpt2
@@ -44,9 +44,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads
-    // one array at a time, checks its type, and hands it to the last function, which decides where the leaf lives
-    // (e.g., it could upload the array to an accelerator and drop the host copy).
+    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads one
+    // array at a time, checks its type, and hands it to the last function, which decides where the leaf lives (e.g., it
+    // could upload the array to an accelerator and drop the host copy).
     let specifications = checkpoint
         .arrays()
         .iter()
@@ -58,8 +58,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which
-    // steps are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
+    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which steps
+    // are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
     let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
 
@@ -72,8 +72,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(state);
 
-    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of
-    // every leaf. With `None` for the step, the latest checkpoint is loaded.
+    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of every
+    // leaf. With `None` for the step, the latest checkpoint is loaded.
     let abstract_state = checkpoint
         .arrays()
         .iter()

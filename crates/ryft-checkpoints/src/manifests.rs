@@ -1,12 +1,12 @@
 //! Manifests, which pin the files and arrays of a released checkpoint.
 //!
-//! A [`Manifest`] names a release by its repository and revision and records two things about it. The first is the
-//! list of its files with their sizes and, where known, their SHA-256 digests. The second is the complete array table
-//! of its checkpoint file (i.e., the name, data type, shape, and byte range of every array). Model code is written
-//! against one such table, so [`Manifest::validate_checkpoint`] compares the table of a [`Checkpoint`] with the
-//! recorded one before any array contents are read, and [`Manifest::validate_file`] checks a downloaded file against
-//! its recorded size and digest. Manifests serialize to JSON with one record per line, which keeps them reviewable
-//! when they are checked into a repository next to the code that depends on them.
+//! A [`Manifest`] names a release by its repository and revision and records two things about it. The first is the list
+//! of its files with their sizes and, where known, their SHA-256 digests. The second is the complete array table of its
+//! checkpoint file (i.e., the name, data type, shape, and byte range of every array). Model code is written against one
+//! such table, so [`Manifest::validate_checkpoint`] compares the table of a [`Checkpoint`] with the recorded one before
+//! any array contents are read, and [`Manifest::validate_file`] checks a downloaded file against its recorded size and
+//! digest. Manifests serialize to JSON with one record per line, which keeps them reviewable when they are checked into
+//! a repository next to the code that depends on them.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -260,8 +260,8 @@ impl Manifest {
         Ok(json)
     }
 
-    /// Checks that `checkpoint` holds exactly the arrays that this manifest records, with the same data types,
-    /// shapes, and byte ranges.
+    /// Checks that `checkpoint` holds exactly the arrays that this manifest records, with the same data types, shapes,
+    /// and byte ranges.
     ///
     /// # Errors
     ///
@@ -310,8 +310,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// Checks that the file at `path` on the local file system has the size, and the SHA-256 digest if one is
-    /// recorded, of the file that this manifest records at `release_path`. Checking a digest reads the whole file.
+    /// Checks that the file at `path` on the local file system has the size, and the SHA-256 digest if one is recorded,
+    /// of the file that this manifest records at `release_path`. Checking a digest reads the whole file.
     ///
     /// # Parameters
     ///
@@ -653,6 +653,7 @@ mod tests {
             }),
         );
 
+        // The byte range alone cannot distinguish shapes with the same element count.
         let mut arrays = manifest.arrays().to_vec();
         arrays[1] = ArrayDescriptor::new("stack", DataType::F32, [3, 2, 1], 8..32);
         assert_eq!(
@@ -701,6 +702,7 @@ mod tests {
             }),
         );
 
+        // Changing the contents without changing the length isolates the digest check.
         std::fs::write(&path, b"world").unwrap();
         assert_eq!(
             manifest.validate_file("model.safetensors", &path),

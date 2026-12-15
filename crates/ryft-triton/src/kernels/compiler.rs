@@ -30,9 +30,9 @@ use crate::kernels::{
 
 /// Linked native compiler and optional caller-owned cancellation signal.
 ///
-/// Compilation has the same in-process failure model as ordinary XLA compilation. Recoverable native failures
-/// return diagnostics. Cancellation is observed before and after the native call. It cannot interrupt that call
-/// or contain native aborts. Recorded configuration supports AOT compatibility checks without compiling.
+/// Compilation has the same in-process failure model as ordinary XLA compilation. Recoverable native failures return
+/// diagnostics. Cancellation is observed before and after the native call. It cannot interrupt that call or contain
+/// native aborts. Recorded configuration supports AOT compatibility checks without compiling.
 #[derive(Clone, Debug)]
 pub struct Compiler {
     /// Toolchain facts captured before any configuration queries.
@@ -44,8 +44,8 @@ pub struct Compiler {
 
 impl Compiler {
     /// Captures the linked compiler versions without opening a GPU context. A CUDA-enabled archive can run
-    /// `ptxas --version` here. Subsequent configuration queries use this snapshot and launch no compiler process.
-    /// The first query requiring these versions reports any failure to read them.
+    /// `ptxas --version` here. Subsequent configuration queries use this snapshot and launch no compiler process. The
+    /// first query requiring these versions reports any failure to read them.
     pub fn new() -> Self {
         let configuration = match linked_versions() {
             Ok(versions) => Configuration::Linked(versions),
@@ -54,15 +54,14 @@ impl Compiler {
         Self { configuration, cancellation: Arc::default() }
     }
 
-    /// Restores validated compiler configuration for AOT loading without invoking the compiler or a GPU runtime.
-    /// This compiler can check compatibility but cannot compile new kernels. Records establish compatibility
-    /// without authenticating native code or its producer.
+    /// Restores validated compiler configuration for AOT loading without invoking the compiler or a GPU runtime. This
+    /// compiler can check compatibility but cannot compile new kernels. Records establish compatibility without
+    /// authenticating native code or its producer.
     ///
     /// # Errors
     ///
-    /// Returns an error if the record exceeds 1 MiB, is malformed, identifies a different
-    /// [Rust lowering](lowering_sha256), or specifies an incompatible toolchain, target, schedule or
-    /// [options](Options).
+    /// Returns an error for a malformed record, a record larger than 1 MiB, a different
+    /// [Rust lowering](lowering_sha256) or an incompatible toolchain, target, schedule or [options](Options).
     pub fn from_configuration(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > 1024 * 1024 {
             return Err(Error::Invalid { message: "compiler configuration exceeds 1 MiB".into() });
@@ -124,8 +123,8 @@ impl Compiler {
         Ok(Self { configuration: Configuration::Recorded(configuration), cancellation: Arc::default() })
     }
 
-    /// Uses a caller-owned signal checked before native compilation and before publishing its result.
-    /// An in-progress native call runs to completion even when cancellation is requested.
+    /// Uses a caller-owned signal checked before native compilation and before publishing its result. An in-progress
+    /// native call runs to completion even when cancellation is requested.
     pub fn with_cancellation(mut self, cancellation: Arc<AtomicBool>) -> Self {
         self.cancellation = cancellation;
         self
@@ -170,6 +169,7 @@ impl Compiler {
                 "maximum_diagnostic_bytes": options.maximum_diagnostic_bytes(),
             },
         });
+
         if let Configuration::Recorded(recorded) = &self.configuration
             && *recorded != configuration
         {
@@ -186,9 +186,11 @@ impl Compiler {
             "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": JAX_COMMIT, "triton": TRITON_VERSION,
             "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
         });
+
         let valid_toolchain = match target {
             Target::Cuda { .. } => versions["cuda_available"] == json!(true) && cuda_ptx_version(versions).is_some(),
             Target::Rocm { .. } => {
+                // The shared version record includes the CUDA fields even when only ROCm is available.
                 versions["rocm_available"] == json!(true)
                     && versions["cuda_toolkit_version"]
                         .as_u64()
@@ -202,6 +204,7 @@ impl Compiler {
                     })
             }
         };
+
         if !versions.as_object().is_some_and(|fields| fields.len() == 9)
             || fixed.as_object().unwrap().iter().any(|(name, value)| versions[name] != *value)
             || versions["cuda_available"].as_bool().is_none()
@@ -283,8 +286,8 @@ impl KernelCompilerConfiguration for Compiler {
         options: &Options,
         report: &KernelCompilerReport,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        // Admission enforces construction limits and the tuning key records the scratch budget separately.
-        // Native output limits can still reject a compilation after admission, so trials must distinguish them.
+        // Admission enforces construction limits and the tuning key records the scratch budget separately. Native
+        // output limits can still reject a compilation after admission, so trials must distinguish them.
         let mut configuration = self.configuration(target, options, &report.requested_schedule())?;
         configuration["maximum_scratch_bytes"] = Value::Null;
         configuration["limits"]["maximum_instructions"] = Value::Null;
@@ -537,6 +540,7 @@ impl From<Error> for KernelCompilationError<Error> {
                 source: Some(Box::new(error.into_cause())),
             };
         }
+
         match error {
             Error::Unavailable { message } => Self::Unavailable { message },
             Error::IncompatibleVersions => Self::Incompatible { message: error.to_string() },
@@ -572,7 +576,7 @@ struct NativeCompilation(RYFT_XLA_Triton_Compile_Args);
 
 impl Drop for NativeCompilation {
     fn drop(&mut self) {
-        // The bridge releases only its owned outputs; the input module remains owned by the caller.
+        // The bridge releases only its own outputs. The caller retains ownership of the input module.
         unsafe { RYFT_XLA_Triton_Compile_Args_Destroy(&mut self.0) };
     }
 }
@@ -614,8 +618,9 @@ fn decode_diagnostics(bytes: &[u8], limit: usize) -> String {
 /// Copies a bounded native output while its owning result remains alive.
 ///
 /// # Safety
-/// A nonempty buffer must be readable for its declared size until the copy completes. The native bridge guarantees
-/// this for its owned result buffers. Empty results may use a null pointer.
+///
+/// A nonempty buffer must be readable for its declared size until the copy completes. The native bridge guarantees this
+/// for its owned result buffers. Empty results may use a null pointer.
 unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> Result<Vec<u8>, Error> {
     if size > maximum || (size != 0 && pointer.is_null()) {
         return Err(Error::Artifact { message: "native output is null or exceeds its size limit".into() });
@@ -631,6 +636,7 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
+
     while index < bytes.len() {
         if bytes[index].is_ascii_whitespace() {
             index += 1;
@@ -647,6 +653,7 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
                 + 4;
             continue;
         }
+
         if bytes[index] == b'"' {
             index += 1;
             loop {
@@ -661,6 +668,7 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
             }
             continue;
         }
+
         let start = index;
         index += 1;
         if !b"(){},;".contains(&bytes[start]) {
@@ -694,6 +702,7 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
         }
         Ok(position)
     };
+
     if tokens.get(unique(".version")? + 1) != Some(&version) || tokens.get(unique(".address_size")? + 1) != Some(&"64")
     {
         return Err(invalid());
@@ -705,6 +714,7 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     if tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str()) {
         return Err(invalid());
     }
+
     let mut index = unique(".entry")? + 1;
     if tokens.get(index) != Some(&"ryft_kernel") || tokens.get(index + 1) != Some(&"(") {
         return Err(invalid());
@@ -728,6 +738,8 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
             index += 1;
         }
     }
+
+    // The launch is one-dimensional. PTX can omit the two trailing unit dimensions.
     if tokens.get(index) != Some(&")") || tokens.get(index + 1) != Some(&".reqntid") {
         return Err(invalid());
     }
@@ -894,8 +906,8 @@ mod tests {
     #[test]
     fn test_compiler_from_configuration_historical_schema() {
         // The subprocess compiler at `7197043f1` wrote this schema 1 record, including its protocol and executable
-        // hash. The linked compiler reuses schema 1 for a different record until the first release, so the
-        // historical producer must be rejected by its contents rather than by its schema number.
+        // hash. The linked compiler reuses schema 1 for a different record until the first release, so the historical
+        // producer must be rejected by its contents rather than by its schema number.
         let target = Target::Cuda { major: 12, minor: 1 };
         let historical = historical_configuration();
         let fresh = recorded_configuration();
@@ -1104,6 +1116,7 @@ mod tests {
             .unwrap();
         let definition = KernelDefinition::new(definition.operation().clone(), body).unwrap();
         let kernel = definition.verify().unwrap();
+
         let target = Target::Cuda { major: 12, minor: 1 };
         let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
         let expected = "triton cannot lower `dot`: precision `tf32_tf32_f32` requires conversions or accumulation \
@@ -1211,6 +1224,7 @@ mod tests {
             .find(|(_, instruction)| instruction.operation().name() == "sqrt")
             .unwrap();
         assert_ne!(id.region(), entry.id());
+
         let compiler = Compiler::new();
         let target = Target::Cuda { major: 12, minor: 1 };
         let options = Options::default();
@@ -1232,6 +1246,7 @@ mod tests {
             else {
                 panic!("{error:?}");
             };
+
             assert_eq!(owner, "ryft_triton::kernels");
             assert_eq!(capability, "direct Triton lowering");
             assert_eq!(requested, "array operation or shape is outside the portable Triton subset");
@@ -1263,11 +1278,13 @@ mod tests {
         .unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+
         let local = definition.batched(2, &[Some(1), Some(0)], 16).unwrap();
         assert_eq!(
             local.operation().input_types(),
             vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [3, 2]))],
         );
+
         let verified = local.verify().unwrap();
         let admission = Compiler::new().admit(
             &verified,
@@ -1342,11 +1359,13 @@ mod tests {
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
             let verified = definition.verify().unwrap();
+
             assert!(Compiler::validate_boundary(&verified, &Target::Cuda { major: 12, minor: 1 }).is_ok());
             if count == 64 {
                 assert!(Compiler::validate_boundary(&verified, &target).is_ok());
                 continue;
             }
+
             for result in [
                 compiler.admit(&verified, &target, &options, &schedule),
                 compiler.compile(&verified, &target, &options, &schedule).map(|_| ()),

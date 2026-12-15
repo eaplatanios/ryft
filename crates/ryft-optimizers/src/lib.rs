@@ -45,9 +45,9 @@
 //!
 //! Use real floating-point parameters and gradients with matching leaf shapes. Per-leaf moments and norms use `f32`
 //! arithmetic for gradients of type `f32` or narrower (e.g., `bf16`) and `f64` for `f64` gradients.
-//! [`ClipByGlobalNorm`] accumulates its global norm in `f64` if any gradient leaf is `f64`. Most transformations
-//! return updates in the data types of the gradients. [`KeepParametersNonnegative`] and [`Lookahead`] can return
-//! wider updates so that applying them preserves the constraint or synchronizes the parameters.
+//! [`ClipByGlobalNorm`] accumulates its global norm in `f64` if any gradient leaf is `f64`. Most transformations return
+//! updates in the data types of the gradients. [`KeepParametersNonnegative`] and [`Lookahead`] can return wider updates
+//! so that applying them preserves the constraint or synchronizes the parameters.
 //!
 //! Initialization determines the storage type of each statistic from the parameters and any explicit storage settings.
 //! Each update preserves those types so that a compiled step can take the previous state as input. Step counts are
@@ -185,12 +185,12 @@ impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain:
 ///
 /// [`Self::State`] is generic over the parameter structure `S`. Per-leaf statistics stored as values of type `S`
 /// inherit the paths of the parameters. Gradients, parameters, and corresponding per-leaf statistics must have the same
-/// leaf paths in the same order. Each gradient must also have the shape of its parameter. Statistics may have
-/// different shapes, as in [`ScaleByFactoredRms`].
+/// leaf paths in the same order. Each gradient must also have the shape of its parameter. Statistics may have different
+/// shapes, as in [`ScaleByFactoredRms`].
 pub trait Optimizer<P: Parameter> {
     /// State threaded between updates for the parameter structure `S`. It is a [`Parameterized`] structure so that it
-    /// can cross compiled function boundaries and be checkpointed by path. Stateless optimizers use the unit type
-    /// `()`, which has no leaves, and stateful ones store their per-leaf statistics as values of type `S`.
+    /// can cross compiled function boundaries and be checkpointed by path. Stateless optimizers use the unit type `()`,
+    /// which has no leaves, and stateful ones store their per-leaf statistics as values of type `S`.
     type State<S: Parameterized<P>>: Parameterized<P>;
 
     /// Creates the initial state for `parameters`. Most statistics start at a constant with the shape of each
@@ -207,8 +207,8 @@ pub trait Optimizer<P: Parameter> {
     ///
     /// # Parameters
     ///
-    ///   - `gradients`: Gradients (or the updates of a previous transformation in a chain) whose structure matches
-    ///     that of `parameters`.
+    ///   - `gradients`: Gradients (or the updates of a previous transformation in a chain) whose structure matches that
+    ///     of `parameters`.
     ///   - `state`: State returned by [`Self::initialize`] or by the previous update for the same structure.
     ///   - `parameters`: Current parameters, which some transformations read (e.g., weight decay).
     ///   - `arguments`: Optional arguments that some transformations need (e.g., the value of the objective), which
@@ -282,8 +282,8 @@ impl<'o, P, S> UpdateArguments<'o, P, S> {
         self
     }
 
-    /// Returns these arguments with `value_and_gradient_function` to evaluate the objective and its gradients at
-    /// trial parameters. The function returns a scalar value and a gradient for each parameter, as in
+    /// Returns these arguments with `value_and_gradient_function` to evaluate the objective and its gradients at trial
+    /// parameters. The function returns a scalar value and a gradient for each parameter, as in
     /// `differentiate_at(...).value_and_gradient(...)`.
     #[inline]
     pub fn with_value_and_gradient_function(
@@ -376,15 +376,15 @@ impl<P, S> Default for UpdateArguments<'_, P, S> {
     }
 }
 
-/// Adds `updates` to `parameters` leaf by leaf in their [common data type](DataType::promoted) and rounds each
-/// sum to the original parameter data type. For example, an `f32` update to a `bf16` parameter is added in `f32`
-/// before rounding the sum to `bf16`.
+/// Adds `updates` to `parameters` leaf by leaf in their [common data type](DataType::promoted) and rounds each sum to
+/// the original parameter data type. For example, an `f32` update to a `bf16` parameter is added in `f32` before
+/// rounding the sum to `bf16`.
 ///
 /// # Errors
 ///
 /// Returns [`OptimizerError::StructureMismatch`] for different structures or leaf shapes,
-/// [`OptimizerError::InvalidConfiguration`] for incompatible data types, and other [`OptimizerError`]s when
-/// an addition or a conversion fails.
+/// [`OptimizerError::InvalidConfiguration`] for incompatible data types, and other [`OptimizerError`]s when an addition
+/// or a conversion fails.
 pub fn apply_updates<P: OptimizerValue, S: Parameterized<P>>(parameters: S, updates: S) -> Result<S, OptimizerError> {
     validate_structure("updates", &parameters.parameter_paths().collect::<Vec<_>>(), &updates)?;
     let structure = parameters.parameter_structure();
@@ -397,9 +397,9 @@ pub fn apply_updates<P: OptimizerValue, S: Parameterized<P>>(parameters: S, upda
 }
 
 /// Returns the moving average `α · new + (1 − α) · old` of `new_parameters` and `old_parameters` with step size `α`
-/// given by `step_size`. Each leaf uses the wider [statistic data type](crate#numerics) of the two parameters
-/// for the computation and the data type of the old parameter for the result. This supports Polyak averaging for
-/// evaluation or for a target network in temporal difference learning.
+/// given by `step_size`. Each leaf uses the wider [statistic data type](crate#numerics) of the two parameters for the
+/// computation and the data type of the old parameter for the result. This supports Polyak averaging for evaluation or
+/// for a target network in temporal difference learning.
 ///
 /// # Errors
 ///
@@ -413,6 +413,7 @@ pub fn incremental_update<P: OptimizerValue, S: Parameterized<P>>(
 ) -> Result<S, OptimizerError> {
     validate_finite("step_size", step_size)?;
     validate_structure("old_parameters", &new_parameters.parameter_paths().collect::<Vec<_>>(), &old_parameters)?;
+
     let structure = old_parameters.parameter_structure();
     let averages = new_parameters
         .parameters()
@@ -422,6 +423,7 @@ pub fn incremental_update<P: OptimizerValue, S: Parameterized<P>>(
             let statistic_type = statistic_data_type(update_data_type(&old, new)?);
             let new = convert_to(new, statistic_type)?;
             let old = convert_to(&old, statistic_type)?;
+
             let average = Add::add(
                 &Mul::mul(&new.fill_like(step_size)?, &new)?,
                 &Mul::mul(&old.fill_like(1.0 - step_size)?, &old)?,
@@ -439,8 +441,8 @@ pub fn incremental_update<P: OptimizerValue, S: Parameterized<P>>(
 /// # Errors
 ///
 /// Returns [`OptimizerError::StructureMismatch`] for different structures or leaf shapes,
-/// [`OptimizerError::InvalidConfiguration`] when `steps` is not a rank-0 integer array or `update_period` is
-/// outside `[1, i32::MAX]`, and other [`OptimizerError`]s when the array operations fail.
+/// [`OptimizerError::InvalidConfiguration`] when `steps` is not a rank-0 integer array or `update_period` is outside
+/// `[1, i32::MAX]`, and other [`OptimizerError`]s when the array operations fail.
 pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
     new_parameters: S,
     old_parameters: S,
@@ -452,6 +454,7 @@ pub fn periodic_update<P: OptimizerValue, S: Parameterized<P>>(
             message: format!("`update_period` must be in `[1, {}]` but got `{update_period}`", i32::MAX),
         });
     }
+
     validate_structure("old_parameters", &new_parameters.parameter_paths().collect::<Vec<_>>(), &old_parameters)?;
     let step_type = steps.r#type();
     if step_type.rank() != 0 || !step_type.data_type().is_integer() {
@@ -568,14 +571,15 @@ fn validate_shape<P: OptimizerValue>(parameter: &P, update: &P) -> Result<(), Op
     Ok(())
 }
 
-/// Checks input paths, shapes and data types together. Stateful transformations reuse the paths to validate
-/// statistics, whose shapes and data types may differ from those of the parameters.
+/// Checks input paths, shapes and data types together. Stateful transformations reuse the paths to validate statistics,
+/// whose shapes and data types may differ from those of the parameters.
 pub(crate) fn validate_parameters<P: OptimizerValue, S: Parameterized<P>>(
     gradients: &S,
     parameters: &S,
 ) -> Result<Vec<ParameterPath>, OptimizerError> {
     let count = gradients.parameter_count();
     validate_leaf_count("parameters", count, parameters.parameter_count())?;
+
     let mut paths = Vec::with_capacity(count);
     for ((path, gradient), (actual, parameter)) in gradients.named_parameters().zip(parameters.named_parameters()) {
         validate_path("parameters", paths.len(), &path, &actual)?;
@@ -667,8 +671,7 @@ pub(crate) fn validate_decay_rate(name: &str, value: f64) -> Result<(), Optimize
     Ok(())
 }
 
-/// Validates that the data type hyperparameter `name`, in which a statistic is stored, is a floating-point
-/// `data_type`.
+/// Validates that the data type hyperparameter `name`, in which a statistic is stored, is a floating-point `data_type`.
 pub(crate) fn validate_floating_point(name: &str, data_type: DataType) -> Result<(), OptimizerError> {
     if !data_type.is_floating_point() {
         return Err(OptimizerError::InvalidConfiguration {
@@ -706,8 +709,8 @@ pub(crate) fn update_moment<P: OptimizerValue>(value: &P, moment: &P, decay: f64
 /// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average after `t` updates. The step count
 /// `step` is a rank-0 `f32` array.
 pub(crate) fn bias_correction<P: OptimizerValue>(step: &P, decay: f64) -> Result<P, OptimizerError> {
-    // Take the logarithm before narrowing so that a decay close to one cannot round to one in `f32`.
-    // The step is positive, so zero decay always gives a correction of one.
+    // Take the logarithm before narrowing so that a decay close to one cannot round to one in `f32`. The step is
+    // positive, so zero decay always gives a correction of one.
     if decay == 0.0 {
         return Ok(step.fill_like(1f64)?);
     }
@@ -730,11 +733,13 @@ pub(crate) fn inner_product<P: OptimizerValue>(name: &str, left: &[P], right: &[
     } else {
         DataType::F32
     };
+
     let mut product: Option<P> = None;
     for (left, right) in left.iter().zip(right) {
         validate_shape(left, right)?;
         validate_real(left)?;
         validate_real(right)?;
+
         let left = convert_to(left, statistic_type)?;
         let leaf_product =
             Mul::mul(&left, &convert_to(right, statistic_type)?)?.reduce(&all_axes(&left), ReductionKind::Sum)?;
@@ -782,9 +787,9 @@ mod tests {
     }
 
     /// Returns the `f32` elements of the updates that `optimizer` computes from its initial state for each gradient of
-    /// `gradients` in order, where the parameters are the single `f32` vector leaf `parameters`, which stays fixed,
-    /// and every gradient is a vector leaf of the same length. Transformations are tested with it on the values that
-    /// their update rules give for a few steps.
+    /// `gradients` in order, where the parameters are the single `f32` vector leaf `parameters`, which stays fixed, and
+    /// every gradient is a vector leaf of the same length. Transformations are tested with it on the values that their
+    /// update rules give for a few steps.
     pub(super) fn vector_updates<O: Optimizer<Array>>(
         optimizer: &O,
         parameters: &[f32],
@@ -793,6 +798,7 @@ mod tests {
         let parameters = vec![Array::vector(parameters.to_vec()).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut updates = Vec::new();
+
         for gradient in gradients {
             let gradients = vec![Array::vector(gradient.to_vec()).unwrap()];
             let (step_updates, next_state) =
@@ -803,9 +809,9 @@ mod tests {
         updates
     }
 
-    /// Returns the data types of the leaves of the state that `optimizer` creates for the single `f64` vector leaf
-    /// `[1, 2]`, and those of the state after one update with the `f32` gradients `[0.5, -0.25]`. Tests use it to
-    /// check that states keep their data types across updates, which compiled training steps require.
+    /// Returns the data types of the leaves of the state that `optimizer` creates for the single `f64` vector leaf `[1,
+    /// 2]`, and those of the state after one update with the `f32` gradients `[0.5, -0.25]`. Tests use it to check that
+    /// states keep their data types across updates, which compiled training steps require.
     pub(super) fn state_data_types<O: Optimizer<Array>>(optimizer: &O) -> (Vec<DataType>, Vec<DataType>) {
         let parameters = vec![Array::vector(vec![1.0f64, 2.0]).unwrap()];
         let gradients = vec![Array::vector(vec![0.5f32, -0.25]).unwrap()];
@@ -816,8 +822,8 @@ mod tests {
     }
 
     /// Returns the leaf paths of the state that `optimizer` creates for parameters with the leaves `bias` (a scalar)
-    /// and `weights` (a vector of two elements), so that tests can check that statistics are named by the paths of
-    /// the parameters.
+    /// and `weights` (a vector of two elements), so that tests can check that statistics are named by the paths of the
+    /// parameters.
     pub(super) fn state_paths<O: Optimizer<Array>>(optimizer: &O) -> Vec<String> {
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(1.0f32).unwrap()),
@@ -856,6 +862,7 @@ mod tests {
             let objective = arguments.validate_objective("ArgumentProbe")?(parameters)?;
             let offset = Add::add(value, &objective)?;
             let structure = gradients.parameter_structure();
+
             let updates = argument_gradients
                 .parameters()
                 .map(|gradient| Ok(Add::add(gradient, &offset)?))
@@ -938,16 +945,17 @@ mod tests {
         Ok((value, ParityParameters::from_parameters(parameters.parameter_structure(), gradients)?))
     }
 
-    /// Returns the updates of `steps` steps of `optimizer` on the quadratic objective of [`parity_quadratic`] from
-    /// the [`PARITY_PARAMETERS`], where every step passes the gradients at the current parameters, together with the
-    /// value, the gradients, the objective, and the objective with gradients as [`UpdateArguments`], and applies the
-    /// updates with [`apply_updates`].
+    /// Returns the updates of `steps` steps of `optimizer` on the quadratic objective of [`parity_quadratic`] from the
+    /// [`PARITY_PARAMETERS`], where every step passes the gradients at the current parameters, together with the value,
+    /// the gradients, the objective, and the objective with gradients as [`UpdateArguments`], and applies the updates
+    /// with [`apply_updates`].
     pub(super) fn parity_quadratic_updates<O: Optimizer<Array>>(optimizer: &O, steps: usize) -> Vec<Vec<f32>> {
         let objective =
             |parameters: &ParityParameters| -> Result<Array, OptimizerError> { Ok(parity_quadratic(parameters)?.0) };
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut updates = Vec::new();
+
         for _ in 0..steps {
             let (value, gradients) = parity_quadratic(&parameters).unwrap();
             let arguments = UpdateArguments::new()
@@ -955,6 +963,7 @@ mod tests {
                 .with_gradients(&gradients)
                 .with_objective(&objective)
                 .with_value_and_gradient_function(&parity_quadratic);
+
             let (step_updates, next_state) =
                 optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
             updates.push(parity_elements(&step_updates));
@@ -1055,6 +1064,7 @@ mod tests {
         };
         let arguments = UpdateArguments::<Array, Vec<Array>>::new().with_value_and_gradient_function(&objective);
         let parameters = vec![Array::scalar(3.0f32).unwrap()];
+
         assert_eq!(
             arguments.value_and_gradient_function().unwrap()(&parameters),
             Ok((parameters[0].clone(), parameters.clone())),
@@ -1073,16 +1083,19 @@ mod tests {
             Err(OptimizerError::MissingArgument { message })
                 if message == "`Probe` requires the `value` update argument, which was not provided",
         ));
+
         assert!(matches!(
             arguments.validate_gradients("Probe"),
             Err(OptimizerError::MissingArgument { message })
                 if message == "`Probe` requires the `gradients` update argument, which was not provided",
         ));
+
         assert!(matches!(
             arguments.validate_objective("Probe"),
             Err(OptimizerError::MissingArgument { message })
                 if message == "`Probe` requires the `objective` update argument, which was not provided",
         ));
+
         assert!(matches!(
             arguments.validate_value_and_gradient_function("Probe"),
             Err(OptimizerError::MissingArgument { message })
@@ -1124,6 +1137,7 @@ mod tests {
             Err(OptimizerError::StructureMismatch { message })
                 if message == "expected the leaf count of `updates` to be 1 but got 0",
         ));
+
         assert!(matches!(
             apply_updates(
                 BTreeMap::from([("a", Array::scalar(1.0f32).unwrap())]),
@@ -1138,6 +1152,7 @@ mod tests {
     fn test_apply_updates_reference_values() {
         // Optax 9ecde04b: `optax.apply_updates(PARITY_PARAMETERS, PARITY_GRADIENTS[0])`.
         const EXPECTED: [f32; 9] = [0.6, -1.2, 2.3, 1.4, -0.6, 0.45, -2.3, 2.0, 0.14999998];
+
         let parameters = parity_parameters(&PARITY_PARAMETERS);
         let updated = apply_updates(parameters, parity_parameters(&PARITY_GRADIENTS[0])).unwrap();
         assert_parity(&[parity_elements(&updated)], &[EXPECTED]);
@@ -1173,6 +1188,7 @@ mod tests {
             [0.4, -0.8, 1.575, 0.85, -0.4, 0.2375, -1.575, 1.25, 0.4125],
             [0.32500002, -0.65000004, 1.2562501, 0.7375001, -0.32500002, 0.22812499, -1.2562501, 1.0625, 0.15937498],
         ];
+
         let new = parity_parameters(&PARITY_GRADIENTS[0]);
         let first = incremental_update(&new, parity_parameters(&PARITY_PARAMETERS), 0.25).unwrap();
         let second = incremental_update(&new, first.clone(), 0.25).unwrap();

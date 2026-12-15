@@ -237,14 +237,15 @@ mod tests {
 
     #[test]
     fn test_partition_selective_reference_trajectory() {
-        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1),
-        // freeze_mask={'bias': True, 'weights': False})`.
+        // Optax 9ecde04b: `optax.transforms.selective_transform(optax.adam(0.1), freeze_mask={'bias': True, 'weights':
+        // False})`.
         const EXPECTED: [[f32; 9]; 4] = [
             [0.0, 0.0, 0.0, -0.09999934, 0.09999933, -0.09999933, 0.09999933, -0.09999933, 0.09999933],
             [0.0, 0.0, 0.0, -0.09321702, -0.04941849, 0.036609985, 0.040021453, -0.03456023, 0.020361768],
             [0.0, 0.0, 0.0, -0.047980227, -0.047713544, -0.025381634, -0.015380538, -0.05955345, 0.024689391],
             [0.0, 0.0, 0.0, -0.05051261, 0.011251225, -0.025295947, 0.034904275, -0.063364856, -0.0042764237],
         ];
+
         let optimizer = Partition::selective(Adam::new(0.1), |path| path.to_string().contains("bias"));
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
@@ -303,6 +304,7 @@ mod tests {
         let gradients =
             (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap());
         let arguments = UpdateArguments::new();
+
         let state = partition.initialize(&parameters).unwrap();
         assert_eq!(
             state.named_parameters().map(|(path, _)| path.to_string()).collect::<Vec<_>>(),
@@ -336,6 +338,7 @@ mod tests {
             .with_value(&value)
             .with_gradients(&argument_gradients)
             .with_objective(&objective);
+
         let state = partition.initialize(&parameters).unwrap();
         let (updates, _) = partition.update(parameters.clone(), state, &parameters, &arguments).unwrap();
         assert_eq!(updates, (Array::scalar(0f32).unwrap(), Array::scalar(23.5f32).unwrap()));
@@ -343,8 +346,8 @@ mod tests {
 
     #[test]
     fn test_partition_update_reference_values() {
-        // Optax 9ecde04b: `optax.partition({'a': optax.sgd(0.1, momentum=0.9), 'b': optax.adam(0.05)},
-        // {'bias': 'b', 'weights': 'a'})`.
+        // Optax 9ecde04b: `optax.partition({'a': optax.sgd(0.1, momentum=0.9), 'b': optax.adam(0.05)}, {'bias': 'b',
+        // 'weights': 'a'})`.
         const EXPECTED: [[f32; 9]; 4] = [
             [
                 -0.049999665,
@@ -381,6 +384,7 @@ mod tests {
             ],
             [-0.03868749, -0.009237449, 0.013068931, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
+
         let labels = |path: &ParameterPath| if path.to_string().contains("weights") { "a" } else { "b" }.to_string();
         let optimizer = Partition::new(labels, "a", Sgd::new(0.1).with_momentum(0.9).unwrap())
             .with_group("b", Adam::new(0.05))

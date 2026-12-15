@@ -70,6 +70,11 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
             });
         }
         logical.validate_dense_row_major_buffers("mosaic GPU")?;
+        if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != output.semantic_hash() {
+            return Err(KernelCallError::Invalid {
+                message: "mosaic GPU source differs from the verified kernel definition".to_owned(),
+            });
+        }
         if output.module().is_empty() || Sha256::digest(output.module()).as_slice() != output.hash() {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU binary source does not match its native cache hash".to_owned(),
@@ -161,12 +166,12 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayIrOperation, ArrayType, Context, CustomCallAttribute, DataType, DimensionBounds,
-        DimensionFromScalarOperation, DimensionVariable, ReferenceRead, ReferenceWrite,
+        AddOperation, ArrayIrOperation, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
+        DimensionBounds, DimensionFromScalarOperation, DimensionVariable, ReferenceRead, ReferenceWrite,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSchedule,
-        NoKernelExtension,
+        Grid, KernelCallOperation, KernelCompilerConfiguration, KernelDefinition, KernelParameter,
+        KernelParameterAccess, KernelSchedule, NoKernelExtension,
     };
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
 
@@ -330,6 +335,34 @@ mod tests {
             MosaicGpuCustomCallAdapter.custom_call(&verified, &output),
             Err(KernelCallError::Invalid { message })
                 if message == "mosaic GPU host-buffer ABI differs from the logical kernel boundary",
+        ));
+    }
+
+    #[test]
+    fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_body() {
+        let identity = definition();
+        let doubling = KernelDefinition::<NoKernelExtension>::trace(identity.operation().clone(), |(references, _)| {
+            let value = references[0].read()?;
+            let sum = references[0].context().bind(
+                ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new())),
+                vec![],
+                &[value.clone(), value],
+            )?;
+            references[0].write(&sum[0])
+        })
+        .unwrap();
+
+        // Both definitions have the same boundary, aliases and compiler configuration.
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
+        let output = doubling.verify().unwrap().compile(&Compiler, &target, &options, &schedule).unwrap();
+        let verified = identity.verify().unwrap();
+        assert!(matches!(
+            KernelCustomCall::from_output(&verified, &configuration, &output, &MosaicGpuCustomCallAdapter),
+            Err(KernelCallError::Invalid { message })
+                if message == "mosaic GPU source differs from the verified kernel definition",
         ));
     }
 

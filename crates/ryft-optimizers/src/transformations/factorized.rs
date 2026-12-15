@@ -70,14 +70,14 @@ impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
 /// Transformation that divides gradients by the square root of factored estimates of their second moments. It
 /// implements the Adafactor rescaling of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
 ///
-/// At the step count `t` (i.e., the number of updates before the current one) with the step offset `o`, the decay is
-/// `β = 1 - (max(t - o, 0) + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is
+/// At the step count `t` (i.e., the number of updates before the current one) with the step offset `o`, the decay is `β
+/// = 1 - (max(t - o, 0) + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is
 /// factored over its largest axis `a₀` and second largest axis `a₁` if the extent of `a₁` meets the minimum. For its
-/// gradient `g`, the row and column statistics are updated as `r = β · r + (1 - β) · mean(g² + ε, a₀)` and
-/// `c = β · c + (1 - β) · mean(g² + ε, a₁)`, and the update is `g · (r / mean(r))^(-1/2) · c^(-1/2)` with `r` and `c`
-/// broadcast back along the axes that they were averaged over. Every other leaf keeps full statistics
-/// `v = β · v + (1 - β) · (g² + ε)` and is updated as `g · v^(-1/2)`. The defaults are factoring enabled, `d = 0.8`,
-/// `o = 0`, a minimum extent to factor of `128`, and `ε = 1e-30`. The exponent `d` is fixed for the entire schedule.
+/// gradient `g`, the row and column statistics are updated as `r = β · r + (1 - β) · mean(g² + ε, a₀)` and `c = β · c +
+/// (1 - β) · mean(g² + ε, a₁)`, and the update is `g · (r / mean(r))^(-1/2) · c^(-1/2)` with `r` and `c` broadcast back
+/// along the axes that they were averaged over. Every other leaf keeps full statistics `v = β · v + (1 - β) · (g² + ε)`
+/// and is updated as `g · v^(-1/2)`. The defaults are factoring enabled, `d = 0.8`, `o = 0`, a minimum extent to factor
+/// of `128`, and `ε = 1e-30`. The exponent `d` is fixed for the entire schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByFactoredRms {
     /// Whether large leaves are factored.
@@ -121,8 +121,8 @@ impl ScaleByFactoredRms {
         Ok(self)
     }
 
-    /// Returns this transformation with its decay schedule delayed by `step_offset` updates. During the delay the
-    /// decay stays at zero, so only the current gradient contributes to the second moments.
+    /// Returns this transformation with its decay schedule delayed by `step_offset` updates. During the delay the decay
+    /// stays at zero, so only the current gradient contributes to the second moments.
     #[inline]
     pub fn with_step_offset(mut self, step_offset: usize) -> Self {
         self.step_offset = step_offset;
@@ -308,6 +308,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                         &Mul::mul(&gradient, &row_factor.broadcast_like(&gradient, &without(largest))?)?,
                         &column_factor.broadcast_like(&gradient, &without(second_largest))?,
                     )?;
+
                     updates.push(convert_to(&update, data_type)?);
                     rows.push(convert_to(&row, row_type)?);
                     columns.push(convert_to(&column, column_type)?);
@@ -319,6 +320,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                         &Mul::mul(&remaining, &squared)?,
                     )?;
                     let update = Mul::mul(&gradient, &second_moment.rsqrt()?)?;
+
                     updates.push(convert_to(&update, data_type)?);
                     rows.push(row);
                     columns.push(column);
@@ -370,10 +372,10 @@ impl<P: Parameter, S> ScaleBySm3State<P, S> {
 /// Rank-0 leaves are rejected.
 ///
 /// For a gradient `g` of a leaf of rank 1 or higher with the accumulators `aᵢ` of its axes `i`, it computes the
-/// estimate `v = c · g² + β₂ · minᵢ aᵢ` (where every `aᵢ` is broadcast along the other axes and `c = 1 - β₂`, or
-/// `c = 1` when `β₂ = 1`), the update `u = g / √(v + ε)` where `v > 0` and `0` elsewhere, and the momentum
-/// `m = (1 - β₁) · u + β₁ · m`, which it returns. The new accumulator of every axis is the maximum of `v` over the
-/// other axes (or `v` itself for vectors). The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε = 1e-8`.
+/// estimate `v = c · g² + β₂ · minᵢ aᵢ` (where every `aᵢ` is broadcast along the other axes and `c = 1 - β₂`, or `c =
+/// 1` when `β₂ = 1`), the update `u = g / √(v + ε)` where `v > 0` and `0` elsewhere, and the momentum `m = (1 - β₁) · u
+/// + β₁ · m`, which it returns. The new accumulator of every axis is the maximum of `v` over the other axes (or `v`
+/// itself for vectors). The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε = 1e-8`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySm3 {
     /// Decay rate `β₁` of the momenta.
@@ -516,6 +518,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleBySm3 {
             let gradient = convert_to(&gradient, statistic_type)?;
             let accumulator = convert_to(&accumulator, statistic_type)?;
 
+            // The state packs the per-axis accumulators into one vector in axis order. Each gradient element uses the
+            // smallest accumulator among the slices that contain it.
             let dimensions = static_dimensions("ScaleBySm3", &gradient)?;
             let rank = dimensions.len();
             let mut offset = 0;
@@ -705,6 +709,7 @@ mod tests {
             [1.469096, -0.52632004, -0.9603686, -0.67311543, 0.18144874, 1.2907703, 0.9683356, 1.2529438, -0.2475849],
             [0.9821226, 0.83927125, -1.324744, 0.42305085, -1.2132334, 0.17314175, -1.4769696, 0.6275085, 0.8059714],
         ];
+
         let optimizer = ScaleByFactoredRms::new()
             .with_factored(true)
             .with_decay_rate(0.8)
@@ -723,6 +728,7 @@ mod tests {
             [1.469096, -0.52632004, -0.9603686, -0.59478176, 0.26820537, 1.1666507, 1.0888884, 1.057407, -0.27126348],
             [0.9821226, 0.83927125, -1.324744, 0.4649932, -1.2993433, 0.15744208, -1.4058808, 0.6046225, 0.8621257],
         ];
+
         let optimizer = ScaleByFactoredRms::new()
             .with_factored(true)
             .with_decay_rate(0.8)
@@ -766,9 +772,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_sm3_update() {
-        // With `β₁ = 0.5`, `β₂ = 1`, and `ε = 0`, the gradient `[2, 0]` of a vector gives `v = [4, 0]` and
-        // `u = [1, 0]`, so the momentum is `[0.5, 0]`. The gradient `[1, 3]` gives `v = [5, 9]` and
-        // `u = [1 / √5, 3 / √9]`.
+        // With `β₁ = 0.5`, `β₂ = 1`, and `ε = 0`, the gradient `[2, 0]` of a vector gives `v = [4, 0]` and `u = [1,
+        // 0]`, so the momentum is `[0.5, 0]`. The gradient `[1, 3]` gives `v = [5, 9]` and `u = [1 / √5, 3 / √9]`.
         let sm3 = ScaleBySm3::new().with_beta1(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
         assert_eq!(
@@ -812,6 +817,7 @@ mod tests {
             [0.900612, -0.20456749, 0.26756197, 0.5676013, 0.17248935, 0.5294011, 0.084394336, 0.82560164, -0.327659],
             [1.1729221, 0.19150463, -0.39214313, 0.6286038, -0.23684613, 0.48699185, -0.5290771, 0.9235357, 0.10345769],
         ];
+
         let optimizer =
             ScaleBySm3::new().with_beta1(0.8).unwrap().with_beta2(0.95).unwrap().with_epsilon(1e-3).unwrap();
         assert_parity(&parity_updates(&optimizer), &SCALE_BY_SM3);

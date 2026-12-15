@@ -78,8 +78,8 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Reads the whole file at `path`.
     fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError>;
 
-    /// Reads exactly the bytes in `range` from the file at `path`. Both bounds must lie within the file, in order.
-    /// An empty range is valid up to and including the end of the file.
+    /// Reads exactly the bytes in `range` from the file at `path`. Both bounds must lie within the file, in order. An
+    /// empty range is valid up to and including the end of the file.
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
     /// Fills `buffer` from `path` starting at byte `offset` under the same bounds as [`Self::read_range`]. File systems
@@ -103,9 +103,9 @@ pub trait FileSystem: Debug + Send + Sync {
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError>;
 }
 
-/// Writer of one file of a [`FileSystem`], whose contents are complete only once [`Self::finish`] returns
-/// successfully. Dropping a writer without finishing it may leave a partial file behind or no file at all, depending
-/// on the file system.
+/// Writer of one file of a [`FileSystem`], whose contents are complete only once [`Self::finish`] returns successfully.
+/// Dropping a writer without finishing it may leave a partial file behind or no file at all, depending on the file
+/// system.
 pub trait FileWriter: Send + Write {
     /// Completes the file (e.g., flushes buffered bytes or uploads an object).
     fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
@@ -343,8 +343,8 @@ impl FileReader {
 
 impl Read for FileReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        // Every call reads at most the requested number of bytes with one range read, so `read_exact` of a whole
-        // array issues a single request.
+        // Every call reads at most the requested number of bytes with one range read, so `read_exact` of a whole array
+        // issues a single request.
         if buffer.is_empty() || self.position >= self.size {
             return Ok(0);
         }
@@ -370,8 +370,7 @@ impl Seek for FileReader {
     }
 }
 
-/// Local file system that every local [`CheckpointPath`] shares, so that local paths compare equal across
-/// conversions.
+/// Local file system that every local [`CheckpointPath`] shares, so that local paths compare equal across conversions.
 static LOCAL_FILE_SYSTEM: LazyLock<Arc<dyn FileSystem>> = LazyLock::new(|| Arc::new(LocalFileSystem));
 
 /// Allocates the destination for a range read, reporting an allocation failure with its source.
@@ -454,6 +453,7 @@ mod tests {
         assert_eq!(source.rename(&destination), Ok(()));
         assert_eq!(root.list(), Ok(vec!["destination".to_string()]));
         assert_eq!(destination.join("item/file").read(), Ok(b"contents".to_vec()));
+
         assert_eq!(destination.join("other").remove(), Ok(()));
         assert_eq!(destination.remove(), Ok(()));
         assert_eq!(root.list(), Ok(Vec::new()));
@@ -500,8 +500,8 @@ mod tests {
         assert_eq!(path.path(), Path::new("root/1"));
         assert!(Arc::ptr_eq(path.filesystem(), &filesystem));
 
-        // Paths of distinct file system instances differ even when their paths are equal, while local paths share
-        // one instance.
+        // Paths of distinct file system instances differ even when their paths are equal, while local paths share one
+        // instance.
         assert_ne!(path, CheckpointPath::local("root/1"));
         assert_eq!(CheckpointPath::from("root/1"), CheckpointPath::local(PathBuf::from("root/1")));
         assert_eq!(CheckpointPath::from(Path::new("root/1")), CheckpointPath::from(&PathBuf::from("root/1")));

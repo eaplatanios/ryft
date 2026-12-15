@@ -67,15 +67,15 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
 /// the `t − 1` updates applied before the current one. The differences `sₜ` of the parameters and `yₜ` of the gradients
-/// are recorded for the last `M` updates (i.e., the memory size) with the weights `ρₜ` (which are zero where
-/// `⟨yₜ, sₜ⟩ = 0`), the inner products `⟨·, ·⟩` and norms `‖·‖` are taken over all leaves, and the two loop recursion
-/// of Nocedal and Wright (2006, Algorithm 7.4) computes the product `p` of the approximation of the inverse Hessian and
-/// `gₜ`, starting from the scaled identity `γₜ · I`. The differences are zero at the first update, where
-/// `γ₁ = min(1, 1 / ‖g₁‖)`, and `γₜ = 1` when `‖yₜ‖ = 0`. The step size `αₜ` is chosen by the line search along
-/// `−ηₜ · p`, or is `1` without one. The defaults are `ηₜ = 1`, `M = 10` with the scaled initial preconditioner, and
-/// the zoom line search with at most `20` steps and [`InitialGuessStrategy::One`]. [`Self::with_learning_rate`] sets
-/// the learning rate schedule, [`Self::with_memory_size`] sets `M`, [`Self::with_scale_initial_preconditioner`] with
-/// `false` uses `γₜ = 1`, and [`Self::with_linesearch`] replaces the line search (e.g., with
+/// are recorded for the last `M` updates (i.e., the memory size) with the weights `ρₜ` (which are zero where `⟨yₜ, sₜ⟩
+/// = 0`), the inner products `⟨·, ·⟩` and norms `‖·‖` are taken over all leaves, and the two loop recursion of Nocedal
+/// and Wright (2006, Algorithm 7.4) computes the product `p` of the approximation of the inverse Hessian and `gₜ`,
+/// starting from the scaled identity `γₜ · I`. The differences are zero at the first update, where `γ₁ = min(1, 1 /
+/// ‖g₁‖)`, and `γₜ = 1` when `‖yₜ‖ = 0`. The step size `αₜ` is chosen by the line search along `−ηₜ · p`, or is `1`
+/// without one. The defaults are `ηₜ = 1`, `M = 10` with the scaled initial preconditioner, and the zoom line search
+/// with at most `20` steps and [`InitialGuessStrategy::One`]. [`Self::with_learning_rate`] sets the learning rate
+/// schedule, [`Self::with_memory_size`] sets `M`, [`Self::with_scale_initial_preconditioner`] with `false` uses `γₜ =
+/// 1`, and [`Self::with_linesearch`] replaces the line search (e.g., with
 /// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch)). [`Self::without_linesearch`] removes it.
 ///
 /// The optimizer chains [`ScaleByLbfgs`], [`ScaleBySchedule::learning_rate`], and the optional line search. The
@@ -232,8 +232,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the parameters after `steps` updates of `optimizer` from `(1, 1)` on the quadratic
-    /// `f(x) = ½ · (x₁² + 2 · x₂²)`, whose minimizer is `(0, 0)`, together with the values of `f` before every update.
+    /// Returns the parameters after `steps` updates of `optimizer` from `(1, 1)` on the quadratic `f(x) = ½ · (x₁² + 2
+    /// · x₂²)`, whose minimizer is `(0, 0)`, together with the values of `f` before every update.
     fn minimize<O: Optimizer<Array>>(optimizer: &O, steps: usize) -> (Vec<f32>, Vec<f32>) {
         let curvatures = Array::vector(vec![1.0f32, 2.0]).unwrap();
         let objective = |parameters: &Vec<Array>| -> Result<(Array, Vec<Array>), OptimizerError> {
@@ -243,9 +243,11 @@ mod tests {
         };
         let value_objective =
             |parameters: &Vec<Array>| -> Result<Array, OptimizerError> { Ok(objective(parameters)?.0) };
+
         let mut parameters = vec![Array::vector(vec![1.0f32, 1.0]).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut values = Vec::new();
+
         for _ in 0..steps {
             let (value, gradients) = objective(&parameters).unwrap();
             values.push(value.elements::<f32>().unwrap()[0]);
@@ -387,6 +389,7 @@ mod tests {
                 -0.008869349,
             ],
         ];
+
         // Optax 9ecde04b: `optax.lbfgs(learning_rate=0.1, linesearch=None)`, on the parity quadratic.
         const LBFGS_WITHOUT_LINESEARCH: [[f32; 9]; 5] = [
             [
@@ -405,6 +408,7 @@ mod tests {
             [0.03860979, 0.15870826, -0.07738377, -0.0, 0.11582937, 0.060231682, 0.23806217, -0.039662324, 0.019345937],
             [0.036414057, 0.14189716, -0.07148985, -0.0, 0.109242104, 0.05426351, 0.2128458, -0.035216924, 0.017872429],
         ];
+
         assert_parity(&parity_quadratic_updates(&Lbfgs::new(), 4), &LBFGS);
         let optimizer = Lbfgs::new().with_learning_rate(0.1).without_linesearch();
         assert_parity(&parity_quadratic_updates(&optimizer, 5), &LBFGS_WITHOUT_LINESEARCH);
