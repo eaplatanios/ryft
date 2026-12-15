@@ -95,6 +95,10 @@ pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` from `CUdevice_attribute`.
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
 
+/// `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` from `CUdevice_attribute`.
+#[cfg(feature = "cutile")]
+pub(crate) const DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: i32 = 102;
+
 /// `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
 
@@ -115,6 +119,18 @@ pub(crate) const MEMORY_ALLOCATION_TYPE_PINNED: u32 = 1;
 
 /// `CU_MEM_LOCATION_TYPE_DEVICE` identifies a device by its ordinal.
 pub(crate) const MEMORY_LOCATION_TYPE_DEVICE: u32 = 1;
+
+/// `CU_MEM_ALLOC_GRANULARITY_MINIMUM` requests the minimum physical allocation and mapping alignment.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ALLOCATION_GRANULARITY_MINIMUM: u32 = 0;
+
+/// `CU_MEM_ACCESS_FLAGS_PROT_READ` grants read-only access at one location.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ACCESS_READ: u32 = 1;
+
+/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE` grants read and write access at one location.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ACCESS_READ_WRITE: u32 = 3;
 
 /// Context that allocated a device address.
 pub(crate) const POINTER_ATTRIBUTE_CONTEXT: i32 = 1;
@@ -142,6 +158,10 @@ pub(crate) const NOT_SUPPORTED: i32 = 801;
 
 /// Signature of `cuDeviceGetAttribute` at the selected CUDA ABI version.
 pub(crate) type CuDeviceGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, device: i32) -> i32;
+
+/// Signature of `cuDeviceCanAccessPeer` for checking a directed peer mapping.
+#[cfg(feature = "collectives")]
+pub(crate) type CuDeviceCanAccessPeer = unsafe extern "C" fn(accessible: *mut i32, device: i32, peer: i32) -> i32;
 
 /// Signature of `cuCtxGetCurrent` at the selected CUDA ABI version.
 pub(crate) type CuCtxGetCurrent = unsafe extern "C" fn(context: *mut *mut CUctx_st) -> i32;
@@ -237,6 +257,29 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
+
+/// `CUmemAllocationProp_v1` with the device location inlined. The final eight bytes hold the optional compression,
+/// GPUDirect RDMA and usage flags and four reserved bytes. Ordinary allocations leave them all zero.
+#[cfg(feature = "cutile")]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct CudaMemoryAllocationProperties {
+    pub(crate) allocation_type: u32,
+    pub(crate) handle_types: u32,
+    pub(crate) location_type: u32,
+    pub(crate) device: i32,
+    pub(crate) windows_security_attributes: *mut c_void,
+    pub(crate) allocation_flags: [u8; 8],
+}
+
+/// `CUmemAccessDesc_v1` with the device location inlined.
+#[cfg(feature = "cutile")]
+#[repr(C)]
+pub(crate) struct CudaMemoryAccessDescriptor {
+    pub(crate) location_type: u32,
+    pub(crate) device: i32,
+    pub(crate) flags: u32,
+}
 
 /// `CUDA_MEM_ALLOC_NODE_PARAMS_v1` with the fields of `CUmemPoolProps_v1` and its location inlined. CUDA 12.0 reserves
 /// 64 bytes after the Windows security attributes. Later drivers use part of that space for additional pool properties,
@@ -633,7 +676,7 @@ driver_api! {
     @optional CollectiveApi, collective_api,
 
     /// Checks whether a device can access another device's memory.
-    can_access_peer: unsafe extern "C" fn(*mut i32, i32, i32) -> i32 = "cuDeviceCanAccessPeer",
+    can_access_peer: CuDeviceCanAccessPeer = "cuDeviceCanAccessPeer",
 
     /// Retains the primary context for a device.
     retain: unsafe extern "C" fn(*mut *mut CUctx_st, i32) -> i32 = "cuDevicePrimaryCtxRetain",
@@ -664,6 +707,39 @@ driver_api! {
 
     /// Copies device storage into a host slice.
     download: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32 = "cuMemcpyDtoH",
+}
+
+#[cfg(feature = "cutile")]
+driver_api! {
+    @optional VirtualMemoryApi, virtual_memory_api,
+
+    /// Checks whether a device can access another device's memory.
+    can_access_peer: CuDeviceCanAccessPeer = "cuDeviceCanAccessPeer",
+
+    /// Queries the allocation granularity for a device and its memory properties.
+    granularity: unsafe extern "C" fn(*mut usize, *const CudaMemoryAllocationProperties, u32) -> i32 =
+        "cuMemGetAllocationGranularity",
+
+    /// Reserves a range of virtual addresses.
+    reserve: unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> i32 = "cuMemAddressReserve",
+
+    /// Frees a previously reserved and unmapped virtual address range.
+    free: unsafe extern "C" fn(u64, usize) -> i32 = "cuMemAddressFree",
+
+    /// Creates physical storage and returns a generic allocation handle.
+    create: unsafe extern "C" fn(*mut u64, usize, *const CudaMemoryAllocationProperties, u64) -> i32 = "cuMemCreate",
+
+    /// Releases a handle without disturbing any outstanding mappings.
+    release: unsafe extern "C" fn(u64) -> i32 = "cuMemRelease",
+
+    /// Maps physical storage at a reserved address.
+    map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> i32 = "cuMemMap",
+
+    /// Sets access permissions for the mapped range on each listed device.
+    set_access: unsafe extern "C" fn(u64, usize, *const CudaMemoryAccessDescriptor, usize) -> i32 = "cuMemSetAccess",
+
+    /// Removes the mapping and returns the range to the reserved state.
+    unmap: unsafe extern "C" fn(u64, usize) -> i32 = "cuMemUnmap",
 }
 
 impl Api {
@@ -1055,6 +1131,29 @@ pub(crate) mod tests {
 
             state.diagnostic_result
         })
+    }
+
+    #[cfg(all(feature = "cutile", target_pointer_width = "64"))]
+    #[test]
+    fn test_cuda_memory_allocation_properties_layout() {
+        assert_eq!(size_of::<CudaMemoryAllocationProperties>(), 32);
+        assert_eq!(align_of::<CudaMemoryAllocationProperties>(), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, allocation_type), 0);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, handle_types), 4);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, location_type), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, device), 12);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, windows_security_attributes), 16);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, allocation_flags), 24);
+    }
+
+    #[cfg(all(feature = "cutile", target_pointer_width = "64"))]
+    #[test]
+    fn test_cuda_memory_access_descriptor_layout() {
+        assert_eq!(size_of::<CudaMemoryAccessDescriptor>(), 12);
+        assert_eq!(align_of::<CudaMemoryAccessDescriptor>(), 4);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, location_type), 0);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, device), 4);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, flags), 8);
     }
 
     #[cfg(target_pointer_width = "64")]
