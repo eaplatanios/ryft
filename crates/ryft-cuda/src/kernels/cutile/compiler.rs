@@ -38,12 +38,12 @@ use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
-    KernelSchedule, KernelSetting, NoKernelExtension, PeerBinding, PeerKernel, VerifiedKernel,
+    KernelSchedule, KernelSetting, NoKernelExtension, PeerKernel, VerifiedKernel,
 };
 
 use crate::kernels::cutile::{
     COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, Error, MAXIMUM_MANIFEST_BYTES,
-    Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key,
+    Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key, staging_bytes,
 };
 
 /// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler owns
@@ -149,9 +149,10 @@ impl Compiler {
         &self.tileiras
     }
 
-    /// Compiles the same physical program for both ranks of a [`PeerKernel`] with default [`Options`]. Only the
-    /// declared peer parameters receive Tile IR unicast pointers. Before launching either rank the caller must provide
-    /// NVLink access to immutable inputs and exclusively owned outputs on the other GPU.
+    /// Compiles the same physical program for both ranks of a [`PeerKernel`] with default [`Options`].
+    /// Unicast pointers address peer inputs, peer outputs and any remote staging storage. The
+    /// [launcher](crate::collectives::CudaPeerKernel) supplies the NVLink mappings and resets the publication flags
+    /// before either rank starts. A staged copy tile and a consumer's flag tile must each fit in 64 KiB.
     ///
     /// # Errors
     ///
@@ -165,7 +166,7 @@ impl Compiler {
         schedule: &KernelSchedule,
     ) -> Result<CompiledPeerKernel, Error> {
         let verified = kernel.definition().verify()?;
-        let compiled = self.compile_with_peers(&verified, kernel.peers(), target, &Options::default(), schedule)?;
+        let compiled = self.compile_with_peers(&verified, Some(kernel), target, &Options::default(), schedule)?;
         Ok(CompiledPeerKernel { definition: kernel.clone(), compiled })
     }
 
@@ -173,13 +174,14 @@ impl Compiler {
     fn compile_with_peers(
         &self,
         kernel: &VerifiedKernel<'_>,
-        peers: &[PeerBinding],
+        peer: Option<&PeerKernel>,
         target: Target,
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, Error> {
         let deadline = self.validate_invocation(options)?;
-        let lowered = lowering::lower_with_peers(kernel, peers, target, options, schedule)?;
+        let lowered = lowering::lower_with_peers(kernel, peer, target, options, schedule)?;
+        let peers = peer.map_or(&[][..], PeerKernel::peers);
         let semantic_key = semantic_key(kernel, peers)?;
 
         let (versions, pinned) = self.versions(options, deadline)?;
@@ -217,6 +219,7 @@ impl Compiler {
                 symbol: "ryft_cutile_kernel".into(),
                 calling_convention: "cutile_python_v2".into(),
                 source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
+                staging_bytes: staging_bytes(peer),
                 grid: lowered.grid(),
                 parameters: lowered.into_parameters(),
                 block: [1, 1, 1],
@@ -641,7 +644,7 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-        self.compile_with_peers(kernel, &[], *target, options, schedule)
+        self.compile_with_peers(kernel, None, *target, options, schedule)
             .map_err(KernelCompilationError::from)
     }
 }
@@ -1038,7 +1041,7 @@ mod tests {
     use indoc::indoc;
 
     use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
-    use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
+    use ryft_kernels::{KERNEL_CALL_OPERATION_NAME, PeerBinding};
 
     use crate::kernels::cutile::tests::{definition, dot_definition, peer_copy, private_copy};
 

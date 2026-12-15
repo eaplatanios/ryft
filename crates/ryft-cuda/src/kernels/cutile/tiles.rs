@@ -17,14 +17,16 @@
 //!
 //! The builder applies five passes before emitting the verified module.
 //!
-//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
-//!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
-//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens. A
-//!      caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively treating
-//!      all parameters as potentially aliased. A load waits for the last store and joins the last operation. A store or
-//!      atomic read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses
-//!      memory carries the token of the last operation after its other values, followed by the token of the last store
-//!      when it writes memory.
+//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads,
+//!      unused loops and conditions that perform no memory writes, and unused loop-carried values and condition
+//!      results.
+//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
+//!      A caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively
+//!      treating all parameters as potentially aliased. A load waits for the last store or acquire and joins the
+//!      last operation. An acquire also orders all subsequent reads of the published data. A store or atomic
+//!      read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses memory
+//!      carries the token of the last operation after its other values, followed by the token of the last store when
+//!      it writes memory.
 //!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it. The
 //!      fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
@@ -213,6 +215,30 @@ impl Function {
         }
         let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
         self.append(Opcode::StoreViewTko, [&[tile, view], indices].concat(), vec![], attributes);
+        Ok(())
+    }
+
+    /// Loads the publication flags of a complete input window. The resulting token also orders later loads.
+    pub(super) fn acquire(&mut self, flags: Value, window: Value) -> Result<Value, Error> {
+        let tile = self.partition_tile(flags, &[window])?;
+        let attributes = vec![
+            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)),
+            ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ];
+        Ok(self.append(Opcode::LoadViewTko, vec![flags, window], vec![tile], attributes)[0])
+    }
+
+    /// Publishes a completed copy to a reader on another device after all preceding memory operations.
+    pub(super) fn release(&mut self, flags: Value, chunk: Value) -> Result<(), Error> {
+        let ready = self.full(&[1], ScalarType::I32, 1)?;
+        if self.partition_tile(flags, &[chunk])? != *self.r#type(ready) {
+            return Err(invalid("publication requires one `i32` flag per chunk"));
+        }
+        let attributes = vec![
+            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Release as i64)),
+            ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ];
+        self.append(Opcode::StoreViewTko, vec![ready, flags, chunk], vec![], attributes);
         Ok(())
     }
 
@@ -1288,8 +1314,14 @@ impl Function {
                     };
                     operation.attributes.push(("operandSegmentSizes", operand_segments(groups)));
                     operation.operands.push(tokens.last_store);
+
                     let token = self.value(Type::Token);
                     operation.results.push(token);
+
+                    if operation.is_acquire() {
+                        tokens.last_store = token;
+                    }
+
                     operations.push(operation);
 
                     let join = self.operation(
@@ -1615,6 +1647,14 @@ struct Operation {
     blocks: Vec<Block>,
 }
 
+impl Operation {
+    /// An acquire orders subsequent reads, including those reached through a loop or condition.
+    fn is_acquire(&self) -> bool {
+        self.attributes
+            .contains(&("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)))
+    }
+}
+
 /// Loop that encloses the operations that [`Dependencies::visit`] walks.
 #[derive(Copy, Clone)]
 struct EnclosingLoop<'o> {
@@ -1736,7 +1776,7 @@ enum Access {
     /// Loads only.
     Load,
 
-    /// At least one store or atomic update.
+    /// At least one store, atomic update or acquire that orders later loads.
     Store,
 }
 
@@ -1746,7 +1786,7 @@ struct Tokens {
     /// Token that is ready once every memory operation so far has completed.
     last_operation: Value,
 
-    /// Token that is ready once every store or atomic update so far has completed.
+    /// Token that is ready once every store, atomic update and acquire so far has completed.
     last_store: Value,
 }
 
@@ -1891,6 +1931,7 @@ fn access(block: &Block) -> Access {
         .operations
         .iter()
         .map(|operation| match operation.opcode {
+            Opcode::LoadViewTko if operation.is_acquire() => Access::Store,
             Opcode::LoadViewTko | Opcode::LoadPtrTko => Access::Load,
             Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => Access::Store,
             _ => operation.blocks.iter().map(access).max().unwrap_or(Access::None),

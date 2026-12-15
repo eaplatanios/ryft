@@ -1,8 +1,9 @@
 //! Virtual memory shared by a pair of CUDA devices.
 //!
 //! Both contexts use one address for each allocation. Only the owner can write an input. Only the sender can
-//! write a remote output. Uploads finish before either launch and readback starts after both kernels complete.
-//! Unknown completion leaves the mapping intact until process exit.
+//! write a remote output or a staged copy. The owner clears staging flags before either kernel starts. Only the
+//! sender can set them during execution. Uploads finish before either launch and readback starts after both kernels
+//! complete. Unknown completion leaves the mapping intact until process exit.
 
 use ryft_kernels::KernelParameterAccess;
 
@@ -39,6 +40,16 @@ impl Storage {
             }
         };
 
+        Self::allocate(driver, devices, bytes, permissions)
+    }
+
+    /// The owner resets the flags and the peer sets them. Their writes occur in separate stream phases.
+    pub(super) fn flags(driver: &CudaDriver, devices: [i32; 2], bytes: usize) -> Result<Self, Error> {
+        Self::allocate(driver, devices, bytes, [ffi::MEMORY_ACCESS_READ_WRITE; 2])
+    }
+
+    /// Reserves a single range of device addresses and maps it with the selected access on each device.
+    fn allocate(driver: &CudaDriver, devices: [i32; 2], bytes: usize, permissions: [u32; 2]) -> Result<Self, Error> {
         if bytes == 0 {
             return Err(Error::invalid_argument("peer storage requires a nonempty allocation"));
         }
@@ -236,6 +247,7 @@ pub(crate) mod tests {
             b"cuMemRelease" => release as *mut c_void,
             b"cuMemMap" => map as *mut c_void,
             b"cuMemSetAccess" => set_access as *mut c_void,
+            b"cuMemsetD8Async" => fill as *mut c_void,
             b"cuMemUnmap" => unmap as *mut c_void,
             _ => return None,
         })
@@ -322,7 +334,7 @@ pub(crate) mod tests {
         record("cuMemMap")
     }
 
-    /// Device five receives input access and device six receives output access. Each mapping has one writer.
+    /// Devices five and six receive input and output access. Device seven shares a flag array with its owner.
     unsafe extern "C" fn set_access(
         address: u64,
         size: usize,
@@ -336,11 +348,19 @@ pub(crate) mod tests {
         // SAFETY: The caller supplies a live array of two access descriptors.
         let (owner, peer) = unsafe { (&*descriptors, &*descriptors.add(1)) };
         if (owner.location_type, owner.device, peer.location_type) != (1, 2, 1)
-            || !matches!((peer.device, owner.flags, peer.flags), (5, 3, 1) | (6, 1, 3))
+            || !matches!((peer.device, owner.flags, peer.flags), (5, 3, 1) | (6, 1, 3) | (7, 3, 3))
         {
             return 1;
         }
         record("cuMemSetAccess")
+    }
+
+    /// Checks that only the active flags are cleared on a private stream.
+    unsafe extern "C" fn fill(address: u64, value: u8, bytes: usize, stream: *mut ffi::CUstream_st) -> i32 {
+        if (address, value, bytes) != (0x10000, 0, 4100) || stream.is_null() {
+            return 1;
+        }
+        record("cuMemsetD8Async")
     }
 
     /// Unmaps exactly the pages supplied to the map call.
@@ -438,6 +458,19 @@ pub(crate) mod tests {
                 if matches!(errors.as_slice(), [Error::Driver { code: 1, .. }, Error::Driver { code: 2, .. }]),
         ));
         assert_eq!(calls()[5..], ["cuMemSetAccess", "cuMemUnmap"]);
+    }
+
+    #[test]
+    fn test_storage_flags() {
+        let driver = test_driver();
+        let mut flags = Storage::flags(&driver, [2, 7], 4100).unwrap();
+        let memory = driver.api().virtual_memory_api().unwrap();
+
+        // SAFETY: The test driver checks only the stream identity and allocation bounds.
+        let status = unsafe { (memory.fill())(flags.address(), 0, 4100, std::ptr::dangling_mut()) };
+        assert_eq!(status, ffi::SUCCESS);
+        assert_eq!(flags.release(&driver), Ok(()));
+        assert_eq!(calls()[5..], ["cuMemSetAccess", "cuMemsetD8Async", "cuMemUnmap", "cuMemAddressFree"]);
     }
 
     #[test]

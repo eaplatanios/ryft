@@ -20,8 +20,11 @@
 //! source of each peer input and the destination of each output. The binary and manifest contain no device addresses.
 //!
 //! The launcher makes inputs available before either rank starts and waits for both ranks before publishing outputs.
-//! Each output has only one writer rank. Ordinary loads and stores use [weak ordering] without an explicit scope
-//! because no other rank can observe a write during execution.
+//! Each output has only one writer rank. Ordinary loads and stores use [weak ordering]. With
+//! [bounded staging](ryft_kernels::PeerStaging), a producer copies one chunk of a local input to the peer's scratch
+//! allocation and publishes one flag with system release. The consumer uses system acquire to check every flag for
+//! its window once. It uses the immutable peer input directly when any flag is missing. The two ranks use the same
+//! virtual address for each shared allocation.
 //!
 //! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration via
 //! [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
@@ -149,7 +152,7 @@ impl Error {
     }
 }
 
-/// Minimum CUDA toolkit `(major, minor)` release whose `tileiras` and `ptxas` tools are compatible with this lowering.
+/// Minimum CUDA toolkit `(major, minor)` for local kernels. [Peer kernels](PeerKernel) require 13.5 or later.
 pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = {
     let version = bytecode_version(&[]);
     (version.major as u32, version.minor as u32)
@@ -167,6 +170,7 @@ pub fn lowering_sha256() -> String {
         include_str!("lowering/mod.rs"),
         include_str!("lowering/memory.rs"),
         include_str!("lowering/reductions.rs"),
+        include_str!("lowering/staging.rs"),
         include_str!("tiles.rs"),
         include_str!("compiler.rs"),
         "cutile-ir=0.5.1;schema=1",
@@ -477,16 +481,17 @@ impl CompiledKernel {
         manifest: &[u8],
         cubin: Vec<u8>,
     ) -> Result<Self, Error> {
-        Self::restore(kernel, &[], manifest, cubin)
+        Self::restore(kernel, None, manifest, cubin)
     }
 
     /// Repeats lowering with the supplied bindings, including when an ordinary kernel has the same physical ABI.
     fn restore(
         kernel: &VerifiedKernel<'_>,
-        peers: &[PeerBinding],
+        peer: Option<&PeerKernel>,
         manifest: &[u8],
         cubin: Vec<u8>,
     ) -> Result<Self, Error> {
+        let peers = peer.map_or(&[][..], PeerKernel::peers);
         Self::validate_size(manifest.len(), cubin.len())?;
         let parsed: Manifest = serde_json::from_slice(manifest)?;
         let configuration: Configuration = serde_json::from_slice(&parsed.configuration_key)?;
@@ -517,7 +522,7 @@ impl CompiledKernel {
 
         let source = lowering::lower_with_peers(
             kernel,
-            peers,
+            peer,
             configuration.target,
             &configuration.lowering_options(),
             &configuration.schedule(),
@@ -527,6 +532,10 @@ impl CompiledKernel {
             return Err(Error::Artifact {
                 message: "manifest source digest does not match the current cuTile lowering".into(),
             });
+        }
+
+        if parsed.staging_bytes != staging_bytes(peer) {
+            return Err(Error::Artifact { message: "manifest does not match the peer staging storage".into() });
         }
 
         if parsed.parameters != source.parameters() || parsed.grid != source.grid() {
@@ -562,6 +571,12 @@ impl CompiledKernel {
             arguments.push(CudaKernelParameterBinding::Array(index));
             arguments
                 .extend(parameter.shape.into_iter().chain(parameter.strides).map(CudaKernelParameterBinding::from));
+        }
+
+        // Staged launches bind the local and remote replicas followed by the local and remote flags.
+        if parsed.staging_bytes.is_some() {
+            let first = kernel.definition().operation().parameters().len();
+            arguments.extend((first..first + 4).map(CudaKernelParameterBinding::Array));
         }
 
         let abi = arguments.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>();
@@ -681,7 +696,7 @@ impl CompiledPeerKernel {
     /// with a different binding even if both source inputs share the same type.
     pub fn from_manifest(kernel: &PeerKernel, manifest: &[u8], cubin: Vec<u8>) -> Result<Self, Error> {
         let verified = kernel.definition().verify()?;
-        let compiled = CompiledKernel::restore(&verified, kernel.peers(), manifest, cubin)?;
+        let compiled = CompiledKernel::restore(&verified, Some(kernel), manifest, cubin)?;
         Ok(Self { definition: kernel.clone(), compiled })
     }
 
@@ -1039,6 +1054,10 @@ struct Manifest {
     /// Explicit array constraints in canonical parameter order.
     parameters: Vec<Parameter>,
 
+    /// Local replica and flag bytes per device, before CUDA allocation rounding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging_bytes: Option<[usize; 2]>,
+
     /// Physical tile grid.
     grid: [u32; 3],
 
@@ -1056,6 +1075,11 @@ struct Manifest {
 
     /// Digest of the Tile IR bytecode from which the cubin was compiled.
     source_sha256: String,
+}
+
+/// Returns the two scratch allocation sizes derived from a checked peer binding.
+fn staging_bytes(kernel: Option<&PeerKernel>) -> Option<[usize; 2]> {
+    kernel.and_then(PeerKernel::staging).map(|layout| [layout.data_bytes(), layout.flag_bytes()])
 }
 
 /// Ordinary kernels retain the original bytecode contract. Peer access requires the unicast classification.
@@ -1300,6 +1324,7 @@ pub(crate) mod tests {
             symbol: "ryft_cutile_kernel".into(),
             calling_convention: "cutile_python_v2".into(),
             parameters: lowered.parameters().to_vec(),
+            staging_bytes: None,
             grid: lowered.grid(),
             block: [1, 1, 1],
             shared_memory_bytes: 0,
@@ -1341,6 +1366,19 @@ pub(crate) mod tests {
         let definition =
             KernelDefinition::trace(call, |(references, _)| references[1].write(&references[3].read()?)).unwrap();
         PeerKernel::new(definition, vec![PeerBinding::Input { parameter: 3, source }]).unwrap()
+    }
+
+    /// The second grid axis selects the window. Four consumers share two chunks, each supplied by one producer.
+    pub(super) fn staged_copy() -> PeerKernel {
+        #[kernel(crate = "ryft_kernels", grid(group = 4, row = 3))]
+        fn copy(
+            #[input(data_type = F32, rank = 2)] local: &Array,
+            #[input(peer = local, chunk_elements = 8, block = [2, 8], index = [row, 0])] remote: &Array,
+            #[output(data_type = F32, shape = [6, 32], block = [2, 8], index = [row, group])] out: &mut Array,
+        ) {
+            out.store(remote.load());
+        }
+        copy::definition(&ArrayType::new_static(DataType::F32, [6, 8])).unwrap()
     }
 
     /// Creates an unsharded product of two 32×32 F32 inputs that applies `operation`.
@@ -1435,6 +1473,7 @@ pub(crate) mod tests {
             include_str!("lowering/mod.rs"),
             include_str!("lowering/memory.rs"),
             include_str!("lowering/reductions.rs"),
+            include_str!("lowering/staging.rs"),
             include_str!("tiles.rs"),
             include_str!("compiler.rs"),
             "cutile-ir=0.5.1;schema=1",
@@ -2008,23 +2047,32 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn test_compiled_peer_kernel_from_manifest() {
-        let peer = peer_copy(0);
+    /// Matches the peer compiler's metadata without requiring a native toolchain.
+    fn peer_manifest(peer: &PeerKernel, cubin: &[u8]) -> Manifest {
         let kernel = peer.definition().verify().unwrap();
-        let cubin = crate::tests::test_cubin(100, &[]);
-        let mut metadata = manifest(&kernel, &cubin);
+        let mut metadata = manifest(&kernel, cubin);
         let target = Target::new(10, 0).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::new();
         let configuration = Configuration::new(test_toolchain(), target, &options, &schedule);
-        let source = lowering::lower_with_peers(&kernel, peer.peers(), target, &options, &schedule).unwrap();
+        let source = lowering::lower_with_peers(&kernel, Some(peer), target, &options, &schedule).unwrap();
+        metadata.staging_bytes = staging_bytes(Some(peer));
+        metadata.grid = source.grid();
         metadata.versions.tileiras = "13.5.0".into();
         metadata.versions.ptxas = "13.5.1".into();
         metadata.target = target.architecture();
         metadata.configuration_key = serde_json::to_vec(&configuration).unwrap();
         metadata.source_sha256 = hex::encode(Sha256::digest(source.bytecode()));
         metadata.semantic_digest = hex::encode(Sha256::digest(semantic_key(&kernel, peer.peers()).unwrap()));
+        metadata
+    }
+
+    #[test]
+    fn test_compiled_peer_kernel_from_manifest() {
+        let peer = peer_copy(0);
+        let kernel = peer.definition().verify().unwrap();
+        let cubin = crate::tests::test_cubin(100, &[]);
+        let mut metadata = peer_manifest(&peer, &cubin);
         let manifest = serde_json::to_vec(&metadata).unwrap();
         let restored = CompiledPeerKernel::from_manifest(&peer, &manifest, cubin.clone()).unwrap();
         assert_eq!(restored.manifest(), manifest);
@@ -2050,6 +2098,38 @@ pub(crate) mod tests {
             CompiledPeerKernel::from_manifest(&peer, &serde_json::to_vec(&metadata).unwrap(), cubin),
             Err(Error::Artifact { message })
                 if message == "manifest does not match the kernel, ABI, toolchain, or bytes",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_peer_kernel_from_manifest_staging() {
+        let peer = staged_copy();
+        let cubin = crate::tests::test_cubin(100, &[]);
+        let mut metadata = peer_manifest(&peer, &cubin);
+        let encoded = serde_json::to_vec(&metadata).unwrap();
+        let restored = CompiledPeerKernel::from_manifest(&peer, &encoded, cubin.clone()).unwrap();
+        assert_eq!(metadata.staging_bytes, Some([192, 24]));
+        assert_eq!(metadata.grid, [18, 1, 1]);
+        let scratch = [3, 4, 5, 6].map(CudaKernelParameterBinding::Array);
+        assert_eq!(&restored.compiled().arguments()[15..], &scratch);
+
+        for sizes in [None, Some([192, 20]), Some([128, 24])] {
+            metadata.staging_bytes = sizes;
+            let encoded = serde_json::to_vec(&metadata).unwrap();
+            assert!(matches!(
+                CompiledPeerKernel::from_manifest(&peer, &encoded, cubin.clone()),
+                Err(Error::Artifact { message }) if message == "manifest does not match the peer staging storage",
+            ));
+        }
+
+        let changed = PeerKernel::new(
+            peer.definition().clone(),
+            vec![PeerBinding::StagedInput { parameter: 1, source: 0, chunk_elements: 4 }],
+        )
+        .unwrap();
+        assert!(matches!(
+            CompiledPeerKernel::from_manifest(&changed, &encoded, cubin),
+            Err(Error::Artifact { message }) if message == "manifest does not match the canonical kernel identity",
         ));
     }
 

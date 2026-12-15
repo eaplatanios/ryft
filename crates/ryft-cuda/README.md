@@ -206,6 +206,12 @@ With `cutile`, a `#[kernel]` can read another GPU's input with `#[input(peer = l
 that GPU with `#[output(peer, ...)]`. The two devices run the same body. Each input stays immutable and each output has
 one writer. A kernel cannot consume a result that its peer is still producing.
 
+For repeated reads, add `chunk_elements` to one peer input. For example,
+`#[input(peer = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]` assigns one producer per
+row. A consumer checks the 16 flags for its complete window once. It uses the local copy only if all 16 are ready.
+Otherwise it reads the immutable peer input immediately. Each GPU needs an extra copy of the input and one four-byte
+flag per chunk. Both the copy tile and the group of flags checked together must fit in 64 KiB.
+
 Pass the local input types to the kernel's `definition` function. Call `Compiler::compile_peer` with that `PeerKernel`,
 then use `collectives::CudaPeerKernel` to upload both ranks' local arrays, submit work and download the results. Await
 completion before reading either rank's outputs. This launcher uses the CUDA driver directly. It requires 64-bit Linux,
@@ -365,10 +371,12 @@ Zero-sized external arrays are rejected before compilation because the shared ru
 A grid with a zero extent over non-empty arrays remains a valid no-op.
 
 Within a block, the lowering treats all parameters as potentially aliased and uses Tile IR tokens to order loads after
-the last store or atomic update. Tokens provide no ordering between blocks. When the compiler splits a whole-array map
-across blocks, the direct launcher and graph capture compare the device address ranges of the output and each input.
-Read-only inputs may overlap freely. Disjoint buffers and exact in-place updates require no extra device work. XLA
-already manages functional buffers and their declared aliases.
+the last store, atomic update or acquire. A staged producer uses system release after copying its chunk. The consumer
+uses system acquire before reading it. Tokens alone provide no ordering between blocks.
+
+When the compiler splits a whole-array map across blocks, the direct launcher and graph capture compare the device
+address ranges of the output and each input. Read-only inputs may overlap freely. Disjoint buffers and exact in-place
+updates require no extra device work. XLA already manages functional buffers and their declared aliases.
 
 For example, if the output starts one element into the input, another block could overwrite a value before it is read.
 Ryft normally copies the full input to temporary storage and launches the kernel against that copy. For large maps with

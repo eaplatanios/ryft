@@ -1,8 +1,12 @@
 //! Execution of a cuTile program with immutable inputs on two local GPUs.
 //!
-//! Each rank owns its local inputs and the outputs it will receive. A peer parameter uses a virtual address
-//! on the other rank. Only one kernel can write each output. Both uploads finish before either kernel launches,
-//! and neither kernel consumes a result of the other, so either one can finish before the other starts.
+//! Each rank owns its local inputs and the outputs it will receive. A peer parameter uses a virtual address on the
+//! other rank. Only one kernel can write each output. Both uploads finish before either kernel launches, and neither
+//! kernel consumes a result of the other, so either one can finish before the other starts.
+//!
+//! For a [staged input](ryft_kernels::PeerStaging) each device also owns a copy and one flag per chunk. The receiver
+//! can read the copy only after acquiring all flags for its window. Until then it reads the original input directly.
+//! The launcher clears both sets of flags before each pair of kernels, even on repeated submissions.
 
 use std::ptr;
 
@@ -12,7 +16,7 @@ use ryft_kernels::{KernelParameterAccess, PeerBinding};
 use crate::collectives::storage::{Storage, validate_pair};
 use crate::collectives::{Completion, CudaCollectiveGeneration, CudaCollectiveSubmission, State};
 use crate::drivers::CudaDriver;
-use crate::ffi::{CUctx_st, CUevent_st, CUstream_st, CollectiveApi, EVENT_DISABLE_TIMING, NOT_READY};
+use crate::ffi::{CUctx_st, CUevent_st, CUstream_st, CollectiveApi, EVENT_DISABLE_TIMING, NOT_READY, VirtualMemoryApi};
 use crate::kernels::cutile::{CompiledPeerKernel, PEER_PARAMETER_ALIGNMENT};
 use crate::{
     CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaKernelLauncher, CudaKernelParameterBinding,
@@ -99,6 +103,7 @@ impl CudaPeerKernel {
 
         let mut pair = Box::new(Pair {
             cuda: driver.api().collective_api()?,
+            memory: driver.api().virtual_memory_api()?,
             launcher: CudaKernelLauncher::new(CudaVersion::CUDA_13_0)?,
             ranks: devices.map(|device| Rank { device, ..Rank::default() }),
             driver,
@@ -130,7 +135,8 @@ impl CudaPeerKernel {
         self.state.upload(|| pair.upload(inputs))
     }
 
-    /// Starts a launch on both devices. The same generation can be submitted repeatedly.
+    /// Starts a launch on both devices. The same generation can be submitted repeatedly. For staged inputs,
+    /// each launch depends on both devices finishing their flag resets. No kernel waits for its peer to launch.
     ///
     /// # Errors
     ///
@@ -190,6 +196,9 @@ struct Pair {
     /// Additional driver functions for primary contexts, streams and device storage.
     cuda: CollectiveApi,
 
+    /// Clears mapped flags without a host transfer or a lookup on the submission path.
+    memory: VirtualMemoryApi,
+
     /// Keeps a copy of the kernel module loaded in each context across submissions.
     launcher: CudaKernelLauncher,
 
@@ -244,16 +253,18 @@ impl Pair {
             let mut shared = vec![false; parameters.len()];
             for &binding in definition.peers() {
                 let position = match binding {
-                    PeerBinding::Input { source, .. } => source,
+                    PeerBinding::Input { source, .. } | PeerBinding::StagedInput { source, .. } => source,
                     PeerBinding::Output { parameter } => parameter,
                 };
                 shared[position] = true;
             }
 
-            for index in 0..2 {
+            let mut copies = [0; 2];
+            for (index, copy) in copies.iter_mut().enumerate() {
                 let peer = self.ranks[1 - index].device;
                 let rank = &mut self.ranks[index];
                 rank.select(&self.driver)?;
+                let devices = [rank.device, peer];
 
                 for (position, array) in self.kernel.compiled().parameter_types().iter().enumerate() {
                     let access = parameters[position].access();
@@ -269,10 +280,7 @@ impl Pair {
                         .storage_byte_len();
 
                     let address = if shared[position] {
-                        let storage = Storage::new(&self.driver, [rank.device, peer], bytes, access)?;
-                        let address = storage.address();
-                        rank.shared.push(storage);
-                        address
+                        rank.share(Storage::new(&self.driver, devices, bytes, access)?)
                     } else {
                         let mut address = 0;
 
@@ -285,15 +293,21 @@ impl Pair {
                         address
                     };
 
-                    if !address.is_multiple_of(PEER_PARAMETER_ALIGNMENT) {
-                        return Err(Error::internal("CUDA returned a misaligned peer kernel allocation"));
-                    }
-
                     rank.addresses.push(address);
 
                     if access == KernelParameterAccess::WriteOnly {
                         rank.outputs.push((address, bytes));
                     }
+                }
+
+                if let Some(staging) = definition.staging() {
+                    *copy = rank.share(Storage::new(
+                        &self.driver,
+                        devices,
+                        staging.data_bytes(),
+                        KernelParameterAccess::WriteOnly,
+                    )?);
+                    rank.flags = rank.share(Storage::flags(&self.driver, devices, staging.flag_bytes())?);
                 }
             }
 
@@ -302,7 +316,7 @@ impl Pair {
             let [first, second] = &mut self.ranks;
             for &binding in definition.peers() {
                 match binding {
-                    PeerBinding::Input { parameter, source } => {
+                    PeerBinding::Input { parameter, source } | PeerBinding::StagedInput { parameter, source, .. } => {
                         first.addresses[parameter] = second.addresses[source];
                         second.addresses[parameter] = first.addresses[source];
                     }
@@ -311,6 +325,19 @@ impl Pair {
                     }
                 }
             }
+
+            if definition.staging().is_some() {
+                first.addresses.extend([copies[0], copies[1], first.flags, second.flags]);
+                second.addresses.extend([copies[1], copies[0], second.flags, first.flags]);
+            }
+
+            // The compiler assumes aligned bases for every parameter, including the extra staging arguments.
+            for &address in first.addresses.iter().chain(&second.addresses) {
+                if !address.is_multiple_of(PEER_PARAMETER_ALIGNMENT) {
+                    return Err(Error::internal("CUDA returned a misaligned peer kernel allocation"));
+                }
+            }
+
             Ok(())
         })
     }
@@ -342,37 +369,72 @@ impl Pair {
         })
     }
 
-    /// Binds the compiled kernel arguments on each device. If either launch fails, the caller retains both ranks
-    /// because the other kernel may already be reading its peer's inputs.
+    /// Binds the compiled kernel arguments on each device. If any reset, wait or launch fails, the caller retains
+    /// both ranks because either stream may already have outstanding work.
     fn submit(&self) -> Result<(), Error> {
-        let api = self.driver.api();
         self.driver.with_saved_context(|| {
+            self.reset_flags()?;
             for rank in &self.ranks {
-                rank.select(&self.driver)?;
-
-                let mut arguments = Vec::with_capacity(self.kernel.compiled().arguments().len());
-                for binding in self.kernel.compiled().arguments() {
-                    arguments.push(match *binding {
-                        CudaKernelParameterBinding::Array(index) => {
-                            // SAFETY: Inputs name immutable storage. Output mappings have exactly one writer.
-                            // All bindings remain live and unchanged through both completion events.
-                            unsafe { CudaDevicePointer::from_c_api(rank.addresses[index] as *mut _)? }.into()
-                        }
-                        CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::Scalar(value),
-                    });
-                }
-
-                // SAFETY: Both contexts and streams remain live. The trusted program and its canonical ABI come from
-                // one compiled kernel. Each output has a single writer and both uploads have completed.
-                unsafe {
-                    let stream = CudaStream::from_c_api(rank.stream.cast())?;
-                    self.launcher.launch(self.kernel.artifact(), &CudaKernelLaunch::new(stream, arguments))?;
-                    api.validate_status((api.event_record())(rank.completed, rank.stream), "cuEventRecord")?;
-                }
+                self.launch(rank)?;
             }
-
             Ok(())
         })
+    }
+
+    /// Records both clears before either wait, so neither stream can wait for work that depends on the other wait.
+    /// Each [wait](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EVENT.html) captures the latest record
+    /// at enqueue time. Both waits precede the first reuse of an event to record kernel completion.
+    fn reset_flags(&self) -> Result<(), Error> {
+        let Some(staging) = self.kernel.definition().staging() else { return Ok(()) };
+        let api = self.driver.api();
+        for rank in &self.ranks {
+            rank.select(&self.driver)?;
+            // SAFETY: Both previous kernels are idle. Each private stream clears only its own writable mapping.
+            // Both ranks retain these addresses and events until all work on both streams completes.
+            unsafe {
+                api.validate_status(
+                    (self.memory.fill())(rank.flags, 0, staging.flag_bytes(), rank.stream),
+                    "cuMemsetD8Async",
+                )?;
+                api.validate_status((api.event_record())(rank.completed, rank.stream), "cuEventRecord")?;
+            }
+        }
+
+        for (index, rank) in self.ranks.iter().enumerate() {
+            rank.select(&self.driver)?;
+            let peer = &self.ranks[1 - index];
+            // SAFETY: The local stream orders its own clear. CUDA permits waiting on the other context's event.
+            api.validate_status(
+                unsafe { (self.cuda.stream_wait())(rank.stream, peer.completed, 0) },
+                "cuStreamWaitEvent",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enqueues one kernel and records its completion after any local and remote reset dependencies.
+    fn launch(&self, rank: &Rank) -> Result<(), Error> {
+        rank.select(&self.driver)?;
+        let api = self.driver.api();
+        let mut arguments = Vec::with_capacity(self.kernel.compiled().arguments().len());
+        for binding in self.kernel.compiled().arguments() {
+            arguments.push(match *binding {
+                CudaKernelParameterBinding::Array(index) => {
+                    // SAFETY: Both ranks retain the checked addresses through both completion events.
+                    unsafe { CudaDevicePointer::from_c_api(rank.addresses[index] as *mut _)? }.into()
+                }
+                CudaKernelParameterBinding::Scalar(value) => CudaKernelArgument::Scalar(value),
+            });
+        }
+
+        // SAFETY: Both contexts and streams remain live. The trusted program and its canonical ABI come from
+        // one compiled kernel. Inputs stay immutable and each output has one writer. Both resets precede the
+        // launch and the staged copy has one writer per chunk with system release and acquire on its flag.
+        unsafe {
+            let stream = CudaStream::from_c_api(rank.stream.cast())?;
+            self.launcher.launch(self.kernel.artifact(), &CudaKernelLaunch::new(stream, arguments))?;
+            api.validate_status((api.event_record())(rank.completed, rank.stream), "cuEventRecord")
+        }
     }
 
     /// Copies the selected rank's local outputs after the submission has published both results.
@@ -460,14 +522,17 @@ struct Rank {
     /// Nonblocking stream used for every launch on this rank.
     stream: *mut CUstream_st,
 
-    /// Event recorded after this rank's launch. The peer may still be accessing local storage when it completes.
+    /// Event recorded after a flag reset and then after launch. Both launch records must complete before reuse.
     completed: *mut CUevent_st,
 
     /// Device addresses of local allocations used only by this rank's kernel.
     private: Vec<u64>,
 
-    /// Local allocations mapped for the peer to read inputs or write outputs.
+    /// Local allocations mapped for peer access, including any staged copies and flags.
     shared: Vec<Storage>,
+
+    /// Address of the flag array in shared storage or zero when the program uses direct reads only.
+    flags: u64,
 
     /// Launch addresses in parameter order. Peer bindings replace the corresponding entries with remote addresses.
     addresses: Vec<u64>,
@@ -483,6 +548,13 @@ impl Rank {
         driver
             .api()
             .validate_status(unsafe { (driver.api().context_set_current())(self.context) }, "cuCtxSetCurrent")
+    }
+
+    /// Retains a mapping for cleanup and returns its common address for the launch arguments.
+    fn share(&mut self, storage: Storage) -> u64 {
+        let address = storage.address();
+        self.shared.push(storage);
+        address
     }
 
     /// Attempts each independent cleanup, including resources acquired before an initialization failure.
@@ -526,10 +598,12 @@ impl Rank {
 
 #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, DataType};
-    use ryft_kernels::{KernelPending, KernelSchedule};
+    use ryft_core::{ArrayType, DataType, bf16};
+    use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel};
     use ryft_macros::kernel;
 
     use crate::kernels::cutile::{Compiler, Target};
@@ -606,6 +680,120 @@ mod tests {
             }
 
             assert_eq!(pair.shutdown(), Ok(()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
+    fn test_cuda_peer_kernel_submit_staged_gpu() {
+        /// Each consumer needs two chunks. A stale flag could expose one or both rows from a cancelled launch.
+        #[kernel(crate = "ryft_kernels", grid(row = 2))]
+        fn copy(
+            #[input(data_type = F32, rank = 2)] local: &Array,
+            #[input(peer = local, chunk_elements = 4, block = [2, 4], index = [row, 0])] remote: &Array,
+            #[output(data_type = F32, shape = [4, 4], block = [2, 4], index = [row, 0])] result: &mut Array,
+        ) {
+            result.store(remote.load());
+        }
+
+        let definition = copy::definition(&ArrayType::new_static(DataType::F32, [4, 4])).unwrap();
+        let compiled = Compiler::from_env()
+            .compile_peer(&definition, Target::new(10, 0).unwrap(), &KernelSchedule::default())
+            .unwrap();
+        let restored =
+            CompiledPeerKernel::from_manifest(&definition, compiled.manifest(), compiled.artifact().bytes().to_vec())
+                .unwrap();
+        let left = [Array::matrix(4, 4, (0..16).map(|value| value as f32).collect()).unwrap()];
+        let right = [Array::matrix(4, 4, (16..32).map(|value| value as f32).collect()).unwrap()];
+
+        for (devices, binary) in [([0, 1], compiled), ([1, 0], restored)] {
+            // SAFETY: Both cubins come from the same trusted local compilation. The test owns the NVLink pair.
+            let mut session = unsafe { CudaPeerKernel::new(devices, binary) }.unwrap();
+            let generation = session.upload([&left, &right]).unwrap();
+            assert_eq!(session.submit(generation).unwrap().r#await(), Ok(()));
+            assert_eq!(session.download(generation, 0).unwrap(), right);
+            assert_eq!(session.download(generation, 1).unwrap(), left);
+            assert_eq!(session.submit(generation).unwrap().cancel(), Ok(()));
+
+            // The first kernel sees a fresh input but no producer for the local copy. It must finish using direct
+            // reads. Delaying the second kernel also makes every chunk of its own copy available before it starts.
+            let replacement = session.upload([&right, &left]).unwrap();
+            let pair = session.pair.as_deref().unwrap();
+            let submission = session.state.submit(replacement, || {
+                pair.driver.with_saved_context(|| {
+                    pair.reset_flags()?;
+                    pair.launch(&pair.ranks[0])?;
+                    let started = Instant::now();
+                    while !pair.is_ready()? {
+                        assert!(started.elapsed() < Duration::from_secs(30), "first rank waited for a peer launch");
+                        std::thread::yield_now();
+                    }
+                    pair.launch(&pair.ranks[1])
+                })?;
+                Ok(pair)
+            });
+            assert_eq!(submission.unwrap().r#await(), Ok(()));
+            assert_eq!(session.download(replacement, 0).unwrap(), left);
+            assert_eq!(session.download(replacement, 1).unwrap(), right);
+            assert_eq!(session.shutdown(), Ok(()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
+    fn test_cuda_peer_kernel_submit_staged_matrix_gpu() {
+        #[kernel(crate = "ryft_kernels", grid(row = 2))]
+        fn product(
+            #[input(data_type = BF16, rank = 2)] local: &Array,
+            #[input(peer = local, chunk_elements = 2048, block = [16, 128], index = [row, 0])] remote: &Array,
+            #[input(data_type = BF16, rank = 2)] weights: &Array,
+            #[output(data_type = F32, shape = [32, 16], block = [16, 16], index = [row, 0])] out: &mut Array,
+        ) {
+            let left = remote.tiles([16, 64]).pad(0.0);
+            let right = weights.tiles([64, 16]).pad(0.0);
+            let mut total = zeros::<f32>([16, 16]);
+            for step in 0..2 {
+                total += left.load([0, step]).dot::<f32>(right.load([step, 0]));
+            }
+            out.store(total);
+        }
+
+        // In even columns, the second dot rounds away 1/8 before the two large terms cancel. Passing the
+        // first dot into the second as its initial accumulator can retain that 1/8. Odd columns retain it
+        // either way and identify the source rank and row.
+        let mut weights = vec![bf16::ZERO; 128 * 16];
+        for column in 0..16 {
+            if column % 2 == 0 {
+                weights[column] = bf16::from_f32(268435456.0);
+                weights[64 * 16 + column] = -weights[column];
+            }
+            weights[127 * 16 + column] = bf16::from_f32(0.125);
+        }
+        let weights = Array::matrix(128, 16, weights).unwrap();
+        let inputs = [0.5f32, -0.25].map(|scale| {
+            let data = (0..32 * 128).map(|i| bf16::from_f32(scale * (i / 128 + 1) as f32)).collect();
+            [Array::matrix(32, 128, data).unwrap(), weights.clone()]
+        });
+        let staged = product::definition(
+            &ArrayType::new_static(DataType::BF16, [32, 128]),
+            &ArrayType::new_static(DataType::BF16, [128, 16]),
+        )
+        .unwrap();
+        let direct =
+            PeerKernel::new(staged.definition().clone(), vec![PeerBinding::Input { parameter: 1, source: 0 }]).unwrap();
+        let expected = staged.interpret([&inputs[0], &inputs[1]], 2).unwrap();
+        let compiler = Compiler::from_env();
+        for kernel in [direct, staged] {
+            let compiled =
+                compiler.compile_peer(&kernel, Target::new(10, 0).unwrap(), &KernelSchedule::default()).unwrap();
+            // SAFETY: The test owns the NVLink pair and trusts the local compiler.
+            let mut session = unsafe { CudaPeerKernel::new([0, 1], compiled) }.unwrap();
+            let generation = session.upload([&inputs[0], &inputs[1]]).unwrap();
+            session.submit(generation).unwrap().r#await().unwrap();
+            for (rank, outputs) in expected.iter().enumerate() {
+                assert_eq!(&session.download(generation, rank).unwrap(), outputs);
+            }
+            session.shutdown().unwrap();
         }
     }
 }

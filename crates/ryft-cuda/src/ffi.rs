@@ -738,6 +738,9 @@ driver_api! {
     /// Sets access permissions for the mapped range on each listed device.
     set_access: unsafe extern "C" fn(u64, usize, *const CudaMemoryAccessDescriptor, usize) -> i32 = "cuMemSetAccess",
 
+    /// Clears the active bytes of a mapped flag array on the owning device's stream.
+    fill: unsafe extern "C" fn(u64, u8, usize, *mut CUstream_st) -> i32 = "cuMemsetD8Async",
+
     /// Removes the mapping and returns the range to the reserved state.
     unmap: unsafe extern "C" fn(u64, usize) -> i32 = "cuMemUnmap",
 }

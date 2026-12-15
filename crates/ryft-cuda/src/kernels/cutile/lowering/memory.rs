@@ -4,19 +4,25 @@
 //! window. Tile offsets move the origin within that view. Window masks account for padding and projected coordinates
 //! before the address calculation checks the runtime extents of the original parameter.
 
+use std::ops::Range;
+
 use cutile_ir::ir::{ScalarType, Signedness};
 
-use ryft_core::{ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, ComparisonDirection, DataType};
+use ryft_core::{
+    ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, AtomId, ComparisonDirection,
+    DataType, DimensionOperation, Typed,
+};
+use ryft_kernels::KernelOperation;
 
 use crate::kernels::cutile::Error;
 use crate::kernels::cutile::tiles::{Value as TileValue, common_shape};
 
-use super::{Expression, Lowering, Value, element, signedness, unsupported, validate_tile};
+use super::{Expression, Lowering, ScalarFacts, Value, element, signedness, unsupported, validate_tile};
 
 impl Value {
     /// Returns the window of the tile with the given `shape` at `offsets` relative to this window. Only the surviving
     /// axes move. The enclosing limits and the validity of any fixed coordinates still constrain the access.
-    pub(super) fn offset_window(&self, shape: &[usize], offsets: &[Self]) -> Result<Self, Error> {
+    pub(super) fn offset_window(&self, shape: &[usize], offsets: &[Self], partition: bool) -> Result<Self, Error> {
         let Self::Reference { parameter, starts, limits, axes, fixed, validity, .. } = self else { unreachable!() };
 
         let mut offset_starts = Vec::with_capacity(starts.len());
@@ -32,6 +38,57 @@ impl Value {
             axes: axes.clone(),
             fixed: fixed.clone(),
             validity: validity.clone(),
+            partition,
+        })
+    }
+}
+
+impl ScalarFacts<'_> {
+    /// Checks that every tile offset is a multiple of its extent and the tile fits its enclosing matrix window.
+    /// A clamped tile index can include the first completely masked tile in its type even when a counted loop
+    /// visits only full tiles. In that case use the proven range of the loop index before conversion.
+    pub(super) fn partition_tile(
+        &self,
+        base: &Value,
+        shape: &[usize],
+        offsets: &[AtomId],
+        induction: Option<&Range<i64>>,
+    ) -> bool {
+        let Value::Reference { partition: true, shape: window, .. } = base else { return false };
+        let dimension = |id: AtomId| match self.region.atoms()[id.index()].r#type().into_owned() {
+            ArrayIrType::Dimension(dimension) => dimension,
+            _ => unreachable!(),
+        };
+
+        window.iter().zip(shape).zip(offsets).all(|((&size, &width), &offset)| {
+            if width == 0 || !size.is_multiple_of(width) {
+                return false;
+            }
+
+            if let Some(start) = dimension(offset).extent() {
+                return start < size && start.is_multiple_of(width);
+            }
+
+            let Some(product) = self.producers[offset.index()] else { return false };
+            let (KernelOperation::Portable(ArrayIrOperation::Dimension(DimensionOperation::Mul(_))), [index, scale]) =
+                (product.operation(), product.inputs())
+            else {
+                return false;
+            };
+
+            if dimension(*scale).extent() != Some(width) {
+                return false;
+            }
+
+            let count = size / width;
+            if dimension(*index).maximum_extent().is_some_and(|maximum| maximum < count) {
+                return true;
+            }
+
+            let Some(conversion) = self.producers[index.index()] else { return false };
+
+            matches!(conversion.operation(), KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(_)))
+                && self.proves_extent(conversion.inputs()[0], induction, &(0..=count - 1))
         })
     }
 }
@@ -77,9 +134,10 @@ impl Lowering {
         let mut bindings = bindings.iter().zip(types);
         for transform in transforms {
             self.charge(1)?;
-            let Value::Reference { starts, shape, limits, axes, fixed, validity, .. } = reference else {
+            let Value::Reference { starts, shape, limits, axes, fixed, validity, partition, .. } = reference else {
                 return Err(unsupported(operation, "expected a global reference"));
             };
+            *partition = false;
 
             match transform {
                 ArrayReferenceTransform::Index { axis, index } => {
@@ -156,7 +214,7 @@ impl Lowering {
         operation: &'static str,
         reference: &Value,
     ) -> Result<(usize, Vec<Expression>, Expression), Error> {
-        let Value::Reference { parameter, starts, shape, limits, axes, fixed, validity } = reference else {
+        let Value::Reference { parameter, starts, shape, limits, axes, fixed, validity, .. } = reference else {
             unreachable!()
         };
 
@@ -321,6 +379,33 @@ impl Lowering {
         self.function.select(mask, loaded, other)
     }
 
+    /// Returns an unpadded partition and its tile coordinates for complete matrix accesses. The start is a
+    /// nonnegative multiple of the tile extent and cannot exceed the signed `i32` parameter extent.
+    fn partition(
+        &mut self,
+        operation: &'static str,
+        reference: &Value,
+    ) -> Result<Option<(TileValue, [TileValue; 2])>, Error> {
+        let Value::Reference { parameter, starts, shape, partition: true, .. } = reference else { return Ok(None) };
+        let global = &self.globals[*parameter];
+        if !shape.iter().all(|extent| extent.is_power_of_two()) {
+            return Ok(None);
+        }
+        validate_tile(operation, shape)?;
+        let dimensions = [shape[0] as i32, shape[1] as i32];
+        let view = self.function.partition_view(global.view, &dimensions, None)?;
+        let mut index = |axis: usize| {
+            let start = self.emit(&starts[axis])?;
+            let start = self.function.truncate(start, ScalarType::I32)?;
+            if dimensions[axis] == 1 {
+                return Ok(start);
+            }
+            let width = self.function.scalar(ScalarType::I32, dimensions[axis] as u64)?;
+            self.function.integer_divide(start, width, Signedness::Unsigned)
+        };
+        Ok(Some((view, [index(0)?, index(1)?])))
+    }
+
     /// Appends the load of a clipped global window, whose invalid elements are those of `other`, or zero without it.
     pub(super) fn read(
         &mut self,
@@ -328,6 +413,9 @@ impl Lowering {
         reference: &Value,
         other: Option<&Expression>,
     ) -> Result<TileValue, Error> {
+        if let Some((view, indices)) = self.partition(operation, reference)? {
+            return self.function.load(view, &indices);
+        }
         let (parameter, indices, mask) = self.window(operation, reference)?;
         if matches!(reference, Value::Reference { fixed, .. } if fixed.is_empty()) {
             // A rank-0 parameter has one physical element, which is the only tile of a partition view with one element
@@ -349,6 +437,10 @@ impl Lowering {
         reference: &Value,
         value: &Expression,
     ) -> Result<(), Error> {
+        if let Some((view, indices)) = self.partition(operation, reference)? {
+            let value = self.emit(value)?;
+            return self.function.store(view, &indices, value);
+        }
         let (parameter, indices, mask) = self.window(operation, reference)?;
         if matches!(reference, Value::Reference { fixed, .. } if fixed.is_empty()) {
             let index = self.function.scalar(ScalarType::I32, 0)?;
@@ -394,11 +486,12 @@ mod tests {
             axes: vec![1],
             fixed: vec![Some(fixed.clone()), None],
             validity: vec![valid.clone()],
+            partition: false,
         };
 
         let offset = Value::Expression(Expression::dimension(6));
         assert_eq!(
-            window.offset_window(&[3], &[offset]).unwrap(),
+            window.offset_window(&[3], &[offset], false).unwrap(),
             Value::Reference {
                 parameter: 1,
                 starts: vec![Expression::add(Expression::dimension(2), Expression::dimension(6))],
@@ -407,8 +500,67 @@ mod tests {
                 axes: vec![1],
                 fixed: vec![Some(fixed), None],
                 validity: vec![valid],
+                partition: false,
             },
         );
+    }
+
+    #[test]
+    fn test_scalar_facts_partition_tile() {
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 2)] input: &Array,
+            #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([2, 2]).pad(7.0);
+            let mut total = zeros::<f32>([2, 2]);
+            for column in 0..2 {
+                total += tiles.load([0, column]);
+            }
+            output.store(total);
+        }
+
+        // The same induction visits two full tiles, a partial tile or a completely masked tile. Only the
+        // first case may use a partition load. In particular, divisibility alone would admit the last case.
+        for (width, expected) in
+            [(4, vec![2f32, 4.0, 10.0, 12.0]), (3, vec![2.0, 8.0, 8.0, 11.0]), (2, vec![7.0, 8.0, 9.0, 10.0])]
+        {
+            let input = Array::matrix(2, width, (0..2 * width).map(|i| i as f32).collect()).unwrap();
+            let definition = sum::definition(&input.r#type()).unwrap();
+            let expected = Array::matrix(2, 2, expected).unwrap();
+            assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
+
+            let module = lowered(&definition);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), usize::from(width == 4));
+            assert_eq!(module.text().matches(" = load_ptr_tko ").count(), usize::from(width != 4));
+            assert_eq!(module.text().matches(" = store_view_tko ").count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_scalar_facts_partition_tile_store() {
+        #[kernel(crate = "ryft_kernels")]
+        fn replace(
+            #[input(data_type = I32, rank = 2)] tile: &Array,
+            #[inout(data_type = I32, rank = 2)] target: &mut Array,
+        ) {
+            let destination = target.tiles([2, 2]);
+            destination.store([0, 1], tile.load());
+        }
+
+        let tile = Array::matrix(2, 2, vec![1i32, 2, 3, 4]).unwrap();
+        for (width, expected) in
+            [(4, vec![0i32, 0, 1, 2, 0, 0, 3, 4]), (3, vec![0, 0, 1, 0, 0, 3]), (2, vec![0, 0, 0, 0])]
+        {
+            let target = Array::matrix(2, width, vec![0i32; 2 * width]).unwrap();
+            let definition = replace::definition(&tile.r#type(), &target.r#type()).unwrap();
+            let expected = Array::matrix(2, width, expected).unwrap();
+            assert_eq!(definition.interpret(vec![tile.clone(), target], 1), Ok(vec![expected]));
+
+            let module = lowered(&definition);
+            assert_eq!(module.text().matches(" = store_view_tko ").count(), usize::from(width == 4));
+            assert_eq!(module.text().matches(" = store_ptr_tko ").count(), usize::from(width != 4));
+        }
     }
 
     #[test]
@@ -587,6 +739,7 @@ mod tests {
             axes: vec![0],
             fixed: vec![None],
             validity: vec![],
+            partition: false,
         };
 
         // The slice materializes its start and limit once. Indexing removes the axis and retains its validity.
@@ -684,6 +837,7 @@ mod tests {
             axes: vec![0],
             fixed: vec![None],
             validity: vec![],
+            partition: false,
         };
 
         let (parameter, indices, mask) = lowering.window("reference_read", &reference).unwrap();
@@ -703,6 +857,29 @@ mod tests {
         );
         assert_eq!(lowering.function.r#type(local), &tile(&[4], ScalarType::I64));
         assert_eq!(lowering.function.r#type(index), &tile(&[4], ScalarType::I64));
+    }
+
+    #[test]
+    fn test_lowering_partition() {
+        #[kernel(crate = "ryft_kernels", grid(row = 2))]
+        fn sum(
+            #[input(data_type = F32, rank = 2, block = [2, 4], index = [row, 0])] input: &Array,
+            #[output(data_type = F32, shape = [4, 2], block = [2, 2], index = [row, 0])] output: &mut Array,
+        ) {
+            let tiles = input.tiles([2, 2]).pad(7.0);
+            output.store(tiles.load([0, 1]) + input.slice([.., 1..3]).load());
+        }
+
+        // The second column tile is always inside the mapped window. The slice has the same shape but
+        // starts halfway through the first tile and must keep its original element coordinates.
+        let input = Array::matrix(4, 4, (0..16).map(|i| i as f32).collect()).unwrap();
+        let definition = sum::definition(&input.r#type()).unwrap();
+        let expected = Array::matrix(4, 2, vec![3f32, 5.0, 11.0, 13.0, 19.0, 21.0, 27.0, 29.0]).unwrap();
+        assert_eq!(definition.interpret(vec![input], 2), Ok(vec![expected]));
+
+        let module = lowered(&definition);
+        assert_eq!(module.text().matches(" = load_view_tko ").count(), 1);
+        assert_eq!(module.text().matches(" = load_ptr_tko ").count(), 1);
     }
 
     #[test]
