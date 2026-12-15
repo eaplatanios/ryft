@@ -238,9 +238,9 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
 
-/// `CUDA_MEM_ALLOC_NODE_PARAMS_v1` with the fields of `CUmemPoolProps_v1` and its location inlined.
-/// CUDA 12.0 reserves 64 bytes after the Windows security attributes. Later drivers use part of that space
-/// for additional pool properties, all of which must be zero for this ABI.
+/// `CUDA_MEM_ALLOC_NODE_PARAMS_v1` with the fields of `CUmemPoolProps_v1` and its location inlined. CUDA 12.0 reserves
+/// 64 bytes after the Windows security attributes. Later drivers use part of that space for additional pool properties,
+/// all of which must be zero for this ABI.
 #[repr(C)]
 pub(crate) struct CudaMemoryAllocationNodeParameters {
     pub(crate) allocation_type: u32,
@@ -255,8 +255,8 @@ pub(crate) struct CudaMemoryAllocationNodeParameters {
     pub(crate) pointer: u64,
 }
 
-/// `CUDA_MEMCPY3D_v2`. Each endpoint starts with the byte offset, row, slice and mip level.
-/// A linear device copy leaves the offsets, pitches, array handles and host pointers zeroed.
+/// `CUDA_MEMCPY3D_v2`. Each endpoint starts with the byte offset, row, slice and mip level. A linear device copy leaves
+/// the offsets, pitches, array handles and host pointers zeroed.
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct CudaMemoryCopy {
@@ -629,17 +629,19 @@ driver_api! {
 }
 
 impl Api {
-    /// Caches optional graph support per driver. Missing symbols select ordinary submission. A CUDA failure
-    /// during lookup can report earlier asynchronous work and must reach the caller.
+    /// Caches optional graph support per driver. Missing symbols select ordinary submission. A CUDA failure during
+    /// lookup can report earlier asynchronous work and must reach the caller.
     pub(crate) fn section_graph_api(&self) -> Result<Option<&(GraphApi, GraphNodeApi)>, Error> {
         if let Some(api) = self.section_graphs.get() {
             return Ok(api.as_deref());
         }
+
         let api = match self.graph_api().and_then(|graph| self.graph_node_api().map(|nodes| (graph, nodes))) {
             Ok(api) => Some(Box::new(api)),
             Err(Error::Unavailable { .. }) => None,
             Err(error) => return Err(error),
         };
+
         Ok(self.section_graphs.get_or_init(|| api).as_deref())
     }
 }
@@ -728,8 +730,8 @@ impl BootstrapApi {
     }
 }
 
-/// Initializes the loaded CUDA driver, checks that its supported CUDA version meets `required_driver_version`, and
-/// only then resolves `cuGetProcAddress_v2` so older drivers report a version mismatch rather than a missing symbol.
+/// Initializes the loaded CUDA driver, checks that its supported CUDA version meets `required_driver_version`, and only
+/// then resolves `cuGetProcAddress_v2` so older drivers report a version mismatch rather than a missing symbol.
 fn initialize_driver<F>(
     required_driver_version: i32,
     initialize: CuInit,
@@ -1165,6 +1167,7 @@ pub(crate) mod tests {
         STATE.with_borrow_mut(|state| {
             *state = TestBootstrapState { driver_version: 11_080, ..TestBootstrapState::default() };
         });
+
         let result = initialize_driver(
             12_000,
             bootstrap_initialize,
@@ -1192,6 +1195,7 @@ pub(crate) mod tests {
             ),
             Err(Error::Unavailable { message, .. }) if message == "missing cuGetProcAddress_v2",
         ));
+
         let bootstrap = initialize_driver(
             12_000,
             bootstrap_initialize,
@@ -1214,6 +1218,7 @@ pub(crate) mod tests {
             get_error_string,
             || panic!("`cuGetProcAddress_v2` must not be resolved after `cuDriverGetVersion` fails"),
         );
+
         assert!(matches!(
             result,
             Err(Error::Driver { operation, code: 101, .. }) if operation == "cuDriverGetVersion",
@@ -1229,6 +1234,7 @@ pub(crate) mod tests {
             get_error_string,
             || panic!("`cuGetProcAddress_v2` must not be resolved after `cuInit` fails"),
         );
+
         assert!(matches!(
             result,
             Err(Error::Driver { operation, code: 100, .. }) if operation == "cuInit",
@@ -1279,6 +1285,7 @@ pub(crate) mod tests {
                     && name == "CUDA_ERROR_UNKNOWN"
                     && message == "unknown CUDA driver error",
         ));
+
         STATE.with_borrow_mut(|state| {
             state.diagnostic_result = 0;
             state.null_diagnostics = true;

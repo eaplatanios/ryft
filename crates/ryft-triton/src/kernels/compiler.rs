@@ -304,7 +304,7 @@ impl KernelCompiler for Compiler {
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::new(2).unwrap());
-        let mut effective = schedule.without_buffering_depth().without_pipeline_stages();
+        let mut effective = schedule.without_buffering_depth().without_producer_warps().without_pipeline_stages();
         if stages.get() <= 8 {
             effective = effective.with_pipeline_stages(stages);
         }
@@ -371,7 +371,7 @@ impl KernelCompiler for Compiler {
             return Err(Error::Cancelled.into());
         }
         let context = Context::new();
-        lowering::lower(&context, kernel, options, schedule)?;
+        lowering::lower_for_target(&context, kernel, target, options, schedule)?;
         self.key(target, options, schedule)?;
         Ok(())
     }
@@ -395,7 +395,7 @@ impl KernelCompiler for Compiler {
                 return Err(Error::Cancelled);
             }
             let context = Context::new();
-            let lowered = lowering::lower(&context, kernel, options, schedule)?;
+            let lowered = lowering::lower_for_target(&context, kernel, target, options, schedule)?;
             let configuration = self.configuration(target, options, schedule)?;
             let configuration_key = serde_json::to_vec(&configuration)?;
             let (platform, architecture, threads_per_warp) = match target {
@@ -962,6 +962,18 @@ mod tests {
         assert_eq!(code, equivalent);
         assert_ne!(tuning, constrained);
         assert_ne!(code, configuration(3, 1024).1);
+
+        // The portable Triton lowering never dedicates a warp to issuing copies.
+        let compiler = Compiler::from_configuration(&artifact).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_maximum_scratch_bytes(1024).with_producer_warps(NonZeroUsize::MIN);
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        let key = compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        assert_eq!(report.settings()["producer_warps"], KernelSetting::Ignored("1".into()));
+        assert_eq!(compiler.configuration_key(&target, &options, &schedule).unwrap(), artifact);
+        assert_eq!(key, code);
+        assert_eq!(report.tuning_key(key), Some(tuning));
     }
 
     #[test]

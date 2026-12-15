@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import analyze
+import cuda
 import run
 import workloads
 
@@ -54,7 +55,8 @@ def log(job):
                 lines.append("matrix_scale " + json.dumps(row))
     elif name == "tensor_memory":
         for products, digest in [(1, DIGEST), (2, "b" * 64)]:
-            for variant in (["xla", "tmem"] if reverse else ["tmem", "xla"]):
+            variants = ["tmem", "xla"] if products == 1 else ["tmem", "shared", "specialized", "xla"]
+            for variant in variants[::-1] if reverse else variants:
                 row = dict(products=products, variant=variant, samples_sha256=digest, reverse=reverse,
                            rows=128, contraction=16, columns=32, artifact_bytes=256, temporary_bytes=0,
                            compile_ns=100, reload_ns=50, host_ns=list(range(1, 33)))
@@ -72,8 +74,8 @@ def log(job):
     return "\n".join([*lines, SUCCESS])
 
 
-def trace(db):
-    """Each tick has one ordinary fusion, two copies and the explicit launches of the selected policy."""
+def trace_tables(db):
+    """Create the subset of Nsight Systems tables used by the launch and copy checks."""
     db.executescript("""
         CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME(start, end, correlationId, nameId, returnValue);
         CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
@@ -87,6 +89,11 @@ def trace(db):
         CREATE TABLE StringIds(id, value);
         INSERT INTO StringIds VALUES (1, 'fusion'), (2, 'ryft_cutile_kernel'), (3, 'ryft_kernel'), (4, 'cuGraphLaunch');
     """)
+
+
+def trace(db):
+    """Each tick has one ordinary fusion, two copies and the explicit launches of the selected policy."""
+    trace_tables(db)
     sizes_by_mode = [[4096, 4096, 16, 16, 16384, 32, 16], [24656], [24592]]
     for i, sizes in enumerate(sizes_by_mode):
         paged = i == 2
@@ -110,6 +117,54 @@ def trace(db):
                        [(time, time + 1, kind, size) for time, kind, size in transfers])
 
 
+def tensor_memory_trace(db):
+    """Rotate resident calls, including a two-kernel XLA sum and unrelated autotuning on a compiler thread."""
+    trace_tables(db)
+    db.executescript("""
+        CREATE TABLE TARGET_INFO_CUDA_DEVICE(cudaId, uuid);
+        INSERT INTO TARGET_INFO_CUDA_DEVICE VALUES (0, '1');
+        ALTER TABLE CUPTI_ACTIVITY_KIND_RUNTIME ADD COLUMN globalTid;
+        ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN registersPerThread;
+        ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN staticSharedMemory;
+        ALTER TABLE CUPTI_ACTIVITY_KIND_KERNEL ADD COLUMN dynamicSharedMemory;
+        INSERT INTO StringIds VALUES (5, 'cuLaunchKernelEx'), (6, 'cuLaunchHostFunc'),
+            (7, 'ryft_kernel_mosaic_gpu_kernel'), (8, 'gemm_fusion_dot');
+    """)
+    time = 0
+
+    def launch(thread, name, duration, shared):
+        nonlocal time
+        db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, 5, 0, ?)",
+                   (time, time + 1, time, thread))
+        db.execute("""
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?, ?, 0, 1, ?, NULL, ?, 1, 1, 1, 128, 1, 1, 32, 0, ?)
+        """, (time + 2, time + 2 + duration, time, name, shared))
+        time += 100
+
+    def copy(kind, sizes):
+        nonlocal time
+        for size in sizes:
+            db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, 0, 2, ?, NULL, ?, ?)",
+                       (time, time + 1, time, kind, size))
+            time += 10
+
+    for products, variants in [(1, 2), (2, 4)]:
+        launch(2, 8, 99, 0)
+        fields = [4096, 1024] * products
+        for iteration, first in enumerate([0, *range(36), 0, 0]):
+            for offset in range(variants):
+                if iteration == 38:
+                    copy(1, fields)
+                variant = (first + offset) % variants
+                for _ in range(products if variant == variants - 1 else 1):
+                    launch(1, 8 if variant == variants - 1 else 7, variant + 10 if 4 < iteration <= 36 else 90, variant)
+                db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (?, ?, ?, 6, 0, 1)",
+                           (time, time + 1, time))
+                time += 10
+                if iteration in (0, 37, 38):
+                    copy(2, [16384, *fields])
+
+
 class BenchmarkTest(unittest.TestCase):
     """Keep process boundaries, paired orders and reference evidence intact during offline replay."""
 
@@ -128,10 +183,10 @@ class BenchmarkTest(unittest.TestCase):
                 db = path.with_suffix(".sqlite")
                 raw = self.output / "profile"
                 with closing(sqlite3.connect(raw)) as connection:
-                    trace(connection)
+                    (tensor_memory_trace if name == "tensor_memory" else trace)(connection)
                     connection.commit()
                 with closing(sqlite3.connect(":memory:", uri=True)) as reduced:
-                    workloads.pages.extract(reduced, raw)
+                    cuda.extract(reduced, raw, invocations=name == "tensor_memory")
                     db.write_bytes(reduced.serialize())
                 raw.unlink()
                 manifest["files"][db.name] = analyze.digest(db)
@@ -147,8 +202,6 @@ class BenchmarkTest(unittest.TestCase):
                                 (["pages", "pages"], ["Mosaic"]), (["pages"], ["CuTile", "CuTile"])]:
             with self.subTest(names=names, adapters=adapters), self.assertRaises(ValueError):
                 workloads.protocol(names, adapters, False)
-        with self.assertRaisesRegex(ValueError, "unprofiled"):
-            workloads.protocol(["tensor_memory"], ["Mosaic"], True)
 
     def test_validate(self):
         plan = request()["plan"]
@@ -205,8 +258,10 @@ class BenchmarkTest(unittest.TestCase):
     def test_tensor_memory(self):
         manifest = self.collect("tensor_memory")
         report = analyze.replay(self.output)
-        self.assertEqual([row["variant"] for row in report["comparisons"]],
-                         ["product/tmem", "product/xla", "sum_of_products/tmem", "sum_of_products/xla"])
+        self.assertEqual([row["variant"] for row in report["comparisons"]], [
+            "product/tmem", "product/xla", "sum_of_products/tmem", "sum_of_products/shared",
+            "sum_of_products/specialized", "sum_of_products/xla",
+        ])
         self.assertEqual({row["metric"] for row in report["comparisons"]}, {"host_median_ns"})
         job = manifest["plan"]["jobs"][0]
         self.assertEqual(job["env"]["RYFT_KERNEL_TENSOR_MEMORY"], "forward")
@@ -226,6 +281,26 @@ class BenchmarkTest(unittest.TestCase):
         manifest["files"][path.name] = analyze.digest(path)
         with self.assertRaisesRegex(ValueError, "changed inputs"):
             analyze.evaluate(self.output, manifest)
+
+    def test_tensor_memory_profile(self):
+        manifest = self.collect("tensor_memory", profile=True)
+        report = analyze.replay(self.output)
+        self.assertEqual(report["comparisons"], [])
+        job = manifest["plan"]["jobs"][0]
+        rows = report["trials"][job["id"]]
+        # The XLA sum spans both launches, including the gap between them.
+        self.assertEqual([row["metrics"]["device_p95_ns"] for row in rows], [10, 11, 10, 11, 12, 113])
+        with closing(sqlite3.connect(self.output / (job["id"] + ".sqlite"))) as db:
+            for fault in ("UPDATE Devices SET uuid = '2'",
+                          "DELETE FROM DriverCalls WHERE start=(SELECT max(start) FROM DriverCalls)",
+                          "UPDATE CUPTI_ACTIVITY_KIND_MEMCPY SET bytes=0 WHERE bytes=16384",
+                          "UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=1",
+                          "UPDATE DriverCalls SET shared=999 WHERE start=(SELECT min(start) FROM DriverCalls "
+                          "WHERE thread=1 AND shared=0)"):
+                with self.subTest(fault=fault), self.assertRaises(ValueError):
+                    db.execute(fault)
+                    workloads.validate(job, manifest["plan"]["cases"]["tensor_memory"], "12.1", log(job), db, "GPU-1")
+                db.rollback()
 
     def test_evaluate_inputs(self):
         manifest = self.collect()

@@ -1,13 +1,12 @@
 //! Bounded `tileiras` discovery, subprocess invocation, and compiler manifests.
 //!
 //! [`Compiler`] writes the Tile IR bytecode produced by the lowering into a private temporary directory, assembles it
-//! with the selected `tileiras`, and authors the manifest of the resulting cubin, which records the toolchain, the
-//! ABI, and the SHA-256 digest of the bytecode. [`CompiledKernel::from_manifest`] compares that digest against the
-//! current lowering on every restoration. The relocatable compiler configuration key records the lowering digest
-//! together with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, [`Target`], code
-//! generation [`Options`], and [`KernelSchedule`] bounds without launching compiler subprocesses.
-//! [`Compiler::from_configuration`] restores that key for ahead-of-time and tuning compatibility checks without a
-//! compiler installation.
+//! with the selected `tileiras`, and authors the manifest of the resulting cubin, which records the toolchain, the ABI,
+//! and the SHA-256 digest of the bytecode. [`CompiledKernel::from_manifest`] compares that digest against the current
+//! lowering on every restoration. The relocatable compiler configuration key records the lowering digest together with
+//! the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, [`Target`], code generation
+//! [`Options`], and [`KernelSchedule`] bounds without launching compiler subprocesses. [`Compiler::from_configuration`]
+//! restores that key for ahead-of-time and tuning compatibility checks without a compiler installation.
 //!
 //! `tileiras` loads `libnvvm` from the installation that contains it and runs the `ptxas` beside it. Every tool runs
 //! with an isolated environment containing only `PATH` set to the tool's directory and `TMPDIR` set to a private
@@ -42,8 +41,8 @@ use crate::kernels::cutile::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler
-/// owns no CUDA runtime resources.
+/// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler owns
+/// no CUDA runtime resources.
 ///
 /// Keep the installation stable for the lifetime of this compiler and its clones. The first probe resolves the
 /// executable path and hashes `tileiras`, `ptxas`, and `libnvvm`. Later probes compare file metadata, including the
@@ -51,9 +50,9 @@ use crate::kernels::cutile::{
 /// installation updates but cannot make a concurrent update atomic. Construct a new compiler after an update.
 ///
 /// The deadlines in [`Options::with_timeouts`] are cooperative. The compiler checks the time between steps and
-/// supervises each child up to its deadline. A blocking system call, lowering, or process cleanup can delay the
-/// return of an error. [`KernelCompiler::report`] describes the optimization hints sent to the assembler, which may
-/// choose a different physical allocation as described by [`Options::with_worker_warps`].
+/// supervises each child up to its deadline. A blocking system call, lowering, or process cleanup can delay the return
+/// of an error. [`KernelCompiler::report`] describes the optimization hints sent to the assembler, which may choose a
+/// different physical allocation as described by [`Options::with_worker_warps`].
 #[derive(Clone, Debug)]
 pub struct Compiler {
     /// Selected `tileiras` executable path, or empty when restored via [`Self::from_configuration`].
@@ -98,12 +97,12 @@ impl Compiler {
     /// `tileiras` or a GPU runtime.
     ///
     /// A restored compiler can reproduce and verify its
-    /// [configuration key](KernelCompilerConfiguration::configuration_key)
-    /// for its recorded target, code generation options and schedule. Both [`KernelCompiler::admit`] and
-    /// [`KernelCompiler::compile`] fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`].
-    /// When the current [lowering](crate::kernels::cutile::lowering_sha256) accepts an earlier producer's digest,
-    /// the restored compiler retains that digest for exact binding and tuning lookups. Configuration records cannot
-    /// authenticate native code or its producer.
+    /// [configuration key](KernelCompilerConfiguration::configuration_key) for its recorded target, code generation
+    /// options and schedule. Both [`KernelCompiler::admit`] and [`KernelCompiler::compile`] fail with
+    /// [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`]. When the current
+    /// [lowering](crate::kernels::cutile::lowering_sha256) accepts an earlier producer's digest, the restored compiler
+    /// retains that digest for exact binding and tuning lookups. Configuration records cannot authenticate native code
+    /// or its producer.
     ///
     /// # Errors
     ///
@@ -113,6 +112,7 @@ impl Compiler {
         if bytes.len() > MAXIMUM_MANIFEST_BYTES {
             return Err(Error::Invalid { message: "compiler configuration exceeds 1 MiB".into() });
         }
+
         let configuration: Configuration = serde_json::from_slice(bytes)?;
         configuration.validate()?;
         Ok(Self {
@@ -136,9 +136,9 @@ impl Compiler {
         &self.tileiras
     }
 
-    /// Encodes relocatable compiler identity, including the lowering digest used for compatibility,
-    /// installed [`Toolchain`] file digests computed without launching compiler processes, and code generation options
-    /// while excluding host paths, ignored schedule hints, deadlines, and cancellation state.
+    /// Encodes relocatable compiler identity, including the lowering digest used for compatibility, installed
+    /// [`Toolchain`] file digests computed without launching compiler processes, and code generation options while
+    /// excluding host paths, ignored schedule hints, deadlines, and cancellation state.
     fn key(&self, target: Target, options: &Options, schedule: &KernelSchedule) -> Result<Vec<u8>, Error> {
         if let Some(recorded) = &self.configuration {
             if !recorded.matches(target, options, schedule) {
@@ -148,6 +148,7 @@ impl Compiler {
             }
             return Ok(serde_json::to_vec(recorded)?);
         }
+
         let deadline = self.validate_invocation(options)?;
         let pinned = self.installation(deadline)?;
         Ok(serde_json::to_vec(&Configuration::new(pinned.toolchain.clone(), target, options, schedule))?)
@@ -203,9 +204,11 @@ impl Compiler {
         if !metadata.is_file() {
             return Err(Error::Invalid { message: format!("`{}` is not a regular file", path.display()) });
         }
+
         let identity = FileIdentity::from_metadata(&metadata)?;
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 1 << 20];
+
         loop {
             self.validate_progress(deadline)?;
             match file.read(&mut buffer) {
@@ -215,6 +218,7 @@ impl Compiler {
                 Err(error) => return Err(error.into()),
             }
         }
+
         Ok((hex::encode(digest.finalize()), identity))
     }
 
@@ -226,6 +230,7 @@ impl Compiler {
         let ptxas = tileiras.with_file_name("ptxas");
         let installation = tileiras.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
         let libraries = [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")];
+
         let (tileiras_sha256, assembler) = self.digest_regular_file(&tileiras, deadline)?;
         let (nvvm_sha256, library) = self.digest_regular_file(nvvm_library(&libraries)?.0, deadline)?;
         let (ptxas_sha256, companion) = self.digest_regular_file(&ptxas, deadline)?;
@@ -246,6 +251,7 @@ impl Compiler {
             pinned
         } else {
             let probed = self.probe_installation(deadline)?;
+
             let observed = probed.toolchain.clone();
             let pinned = self.installation.get_or_init(|| probed);
             if pinned.toolchain != observed {
@@ -253,6 +259,7 @@ impl Compiler {
             }
             pinned
         };
+
         pinned.validate_files()?;
         self.validate_progress(deadline)?;
         Ok(pinned)
@@ -265,6 +272,7 @@ impl Compiler {
         if let Some(cached) = pinned.versions.get() {
             return Ok((cached.clone(), pinned));
         }
+
         let directory = tempfile::tempdir()?;
         let version = |tool: &Path| -> Result<String, Error> {
             let (stdout, stderr) = self.run(tool, directory.path(), &["--version"], deadline, options)?;
@@ -276,6 +284,7 @@ impl Compiler {
                 else {
                     return None;
                 };
+
                 let valid = [major, minor, patch].into_iter().all(|part| {
                     !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u32>().is_ok()
                 });
@@ -283,6 +292,7 @@ impl Compiler {
             });
             version.ok_or_else(|| Error::Tool { reason: "reported no recognizable version".into(), stdout, stderr })
         };
+
         let versions = Versions {
             tileiras: version(&pinned.tileiras)?,
             ptxas: version(&pinned.ptxas)?,
@@ -297,6 +307,7 @@ impl Compiler {
                 ),
             });
         }
+
         drop(directory);
         pinned.validate_files()?;
         self.validate_progress(deadline)?;
@@ -322,6 +333,7 @@ impl Compiler {
         // Keep both read handles across the invocation, including when the tool removes a log's directory entry.
         let stdout_reader = File::open(&stdout_path)?;
         let stderr_reader = File::open(&stderr_path)?;
+
         let mut command = Command::new(tool);
         command
             .args(arguments)
@@ -333,6 +345,7 @@ impl Compiler {
             .stdout(stdout_writer)
             .stderr(stderr_writer)
             .process_group(0);
+
         self.validate_progress(deadline)?;
         let child = command.spawn().map_err(|source| Error::Unavailable { path: tool.to_owned(), source })?;
         let outcome = supervise(
@@ -341,6 +354,7 @@ impl Compiler {
                 if self.cancellation.load(Ordering::Acquire) {
                     return Ok(Some("canceled"));
                 }
+
                 let size = stdout_reader.metadata()?.len().max(stderr_reader.metadata()?.len());
                 Ok((size > options.maximum_diagnostic_bytes() as u64)
                     .then_some("exceeded the diagnostic capture limit"))
@@ -348,12 +362,14 @@ impl Compiler {
             deadline,
             terminate_group,
         );
+
         let mut reasons = Vec::new();
         match outcome {
             Ok(status) if status.success() => {}
             Ok(status) => reasons.push(format!("exited with `{status}`")),
             Err(reason) => reasons.push(reason),
         }
+
         let read = |file: File, name: &str, reasons: &mut Vec<String>| {
             let mut bytes = Vec::new();
             let limit = options.maximum_diagnostic_bytes();
@@ -361,8 +377,8 @@ impl Compiler {
                 reasons.push(format!("failed to read {name}: {error}"));
             }
 
-            // Replacement characters can expand invalid UTF-8. Never return clipped output as a success, since
-            // the version probe could then accept a truncated version number and cache it.
+            // Replacement characters can expand invalid UTF-8. Never return clipped output as a success, since the
+            // version probe could then accept a truncated version number and cache it.
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
             if text.len() > limit {
                 let message = "exceeded the diagnostic capture limit";
@@ -373,11 +389,13 @@ impl Compiler {
             }
             text
         };
+
         let stdout = read(stdout_reader, "stdout", &mut reasons);
         let stderr = read(stderr_reader, "stderr", &mut reasons);
         if !reasons.is_empty() {
             return Err(Error::Tool { reason: reasons.join(", "), stdout, stderr });
         }
+
         Ok((stdout, stderr))
     }
 
@@ -439,6 +457,7 @@ impl KernelCompiler for Compiler {
                             let r#type = region.atoms()[atom.index()].r#type();
                             <&ArrayType>::try_from(r#type.as_ref()).unwrap().data_type()
                         });
+
                     Some(match lowering::dot_precision(dot, [lhs, rhs], output) {
                         Ok((_, operand, accumulator, _)) => KernelSetting::Applied(format!(
                             "Tile IR MMA, {operand:?} operands, {accumulator:?} accumulation",
@@ -456,11 +475,13 @@ impl KernelCompiler for Compiler {
                 }
                 _ => None,
             });
+
         for (name, value) in [("worker_warps", options.worker_warps()), ("occupancy", options.occupancy())] {
             if let Some(value) = value {
                 report = report.with_setting(name, KernelSetting::Applied(value.to_string()));
             }
         }
+
         if let Some(bytes) = schedule.maximum_scratch_bytes() {
             report = report.with_setting(
                 "maximum_scratch_bytes",
@@ -470,6 +491,7 @@ impl KernelCompiler for Compiler {
                 },
             );
         }
+
         report
     }
 
@@ -496,11 +518,13 @@ impl KernelCompiler for Compiler {
         let deadline = self.validate_invocation(options)?;
         let lowered = lowering::lower(kernel, *target, options, schedule)?;
         let semantic_key = kernel.definition().semantic_key().map_err(Error::from)?;
+
         let execute = || -> Result<CompiledKernel, Error> {
             let (versions, pinned) = self.versions(options, deadline)?;
             let configuration = Configuration::new(pinned.toolchain.clone(), *target, options, schedule);
             configuration.validate()?;
             let configuration_key = serde_json::to_vec(&configuration)?;
+
             let directory = tempfile::tempdir()?;
             fs::write(directory.path().join("kernel.tilebc"), lowered.bytecode())?;
             let architecture = target.architecture();
@@ -510,9 +534,11 @@ impl KernelCompiler for Compiler {
                 arguments.push("--lineinfo");
             }
             arguments.extend(["-o", "kernel.cubin", "kernel.tilebc"]);
+
             let compiler_deadline = deadline.min(Instant::now() + options.compiler_timeout());
             let (stdout, stderr) =
                 self.run(&pinned.tileiras, directory.path(), &arguments, compiler_deadline, options)?;
+
             let read_output = || -> Result<CompiledKernel, Error> {
                 let cubin = read_output_file(directory.path(), "kernel.cubin", options.maximum_artifact_bytes())?;
                 let manifest = Manifest {
@@ -531,8 +557,10 @@ impl KernelCompiler for Compiler {
                     size_bytes: cubin.len(),
                     sha256: hex::encode(Sha256::digest(&cubin)),
                 };
+
                 CompiledKernel::from_compilation(kernel, manifest, cubin, semantic_key)
             };
+
             let output = match read_output() {
                 Ok(output) => output,
                 Err(error) => {
@@ -551,6 +579,7 @@ impl KernelCompiler for Compiler {
             }
             Ok(output)
         };
+
         execute().map_err(KernelCompilationError::from)
     }
 }
@@ -571,6 +600,7 @@ impl From<Error> for KernelCompilationError<Error> {
                 source: Some(Box::new(error.into_cause())),
             };
         }
+
         match error {
             Error::Unavailable { path, source } => {
                 Self::Unavailable { message: format!("`{}`: {source}", path.display()) }
@@ -582,8 +612,8 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
-/// Host metadata sampled from the descriptor that supplied a tool's digest. Only the digest belongs to the
-/// relocatable configuration key.
+/// Host metadata sampled from the descriptor that supplied a tool's digest. Only the digest belongs to the relocatable
+/// configuration key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     /// Device and inode distinguish a replacement that retained the same size and modification time.
@@ -643,13 +673,14 @@ impl PinnedInstallation {
         Error::Incompatible { message: "cuTile compiler installation changed on disk after initial probe".into() }
     }
 
-    /// Resolves the library again because a new higher-priority library can change the toolchain even if the
-    /// previously selected file has not changed.
+    /// Resolves the library again because a new higher-priority library can change the toolchain even if the previously
+    /// selected file has not changed.
     fn validate_files(&self) -> Result<(), Error> {
         let tileiras = fs::metadata(&self.tileiras)
             .map_err(|source| Error::Unavailable { path: self.tileiras.clone(), source })?;
         let ptxas =
             fs::metadata(&self.ptxas).map_err(|source| Error::Unavailable { path: self.ptxas.clone(), source })?;
+
         let files = [tileiras, ptxas, nvvm_library(&self.libraries)?.1];
         for (metadata, expected) in files.into_iter().zip(self.identities) {
             if !metadata.is_file() || FileIdentity::from_metadata(&metadata)? != expected {
@@ -689,6 +720,7 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
             return PathBuf::from(value);
         }
     }
+
     for prefix_variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Some(prefix) = lookup(prefix_variable)
             && !prefix.is_empty()
@@ -701,6 +733,7 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
                         path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("python"))
                     })
                     .collect::<Vec<_>>();
+
                 python_directories.sort_by(|left, right| {
                     /// Sorts Python directories by numeric major and minor version before breaking ties by name.
                     fn python_version_key(path: &Path) -> (Option<(u32, u32)>, &str, &Path) {
@@ -712,8 +745,10 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
                         });
                         (version, name, path)
                     }
+
                     python_version_key(right).cmp(&python_version_key(left))
                 });
+
                 for python_directory in python_directories {
                     let candidate = python_directory.join("site-packages/nvidia/cu13/bin/tileiras");
                     if candidate.is_file() {
@@ -721,12 +756,14 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
                     }
                 }
             }
+
             let direct = prefix.join("bin/tileiras");
             if direct.is_file() {
                 return direct;
             }
         }
     }
+
     for root_variable in ["CUDA_TOOLKIT_PATH", "CUDA_HOME"] {
         if let Some(root) = lookup(root_variable)
             && !root.is_empty()
@@ -737,20 +774,24 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
             }
         }
     }
+
     if default_cuda.is_file() {
         return default_cuda.to_path_buf();
     }
+
     if let Some(paths) = lookup("PATH") {
         for directory in std::env::split_paths(&paths) {
             if directory.as_os_str().is_empty() {
                 continue;
             }
+
             let candidate = directory.join("tileiras");
             if candidate.is_file() {
                 return candidate;
             }
         }
     }
+
     default_cuda.to_path_buf()
 }
 
@@ -763,6 +804,7 @@ fn terminate_group(pid: u32) -> io::Result<()> {
     if pgid <= 1 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
+
     // SAFETY: The owned child was spawned as its own process group leader via `process_group(0)` and `pgid > 1`.
     if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
         return Ok(());
@@ -774,6 +816,7 @@ fn terminate_group(pid: u32) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     if error.raw_os_error() == Some(libc::EPERM) {
         let mut members = [0 as libc::pid_t; 64];
+
         // SAFETY: `__error` returns this thread's `errno` slot, and `members` is a writable `pid_t` buffer of
         // `size_of_val(&members)` bytes. `libproc` maps a failed `proc_listpids` call to `0`, so clearing `errno`
         // distinguishes an empty process group from a failed `proc_listpgrppids` call.
@@ -782,6 +825,7 @@ fn terminate_group(pid: u32) -> io::Result<()> {
             let count = libc::proc_listpgrppids(pgid, members.as_mut_ptr().cast(), size_of_val(&members) as i32);
             (count, *libc::__error())
         };
+
         if list_errno == 0 && (count == 0 || (count == 1 && members[0] == pgid && has_exited(pid)?)) {
             return Ok(());
         }
@@ -794,15 +838,17 @@ fn terminate_group(pid: u32) -> io::Result<()> {
 fn has_exited(pid: u32) -> io::Result<bool> {
     #[allow(clippy::useless_conversion)]
     let id = libc::id_t::from(pid);
+
     // SAFETY: A zeroed `siginfo_t` is a valid output buffer and `waitid` sets `si_signo` when a child has exited.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+
     // SAFETY: `id` identifies our child and `WNOWAIT` leaves it available to the `Child` owner for reaping.
     let result = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
     if result == 0 { Ok(info.si_signo != 0) } else { Err(io::Error::last_os_error()) }
 }
 
-/// Supervises one isolated process group. A child still running after the reaping grace window keeps a background
-/// owner until its eventual exit.
+/// Supervises one isolated process group. A child still running after the reaping grace window keeps a background owner
+/// until its eventual exit.
 #[cfg(unix)]
 fn supervise(
     mut child: Child,
@@ -828,6 +874,7 @@ fn supervise(
         if exited {
             break None;
         }
+
         match stop() {
             Ok(Some(reason)) => break Some(reason.to_owned()),
             Err(error) => break Some(format!("failed while observing diagnostics: {error}")),
@@ -840,6 +887,7 @@ fn supervise(
     if let Err(error) = terminate(child.id()) {
         reasons.push(format!("failed to send `SIGKILL` to process group: {error}"));
     }
+
     let reap_deadline = Instant::now() + Duration::from_millis(100);
     loop {
         match child.try_wait() {
@@ -863,6 +911,7 @@ fn supervise(
                         }
                     }
                 });
+
                 if reasons.is_empty() {
                     reasons.push("timed out".into());
                 }
@@ -880,6 +929,7 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
     if !entry.is_file() {
         return Err(Error::Artifact { message: format!("`{name}` is not a regular file") });
     }
+
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -889,14 +939,17 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
     if !metadata.is_file() {
         return Err(Error::Artifact { message: format!("`{name}` is not a regular file") });
     }
+
     if metadata.len() > limit as u64 {
         return Err(Error::Artifact { message: format!("`{name}` exceeds its {limit} byte limit") });
     }
+
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::Artifact { message: format!("`{name}` exceeds its {limit} byte limit") });
     }
+
     Ok(bytes)
 }
 
@@ -957,18 +1010,20 @@ mod tests {
         }
     }
 
-    /// Creates an installation under `directory` with a `ptxas` reporting [`TEST_PTXAS_VERSION`], a `libnvvm` with
-    /// the contents `nvvm`, and a `tileiras` that reports `version` and runs `body` for every other invocation.
-    /// Returns the path of that `tileiras`.
+    /// Creates an installation under `directory` with a `ptxas` reporting [`TEST_PTXAS_VERSION`], a `libnvvm` with the
+    /// contents `nvvm`, and a `tileiras` that reports `version` and runs `body` for every other invocation. Returns the
+    /// path of that `tileiras`.
     #[cfg(unix)]
     fn toolchain(directory: &Path, version: &str, body: &str) -> PathBuf {
         fs::create_dir_all(directory.join("bin")).unwrap();
         fs::create_dir_all(directory.join("lib")).unwrap();
         fs::write(directory.join("lib/libnvvm.so.4"), "nvvm").unwrap();
+
         script(
             &directory.join("bin/ptxas"),
             &format!("echo 'Cuda compilation tools, release 13.3, V{TEST_PTXAS_VERSION}'"),
         );
+
         let tileiras = directory.join("bin/tileiras");
         script(
             &tileiras,
@@ -1036,12 +1091,14 @@ mod tests {
             virtual_environment.join("lib/python3.11/site-packages/nvidia/cu13/bin/tileiras");
         let virtual_environment_python_3_12 =
             virtual_environment.join("lib/python3.12/site-packages/nvidia/cu13/bin/tileiras");
+
         let conda = root.join("conda");
         let conda_binary = conda.join("bin/tileiras");
         let toolkit = root.join("toolkit");
         let toolkit_binary = toolkit.join("bin/tileiras");
         let cuda_home = root.join("cuda-home");
         let cuda_home_binary = cuda_home.join("bin/tileiras");
+
         let path_directory = root.join("path-bin");
         let path_binary = path_directory.join("tileiras");
 
@@ -1149,6 +1206,7 @@ mod tests {
             .with_occupancy(Some(4))
             .unwrap();
         let schedule = KernelSchedule::default().with_maximum_scratch_bytes(4096);
+
         let live = Compiler::new(tileiras);
         let bytes = live.configuration_key(&target, &options, &schedule).unwrap();
 
@@ -1243,6 +1301,7 @@ mod tests {
         let (_guard, path) = directory();
         let fifo = path.join("tileiras");
         let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+
         // SAFETY: The NUL-terminated path names a new entry inside our temporary directory.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let compiler = Compiler::new(&fifo);
@@ -1295,12 +1354,14 @@ mod tests {
             Err(Error::Incompatible { message })
                 if message == "cuTile compiler installation changed on disk after initial probe",
         ));
+
         let link = directory.join("link");
         std::os::unix::fs::symlink(&tileiras, &link).unwrap();
         let toolkit = Versions { nvvm_sha256: hex::encode(Sha256::digest("toolkit")), ..versions() };
         let linked_compiler = Compiler::new(&link);
         let (probed_linked, linked_pinned) = linked_compiler.versions(&options, Instant::now() + timeout).unwrap();
         assert_eq!((probed_linked, linked_pinned.tileiras.clone()), (toolkit.clone(), tileiras.clone()));
+
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&newer_tileiras, &link).unwrap();
         let (rechecked_linked, rechecked_pinned) =
@@ -1320,6 +1381,7 @@ mod tests {
             Err(Error::Tool { reason, stdout, stderr })
                 if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("timed out", "", ""),
         ));
+
         let cancellation = Arc::new(AtomicBool::new(true));
         let canceled = linked_compiler.with_cancellation(cancellation);
         assert!(matches!(
@@ -1534,6 +1596,7 @@ mod tests {
             Error::Tool { reason, stdout, stderr }
                 if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("canceled before launch", "", ""),
         ));
+
         cancellation.store(false, Ordering::Release);
         let signal = cancellation.clone();
         let ready = directory.join("ready");
@@ -1545,9 +1608,11 @@ mod tests {
             signal.store(true, Ordering::Release);
             assert!(ready.exists());
         });
+
         let script = "printf partial; printf failure >&2; : > ready; exec /bin/sleep 30";
         let error = run(&compiler, &directory, script, &Options::default()).unwrap_err();
         thread.join().unwrap();
+
         assert!(matches!(
             error,
             Error::Tool { reason, stdout, stderr }
@@ -1562,6 +1627,7 @@ mod tests {
         let (_guard, directory) = directory();
         let fifo = directory.join("descendant.fifo");
         let fifo_c_string = CString::new(fifo.to_str().unwrap()).unwrap();
+
         // SAFETY: `fifo_c_string` is a valid NUL-terminated path inside our private temporary directory.
         assert_eq!(unsafe { libc::mkfifo(fifo_c_string.as_ptr(), 0o600) }, 0);
         let mut reader = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
@@ -1708,6 +1774,7 @@ mod tests {
         let target = Target::new(12, 1).unwrap();
         let options = Options::new();
         let schedule = KernelSchedule::new();
+
         for path in ["bin/ptxas", "lib/libnvvm.so.4"] {
             let compiler = Compiler::new(&tileiras);
             let key = compiler.configuration_key(&target, &options, &schedule).unwrap();
@@ -1739,14 +1806,17 @@ mod tests {
             .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
             .with_buffering_depth(NonZeroUsize::new(3).unwrap())
             .with_maximum_scratch_bytes(0);
+
         let report = compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.requested_schedule(), schedule);
         assert_eq!(report.effective_schedule(), KernelSchedule::new());
+
         // Hold the code generation key fixed to isolate the effect of the rejected scratch limit.
         assert_eq!(report.tuning_key(vec![1]), None);
         let hints = compiler.report(&kernel, &target, &options, &schedule.without_maximum_scratch_bytes());
         let default = compiler.report(&kernel, &target, &options, &KernelSchedule::new());
         assert_eq!(hints.tuning_key(vec![1]).unwrap(), default.tuning_key(vec![1]).unwrap());
+
         assert_eq!(report.settings()["optimization_level"], KernelSetting::Applied("2".into()));
         assert_eq!(report.settings()["line_info"], KernelSetting::Applied("true".into()));
         assert_eq!(report.settings()["worker_warps"], KernelSetting::Applied("4".into()));
@@ -1760,6 +1830,7 @@ mod tests {
                 reason: "cuTile does not expose a validated compiler scratch-memory bound".into(),
             },
         );
+
         assert!(matches!(
             report.require_applied("pipeline_stages"),
             Err(ProgramError::UnsupportedOperation { message })
@@ -1775,6 +1846,7 @@ mod tests {
         let options = Options::new();
         let schedule = KernelSchedule::new();
         let definition = dot_definition(DotOperation::matmul());
+
         let report = compiler.report(&definition.verify().unwrap(), &target, &options, &schedule);
         assert_eq!(
             report.settings()["instruction[2]"],
@@ -1848,6 +1920,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let missing = directory.join("missing/bin/tileiras");
         let outdated = toolchain(&directory, "13.2.99", "exit 9");
+
         for path in [PathBuf::new(), missing.clone(), outdated.clone()] {
             let compiler = Compiler::new(path.clone());
             for error in [
@@ -1893,6 +1966,7 @@ mod tests {
                 fixture = fixture,
             ),
         );
+
         let compiler = Compiler::new(tileiras);
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::default();
@@ -1900,6 +1974,7 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let cubin = cubin();
         fs::write(directory.join("fixture.cubin"), &cubin).unwrap();
+
         let options = Options::default()
             .with_optimization_level(2)
             .unwrap()
@@ -1912,6 +1987,7 @@ mod tests {
             .unwrap()
             .with_maximum_artifact_bytes(cubin.len())
             .unwrap();
+
         let output = kernel.compile(&compiler, &target, &options, &schedule).unwrap();
         assert_eq!(
             fs::read_to_string(directory.join("received.args")).unwrap(),
@@ -1930,12 +2006,14 @@ mod tests {
         );
         assert_eq!(output.semantic_key(), definition.semantic_key().unwrap());
         assert_eq!(output.configuration_key(), compiler.key(target, &options, &schedule).unwrap());
+
         let bytecode = fs::read(directory.join("received.tilebc")).unwrap();
         assert_eq!(bytecode, lowering::lower(&kernel, target, &options, &schedule).unwrap().bytecode());
         let manifest = serde_json::from_slice::<Manifest>(output.manifest()).unwrap();
         assert_eq!(manifest.versions, versions());
         assert_eq!(manifest.source_sha256, hex::encode(Sha256::digest(&bytecode)));
         assert_eq!((manifest.size_bytes, manifest.sha256), (cubin.len(), hex::encode(Sha256::digest(&cubin))));
+
         let restored = CompiledKernel::from_manifest(&kernel, output.manifest(), cubin).unwrap();
         assert_eq!(restored, output);
     }
@@ -1982,6 +2060,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
+
         for (files, diagnostic, exact) in [
             ("", "returned invalid output: invalid cuTile artifact: cannot open `kernel.cubin`: ", false),
             (
@@ -1998,6 +2077,7 @@ mod tests {
             ("exit 3", "exited with `exit status: 3`", true),
         ] {
             let body = format!("printf partial\nprintf diagnostics >&2\n{files}");
+
             let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, &body));
             let error = compiler.compile(&kernel, &target, &Options::default(), &schedule).unwrap_err();
             assert!(matches!(
@@ -2042,6 +2122,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let definition = definition(false);
         let kernel = definition.verify().unwrap();
+
         let mut padded = cubin();
         padded.resize(256, 0);
         fs::write(directory.join("fixture.cubin"), &padded).unwrap();
@@ -2118,6 +2199,7 @@ mod tests {
         let input = child.stdin.take().unwrap();
         let pid = child.id();
         let (sender, receiver) = mpsc::channel();
+
         let supervisor = std::thread::spawn(move || {
             let result = supervise(
                 child,
@@ -2130,6 +2212,7 @@ mod tests {
             );
             sender.send(result).unwrap();
         });
+
         let result = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         supervisor.join().unwrap();
         assert_eq!(
@@ -2140,6 +2223,7 @@ mod tests {
             ),
         );
         assert!(!has_exited(pid).unwrap());
+
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -2156,6 +2240,7 @@ mod tests {
     fn test_read_output_file() {
         let (_guard, directory) = directory();
         fs::write(directory.join("artifact.bin"), b"abcd").unwrap();
+
         assert_eq!(read_output_file(&directory, "artifact.bin", 4).unwrap(), b"abcd");
         assert!(matches!(
             read_output_file(&directory, "artifact.bin", 3),

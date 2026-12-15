@@ -96,9 +96,10 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Use American spelling in documentation, comments, diagnostics, and identifiers (e.g., "analyze", "analyzes", and
   "analyzed" rather than "analyse", "analyses", and "analysed", and likewise "behavior", "color", and "initialize").
   The plural noun "analyses" (i.e., more than one analysis) is the same in both spellings and stays.
-- When editing rustdoc prose, reflow the surrounding paragraph toward the 120-column limit where the text naturally
-  allows it; avoid leaving documentation lines arbitrarily short unless they are lists, code blocks, tables, links, or
-  readability-driven sentence breaks.
+- When writing or editing docstrings and code comments, reflow the whole paragraph to use as much of the 120-column
+  width as practical, counting indentation and comment markers. If the next word fits, usually keep it on the same
+  line. Preserve paragraph boundaries, list indentation, links, code blocks, tables, and deliberate breaks that aid
+  readability. Keep each `SAFETY:` explanation distinct and directly above the operation it justifies.
 - In documentation strings, use "function" for callable APIs, including methods, rather than distinguishing methods
   from free functions in prose.
 - In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".

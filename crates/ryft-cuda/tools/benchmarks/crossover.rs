@@ -1,7 +1,7 @@
 //! Pairs the same executable with both submitting hosts, independently of capture order.
 //!
-//! The benchmark patch gives each wrapper a borrowed replay target. The owned executable and its scratch
-//! remain attached to the original wrapper throughout the experiment.
+//! The benchmark patch gives each wrapper a borrowed replay target. The owned executable and its scratch remain
+//! attached to the original wrapper throughout the experiment.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -12,13 +12,15 @@ use super::{CASES, Graph};
 pub(super) fn select(graphs: &mut [Vec<Graph<'_>>; 2], exchanged: bool) {
     let [first, second] = graphs;
     assert_eq!(first.len(), second.len());
+
     for (left, right) in first.iter_mut().zip(second) {
         let (mut left_target, mut right_target) = (left.binding().0, right.binding().0);
         if exchanged {
             std::mem::swap(&mut left_target, &mut right_target);
         }
-        // SAFETY: Matching indices bind the same kernel and user buffers on one stream. Both owners
-        // outlive the last wait. Either owner drains the shared stream if a submission fails.
+
+        // SAFETY: Matching indices bind the same kernel and user buffers on one stream. Both owners outlive the last
+        // wait. Either owner drains the shared stream if a submission fails.
         unsafe {
             left.select(left_target);
             right.select(right_target);
@@ -30,6 +32,7 @@ pub(super) fn select(graphs: &mut [Vec<Graph<'_>>; 2], exchanged: bool) {
 pub(super) fn check_captures(graphs: &[Vec<Graph<'_>>; 2], generation: usize, buffers: usize) {
     let mut handles = HashSet::new();
     let mut addresses = HashSet::new();
+
     for (slot, group) in graphs.iter().enumerate() {
         for (index, graph) in group.iter().enumerate() {
             let (handle, scratch) = graph.binding();

@@ -135,7 +135,8 @@ shared kernel analyses for private scratch, counted loops and block mappings. It
 subprocess protocol.
 The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages.
 Triton accepts one through eight stages and rejects explicit buffering depth. The comparison also tries
-`Options::with_warp_count(8)` with the default schedule.
+`Options::with_warp_count(8)` with the default schedule. This option controls the total number of warps.
+Triton ignores `KernelSchedule::with_producer_warps`, which requests dedicated copy warps.
 
 The schema stays at 1 until the first release, so records from earlier development builds are rejected by their
 contents and must be regenerated, together with any AOT bundle or tuning record that depends on them.

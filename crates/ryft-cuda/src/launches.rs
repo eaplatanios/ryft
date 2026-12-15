@@ -26,8 +26,8 @@ use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, 
 /// Low-precision values carry their exact storage bits so launch packing never performs a numeric conversion or
 /// canonicalizes NaN encodings. Equality and hashing compare exact IEEE 754 bit patterns, including NaN payloads and
 /// signed zeros, on [`Self::F32`] and [`Self::F64`] so launch frames and serialized parameter bindings are reflexive
-/// and lossless. [`From`] conversions from Rust primitive scalars, and from `ryft_core` floating-point scalars when
-/// the `cutile` or `xla` feature is enabled, preserve exact bit patterns.
+/// and lossless. [`From`] conversions from Rust primitive scalars, and from `ryft_core` floating-point scalars when the
+/// `cutile` or `xla` feature is enabled, preserve exact bit patterns.
 #[derive(Copy, Clone, Debug)]
 #[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
 pub enum CudaScalarValue {
@@ -295,9 +295,9 @@ impl<'o> CudaDevicePointer<'o> {
 
 /// One per-execution CUDA kernel argument.
 ///
-/// The launch ABI accepts non-null device addresses and the listed scalar types. By-value aggregates require a
-/// separate ABI. [`From`] implementations convert [`CudaDevicePointer`], [`CudaScalarValue`], and supported scalar
-/// primitives directly into launch arguments.
+/// The launch ABI accepts non-null device addresses and the listed scalar types. By-value aggregates require a separate
+/// ABI. [`From`] implementations convert [`CudaDevicePointer`], [`CudaScalarValue`], and supported scalar primitives
+/// directly into launch arguments.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaKernelArgument<'o> {
     /// Device address borrowed from an external runtime.
@@ -464,10 +464,10 @@ impl<'o> CudaStream<'o> {
     ///
     /// # Safety
     ///
-    /// Null and default stream handles are always safe to pass and return an error. Any other `handle` must identify
-    /// a live CUDA stream for `'o`. Its owning CUDA context must remain live and current while the stream is used.
-    /// A mock runtime may supply an opaque identity if it stays within the mock and never reaches CUDA. This function
-    /// allows integrations to borrow raw handles from the runtime that owns the stream.
+    /// Null and default stream handles are always safe to pass and return an error. Any other `handle` must identify a
+    /// live CUDA stream for `'o`. Its owning CUDA context must remain live and current while the stream is used. A mock
+    /// runtime may supply an opaque identity if it stays within the mock and never reaches CUDA. This function allows
+    /// integrations to borrow raw handles from the runtime that owns the stream.
     pub unsafe fn from_c_api(handle: *mut c_void) -> Result<Self, Error> {
         if matches!(handle.addr(), 1 | 2) {
             return Err(Error::invalid_argument("CUDA default stream handles are unsupported"));
@@ -481,8 +481,8 @@ impl<'o> CudaStream<'o> {
     ///
     /// # Safety
     ///
-    /// The caller must keep the stream and its owning context live and use the handle with the correct current
-    /// context. The returned pointer carries no ownership. Mock identities must stay within the mock runtime.
+    /// The caller must keep the stream and its owning context live and use the handle with the correct current context.
+    /// The returned pointer carries no ownership. Mock identities must stay within the mock runtime.
     pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.handle.as_ptr().cast()
     }
@@ -551,8 +551,8 @@ impl<'o> CudaKernelLaunch<'o> {
     }
 }
 
-/// Native parameter pointers borrowing one validated launch frame. Only overlapping inputs need additional storage.
-/// The driver copies each pointer value during submission, including any rebased pointers.
+/// Native parameter pointers borrowing one validated launch frame. Only overlapping inputs need additional storage. The
+/// driver copies each pointer value during submission, including any rebased pointers.
 #[derive(Default)]
 pub(crate) struct CudaLaunchParameters<'o> {
     /// Addresses of the host values passed to `cuLaunchKernel`.
@@ -591,8 +591,8 @@ impl<'o> CudaLaunchParameters<'o> {
                         scratch_bytes = size;
                     }
 
-                    // As in `memmove`, start at the end when shifting right. Each store then misses every
-                    // unread section. Within a section blocks can run in any order, so snapshot it if needed.
+                    // As in `memmove`, start at the end when shifting right. Each store then misses every unread
+                    // section. Within a section blocks can run in any order, so snapshot it if needed.
                     for index in 0..count {
                         let section = if source < destination { count - 1 - index } else { index };
                         let offset = section * size;
@@ -615,6 +615,7 @@ impl<'o> CudaLaunchParameters<'o> {
                 scratch_bytes = offset
                     .checked_add(bytes)
                     .ok_or_else(|| Error::invalid_argument("CUDA input snapshots exceed addressable memory"))?;
+
                 bindings.push(InputBinding {
                     slot,
                     source: source as u64,
@@ -850,6 +851,7 @@ pub(crate) mod tests {
         let input = KernelParameter::whole_array(vector.clone(), KernelParameterAccess::ReadOnly).unwrap();
         let output = KernelParameter::whole_array(vector, KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![input.clone(), input, output]).unwrap();
+
         KernelDefinition::trace(call, |(references, _)| {
             let left = references[0].read()?;
             let value = if both { left.add(&references[1].read()?)? } else { left };
@@ -962,6 +964,7 @@ pub(crate) mod tests {
         let nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0001));
         let other_nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0002));
         let nan_f64 = CudaScalarValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
+
         assert_eq!(format!("{nan_f32:?}"), "F32(NaN)");
         assert_eq!(nan_f32, nan_f32);
         assert_ne!(nan_f32, other_nan_f32);
@@ -1049,6 +1052,7 @@ pub(crate) mod tests {
             unsafe { CudaDevicePointer::from_c_api(ptr::without_provenance_mut(32)) },
             Ok(test_device_pointer(32)),
         );
+
         // SAFETY: Null addresses are rejected before constructing a pointer.
         assert!(matches!(
             unsafe { CudaDevicePointer::from_c_api(ptr::null_mut()) },
@@ -1096,8 +1100,9 @@ pub(crate) mod tests {
             let start = ptr::from_ref(argument).addr();
             assert!(value.is_aligned());
             assert!(value.addr() >= start && value.addr() + size_of::<T>() <= start + size_of_val(argument));
-            // SAFETY: Each case supplies the native storage type or an integer of the same width for its bits.
-            // The launch frame owns the aligned, initialized argument storage through this read.
+
+            // SAFETY: Each case supplies the native storage type or an integer of the same width for its bits. The
+            // launch frame owns the aligned, initialized argument storage through this read.
             assert_eq!(unsafe { value.read() }, expected);
         }
 
@@ -1105,6 +1110,7 @@ pub(crate) mod tests {
             CudaKernelArgument::DevicePointer(test_device_pointer(32)),
             ptr::without_provenance_mut::<c_void>(32),
         );
+
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(false)), 0u8);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(true)), 1u8);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::I8(-7)), -7i8);
@@ -1121,6 +1127,7 @@ pub(crate) mod tests {
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x0d)), 0x0du8);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F6E2M3FN(0x35)), 0x35u8);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F6E3M2FN(0x35)), 0x35u8);
+
         for value in [
             CudaScalarValue::F8E3M4(0x81),
             CudaScalarValue::F8E4M3(0x81),
@@ -1134,6 +1141,7 @@ pub(crate) mod tests {
         ] {
             check_argument(CudaKernelArgument::Scalar(value), 0x81u8);
         }
+
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1)), 0x7fc1u16);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7e01)), 0x7e01u16);
         check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F32(f32::from_bits(0x7fc1_2345))), 0x7fc1_2345u32);
@@ -1160,6 +1168,7 @@ pub(crate) mod tests {
         assert_eq!(CudaKernelArgument::from(16u16), CudaKernelArgument::Scalar(CudaScalarValue::U16(16)));
         assert_eq!(CudaKernelArgument::from(32u32), CudaKernelArgument::Scalar(CudaScalarValue::U32(32)));
         assert_eq!(CudaKernelArgument::from(64u64), CudaKernelArgument::Scalar(CudaScalarValue::U64(64)));
+
         let nan_f32 = f32::from_bits(0x7fc1_2345);
         let nan_f64 = f64::from_bits(0x7ff8_1234_5678_9abc);
         assert_eq!(CudaKernelArgument::from(nan_f32), CudaKernelArgument::Scalar(CudaScalarValue::F32(nan_f32)));
@@ -1196,6 +1205,7 @@ pub(crate) mod tests {
     fn test_cuda_stream_from_c_api() {
         // SAFETY: The mock stream identity is only compared on the host.
         assert_eq!(unsafe { CudaStream::from_c_api(ptr::without_provenance_mut(16)) }, Ok(test_stream(16)));
+
         // SAFETY: Null and default stream handles are rejected before constructing a stream.
         assert!(matches!(
             unsafe { CudaStream::from_c_api(ptr::null_mut()) },
@@ -1275,6 +1285,7 @@ pub(crate) mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` parameter 0 expects `i32` but received `u32`",
         ));
+
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::F16)]);
         let launch =
             CudaKernelLaunch::new(test_stream(16), vec![CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x3f80))]);
@@ -1302,6 +1313,7 @@ pub(crate) mod tests {
         let launch = CudaKernelLaunch::new(test_stream(16), [CudaKernelArgument::from(f32::NAN)]);
         let cloned = launch.clone();
         let other = CudaKernelLaunch::new(test_stream(16), [CudaKernelArgument::from(1.0f32)]);
+
         assert_eq!(launch, cloned);
         assert_ne!(launch, other);
         assert_eq!(HashMap::from([(launch.clone(), 9)]).get(&cloned), Some(&9));

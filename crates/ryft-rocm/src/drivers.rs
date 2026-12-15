@@ -1,8 +1,8 @@
 //! HIP entry points and the lifetime of native modules on each device.
 //!
-//! [`HipDriver`] resolves a single runtime and validates its version before using the properties ABI. The
-//! launcher selects the stream's device for loading and submission, then selects each module's owning device
-//! again to wait for outstanding work and unload it.
+//! [`HipDriver`] resolves a single runtime and validates its version before using the properties ABI. The launcher
+//! selects the stream's device for loading and submission, then selects each module's owning device again to wait for
+//! outstanding work and unload it.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
@@ -95,6 +95,7 @@ impl HipDriver {
     /// Checks the runtime encoding before any device properties or module operations are used.
     pub(super) fn initialize(&self) -> Result<(), Error> {
         let mut version = 0;
+
         // SAFETY: The version query writes a single integer using the unversioned HIP ABI.
         Self::validate_status(unsafe { (self.runtime_version)(&mut version) }, "hipRuntimeGetVersion")?;
         if !matches!(version / 100_000, 713 | 717) {
@@ -110,6 +111,7 @@ impl HipDriver {
     /// Rejects graph capture and obtains the device that owns the explicit stream.
     pub(super) fn stream_device(&self, stream: RocmStream<'_>) -> Result<i32, Error> {
         let mut capture = -1;
+
         // SAFETY: The stream borrow guarantees a live explicit stream. HIP writes a capture status to `capture`.
         Self::validate_status(unsafe { (self.stream_capture)(stream.as_raw(), &mut capture) }, "hipStreamIsCapturing")?;
         if capture != 0 {
@@ -121,11 +123,12 @@ impl HipDriver {
         if device < 0 {
             return Err(Error::internal("hip returned an invalid stream device"));
         }
+
         Ok(device)
     }
 
-    /// Runs an operation on the requested device, restoring the thread's original selection even during unwinding.
-    /// A failed restoration closes the launcher to further submissions.
+    /// Runs an operation on the requested device, restoring the thread's original selection even during unwinding. A
+    /// failed restoration closes the launcher to further submissions.
     pub(super) fn with_device(
         &self,
         device: i32,
@@ -167,6 +170,7 @@ impl HipDriver {
     pub(super) fn device_limits(&self, device: i32, artifact: &RocmKernelArtifact) -> Result<HipDeviceLimits, Error> {
         // SAFETY: All fields of the pinned C layout admit zero, including the reserved fields HIP may leave alone.
         let mut properties: HipDeviceProperties = unsafe { std::mem::zeroed() };
+
         // SAFETY: Initialization verified the versioned ABI. The output has the full native size and alignment.
         Self::validate_status(unsafe { (self.properties)(&mut properties, device) }, "hipGetDevicePropertiesR0600")?;
 
@@ -187,6 +191,7 @@ impl HipDriver {
             maximum_grid: properties.maxGridSize,
             shared_memory_bytes: properties.sharedMemPerBlock,
         };
+
         limits.validate(artifact.launch_dimensions())?;
         Ok(limits)
     }
@@ -198,14 +203,17 @@ impl HipDriver {
     /// HIP reads an image without a length parameter. The caller must supply a trusted, complete code object.
     pub(super) unsafe fn load(&self, artifact: &RocmKernelArtifact) -> Result<HipModule, Error> {
         let mut module = ptr::null_mut();
+
         // SAFETY: The caller guarantees a complete image and the artifact keeps its bytes alive during loading.
         Self::validate_status(
             unsafe { (self.module_load)(&mut module, artifact.image().as_ptr().cast()) },
             "hipModuleLoadData",
         )?;
+
         if module.is_null() {
             return Err(Error::internal("hip returned a null module"));
         }
+
         Ok(HipModule(module as usize))
     }
 
@@ -221,11 +229,13 @@ impl HipDriver {
 
         let entry = CString::new(artifact.entry_name()).unwrap();
         let mut function = ptr::null_mut();
+
         // SAFETY: The launcher owns the module on this device and the terminated entry name spans the query.
         Self::validate_status(
             unsafe { (self.module_function)(&mut function, module.0 as *mut c_void, entry.as_ptr()) },
             "hipModuleGetFunction",
         )?;
+
         if function.is_null() {
             return Err(Error::internal("hip returned a null function"));
         }
@@ -243,8 +253,8 @@ impl HipDriver {
     ///
     /// # Safety
     ///
-    /// The function must belong to a live module and match the argument ABI, stream and launch dimensions.
-    /// The embedding runtime must meet the requirements of [`launch`](crate::RocmKernelLauncher::launch).
+    /// The function must belong to a live module and match the argument ABI, stream and launch dimensions. The
+    /// embedding runtime must meet the requirements of [`launch`](crate::RocmKernelLauncher::launch).
     pub(super) unsafe fn launch(
         &self,
         function: &HipFunction,
@@ -319,6 +329,7 @@ impl HipDriver {
     /// Reads one integer attribute of a function resolved on the selected device.
     fn attribute(&self, function: *mut c_void, attribute: i32) -> Result<i32, Error> {
         let mut value = 0;
+
         // SAFETY: The function was just resolved and the module remains loaded throughout the query.
         Self::validate_status(
             unsafe { (self.function_attribute)(&mut value, attribute, function) },
@@ -365,9 +376,11 @@ impl HipDeviceLimits {
         {
             return Err(Error::invalid_argument("rocm launch dimensions exceed device limits"));
         }
+
         if dimensions.dynamic_shared_memory_bytes() as usize > self.shared_memory_bytes {
             return Err(Error::invalid_argument("rocm shared memory exceeds device limits"));
         }
+
         Ok(())
     }
 }
@@ -399,12 +412,14 @@ impl HipFunction {
         if i64::from(dimensions.block().iter().product::<u32>()) > i64::from(self.maximum_threads) {
             return Err(Error::invalid_argument("rocm thread block exceeds kernel limits"));
         }
+
         if self.static_shared_memory_bytes < 0
             || self.static_shared_memory_bytes as u64 + u64::from(dimensions.dynamic_shared_memory_bytes())
                 > self.limits.shared_memory_bytes as u64
         {
             return Err(Error::invalid_argument("rocm static and dynamic shared memory exceed device limits"));
         }
+
         Ok(())
     }
 }
@@ -483,6 +498,7 @@ pub(crate) mod tests {
         let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         *STATE.lock().unwrap() = DriverState::new();
         DEVICE.set(0);
+
         let driver = HipDriver {
             library: None,
             runtime_version,
@@ -530,8 +546,8 @@ pub(crate) mod tests {
         }
     }
 
-    // Each out parameter below points to live host storage supplied by the corresponding driver wrapper.
-    // The stream and allocation addresses are opaque. Only the host argument slots are read.
+    // Each out parameter below points to live host storage supplied by the corresponding driver wrapper. The stream and
+    // allocation addresses are opaque. Only the host argument slots are read.
 
     /// Returns the configured runtime version.
     unsafe extern "C" fn runtime_version(output: *mut i32) -> i32 {
@@ -584,6 +600,7 @@ pub(crate) mod tests {
         properties.maxGridSize = [i32::MAX, 65535, 65535];
         properties.sharedMemPerBlock = 64 * 1024;
         properties.warpSize = 64;
+
         for (target, byte) in properties.gcnArchName.iter_mut().zip(b"gfx942:sramecc+:xnack-") {
             *target = *byte as c_char;
         }
@@ -634,6 +651,7 @@ pub(crate) mod tests {
     ) -> i32 {
         // SAFETY: Both fixtures have three arguments. Each host slot stores a pointer to the device address.
         let arguments = std::array::from_fn(|index| unsafe { *(*arguments.add(index)).cast::<*mut c_void>() as usize });
+
         call(Call::Launch {
             device: DEVICE.get(),
             function: function as usize,
@@ -695,6 +713,7 @@ pub(crate) mod tests {
     #[test]
     fn test_hip_driver_with_device_unwind() {
         let (_guard, driver) = driver();
+
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             driver.with_device(1, &mut false, || panic!("injected operation panic"))
         }));

@@ -36,6 +36,7 @@ def expected(workload):
     groups = {}
     if workload in ("sync", "fixed"):
         groups["first", "shifted", "direct", 1] = 1
+
     for case in CASES:
         shifted = case in ("shifted", "reverse")
         if workload == "sync":
@@ -48,6 +49,7 @@ def expected(workload):
                 for burst in BURSTS:
                     groups["replay", case, "replay", burst] = 16
                     groups["held", case, "direct", burst] = 16
+
     if workload == "crossover":
         for case in ("shifted", "reverse"):
             groups["replay", case, "replay", 64] = 20
@@ -60,22 +62,26 @@ def validate_generation(rows, workload, run, generation, pair, offset):
     groups = defaultdict(dict)
     order = defaultdict(list)
     previous = ()
+
     for row in rows:
         assert row["workload"] == workload and int(row["run"]) == run
         assert row["pair"] == pair and int(row["offset"]) == offset
         key = row["phase"], row["case"], row["mode"], int(row["burst"])
         phase, case, mode, burst = key
         slot, host, batch = (int(row[name]) for name in ("slot", "host_slot", "round"))
+
         # Shuffled rounds can permute their cells. All other phases exhaust each slot's rounds in order.
         shuffled = phase == "mixed" or crossover
         index = PHASES[workload].index(phase)
         position = (index, batch) if shuffled else (index, CASES[case], burst, slot, batch)
         assert position >= previous
         previous = position
+
         swap = (batch // 2 + batch // 4 + generation + run) % 2 if crossover and mode == "replay" else 0
         assert slot in (0, 1) and host == slot ^ swap
         versions = "AB" if generation >= 8 and mode == "direct" else pair
         assert row["version"] == versions[host]
+
         times = [float(row[metric + "_us"]) for metric in METRICS]
         assert all(math.isfinite(value) and value > 0 for value in times)
         assert (slot, batch) not in groups[key]
@@ -87,20 +93,24 @@ def validate_generation(rows, workload, run, generation, pair, offset):
     period = 4 if crossover else 2
     for (phase, batch), sequence in order.items():
         assert sequence == order.get((phase, batch - batch % period))
+
     required = expected(workload)
     assert groups.keys() == required.keys()
     for key, rounds in required.items():
         phase, case, mode, burst = key
         group = groups[key]
         assert group.keys() == {(slot, batch) for slot in (0, 1) for batch in range(rounds)}
+
         # Direct calls keep the mixed workload representative in the control and crossover generations.
         if mode == "direct" and (crossover or generation >= 8):
             continue
         keep = range(0 if phase == "first" else 4, rounds)
+
         if crossover:
             layout = "grouped" if run % 4 < 2 else "interleaved"
             result = dict(run=run, layout=layout, generation=generation, pair=pair, offset=offset,
                           phase=phase, case=case)
+
             # In same-build controls the two letters identify slots instead of builds.
             labels = pair if generation < 8 else "AB"
             for index, metric in enumerate(METRICS):
@@ -128,9 +138,11 @@ def validate_run(directory, workload, run, cubins):
     assert image
     cubins.add(image[1])
     assert re.fullmatch(f"workload={workload} run={run} " + r"pool_threshold=\d+ pointer=[1-9]\d*", next(log))
+
     buffers = 8 if workload in ("rotating", "crossover") else 1
     checks = {"sync": 10, "fixed": 22, "rotating": 20, "crossover": 30}[workload]
     pairs = ("AB", "BA", "BA", "AB", "BA", "AB", "AB", "BA", "AA", "BB")
+
     with name.with_suffix(".csv").open() as file:
         generations = groupby(csv.DictReader(file), key=lambda row: int(row["generation"]))
         for generation in range(8 if workload == "sync" else 10):
@@ -138,6 +150,7 @@ def validate_run(directory, workload, run, cubins):
             assert number == generation
             pair = pairs[generation ^ (run % 2)]
             offset = ((generation // 4 + run // 2) % 2) * 262144
+
             if workload == "crossover":
                 handles, addresses = set(), set()
                 for slot in (0, 1):
@@ -148,6 +161,7 @@ def validate_run(directory, workload, run, cubins):
                         handles.add(int(match[1], 16))
                         addresses.add(int(match[2]))
                 assert len(handles) == len(addresses) == 32 and 0 not in (handles | addresses)
+
             assert next(log) == (f"PASS generation={generation} pair={pair} offset={offset} "
                                  f"buffers={buffers} checks={checks} guards pool cleanup")
             yield from validate_generation(rows, workload, run, generation, pair, offset)
@@ -172,6 +186,7 @@ def ordinary_reports(directory, rows, runs):
     columns = ("workload", "phase", "case", "mode", "burst")
     for row in rows:
         groups[tuple(row[c] for c in columns)].append(row)
+
     results, controls, breakdown, setup = [], [], [], []
     for key, group in groups.items():
         label = dict(zip(columns, key))
@@ -188,8 +203,8 @@ def ordinary_reports(directory, rows, runs):
                                       n=len(samples), **values))
             continue
 
-        # Each process balances capture order and offset. Summarize its relative change before rounding
-        # so a slow process has no extra weight in the median. Keep every pair in the pooled comparison.
+        # Each process balances capture order and offset. Summarize its relative change before rounding so a slow
+        # process has no extra weight in the median. Keep every pair in the pooled comparison.
         per_run = [compare([r for r in pairs if r["run"] == run]) for run in range(runs)]
         stats = compare(pairs)
         for metric in METRICS:
@@ -218,6 +233,7 @@ def ordinary_reports(directory, rows, runs):
         for name, value in row.items():
             if name.endswith("_pct"):
                 row[name] = round(value, 4)
+
     write(directory / "summary.csv", results)
     write(directory / "breakdown.csv", breakdown)
     write(directory / "controls.csv", controls)
@@ -247,6 +263,7 @@ def crossover_summary(rows, runs):
         for metric in METRICS:
             overall = contrasts(pairs, metric)
             changes = [contrasts([r for r in pairs if r["run"] == run], metric)["host_pct"] for run in range(runs)]
+
             # The standard four- and eight-process runs use two-sided 95% Student t intervals.
             error = stdev(changes) / math.sqrt(runs)
             margin = {4: 3.18245, 8: 2.36462}[runs] * error
@@ -254,6 +271,7 @@ def crossover_summary(rows, runs):
                           mean_host_pct=mean(changes), standard_error_pct=error,
                           low_pct=mean(changes) - margin,
                           high_pct=mean(changes) + margin)
+
             for name, sample in (("paired", pairs), ("control", controls)):
                 gaps = [contrasts([r], metric) for r in sample]
                 result[name + "_median_abs_host_pct"] = median(abs(x["host_pct"]) for x in gaps)
@@ -272,11 +290,13 @@ def report(directory):
     ordinary = {"fixed", "sync", "rotating"}
     if runs not in (4, 8) or workloads not in (ordinary, ordinary | {"crossover"}):
         raise ValueError("expected four or eight runs of each workload")
+
     required = {f"{name}-{index}" for name in workloads for index in range(runs)}
     for suffix in ("csv", "log"):
         found = {path.stem for path in directory.glob(f"*-*.{suffix}")}
         if found != required:
             raise ValueError(f"unexpected or missing {suffix} files for {sorted(found ^ required)}")
+
     pairs, crossed, cubins = [], [], set()
     for workload in ("sync", "fixed", "rotating", "crossover"):
         if workload not in workloads:
@@ -287,9 +307,11 @@ def report(directory):
                 rows.extend(validate_run(directory, workload, run, cubins))
             except (AssertionError, KeyError, RuntimeError, ValueError, TypeError) as error:
                 raise ValueError(f"incomplete or inconsistent samples in `{workload}-{run}`") from error
+
     if len(cubins) != 1:
         raise ValueError("compiled images differ across processes")
     print(f"Validated {runs * len(workloads)} processes with cubin {cubins.pop()}")
+
     results = ordinary_reports(directory, pairs, runs)
     print("Mixed batches of 64 launches, in microseconds per invocation")
     for row in results:
@@ -299,6 +321,7 @@ def report(directory):
                   f"GPU {row['event_before_us']:.3f} -> {row['event_after_us']:.3f} "
                   f"({row['event_delta_pct']:+.3f}% pooled)  run median {row['event_run_median_pct']:+.3f}%  "
                   f"range {row['event_run_min_pct']:+.3f}% to {row['event_run_max_pct']:+.3f}%")
+
     if crossed:
         summary = list(crossover_summary(crossed, runs))
         write(directory / "crossed.csv", crossed)

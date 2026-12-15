@@ -5,10 +5,10 @@
 
 //! Producer-neutral CUDA cubin, fatbin, and PTX artifact loading and kernel launch support.
 //!
-//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default,
-//! it does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
-//! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling
-//! a new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
+//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
+//! does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
+//! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling a
+//! new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
 //!
 //! The `xla` feature adds the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session
 //! runtime, and adapts PJRT clients and XLA FFI resources to [`CudaKernelLauncher`]. The `cuda-12` and `cuda-13`
@@ -16,12 +16,12 @@
 //!
 //! # Type and Ownership Model
 //!
-//! - [`CudaKernelArtifact`] represents immutable, shareable producer output. It owns cubin, fatbin,
-//!   or PTX bytes classified by [`CudaArtifactFormat`], a kernel symbol, a target architecture, default
+//! - [`CudaKernelArtifact`] represents immutable, shareable producer output. It owns cubin, fatbin, or PTX bytes
+//!   classified by [`CudaArtifactFormat`], a kernel symbol, a target architecture, default
 //!   [`CudaKernelLaunchDimensions`], and a versioned [`CudaKernelAbi`]. The ABI is a flattened sequence of
 //!   [`CudaKernelParameterType`] values whose scalar cases use [`CudaScalarType`]. Cubin and fatbin headers are
-//!   inspected statically, and a cubin's ELF64 header must describe an NVIDIA CUDA executable whose SM number
-//!   agrees with any recorded `sm_<N>` target as described on [`CudaKernelArtifact::cubin_architecture`].
+//!   inspected statically, and a cubin's ELF64 header must describe an NVIDIA CUDA executable whose SM number agrees
+//!   with any recorded `sm_<N>` target as described on [`CudaKernelArtifact::cubin_architecture`].
 //! - [`CudaKernelLaunch`] represents one execution frame. It borrows an external [`CudaStream`] and contains ordered
 //!   [`CudaKernelArgument`] values. Device pointer arguments borrow [`CudaDevicePointer`] values, while scalar
 //!   arguments own [`CudaScalarValue`] storage bits.
@@ -36,8 +36,8 @@
 //!   scalar values are fixed for its lifetime. The integration retains the context, stream and original device
 //!   allocations through graph teardown.
 //!
-//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll`
-//! on 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
+//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
+//! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
 //! operational entry points through `cuGetProcAddress_v2` at the CUDA 12.0 ABI.
 //!
 //! # Supported Launches
@@ -66,11 +66,11 @@
 //! # Resource Lifetime and Completion
 //!
 //! The following integration function assumes the artifact has an output pointer parameter followed by a `u32`
-//! parameter and that its kernel writes within the supplied allocation. The framework owns the context, stream,
-//! and allocation throughout this function. Its synchronization callback must wait for the submitted work and report
-//! asynchronous [`Error`] failures. Calling code must satisfy every requirement of [`CudaKernelLauncher::launch`].
-//! If synchronization fails, the owner must retain the resources until it confirms completion or tears down the
-//! context. Retrying a launch after [`Error::Submission`] could repeat its writes.
+//! parameter and that its kernel writes within the supplied allocation. The framework owns the context, stream, and
+//! allocation throughout this function. Its synchronization callback must wait for the submitted work and report
+//! asynchronous [`Error`] failures. Calling code must satisfy every requirement of [`CudaKernelLauncher::launch`]. If
+//! synchronization fails, the owner must retain the resources until it confirms completion or tears down the context.
+//! Retrying a launch after [`Error::Submission`] could repeat its writes.
 //!
 //! ```no_run
 //! use ryft_cuda::{
@@ -162,8 +162,8 @@ mod tests {
         test_artifact_with_bytes(test_cubin(100, &[1, 2, 3]), parameters)
     }
 
-    /// Creates a synthetic CUDA ELF64 image with the supplied `payload`. Its ABI v7 header records `architecture`
-    /// in the low byte of `e_flags` and uses NVIDIA CUDA machine number 190.
+    /// Creates a synthetic CUDA ELF64 image with the supplied `payload`. Its ABI v7 header records `architecture` in
+    /// the low byte of `e_flags` and uses NVIDIA CUDA machine number 190.
     pub(super) fn test_cubin(architecture: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; 64];
         bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);

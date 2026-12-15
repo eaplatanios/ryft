@@ -46,8 +46,8 @@ impl CudaVersion {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] when the value exceeds the driver's signed integer range, is below
-    /// CUDA 12.0, or has a non-zero units digit.
+    /// Returns [`Error::InvalidArgument`] when the value exceeds the driver's signed integer range, is below CUDA 12.0,
+    /// or has a non-zero units digit.
     pub fn from_encoded(encoded: u32) -> Result<Self, Error> {
         let encoded = i32::try_from(encoded).map_err(|_| {
             Error::invalid_argument("the encoded CUDA version cannot be represented by the CUDA Driver API")
@@ -210,6 +210,7 @@ mod tests {
         assert_eq!(version, version);
         assert_ne!(version, newer);
         assert!(version < newer);
+
         let versions = HashMap::from([(version, "cuda 12.9")]);
         assert_eq!(versions.get(&CudaVersion::from_encoded(12_090).unwrap()), Some(&"cuda 12.9"));
         assert_eq!(versions.get(&newer), None);

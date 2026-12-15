@@ -2,10 +2,11 @@
 //! Both paths use identical BF16 matrices, F32 accumulation and an independently computed integer reference.
 
 use std::env;
+use std::num::NonZeroUsize;
 
 use serde_json::json;
 
-use ryft::kernels::{KernelCallContext, KernelOperation, KernelSchedule};
+use ryft::kernels::{KernelCallContext, KernelCompiler, KernelOperation, KernelRead, KernelSchedule};
 use ryft::mosaic::kernels::gpu::{Compiler, GpuOperation, Options, tmem_matmul, with_tmem_accumulator};
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::KernelCompilerBinding;
@@ -60,6 +61,34 @@ fn sum_of_products(
     output.store(accumulate(left.load(), right.load(), next_left.load(), next_right.load()));
 }
 
+/// Load the second pair after issuing the first product. The compiler can overlap these transfers with the matrix
+/// instruction and publish both snapshots at its completion barrier.
+fn prefetch<C>(
+    left: &Matrix<C>,
+    right: &Matrix<C>,
+    next_left: &impl KernelRead<Matrix<C>>,
+    next_right: &impl KernelRead<Matrix<C>>,
+) -> Result<Matrix<C>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    with_tmem_accumulator(left, right, |accumulator| {
+        accumulator.accumulate(&next_left.load()?, &next_right.load()?)
+    })
+}
+
+/// Borrow both inputs so their loads stay inside the accumulator lifetime.
+#[kernel(extension = GpuOperation)]
+fn pipelined(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[input(data_type = BF16, rank = 2)] next_left: &Array,
+    #[input(data_type = BF16, rank = 2)] next_right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+) {
+    output.store(prefetch(left.load(), right.load(), &next_left, &next_right));
+}
+
 /// The prime period exceeds both dimensions. Every row and column is distinct, all inputs fit exactly
 /// in BF16, and every partial sum has magnitude at most 32 × 125², well inside the exact F32 integer range.
 fn sample(products: usize, seed: usize) -> Sample {
@@ -89,30 +118,44 @@ fn sample(products: usize, seed: usize) -> Sample {
 /// stages a kernel call. The control stages ordinary array operations for XLA to optimize.
 fn measure(runner: &DeviceRunner, reverse: bool) {
     let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
-    let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-        Compiler,
-        target,
-        Options::default(),
-        KernelSchedule::default(),
-        MosaicGpuCustomCallAdapter,
-        1024,
-    )
-    .unwrap();
     let left = ArrayType::new_static(DataType::BF16, [ROWS, CONTRACTION]);
     let right = ArrayType::new_static(DataType::BF16, [CONTRACTION, COLUMNS]);
-    for (products, definition) in [
-        (1, product::definition(&left, &right).unwrap()),
-        (2, sum_of_products::definition(&left, &right, &left, &right).unwrap()),
+    let single = product::definition(&left, &right).unwrap();
+    let pair = sum_of_products::definition(&left, &right, &left, &right).unwrap();
+    let pipeline = pipelined::definition(&left, &right, &left, &right).unwrap();
+    let serial = KernelSchedule::default();
+    let shared = serial.with_buffering_depth(NonZeroUsize::new(2).unwrap());
+    let specialized = shared.with_producer_warps(NonZeroUsize::new(3).unwrap());
+    let options = Options::default();
+    let report = Compiler.report(&pipeline.verify().unwrap(), &target, &options, &specialized);
+    report.require_applied("producer_warps").unwrap();
+    report.require_applied("buffering_depth").unwrap();
+
+    for (products, mut variants) in [
+        (1, vec![("tmem", &single, serial), ("xla", &single, serial)]),
+        (2, vec![("tmem", &pair, serial), ("shared", &pipeline, shared),
+                 ("specialized", &pipeline, specialized), ("xla", &pair, serial)]),
     ] {
+        if reverse {
+            variants.reverse();
+        }
         let samples = [0, 1].map(|seed| sample(products, seed));
         let digest = sample_digest(&samples);
         let mut programs = Vec::new();
-        for native in [!reverse, reverse] {
-            let variant = if native { "tmem" } else { "xla" };
+        for (variant, definition, schedule) in variants {
+            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+                Compiler,
+                target.clone(),
+                options.clone(),
+                schedule,
+                MosaicGpuCustomCallAdapter,
+                1024,
+            )
+            .unwrap();
             let program = runner
-                .compile_inputs(variant, definition.operation().input_types(), binding.clone(), |inputs| {
-                    if native {
-                        return inputs[0].context().call_kernel(&definition, &inputs);
+                .compile_inputs(variant, definition.operation().input_types(), binding, |inputs| {
+                    if variant != "xla" {
+                        return inputs[0].context().call_kernel(definition, &inputs);
                     }
                     let inputs = inputs.project_parameters::<ArrayType>()?;
                     let dimensions = DotDimensionNumbers::matmul();

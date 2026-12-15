@@ -427,6 +427,20 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Reference<'c, 't>,
         token: ValueId,
     ) -> Result<CopyToken<'c, 't>, Error> {
+        let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
+        self.issue_copy(block, source, destination, token, participants)
+    }
+
+    /// Distributes copies over the last `producers` threads of the CTA. Every thread commits and waits for the same
+    /// groups, including threads that issue matrix instructions instead of copying.
+    pub(super) fn issue_copy(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        destination: &Reference<'c, 't>,
+        token: ValueId,
+        producers: u32,
+    ) -> Result<CopyToken<'c, 't>, Error> {
         if !matches!(source.buffer.storage, Storage::Global(_))
             || !matches!(destination.buffer.storage, Storage::Shared(_))
         {
@@ -453,8 +467,9 @@ impl<'c, 't> Lowering<'c, 't> {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
-        for thread in 0..participants {
-            for index in (thread as usize..transfers).step_by(participants as usize) {
+        let start = participants - producers;
+        for thread in start..participants {
+            for index in ((thread - start) as usize..transfers).step_by(producers as usize) {
                 self.record_synchronization(
                     None,
                     thread,
@@ -466,7 +481,20 @@ impl<'c, 't> Lowering<'c, 't> {
             }
         }
         if transfers != 0 {
-            self.distributed(block, transfers, |lowering, body, index| {
+            let (first, stride) = if start == 0 {
+                (self.thread, self.threads)
+            } else {
+                let start = self.index(block, start as usize)?;
+                let active = append(
+                    block,
+                    arith::cmpi(self.thread, start, arith::IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, self.location)?,
+                )?;
+                let local = append(block, arith::subi(self.thread, start, self.location)?)?;
+                let upper = self.index(block, transfers)?;
+                let first = append(block, arith::select(active, local, upper, self.location)?)?;
+                (first, self.index(block, producers as usize)?)
+            };
+            self.strided(block, first, transfers, stride, |lowering, body, index| {
                 let index = if width == 1 {
                     index
                 } else {

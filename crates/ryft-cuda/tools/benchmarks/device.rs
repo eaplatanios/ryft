@@ -1,7 +1,7 @@
 //! Owns the CUDA resources shared by both builds in a single benchmark process.
 //!
-//! Each process uses a private context, a nonblocking stream and a guarded allocation. Both builds borrow
-//! the same pointers. Stream events measure execution independently of the host clock around submission.
+//! Each process uses a private context, a nonblocking stream and a guarded allocation. Both builds borrow the same
+//! pointers. Stream events measure execution independently of the host clock around submission.
 
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
@@ -74,12 +74,14 @@ macro_rules! define_frame {
                     $cuda::CudaKernelParameterBinding::Array(index) => {
                         assert!(offsets[index] <= self.words - ELEMENTS);
                         let address = self.address as usize + offsets[index] * size_of::<i64>();
+
                         // SAFETY: Each complete array lies in this allocation. The launch borrows its owner.
                         unsafe { $cuda::CudaDevicePointer::from_c_api(address as *mut c_void)? }.into()
                     }
                     $cuda::CudaKernelParameterBinding::Scalar(value) => $cuda::CudaKernelArgument::from(value),
                 });
             }
+
             // SAFETY: The context owns this non-default stream for the lifetime of the frame.
             let stream = unsafe { $cuda::CudaStream::from_c_api(self.stream.cast())? };
             Ok($cuda::CudaKernelLaunch::new(stream, arguments))
@@ -92,6 +94,7 @@ impl Device {
     pub(super) fn new(words: usize) -> Self {
         const NON_BLOCKING: u32 = 1;
         assert!(words >= ELEMENTS);
+
         let mut device = Self {
             context: ptr::null_mut(),
             stream: ptr::null_mut(),
@@ -100,6 +103,7 @@ impl Device {
             start: ptr::null_mut(),
             end: ptr::null_mut(),
         };
+
         // SAFETY: All output slots match the 64-bit driver ABI. Context creation makes it current on this thread.
         unsafe {
             assert_eq!(cuInit(0), 0);
@@ -125,6 +129,7 @@ impl Device {
         const RELEASE_THRESHOLD: i32 = 4;
         let mut pool = ptr::null_mut();
         let mut threshold = 0u64;
+
         // SAFETY: Device zero has a live context. The release threshold attribute takes a pointer to a u64.
         unsafe {
             assert_eq!(cuDeviceGetMemPool(&mut pool, 0), 0);
@@ -136,6 +141,7 @@ impl Device {
     /// Restores all user data and guards between synchronized batches.
     pub(super) fn write(&self, values: &[i64]) {
         assert_eq!(values.len(), self.words);
+
         // SAFETY: The input spans the allocation. Finish the default stream copy before using the nonblocking stream.
         unsafe {
             assert_eq!(cuMemcpyHtoD_v2(self.address, values.as_ptr().cast(), size_of_val(values)), 0);
@@ -147,6 +153,7 @@ impl Device {
     pub(super) fn check(&self, case: &str, expected: &[i64], readback: &mut [i64]) {
         assert_eq!(expected.len(), self.words);
         assert_eq!(readback.len(), self.words);
+
         // SAFETY: The submission stream has completed and the destination holds the entire allocation.
         unsafe {
             assert_eq!(cuMemcpyDtoH_v2(readback.as_mut_ptr().cast(), self.address, size_of_val(readback)), 0);
@@ -179,6 +186,7 @@ impl Device {
             self.wait();
             assert_eq!(cuEventElapsedTime(&mut milliseconds, self.start, self.end), 0);
         }
+
         let wall = start.elapsed();
         let times = [f64::from(milliseconds) * 1e3, submission.as_secs_f64() * 1e6, wall.as_secs_f64() * 1e6];
         Ok(times.map(|time| time / count as f64))
@@ -188,8 +196,8 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         if !self.context.is_null() {
-            // SAFETY: All borrowers have retired. Destroying the private context also releases its resources
-            // if graph or launcher cleanup failed and the driver could not establish completion.
+            // SAFETY: All borrowers have retired. Destroying the private context also releases its resources if graph
+            // or launcher cleanup failed and the driver could not establish completion.
             let status = unsafe { cuCtxDestroy_v2(self.context) };
             if !std::thread::panicking() {
                 assert_eq!(status, 0);

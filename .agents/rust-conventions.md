@@ -100,6 +100,10 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 ## Formatting & Naming
 
 - Follow workspace formatting (i.e., `rustfmt.toml`): `max_width = 120`.
+- Use a blank line between distinct steps of a function, including in tests and examples. For instance, separate
+  setup, submission, and cleanup in a longer function, or independent scenarios in a test. Put the blank line before
+  the comment that introduces the next step. Keep short, closely related statements together. Check this spacing
+  when reviewing the diff, since `rustfmt` preserves most existing blank lines.
 - Name a context or callable handle's shared implementation `<Owner>State`, using the owner's full type name
   (e.g., `PartialEvaluationContextState`), and use `state` for a named field holding it. State may include immutable
   configuration as well as mutable resources and execution bookkeeping. Use `<Owner>Payload` for the shared backing

@@ -207,6 +207,7 @@ mod tests {
         assert_eq!(Error::combine(vec![]), None);
         assert_eq!(Error::combine(vec![Error::Multiple { errors: vec![Error::Multiple { errors: vec![] }] }]), None);
         assert_eq!(Error::combine(vec![first.clone()]), Some(first.clone()));
+
         let pair = Error::combine(vec![first.clone(), second.clone()]).unwrap();
         let combined = Error::combine(vec![pair, third.clone()]).unwrap();
         assert_eq!(combined.to_string(), "first; second; third");
@@ -245,6 +246,7 @@ mod tests {
             message: "no kernel image is available for execution on the device".to_string(),
             backtrace: "test backtrace".to_string(),
         };
+
         assert_eq!(
             error.to_string(),
             "the CUDA driver function `cuModuleLoadDataEx` failed with `CUDA_ERROR_NO_BINARY_FOR_GPU` (209): \

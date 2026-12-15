@@ -1,17 +1,17 @@
 //! Typed construction of Tile IR for the cuTile lowering.
 //!
-//! The [lowering](super::lowering) builds one entry function per Tile IR [`Module`]. The builder appends each
-//! operation to the current block, derives the result type from the operand types, and returns the result value.
-//! The caller supplies only what the operands do not determine.
+//! The [lowering](super::lowering) builds one entry function per Tile IR [`Module`]. The builder appends each operation
+//! to the current block, derives the result type from the operand types, and returns the result value. The caller
+//! supplies only what the operands do not determine.
 //!
 //! Tile IR integers carry no sign. An operation whose result depends on the sign takes a [`Signedness`], and `i32`
 //! shape arguments, block indices, and dimension values are all signed.
 //!
-//! Elementwise operations reshape their operands by prepending unit axes and then broadcast them to a common shape.
-//! An operand that already has that shape needs neither operation.
+//! Elementwise operations reshape their operands by prepending unit axes and then broadcast them to a common shape. An
+//! operand that already has that shape needs neither operation.
 //!
-//! Control flow nests blocks. Each new block receives the appended operations until the builder closes it and
-//! returns it to the operation that owns it.
+//! Control flow nests blocks. Each new block receives the appended operations until the builder closes it and returns
+//! it to the operation that owns it.
 //!
 //! # Passes
 //!
@@ -25,8 +25,8 @@
 //!      atomic read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses
 //!      memory carries the token of the last operation after its other values, followed by the token of the last store
 //!      when it writes memory.
-//!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it.
-//!      The fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
+//!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it. The
+//!      fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
 //!      defined outside of the loop in front of the outermost loop that they do not depend on. Memory loads and
 //!      operations with side effects never hoist out of potentially zero-trip loops.
@@ -154,6 +154,7 @@ impl Function {
         if extents.len() != strides.len() {
             return Err(invalid("tensor views require one stride per extent"));
         }
+
         self.validate_scalar_integers(extents, "tensor views require scalar integer extents of one element type")?;
         if strides.iter().any(|&stride| stride <= 0) {
             return Err(invalid("tensor views require positive strides"));
@@ -183,6 +184,7 @@ impl Function {
         if padding.is_some_and(|padding| padding != PaddingValue::Zero) && !is_float(tensor_view.element_type) {
             return Err(invalid("non-zero partition view padding requires a floating-point element type"));
         }
+
         let extents = tile_shape.iter().map(|&extent| i64::from(extent)).collect::<Vec<_>>();
         validate_tile_shape(&extents)?;
         let rank = i32::try_from(tile_shape.len()).map_err(|_| invalid("partition view rank overflows `i32`"))?;
@@ -213,14 +215,14 @@ impl Function {
         Ok(())
     }
 
-    /// Appends a scalar constant with element type `element` using the low bits of `bits` that the type holds.
-    /// A Boolean is true for any nonzero `bits`. Floating-point constants preserve every NaN payload.
+    /// Appends a scalar constant with element type `element` using the low bits of `bits` that the type holds. A
+    /// Boolean is true for any nonzero `bits`. Floating-point constants preserve every NaN payload.
     pub(super) fn scalar(&mut self, element: ScalarType, bits: u64) -> Result<Value, Error> {
         self.full(&[], element, bits)
     }
 
-    /// Appends a constant tile of the given shape whose elements all have the value that [`Self::scalar`] encodes.
-    /// Its [Tile IR representation][splat] stores one element regardless of the tile shape.
+    /// Appends a constant tile of the given shape whose elements all have the value that [`Self::scalar`] encodes. Its
+    /// [Tile IR representation][splat] stores one element regardless of the tile shape.
     ///
     /// [splat]: https://github.com/NVIDIA/cuda-tile/blob/v13.3.3/lib/Bytecode/Reader/BytecodeReader.cpp#L701-L751
     pub(super) fn full(&mut self, shape: &[i64], element: ScalarType, bits: u64) -> Result<Value, Error> {
@@ -249,6 +251,7 @@ impl Function {
         if !element.is_integer() {
             return Err(invalid("iota requires an integer element type"));
         }
+
         let width = scalar_bits(element);
         if width < 64 && (extent as u64) > (1u64 << width) {
             return Err(invalid("iota extent exceeds the range of its element type"));
@@ -270,10 +273,12 @@ impl Function {
         if source.shape == shape {
             return Ok(value);
         }
+
         let source_count = validate_tile_shape(&source.shape)?;
         if source_count != target_count {
             return Err(invalid("reshapes preserve the element count"));
         }
+
         let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type.clone() });
         Ok(self.append(Opcode::Reshape, vec![value], vec![r#type], vec![])[0])
     }
@@ -286,6 +291,7 @@ impl Function {
         if source.shape == shape {
             return Ok(value);
         }
+
         let missing = shape.len().checked_sub(source.shape.len());
         let Some(missing) = missing.filter(|&missing| {
             source.shape.iter().zip(&shape[missing..]).all(|(source, target)| source == target || *source == 1)
@@ -298,6 +304,7 @@ impl Function {
         if missing > 0 {
             let mut expanded = vec![1; shape.len()];
             expanded[missing..].copy_from_slice(&source.shape);
+
             value = self.reshape(value, &expanded)?;
             if expanded == shape {
                 return Ok(value);
@@ -324,6 +331,7 @@ impl Function {
                 return Err(invalid("permutations name every axis once"));
             }
         }
+
         let shape = permutation.iter().map(|&axis| source.shape[axis]).collect();
         let r#type = Type::Tile(TileType { shape, element_type: source.element_type.clone() });
         let permutation = permutation.iter().map(|&axis| axis as i32).collect();
@@ -378,6 +386,7 @@ impl Function {
         if !source.is_integer() || !is_arithmetic_float(element) {
             return Err(invalid("integer-to-float conversions require an integer operand and floating-point target"));
         }
+
         let attributes = vec![
             ("signedness", signedness_attribute(signedness)),
             ("rounding_mode", Attribute::i32(RoundingMode::NearestEven as i64)),
@@ -401,6 +410,7 @@ impl Function {
                 "float-to-integer conversions require a float and an integer target of at least 8 bits",
             ));
         }
+
         let attributes = vec![
             ("signedness", signedness_attribute(signedness)),
             ("rounding_mode", Attribute::i32(RoundingMode::NearestIntToZero as i64)),
@@ -655,6 +665,7 @@ impl Function {
             ComparisonDirection::GreaterThan => ComparisonPredicate::GreaterThan,
             ComparisonDirection::GreaterThanOrEqual => ComparisonPredicate::GreaterThanOrEqual,
         };
+
         let (opcode, qualifier) = if is_arithmetic_float(element) {
             let ordering = if direction == ComparisonDirection::NotEqual {
                 ComparisonOrdering::Unordered
@@ -667,6 +678,7 @@ impl Function {
         } else {
             return Err(invalid("comparisons require integer or IEEE/bfloat16 floating-point operands"));
         };
+
         let attributes = vec![("comparison_predicate", Attribute::i32(predicate as i64)), qualifier];
         Ok(self.append(opcode, vec![left, right], vec![tile(shape, ScalarType::I1)], attributes)[0])
     }
@@ -706,6 +718,7 @@ impl Function {
         if axis >= shape.len() {
             return Err(invalid("reductions require an axis of the operand"));
         }
+
         let mut shape = shape.to_vec();
         shape.remove(axis);
         let result = Type::Tile(TileType { shape, element_type: TileElementType::Scalar(element) });
@@ -757,6 +770,7 @@ impl Function {
             }
             _ => false,
         };
+
         let valid_elements = left_element == right_element
             && match left_element {
                 ScalarType::F8E4M3FN | ScalarType::F8E5M2 | ScalarType::F16 => {
@@ -766,15 +780,16 @@ impl Function {
                 ScalarType::F64 => element == ScalarType::F64,
                 _ => false,
             };
+
         if !valid_shapes || !valid_elements {
             return Err(invalid("matrix products require conforming floating-point matrices"));
         }
+
         let r#type = self.r#type(accumulator).clone();
         Ok(self.append(Opcode::MmaF, vec![left, right, accumulator], vec![r#type], vec![])[0])
     }
 
-    /// Appends the pointers that lie `offsets` elements after `pointer`, one per element of the integer tile
-    /// `offsets`.
+    /// Appends the pointers that lie `offsets` elements after `pointer`, one per element of the integer tile `offsets`.
     pub(super) fn offset(&mut self, pointer: Value, offsets: Value) -> Result<Value, Error> {
         let (shape, offset_element) = self.scalar_tile(offsets)?;
         if !offset_element.is_integer() {
@@ -824,10 +839,12 @@ impl Function {
                 ));
             }
         };
+
         let value = self.broadcast(value, &shape)?;
         if *self.r#type(value) != tile(&shape, element) {
             return Err(invalid("atomic additions require a value tile matching the pointer element type and shape"));
         }
+
         let mut operands = vec![pointers, value];
         if let Some(mask) = mask {
             let mask = self.broadcast(mask, &shape)?;
@@ -887,12 +904,14 @@ impl Function {
         if types.iter().any(|r#type| !matches!(r#type, Type::Tile(_))) {
             return Err(invalid("loops require tile carried values"));
         }
+
         let carried = body.arguments.iter().map(|value| self.r#type(*value).clone()).collect::<Vec<_>>();
         if [start, end, step].iter().any(|value| *self.r#type(*value) != index)
             || carried != [vec![index], types.clone()].concat()
         {
             return Err(invalid("loops require `i32` bounds and a body that takes the counter and the carried values"));
         }
+
         if !self.terminates(&body, Opcode::Continue, &types) {
             return Err(invalid("loop bodies continue with one value per carried value"));
         }
@@ -901,8 +920,8 @@ impl Function {
         Ok(self.append_nested(Opcode::For, operands, types, vec![], vec![body]))
     }
 
-    /// Appends a condition that runs `then` when the Boolean scalar `condition` holds and `otherwise` when it does
-    /// not. The results are the values that the executed block yields, which have the types in `results`.
+    /// Appends a condition that runs `then` when the Boolean scalar `condition` holds and `otherwise` when it does not.
+    /// The results are the values that the executed block yields, which have the types in `results`.
     pub(super) fn branch(
         &mut self,
         condition: Value,
@@ -922,6 +941,7 @@ impl Function {
         if !self.terminates(&then, Opcode::Yield, results) || !self.terminates(&otherwise, Opcode::Yield, results) {
             return Err(invalid("branches yield one value per result"));
         }
+
         Ok(self.append_nested(Opcode::If, vec![condition], results.to_vec(), vec![], vec![then, otherwise]))
     }
 
@@ -1056,6 +1076,7 @@ impl Function {
         if partition.tile_shape.len() != indices.len() {
             return Err(invalid("loads and stores require one grid index per array axis"));
         }
+
         self.validate_scalar_integers(
             indices,
             "loads and stores require scalar integer grid indices of one element type",
@@ -1071,6 +1092,7 @@ impl Function {
         if left_element != right_element {
             return Err(invalid("elementwise operations require operands of one element type"));
         }
+
         if left_shape == right_shape {
             validate_tile_shape(left_shape)?;
             return Ok((left, right));
@@ -1104,6 +1126,7 @@ impl Function {
     ) -> Result<(Attribute, Block), Error> {
         let float = is_arithmetic_float(element);
         let width = if element.is_integer() { scalar_bits(element) } else { 0 };
+
         if !float && width == 0 {
             return Err(invalid("reductions require integer or floating-point elements"));
         }
@@ -1127,6 +1150,7 @@ impl Function {
             (Reduction::And, false, _) | (Reduction::Minimum, false, Signedness::Unsigned) => {
                 Attribute::int((u64::MAX >> (64 - width)) as i64, element)
             }
+
             // The bytecode writer stores the low `width` bits of an integer attribute without sign extension.
             (Reduction::Maximum, false, Signedness::Signed) => Attribute::int((1u64 << (width - 1)) as i64, element),
             (Reduction::Minimum, false, Signedness::Signed) => Attribute::int(i64::MAX >> (64 - width), element),
@@ -1222,8 +1246,8 @@ impl Function {
         entry.operations.insert(0, token);
     }
 
-    /// Orders the memory operations of `block` after the operations that `tokens` stands for, and updates `tokens`.
-    /// A loop body continues with the tokens that the access `carried` of its loop requires, and a branch yields the
+    /// Orders the memory operations of `block` after the operations that `tokens` stands for, and updates `tokens`. A
+    /// loop body continues with the tokens that the access `carried` of its loop requires, and a branch yields the
     /// tokens that the access `yielded` of its condition requires.
     fn order_block(&mut self, block: &mut Block, tokens: &mut Tokens, carried: Access, yielded: Access) {
         let slots = |access: Access, tokens: &Tokens| match access {
@@ -1275,6 +1299,7 @@ impl Function {
                         }
                         _ => unreachable!(),
                     };
+
                     operation.attributes.push(("operandSegmentSizes", operand_segments(groups)));
                     operation.operands.push(tokens.last_operation);
                     let token = self.value(Type::Token);
@@ -1290,6 +1315,7 @@ impl Function {
                     assign(&mut inner, &arguments);
                     operation.blocks[0].arguments.extend(arguments);
                     self.order_block(&mut operation.blocks[0], &mut inner, access, Access::None);
+
                     let results = slots(access, tokens).iter().map(|_| self.value(Type::Token)).collect::<Vec<_>>();
                     assign(tokens, &results);
                     operation.results.extend(results);
@@ -1301,6 +1327,7 @@ impl Function {
                         let mut inner = *tokens;
                         self.order_block(branch, &mut inner, carried, access);
                     }
+
                     let results = slots(access, tokens).iter().map(|_| self.value(Type::Token)).collect::<Vec<_>>();
                     assign(tokens, &results);
                     operation.results.extend(results);
@@ -1317,6 +1344,7 @@ impl Function {
                 _ => operations.push(operation),
             }
         }
+
         block.operations = operations;
     }
 
@@ -1348,6 +1376,7 @@ impl Function {
             removed.insert(product_id);
             fused.insert(sum, (factors, accumulator, subtraction, product_on_right));
         }
+
         self.apply_fusions(entry, &removed, &fused);
     }
 
@@ -1366,11 +1395,13 @@ impl Function {
             if removed.contains(&operation.id) {
                 continue;
             }
+
             let Some(&([mut left, right], mut accumulator, subtraction, product_on_right)) = fused.get(&operation.id)
             else {
                 operations.push(operation);
                 continue;
             };
+
             if subtraction {
                 let target = if product_on_right { &mut left } else { &mut accumulator };
                 let r#type = self.r#type(*target).clone();
@@ -1378,6 +1409,7 @@ impl Function {
                 *target = negation.results[0];
                 operations.push(negation);
             }
+
             operation.opcode = Opcode::Fma;
             operation.operands = vec![left, right, accumulator];
             operations.push(operation);
@@ -1411,6 +1443,7 @@ impl Function {
         for (value, argument) in entry.arguments.iter().zip(arguments) {
             values[value.0] = Some(argument);
         }
+
         self.emit(&mut module, block, entry, &mut values);
         let (terminator, _) = OpBuilder::new(Opcode::Return, Location::Unknown).build(&mut module);
         append_op(&mut module, block, terminator);
@@ -1426,12 +1459,14 @@ impl Function {
         if let Some(occupancy) = occupancy {
             hints.push(("occupancy".into(), Attribute::i32(i64::from(occupancy))));
         }
+
         if !hints.is_empty() {
             builder = builder.attr(
                 "optimization_hints",
                 Attribute::OptimizationHints(OptimizationHints { entries: vec![("default".into(), hints)] }),
             );
         }
+
         let (entry, _) = builder.build(&mut module);
         module.functions.push(entry);
 
@@ -1440,8 +1475,8 @@ impl Function {
         Ok(module)
     }
 
-    /// Appends the operations of `block` to the Tile IR block `target` of `module`. `values` holds the Tile IR value
-    /// of every recorded value that has been emitted.
+    /// Appends the operations of `block` to the Tile IR block `target` of `module`. `values` holds the Tile IR value of
+    /// every recorded value that has been emitted.
     fn emit(&self, module: &mut Module, target: BlockId, block: &Block, values: &mut [Option<cutile_ir::ir::Value>]) {
         for operation in &block.operations {
             let mut builder = OpBuilder::new(operation.opcode, Location::Unknown)
@@ -1450,6 +1485,7 @@ impl Function {
             for (name, attribute) in &operation.attributes {
                 builder = builder.attr(*name, attribute.clone());
             }
+
             for nested in &operation.blocks {
                 let types = nested.arguments.iter().map(|value| self.types[value.0].clone()).collect::<Vec<_>>();
                 let (region, nested_block, arguments) = build_single_block_region(module, &types);
@@ -1537,6 +1573,7 @@ pub(super) fn common_shape(left: &[i64], right: &[i64]) -> Result<Vec<i64>, Erro
         }
         shape.push(if left == 1 { right } else { left });
     }
+
     Ok(shape)
 }
 
@@ -1608,14 +1645,17 @@ impl Dependencies {
                     self.edges
                         .push(control.into_iter().chain(operation.operands[..3].iter().map(|value| value.0)).collect());
                     self.controls.insert(operation.id, node);
+
                     let carried = &operation.blocks[0].arguments[1..];
                     for ((initial, argument), result) in
                         operation.operands[3..].iter().zip(carried).zip(&operation.results)
                     {
                         self.edges[argument.0] = vec![initial.0, node];
+
                         // A loop with no iterations returns its initial values.
                         self.edges[result.0] = vec![node, initial.0];
                     }
+
                     let enclosing = EnclosingLoop { carried, results: &operation.results, node };
                     self.visit(&operation.blocks[0], Some(enclosing), None, Some(node));
                 }
@@ -1636,6 +1676,7 @@ impl Dependencies {
                     for result in &operation.results {
                         self.edges[result.0] = vec![node];
                     }
+
                     for branch in &operation.blocks {
                         self.visit(branch, enclosing, Some(&operation.results), Some(node));
                     }
@@ -1647,6 +1688,7 @@ impl Dependencies {
                     for argument in &operation.blocks[0].arguments {
                         self.edges[argument.0] = vec![input, result];
                     }
+
                     self.edges[result] = vec![node, input];
                     self.edges[result].extend(operation.blocks[0].arguments.iter().map(|argument| argument.0));
                     self.visit(&operation.blocks[0], None, Some(&operation.results), Some(node));
@@ -1659,6 +1701,7 @@ impl Dependencies {
                 _ => {
                     let dependencies =
                         operation.operands.iter().map(|value| value.0).chain(control).collect::<Vec<_>>();
+
                     if matches!(operation.opcode, Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW) {
                         self.used.extend(&dependencies);
                     }
@@ -1744,8 +1787,7 @@ fn signedness_attribute(signedness: Signedness) -> Attribute {
     Attribute::i32(signedness as i64)
 }
 
-/// Returns whether `element` supports general Tile IR floating-point arithmetic (i.e., `f16`, `bf16`, `f32`, or
-/// `f64`).
+/// Returns whether `element` supports general Tile IR floating-point arithmetic (i.e., `f16`, `bf16`, `f32`, or `f64`).
 fn is_arithmetic_float(element: ScalarType) -> bool {
     matches!(element, ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64)
 }
@@ -1770,8 +1812,8 @@ fn invalid(message: &str) -> Error {
     Error::Invalid { message: format!("malformed Tile IR: {message}") }
 }
 
-/// Removes the unused operations of `block` given the used nodes of the dependency graph. `carried` and `yielded`
-/// state which operands the continuations and the yields of the block keep.
+/// Removes the unused operations of `block` given the used nodes of the dependency graph. `carried` and `yielded` state
+/// which operands the continuations and the yields of the block keep.
 fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, carried: &[bool], yielded: &[bool]) {
     let keep = |values: &mut Vec<Value>, mask: &[bool], offset: usize| {
         let mut index = 0;
@@ -1793,6 +1835,7 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
                     .zip(&operation.results)
                     .map(|(argument, result)| used[argument.0] || used[result.0])
                     .collect::<Vec<_>>();
+
                 keep(&mut operation.operands, &mask, 3);
                 keep(&mut operation.results, &mask, 0);
                 keep(&mut operation.blocks[0].arguments, &mask, 1);
@@ -1825,6 +1868,7 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
         }
         operations.push(operation);
     }
+
     block.operations = operations;
 }
 
@@ -1864,6 +1908,7 @@ fn collect_fusions(
             }
             _ => {}
         }
+
         for operand in &operation.operands {
             users.entry(*operand).or_default().push(operation.id);
         }
@@ -1947,6 +1992,7 @@ fn hoist(
     let depth = stack.len();
     stack.push(HoistFrame { operations: Vec::new(), loop_body, minimum_depth: 0 });
     let mut mobility = Mobility::Movable;
+
     for mut operation in std::mem::take(&mut block.operations) {
         // Only operations in loop bodies can move outside their enclosing region.
         let mut stays = !loop_body;
@@ -1958,6 +2004,7 @@ fn hoist(
                 outside_depth = outside_depth.max(dependency);
             }
         };
+
         match operation.opcode {
             Opcode::For | Opcode::Reduce | Opcode::Scan => {
                 for argument in &operation.blocks[0].arguments {
@@ -2011,18 +2058,21 @@ fn hoist(
                 }
             }
         }
+
         let mut target = depth;
         if !stays {
             while target > outside_depth && stack[target].loop_body {
                 target -= 1;
             }
         }
+
         stack[target].minimum_depth = stack[target].minimum_depth.max(outside_depth);
         for result in &operation.results {
             depths.insert(*result, target);
         }
         stack[target].operations.push(operation);
     }
+
     let frame = stack.pop().unwrap();
     block.operations = frame.operations;
     (mobility, frame.minimum_depth)
@@ -2164,12 +2214,14 @@ mod tests {
             Function::new(vec![tile(&[], ScalarType::I32), pointer(ScalarType::F32), tile(&[4], ScalarType::F32)]);
         let assumed = function.assume_non_negative(arguments[0]).unwrap();
         assert_eq!(function.r#type(assumed), &tile(&[], ScalarType::I32));
+
         for operand in [arguments[1], arguments[2]] {
             assert_eq!(
                 failure(function.assume_non_negative(operand)),
                 "malformed Tile IR: bound assumptions require an integer tile",
             );
         }
+
         assert_eq!(
             appended(function),
             indoc! {"
@@ -2207,6 +2259,7 @@ mod tests {
             failure(function.tensor_view(arguments[0], &arguments[1..3], &[1])),
             "malformed Tile IR: tensor views require one stride per extent",
         );
+
         for extents in [&[arguments[1], arguments[5]][..], &[arguments[6], arguments[1]], &[arguments[7], arguments[1]]]
         {
             assert_eq!(
@@ -2214,6 +2267,7 @@ mod tests {
                 "malformed Tile IR: tensor views require scalar integer extents of one element type",
             );
         }
+
         for stride in [0, -1] {
             assert_eq!(
                 failure(function.tensor_view(arguments[0], &arguments[1..3], &[8, stride])),
@@ -2290,6 +2344,7 @@ mod tests {
         let wide_index = function.scalar(ScalarType::I64, 0).unwrap();
         let float_index = function.scalar(ScalarType::F32, 0).unwrap();
         let vector_index = function.full(&[4], ScalarType::I32, 0).unwrap();
+
         assert_eq!(
             failure(function.load(view, &[index])),
             "malformed Tile IR: loads and stores require a partition view",
@@ -2298,6 +2353,7 @@ mod tests {
             failure(function.load(partition, &[index, index])),
             "malformed Tile IR: loads and stores require one grid index per array axis",
         );
+
         for (target_partition, indices) in
             [(partition, &[float_index][..]), (partition, &[vector_index]), (partition_2d, &[index, wide_index])]
         {
@@ -2338,6 +2394,7 @@ mod tests {
         let wide_index = function.scalar(ScalarType::I64, 0).unwrap();
         let float_index = function.scalar(ScalarType::F32, 0).unwrap();
         let vector_index = function.full(&[4], ScalarType::I32, 0).unwrap();
+
         assert_eq!(
             failure(function.store(partition, &[index], index)),
             "malformed Tile IR: stores require a tile of the partition view",
@@ -2350,6 +2407,7 @@ mod tests {
             failure(function.store(partition, &[index, index], value)),
             "malformed Tile IR: loads and stores require one grid index per array axis",
         );
+
         for (target_partition, indices, stored) in [
             (partition, &[float_index][..], value),
             (partition, &[vector_index], value),
@@ -2421,6 +2479,7 @@ mod tests {
         ] {
             let value = function.full(&[2, 4], element, bits).unwrap();
             assert_eq!(function.shape(value).unwrap(), &[2, 4]);
+
             let operation = function.blocks[0].operations.last().unwrap();
             let expected = DenseElements { element_type: tile(&[2, 4], element), shape: vec![], data };
             assert_eq!(operation.attributes, [("value", Attribute::DenseElements(expected))]);
@@ -2465,6 +2524,7 @@ mod tests {
             failure(function.iota(4, ScalarType::F32)),
             "malformed Tile IR: iota requires an integer element type",
         );
+
         for (extent, element) in [(4, ScalarType::I1), (512, ScalarType::I8)] {
             assert_eq!(
                 failure(function.iota(extent, element)),
@@ -3115,6 +3175,7 @@ mod tests {
         ]);
         let sum = function.reduce(Reduction::Sum, arguments[0], 1, Signedness::Signed).unwrap();
         assert_eq!(function.shape(sum).unwrap(), &[2]);
+
         function.reduce(Reduction::Product, arguments[0], 0, Signedness::Signed).unwrap();
         function.reduce(Reduction::Maximum, arguments[1], 0, Signedness::Signed).unwrap();
         function.reduce(Reduction::And, arguments[2], 0, Signedness::Unsigned).unwrap();
@@ -3132,6 +3193,7 @@ mod tests {
                 "malformed Tile IR: bitwise reductions require integer elements",
             );
         }
+
         assert_eq!(
             failure(function.reduce(Reduction::Sum, arguments[2], 0, Signedness::Unsigned)),
             "malformed Tile IR: Boolean reductions require extremum or logical operators",
@@ -3274,11 +3336,13 @@ mod tests {
         let mask = function.full(&[4], ScalarType::I1, 1).unwrap();
         let padding = function.scalar(ScalarType::F32, 0).unwrap();
         let loaded = function.load_pointers(pointers, mask, padding).unwrap();
+
         assert_eq!(function.r#type(loaded), &tile(&[4], ScalarType::F32));
         assert_eq!(
             failure(function.load_pointers(pointers, mask, offsets)),
             "malformed Tile IR: pointer loads require a mask and a padding tile with the shape of the pointers",
         );
+
         function.store_pointers(pointers, loaded, mask).unwrap();
         assert_eq!(
             finished(function),
@@ -3308,6 +3372,7 @@ mod tests {
         let mask = function.full(&[4], ScalarType::I1, 1).unwrap();
         let value = function.scalar(ScalarType::F32, 0).unwrap();
         function.store_pointers(pointers, value, mask).unwrap();
+
         assert_eq!(
             failure(function.store_pointers(pointers, offsets, mask)),
             "malformed Tile IR: pointer stores require a mask and a value tile with the shape of the pointers",
@@ -3744,8 +3809,8 @@ mod tests {
 
     #[test]
     fn test_function_order_memory_loading_loop() {
-        // A read-only loop carries just the last operation token. Its loads must stay inside the loop since the
-        // runtime bound can be zero.
+        // A read-only loop carries just the last operation token. Its loads must stay inside the loop since the runtime
+        // bound can be zero.
         let (mut function, source, target, index, end_bound) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         function.store(source, &[index], value).unwrap();
@@ -4090,8 +4155,8 @@ mod tests {
             "},
         );
 
-        // An operation that uses the outer loop counter can move from the inner loop into its enclosing branch.
-        // That dependency keeps the branch inside the outer loop.
+        // An operation that uses the outer loop counter can move from the inner loop into its enclosing branch. That
+        // dependency keeps the branch inside the outer loop.
         let (mut function, _, target, index, flag) = views();
         let zero = function.scalar(ScalarType::I32, 0).unwrap();
         let condition = function.compare(ComparisonDirection::NotEqual, flag, zero, Signedness::Signed).unwrap();

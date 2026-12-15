@@ -1,11 +1,12 @@
 """Decode matrix products and match the rotating scaling schedule to CUDA launches."""
 
 import json
+import re
 
 from itertools import groupby
 from statistics import median
 
-from cuda import ENTRIES
+from cuda import ENTRIES, activities
 
 WARMUP = 4
 SAMPLES = 32
@@ -76,11 +77,11 @@ def trials(text, reverse):
 
 
 def tensor_memory_trials(text, case, reverse):
-    """Check both implementations of each product against the same pair of reference samples."""
+    """Check each implementation of a product against the same pair of reference samples."""
     rows = [json.loads(line.removeprefix("tensor_memory ")) for line in text.splitlines()
             if line.startswith("tensor_memory ")]
-    variants = case["variants"][::-1] if reverse else case["variants"]
-    expected = [(count, variant) for count in case["products"] for variant in variants]
+    direction = -1 if reverse else 1
+    expected = [(count, variant) for count in case["products"] for variant in case["variants"][str(count)][::direction]]
     dimensions = ("rows", "contraction", "columns")
     counts = (*dimensions, "products", "artifact_bytes", "compile_ns", "reload_ns", "temporary_bytes")
     fields = {*counts, "variant", "reverse", "samples_sha256", "host_ns"}
@@ -99,6 +100,99 @@ def tensor_memory_trials(text, case, reverse):
     if len(set(samples.values())) != len(samples):
         raise ValueError("single and accumulated products used identical samples")
     return rows
+
+
+def tensor_memory_calls(db, uuid):
+    """Group kernels on the benchmark thread by the completion callbacks queued after each submission."""
+    graphs, kernels, moves = activities(db)
+    devices = [(row["cudaId"], f"GPU-{row['uuid']}") for row in db.execute("SELECT * FROM Devices")]
+    if devices != [(0, uuid)] or graphs or any(k["graph_node_id"] or k["graph_id"] for k in kernels):
+        raise ValueError("unexpected tensor memory device or graph")
+    launches = {k["correlation"]: k for k in kernels}
+    driver = list(db.execute("SELECT * FROM DriverCalls ORDER BY start"))
+    native = {k["correlation"] for k in kernels if k["name"] == ENTRIES["Mosaic"]}
+    threads = {a["thread"] for a in driver if a["correlationId"] in native}
+    if len(threads) != 1 or len(launches) != len(kernels):
+        raise ValueError("expected unambiguous Mosaic launch correlations on one thread")
+
+    calls, pending = [], []
+    for event in driver:
+        if event["thread"] not in threads:
+            continue
+        if event["returnValue"] or event["start"] >= event["end"]:
+            raise ValueError("failed or invalid CUDA driver call")
+        if event["name"].startswith("cuLaunchHostFunc"):
+            # The input uploads also enqueue callbacks, without launching kernels.
+            if pending:
+                calls.append(pending)
+                pending = []
+        else:
+            kernel = launches.get(event["correlationId"])
+            if kernel is None or event["start"] > kernel["start"]:
+                raise ValueError("missing or invalid CUDA launch activity")
+            kernel.update(registers=event["registers"], shared=event["shared"])
+            pending.append(kernel)
+    if pending:
+        raise ValueError("missing final CUDA completion callback")
+    return calls, sorted(kernels + moves, key=lambda event: event["start"])
+
+
+def check_tensor_memory_call(row, call):
+    """The initial validation fixes the launch signature for each reloaded executable."""
+    shape = ("gridX", "gridY", "gridZ", "blockX", "blockY", "blockZ")
+    for kernel in call:
+        if (not kernel["name"] or min(kernel[key] for key in shape) < 1
+                or any(type(kernel[key]) is not int or kernel[key] < 0 for key in ("registers", "shared"))):
+            raise ValueError("invalid kernel, launch dimensions or resources")
+    signature = [{key: k[key] for key in ("name", *shape, "registers", "shared")} for k in call]
+    if row.setdefault("kernels", signature) != signature or len({k["stream"] for k in call}) != 1:
+        raise ValueError("changed tensor memory launch sequence or resources")
+    if row["variant"] == "xla":
+        if any(k["name"] == ENTRIES["Mosaic"] for k in call) or not any(
+            re.search("gemm|matmul|nvjet|cutlass", k["name"], re.IGNORECASE) for k in call
+        ):
+            raise ValueError("expected ordinary XLA matrix computation")
+    elif len(call) != 1 or call[0]["name"] != ENTRIES["Mosaic"]:
+        raise ValueError("expected a single native Mosaic kernel")
+
+
+def attach_tensor_memory(db, records, uuid):
+    """Separate autotuning from each resident run using kernel submissions and the exact validation copies."""
+    calls, events = tensor_memory_calls(db, uuid)
+    rounds = WARMUP + SAMPLES
+    if len(calls) != len(records) * (rounds + 3):
+        raise ValueError("unexpected tensor memory invocation count")
+    offset = previous_end = 0
+    for count, group in groupby(records, lambda row: row["products"]):
+        rows = list(group)
+        n = len(rows)
+        # Compilation can run unrelated kernels before each shape. Every activity from the first invocation
+        # through the final changed-input check must belong to this shape's invocation or validation loops.
+        position = events.index(calls[offset][0])
+        inputs = [4096, 1024] * count
+        times = [[] for _ in rows]
+        for iteration, first in enumerate([0, *range(rounds), 0, 0]):
+            for index in range(n):
+                variant = (first + index) % n
+                row = rows[variant]
+                call = calls[offset]
+                offset += 1
+                uploads = [(1, size) for size in inputs] if iteration == rounds + 2 else []
+                checks = [(2, size) for size in [16384, *inputs]] if iteration == 0 or iteration > rounds else []
+                stop = position + len(uploads) + len(call) + len(checks)
+                active = events[position:stop]
+                position = stop
+                if (active[len(uploads):len(uploads) + len(call)] != call
+                        or [(e["kind"], e["bytes"]) for e in active if "kind" in e] != uploads + checks
+                        or active[0]["start"] < previous_end
+                        or any(e["device"] != 0 or e["end"] <= e["start"] for e in active)):
+                    raise ValueError("unexpected activity or missing tensor memory validation copy")
+                previous_end = active[-1]["end"]
+                check_tensor_memory_call(row, call)
+                if WARMUP < iteration <= rounds:
+                    times[variant].append(call[-1]["end"] - call[0]["start"])
+        for row, spans in zip(rows, times, strict=True):
+            row.update(device_median_ns=median(spans), device_p95_ns=sorted(spans)[(95 * SAMPLES - 1) // 100])
 
 
 def attach(db, groups):

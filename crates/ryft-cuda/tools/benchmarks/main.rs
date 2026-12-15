@@ -1,8 +1,8 @@
 //! Paired comparison of two versions of the CUDA launcher in one process.
 //!
-//! The runner builds this example in a temporary workspace. A is the baseline revision and B is the working
-//! crate. Both execute a single compiled complement on the same stream. A generation uses new launchers and
-//! graph captures, verifies the entire allocation, and then measures batches without host transfers.
+//! The runner builds this example in a temporary workspace. A is the baseline revision and B is the working crate. Both
+//! execute a single compiled complement on the same stream. A generation uses new launchers and graph captures,
+//! verifies the entire allocation, and then measures batches without host transfers.
 
 #[cfg(feature = "benchmark-crossover")]
 mod crossover;
@@ -100,6 +100,7 @@ fn complement() -> Result<(baseline::kernels::cutile::CompiledKernel, CompiledKe
     let start = Instant::now();
     let compiled = kernel.compile(&compiler, &Target::new(12, 1)?, &Options::default(), &KernelSchedule::default())?;
     let elapsed = start.elapsed();
+
     let cubin = compiled.artifact().bytes();
     let earlier =
         baseline::kernels::cutile::CompiledKernel::from_manifest(&kernel, compiled.manifest(), cubin.to_vec())?;
@@ -107,6 +108,7 @@ fn complement() -> Result<(baseline::kernels::cutile::CompiledKernel, CompiledKe
     assert_eq!(current, compiled);
     assert_eq!(earlier.artifact().bytes(), cubin);
     assert_eq!(current.artifact().launch_dimensions().grid(), [1024, 1, 1]);
+
     println!(
         "compiled complement blocks=1024 bytes={} sha256={} compile_ms={:.3} manifest_roundtrip=ok",
         cubin.len(),
@@ -139,6 +141,7 @@ fn schedule(phase: &str, seed: &mut u64) -> Vec<Batch> {
             "replay" if CROSSOVER => &[64],
             _ => &[1, 4, 16, 64],
         };
+
         for &burst in bursts {
             for &replay in modes {
                 for slot in 0..2 {
@@ -166,6 +169,7 @@ fn schedule(phase: &str, seed: &mut u64) -> Vec<Batch> {
                 order.swap(index, (advance(seed) >> 32) as usize % (index + 1));
             }
         }
+
         for batch in &order {
             batches.push(Batch { round, slot: batch.slot ^ (round % 2), ..*batch });
         }
@@ -180,6 +184,7 @@ fn main() -> Result<()> {
         return Err("expected a workload, run index and output path".into());
     };
     let run = run.parse::<usize>()?;
+
     let (buffers, phases): (usize, &[&str]) = match (workload.as_str(), CROSSOVER) {
         ("sync", false) => (1, &["sync"]),
         ("fixed", false) => (1, &["replay", "mixed", "held"]),
@@ -187,6 +192,7 @@ fn main() -> Result<()> {
         ("crossover", true) => (8, &["mixed", "replay"]),
         _ => return Err(format!("unsupported workload `{workload}`").into()),
     };
+
     let mut output = BufWriter::new(File::create_new(output)?);
     writeln!(
         output,
@@ -200,17 +206,19 @@ fn main() -> Result<()> {
     let pool = device.pool();
     println!("workload={workload} run={run} pool_threshold={} pointer={}", pool.1, device.address());
 
-    // Balance capture slot and generation parity at both offsets. The final AA and BB pairs measure
-    // placement variation within a build. Direct launches in these mixed rounds still use both builds.
+    // Balance capture slot and generation parity at both offsets. The final AA and BB pairs measure placement variation
+    // within a build. Direct launches in these mixed rounds still use both builds.
     let mut pairs = ["AB", "BA", "BA", "AB", "BA", "AB", "AB", "BA", "AA", "BB"];
     if run % 2 == 1 {
         for pair in pairs.as_chunks_mut::<2>().0 {
             pair.swap(0, 1);
         }
     }
+
     let mut seed = 17658973u64 + run as u64;
     let mut readback = vec![0i64; words];
     let generations = if workload == "sync" { 8 } else { pairs.len() };
+
     for (generation, &pair) in pairs[..generations].iter().enumerate() {
         let offset = ((generation / 4 + run / 2) % 2) * (ELEMENTS / 4);
         let start = GUARD + offset;
@@ -218,10 +226,12 @@ fn main() -> Result<()> {
             .iter()
             .flat_map(|(_, span)| (0..buffers).map(|index| span.map(|word| start + word + index * STRIDE)))
             .collect::<Vec<_>>();
+
         let baseline_frames =
             spans.iter().map(|&span| device.baseline_frame(&earlier, span)).collect::<Result<Vec<_>>>()?;
         let candidate_frames =
             spans.iter().map(|&span| device.candidate_frame(&current, span)).collect::<Result<Vec<_>>>()?;
+
         let mut before = baseline::CudaKernelLauncher::new(baseline::CudaVersion::CUDA_12_0)?;
         let mut after = candidate::CudaKernelLauncher::new(candidate::CudaVersion::CUDA_12_0)?;
         let mut graphs = [Vec::new(), Vec::new()];
@@ -300,6 +310,7 @@ fn main() -> Result<()> {
             for assignment in 0..=usize::from(CROSSOVER) {
                 #[cfg(feature = "benchmark-crossover")]
                 crossover::select(&mut graphs, assignment == 1);
+
                 for (slot, group) in graphs.iter_mut().enumerate() {
                     if workload != "sync" {
                         device.write(&input);
@@ -327,6 +338,7 @@ fn main() -> Result<()> {
                             }
                             device.wait();
                         }
+
                         device.check(CASES[case].0, &expected, &mut readback);
                         checks += 1;
                     }
@@ -350,6 +362,7 @@ fn main() -> Result<()> {
                 }
                 let host_slot = if replay && exchanged { 1 - slot } else { slot };
                 let mut next = 0;
+
                 let [event, host, total] = device.sample(burst, || {
                     let binding = case * buffers + next;
                     next = (next + 1) % buffers;
@@ -367,13 +380,14 @@ fn main() -> Result<()> {
             }
         }
 
-        // Reuse each fixed capture after the timed bursts with changed data and no wait between replays.
-        // Two forward shifts cancel the complements except at the first output, which still reads the original head.
+        // Reuse each fixed capture after the timed bursts with changed data and no wait between replays. Two forward
+        // shifts cancel the complements except at the first output, which still reads the original head.
         if workload == "fixed" {
             input[start..start + ELEMENTS].reverse();
             expected.copy_from_slice(&input);
             expected[start + 1] = !input[start];
             expected[start + 2..=start + ELEMENTS].copy_from_slice(&input[start..start + ELEMENTS - 1]);
+
             for group in &mut graphs {
                 device.write(&input);
                 group[SHIFTED].replay()?;
@@ -395,15 +409,18 @@ fn main() -> Result<()> {
             before.shutdown()?;
             after.shutdown()?;
         }
+
         device.wait();
         assert_eq!(device.pool(), pool);
         assert!(baseline::Error::take_cleanup_errors().is_empty());
         assert!(candidate::Error::take_cleanup_errors().is_empty());
+
         println!(
             "PASS generation={generation} pair={pair} offset={offset} buffers={buffers} \
             checks={checks} guards pool cleanup",
         );
     }
+
     output.flush()?;
     Ok(())
 }

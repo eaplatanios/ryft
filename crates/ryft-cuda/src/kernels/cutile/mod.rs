@@ -1,41 +1,41 @@
 //! Verified portable kernels lowered to Tile IR and compiled with the `tileiras` assembler of the CUDA toolkit.
 //!
 //! [`Compiler`] implements [`KernelCompiler`](ryft_kernels::KernelCompiler) for CUDA. The [lowering] writes Tile IR
-//! bytecode directly from a [`VerifiedKernel`], so compilation needs neither Python nor the cuTile Python
-//! distribution. Physical arguments use `cutile_python_v2`, the calling convention of the kernels that the cuTile
-//! Python frontend exports, with a device pointer followed by signed `i32` shape extents and element strides encoded
-//! through [`CudaKernelParameterBinding`]. Static constraints do not remove shape or stride arguments. Writable
-//! references bind to the execution integration's result buffers, and repeated read-only arguments may alias.
-//! The lowering can split a whole-array map across blocks even with no logical grid axes. The launcher and graph
-//! capture use the information in [`CompiledKernel::artifact`] to preserve overlapping inputs automatically.
+//! bytecode directly from a [`VerifiedKernel`], so compilation needs neither Python nor the cuTile Python distribution.
+//! Physical arguments use `cutile_python_v2`, the calling convention of the kernels that the cuTile Python frontend
+//! exports, with a device pointer followed by signed `i32` shape extents and element strides encoded through
+//! [`CudaKernelParameterBinding`]. Static constraints do not remove shape or stride arguments. Writable references bind
+//! to the execution integration's result buffers, and repeated read-only arguments may alias. The lowering can split a
+//! whole-array map across blocks even with no logical grid axes. The launcher and graph capture use the information in
+//! [`CompiledKernel::artifact`] to preserve overlapping inputs automatically.
 //!
 //! [`Compiler`] invokes `tileiras` from a CUDA toolkit meeting [`MINIMUM_CUDA_TOOLKIT_VERSION`] to produce a
 //! [`CompiledKernel`] for the selected [`Target`] and [`Options`]. Compilation owns no CUDA runtime resources.
 //! [`CudaKernelArtifact`] and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain responsibility for artifact
 //! loading and execution.
 //!
-//! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration
-//! via [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
+//! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration via
+//! [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
 //! [`Options`], and [`KernelSchedule`] recorded in the manifest and accepts the artifact only when that lowering
 //! succeeds and emits bytecode with the recorded digest. An artifact therefore stays eligible only while the current
 //! lowering would produce it.
 //!
 //! XLA ahead-of-time bundles include the portable kernel definition and verify it on deserialization. Loading the
-//! stored executable checks the compiler binding and execution environment without emitting Tile IR again. Both
-//! binding validation and tuning lookup use the compiler configuration key, which includes the lowering digest,
-//! the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code generation
-//! options. It excludes host paths.
+//! stored executable checks the compiler binding and execution environment without emitting Tile IR again. Both binding
+//! validation and tuning lookup use the compiler configuration key, which includes the lowering digest, the SHA-256
+//! digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code generation options. It
+//! excludes host paths.
 //!
-//! A reviewed change that preserves compiler behavior can retain the previous lowering digest for that exact
-//! revision of the sources. Restoring a compatible configuration with [`Compiler::from_configuration`] preserves its
-//! recorded digest so the original binding and tuning request can reproduce their keys. Every unreviewed revision
-//! uses its own [`lowering_sha256`].
+//! A reviewed change that preserves compiler behavior can retain the previous lowering digest for that exact revision
+//! of the sources. Restoring a compatible configuration with [`Compiler::from_configuration`] preserves its recorded
+//! digest so the original binding and tuning request can reproduce their keys. Every unreviewed revision uses its own
+//! [`lowering_sha256`].
 //!
 //! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
-//! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma).
-//! This rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction
-//! needs the product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow
-//! NVIDIA GPU memory controller semantics and may flush subnormal inputs and results to zero.
+//! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
+//! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
+//! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
+//! memory controller semantics and may flush subnormal inputs and results to zero.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -145,8 +145,8 @@ pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
 /// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract and the
-/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). This always identifies the current sources, even when the
-/// compiler configuration retains an earlier digest for compatibility.
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). This always identifies the current sources, even when the compiler
+/// configuration retains an earlier digest for compatibility.
 pub fn lowering_sha256() -> String {
     lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
 }
@@ -289,8 +289,8 @@ impl Options {
         Ok(self)
     }
 
-    /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`. A generated uniform zero or
-    /// one tile stores a single element regardless of the number of lanes.
+    /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`. A generated uniform zero or one
+    /// tile stores a single element regardless of the number of lanes.
     ///
     /// # Errors
     ///
@@ -304,8 +304,8 @@ impl Options {
     }
 
     /// Sets the deadline of the `tileiras` invocation and the total deadline of one admission or compilation, including
-    /// toolchain probes and artifact validation. The total deadline must exceed the positive compiler deadline and
-    /// be at most 86,400 seconds. A blocking system call, lowering, or process cleanup can delay timeout reporting.
+    /// toolchain probes and artifact validation. The total deadline must exceed the positive compiler deadline and be
+    /// at most 86,400 seconds. A blocking system call, lowering, or process cleanup can delay timeout reporting.
     ///
     /// # Errors
     ///
@@ -322,9 +322,9 @@ impl Options {
         Ok(self)
     }
 
-    /// Limits stdout and stderr separately for each tool invocation, including version probes. The supervisor stops
-    /// the process group if either stream exceeds `maximum` bytes. Exceeding the limit during capture or after
-    /// replacing invalid UTF-8 sequences returns [`Error::Tool`] with each diagnostic clipped at a character boundary.
+    /// Limits stdout and stderr separately for each tool invocation, including version probes. The supervisor stops the
+    /// process group if either stream exceeds `maximum` bytes. Exceeding the limit during capture or after replacing
+    /// invalid UTF-8 sequences returns [`Error::Tool`] with each diagnostic clipped at a character boundary.
     ///
     /// # Errors
     ///
@@ -431,10 +431,10 @@ impl CompiledKernel {
     /// The caller supplies the verified body whose ABI and exact semantic identity must agree with the manifest.
     /// Restoration lowers that body again with the [`Target`], code generation [`Options`], and [`KernelSchedule`]
     /// recorded in the manifest, so it applies the current admission policy and requires the emitted bytecode to match
-    /// the recorded digest. Restoration uses the absolute [instruction budget](Options::with_maximum_instructions)
-    /// of `1_000_000` because the producer's per-invocation limit is excluded from compiler identity. These checks
-    /// establish structural integrity while the caller remains responsible for the provenance of native executable
-    /// code.
+    /// the recorded digest. Restoration uses the absolute [instruction budget](Options::with_maximum_instructions) of
+    /// `1_000_000` because the producer's per-invocation limit is excluded from compiler identity. These checks
+    /// establish structural integrity while the caller remains responsible for the provenance of native
+    /// executable code.
     ///
     /// # Errors
     ///
@@ -450,6 +450,7 @@ impl CompiledKernel {
         let parsed: Manifest = serde_json::from_slice(manifest)?;
         let configuration: Configuration = serde_json::from_slice(&parsed.configuration_key)?;
         let expected_configuration_key = serde_json::to_vec(&configuration)?;
+
         if parsed.schema != COMPILER_SCHEMA_VERSION
             || !parsed.versions.is_compatible()
             || parsed.versions.nvvm_sha256 != configuration.toolchain.nvvm_sha256
@@ -467,24 +468,29 @@ impl CompiledKernel {
                 message: "manifest does not match the kernel, ABI, toolchain, or bytes".into(),
             });
         }
+
         let semantic_key = kernel.definition().semantic_key()?;
         if parsed.semantic_digest != hex::encode(Sha256::digest(&semantic_key)) {
             return Err(Error::Artifact { message: "manifest does not match the canonical kernel identity".into() });
         }
+
         let source = lowering::lower(
             kernel,
             configuration.target,
             &configuration.lowering_options(),
             &configuration.schedule(),
         )?;
+
         if parsed.source_sha256 != hex::encode(Sha256::digest(source.bytecode())) {
             return Err(Error::Artifact {
                 message: "manifest source digest does not match the current cuTile lowering".into(),
             });
         }
+
         if parsed.parameters != source.parameters() || parsed.grid != source.grid() {
             return Err(Error::Artifact { message: "manifest does not match the lowered parameters or grid".into() });
         }
+
         Self::new(kernel, parsed, manifest.to_vec(), cubin, semantic_key)
     }
 
@@ -515,6 +521,7 @@ impl CompiledKernel {
             arguments
                 .extend(parameter.shape.into_iter().chain(parameter.strides).map(CudaKernelParameterBinding::from));
         }
+
         let abi = arguments.iter().copied().map(CudaKernelParameterBinding::r#type).collect::<Vec<_>>();
         let parameter_types = kernel
             .definition()
@@ -523,6 +530,7 @@ impl CompiledKernel {
             .iter()
             .map(|parameter| parameter.r#type().into_owned())
             .collect();
+
         let artifact = CudaKernelArtifact::new(
             CudaArtifactFormat::Cubin,
             cubin,
@@ -535,8 +543,8 @@ impl CompiledKernel {
         )
         .map_err(|error| Error::Artifact { message: error.to_string() })?;
 
-        // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both
-        // compilation and manifest restoration have verified the grid and the body before reaching this point.
+        // Only automatic subdivision turns a single logical invocation into multiple physical blocks. Both compilation
+        // and manifest restoration have verified the grid and the body before reaching this point.
         let artifact = if parsed.grid[0] > 1 && kernel.definition().operation().grid().rank() == 0 {
             artifact
                 .with_input_snapshots(kernel, &arguments)
@@ -544,6 +552,7 @@ impl CompiledKernel {
         } else {
             artifact
         };
+
         Ok(Self {
             artifact,
             arguments,
@@ -556,14 +565,14 @@ impl CompiledKernel {
 
     /// Returns the shared runtime's validated [`CudaKernelArtifact`].
     ///
-    /// For whole-array maps split automatically across blocks, [`CudaKernelLauncher`](crate::CudaKernelLauncher)
-    /// and [`CudaKernelGraph`](crate::CudaKernelGraph) snapshot an input if another block could overwrite it.
-    /// Disjoint buffers and exact in-place updates need no copy. The check compares device address ranges and
-    /// assumes that overlapping storage uses the same virtual mapping.
+    /// For whole-array maps split automatically across blocks, [`CudaKernelLauncher`](crate::CudaKernelLauncher) and
+    /// [`CudaKernelGraph`](crate::CudaKernelGraph) snapshot an input if another block could overwrite it. Disjoint
+    /// buffers and exact in-place updates need no copy. The check compares device address ranges and assumes that
+    /// overlapping storage uses the same virtual mapping.
     ///
-    /// Keep this artifact or restore it with [`Self::from_manifest`]. Constructing a new [`CudaKernelArtifact`]
-    /// from the image and flattened ABI alone loses the array spans needed for these checks. An explicit grid
-    /// retains its original partition and the caller remains responsible for ordering accesses across blocks.
+    /// Keep this artifact or restore it with [`Self::from_manifest`]. Constructing a new [`CudaKernelArtifact`] from
+    /// the image and flattened ABI alone loses the array spans needed for these checks. An explicit grid retains its
+    /// original partition and the caller remains responsible for ordering accesses across blocks.
     pub fn artifact(&self) -> &CudaKernelArtifact {
         &self.artifact
     }
@@ -745,9 +754,11 @@ impl Configuration {
                 message: "recorded compiler configuration belongs to a different cuTile lowering".into(),
             });
         }
+
         if !self.toolchain.is_valid() {
             return Err(Error::Invalid { message: "invalid recorded compiler toolchain".into() });
         }
+
         if self.optimization_level > 3
             || self.worker_warps.is_some_and(|warps| !matches!(warps, 1 | 2 | 4 | 8 | 16 | 32))
             || self.occupancy.is_some_and(|occupancy| !(1..=32).contains(&occupancy))
@@ -803,6 +814,7 @@ impl Parameter {
                 reason: "requires dense row-major device arrays".into(),
             });
         }
+
         validate_local_sharding(array_type)?;
         let data_type = data_type_name(array_type.data_type())
             .ok_or_else(|| Error::Unsupported {
@@ -810,6 +822,7 @@ impl Parameter {
                 reason: format!("unsupported data type `{}`", array_type.data_type()),
             })?
             .to_owned();
+
         let shape = array_type.static_shape().ok_or_else(|| Error::Unsupported {
             operation: "parameter",
             reason: "requires static array shapes".into(),
@@ -820,12 +833,14 @@ impl Parameter {
                 reason: "zero-sized external arrays have no admitted CUDA pointer contract".into(),
             });
         }
+
         if shape.dimensions().iter().any(|&extent| extent > i32::MAX as usize) {
             return Err(Error::Unsupported {
                 operation: "parameter",
                 reason: "array shape exceeds the signed `i32` ABI".into(),
             });
         }
+
         if !matches!(shape.element_count(), Ok(count) if count <= i32::MAX as usize) {
             return Err(Error::Unsupported {
                 operation: "parameter",
@@ -867,12 +882,14 @@ impl Versions {
             else {
                 return false;
             };
+
             if ![major, minor, patch]
                 .into_iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             {
                 return false;
             }
+
             let (Ok(major), Ok(minor), Ok(_)) = (major.parse::<u32>(), minor.parse::<u32>(), patch.parse::<u32>())
             else {
                 return false;
@@ -881,6 +898,7 @@ impl Versions {
                 return false;
             }
         }
+
         self.nvvm_sha256.len() == 64 && self.nvvm_sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     }
 }
@@ -974,6 +992,7 @@ pub(crate) fn intermediate_tuning_key(key: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
+
     configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
     serde_json::to_vec(&configuration).ok()
 }
@@ -989,12 +1008,14 @@ fn validate_local_sharding(array_type: &ArrayType) -> Result<(), Error> {
             }
             ShardingDimension::Unconstrained => false,
         });
+
         let axes_local = sharding
             .varying_manual_axes()
             .iter()
             .chain(sharding.unreduced_axes())
             .chain(sharding.reduced_axes())
             .all(|name| mesh.axis_type(name) == Some(MeshAxisType::Manual));
+
         if !dimensions_local || !axes_local {
             return Err(Error::Unsupported {
                 operation: "parameter",
@@ -1027,8 +1048,8 @@ fn data_type_name(data_type: DataType) -> Option<&'static str> {
     }
 }
 
-/// Flattens the logical parallel axes into a launch grid. Lowering can further subdivide a whole-array map
-/// when the logical grid has no axes.
+/// Flattens the logical parallel axes into a launch grid. Lowering can further subdivide a whole-array map when the
+/// logical grid has no axes.
 fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3], Error> {
     let count = kernel.definition().operation().grid().parallel_count().ok_or_else(|| Error::Unsupported {
         operation: KERNEL_CALL_OPERATION_NAME,
@@ -1040,6 +1061,7 @@ fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3
             reason: "parallel grid exceeds the signed `i32` launch range".into(),
         });
     }
+
     Ok([count.max(1) as u32, 1, 1])
 }
 
@@ -1100,6 +1122,7 @@ pub(crate) mod tests {
             let left_tiles = left.tiles([32, 32]).pad(0.0);
             let right_tiles = right.tiles([32, 32]).pad(0.0);
             let mut accumulator = zeros::<f32>([32, 32]);
+
             for depth in 0..left.shape()[1].div_ceil(32) {
                 let left_tile = left_tiles.load([row, depth]);
                 let right_tile = right_tiles.load([depth, column]);
@@ -1193,6 +1216,7 @@ pub(crate) mod tests {
         let schedule = KernelSchedule::default();
         let versions = test_versions();
         let configuration = Configuration::new(test_toolchain(), target, options, &schedule);
+
         let lowered = lowering::lower(kernel, target, options, &schedule).unwrap();
         Manifest {
             schema: COMPILER_SCHEMA_VERSION,
@@ -1225,6 +1249,7 @@ pub(crate) mod tests {
         .unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
+
             let slot = context.scratch::<f32>([67], 16)?;
             let token = context.async_copy(&references[0], &slot)?;
             context.wait(&token)?;
@@ -1247,6 +1272,7 @@ pub(crate) mod tests {
         .unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             let inputs = [references[0].read()?, references[1].read()?];
+
             let operation = ArrayIrOperation::from(ArrayOperation::Dot(operation));
             references[2].write(&inputs[0].context().bind(operation, vec![], &inputs)?.remove(0))
         })
@@ -1336,6 +1362,7 @@ pub(crate) mod tests {
             expected.update((production.len() as u64).to_le_bytes());
             expected.update(production.as_bytes());
         }
+
         let local = hex::encode(expected.finalize());
         let mut combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat().into_bytes();
         combined.extend(1024u64.to_le_bytes());
@@ -1351,6 +1378,7 @@ pub(crate) mod tests {
             let compute_capability = CudaComputeCapability::new(major, minor).unwrap();
             assert_eq!(Target::new(major, minor).unwrap(), Target { compute_capability });
         }
+
         for (major, minor) in [(7, 5), (8, 5), (9, 9), (12, 2)] {
             assert!(matches!(
                 Target::new(major, minor),
@@ -1390,10 +1418,12 @@ pub(crate) mod tests {
         let target = Target::new(12, 1).unwrap();
         let copied = target;
         assert_eq!(copied, target);
+
         let record = r#"{"compute_capability":[12,1]}"#;
         assert_eq!(serde_json::to_string(&target).unwrap(), record);
         let restored: Target = serde_json::from_str(record).unwrap();
         assert_eq!(restored, target);
+
         let set = HashSet::from([target]);
         assert!(set.contains(&restored));
         assert!(!set.contains(&Target::new(12, 0).unwrap()));
@@ -1464,6 +1494,7 @@ pub(crate) mod tests {
             Options::default().with_maximum_instructions(MAXIMUM_INSTRUCTIONS).unwrap().maximum_instructions(),
             MAXIMUM_INSTRUCTIONS,
         );
+
         for invalid in [0, MAXIMUM_INSTRUCTIONS + 1] {
             assert!(matches!(
                 Options::default().with_maximum_instructions(invalid),
@@ -1479,6 +1510,7 @@ pub(crate) mod tests {
         assert_eq!(options.process_timeout(), Duration::from_millis(2));
         let maximum = Options::default().with_timeouts(Duration::from_secs(1), MAXIMUM_PROCESS_TIMEOUT).unwrap();
         assert_eq!(maximum.process_timeout(), MAXIMUM_PROCESS_TIMEOUT);
+
         for (inner, outer) in [(0, 1), (1, 1), (2, 1), (1, 86_401)] {
             assert!(matches!(
                 Options::default().with_timeouts(Duration::from_secs(inner), Duration::from_secs(outer)),
@@ -1603,11 +1635,13 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
+
         let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&kernel, &bytes);
         metadata.parameters = vec![Parameter { data_type: "int32".into(), shape: vec![1], strides: vec![1] }];
         let output = CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes).unwrap();
+
         assert_eq!(output.parameter_types(), &[ArrayType::scalar(DataType::I32)]);
         assert_eq!(
             output.arguments(),
@@ -1617,6 +1651,7 @@ pub(crate) mod tests {
                 CudaKernelParameterBinding::from(1i32),
             ],
         );
+
         assert_eq!(
             output.artifact().abi().parameters(),
             &[
@@ -1635,6 +1670,7 @@ pub(crate) mod tests {
         let original = manifest(&kernel, &bytes);
         let valid_manifest = serde_json::to_vec(&original).unwrap();
         let fields = serde_json::to_value(&original).unwrap();
+
         for (field, replacement, expected) in [
             (
                 "schema",
@@ -1751,6 +1787,7 @@ pub(crate) mod tests {
         metadata.semantic_digest = hex::encode(Sha256::digest(definition.semantic_key().unwrap()));
         metadata.parameters =
             vec![Parameter { data_type: "float32".into(), shape: vec![32, 32], strides: vec![32, 1] }; 3];
+
         let result = CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes);
         let Err(Error::Instruction { location, source }) = result else {
             panic!("expected restoration to reject the dot instruction");
@@ -1795,10 +1832,12 @@ pub(crate) mod tests {
         let kernel = definition.verify().unwrap();
         let bytes = cubin();
         let mut metadata = manifest(&kernel, &bytes);
+
         let mut configuration = serde_json::from_slice::<serde_json::Value>(&metadata.configuration_key).unwrap();
         configuration.as_object_mut().unwrap().remove("lowering_sha256");
         metadata.configuration_key = serde_json::to_vec(&configuration).unwrap();
         let column = metadata.configuration_key.len();
+
         assert!(matches!(
             CompiledKernel::from_manifest(&kernel, &serde_json::to_vec(&metadata).unwrap(), bytes.clone()),
             Err(Error::Json(error))
@@ -1897,6 +1936,7 @@ pub(crate) mod tests {
             .with_occupancy(Some(4))
             .unwrap();
         let schedule = KernelSchedule::default().with_maximum_scratch_bytes(2048);
+
         let configuration = Configuration::new(test_toolchain(), target, &options, &schedule);
         assert!(configuration.matches(target, &options, &schedule));
         assert!(!configuration.matches(Target::new(10, 0).unwrap(), &options, &schedule));
@@ -1970,6 +2010,7 @@ pub(crate) mod tests {
             Parameter::from_type(&ArrayType::scalar(DataType::I64)).unwrap(),
             Parameter { data_type: "int64".into(), shape: vec![1], strides: vec![1] },
         );
+
         assert!(matches!(
             Parameter::from_type(
                 &ArrayType::new_static(DataType::F32, [2, 3]).with_memory(Memory::Host { pinned: false }),
@@ -1977,6 +2018,7 @@ pub(crate) mod tests {
             Err(Error::Unsupported { operation: "parameter", reason })
                 if reason == "requires dense row-major device arrays",
         ));
+
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         assert!(matches!(
             Parameter::from_type(&ArrayType::new_static(DataType::F32, [2, 3]).with_layout(column_major)),
@@ -1987,11 +2029,13 @@ pub(crate) mod tests {
             Parameter::from_type(&ArrayType::new_static(DataType::C64, [2, 3])),
             Err(Error::Unsupported { operation: "parameter", reason }) if reason == "unsupported data type `c64`",
         ));
+
         let dynamic = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::unbounded()));
         assert!(matches!(
             Parameter::from_type(&ArrayType::new(DataType::F32, Shape::new(vec![dynamic]))),
             Err(Error::Unsupported { operation: "parameter", reason }) if reason == "requires static array shapes",
         ));
+
         assert!(matches!(
             Parameter::from_type(&ArrayType::new_static(DataType::I32, [i32::MAX as usize + 1])),
             Err(Error::Unsupported { operation: "parameter", reason })
@@ -2023,6 +2067,7 @@ pub(crate) mod tests {
                 Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: nvvm_sha256.clone() };
             assert!(versions.is_compatible(), "{tileiras} / {ptxas}");
         }
+
         for (tileiras, ptxas, digest) in [
             ("13.2.99", "13.3.73", nvvm_sha256.as_str()),
             ("13.3.36", "12.9.0", nvvm_sha256.as_str()),
@@ -2068,6 +2113,7 @@ pub(crate) mod tests {
         let key = serde_json::to_vec(&configuration).unwrap();
         configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
         let historical = serde_json::to_vec(&configuration).unwrap();
+
         assert_eq!(
             intermediate_tuning_key(&key),
             (lowering_sha256() == REVIEWED_CUTILE_LOWERING_SHA256).then_some(historical.clone()),
@@ -2082,6 +2128,7 @@ pub(crate) mod tests {
         let base = ArrayType::new_static(DataType::F32, [4]);
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+
         for local_sharding in [
             Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
             Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"]).unwrap(),
@@ -2090,6 +2137,7 @@ pub(crate) mod tests {
         ] {
             validate_local_sharding(&base.clone().with_sharding(local_sharding).unwrap()).unwrap();
         }
+
         for non_local_sharding in [
             Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
             Sharding::new(manual_mesh, vec![ShardingDimension::Unconstrained]).unwrap(),
@@ -2139,6 +2187,7 @@ pub(crate) mod tests {
             let kernel = definition.verify().unwrap();
             assert_eq!(launch_grid(&kernel).unwrap(), [1, 1, 1]);
         }
+
         let oversized = Grid::new(vec![GridAxis::parallel(65_536usize), GridAxis::parallel(32_768usize)]).unwrap();
         let operation = KernelCallOperation::new(oversized, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();

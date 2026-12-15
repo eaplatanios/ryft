@@ -106,6 +106,13 @@ pub enum Error {
         message: String,
     },
 
+    /// The requested producer warps would leave no warp to issue the matrix instructions.
+    #[error("tensor-memory prefetch requires one to three producer warps, got {requested}")]
+    ProducerWarps {
+        /// Requested number of producer warps in the four-warp block.
+        requested: usize,
+    },
+
     /// An operation has no implementation for the admitted target or operand contract.
     #[error("mosaic GPU cannot lower `{operation}`: {reason}")]
     Unsupported {
@@ -423,7 +430,8 @@ impl KernelCompilerConfiguration for Compiler {
         // tuning records of a different lowering never match this key. TMA has its own completion barriers.
         Ok(format!(
             "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
-             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; maximum_scratch_bytes={:?}",
+             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; producer_warps={:?}; \
+             maximum_scratch_bytes={:?}",
             LOWERING_SHA256,
             ryft_kernels::KERNEL_ANALYSIS_SHA256,
             ryft_xla_sys::XLA_COMMIT,
@@ -432,6 +440,7 @@ impl KernelCompilerConfiguration for Compiler {
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
             schedule.pipeline_stages(),
             if options.tma() { 1 } else { lowering::copy_depth(schedule) },
+            schedule.producer_warps(),
             schedule.maximum_scratch_bytes(),
         )
         .into_bytes())
@@ -467,12 +476,14 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
         let body = kernel.definition().body();
-        let failure = lowering::validate(kernel, target, options, schedule).err();
+        let plan = lowering::validate(kernel, target, options, schedule);
+        let prefetch = plan.as_ref().is_ok_and(|plan| !plan.prefetches.is_empty());
+        let failure = plan.err();
         let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
         let mut wgmma = false;
         let mut dot = false;
         let mut copy = false;
-        let mut groups = false;
+        let mut groups = prefetch;
         // A lone BF16 value uses scalar cleanup only. Empty windows cannot produce any copy groups either.
         let issues_group = |id: InstructionId| {
             let destination = body.instruction(id).unwrap().inputs()[1];
@@ -507,6 +518,9 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let mma_requested = wgmma || options.mma().is_some();
         let mma_failure = failure.as_ref().filter(|_| mma_requested && (!wgmma_target || stages.get() > 8));
         let mut effective = schedule.without_pipeline_stages().without_buffering_depth();
+        if !prefetch {
+            effective = effective.without_producer_warps();
+        }
         if (wgmma || (dot && options.mma().is_some())) && wgmma_target && stages.get() <= 8 {
             effective = effective.with_pipeline_stages(stages);
         }
@@ -549,6 +563,12 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => None,
             }
         });
+        if let Some(error @ Error::ProducerWarps { requested }) = &failure {
+            report = report.with_setting(
+                "producer_warps",
+                KernelSetting::Rejected { requested: requested.to_string(), reason: error.to_string() },
+            );
+        }
         if let Some(bytes) = schedule.maximum_scratch_bytes()
             && let Some(error @ Error::SharedMemory { .. }) = &failure
         {
@@ -938,7 +958,8 @@ mod tests {
             String::from_utf8(key).unwrap(),
             format!(
                 "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
-                 {target:?}; {options:?}; pipeline_stages={:?}; copy_depth=1; maximum_scratch_bytes={:?}",
+                 {target:?}; {options:?}; pipeline_stages={:?}; copy_depth=1; producer_warps=None; \
+                 maximum_scratch_bytes={:?}",
                 fingerprint,
                 ryft_kernels::KERNEL_ANALYSIS_SHA256,
                 ryft_xla_sys::XLA_COMMIT,
@@ -959,6 +980,7 @@ mod tests {
         let schedule = KernelSchedule::new()
             .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_producer_warps(NonZeroUsize::new(1).unwrap())
             .with_maximum_scratch_bytes(16);
         let options = Options::default();
         let default = Compiler.report(&kernel, &target, &options, &KernelSchedule::new());

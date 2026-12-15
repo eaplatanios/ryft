@@ -1,7 +1,7 @@
 //! HIP ABI used by the concrete launcher.
 //!
-//! HIP 7.13 and 7.17 declare the same versioned device properties layout and native entry points used here.
-//! The crate README identifies the exact headers used to verify these declarations.
+//! HIP 7.13 and 7.17 declare the same versioned device properties layout and native entry points used here. The crate
+//! README identifies the exact headers used to verify these declarations.
 
 use std::ffi::{c_char, c_void};
 
@@ -9,8 +9,8 @@ use std::ffi::{c_char, c_void};
 
 /// Native device properties returned by `hipGetDevicePropertiesR0600`.
 ///
-/// Field names, types and order mirror `hipDeviceProp_tR0600` in the pinned HIP 7.13 and 7.17 headers.
-/// HIP writes the entire structure. Only the fields read by the launcher are exposed outside this module.
+/// Field names, types and order mirror `hipDeviceProp_tR0600` in the pinned HIP 7.13 and 7.17 headers. HIP writes the
+/// entire structure. Only the fields read by the launcher are exposed outside this module.
 #[allow(non_snake_case)]
 #[repr(C)]
 pub(super) struct HipDeviceProperties {

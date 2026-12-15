@@ -1,8 +1,8 @@
 //! Streams and device addresses borrowed from the embedding runtime.
 //!
-//! A [`RocmKernelLaunch`] groups these handles for one submission. HIP copies the argument values during the
-//! call. The runtime must retain the actual allocations and stream until execution completes, even if it drops
-//! the launch frame as soon as [`launch`](crate::RocmKernelLauncher::launch) returns.
+//! A [`RocmKernelLaunch`] groups these handles for one submission. HIP copies the argument values during the call. The
+//! runtime must retain the actual allocations and stream until execution completes, even if it drops the launch frame
+//! as soon as [`launch`](crate::RocmKernelLauncher::launch) returns.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -34,8 +34,8 @@ impl<'o> RocmDevicePointer<'o> {
     /// # Safety
     ///
     /// The caller chooses `'o` because a raw address carries no lifetime. The allocation must remain valid on the
-    /// stream device for that borrow and through completion of any submitted work, including after a submission
-    /// error. The address must satisfy the kernel's alignment, bounds, permissions and aliasing requirements.
+    /// stream device for that borrow and through completion of any submitted work, including after a submission error.
+    /// The address must satisfy the kernel's alignment, bounds, permissions and aliasing requirements.
     pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
         Ok(Self {
             pointer: NonNull::new(pointer).ok_or_else(|| Error::invalid_argument("rocm device pointer is null"))?,
@@ -137,6 +137,7 @@ mod tests {
                 Err(Error::invalid_argument("rocm stream must be an explicit non-default stream")),
             );
         }
+
         let pointer = std::ptr::without_provenance_mut(16);
         assert_eq!(unsafe { RocmStream::from_raw(pointer) }.unwrap().as_raw(), pointer);
     }
@@ -147,6 +148,7 @@ mod tests {
         let argument = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(32)) }.unwrap();
         let mut arguments = std::iter::once(argument);
         let launch = RocmKernelLaunch::new(stream, &mut arguments);
+
         assert_eq!(arguments.next(), None);
         assert_eq!(launch.arguments(), &[argument]);
     }

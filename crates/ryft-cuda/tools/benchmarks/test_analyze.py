@@ -21,6 +21,7 @@ class ComparisonTests(unittest.TestCase):
                         rows.append(dict(workload="sync", run="0", phase="sync", case=case, mode="direct",
                                          burst=burst, round=batch, pair="AB", offset=0, slot=slot, host_slot=slot,
                                          version="AB"[slot], event_us=batch + 1, host_us=1, total_us=1))
+
         rows[:0] = [dict(rows[index], phase="first", case="shifted") for index in (0, 16)]
 
         def validate(samples, run=0):
@@ -29,6 +30,7 @@ class ComparisonTests(unittest.TestCase):
 
         first, steady, *_ = validate(rows)
         self.assertEqual((first["event0"], steady["event0"]), (1, 10.5))
+
         with self.assertRaises(AssertionError):
             validate(rows, run=4)
         with self.assertRaises(AssertionError):
@@ -64,6 +66,7 @@ class ComparisonTests(unittest.TestCase):
         # Median retained round numbers are 10.5 for the original hosts and 8.5 for exchanged hosts.
         mixed = validate(rows)[0]
         self.assertEqual([mixed["event" + cell] for cell in ("AA", "AB", "BA", "BB")], [121.5, 118.5, 109.5, 110.5])
+
         # Moving a complete round preserves all within-round shuffle checks.
         with self.assertRaises(AssertionError):
             validate(rows[20:40] + rows[:20] + rows[40:])
@@ -83,8 +86,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertAlmostEqual(result["event_delta_pct"], 20)
 
     def test_ordinary_reports(self):
-        # The slowest process contributes to the pooled change and range. Each process contributes
-        # just one percentage to the median, regardless of its baseline time.
+        # The slowest process contributes to the pooled change and range. Each process contributes just one percentage
+        # to the median, regardless of its baseline time.
         rows = []
         for run, (before, after) in enumerate(((10, 9), (20, 20), (50, 51), (100, 120))):
             for generation, pair in enumerate(("AB", "BA") * 4 + ("AA", "BB")):

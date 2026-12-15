@@ -78,14 +78,21 @@ specify the expected cases, order, reference policy, environment and sample coun
 On a GPU with tensor memory, opt into the [tensor memory workload](kernels/tensor_memory.rs) separately.
 
 ```sh
-python3 "$tools/run.py" --gpu 4 --workloads tensor_memory
+python3 "$tools/run.py" --gpu 4 --workloads tensor_memory --profile
 ```
 
 It compares a native Mosaic tensor-memory kernel (`tmem`) with ordinary array operations (`xla`) for a
-`[128, 16] × [16, 32]` BF16 product and the sum of two distinct products. Both reloaded executables must
-match an independent integer reference exactly in F32 and preserve both input sets. Four warmups precede
-32 synchronized calls per variant, alternating which variant runs first. This workload reports host timings
-only. Omit `--profile` when requesting it.
+`[128, 16] × [16, 32]` BF16 product and the sum of two distinct products. The sum also tests two schedules
+that load the next input pair while accumulating. Both use two buffers. The `shared` schedule shares the work
+across warps and `specialized` assigns three producer warps. Every reloaded executable must match an independent
+integer reference exactly in F32 and preserve both input sets. Four warmups precede 32 synchronized calls per
+variant, rotating which variant runs first.
+
+For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting
+the Mosaic kernels. It checks the validation readbacks, input replacements and rotating kernel sequence.
+This separates the measured calls from XLA autotuning, which can launch the same kernels on compiler threads.
+`device_median_ns` and `device_p95_ns` measure the span from the first kernel start through the last kernel end
+of each call, including any gap between kernels. Inspect the `kernels` list for launch shapes and resources.
 
 ## Reading a Run
 

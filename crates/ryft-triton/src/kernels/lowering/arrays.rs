@@ -100,6 +100,38 @@ impl<'c, 't> Lowering<'c, 't> {
         append(block, tt::broadcast(reshaped, self.r#type(output.data_type(), &output_shape)?, self.location)?)
     }
 
+    /// Triton replaces a single F32 maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family
+    /// or architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction
+    /// with this explicit combiner for both F32 and widened F16 inputs.
+    fn maximum(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        left: Native<'c, 't>,
+        right: Native<'c, 't>,
+    ) -> Result<Native<'c, 't>, Error> {
+        use arith::FloatingPointComparisonPredicate as FloatPredicate;
+
+        let location = self.location;
+        if !self.explicit_maximum {
+            return append(block, arith::maximumf(left, right, location)?);
+        }
+
+        // An ordered comparison with a NaN on the right is false. Explicitly prefer a NaN on the left as well.
+        let left_nan = append(block, arith::cmpf(left, left, FloatPredicate::NotEqual, location)?)?;
+        let greater = append(block, arith::cmpf(left, right, FloatPredicate::GreaterThan, location)?)?;
+        let take_left = append(block, arith::ori(left_nan, greater, location)?)?;
+        let selected = append(block, arith::select(take_left, left, right, location)?)?;
+
+        // Equal numbers have identical bits except for signed zeros. AND keeps the sign only if both zeros are negative.
+        let equal = append(block, arith::cmpf(left, right, FloatPredicate::Equal, location)?)?;
+        let integer = self.context.signless_integer_type(32);
+        let left = append(block, arith::bitcast(left, integer, location)?)?;
+        let right = append(block, arith::bitcast(right, integer, location)?)?;
+        let bits = append(block, arith::andi(left, right, location)?)?;
+        let tied = append(block, arith::bitcast(bits, self.context.float32_type(), location)?)?;
+        append(block, arith::select(equal, tied, selected, location)?)
+    }
+
     /// Reduces pairs of values and logical indices. A NaN wins against every number, and equal candidates
     /// (including two NaNs or signed zeros) keep the lower index. Padded lanes take negative infinity with an
     /// index larger than any valid index, so even a row of negative infinities selects its first element.
@@ -370,7 +402,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let left = combine.argument(0)?.as_ref();
                     let right = combine.argument(1)?.as_ref();
                     let combined = if maximum {
-                        append(&mut combine, arith::maximumf(left, right, location)?)?
+                        self.maximum(&mut combine, left, right)?
                     } else {
                         append(&mut combine, arith::addf(left, right, location)?)?
                     };

@@ -34,9 +34,9 @@ impl Value {
 }
 
 impl Lowering {
-    /// Normalizes a dynamic reference index relative to the current view. Widen before adding the extent once
-    /// to negative indices. Selecting the addend first avoids overflowing on a large positive signed index.
-    /// Unsigned indices, including `u64`, retain their full range until the upper clamp.
+    /// Normalizes a dynamic reference index relative to the current view. Widen before adding the extent once to
+    /// negative indices. Selecting the addend first avoids overflowing on a large positive signed index. Unsigned
+    /// indices, including `u64`, retain their full range until the upper clamp.
     fn dynamic_index(
         &mut self,
         operation: &'static str,
@@ -56,6 +56,7 @@ impl Lowering {
             index = self.function.add(index, shift)?;
             index = self.function.maximum(index, zero, Signedness::Signed)?;
         }
+
         let last = self.function.scalar(ScalarType::I64, (extent - 1) as u64)?;
         self.function.minimum(index, last, signedness(data_type))
     }
@@ -75,6 +76,7 @@ impl Lowering {
             let Value::Reference { starts, shape, limits, axes, fixed, validity, .. } = reference else {
                 return Err(unsupported(operation, "expected a global reference"));
             };
+
             match transform {
                 ArrayReferenceTransform::Index { axis, index } => {
                     let relative = match index {
@@ -94,6 +96,7 @@ impl Lowering {
                             )?)
                         }
                     };
+
                     let coordinate = Expression::add(starts.remove(*axis), relative);
                     let coordinate = Expression::Tile(self.emit(&coordinate)?);
                     validity.push(Expression::less_than(coordinate.clone(), limits.remove(*axis)));
@@ -104,6 +107,7 @@ impl Lowering {
                     if selections.iter().any(|selection| selection.stride() != 1) {
                         return Err(unsupported(operation, "strided reference transforms are unsupported"));
                     }
+
                     for (axis, selection) in selections.iter().enumerate() {
                         let start = Expression::add(starts[axis].clone(), Expression::dimension(selection.start()));
                         starts[axis] = Expression::Tile(self.emit(&start)?);
@@ -134,6 +138,7 @@ impl Lowering {
                 None => valid,
             });
         }
+
         Ok(mask.unwrap_or(Expression::TRUE))
     }
 
@@ -153,6 +158,7 @@ impl Lowering {
         if fixed.is_empty() {
             return Ok((*parameter, vec![Expression::dimension(0)], Expression::TRUE));
         }
+
         let mut indices = fixed.clone();
         let mut mask = None;
         for (axis, ((&extent, start), limit)) in shape.iter().zip(starts).zip(limits).enumerate() {
@@ -172,12 +178,14 @@ impl Lowering {
             });
             indices[axes[axis]] = Some(index);
         }
+
         for condition in validity {
             mask = Some(match mask {
                 Some(mask) => Expression::and(mask, condition.clone()),
                 None => condition.clone(),
             });
         }
+
         Ok((*parameter, indices.into_iter().map(Option::unwrap).collect(), mask.unwrap_or(Expression::TRUE)))
     }
 
@@ -208,10 +216,10 @@ impl Lowering {
         Ok((parameter, pointers, mask))
     }
 
-    /// Appends the address arithmetic of an access to the elements of parameter `parameter` at `indices`, which has
-    /// one index tile per physical axis. Returns one pointer per element and the intersection of `mask` with the
-    /// elements whose indices lie inside the runtime extents of the parameter. The `i32` extents are sign-extended and
-    /// compared as unsigned integers, so one comparison rejects negative and out-of-bounds indices.
+    /// Appends the address arithmetic of an access to the elements of parameter `parameter` at `indices`, which has one
+    /// index tile per physical axis. Returns one pointer per element and the intersection of `mask` with the elements
+    /// whose indices lie inside the runtime extents of the parameter. The `i32` extents are sign-extended and compared
+    /// as unsigned integers, so one comparison rejects negative and out-of-bounds indices.
     pub(super) fn element_pointers(
         &mut self,
         parameter: usize,
@@ -222,6 +230,7 @@ impl Lowering {
         for &index in indices {
             shape = common_shape(&shape, self.function.shape(index)?)?;
         }
+
         let mut bounds = None;
         let mut offset = None;
         for (axis, &index) in indices.iter().enumerate() {
@@ -233,6 +242,7 @@ impl Lowering {
                 Some(bounds) => self.function.and(bounds, inside)?,
                 None => inside,
             });
+
             let stride = self.globals[parameter].strides[axis];
             let scaled = if stride == 1 {
                 index
@@ -245,6 +255,7 @@ impl Lowering {
                 None => scaled,
             });
         }
+
         // Every parameter has at least one physical axis.
         let pointers = self.function.offset(self.globals[parameter].pointer, offset.unwrap())?;
         let mask = self.function.broadcast(mask, &shape)?;
@@ -315,10 +326,12 @@ impl Lowering {
             // A rank-0 parameter has one physical element, which is the only tile of a partition view with one element
             // per tile.
             let index = self.function.scalar(ScalarType::I32, 0)?;
+
             let view = self.function.partition_view(self.globals[parameter].view, &[1], None)?;
             let element = self.function.load(view, &[index])?;
             return self.function.reshape(element, &[]);
         }
+
         self.gather(operation, parameter, &indices, &mask, other)
     }
 
@@ -337,6 +350,7 @@ impl Lowering {
             let view = self.function.partition_view(self.globals[parameter].view, &[1], None)?;
             return self.function.store(view, &[index], element);
         }
+
         self.scatter(parameter, &indices, value, &mask)
     }
 }
@@ -373,6 +387,7 @@ mod tests {
             fixed: vec![Some(fixed.clone()), None],
             validity: vec![valid.clone()],
         };
+
         let offset = Value::Expression(Expression::dimension(6));
         assert_eq!(
             window.offset_window(&[3], &[offset]).unwrap(),
@@ -390,8 +405,8 @@ mod tests {
 
     #[test]
     fn test_lowering_dynamic_index() {
-        // The second block has a padded row. Both blocks have a padded column at the end of the slice.
-        // Removing both axes must retain each coordinate's validity.
+        // The second block has a padded row. Both blocks have a padded column at the end of the slice. Removing both
+        // axes must retain each coordinate's validity.
         #[kernel(crate = "ryft_kernels", grid(i = 2))]
         fn selected(
             #[input(data_type = I32, rank = 2, block = [2, 3], index = [i, 0], boundary = masked)] input: &Array,
@@ -407,6 +422,7 @@ mod tests {
         let definition =
             selected::definition(&input.r#type(), &ArrayType::scalar(DataType::I64), &ArrayType::scalar(DataType::U64))
                 .unwrap();
+
         for (row, column, mask) in [
             (i64::MIN, 0, [true, true]),
             (-2, 0, [true, true]),
@@ -424,8 +440,8 @@ mod tests {
             assert_eq!(definition.interpret(inputs, 2), Ok(vec![expected]));
         }
 
-        // Both coordinates are clamped relative to the slice. Compare their absolute positions with the clipped
-        // limits and store the conjunction, even after indexing has removed both axes.
+        // Both coordinates are clamped relative to the slice. Compare their absolute positions with the clipped limits
+        // and store the conjunction, even after indexing has removed both axes.
         let module = lowered(&definition);
         assert_eq!(module.grid(), [2, 1, 1]);
         assert_eq!(
@@ -539,8 +555,8 @@ mod tests {
         let module = lowered(&update);
         assert_eq!(module.grid(), [1, 1, 1]);
 
-        // Each of the two source loads precedes its clipped destination store. The row index is clamped
-        // independently of the checked conversion of each tile coordinate.
+        // Each of the two source loads precedes its clipped destination store. The row index is clamped independently
+        // of the checked conversion of each tile coordinate.
         let operations = module
             .text()
             .lines()
@@ -576,12 +592,14 @@ mod tests {
                 &[],
             )
             .unwrap();
+
         let Value::Reference { starts, shape, limits, .. } = &reference else { unreachable!() };
         let (Expression::Tile(start), Expression::Tile(limit)) = (&starts[0], &limits[0]) else { unreachable!() };
         let (start, limit) = (*start, *limit);
         assert_eq!(shape, &[2]);
         assert_eq!(lowering.function.r#type(start), &tile(&[], ScalarType::I64));
         assert_eq!(lowering.function.r#type(limit), &tile(&[], ScalarType::I64));
+
         lowering
             .apply_transforms(
                 "reference_read",
@@ -591,6 +609,7 @@ mod tests {
                 &[],
             )
             .unwrap();
+
         let Value::Reference { starts, shape, limits, axes, fixed, validity, .. } = &reference else { unreachable!() };
         assert_eq!((starts.len(), shape.len(), limits.len(), axes.len()), (0, 0, 0, 0));
         let [Some(Expression::Tile(coordinate))] = fixed.as_slice() else { unreachable!() };
@@ -633,6 +652,7 @@ mod tests {
         let (Expression::Tile(rows), Expression::Tile(columns)) = (rows.as_ref(), columns.as_ref()) else {
             unreachable!()
         };
+
         let (rows, columns) = (*rows, *columns);
         assert_eq!(
             mask,
@@ -657,12 +677,14 @@ mod tests {
             fixed: vec![None],
             validity: vec![],
         };
+
         let (parameter, indices, mask) = lowering.window("reference_read", &reference).unwrap();
         assert_eq!(parameter, 0);
         let [Expression::Tile(index)] = indices.as_slice() else { unreachable!() };
         let Expression::And(local, _) = &mask else { unreachable!() };
         let Expression::LessThan(local, _) = local.as_ref() else { unreachable!() };
         let Expression::Tile(local) = local.as_ref() else { unreachable!() };
+
         let (index, local) = (*index, *local);
         assert_eq!(
             mask,
@@ -688,6 +710,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let read = ReferenceReadOperation::new().with_transforms(vec![
@@ -698,6 +721,7 @@ mod tests {
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], value], None)
             .unwrap();
+
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
         assert_eq!(

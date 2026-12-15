@@ -1,13 +1,13 @@
 //! Checked native ABI and conservative CTA-local storage accounting before MLIR construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
     InstructionId, Memory, Operation, RegionId, RegionRef, Typed, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{TmaCopyPlan, plan as plan_tma_copies};
 use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperation};
@@ -49,6 +49,12 @@ pub(in crate::kernels::gpu) struct Plan {
 
     /// Whether the final CTA epilogue must relinquish its tensor-memory allocation permit.
     pub(super) uses_tmem: bool,
+
+    /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
+    pub(in crate::kernels::gpu) prefetches: HashSet<ValueId>,
+
+    /// Number of threads assigned to each prefetched operand. Warp zero issues the matrix work.
+    pub(super) producers: u32,
 }
 
 impl Plan {
@@ -523,6 +529,18 @@ impl Plan {
                 }
             }
         }
+        let prefetches = if uses_tmem && target.blocks_per_cluster() == 1 && !options.tma() {
+            matrix_prefetches(kernel)
+        } else {
+            HashSet::new()
+        };
+        let producers = match schedule.producer_warps().map(|count| count.get()) {
+            None => target.threads_per_block(),
+            Some(_) if prefetches.is_empty() => target.threads_per_block(),
+            Some(warps @ 1..=3) => 32 * warps as u32,
+            Some(requested) => return Err(Error::ProducerWarps { requested }),
+        };
+
         Ok(Self {
             storage,
             ranges,
@@ -535,6 +553,8 @@ impl Plan {
             tma_copies,
             instruction_scratch,
             uses_tmem,
+            prefetches,
+            producers,
         })
     }
 
@@ -552,6 +572,58 @@ impl Plan {
     pub(super) fn parallel_count(&self) -> usize {
         self.parallel_count
     }
+}
+
+/// Finds pairs of direct reads that can share the publication barrier of the preceding product. Both reads must
+/// target complete, aligned windows of immutable parameters. No other instruction can observe an unfinished snapshot
+/// because the wait immediately follows both reads and precedes the first use of either result.
+fn matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
+    kernel: &VerifiedKernel<'_, Extension>,
+) -> HashSet<ValueId> {
+    let entry = kernel.definition().body().entry_region_ref();
+    let call = kernel.definition().operation();
+    let mut prefetches = HashSet::new();
+    for window in entry.instructions().windows(6) {
+        let [issue, commit, left, right, wait, accumulate] = window else { unreachable!() };
+        let matrix = |op: &KernelOperation<Extension>| match op {
+            KernelOperation::Extension(extension) => match extension.clone().into() {
+                GpuOperation::Tmem(operation) => Some(operation),
+                _ => None,
+            },
+            _ => None,
+        };
+        if !matches!(matrix(issue.operation()), Some(TmemOperation::Mma { .. }))
+            || !matches!(matrix(commit.operation()), Some(TmemOperation::Commit))
+            || !matches!(matrix(wait.operation()), Some(TmemOperation::Wait))
+            || !matches!(matrix(accumulate.operation()), Some(TmemOperation::Mma { accumulate: true }))
+            || issue.outputs() != commit.inputs()
+            || commit.inputs() != wait.inputs()
+            || issue.inputs()[2] != accumulate.inputs()[2]
+        {
+            continue;
+        }
+
+        let eligible = [left, right].into_iter().zip(accumulate.inputs()).all(|(read, operand)| {
+            let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) = read.operation() else {
+                return false;
+            };
+            let Some(index) = entry.input_ids().iter().position(|id| id == &read.inputs()[0]) else {
+                return false;
+            };
+            let source = &call.parameters()[index];
+            read.outputs() == [*operand]
+                && operation.transforms().is_empty()
+                && source.access() == KernelParameterAccess::ReadOnly
+                && source.r#type().data_type() == DataType::BF16
+                && super::memory::validate_group(source, &[], call.grid()).is_ok()
+        });
+        if eligible {
+            for input in &accumulate.inputs()[..2] {
+                prefetches.insert(ValueId::new(entry.id(), *input));
+            }
+        }
+    }
+    prefetches
 }
 
 /// An I64 expression formed solely from literals and induction variables has the same value on

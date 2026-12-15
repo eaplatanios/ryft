@@ -56,7 +56,7 @@ def read_trial(output, manifest, job):
     uri = verified(".sqlite").resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
-        return workloads.validate(*args, db)
+        return workloads.validate(*args, db, manifest["device"]["uuid"])
 
 
 def provenance(manifest):

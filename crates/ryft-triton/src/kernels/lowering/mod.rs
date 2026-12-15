@@ -152,7 +152,7 @@ use ryft_mlir::{
     UnknownLocationRef, Value, ValueRef,
 };
 
-use crate::kernels::{Error, Options};
+use crate::kernels::{Error, Options, Target};
 
 use self::arrays::integer_comparison;
 pub(super) use self::arrays::validate_dot;
@@ -280,6 +280,9 @@ struct Lowering<'c, 't> {
     /// Maximum physical elements in one tile.
     maximum_tile_elements: usize,
 
+    /// Whether the target needs an explicit maximum combiner to avoid Triton's floating-point warp reduction.
+    explicit_maximum: bool,
+
     /// Promoted windows that [`validate_memory_ordering`] admitted.
     promotions: Vec<Promotion>,
 
@@ -291,9 +294,10 @@ struct Lowering<'c, 't> {
 }
 
 /// Admits and constructs a complete native module without invoking a target compiler.
-pub(super) fn lower<'c, 't>(
+pub(super) fn lower_for_target<'c, 't>(
     context: &'c Context<'t>,
     kernel: &VerifiedKernel<'_>,
+    target: &Target,
     options: &Options,
     schedule: &KernelSchedule,
 ) -> Result<Lowered<'c, 't>, Error> {
@@ -326,6 +330,7 @@ pub(super) fn lower<'c, 't>(
         location,
         remaining: options.maximum_instructions(),
         maximum_tile_elements: options.maximum_tile_elements(),
+        explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
         promotions,
         barriers_before,
         windows: Vec::new(),
@@ -1309,6 +1314,16 @@ fn unsupported(operation: &'static str, reason: &str) -> Error {
 }
 
 #[cfg(test)]
+fn lower<'c, 't>(
+    context: &'c Context<'t>,
+    kernel: &VerifiedKernel<'_>,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> Result<Lowered<'c, 't>, Error> {
+    lower_for_target(context, kernel, &Target::Cuda { major: 12, minor: 1 }, options, schedule)
+}
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
@@ -1331,7 +1346,7 @@ mod tests {
     use ryft_mlir::dialects::arith::CmpiOperation;
     use ryft_mlir::{OpRef, Region, WalkOrder, WalkResult};
 
-    use crate::kernels::{Artifact, Compiler, Target};
+    use crate::kernels::{Artifact, Compiler};
 
     use super::*;
 
@@ -1380,6 +1395,7 @@ mod tests {
             location: context.unknown_location(),
             remaining: 100,
             maximum_tile_elements: 1024,
+            explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
             windows: Vec::new(),
@@ -5200,6 +5216,7 @@ mod tests {
                 location: context.unknown_location(),
                 remaining: 100,
                 maximum_tile_elements: 1024,
+                explicit_maximum: false,
                 promotions: Vec::new(),
                 barriers_before: HashSet::new(),
                 windows: Vec::new(),
@@ -5223,6 +5240,7 @@ mod tests {
             location: context.unknown_location(),
             remaining: 100,
             maximum_tile_elements: 1024,
+            explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
             windows: Vec::new(),
@@ -5517,6 +5535,7 @@ mod tests {
             location: context.unknown_location(),
             remaining: 100,
             maximum_tile_elements: 1024,
+            explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
             windows: Vec::new(),
@@ -5578,6 +5597,7 @@ mod tests {
             location: context.unknown_location(),
             remaining: 100,
             maximum_tile_elements: 1024,
+            explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
             windows: Vec::new(),
@@ -5600,6 +5620,7 @@ mod tests {
             location: context.unknown_location(),
             remaining: 2,
             maximum_tile_elements: 1024,
+            explicit_maximum: false,
             promotions: Vec::new(),
             barriers_before: HashSet::new(),
             windows: Vec::new(),

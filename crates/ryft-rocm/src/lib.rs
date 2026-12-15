@@ -5,15 +5,15 @@
 
 //! Loading and launching AMD HSA code objects on HIP.
 //!
-//! A compiler supplies a trusted image and its [`RocmKernelLaunchDimensions`]. Construct a [`RocmKernelArtifact`]
-//! to check the image format and pointer ABI. For each invocation, borrow a [`RocmStream`] and the ordered
+//! A compiler supplies a trusted image and its [`RocmKernelLaunchDimensions`]. Construct a [`RocmKernelArtifact`] to
+//! check the image format and pointer ABI. For each invocation, borrow a [`RocmStream`] and the ordered
 //! [`RocmDevicePointer`] arguments from the embedding runtime and pass that [`RocmKernelLaunch`] to
 //! [`RocmKernelLauncher::launch`].
 //!
-//! The launcher caches modules on their owning devices. The runtime owns its primary contexts, streams, allocations
-//! and completion fences. Keep them valid through asynchronous execution, including on [`Error::Submission`], and
-//! call [`RocmKernelLauncher::shutdown`] before tearing down the devices. Native execution requires 64-bit Linux
-//! and has yet to be qualified on AMD hardware.
+//! The launcher caches modules on their owning devices. The runtime owns its primary contexts, streams, allocations and
+//! completion fences. Keep them valid through asynchronous execution, including on [`Error::Submission`], and call
+//! [`RocmKernelLauncher::shutdown`] before tearing down the devices. Native execution requires 64-bit Linux and has yet
+//! to be qualified on AMD hardware.
 //!
 //! The optional `xla` feature adds custom calls and a session runtime in the `xla` module. The `rocm-10` feature
 //! includes `xla` and selects the ROCm PJRT plugin. The default build is independent of PJRT and XLA.

@@ -20,8 +20,8 @@ use super::{
 
 impl Lowering {
     /// Selects the first NaN along the reduced axis, or the first maximum when there are no NaNs. The maximum
-    /// propagates valid NaNs, so ordinary equality finds no winners in a row containing a NaN. It treats both
-    /// signs of zero as equal. Padding must never participate in the index reduction, even for all-infinite rows.
+    /// propagates valid NaNs, so ordinary equality finds no winners in a row containing a NaN. It treats both signs of
+    /// zero as equal. Padding must never participate in the index reduction, even for all-infinite rows.
     pub(super) fn argmax_array(
         &mut self,
         argmax: &ArgMaxOperation,
@@ -32,25 +32,30 @@ impl Lowering {
         if input_type.data_type() != DataType::F32 || argmax.index_data_type() != DataType::I32 {
             return Err(unsupported(operation, "argmax requires F32 inputs and I32 indices"));
         }
+
         let logical = validate_shape(operation, input_type)?;
         let axis = argmax.axis();
         if logical.get(axis).is_none_or(|&extent| extent == 0 || extent > i32::MAX as usize) {
             return Err(unsupported(operation, "argmax requires a nonempty axis with I32 indices"));
         }
+
         let values = self.emit(input)?;
         let mask = self.shape_mask(&logical)?;
         let valid = self.emit(&mask)?;
         let identity = self.function.scalar(ScalarType::F32, min_bound_bits(DataType::F32))?;
         let padded = self.function.select(valid, values, identity)?;
         let maximum = self.reduce_axis(operation, Reduction::Maximum, padded, axis, Signedness::Signed)?;
+
         let physical = physical_shape(&logical);
         let mut expanded = physical.clone();
         expanded[axis] = 1;
         let maximum = self.function.reshape(maximum, &expanded)?;
+
         let equal = self.function.compare(ComparisonDirection::Equal, values, maximum, Signedness::Signed)?;
         let nan = self.function.compare(ComparisonDirection::NotEqual, values, values, Signedness::Signed)?;
         let winners = self.function.or(equal, nan)?;
         let winners = self.function.and(valid, winners)?;
+
         let indices = self.iota(operation, &physical, axis, DataType::I32)?;
         let sentinel = self.function.scalar(ScalarType::I32, i32::MAX as u64)?;
         let candidates = self.function.select(winners, indices, sentinel)?;
@@ -107,6 +112,7 @@ impl Lowering {
             ReductionKind::Any => (Reduction::Or, 0),
             ReductionKind::All => (Reduction::And, 1),
         };
+
         let mask = self.shape_mask(&input_shape)?;
         let valid = self.emit(&mask)?;
         let argument = self.converted(operation, input, source, accumulated)?;
@@ -149,9 +155,11 @@ impl Lowering {
             CumulativeKind::Max => (Reduction::Maximum, min_bound_bits(data_type)),
             CumulativeKind::Min => (Reduction::Minimum, max_bound_bits(data_type)),
         };
+
         if is_fp8(data_type) {
             return Err(unsupported(operation, "FP8 cumulative scans require explicit widening"));
         }
+
         let input_shape = validate_shape(operation, input_type)?;
         let axis = cumulative.axis();
         let reverse = cumulative.reverse();
@@ -168,6 +176,7 @@ impl Lowering {
             let identity = self.function.scalar(target, identity_bits)?;
             self.function.select(valid, value, identity)?
         };
+
         self.enter(operation)?;
         let scanned = self.function.scan(reduction, padded, axis, reverse, signedness(data_type));
         self.depth -= 1;
@@ -207,6 +216,7 @@ impl Lowering {
             ScalarType::F64 => f64::NAN.to_bits(),
             _ => return Ok(value),
         };
+
         let is_nan = self.function.compare(ComparisonDirection::NotEqual, value, value, Signedness::Signed)?;
         let nan = self.function.scalar(element, bits)?;
         self.function.select(is_nan, nan, value)
@@ -311,6 +321,7 @@ mod tests {
             [f32::NEG_INFINITY; 3],
             [0.0, 1.0, f32::INFINITY],
         ];
+
         let input = Array::matrix(rows.len(), 3, rows.concat()).unwrap();
         let expected = Array::vector(vec![0i32, 1, 1, 0, 0, 2]).unwrap();
         let definition = indices::definition(&input.r#type()).unwrap();
@@ -510,6 +521,7 @@ mod tests {
                 .with_output_sharding(Sharding::replicated(mesh, 0))
                 .unwrap(),
         );
+
         assert!(matches!(
             lower_array(&requested, &[sharded_input]),
             Err(Error::Unsupported { operation: "reduce", reason }) if reason == "output shardings are unsupported",
@@ -605,6 +617,7 @@ mod tests {
     fn test_lowering_cumulative_array_extrema() {
         let input = Array::vector(vec![-0.0f32, 0.0, f32::NAN]).unwrap();
         let vector = input.r#type().into_owned();
+
         for (kind, reverse, identity, combiner, expected) in [
             (CumulativeKind::Max, false, "-inf", "maxf", [-0.0, 0.0, f32::NAN]),
             (CumulativeKind::Min, true, "inf", "minf", [f32::NAN; 3]),
@@ -672,6 +685,7 @@ mod tests {
         ] {
             let (function, arguments) =
                 Function::new(vec![tile(&[], element), pointer(element), tile(&[], ScalarType::I1)]);
+
             let mut lowering = empty_lowering(10);
             lowering.function = function;
             let result = lowering.canonicalize_extremum(Reduction::Maximum, arguments[0], element).unwrap();
@@ -679,6 +693,7 @@ mod tests {
             let module = lowering.function.finish_with_hints("kernel", None, None).unwrap();
             let entry = module.op(module.functions[0]);
             let block = module.block(module.region(entry.regions[0]).blocks[0]);
+
             let constants = block.ops.iter().flat_map(|&id| &module.op(id).attributes).filter_map(|(_, value)| {
                 if let Attribute::DenseElements(constant) = value { Some(constant.data.as_slice()) } else { None }
             });

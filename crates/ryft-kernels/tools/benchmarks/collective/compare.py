@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 
 from contextlib import nullcontext
 from pathlib import Path
@@ -137,7 +138,7 @@ class Xla:
 
         self.ordinary = compile_case("ordinary", ordinary, (rows, columns), (both, columns), self.left[0], self.right)
         self.gather = compile_case("gather", gather, (rows,), both, self.left[0])
-        full = jax.block_until_ready(self.gather(self.left[0]))
+        full = jax.ShapeDtypeStruct(left[0].shape, jnp.bfloat16, sharding=NamedSharding(mesh, both))
         self.product = compile_case("product", product, (both, columns), columns, full, self.right)
 
     def run(self, name, generation):
@@ -258,6 +259,8 @@ def main():
                     numpy=np.__version__, warmup=args.warmup, samples=args.samples, order=[],
                     input_sha256=[digest(a) for a in left + right],
                     oracle_sha256=[[digest(ref) for ref in generation] for generation in references])
+    if args.profile:
+        metadata["trace_id"] = secrets.token_hex(8)
     start = clock()
     if args.backend != "cpu":
         metadata["devices"] = devices()
@@ -271,8 +274,9 @@ def main():
     try:
         # Include lazy initialization in the first-call cost. Rotate which case starts in the second process.
         start = clock()
-        engine.run(names[0], 0)
+        first = engine.run(names[0], 0)
         metadata["first_call_ns"] = clock() - start
+        del first
         for name in names:
             for generation in (0, 1):
                 validate(engine, name, generation, left, right, references)
@@ -284,7 +288,7 @@ def main():
             order = names[rotation:] + names[:rotation]
             metadata["order"].append(order)
             for name in order:
-                marker = annotate(f"ag/{name}/{i}") if args.profile else nullcontext()
+                marker = annotate(f"ag/{metadata['trace_id']}/{name}/{i}") if args.profile else nullcontext()
                 with marker:
                     start = clock()
                     result = engine.run(name, i % 2)

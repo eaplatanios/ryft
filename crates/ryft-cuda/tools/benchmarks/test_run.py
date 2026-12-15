@@ -33,6 +33,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn("benchmark-crossover", current["features"])
             self.assertNotIn("benchmark-crossover", earlier["features"])
             self.assertNotIn("launches", [target["name"] for target in earlier["targets"]])
+
             dependency, = (item for item in current["dependencies"] if item["name"] == "ryft")
             self.assertEqual(dependency["kind"], "dev")
             self.assertEqual(dependency["features"], ["cuda"])
@@ -61,6 +62,7 @@ class WorkspaceTests(unittest.TestCase):
             for path in ("crates/ryft/Cargo.toml", "crates/ryft/src/lib.rs"):
                 self.assertFalse((workspace / path).samefile(run.ROOT / path))
                 self.assertEqual(sources[path], run.digest(workspace / path))
+
             fixture = Path(example["src_path"]).parent
             for name in ("main.rs", "device.rs", "crossover.rs", "graphs.patch", "benchmark.toml"):
                 self.assertEqual(tools[name], run.digest(fixture / name))

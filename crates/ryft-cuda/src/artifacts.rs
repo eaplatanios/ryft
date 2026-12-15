@@ -118,6 +118,7 @@ impl FromStr for CudaComputeCapability {
         {
             return Self::new(major, minor);
         }
+
         Err(Error::invalid_argument(format!("invalid CUDA compute capability `{value}`; expected `<major>.<minor>`")))
     }
 }
@@ -478,9 +479,9 @@ impl CudaKernelAbi {
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
 ///
 /// Equality compares [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and unterminated PTX text
-/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`] and
-/// any input snapshot requirements supplied by the compiler. Hashing uses a precomputed digest of the format,
-/// canonical image and symbol alongside the other metadata.
+/// identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`], [`Self::abi`] and any
+/// input snapshot requirements supplied by the compiler. Hashing uses a precomputed digest of the format, canonical
+/// image and symbol alongside the other metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
     /// Shared immutable artifact payload, including the digest used to identify a loaded function.
@@ -497,8 +498,8 @@ impl CudaKernelArtifact {
     /// Creates an immutable CUDA kernel artifact.
     ///
     /// A cubin must have a little-endian ELF64 executable header for NVIDIA CUDA, with program and section tables and
-    /// their file data inside the image. A target beginning with `compute_` is invalid for cubins. The SM number of
-    /// a recognized `sm_<N>` target must agree with [`Self::cubin_architecture`]. For an unrecognized target spelling
+    /// their file data inside the image. A target beginning with `compute_` is invalid for cubins. The SM number of a
+    /// recognized `sm_<N>` target must agree with [`Self::cubin_architecture`]. For an unrecognized target spelling
     /// (e.g., `hopper`), the launcher checks a cubin against its ELF SM number and defers PTX and fatbin compatibility
     /// to CUDA. Unrecognized lowercase feature suffixes defer compatibility to CUDA for all formats.
     ///
@@ -621,8 +622,8 @@ impl CudaKernelArtifact {
     /// address so each dynamic shared memory configuration owns its own configured CUDA function. Device resource
     /// limits are checked when the variant is loaded and launched.
     ///
-    /// Changing the grid does not repartition the compiled kernel. Preserve the grid of a cuTile map unless
-    /// the new dimensions still cover the full logical domain. Fewer blocks can silently leave outputs unwritten.
+    /// Changing the grid does not repartition the compiled kernel. Preserve the grid of a cuTile map unless the new
+    /// dimensions still cover the full logical domain. Fewer blocks can silently leave outputs unwritten.
     pub fn with_launch_dimensions(&self, launch_dimensions: CudaKernelLaunchDimensions) -> Self {
         Self { launch_dimensions, ..self.clone() }
     }
@@ -663,17 +664,17 @@ impl CudaKernelArtifact {
         self.payload.symbol.as_str()
     }
 
-    /// Returns the producer-recorded target architecture. For compatibility checks alone, the launcher treats
-    /// legacy PTX targets `sm_101`, `sm_101a` and `sm_101f` as `sm_110`, `sm_110a` and `sm_110f` respectively. The
-    /// same applies to their `compute_` spellings. See NVIDIA's documentation of the PTX
+    /// Returns the producer-recorded target architecture. For compatibility checks alone, the launcher treats legacy
+    /// PTX targets `sm_101`, `sm_101a` and `sm_101f` as `sm_110`, `sm_110a` and `sm_110f` respectively. The same
+    /// applies to their `compute_` spellings. See NVIDIA's documentation of the PTX
     /// [`.target`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#ptx-module-directives-target)
     /// directive for details.
     pub fn target_architecture(&self) -> &str {
         self.payload.target_architecture.as_str()
     }
 
-    /// Returns the SM number recorded in the ELF64 header of a cubin artifact (e.g., `90` for `sm_90`), or [`None`]
-    /// for PTX and fatbin artifacts.
+    /// Returns the SM number recorded in the ELF64 header of a cubin artifact (e.g., `90` for `sm_90`), or [`None`] for
+    /// PTX and fatbin artifacts.
     ///
     /// A cubin is a little-endian ELF64 executable whose `e_machine` is `EM_CUDA` (i.e., `190`). Its `e_flags` field
     /// stores the SM number in the low byte for `EI_ABIVERSION` 7 (i.e., `ELFABIVERSION_CUDA_V1`, such as `0x5a` for
@@ -712,8 +713,8 @@ impl CudaKernelArtifact {
             return Ok(());
         };
 
-        // PTX ISA 9.0 renamed Thor from 10.1 to 11.0. Either the producer or the driver can use the older number.
-        // Keep both original values for diagnostics and leave cubin and fatbin comparisons unchanged.
+        // PTX ISA 9.0 renamed Thor from 10.1 to 11.0. Either the producer or the driver can use the older number. Keep
+        // both original values for diagnostics and leave cubin and fatbin comparisons unchanged.
         let [target, actual] = [u64::from(number), capability.number()]
             .map(|value| if self.format() == CudaArtifactFormat::Ptx && value == 101 { 110 } else { value });
 
@@ -780,8 +781,8 @@ enum CudaTargetRestriction {
     Other,
 }
 
-/// The parts of a producer's target used to check device compatibility. Cubins reject the `compute_` prefix
-/// before parsing, even if the rest of the spelling is unrecognized.
+/// The parts of a producer's target used to check device compatibility. Cubins reject the `compute_` prefix before
+/// parsing, even if the rest of the spelling is unrecognized.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct CudaTargetArchitecture {
     /// SM number following the `sm_` or `compute_` prefix.
@@ -805,6 +806,7 @@ impl CudaTargetArchitecture {
             _ if suffix.bytes().all(|byte| byte.is_ascii_lowercase()) => CudaTargetRestriction::Other,
             _ => return None,
         };
+
         Some(Self { number, restriction })
     }
 }
@@ -826,8 +828,8 @@ impl CudaInputSnapshots {
     /// Bound the number of submissions and reuse one quarter of the input's storage as scratch.
     pub(crate) const SECTIONS: u32 = 4;
 
-    /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single
-    /// final write can read its own parameter in place. Only reads through other parameters can need snapshots.
+    /// Derives the physical argument positions and byte lengths for a subdivided whole-array map. Its single final
+    /// write can read its own parameter in place. Only reads through other parameters can need snapshots.
     #[cfg(any(feature = "cutile", feature = "xla"))]
     pub(crate) fn new<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -837,6 +839,7 @@ impl CudaInputSnapshots {
         let mut output = None;
         let mut inputs = Vec::new();
         let mut has_read_write_parameter = false;
+
         for (slot, binding) in bindings.iter().enumerate() {
             let CudaKernelParameterBinding::Array(index) = *binding else { continue };
             let reference = definition
@@ -865,13 +868,14 @@ impl CudaInputSnapshots {
         if let Some((slot, bytes, elements)) = output
             && !inputs.is_empty()
         {
-            // Automatic subdivision uses identical shapes and fills the innermost axes first. A power-of-two
-            // element count implies every extent is a power of two, so there are no masked tails. Keep small
-            // maps on one launch because extra submissions cost more than the shorter copies save.
+            // Automatic subdivision uses identical shapes and fills the innermost axes first. A power-of-two element
+            // count implies every extent is a power of two, so there are no masked tails. Keep small maps on one launch
+            // because extra submissions cost more than the shorter copies save.
             let sections = !has_read_write_parameter
                 && bytes >= 8 * 1024 * 1024
                 && elements.is_power_of_two()
                 && matches!(inputs.as_slice(), [(_, length)] if *length == bytes);
+
             Ok(Some(Self { output: (slot, bytes), inputs, section_elements: sections.then_some(elements) }))
         } else {
             Ok(None)
@@ -880,8 +884,8 @@ impl CudaInputSnapshots {
 
     /// Returns the output slot only for the unmodified launch of an eligible map.
     pub(crate) fn section_output(&self, dimensions: CudaKernelLaunchDimensions) -> Option<usize> {
-        // An XLA envelope can carry a grid override. Check the blocks against the verified shape independently
-        // of the supplied launch dimensions.
+        // An XLA envelope can carry a grid override. Check the blocks against the verified shape independently of the
+        // supplied launch dimensions.
         let elements = self.section_elements?;
         let [blocks, 1, 1] = dimensions.grid() else { return None };
         (dimensions.block() == [1; 3]
@@ -891,8 +895,8 @@ impl CudaInputSnapshots {
         .then_some(self.output.0)
     }
 
-    /// Yields only inputs whose original contents another block could overwrite. Equal starts are safe only
-    /// when corresponding elements have the same width. Subtract addresses to avoid overflowing an end address.
+    /// Yields only inputs whose original contents another block could overwrite. Equal starts are safe only when
+    /// corresponding elements have the same width. Subtract addresses to avoid overflowing an end address.
     pub(crate) fn conflicts(&self, address: impl Fn(usize) -> usize) -> impl Iterator<Item = (usize, usize, usize)> {
         let (slot, bytes) = self.output;
         let output = address(slot);
@@ -976,9 +980,9 @@ fn image_digest(format: CudaArtifactFormat, image: &[u8], symbol: &str) -> [u8; 
     digest.finalize().into()
 }
 
-/// Checks the ELF64 header, both header tables, and every file-backed segment and section. Returns the SM number
-/// stored in the low byte of `e_flags` for CUDA ABI 7 or the second byte for ABI 8 while ignoring accelerator flag
-/// bits. The architecture encoding follows LLVM's
+/// Checks the ELF64 header, both header tables, and every file-backed segment and section. Returns the SM number stored
+/// in the low byte of `e_flags` for CUDA ABI 7 or the second byte for ABI 8 while ignoring accelerator flag bits. The
+/// architecture encoding follows LLVM's
 /// [CUDA ELF definitions](https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/ELF.h).
 fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     const ELF64_HEADER_SIZE: usize = 64;
@@ -1064,6 +1068,7 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
         if offset < ELF64_HEADER_SIZE as u64 || usize::from(entry_size) != expected {
             return Err(Error::invalid_argument(format!("invalid CUDA cubin ELF {name} offset or entry size")));
         }
+
         let length = count
             .checked_mul(expected as u64)
             .ok_or_else(|| Error::invalid_argument(format!("CUDA cubin ELF {name} exceeds the image")))?;
@@ -1210,6 +1215,7 @@ mod tests {
         ] {
             assert_eq!(format.to_string(), expected);
         }
+
         let format = CudaArtifactFormat::Cubin;
         assert_eq!(format!("{format:?}"), "Cubin");
         let formats = HashMap::from([(format, "cubin")]);
@@ -1284,6 +1290,7 @@ mod tests {
                     if message == format!("invalid CUDA compute capability `{value}`; expected `<major>.<minor>`"),
             ));
         }
+
         assert!(matches!(
             "0.0".parse::<CudaComputeCapability>(),
             Err(Error::InvalidArgument { message, .. })
@@ -1339,6 +1346,7 @@ mod tests {
         ] {
             assert_eq!(scalar.to_string(), expected);
         }
+
         let scalar = CudaScalarType::F8E4M3FN;
         assert_eq!(format!("{scalar:?}"), "F8E4M3FN");
         let scalars = HashMap::from([(scalar, 8)]);
@@ -1380,6 +1388,7 @@ mod tests {
         ] {
             assert_eq!(CudaScalarType::try_from(data_type), Ok(expected));
         }
+
         for unsupported in [
             DataType::Token,
             DataType::Zero,
@@ -1544,6 +1553,7 @@ mod tests {
             dimensions.with_grid([7, 8, 9]),
             Ok(CudaKernelLaunchDimensions { grid: [7, 8, 9], block: [4, 5, 6], dynamic_shared_memory_bytes: 128 }),
         );
+
         assert!(matches!(
             dimensions.with_grid([7, 0, 9]),
             Err(Error::InvalidArgument { message, .. }) if message == "CUDA grid dimensions must be non-zero",
@@ -1609,6 +1619,7 @@ mod tests {
             CudaKernelAbi::new("test", 1, Vec::new()),
             Ok(CudaKernelAbi { schema: "test".into(), version: 1, parameters: Box::new([]) }),
         );
+
         for schema in ["", " \t"] {
             assert!(matches!(
                 CudaKernelAbi::new(schema, 1, Vec::new()),
@@ -1755,6 +1766,7 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
         ));
+
         let mut big_endian = test_cubin(100, &[]);
         big_endian[5] = 2;
         assert!(matches!(
@@ -1762,6 +1774,7 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
         ));
+
         let mut x86_64 = test_cubin(100, &[]);
         x86_64[18..20].copy_from_slice(&62u16.to_le_bytes());
         assert!(matches!(
@@ -1769,6 +1782,7 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin ELF header has `e_machine` 62, expected 190 (NVIDIA CUDA)",
         ));
+
         for target in ["compute_100", "compute_"] {
             assert!(matches!(
                 test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), target),
@@ -1779,6 +1793,7 @@ mod tests {
                     ),
             ));
         }
+
         for mismatched in ["sm_90", "sm_90a", "sm_120f"] {
             assert!(matches!(
                 test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), mismatched),
@@ -1798,6 +1813,7 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA fatbin bytes are shorter than the 16-byte fatbin header",
         ));
+
         let mut bad_magic = test_fatbin(&[1; 8]);
         bad_magic[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         assert!(matches!(
@@ -1860,17 +1876,20 @@ mod tests {
             test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90").unwrap().cubin_architecture(),
             Some(90),
         );
+
         let mut abi_8 = test_cubin(90, &[]);
         abi_8[7] = 0x41;
         abi_8[8] = 8;
         abi_8[48..52].copy_from_slice(&(0x0000_6400u32 | 0x8).to_le_bytes());
         assert_eq!(test_image(CudaArtifactFormat::Cubin, abi_8, "sm_100a").unwrap().cubin_architecture(), Some(100));
+
         let mut accelerated_hopper = test_cubin(90, &[]);
         accelerated_hopper[48..52].copy_from_slice(&(0x5au32 | 0x800).to_le_bytes());
         assert_eq!(
             test_image(CudaArtifactFormat::Cubin, accelerated_hopper, "sm_90a").unwrap().cubin_architecture(),
             Some(90),
         );
+
         assert_eq!(test_ptx_artifact("compute_90").cubin_architecture(), None);
         assert_eq!(
             test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap().cubin_architecture(),
@@ -1901,6 +1920,7 @@ mod tests {
     #[test]
     fn test_cuda_kernel_artifact_validate_device_compatibility() {
         let cubin = test_artifact(Vec::new());
+
         assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(10, 0).unwrap()), Ok(()));
         assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(10, 3).unwrap()), Ok(()));
         assert!(matches!(
@@ -1928,6 +1948,7 @@ mod tests {
         let newer = CudaComputeCapability::new(10, 0).unwrap();
         let older = CudaComputeCapability::new(8, 9).unwrap();
         let ptx = test_ptx_artifact("compute_90");
+
         assert_eq!(ptx.validate_device_compatibility(0, matching), Ok(()));
         assert_eq!(ptx.validate_device_compatibility(0, newer), Ok(()));
         assert!(matches!(
@@ -1935,6 +1956,7 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA PTX targets `compute_90`, but CUDA device 2 has compute capability 8.9",
         ));
+
         assert_eq!(test_ptx_artifact("sm_90").validate_device_compatibility(0, newer), Ok(()));
 
         let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap();
@@ -1952,6 +1974,7 @@ mod tests {
         let matching = CudaComputeCapability::new(9, 0).unwrap();
         let newer_major = CudaComputeCapability::new(10, 0).unwrap();
         let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90a").unwrap();
+
         assert_eq!(cubin.validate_device_compatibility(0, matching), Ok(()));
         assert!(matches!(
             cubin.validate_device_compatibility(0, CudaComputeCapability::new(9, 2).unwrap()),
@@ -1979,6 +2002,7 @@ mod tests {
         let newer_minor = CudaComputeCapability::new(10, 3).unwrap();
         let newer_major = CudaComputeCapability::new(12, 0).unwrap();
         let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "sm_100f").unwrap();
+
         assert_eq!(cubin.validate_device_compatibility(0, matching), Ok(()));
         assert_eq!(cubin.validate_device_compatibility(0, newer_minor), Ok(()));
         assert!(matches!(
@@ -2007,12 +2031,14 @@ mod tests {
         // When the target is unrecognized, only cubins have an ELF header to fall back on.
         let older = CudaComputeCapability::new(8, 0).unwrap();
         let cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "hopper").unwrap();
+
         assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(9, 0).unwrap()), Ok(()));
         assert!(matches!(
             cubin.validate_device_compatibility(0, older),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_90`, but CUDA device 0 has compute capability 8.0",
         ));
+
         assert_eq!(test_ptx_artifact("hopper").validate_device_compatibility(0, older), Ok(()));
 
         // An unrecognized suffix defers the check to CUDA even for a cubin with a known SM number.
@@ -2026,6 +2052,7 @@ mod tests {
         let older_device = CudaComputeCapability::new(10, 3).unwrap();
         let legacy_device = CudaComputeCapability::new(10, 1).unwrap();
         let target_device = CudaComputeCapability::new(11, 0).unwrap();
+
         for target in ["sm_101", "compute_101", "sm_101a", "compute_101a", "sm_101f", "compute_101f", "sm_110f"] {
             let artifact = test_ptx_artifact(target);
             assert_eq!(artifact.target_architecture(), target);
@@ -2037,6 +2064,7 @@ mod tests {
                     if message == format!("CUDA PTX targets `{target}`, but CUDA device 0 has compute capability 10.3"),
             ));
         }
+
         assert!(matches!(
             test_ptx_artifact("sm_100f").validate_device_compatibility(0, legacy_device),
             Err(Error::InvalidArgument { message, .. })
@@ -2062,6 +2090,7 @@ mod tests {
             artifact.content_address(),
             test_artifact_with_bytes(test_cubin(100, &[4]), Vec::new()).content_address(),
         );
+
         let other_target = CudaKernelArtifact::new(
             artifact.format(),
             artifact.bytes(),
@@ -2080,9 +2109,11 @@ mod tests {
         let reconstructed = test_artifact(Vec::new());
         let different_abi = test_artifact(vec![CudaKernelParameterType::DevicePointer]);
         let different_dimensions = artifact.with_launch_dimensions(CudaKernelLaunchDimensions::from_1d(4, 32).unwrap());
+
         assert_eq!(artifact, reconstructed);
         assert_ne!(artifact, different_abi);
         assert_ne!(artifact, different_dimensions);
+
         let map = HashMap::from([(artifact, "cached")]);
         assert_eq!(map.get(&reconstructed), Some(&"cached"));
         assert_eq!(map.get(&different_abi), None);
@@ -2103,6 +2134,7 @@ mod tests {
             artifact.abi().clone(),
         )
         .unwrap();
+
         assert_eq!(variant, reconstructed);
         assert_eq!(HashMap::from([(variant, 7)]).get(&reconstructed), Some(&7));
     }
@@ -2129,6 +2161,7 @@ mod tests {
             CudaTargetArchitecture::parse("sm_90x"),
             Some(CudaTargetArchitecture { number: 90, restriction: CudaTargetRestriction::Other }),
         );
+
         for target in ["sm_", "compute_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
             assert_eq!(CudaTargetArchitecture::parse(target), None);
         }
@@ -2136,13 +2169,14 @@ mod tests {
 
     #[test]
     fn test_cuda_input_snapshots_conflicts() {
-        // Exact aliases and adjacent ranges are safe. One byte of overlap on either side requires a snapshot,
-        // as does an input with the same start but a different element width.
+        // Exact aliases and adjacent ranges are safe. One byte of overlap on either side requires a snapshot, as does
+        // an input with the same start but a different element width.
         let snapshots = CudaInputSnapshots {
             output: (0, 16),
             inputs: vec![(1, 16), (2, 16), (3, 16), (4, 16), (5, 16), (6, 8)],
             section_elements: None,
         };
+
         let addresses = [100, 100, 84, 116, 85, 115, 100];
         assert_eq!(
             snapshots.conflicts(|slot| addresses[slot]).collect::<Vec<_>>(),
@@ -2175,6 +2209,7 @@ mod tests {
                     if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
             ));
         }
+
         assert!(matches!(
             cubin_elf_architecture(&[0; 63]),
             Err(Error::InvalidArgument { message, .. })
@@ -2247,6 +2282,7 @@ mod tests {
         ));
         image[8] = 8;
         image[48..52].copy_from_slice(&(121u32 << 8).to_le_bytes());
+
         for os_abi in [41, 0x41] {
             image[7] = os_abi;
             assert_eq!(cubin_elf_architecture(&image), Ok(121));
@@ -2270,6 +2306,7 @@ mod tests {
         image[124..128].copy_from_slice(&1u32.to_le_bytes());
         image[144..152].copy_from_slice(&184u64.to_le_bytes());
         image[152..160].copy_from_slice(&1u64.to_le_bytes());
+
         assert_eq!(cubin_elf_architecture(&image), Ok(90));
         assert!(matches!(
             cubin_elf_architecture(&image[..119]),
@@ -2325,6 +2362,7 @@ mod tests {
         let mut image = test_cubin(90, &[0; 64]);
         image[40..48].copy_from_slice(&64u64.to_le_bytes());
         image[58..60].copy_from_slice(&64u16.to_le_bytes());
+
         // Section zero's `sh_size` carries the extended section count.
         image[96..104].copy_from_slice(&1u64.to_le_bytes());
         assert_eq!(cubin_elf_architecture(&image), Ok(90));
@@ -2363,6 +2401,7 @@ mod tests {
         extended_programs[58..60].copy_from_slice(&64u16.to_le_bytes());
         extended_programs[60..62].copy_from_slice(&1u16.to_le_bytes());
         extended_programs[108..112].copy_from_slice(&1u32.to_le_bytes());
+
         assert_eq!(cubin_elf_architecture(&extended_programs), Ok(90));
         extended_programs[108..112].copy_from_slice(&2u32.to_le_bytes());
         assert!(matches!(

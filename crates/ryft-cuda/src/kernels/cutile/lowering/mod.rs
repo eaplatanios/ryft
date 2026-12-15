@@ -2,39 +2,38 @@
 //!
 //! Global windows use bounds-checked element loads, stores, and atomic updates, including completely empty edge
 //! windows. Tile values use power-of-two physical shapes. Reductions and prefix scans mask logical padding with the
-//! operator identity before combining elements. The F32 argmax returns an I32 index. It selects the lowest index
-//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
+//! operator identity before combining elements. The F32 argmax returns an I32 index. It selects the lowest index among
+//! valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
 //!
 //! The validity mask of a window excludes its logical tile padding, its elements beyond the enclosing window, and, for
 //! a window with [`BoundaryPolicy::Masked`], its elements beyond the end of the array. Reads, writes, and additive
 //! updates, including [`TileLoadOperation`](ryft_kernels::TileLoadOperation),
 //! [`TileStoreOperation`](ryft_kernels::TileStoreOperation), and
 //! [`ReferenceAtomicAddUpdateOperation`](ryft_core::ReferenceAtomicAddUpdateOperation), access memory under that mask,
-//! and a [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity mask of a whole or
-//! transformed reference view as a Boolean tile whose padding is false. The masked accesses (i.e.,
+//! and a [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) returns the validity mask of a whole or transformed
+//! reference view as a Boolean tile whose padding is false. The masked accesses (i.e.,
 //! [`MaskedLoadOperation`](ryft_kernels::MaskedLoadOperation),
 //! [`MaskedStoreOperation`](ryft_kernels::MaskedStoreOperation),
 //! [`MaskedSwapOperation`](ryft_kernels::MaskedSwapOperation), and
 //! [`MaskedAtomicAddUpdateOperation`](ryft_kernels::MaskedAtomicAddUpdateOperation)) access memory under the
 //! intersection of that mask with their explicit mask, so they never touch padding, and a load or swap takes the
 //! corresponding element of its `other` input for every element outside that intersection. A swap reads before writing
-//! when its old value is live. The verifier classifies a swap whose old value is dead as a store, including a swap
-//! that initializes its output.
+//! when its old value is live. The verifier classifies a swap whose old value is dead as a store, including a swap that
+//! initializes its output.
 //!
-//! Dynamic reference indices are relative to the current view. Signed indices below zero first add that axis's
-//! extent once. The resulting index is then clamped to the view. Checked tile coordinates follow a separate rule.
-//! The host rejects an in-bounds tile load or store whose window leaves its view and any tile load or store whose
-//! window limit exceeds the canonical dimension width, and the generated kernel cannot report such a failure at run
-//! time. Admission therefore requires the start bounds of every tile load and store to rule it out, so an admitted
-//! in-bounds access touches only valid elements and lowers like a masked one. Scalar dimension decoding requires
-//! the input type, a constant or the bounds of a counted loop to prove the result lies in its declared range. A native
-//! assertion can leave its failing block running, so unproved conversions and standalone assertions require a
-//! qualified failure path.
+//! Dynamic reference indices are relative to the current view. Signed indices below zero first add that axis's extent
+//! once. The resulting index is then clamped to the view. Checked tile coordinates follow a separate rule. The host
+//! rejects an in-bounds tile load or store whose window leaves its view and any tile load or store whose window limit
+//! exceeds the canonical dimension width, and the generated kernel cannot report such a failure at run time. Admission
+//! therefore requires the start bounds of every tile load and store to rule it out, so an admitted in-bounds access
+//! touches only valid elements and lowers like a masked one. Scalar dimension decoding requires the input type, a
+//! constant or the bounds of a counted loop to prove the result lies in its declared range. A native assertion can
+//! leave its failing block running, so unproved conversions and standalone assertions require a qualified failure path.
 //!
 //! Whole private scratch slots proven by [`VerifiedKernel::private_scratch`] hold immutable tiles. A copy reads its
-//! source under the usual mask at issue and publishes the tile at the matching wait. Projecting a singleton batch
-//! axis retains the source's offsets and strides. Promotion requests no explicit device allocation and makes no
-//! guarantee of hardware overlap.
+//! source under the usual mask at issue and publishes the tile at the matching wait. Projecting a singleton batch axis
+//! retains the source's offsets and strides. Promotion requests no explicit device allocation and makes no guarantee of
+//! hardware overlap.
 //!
 //! A dot lowers to one rank-2 or batched rank-3 matrix multiply-accumulate after permuting its batching, result, and
 //! contracting axes into canonical order and flattening power-of-two axis groups. Narrow floating-point contractions
@@ -52,15 +51,15 @@
 //! parameter then repeats the divisibility of its extents after their bounds and builds its tensor view. The strides
 //! are static in the view types.
 //!
-//! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The
-//! decoding takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with
-//! a floor division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration
-//! becomes a loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a
-//! negative block index keeps that block from executing the body.
+//! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The decoding
+//! takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with a floor
+//! division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration becomes a
+//! loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a negative block
+//! index keeps that block from executing the body.
 //!
-//! When there are no logical grid axes, the lowering can distribute large whole-array maps
-//! across multiple physical blocks. Each block applies the same instructions to disjoint windows. The parameter
-//! shapes, strides and reference identities stay unchanged.
+//! When there are no logical grid axes, the lowering can distribute large whole-array maps across multiple physical
+//! blocks. Each block applies the same instructions to disjoint windows. The parameter shapes, strides and reference
+//! identities stay unchanged.
 //!
 //! An access to a window computes one pointer per element from the global element indices and the strides, and loads,
 //! stores, or atomically accumulates under the intersection of the validity mask with the elements whose indices lie
@@ -69,11 +68,11 @@
 //!
 //! # Loops and Conditions
 //!
-//! A bounded `while` is a loop over its iteration bound that carries a Boolean activity flag after its ordinary
-//! values. An iteration evaluates the predicate only while the flag holds, and it runs the body and updates the
-//! carried values only when the predicate holds, so every iteration after the first false predicate changes nothing. A
-//! `condition` is one Tile IR condition whose results are the array and dimension results of the selected branch while
-//! unchanged reference views pass through statically.
+//! A bounded `while` is a loop over its iteration bound that carries a Boolean activity flag after its ordinary values.
+//! An iteration evaluates the predicate only while the flag holds, and it runs the body and updates the carried values
+//! only when the predicate holds, so every iteration after the first false predicate changes nothing. A `condition` is
+//! one Tile IR condition whose results are the array and dimension results of the selected branch while unchanged
+//! reference views pass through statically.
 //!
 //! # Correspondence with the cuTile Python Frontend
 //!
@@ -82,8 +81,8 @@
 //! machine code that `tileiras` generates. Three consequences are visible in this module.
 //!
 //!   - The frontend compiled some expressions again at every use. The lowering repeats the operations of every
-//!     expression other than a materialized tile because `tileiras` generates different code for a kernel that
-//!     shares what the frontend repeated.
+//!     expression other than a materialized tile because `tileiras` generates different code for a kernel that shares
+//!     what the frontend repeated.
 //!   - A floating-point literal is the bitcast of an integer constant, which preserves every NaN payload.
 //!   - Operations appear in the order in which Python evaluates the corresponding expression, which is operands first
 //!     and from left to right.
@@ -188,22 +187,27 @@ pub(super) fn lower(
             "runtime checks in grid or block mappings require native failure propagation",
         ));
     }
+
     let mut remaining = options.maximum_instructions();
     charge(&mut remaining, call.parameters().len())?;
     charge(&mut remaining, call.grid().rank())?;
+
     let mut parameters = Vec::new();
     let mut data_types = Vec::new();
     let mut inputs = Vec::new();
+
     for parameter in call.parameters() {
         let r#type = parameter.r#type();
         charge(&mut remaining, r#type.rank())?;
         data_types.push(r#type.data_type());
         let parameter = Parameter::from_type(&r#type)?;
+
         // Every data type that a parameter admits has an element type.
         inputs.push(pointer(element_type(r#type.data_type()).unwrap()));
         inputs.extend(repeat_n(tile(&[], ScalarType::I32), 2 * parameter.shape.len()));
         parameters.push(parameter);
     }
+
     let mut grid = launch_grid(kernel)?;
     // A verified kernel has a grid with static extents.
     let extents = call.grid().static_extents().unwrap();
@@ -213,6 +217,7 @@ pub(super) fn lower(
     let mut bases = Vec::new();
     let mut divisible = Vec::new();
     let mut argument = 0;
+
     for parameter in &parameters {
         bases.push(argument);
         for (axis, extent) in parameter.shape.iter().enumerate() {
@@ -222,6 +227,7 @@ pub(super) fn lower(
         }
         argument += 1 + 2 * parameter.shape.len();
     }
+
     let mut divisible = divisible.into_iter();
     let mut globals = Vec::new();
     for ((parameter, base), data_type) in parameters.iter().zip(bases).zip(data_types) {
@@ -231,12 +237,14 @@ pub(super) fn lower(
             let divisor = 1u64 << extent.trailing_zeros();
             assumed.push(if divisor > 1 { function.assume_divisible_by(bounded, divisor)? } else { bounded });
         }
+
         let strides = parameter.strides.iter().map(|&stride| stride as i64).collect::<Vec<_>>();
         let view = function.tensor_view(arguments[base], &assumed, &strides)?;
         globals.push(Global { pointer: arguments[base], extents: assumed, strides, view, data_type });
     }
 
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
+
     // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
     let guard = if extents.contains(&0) {
         let [index, _, _] = lowering.function.block_index();
@@ -248,6 +256,7 @@ pub(super) fn lower(
     } else {
         None
     };
+
     let mut coordinates = vec![None; extents.len()];
     let mut block = None;
     for axis in (0..extents.len()).rev() {
@@ -264,6 +273,7 @@ pub(super) fn lower(
             block = Some(lowering.function.floor_divide(index, extent)?);
         }
     }
+
     let mut loops = Vec::new();
     for axis in 0..extents.len() {
         if call.grid().axes()[axis].execution() == GridExecution::Sequential {
@@ -274,10 +284,12 @@ pub(super) fn lower(
                     "sequential grid extent exceeds signed 32-bit indexing",
                 ));
             }
+
             if guard.is_some() || extent <= 1 {
                 coordinates[axis] = Some(Expression::dimension(0));
                 continue;
             }
+
             let bounds = lowering.range(extent)?;
             let counter = lowering.function.begin(&[tile(&[], ScalarType::I32)])[0];
             lowering.enter(KERNEL_CALL_OPERATION_NAME)?;
@@ -286,11 +298,13 @@ pub(super) fn lower(
             loops.push(bounds);
         }
     }
+
     let coordinates = coordinates.into_iter().map(Option::unwrap).collect::<Vec<_>>();
     let mut inputs = Vec::new();
     for (parameter, declaration) in call.parameters().iter().enumerate() {
         let starts = lowering.mapping(declaration.mapping(), &coordinates)?;
         let shape = declaration.mapping().block_shape().to_vec();
+
         // A masked window may cross the end of its array, so its limits also clip to the array extents. Its mask is
         // then its exact validity, which masked accesses and window masks require, instead of relying on the bounds
         // checks of the element accesses.
@@ -305,6 +319,7 @@ pub(super) fn lower(
                 limit
             });
         }
+
         let axes = (0..shape.len()).collect();
         let fixed = vec![None; shape.len()];
         inputs.push(Value::Reference { parameter, starts, shape, limits, axes, fixed, validity: vec![] });
@@ -315,6 +330,7 @@ pub(super) fn lower(
     if extents.is_empty() {
         grid[0] = lowering.split_elementwise(entry, &parameters, &mut inputs)?;
     }
+
     inputs.extend(coordinates.into_iter().map(Value::Expression));
     lowering.region(ScalarFacts::new(entry), &inputs, kernel, None)?;
     for [start, end, step] in loops.into_iter().rev() {
@@ -323,6 +339,7 @@ pub(super) fn lower(
         lowering.depth -= 1;
         lowering.function.repeat(start, end, step, &[], body)?;
     }
+
     if let Some(negative) = guard {
         lowering.function.yield_with(&[]);
         let then = lowering.function.end();
@@ -334,11 +351,13 @@ pub(super) fn lower(
         lowering.depth -= 1;
         lowering.function.branch(negative, then, otherwise, &[])?;
     }
+
     debug_assert_eq!(lowering.depth, 1);
     let module =
         lowering
             .function
             .finish_with_hints("ryft_cutile_kernel", options.worker_warps(), options.occupancy())?;
+
     validate_module(&module, &target.architecture())?;
     let bytecode = bytecode(&module)?;
     Ok(TileIr {
@@ -350,8 +369,8 @@ pub(super) fn lower(
     })
 }
 
-/// A value that an instruction can use more than once. An expression other than [`Expression::Tile`] is appended
-/// again at every use, as the [module documentation](self) explains.
+/// A value that an instruction can use more than once. An expression other than [`Expression::Tile`] is appended again
+/// at every use, as the [module documentation](self) explains.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Expression {
     /// Result of an operation that was appended once.
@@ -528,8 +547,8 @@ impl<'r> ScalarFacts<'r> {
         i64::try_from(self.integer(value)?).ok()
     }
 
-    /// Recognizes a constant initial value, a strict upper bound and a unit increment of the same first carry.
-    /// The checked sum includes the final increment even though the body never uses the resulting index.
+    /// Recognizes a constant initial value, a strict upper bound and a unit increment of the same first carry. The
+    /// checked sum includes the final increment even though the body never uses the resulting index.
     fn induction(&self, inputs: &[AtomId], condition: &Self, body: &Self, bound: usize) -> Option<Range<i64>> {
         let start = self.constant(*inputs.first()?)?;
         let (ArrayOperation::Compare(compare), [index, end]) =
@@ -541,6 +560,7 @@ impl<'r> ScalarFacts<'r> {
             return None;
         }
         let end = condition.constant(*end)?;
+
         let (ArrayOperation::Add(_), [index, step]) = body.array(*body.region.output_ids().first()?)? else {
             return None;
         };
@@ -551,8 +571,8 @@ impl<'r> ScalarFacts<'r> {
     }
 
     /// Checks a constant or both reachable extremes of the induction value, including the monotone clamp
-    /// `select(i < limit, i, limit)` inserted by tile indexing. Mixed-type comparisons require a separate proof
-    /// of the effects of promotion.
+    /// `select(i < limit, i, limit)` inserted by tile indexing. Mixed-type comparisons require a separate proof of the
+    /// effects of promotion.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
         let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
             let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
@@ -569,9 +589,11 @@ impl<'r> ScalarFacts<'r> {
         } else {
             (input, i128::MAX)
         };
+
         if let Some(value) = self.integer(index) {
             return usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
         }
+
         let Some(induction) = induction else { return false };
         if self.region.input_ids().first() != Some(&index) {
             return false;
@@ -667,8 +689,8 @@ impl Lowering {
     }
 
     /// Appends the remainder of the signed division of `value` by `divisor` that has the sign of `divisor`. This is a
-    /// truncating remainder followed by a correction where the remainder is not zero and its sign differs from the
-    /// sign of the divisor. A constant divisor is a canonical extent, which is not negative.
+    /// truncating remainder followed by a correction where the remainder is not zero and its sign differs from the sign
+    /// of the divisor. A constant divisor is a canonical extent, which is not negative.
     fn modulo(&mut self, value: TileValue, divisor: &Expression) -> Result<TileValue, Error> {
         let constant = matches!(divisor, Expression::Scalar(..));
         let divisor = self.emit(divisor)?;
@@ -680,6 +702,7 @@ impl Lowering {
         } else {
             self.function.compare(ComparisonDirection::LessThan, divisor, zero, Signedness::Signed)?
         };
+
         let opposite = self.function.xor(negative, negative_divisor)?;
         let inexact = self.function.compare(ComparisonDirection::NotEqual, remainder, zero, Signedness::Signed)?;
         let correct = self.function.and(opposite, inexact)?;
@@ -699,12 +722,14 @@ impl Lowering {
                 values[index] = Some(Expression::dimension(value.extent()));
             }
         }
+
         for instruction in program.instructions() {
             self.charge(1)?;
             let ArrayIrOperation::Dimension(operation) = instruction.operation() else { unreachable!() };
             let inputs = instruction.inputs().iter().map(|id| values[id.index()].as_ref().unwrap()).collect::<Vec<_>>();
             values[instruction.outputs()[0].index()] = Some(Expression::Tile(self.arithmetic(operation, &inputs)?));
         }
+
         Ok(program.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
     }
 
@@ -723,6 +748,7 @@ impl Lowering {
         if let DimensionOperation::Pow(_) = operation {
             return Err(unsupported(operation.name(), "dimension operation is outside the arithmetic subset"));
         }
+
         let (left, right) = (self.emit(inputs[0])?, self.emit(inputs[1])?);
         match operation {
             DimensionOperation::Constant(_) => unreachable!(),
@@ -737,6 +763,7 @@ impl Lowering {
             }
             DimensionOperation::Mul(_) => self.function.multiply(left, right),
             DimensionOperation::Div(_) => self.function.floor_divide(left, right),
+
             // Canonical dimensions are non-negative and total division proves a positive divisor, so signed remainder
             // already coincides with Euclidean modulo.
             DimensionOperation::Rem(_) => self.function.remainder(left, right),
@@ -744,8 +771,8 @@ impl Lowering {
         }
     }
 
-    /// Splits a whole-array map with no logical grid axes into independent blocks and returns the block count.
-    /// Returns one and leaves the windows unchanged when the body needs the ordinary lowering.
+    /// Splits a whole-array map with no logical grid axes into independent blocks and returns the block count. Returns
+    /// one and leaves the windows unchanged when the body needs the ordinary lowering.
     fn split_elementwise(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
@@ -759,8 +786,8 @@ impl Lowering {
             return Ok(1);
         }
 
-        // Identical coordinates preserve exact in-place updates. The launcher snapshots shifted inputs using
-        // the full array bounds, so these windows must cover the same indices in every parameter.
+        // Identical coordinates preserve exact in-place updates. The launcher snapshots shifted inputs using the full
+        // array bounds, so these windows must cover the same indices in every parameter.
         for (input, parameter) in inputs.iter().zip(parameters) {
             let Value::Reference { shape: window, starts, .. } = input else { unreachable!() };
             if window != shape
@@ -777,8 +804,8 @@ impl Lowering {
             return Ok(1);
         }
 
-        // A snapshot at kernel entry preserves reads only before the first write. Multiple stores could also
-        // overlap each other, so require a single final store even if the declared parameters are distinct.
+        // A snapshot at kernel entry preserves reads only before the first write. Multiple stores could also overlap
+        // each other, so require a single final store even if the declared parameters are distinct.
         let Some((last, instructions)) = region.instructions().split_last() else { return Ok(1) };
         if !matches!(last.operation(), KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write))
             if write.transforms().is_empty())
@@ -786,8 +813,8 @@ impl Lowering {
             return Ok(1);
         }
 
-        // A scan mixes elements and an iota depends on the original coordinates even though both preserve shape.
-        // Only accept operations that act on corresponding elements and derive their tile shape from their inputs.
+        // A scan mixes elements and an iota depends on the original coordinates even though both preserve shape. Only
+        // accept operations that act on corresponding elements and derive their tile shape from their inputs.
         for instruction in instructions {
             let KernelOperation::Portable(operation) = instruction.operation() else { return Ok(1) };
             match operation {
@@ -807,11 +834,12 @@ impl Lowering {
             }
         }
 
-        // Spend the block budget on the contiguous axes first. Decode each block index just once for
-        // all parameters. Keep the original limits so the usual window mask clips the final block on each axis.
+        // Spend the block budget on the contiguous axes first. Decode each block index just once for all parameters.
+        // Keep the original limits so the usual window mask clips the final block on each axis.
         let mut remaining = CUTILE_BLOCK_ELEMENTS;
         let mut blocks = 1;
         let mut index = self.block_index(None)?;
+
         for (axis, &extent) in parameters[0].shape.iter().enumerate().rev() {
             let extent = extent as usize;
             let width = extent.next_power_of_two().min(remaining);
@@ -852,6 +880,7 @@ impl Lowering {
         for (id, value) in region.input_ids().iter().zip(inputs) {
             values[id.index()] = Some(value.clone());
         }
+
         for (index, atom) in region.atoms().iter().enumerate() {
             if let Atom::Constant(value) = atom {
                 values[index] = Some(Value::Expression(match value {
@@ -863,6 +892,7 @@ impl Lowering {
                 }));
             }
         }
+
         let mut lower = |id: InstructionId, instruction: &Instruction<KernelOperation>| {
             self.charge(1)?;
             let mut inputs =
@@ -873,6 +903,7 @@ impl Lowering {
                 .iter()
                 .map(|id| region.atoms()[id.index()].r#type().into_owned())
                 .collect::<Vec<_>>();
+
             let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
             if descriptors.iter().any(Option::is_some) {
                 let count = operation.base_input_count();
@@ -890,6 +921,7 @@ impl Lowering {
                 }
                 inputs.truncate(count);
             }
+
             let tile_window = |shape: &[usize], validation: Result<(), TileLoadWindowError>| {
                 validation.map_err(|error| match error {
                     TileLoadWindowError::Type(error) => Error::Type(error),
@@ -898,6 +930,7 @@ impl Lowering {
                 let [base, offsets @ .., value] = inputs.as_slice() else { unreachable!() };
                 Ok::<_, Error>((base.offset_window(shape, offsets)?, value.expression()?))
             };
+
             let results = match operation {
                 // `ArrayOperation::Assert` has zero outputs, so it is matched before array operations with one output.
                 KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
@@ -911,6 +944,7 @@ impl Lowering {
                             _ => Err(unsupported(operation.name(), "array operation received a non-array value")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
+
                     let [output] = instruction.outputs() else {
                         return Err(unsupported(
                             operation.name(),
@@ -933,6 +967,7 @@ impl Lowering {
                     let extent = input.shape().dimensions()[operation.axis()]
                         .value()
                         .ok_or_else(|| unsupported(operation.name(), "dynamic dimension size is unsupported"))?;
+
                     validate_shape(operation.name(), input)?;
                     vec![Value::Expression(Expression::dimension(extent))]
                 }
@@ -944,6 +979,7 @@ impl Lowering {
                             "input cannot represent any extent in the declared range",
                         ));
                     };
+
                     if !operation.is_infallible_for(input.data_type())
                         && !facts.proves_extent(instruction.inputs()[0], induction.as_ref(), &range)
                     {
@@ -959,6 +995,7 @@ impl Lowering {
                         DataType::I64,
                     )?)]
                 }
+
                 // A dimension already is a signed `i64` scalar.
                 KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
                     vec![Value::computed(self.emit(inputs[0].expression()?)?)]
@@ -998,6 +1035,7 @@ impl Lowering {
                     if is_fp8(data_type) {
                         return Err(unsupported(operation.name(), "FP8 additive updates require explicit widening"));
                     }
+
                     let update = inputs[1].expression()?;
                     let update_type = update_type.data_type();
                     if matches!(&inputs[0], Value::Reference { fixed, .. } if fixed.is_empty()) {
@@ -1007,6 +1045,7 @@ impl Lowering {
                         self.write(operation.name(), &inputs[0], &Expression::Tile(sum))?;
                     } else {
                         let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
+
                         let padding = self.function.scalar(element(operation.name(), data_type)?, 0)?;
                         let current = self.function.load_pointers(pointers, mask, padding)?;
                         let update = self.converted(operation.name(), update, update_type, data_type)?;
@@ -1117,9 +1156,11 @@ impl Lowering {
                         vec![]
                     } else {
                         let indices = self.emit_all(&indices)?;
+
                         let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, logical_mask)?;
                         let padding =
                             self.function.scalar(element(operation.name(), self.globals[parameter].data_type)?, 0)?;
+
                         let loaded = self.function.load_pointers(pointers, bounded_mask, padding)?;
                         let other = self.emit(inputs[3].expression()?)?;
                         let previous = self.function.select(logical_mask, loaded, other)?;
@@ -1163,15 +1204,18 @@ impl Lowering {
                     return Err(unsupported(operation.name(), "operation is outside the portable cuTile subset"));
                 }
             };
+
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
             Ok(())
         };
+
         for (index, instruction) in region.instructions().iter().enumerate() {
             let id = InstructionId::new(region.id(), index);
             lower(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
+
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
     }
 
@@ -1188,6 +1232,7 @@ impl Lowering {
         let [then, otherwise] = instruction.regions() else {
             return Err(unsupported(operation, "conditions must have exactly two branches"));
         };
+
         let condition = self.emit(inputs[0].expression()?)?;
         let mut branch = |id| {
             self.function.begin(&[]);
@@ -1200,11 +1245,13 @@ impl Lowering {
                     yielded.push(self.emit(expression)?);
                 }
             }
+
             self.function.yield_with(&yielded);
             let block = self.function.end();
             self.depth -= 1;
             Ok::<_, Error>((block, outputs, yielded))
         };
+
         let (then, mut outputs, yielded) = branch(*then)?;
         let (otherwise, alternate, _) = branch(*otherwise)?;
         for (left, right) in outputs.iter().zip(&alternate) {
@@ -1214,6 +1261,7 @@ impl Lowering {
                 _ => return Err(unsupported(operation, "branch reference outputs must denote the same window")),
             }
         }
+
         let types = yielded.iter().map(|&value| self.function.r#type(value).clone()).collect::<Vec<_>>();
         let mut results = self.function.branch(condition, then, otherwise, &types)?.into_iter();
         for output in &mut outputs {
@@ -1221,11 +1269,12 @@ impl Lowering {
                 *output = Value::computed(results.next().unwrap());
             }
         }
+
         Ok(outputs)
     }
 
-    /// Emits a bounded loop over its ordinary carries and an activity flag. Reference windows stay fixed, and the
-    /// first false predicate disables all later predicate and body evaluations.
+    /// Emits a bounded loop over its ordinary carries and an activity flag. Reference windows stay fixed, and the first
+    /// false predicate disables all later predicate and body evaluations.
     fn while_loop(
         &mut self,
         facts: &ScalarFacts<'_>,
@@ -1242,6 +1291,7 @@ impl Lowering {
         if condition.region.output_types()[0].is_batched_while_predicate() {
             return Err(unsupported(operation, "batched predicates require per item masking"));
         }
+
         let body = ScalarFacts::new(facts.region.with_id(instruction.regions()[1])?);
         let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
         let mut initial = Vec::new();
@@ -1254,6 +1304,7 @@ impl Lowering {
                 }
             }
         }
+
         let count = initial.len();
         initial.push(self.function.scalar(ScalarType::I1, 1)?);
         let [start, end, step] = self.range(bound)?;
@@ -1261,6 +1312,7 @@ impl Lowering {
         types.extend(initial.iter().map(|value| self.function.r#type(*value).clone()));
         let arguments = self.function.begin(&types);
         self.enter(operation)?;
+
         let (current, active) = (&arguments[1..=count], arguments[count + 1]);
         let mut next = current.iter();
         for carry in &mut carries {
@@ -1268,11 +1320,13 @@ impl Lowering {
                 *carry = Value::computed(*next.next().unwrap());
             }
         }
+
         // An active iteration evaluates the predicate, which becomes the activity flag.
         self.function.begin(&[]);
         self.enter(operation)?;
         let predicate = self.region(condition, &carries, kernel, None)?;
         let predicate = self.emit(predicate[0].expression()?)?;
+
         self.function.begin(&[]);
         self.enter(operation)?;
         let next = self.region(body, &carries, kernel, induction)?;
@@ -1286,29 +1340,35 @@ impl Lowering {
                 }
             }
         }
+
         let updated = self.emit_all(updated)?;
         self.function.yield_with(&updated);
         let body = self.function.end();
         self.depth -= 1;
+
         self.function.begin(&[]);
         self.enter(operation)?;
         self.function.yield_with(current);
         let skipped = self.function.end();
         self.depth -= 1;
+
         let mut updated = self.function.branch(predicate, body, skipped, &types[1..=count])?;
         updated.push(predicate);
         self.function.yield_with(&updated);
         let evaluated = self.function.end();
         self.depth -= 1;
+
         self.function.begin(&[]);
         self.enter(operation)?;
         self.function.yield_with(&arguments[1..]);
         let inactive = self.function.end();
         self.depth -= 1;
+
         let updated = self.function.branch(active, evaluated, inactive, &types[1..])?;
         self.function.continue_with(&updated);
         let iteration = self.function.end();
         self.depth -= 1;
+
         let results = self.function.repeat(start, end, step, &initial, iteration)?;
         let mut results = results.into_iter();
         for carry in &mut carries {
@@ -1316,6 +1376,7 @@ impl Lowering {
                 *carry = Value::computed(results.next().unwrap());
             }
         }
+
         Ok(carries)
     }
 
@@ -1343,6 +1404,7 @@ impl Lowering {
         if bytes.chunks_exact(size).any(|chunk| chunk != &bytes[..size]) {
             return Err(unsupported(operation, "non-uniform array literals are not yet supported"));
         }
+
         let mut bits = [0u8; 8];
         if !bytes.is_empty() {
             bits[..size].copy_from_slice(&bytes[..size]);
@@ -1351,8 +1413,8 @@ impl Lowering {
         self.function.broadcast(scalar, &physical_shape(&shape))
     }
 
-    /// Appends one scalar of `data_type` with its exact little-endian `bits`. A floating-point scalar is the bitcast
-    /// of an integer constant of the same width.
+    /// Appends one scalar of `data_type` with its exact little-endian `bits`. A floating-point scalar is the bitcast of
+    /// an integer constant of the same width.
     fn literal(&mut self, operation: &'static str, data_type: DataType, bits: u64) -> Result<TileValue, Error> {
         let (integer, float) = match element(operation, data_type)? {
             float @ (ScalarType::F16 | ScalarType::BF16) => (ScalarType::I16, float),
@@ -1403,6 +1465,7 @@ impl Lowering {
                 _ => Err(unsupported(operation, "FP8 conversions require `f16`, `bf16`, or `f32` counterparts")),
             };
         }
+
         match (source.is_floating_point(), target.is_floating_point()) {
             (true, true) => self.function.float_to_float(value, to),
             (true, false) if target == DataType::Boolean => {
@@ -1423,10 +1486,10 @@ impl Lowering {
         }
     }
 
-    /// Appends a non-saturating conversion from `f16`, `bf16`, or `f32` (i.e., `from`) to `f8e4m3fn` or `f8e5m2`
-    /// (i.e., `target` and `to`) matching `ryft-core` rounding, signed NaN preservation, and overflow policies, where
-    /// `f8e5m2` overflows to `+-inf` at `|x| >= 61440.0` and `f8e4m3fn` overflows to signed NaN at `|x| > 464.0`,
-    /// overriding PTX's saturating `ftof` behavior.
+    /// Appends a non-saturating conversion from `f16`, `bf16`, or `f32` (i.e., `from`) to `f8e4m3fn` or `f8e5m2` (i.e.,
+    /// `target` and `to`) matching `ryft-core` rounding, signed NaN preservation, and overflow policies, where `f8e5m2`
+    /// overflows to `+-inf` at `|x| >= 61440.0` and `f8e4m3fn` overflows to signed NaN at `|x| > 464.0`, overriding
+    /// PTX's saturating `ftof` behavior.
     fn narrow_to_fp8(
         &mut self,
         value: TileValue,
@@ -1441,6 +1504,7 @@ impl Lowering {
             ScalarType::F32 => (ScalarType::I32, 1u64 << 31, limit.to_bits() as u64),
             _ => unreachable!(),
         };
+
         let narrowed = self.function.float_to_float(value, to)?;
         let narrowed_bits = self.function.bitcast(narrowed, ScalarType::I8)?;
         let raw = self.function.bitcast(value, integer_type)?;
@@ -1449,6 +1513,7 @@ impl Lowering {
         let zero = self.function.scalar(integer_type, 0)?;
         let is_negative = self.function.compare(ComparisonDirection::NotEqual, sign, zero, Signedness::Unsigned)?;
         let is_nan = self.function.compare(ComparisonDirection::NotEqual, value, value, Signedness::Signed)?;
+
         let result_bits = match target {
             DataType::F8E4M3FN => {
                 let abs_value = self.function.abs(value)?;
@@ -1476,6 +1541,7 @@ impl Lowering {
                     negative_limit,
                     Signedness::Signed,
                 )?;
+
                 let positive_infinity = self.function.scalar(ScalarType::I8, 0x7c)?;
                 let negative_infinity = self.function.scalar(ScalarType::I8, 0xfc)?;
                 let positive_nan = self.function.scalar(ScalarType::I8, 0x7e)?;
@@ -1490,9 +1556,9 @@ impl Lowering {
         self.function.bitcast(result_bits, to)
     }
 
-    /// Appends a saturating truncating conversion from an IEEE or `bf16` floating-point tile `value` of `source` to
-    /// the integer element type `target` (i.e., `to`), mapping NaN to zero and clamping out-of-range values to the
-    /// numeric bounds of `target`.
+    /// Appends a saturating truncating conversion from an IEEE or `bf16` floating-point tile `value` of `source` to the
+    /// integer element type `target` (i.e., `to`), mapping NaN to zero and clamping out-of-range values to the numeric
+    /// bounds of `target`.
     fn saturating_float_to_integer(
         &mut self,
         value: TileValue,
@@ -1513,6 +1579,7 @@ impl Lowering {
         let [lower_bits, upper_bits] = [lower_bound, upper_bound].map(|number| {
             if work_float == ScalarType::F64 { number.to_bits() } else { (number as f32).to_bits() as u64 }
         });
+
         let lower_float = self.function.scalar(work_float, lower_bits)?;
         let upper_float = self.function.scalar(work_float, upper_bits)?;
         let zero_float = self.function.scalar(work_float, 0)?;
@@ -1522,11 +1589,13 @@ impl Lowering {
         let too_high =
             self.function
                 .compare(ComparisonDirection::GreaterThanOrEqual, widened, upper_float, Signedness::Signed)?;
+
         let nan = self.function.compare(ComparisonDirection::NotEqual, widened, widened, Signedness::Signed)?;
         let out_of_bounds = self.function.or(too_low, too_high)?;
         let out_of_bounds = self.function.or(out_of_bounds, nan)?;
         let safe = self.function.select(out_of_bounds, zero_float, widened)?;
         let converted = self.function.float_to_integer(safe, to, signedness(target))?;
+
         if signed {
             let minimum = self.function.scalar(to, 1u64 << (bits - 1))?;
             let maximum = self.function.scalar(to, (1u64 << (bits - 1)) - 1)?;
@@ -1550,11 +1619,13 @@ impl Lowering {
         for r#type in types {
             validate_shape(operation.name(), r#type)?;
         }
+
         let data_type = output.data_type();
         let target = element(operation.name(), data_type)?;
         let physical = physical_shape(&shape);
-        // Core chooses the common element type of the operands of promoting operations, and each operand converts to
-        // it at every use.
+
+        // Core chooses the common element type of the operands of promoting operations, and each operand converts to it
+        // at every use.
         let sources = types.iter().map(ArrayType::data_type).collect::<Vec<_>>();
         let mut targets = sources.clone();
         if matches!(operation, ArrayOperation::Pow(_)) {
@@ -1578,6 +1649,7 @@ impl Lowering {
                 ArrayOperation::Select(_) => Some(1..3),
                 _ => None,
             };
+
             if let Some(range) = promoted_range {
                 let promoted = DataType::promoted(&sources[range.clone()]).map_err(TypeError::custom)?;
                 for index in range {
@@ -1589,12 +1661,13 @@ impl Lowering {
             }
         }
 
-        // The verifier checks arity. Convert operands in order only when an operation consumes them, after
-        // checking its attributes. Reductions and contractions apply their own conversions.
+        // The verifier checks arity. Convert operands in order only when an operation consumes them, after checking its
+        // attributes. Reductions and contractions apply their own conversions.
         let mut operands = inputs
             .iter()
             .enumerate()
             .map(|(index, input)| self.converted(operation.name(), input, sources[index], targets[index]));
+
         let result = match operation {
             ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_) => self.function.full(&physical, target, 0)?,
             ArrayOperation::One(_) | ArrayOperation::OneLike(_) => {
@@ -1797,6 +1870,7 @@ impl Lowering {
                 if !power_of_two && !unit_axes_only {
                     return Err(unsupported(operation.name(), "array operation or shape is outside the cuTile subset"));
                 }
+
                 let value = operands.next().unwrap()?;
                 self.function.reshape(value, &physical)?
             }
@@ -1831,12 +1905,13 @@ impl Lowering {
             }
             _ => return Err(unsupported(operation.name(), "array operation or shape is outside the cuTile subset")),
         };
+
         Ok(Expression::Tile(result))
     }
 
-    /// Appends the coordinates of a tile with the physical shape `physical` along `axis`, converted to elements of
-    /// type `data_type`. Coordinates in the physical padding exceed the logical extent, which is harmless because
-    /// padding never reaches global memory.
+    /// Appends the coordinates of a tile with the physical shape `physical` along `axis`, converted to elements of type
+    /// `data_type`. Coordinates in the physical padding exceed the logical extent, which is harmless because padding
+    /// never reaches global memory.
     fn iota(
         &mut self,
         operation: &'static str,
@@ -1921,6 +1996,7 @@ impl Lowering {
             let overflow_bits = self.function.and(opposite_signs, sign_changed)?;
             let overflow =
                 self.function.compare(ComparisonDirection::LessThan, overflow_bits, zero, Signedness::Signed)?;
+
             let negative_left = self.function.compare(ComparisonDirection::LessThan, left, zero, Signedness::Signed)?;
             let bits = data_type.bit_width();
             let minimum = self.function.scalar(target, 1u64 << (bits - 1))?;
@@ -1958,6 +2034,7 @@ impl Lowering {
         } else {
             zero_divisor
         };
+
         let safe_right = self.function.select(substitute_one, one, right)?;
         if remainder {
             let result = self.function.integer_remainder(left, safe_right, sign)?;
@@ -1978,12 +2055,14 @@ impl Lowering {
         let one = self.function.scalar(work, one_bits(work))?;
         let half = self.function.scalar(work, half_bits)?;
         let two = self.function.scalar(work, two_bits)?;
+
         let u = self.function.exp(x)?;
         let u_minus_one = self.function.subtract(u, one)?;
         let is_unit = self.function.compare(ComparisonDirection::Equal, u, one, Signedness::Signed)?;
         let above_half = self.function.compare(ComparisonDirection::GreaterThan, u, half, Signedness::Signed)?;
         let below_two = self.function.compare(ComparisonDirection::LessThan, u, two, Signedness::Signed)?;
         let needs_compensation = self.function.and(above_half, below_two)?;
+
         let log_u = self.function.log(u)?;
         let scaled = self.function.divide(x, log_u)?;
         let compensated = self.function.multiply(u_minus_one, scaled)?;
@@ -1998,11 +2077,13 @@ impl Lowering {
         let x = self.function.float_to_float(value, work)?;
         let one = self.function.scalar(work, one_bits(work))?;
         let positive_infinity = self.function.scalar(work, positive_infinity_bits(work))?;
+
         let u = self.function.add(one, x)?;
         let u_minus_one = self.function.subtract(u, one)?;
         let log_u = self.function.log(u)?;
         let ratio = self.function.divide(x, u_minus_one)?;
         let refined = self.function.multiply(log_u, ratio)?;
+
         let is_infinite_u =
             self.function.compare(ComparisonDirection::Equal, u, positive_infinity, Signedness::Signed)?;
         let is_one_u = self.function.compare(ComparisonDirection::Equal, u, one, Signedness::Signed)?;
@@ -2021,6 +2102,7 @@ impl Lowering {
         let exp_term = self.function.exp(negated_abs_x)?;
         let zero = self.function.scalar(work_type, 0)?;
         let one = self.function.scalar(work_type, one_bits(work_type))?;
+
         let non_negative =
             self.function.compare(ComparisonDirection::GreaterThanOrEqual, x, zero, Signedness::Signed)?;
         let numerator = self.function.select(non_negative, one, exp_term)?;
@@ -2043,10 +2125,12 @@ impl Lowering {
         if dot.output_sharding().is_some() {
             return Err(unsupported(operation, "output shardings are unsupported"));
         }
+
         let [left, right] = types else { unreachable!() };
         let sources = [left.data_type(), right.data_type()];
         let left_shape = validate_shape(operation, left)?;
         let right_shape = validate_shape(operation, right)?;
+
         let dimensions = dot.dimensions();
         let left_batching_axes = dimensions.lhs_batching_dimensions();
         let right_batching_axes = dimensions.rhs_batching_dimensions();
@@ -2060,6 +2144,7 @@ impl Lowering {
             (left_contracting_axes, &left_shape),
             (right_result_axes.as_slice(), &right_shape),
         ];
+
         if left_contracting_axes.is_empty()
             || groups
                 .iter()
@@ -2085,6 +2170,7 @@ impl Lowering {
                 Ok(masked)
             }
         };
+
         let left = operand(0, &left_mask)?;
         let right = operand(1, &right_mask)?;
 
@@ -2100,12 +2186,14 @@ impl Lowering {
                 vec![batch_extent, rows, columns],
             )
         };
+
         let left_permutation = [left_batching_axes, left_result_axes.as_slice(), left_contracting_axes].concat();
         let right_permutation = [right_batching_axes, right_contracting_axes, right_result_axes.as_slice()].concat();
         let left = self.function.permute(left, &left_permutation)?;
         let left = self.function.reshape(left, &left_mma_shape)?;
         let right = self.function.permute(right, &right_permutation)?;
         let right = self.function.reshape(right, &right_mma_shape)?;
+
         let accumulator = self.function.full(&accumulator_mma_shape, mma_accumulator_scalar, 0)?;
         let product = self.function.multiply_matrices(left, right, accumulator)?;
         let product = if mma_accumulator_scalar == ScalarType::F32 && post_accumulation_data_type == DataType::BF16 {
@@ -2122,8 +2210,8 @@ impl Lowering {
         self.function.reshape(product, physical)
     }
 
-    /// Appends the broadcast of `input` to a tile with the physical shape `physical`, where `output_axes` contains
-    /// the output axis of each input axis. Unordered `output_axes` permute the input axes into ascending output order
+    /// Appends the broadcast of `input` to a tile with the physical shape `physical`, where `output_axes` contains the
+    /// output axis of each input axis. Unordered `output_axes` permute the input axes into ascending output order
     /// before inserting unit extents and broadcasting.
     fn broadcast(
         &mut self,
@@ -2146,6 +2234,7 @@ impl Lowering {
         for &(output_axis, source_axis) in &ordered {
             expanded[output_axis] = input_shape[source_axis];
         }
+
         let value = self.emit(input)?;
         let value = self.function.permute(value, &permutation)?;
         let value = self.function.reshape(value, &expanded)?;
@@ -2226,6 +2315,7 @@ pub(super) fn dot_precision(
             _ => None,
         },
     };
+
     conversion.ok_or_else(|| Error::Unsupported {
         operation,
         reason: format!("precision `{precision}` has no qualified cuTile MMA conversion"),
@@ -2438,6 +2528,7 @@ mod tests {
             true => (KernelParameterAccess::ReadWrite, KernelParameterAccess::ReadWrite),
             false => (KernelParameterAccess::ReadOnly, KernelParameterAccess::WriteOnly),
         };
+
         let parameters =
             vec![(r#type.clone(), source, ParameterWindow::WholeArray), (r#type, target, ParameterWindow::WholeArray)];
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
@@ -2530,6 +2621,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()));
@@ -2559,6 +2651,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(call.body_input_types()[0].clone());
         let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()));
@@ -2580,6 +2673,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let condition = builder.add_constant(ArrayIrValue::Array(Array::scalar(condition).unwrap()));
@@ -2623,17 +2717,20 @@ mod tests {
         }
         parameters.push(KernelParameter::whole_array(output.clone(), KernelParameterAccess::WriteOnly).unwrap());
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let mut values = Vec::new();
         for input in &inputs[..types.len()] {
             values.push(builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![*input], None).unwrap()[0]);
         }
+
         let operation = KernelOperation::Portable(ArrayIrOperation::Array(operation.clone()));
         let result = builder.add_instruction(operation, vec![], values, None).unwrap()[0];
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[types.len()], result], None)
             .unwrap();
+
         let body = builder.build(vec![], vec![Placeholder; types.len() + 1], vec![]).unwrap();
         KernelDefinition::new(call, body).unwrap()
     }
@@ -2682,6 +2779,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let output = builder.add_input(call.body_input_types()[0].clone());
         let arguments = if matches!(operation, DimensionOperation::Constant(_)) {
@@ -2691,6 +2789,7 @@ mod tests {
                 .map(|value| builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(value).unwrap())))
                 .to_vec()
         };
+
         let dimension = builder.add_instruction(operation, vec![], arguments, None).unwrap()[0];
         let scalar = builder
             .add_instruction(
@@ -2701,6 +2800,7 @@ mod tests {
             )
             .unwrap()[0];
         builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, scalar], None).unwrap();
+
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let kernel = definition.verify().unwrap();
@@ -2728,6 +2828,7 @@ mod tests {
                 })
                 .unwrap_or(entry_lines.len()),
         };
+
         let end = if output_rank == 0 {
             entry_lines.len() - 4
         } else {
@@ -2741,6 +2842,7 @@ mod tests {
                 .iter()
                 .position(|line| line.starts_with(&assign_prefix) || line.starts_with(&tuple_prefix))
                 .unwrap();
+
             if defined_at < start {
                 start
             } else {
@@ -2753,6 +2855,7 @@ mod tests {
                 stop + 1
             }
         };
+
         let mut mapping = HashMap::new();
         for (index, line) in entry_lines[..start].iter().enumerate() {
             if let Some(prefix) = line.strip_prefix("    ") {
@@ -2766,6 +2869,7 @@ mod tests {
                 }
             }
         }
+
         renumber_ssa(&entry_lines[start..end], mapping)
     }
 
@@ -2822,9 +2926,11 @@ mod tests {
             (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
             (r#type, KernelParameterAccess::ReadWrite, window),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+
         assert_eq!(lowered(&definition).grid(), [6, 1, 1]);
     }
 
@@ -2894,12 +3000,14 @@ mod tests {
             whole(&matrix, KernelParameterAccess::WriteOnly),
             whole(&vector, KernelParameterAccess::WriteOnly),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition = KernelDefinition::trace(operation, |(references, _)| {
             references[2].write(&references[0].read()?)?;
             references[3].write(&references[1].read()?)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -3123,8 +3231,8 @@ mod tests {
         assert_eq!(module.grid(), [6, 1, 1]);
         assert_eq!(module.parameters(), &[parameter.clone(), parameter]);
 
-        // Padding both axes exceeds the physical limit even though the logical size fits. Subdivision must not
-        // bypass the original read's admission check.
+        // Padding both axes exceeds the physical limit even though the logical size fits. Subdivision must not bypass
+        // the original read's admission check.
         let oversized = ArrayType::new_static(DataType::I64, [513, 1025]);
         let invalid = fragment_definition(&operation, std::slice::from_ref(&oversized), &oversized);
         assert_eq!(
@@ -3227,9 +3335,9 @@ mod tests {
 
     #[test]
     fn test_lower_parallel_grid() {
-        // The parallel coordinates come from the block index, last axis first, and a sequential axis with one
-        // iteration has coordinate zero. Each block copies one element. The first parallel axis selects its row
-        // and the last selects its column.
+        // The parallel coordinates come from the block index, last axis first, and a sequential axis with one iteration
+        // has coordinate zero. Each block copies one element. The first parallel axis selects its row and the last
+        // selects its column.
         let axes = vec![GridAxis::parallel(2usize), GridAxis::sequential(1usize), GridAxis::parallel(3usize)];
         let r#type = ArrayType::new_static(DataType::F32, [2, 3]);
         let window = ParameterWindow::BlockIndices {
@@ -3241,9 +3349,11 @@ mod tests {
             (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
             (r#type, KernelParameterAccess::WriteOnly, window),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(operation, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+
         let input = Array::matrix(2, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 6), Ok(vec![input]));
         assert_eq!(
@@ -3477,6 +3587,7 @@ mod tests {
             boundary: BoundaryPolicy::InBounds,
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
+
         let call = KernelCallOperation::from_windows(
             grid,
             vec![
@@ -3488,6 +3599,7 @@ mod tests {
         .unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+
         let input = Array::vector(vec![3i32, 7]).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![input]));
         assert_eq!(
@@ -3565,8 +3677,8 @@ mod tests {
 
     #[test]
     fn test_lower_sequential_grid_mapping_wider_than_i32() {
-        // The last window starts at 2^31. Widen the counter before multiplying so the last mask stays false.
-        // A product that wrapped to a negative i32 would pass the signed comparison with its clipped limit.
+        // The last window starts at 2^31. Widen the counter before multiplying so the last mask stays false. A product
+        // that wrapped to a negative i32 would pass the signed comparison with its clipped limit.
         let window = ParameterWindow::ElementStarts {
             block_shape: vec![1],
             boundary: BoundaryPolicy::Masked,
@@ -3581,10 +3693,12 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let definition = KernelDefinition::trace(call, |(references, _)| {
             references[1].write(&references[0].context().window_mask(&references[0])?)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -3645,9 +3759,9 @@ mod tests {
 
     #[test]
     fn test_lower_sequential_grid_matmul() {
-        // Every block multiplies 2×2 tiles of two 2×4 and 4×2 matrices over the sequential axis. The first
-        // iteration clears the output tile in a branch that stores, and every iteration adds one tile product to
-        // it. The loop carries both memory tokens, and so does the condition, although only one branch stores.
+        // Every block multiplies 2×2 tiles of two 2×4 and 4×2 matrices over the sequential axis. The first iteration
+        // clears the output tile in a branch that stores, and every iteration adds one tile product to it. The loop
+        // carries both memory tokens, and so does the condition, although only one branch stores.
         let [lhs, rhs, output] = [[0, 2], [2, 1], [0, 1]].map(|axes| ParameterWindow::BlockIndices {
             block_shape: vec![2, 2],
             boundary: BoundaryPolicy::InBounds,
@@ -3659,6 +3773,7 @@ mod tests {
             (ArrayType::new_static(DataType::F32, [4, 2]), KernelParameterAccess::ReadOnly, rhs),
             (ArrayType::new_static(DataType::F32, [2, 2]), KernelParameterAccess::WriteOnly, output),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
             let context = references[0].context();
@@ -3671,6 +3786,7 @@ mod tests {
                 |_values: Vec<NestedTracer>| Ok(Vec::<NestedTracer>::new()),
                 vec![references[2].clone()],
             )?;
+
             let product = references[0].read()?.dot(&references[1].read()?, &DotDimensionNumbers::matmul())?;
             context.accumulate(&references[2], &product, BoundaryPolicy::InBounds)
         })
@@ -4045,6 +4161,7 @@ mod tests {
     fn test_lower_scratch_budget() {
         let definition = scalar_copy(vec![], false);
         let kernel = definition.verify().unwrap();
+
         // Even with no explicit scratch in the body, cuTile cannot guarantee a bound on compiler allocations.
         for limit in [0, 1, usize::MAX] {
             let schedule = KernelSchedule::default().with_maximum_scratch_bytes(limit);
@@ -4075,6 +4192,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let boundary_assertion = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
         let verified = boundary_assertion.verify().unwrap();
         assert!(matches!(
@@ -4125,6 +4243,7 @@ mod tests {
               }
             }
         "};
+
         for axes in [
             vec![],
             vec![GridAxis::sequential(1usize); 100],
@@ -4134,6 +4253,7 @@ mod tests {
         ] {
             assert_eq!(lowered(&empty_grid_kernel(axes)).text(), empty);
         }
+
         assert_eq!(
             rejection(&empty_grid_kernel(vec![GridAxis::sequential(2usize); 17])),
             ("kernel_call", "generated control flow exceeds sixteen nested regions".to_owned()),
@@ -4148,6 +4268,7 @@ mod tests {
     fn test_lower_repeated_slices() {
         let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 4, 1)] };
         let definition = tile_load_definition(BoundaryPolicy::Masked, 2, vec![slice; 205]);
+
         // Every slice clips its limit once, so the module grows linearly with the number of slices.
         let text = lowered(&definition).text().to_owned();
         assert_eq!(text.lines().filter(|line| line.contains(" = mini ")).count(), 205);
@@ -4165,6 +4286,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let array = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -4176,12 +4298,14 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let large_left =
             builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(2_000_000_000).unwrap()));
         let large_right =
             builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(2_000_000_005).unwrap()));
         let left_type = DimensionType::from(Dimension::Static(2_000_000_000));
         let right_type = DimensionType::from(Dimension::Static(2_000_000_005));
+
         let minimum = builder
             .add_instruction(
                 DimensionOperation::Min(DimensionMinOperation::new(&left_type, &right_type).unwrap()),
@@ -4198,6 +4322,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let zero_type = DimensionType::from(Dimension::Static(0));
         let maximum = builder
             .add_instruction(
@@ -4207,6 +4332,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let sum_large = builder
             .add_instruction(
                 DimensionOperation::Add(DimensionAddOperation::new(&left_type, &left_type).unwrap()),
@@ -4215,6 +4341,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let sum_type = DimensionType::from(Dimension::Static(4_000_000_000));
         let size_type = DimensionType::from(Dimension::Static(3));
         let total = builder
@@ -4225,12 +4352,14 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let scalar = builder
             .add_instruction(ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation), vec![], vec![total], None)
             .unwrap()[0];
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], scalar], None)
             .unwrap();
+
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 3], vec![]).unwrap()).unwrap();
         assert_eq!(
@@ -4271,6 +4400,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let array = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -4282,12 +4412,14 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let scalar = builder
             .add_instruction(ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation), vec![], vec![size], None)
             .unwrap()[0];
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], scalar], None)
             .unwrap();
+
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
         assert_eq!(slice_body(lowered(&definition).text(), 0), "%0 = constant <i64: 5> : tile<i64>\n");
@@ -4318,9 +4450,11 @@ mod tests {
             })
             .unwrap()
         };
+
         let unbounded = DimensionBounds::unbounded();
         let u32_definition = define(DataType::U32, unbounded);
         assert_eq!(slice_body(lowered(&u32_definition).text(), 0), "%1 = exti %0 unsigned : tile<i32> -> tile<i64>\n");
+
         let disjoint = DimensionBounds::at_least(i32::MAX as usize + 1);
         let reason = "checked dimension decoding requires a qualified failure path";
         for (data_type, bounds) in [(DataType::I32, unbounded), (DataType::U64, unbounded)] {
@@ -4363,8 +4497,8 @@ mod tests {
 
     #[test]
     fn test_lower_dimension_decoding_loop() {
-        /// Scalar to decode in each iteration. Only the first carry has induction bounds. The second initially
-        /// holds an arbitrary input and receives the decoded scalar.
+        /// Scalar to decode in each iteration. Only the first carry has induction bounds. The second initially holds an
+        /// arbitrary input and receives the decoded scalar.
         enum Index {
             Counter,
             Other,
@@ -4382,6 +4516,7 @@ mod tests {
                     Some(value) => context.lift(ArrayIrValue::Array(Array::scalar(value)?))?,
                     None => input.clone(),
                 };
+
                 let types = vec![ArrayIrType::Array(scalar); 2];
                 let less = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
                 let (_, condition) = NestedTracingContext::trace(
@@ -4393,6 +4528,7 @@ mod tests {
                     },
                     types.clone(),
                 )?;
+
                 let (_, body) = NestedTracingContext::trace(
                     context.clone(),
                     |state: Vec<NestedTracer>| {
@@ -4415,12 +4551,14 @@ mod tests {
                                 context.bind(select, vec![], &[predicate, counter.clone(), fallback])?.remove(0)
                             }
                         };
+
                         let bounds = DimensionBounds::new(0, Some(3)).unwrap();
                         let decode = DimensionFromScalarOperation::new(DimensionType::new("extent", bounds));
                         let dimension =
                             context.bind(ArrayIrOperation::DimensionFromScalar(decode), vec![], &[selected])?;
                         let encode = ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation);
                         let scalar = context.bind(encode, vec![], &dimension)?.remove(0);
+
                         let step = context.lift(ArrayIrValue::Array(Array::scalar(step)?))?;
                         let add = ArrayIrOperation::from(AddOperation::new());
                         let next = context.bind(add, vec![], &[counter, step])?.remove(0);
@@ -4428,12 +4566,14 @@ mod tests {
                     },
                     types,
                 )?;
+
                 let loop_operation = ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(4)?);
                 let output = context.bind(loop_operation, vec![condition, body], &[initial, input])?;
                 references[1].write(&output[1])
             })
             .unwrap()
         };
+
         for (start, end, index, expected) in [
             (3, 3, Index::Counter, 7i64),
             (2, 3, Index::Counter, 2),
@@ -4445,6 +4585,7 @@ mod tests {
             assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::scalar(expected).unwrap()]));
             assert_eq!(lowered(&definition).grid(), [1, 1, 1]);
         }
+
         for definition in [
             define(Some(-1), 2, 1, Index::Counter),
             define(Some(0), 4, 1, Index::Counter),
@@ -4467,6 +4608,7 @@ mod tests {
     fn test_lower_dimension_decoding_matmul() {
         let definition = partial_matmul();
         assert!(definition.verify().unwrap().effects().classes().contains(EffectClass::OrderedAssertion));
+
         // A different factor on each row and column makes every partial edge observable. All 35 products count.
         let left = Array::matrix(33, 35, (0..33 * 35).map(|index| (index / 35 + 1) as f32).collect()).unwrap();
         let right = Array::matrix(35, 34, (0..35 * 34).map(|index| (index % 34 + 1) as f32).collect()).unwrap();
@@ -4495,6 +4637,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -4528,11 +4671,13 @@ mod tests {
             ],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let value = references[0].context().lift(ArrayIrValue::Array(Array::scalar(7.0f32)?))?;
             references[1].write(&references[0].swap(&value)?)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -4664,6 +4809,7 @@ mod tests {
             context.accumulate(&references[0], &value, BoundaryPolicy::InBounds)
         })
         .unwrap();
+
         assert_eq!(
             rejection(&fp8_update),
             ("reference_add_update", "FP8 additive updates require explicit widening".to_owned()),
@@ -4676,12 +4822,14 @@ mod tests {
             vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
+
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let value = context.lift(ArrayIrValue::Array(Array::scalar(5f32)?))?;
             context.accumulate(&references[0], &value, BoundaryPolicy::InBounds)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -4800,20 +4948,22 @@ mod tests {
                 vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
             )
             .unwrap();
+
             let definition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let update = context.lift(ArrayIrValue::Array(Array::scalar(5u32)?))?;
                 context.accumulate(&references[0], &update, BoundaryPolicy::InBounds)
             })
             .unwrap();
+
             assert_eq!(lowered(&definition).text(), expected_text);
         }
     }
 
     #[test]
     fn test_lower_condition() {
-        // Both branches store, so the load after the condition waits for the store token that the condition
-        // yields, and the last store waits for the join with that load.
+        // Both branches store, so the load after the condition waits for the store token that the condition yields, and
+        // the last store waits for the join with that load.
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let parameters = vec![
             whole(&ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly),
@@ -4821,6 +4971,7 @@ mod tests {
             whole(&r#type, KernelParameterAccess::ReadWrite),
             whole(&r#type, KernelParameterAccess::WriteOnly),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let predicate = references[0].read()?;
@@ -4838,12 +4989,14 @@ mod tests {
             references[3].write(&references[2].read()?)
         })
         .unwrap();
+
         let value = Array::vector(vec![1f32, -2.0, 3.0, 0.5]).unwrap();
         let negated = Array::vector(vec![-1f32, 2.0, -3.0, -0.5]).unwrap();
         for (predicate, expected) in [(true, negated), (false, value.clone())] {
             let inputs = vec![Array::scalar(predicate).unwrap(), value.clone(), value.clone()];
             assert_eq!(definition.interpret(inputs, 1), Ok(vec![expected.clone(), expected]));
         }
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -5040,10 +5193,12 @@ mod tests {
             references[2].write(&output)
         })
         .unwrap();
+
         for (predicate, expected) in [(true, -7i32), (false, 7)] {
             let inputs = vec![Array::scalar(predicate).unwrap(), Array::scalar(7i32).unwrap()];
             assert_eq!(definition.interpret(inputs, 1), Ok(vec![Array::scalar(expected).unwrap()]));
         }
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -5121,8 +5276,10 @@ mod tests {
                 )
                 .unwrap()
         };
+
         let then_branch = build_branch(10);
         let else_branch = build_branch(20);
+
         let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = body_types.into_iter().map(|r#type| entry.add_input(r#type)).collect::<Vec<_>>();
         let predicate = entry.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -5137,6 +5294,7 @@ mod tests {
             )
             .unwrap()
             .to_vec();
+
         let scalar = entry
             .add_instruction(
                 ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation),
@@ -5148,6 +5306,7 @@ mod tests {
         entry
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![conditioned[1], scalar], None)
             .unwrap();
+
         let definition =
             KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 3], vec![]).unwrap()).unwrap();
         assert_eq!(
@@ -5222,6 +5381,7 @@ mod tests {
                 )
                 .unwrap()
         };
+
         let first_branch = select_branch(0);
         let second_branch = select_branch(1);
         let mut mismatched = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -5238,6 +5398,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+
         let mismatched = mismatched
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
                 vec![selected],
@@ -5245,6 +5406,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         assert!(matches!(
             empty_lowering(10).region(
                 ScalarFacts::new(mismatched.entry_region_ref()),
@@ -5269,6 +5431,7 @@ mod tests {
         let batched_predicate = batched.add_input(ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2])));
         let then_empty = batched.import_region(empty_branch.entry_region_ref());
         let else_empty = batched.import_region(empty_branch.entry_region_ref());
+
         // Core requires a scalar predicate. Build the malformed region explicitly to check the lowering guard.
         batched.add_instruction_unchecked(Instruction::new(
             KernelOperation::Portable(ArrayIrOperation::Condition(ConditionOperation::new())),
@@ -5279,6 +5442,7 @@ mod tests {
         let batched = batched
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
             .unwrap();
+
         let (function, arguments) = Function::new(vec![tile(&[2], ScalarType::I1)]);
         let mut lowering = Lowering { function, ..empty_lowering(10) };
         assert!(matches!(
@@ -5297,14 +5461,15 @@ mod tests {
     #[test]
     fn test_lower_while() {
         // Three iterations multiply the carried value by the scale and add the offset, which becomes one fused
-        // operation, then store the result and carry what a load of it returns. The offset and the scale are
-        // read once before the loop, and the loop carries the value and both memory tokens.
+        // operation, then store the result and carry what a load of it returns. The offset and the scale are read once
+        // before the loop, and the loop carries the value and both memory tokens.
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let parameters = vec![
             whole(&r#type, KernelParameterAccess::ReadOnly),
             whole(&r#type, KernelParameterAccess::ReadOnly),
             whole(&r#type, KernelParameterAccess::ReadWrite),
         ];
+
         let operation = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
@@ -5328,6 +5493,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let scale = Array::vector(vec![2f32, 2.0, 0.5, 1.0]).unwrap();
         let offset = Array::vector(vec![1f32, 0.0, 0.0, -1.0]).unwrap();
         let initial = Array::vector(vec![1f32, 3.0, 8.0, 0.0]).unwrap();
@@ -5554,6 +5720,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = body.add_input(reference_type.clone());
         let body = body
@@ -5563,6 +5730,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = entry.add_input(reference_type);
         let condition = entry.import_region(condition.entry_region_ref());
@@ -5575,6 +5743,7 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let entry = entry.build(vec![], vec![Placeholder], vec![]).unwrap();
         let definition = KernelDefinition::new(call, entry).unwrap();
         assert_eq!(
@@ -5616,6 +5785,7 @@ mod tests {
                     vec![Placeholder],
                 )
                 .unwrap();
+
             let mut entry = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let inputs = call.body_input_types().into_iter().map(|r#type| entry.add_input(r#type)).collect::<Vec<_>>();
             let value = entry.add_instruction(ReferenceReadOperation::new(), vec![], vec![inputs[0]], None).unwrap()[0];
@@ -5632,6 +5802,7 @@ mod tests {
             entry
                 .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], result], None)
                 .unwrap();
+
             let definition =
                 KernelDefinition::new(call, entry.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
             assert_eq!(rejection(&definition), ("while", reason.to_owned()));
@@ -5654,6 +5825,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut swapped_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let first = swapped_body.add_input(reference_type.clone());
         let second = swapped_body.add_input(reference_type.clone());
@@ -5664,6 +5836,7 @@ mod tests {
                 vec![Placeholder; 2],
             )
             .unwrap();
+
         let mut mismatched_while = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let first = mismatched_while.add_input(reference_type.clone());
         let second = mismatched_while.add_input(reference_type);
@@ -5677,6 +5850,7 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let mismatched_while = mismatched_while
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
             .unwrap();
@@ -5695,8 +5869,8 @@ mod tests {
 
     #[test]
     fn test_lower_assertions() {
-        // Runtime assertions have no native failure channel, so admission rejects both assertion carriers regardless
-        // of whether the condition is statically true or false.
+        // Runtime assertions have no native failure channel, so admission rejects both assertion carriers regardless of
+        // whether the condition is statically true or false.
         let reason = "runtime assertions require native failure propagation".to_owned();
         for operation in [
             KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(AssertOperation::new("check")))),
@@ -5720,6 +5894,7 @@ mod tests {
             references[1].write(&slot.read()?)
         })
         .unwrap();
+
         // Both promoted slots disappear, leaving exactly the direct load and store with 61 masked padding lanes.
         let expected = lowered(&direct);
         let input = Array::vector((0..67).map(|index| index as f32 - 32.0).collect()).unwrap();
@@ -5744,16 +5919,19 @@ mod tests {
             references[1].write(&references[0].read()?)
         })
         .unwrap();
+
         let items = (0..2)
             .map(|item| {
                 let input = Array::vector((0..67).map(|index| (100 * item + index) as f32).collect()).unwrap();
                 copy.interpret(vec![input], 1).unwrap().remove(0).elements::<f32>().unwrap()
             })
             .collect::<Vec<_>>();
+
         let leading = Array::matrix(2, 67, items.concat()).unwrap();
         let interior = Array::matrix(67, 2, (0..67).flat_map(|i| [items[0][i], items[1][i]]).collect()).unwrap();
         let first = Array::vector(items[0].clone()).unwrap();
         let repeated = Array::matrix(2, 67, items[0].repeat(2)).unwrap();
+
         for (axes, input, output) in [
             ([Some(0), Some(0)], leading.clone(), leading.clone()),
             ([Some(1), Some(0)], interior.clone(), leading.clone()),
@@ -5764,6 +5942,7 @@ mod tests {
             assert_eq!(batched.interpret(vec![input], 10), Ok(vec![output]));
             let module = lowered(&batched);
             assert_eq!(module.grid(), [2, 1, 1]);
+
             // Compare the complete address calculation and padding masks with ordinary projected reads.
             assert_eq!(module.text(), lowered(&direct.batched(2, &axes, 10).unwrap()).text());
         }
@@ -5792,6 +5971,7 @@ mod tests {
             whole(&vector, KernelParameterAccess::WriteOnly),
             whole(&vector, KernelParameterAccess::WriteOnly),
         ];
+
         let call = KernelCallOperation::from_windows(Grid::new(vec![]).unwrap(), parameters, vec![]).unwrap();
         let direct = KernelDefinition::trace(call.clone(), |(references, _)| {
             let first = references[0].read()?;
@@ -5804,6 +5984,7 @@ mod tests {
             let context = references[0].context();
             let first = context.scratch::<f32>([67], 16)?;
             let second = context.scratch::<f32>([67], 16)?;
+
             // Wait in reverse order. Loads must still occur in issue order and preserve the snapshot across reuse.
             let first_token = context.async_copy(&references[0], &first)?;
             let second_token = context.async_copy(&references[1], &second)?;
@@ -5829,6 +6010,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let allocate = |size, alignment| {
             KernelDefinition::trace(call.clone(), |(references, _)| {
                 let context = references[0].context();
@@ -5837,12 +6019,14 @@ mod tests {
             })
             .unwrap()
         };
+
         let integer = KernelDefinition::trace(call.clone(), |(references, _)| {
             let context = references[0].context();
             let slot = context.scratch::<i32>([4], 4)?;
             slot.write(&context.zeros::<i32>([4])?)
         })
         .unwrap();
+
         for definition in [integer, allocate(4, 32)] {
             assert_eq!(
                 rejection(&definition),
@@ -6078,6 +6262,7 @@ mod tests {
             vec![],
         )
         .unwrap();
+
         let untaken_branch = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -6090,6 +6275,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let load = |builder: &mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation>, source| {
             let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap()));
             let other = builder.add_constant(ArrayIrValue::Array(Array::scalar(-1f32).unwrap()));
@@ -6121,6 +6307,7 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut padding = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         padding.add_input(untaken_branch.parameters()[0].body_type());
         let fill = padding.add_constant(ArrayIrValue::Array(Array::vector(vec![-1f32, -1.0]).unwrap()));
@@ -6131,12 +6318,14 @@ mod tests {
                 vec![Placeholder],
             )
             .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let inputs = untaken_branch
             .body_input_types()
             .into_iter()
             .map(|r#type| builder.add_input(r#type))
             .collect::<Vec<_>>();
+
         let predicate = builder.add_constant(ArrayIrValue::Array(Array::scalar(false).unwrap()));
         let taken = builder.import_region(taken.entry_region_ref());
         let padding = builder.import_region(padding.entry_region_ref());
@@ -6151,9 +6340,11 @@ mod tests {
         builder
             .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], tile], None)
             .unwrap();
+
         let untaken_branch =
             KernelDefinition::new(untaken_branch, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap())
                 .unwrap();
+
         assert_eq!(rejection(&untaken_branch), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
     }
 
@@ -6209,6 +6400,7 @@ mod tests {
             lowered(&tile_store_definition(BoundaryPolicy::InBounds, 2, vec![])).text(),
             lowered(&tile_store_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
+
         // A store covering `2..4` fits the destination but crosses the boundary of the slice `1..3`.
         let slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
         assert_eq!(
@@ -6356,6 +6548,7 @@ mod tests {
             context.masked_store(&references[0], &value, &mask)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -6443,6 +6636,7 @@ mod tests {
             references[1].write(&context.masked_swap(&references[0], &replacement, &mask, -1f32)?)
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -6572,6 +6766,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         assert_eq!(
             lowered(&definition).text(),
             indoc! {"
@@ -6653,6 +6848,7 @@ mod tests {
         let parameter =
             KernelParameter::whole_array(ArrayType::scalar(DataType::BF16), KernelParameterAccess::ReadWrite).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(call.body_input_types()[0].clone());
         let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(bf16::from_f32(1.0)).unwrap()));
@@ -6666,11 +6862,13 @@ mod tests {
                 Some(provenance.clone()),
             )
             .unwrap();
+
         let definition =
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let kernel = definition.verify().unwrap();
         let target = Target::new(8, 0).unwrap();
         let error = lower(&kernel, target, &Options::default(), &KernelSchedule::default()).err().unwrap();
+
         let Error::Instruction { location, source } = &error else { panic!("{error:?}") };
         assert_eq!(location.instruction(), InstructionId::new(definition.body().entry_region_ref().id(), 0));
         assert_eq!(location.provenance(), &provenance);
@@ -6715,12 +6913,14 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(atomic_call.body_input_types()[0].clone());
         let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(5u32).unwrap()));
         builder
             .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![destination, update], None)
             .unwrap();
+
         let atomic_definition =
             KernelDefinition::new(atomic_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         assert_eq!(
@@ -6781,6 +6981,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(masked_call.body_input_types()[0].clone());
         let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![5f32, 5.0]).unwrap()));
@@ -6788,6 +6989,7 @@ mod tests {
         builder
             .add_instruction(MaskedAtomicAddUpdateOperation::new(), vec![], vec![destination, value, mask], None)
             .unwrap();
+
         let masked_definition =
             KernelDefinition::new(masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         assert_eq!(
@@ -6848,12 +7050,14 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(bf16_call.body_input_types()[0].clone());
         let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(bf16::from_f32(1.0)).unwrap()));
         builder
             .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![destination, update], None)
             .unwrap();
+
         let bf16_definition =
             KernelDefinition::new(bf16_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let bf16_kernel = bf16_definition.verify().unwrap();
@@ -6896,6 +7100,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let destination = builder.add_input(bf16_masked_call.body_input_types()[0].clone());
         let update = builder.add_constant(ArrayIrValue::Array(Array::scalar(bf16::from_f32(1.0)).unwrap()));
@@ -6903,6 +7108,7 @@ mod tests {
         builder
             .add_instruction(MaskedAtomicAddUpdateOperation::new(), vec![], vec![destination, update, mask], None)
             .unwrap();
+
         let bf16_masked_definition =
             KernelDefinition::new(bf16_masked_call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let bf16_masked_kernel = bf16_masked_definition.verify().unwrap();
@@ -6929,12 +7135,14 @@ mod tests {
                 ],
             )
             .unwrap();
+
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let destination = builder.add_input(call.body_input_types()[0].clone());
             let update = builder.add_constant(ArrayIrValue::Array(scalar.clone()));
             builder
                 .add_instruction(ReferenceAtomicAddUpdateOperation::new(), vec![], vec![destination, update], None)
                 .unwrap();
+
             let unmasked =
                 KernelDefinition::new(call.clone(), builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
             assert_eq!(rejection(&unmasked), ("reference_atomic_add_update", atomic_reason.clone()));
@@ -7045,6 +7253,7 @@ mod tests {
                 ],
             )
             .unwrap();
+
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let inputs =
                 call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
@@ -7056,6 +7265,7 @@ mod tests {
                 .unwrap();
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap()
         };
+
         let scalar_mask = build_mask(ArrayType::scalar(DataType::F32), ArrayType::scalar(DataType::Boolean), vec![]);
         assert_eq!(slice_body(lowered(&scalar_mask).text(), 0), "%0 = constant <i1: 1> : tile<i1>\n");
 
@@ -7156,6 +7366,7 @@ mod tests {
                 .unwrap(),
             "%0 = constant <i64: 42> : tile<i64>\n",
         );
+
         for (operation, expected) in [
             (
                 DimensionOperation::Max(DimensionMaxOperation::new(&left, &right).unwrap()),
@@ -7226,6 +7437,7 @@ mod tests {
         ] {
             assert_eq!(dimension_body(operation).unwrap(), expected);
         }
+
         let pow = DimensionOperation::Pow(DimensionPowOperation::new(&left, &right).unwrap());
         assert!(matches!(
             dimension_body(pow),
@@ -7261,6 +7473,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let constant_definition: KernelDefinition = KernelDefinition::trace(call.clone(), |(references, _)| {
             let context = references[0].context();
             let literal = context.lift(ArrayIrValue::Array(Array::from_fn_elements(five.clone(), |_| Ok(1i32))?))?;
@@ -7270,6 +7483,7 @@ mod tests {
             references[0].write(&reduced)
         })
         .unwrap();
+
         assert_eq!(
             rejection(&constant_definition),
             ("constant", "tile exceeds rank 4 or 1048576 physical elements".to_owned()),
@@ -7287,6 +7501,7 @@ mod tests {
             references[0].write(&reduced)
         })
         .unwrap();
+
         assert_eq!(
             rejection(&broadcast_definition),
             ("broadcast", "tile exceeds rank 4 or 1048576 physical elements".to_owned()),
@@ -7441,8 +7656,8 @@ mod tests {
 
     #[test]
     fn test_lowering_array_boolean_splats() {
-        // Both a partial byte and a multi-byte tile take a single splat byte. Only that byte changes between the
-        // two otherwise identical modules, including the live store into the output parameter.
+        // Both a partial byte and a multi-byte tile take a single splat byte. Only that byte changes between the two
+        // otherwise identical modules, including the live store into the output parameter.
         for lanes in [4, 16] {
             let output = ArrayType::new_static(DataType::Boolean, [lanes]);
             let zero = ArrayOperation::Zero(ZeroOperation::new(output.clone()));
@@ -7450,6 +7665,7 @@ mod tests {
             let zeros = lowered(&fragment_definition(&zero, &[], &output));
             let ones = lowered(&fragment_definition(&one, &[], &output));
             assert_eq!(zeros.bytecode().len(), ones.bytecode().len());
+
             let changed = zeros
                 .bytecode()
                 .iter()
@@ -7638,6 +7854,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let single_emission: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let left = references[0].read()?;
@@ -7647,6 +7864,7 @@ mod tests {
             references[2].write(&minimum)
         })
         .unwrap();
+
         assert_eq!(
             slice_body(lowered(&single_emission).text(), 0),
             indoc! {"
@@ -7695,6 +7913,7 @@ mod tests {
                 %4 = mini %3, %2 signed : tile<i32>
             "},
         );
+
         let u32_scalar = ArrayType::scalar(DataType::U32);
         assert_eq!(
             array_body(clamp.clone(), &[u32_scalar.clone(), u32_scalar.clone(), u32_scalar]).unwrap(),
@@ -7703,6 +7922,7 @@ mod tests {
                 %4 = mini %3, %2 unsigned : tile<i32>
             "},
         );
+
         let f32_scalar = ArrayType::scalar(DataType::F32);
         assert_eq!(
             array_body(clamp.clone(), &[f32_scalar.clone(), f32_scalar.clone(), f32_scalar]).unwrap(),
@@ -7766,6 +7986,7 @@ mod tests {
                 %4 = select %3, %2, %1 : tile<i1>, tile<i16>
             "},
         );
+
         assert_eq!(
             array_body(ArrayOperation::Neg(NegOperation::new()), std::slice::from_ref(&f32_scalar)).unwrap(),
             "%1 = negf %0 : tile<f32>\n",
@@ -8428,6 +8649,7 @@ mod tests {
                 %60 = ftof %59 : tile<2x2x2xf32> -> tile<2x2x2xbf16>
             "},
         );
+
         let transposed = DotDimensionNumbers::new(vec![0], vec![1], vec![], vec![]);
         assert_eq!(
             array_body(
@@ -8476,6 +8698,7 @@ mod tests {
                 %39 = mmaf %36, %37, %38 : tile<1x2xf32>, tile<2x1xf32>, tile<1x1xf32>
             "},
         );
+
         let inner = DotDimensionNumbers::inner_product();
         let f32_vector = ArrayType::new_static(DataType::F32, [4]);
         assert_eq!(
@@ -8506,6 +8729,7 @@ mod tests {
                 %24 = reshape %23 : tile<1x1xf32> -> tile<f32>
             "},
         );
+
         let flattened = DotDimensionNumbers::new(vec![1, 2], vec![0, 1], vec![], vec![]);
         let f32_cube = ArrayType::new_static(DataType::F32, [2, 2, 2]);
         assert_eq!(
@@ -8732,8 +8956,8 @@ mod tests {
 
     #[test]
     fn test_lowering_array_dot_paged_decode() {
-        // A group of four query heads shares one key/value page. Both the score product and the weighted value
-        // product use BF16 operands, and neither product may narrow its F32 accumulator.
+        // A group of four query heads shares one key/value page. Both the score product and the weighted value product
+        // use BF16 operands, and neither product may narrow its F32 accumulator.
         for page in [16, 32, 64] {
             for (contract, columns) in [(128, page), (page, 128)] {
                 let left = ArrayType::new_static(DataType::BF16, [4, contract]);
@@ -8785,6 +9009,7 @@ mod tests {
                 .unwrap(),
             "%2 = cmpi less_than %0, %1, unsigned : tile<i1> -> tile<i1>\n",
         );
+
         let fp8 = ArrayType::scalar(DataType::F8E4M3FN);
         assert!(matches!(
             array_body(less, &[fp8.clone(), fp8]),
@@ -8815,12 +9040,14 @@ mod tests {
             ],
         )
         .unwrap();
+
         let transpose_then_reshape: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let input = references[0].read()?;
             let transposed = context
                 .bind(ArrayOperation::Transpose(TransposeOperation::new(vec![1, 0])), vec![], &[input])?
                 .remove(0);
+
             let reshape = ArrayOperation::Reshape(ReshapeOperation::new(matrix.shape().clone(), flat.shape().clone()));
             let reshaped = context.bind(reshape, vec![], &[transposed])?.remove(0);
             references[1].write(&reshaped)
@@ -8847,6 +9074,7 @@ mod tests {
             .unwrap(),
             "%1 = reshape %0 : tile<1x4x1xf32> -> tile<4x1xf32>\n",
         );
+
         let ragged_matrix = ArrayType::new_static(DataType::F32, [2, 3]);
         let ragged_flat = ArrayType::new_static(DataType::F32, [6]);
         assert!(matches!(
@@ -8948,6 +9176,7 @@ mod tests {
             .unwrap(),
             "%1 = bitcast %0 : tile<f8e4m3fn> -> tile<i8>\n",
         );
+
         // Widening consumes a trailing axis of size two and narrowing introduces one.
         for (source, target) in [
             (ArrayType::new_static(DataType::I16, [2]), DataType::I32),
@@ -9123,8 +9352,8 @@ mod tests {
             ));
         }
 
-        // Floating-point to integer conversions saturate to the destination bounds and map NaN to zero without
-        // exposing out-of-range lanes to `ftoi`.
+        // Floating-point to integer conversions saturate to the destination bounds and map NaN to zero without exposing
+        // out-of-range lanes to `ftoi`.
         assert_eq!(
             array_body(
                 ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I32, false)),
@@ -9221,6 +9450,7 @@ mod tests {
         for data_type in [DataType::Boolean, DataType::U8, DataType::U16, DataType::U32, DataType::U64] {
             assert_eq!(signedness(data_type), Signedness::Unsigned);
         }
+
         for data_type in [
             DataType::I8,
             DataType::I16,

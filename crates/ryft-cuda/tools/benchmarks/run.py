@@ -40,8 +40,8 @@ def prepare(workspace, baseline):
     for name in ("Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
         shutil.copy2(ROOT / name, workspace)
 
-    # Cargo loads every listed member, even for a package-specific build. Resolve the member glob
-    # against the Ryft packages in this snapshot so an absent experimental crate cannot block it.
+    # Cargo loads every listed member, even for a package-specific build. Resolve the member glob against the Ryft
+    # packages in this snapshot so an absent experimental crate cannot block it.
     root = (ROOT / "Cargo.toml").read_text()
     root, count = re.subn(r"(?ms)^members\s*=\s*\[.*?\]", 'members = ["crates/ryft*"]', root)
     if count != 1:
@@ -56,6 +56,7 @@ def prepare(workspace, baseline):
         cwd=ROOT, timeout=600,
     )
     subprocess.run(["tar", "-xf", "-"], cwd=workspace, input=archive, check=True, timeout=600)
+
     crates = workspace / "crates"
     current = crates / "ryft-cuda"
     earlier = current.rename(crates / "ryft-cuda-before")
@@ -74,12 +75,13 @@ def prepare(workspace, baseline):
                        'path = "../ryft-cuda-before"\nfeatures = ["cutile"]\n')
     with (facade / "src/lib.rs").open("a") as library:
         library.write("\npub use ryft_cuda_before as cuda_before;\n")
+
     for crate in (ROOT / "crates").glob("ryft*"):
         if crate.name not in (current.name, earlier.name, facade.name) and (crate / "Cargo.toml").is_file():
             (crates / crate.name).symlink_to(crate, target_is_directory=True)
 
-    # Cargo checks timestamps in the shared build directory. An older baseline or working tree can
-    # otherwise reuse a previous launcher. Refresh both crate roots and copy the example with fresh times.
+    # Cargo checks timestamps in the shared build directory. An older baseline or working tree can otherwise reuse a
+    # previous launcher. Refresh both crate roots and copy the example with fresh times.
     for crate in (earlier, current):
         (crate / "src/lib.rs").touch()
 
@@ -150,10 +152,12 @@ def measure(workspace, workloads, runs, sources, tools):
     if shutil.which("nvidia-smi"):
         metadata["devices"] = command("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader")
     (output / "run.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+
     for run in range(runs):
         for workload, executable in workloads.items():
             name = output / f"{workload}-{run}"
             print(f"Running {name.name}", flush=True)
+
             # Cleanup can still fail after the final measurement. Publish only complete processes.
             pending = name.with_suffix(".partial")
             with name.with_suffix(".log").open("x") as log:
@@ -174,8 +178,10 @@ def main():
     options = parser.parse_args()
     if not options.check and not __debug__:
         parser.error("validation requires Python assertions")
+
     baseline = revision(options.baseline)
     workloads = {workload: "launches" for workload in ("sync", "fixed", "rotating")}
+
     with tempfile.TemporaryDirectory(prefix="ryft-cuda-") as temporary:
         workspace = Path(temporary)
         sources, tools = prepare(workspace, baseline)
@@ -184,6 +190,7 @@ def main():
         if options.crossover:
             build(workspace, True, options.check)
             workloads["crossover"] = "crossover"
+
         if not options.check:
             sources["resolved_lockfile"] = digest(workspace / "Cargo.lock")
             if options.cpu is not None:

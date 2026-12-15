@@ -33,8 +33,6 @@ def protocol(workloads, adapters, profile):
         raise ValueError("matrix and tensor_memory require Mosaic and run on that adapter only")
     if type(profile) is not bool:
         raise ValueError("invalid profile selection")
-    if profile and "tensor_memory" in workloads:
-        raise ValueError("tensor_memory measurements currently require an unprofiled run")
     cases = {}
     for name in workloads:
         if name == "matrix":
@@ -43,7 +41,8 @@ def protocol(workloads, adapters, profile):
                                reference="exact F32, original and padded tail, unchanged inputs",
                                warmup=matrix.WARMUP, samples=matrix.SAMPLES, poll_ns=None)
         elif name == "tensor_memory":
-            cases[name] = dict(adapters=["Mosaic"], variants=["tmem", "xla"], products=[1, 2],
+            variants = {"1": ["tmem", "xla"], "2": ["tmem", "shared", "specialized", "xla"]}
+            cases[name] = dict(adapters=["Mosaic"], variants=variants, products=[1, 2],
                                rows=128, contraction=16, columns=32, inputs="BF16",
                                reference="exact F32 from integer products, two input sets, unchanged inputs",
                                warmup=matrix.WARMUP, samples=matrix.SAMPLES)
@@ -64,7 +63,7 @@ def protocol(workloads, adapters, profile):
     return dict(cases=cases, jobs=jobs)
 
 
-def validate(job, case, capability, text, db=None):
+def validate(job, case, capability, text, db=None, uuid=None):
     """Require a successful native test and exactly the requested adapter and schedule sequence."""
     name = job["workload"]
     reverse = job["order"] == "reverse"
@@ -95,7 +94,10 @@ def validate(job, case, capability, text, db=None):
             rows.append(dict(adapter="Mosaic", variant=limit["variant"], tiles=limit["tiles"],
                              status="unsupported", required=limit["required"], maximum=limit["maximum"]))
     elif name == "tensor_memory":
-        for row in matrix.tensor_memory_trials(text, case, reverse):
+        records = matrix.tensor_memory_trials(text, case, reverse)
+        if db is not None:
+            matrix.attach_tensor_memory(db, records, uuid)
+        for row in records:
             product = "product" if row["products"] == 1 else "sum_of_products"
             rows.append(dict(adapter="Mosaic", variant=f"{product}/{row['variant']}", tiles=None, status="passed",
                              samples_sha256=row.pop("samples_sha256"), metrics=row))

@@ -325,15 +325,31 @@ impl<'c, 't> Lowering<'c, 't> {
     where
         F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
     {
+        self.strided(block, self.thread, count, self.threads, function)
+    }
+
+    /// Assigns indices starting at `first` with the given stride. A thread whose first index is out of bounds
+    /// skips the loop and still participates in any following collective.
+    fn strided<F>(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        first: KernelValue<'c, 't>,
+        count: usize,
+        stride: KernelValue<'c, 't>,
+        function: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Self, &mut DetachedBlock<'c, 't>, KernelValue<'c, 't>) -> Result<(), Error>,
+    {
         let upper = self.index(block, count)?;
         let mut body = self.context.block(&[(self.context.index_type().as_ref(), self.location)]);
         let index = body.argument(0)?.as_ref();
         function(self, &mut body, index)?;
         body.append_operation(scf::r#yield(&[], self.location)?)?;
         block.append_operation(scf::r#for(
-            self.thread,
+            first,
             upper,
-            self.threads,
+            stride,
             &[],
             false,
             body.try_into()?,
@@ -1344,8 +1360,13 @@ impl<'c, 't> Lowering<'c, 't> {
             if !self.copy_groups.is_empty()
                 && (!instruction.regions().is_empty() || matches!(operation, KernelOperation::Extension(_)))
             {
+                // An admitted pair of operand reads ends at its matrix wait. Drain the producers here, then use
+                // that wait's CTA barrier to publish the snapshots and the completed matrix work together.
+                let prefetch = self.copy_groups.iter().all(|(owner, _)| plan.prefetches.contains(owner));
                 self.wait_groups(block, 0)?;
-                self.barrier(block)?;
+                if !prefetch {
+                    self.barrier(block)?;
+                }
             }
             let mut has_reference_access = false;
             for (input_index, descriptor) in
@@ -1652,7 +1673,11 @@ impl<'c, 't> Lowering<'c, 't> {
                     ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceFreeze(_),
                 ) => {
                     // A dynamic view supplied trailing index bindings before resolving the access path.
-                    if instruction.inputs().len() > inputs.len() {
+                    if plan.prefetches.contains(&output_ids[0]) {
+                        let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
+                        let destination = self.reference(block, output().clone())?;
+                        self.issue_copy(block, &source, &destination, output_ids[0], plan.producers)?;
+                    } else if instruction.inputs().len() > inputs.len() {
                         self.read_matrix(block, inputs[0].reference(), output())?;
                     } else {
                         self.read(block, inputs[0].reference(), output(), None, None)?;

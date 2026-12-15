@@ -19,6 +19,7 @@ from pathlib import Path
 from uuid import UUID
 
 import analyze
+import cuda
 import workloads
 
 HERE = Path(__file__).resolve().parent
@@ -187,9 +188,12 @@ def invoke(directory, output, job, device, profile):
     files = {}
     if profile:
         trace = output / f"{name}.sqlite"
-        decoder = workloads.matrix if job["workload"] == "matrix" else workloads.pages
         with closing(sqlite3.connect(":memory:", uri=True)) as db:
-            decoder.extract(db, directory / f"{name}.sqlite")
+            source = directory / f"{name}.sqlite"
+            if job["workload"] == "matrix":
+                workloads.matrix.extract(db, source)
+            else:
+                cuda.extract(db, source, invocations=job["workload"] == "tensor_memory")
             trace.write_bytes(db.serialize())
         files[trace.name] = analyze.digest(trace)
     log = partial.rename(output / f"{name}.log")

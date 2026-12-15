@@ -31,8 +31,8 @@ pub struct RocmKernelLaunchDimensions {
 }
 
 impl RocmKernelLaunchDimensions {
-    /// Creates launch dimensions from block counts, threads per block and dynamic shared memory in bytes.
-    /// The compiler supplies the dynamic allocation separately from the static LDS recorded in the kernel descriptor.
+    /// Creates launch dimensions from block counts, threads per block and dynamic shared memory in bytes. The compiler
+    /// supplies the dynamic allocation separately from the static LDS recorded in the kernel descriptor.
     ///
     /// # Errors
     ///
@@ -47,6 +47,7 @@ impl RocmKernelLaunchDimensions {
         {
             return Err(Error::invalid_argument("invalid rocm grid or thread-block dimensions"));
         }
+
         Ok(Self { grid, block, dynamic_shared_memory_bytes })
     }
 
@@ -107,15 +108,15 @@ impl RocmKernelArtifact {
     /// Pass the base architecture as `target` (i.e., `gfx908`, `gfx90a` or `gfx942`). The launcher checks the image's
     /// XNACK and SRAM ECC requirements against the device.
     ///
-    /// Only launch trusted compiler output. Structural checks cannot establish what the code does with the pointers
-    /// or which grid, block and dynamic shared memory settings are safe. Use the compiler's launch dimensions even
-    /// when the image records only an upper bound on the number of threads per block.
+    /// Only launch trusted compiler output. Structural checks cannot establish what the code does with the pointers or
+    /// which grid, block and dynamic shared memory settings are safe. Use the compiler's launch dimensions even when
+    /// the image records only an upper bound on the number of threads per block.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidArgument`] if the image exceeds 64 MiB, the entry is not an ASCII identifier, the
-    /// parameter count is outside `1..=64`, the image fails the ELF or ABI checks, or the block dimensions violate
-    /// the workgroup constraints in the image.
+    /// parameter count is outside `1..=64`, the image fails the ELF or ABI checks, or the block dimensions violate the
+    /// workgroup constraints in the image.
     pub fn new(
         image: Arc<[u8]>,
         entry_name: impl Into<String>,
@@ -125,6 +126,7 @@ impl RocmKernelArtifact {
     ) -> Result<Self, Error> {
         let entry_name = entry_name.into();
         let target = target.into();
+
         if image.len() > 64 * 1024 * 1024
             || !(1..=MAXIMUM_PARAMETER_COUNT).contains(&parameter_count)
             || !entry_name.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
@@ -144,6 +146,7 @@ impl RocmKernelArtifact {
         let mut hash = Sha256::new();
         hash.update(&image);
         hash.update(entry_name.as_bytes());
+
         let artifact = Self {
             image,
             entry_name,
@@ -155,6 +158,7 @@ impl RocmKernelArtifact {
             maximum_threads,
             required_block,
         };
+
         artifact.validate_dimensions(launch_dimensions)?;
         Ok(artifact)
     }
@@ -198,8 +202,8 @@ impl RocmKernelArtifact {
         self.launch_dimensions
     }
 
-    /// Returns the SHA-256 digest of the image followed by the entry name. The launcher uses this digest to share
-    /// a loaded function across launch dimensions on the same device.
+    /// Returns the SHA-256 digest of the image followed by the entry name. The launcher uses this digest to share a
+    /// loaded function across launch dimensions on the same device.
     pub fn content_hash(&self) -> [u8; 32] {
         self.content_hash
     }
@@ -222,6 +226,7 @@ impl RocmKernelArtifact {
                 return Err(Error::invalid_argument(format!("rocm device does not satisfy `{expected}`")));
             }
         }
+
         Ok(())
     }
 
@@ -292,6 +297,7 @@ impl<'o> Elf<'o> {
             0x4c => "gfx942",
             _ => return Err(Error::invalid_argument("unsupported rocm ELF architecture")),
         };
+
         if target != architecture || flags & !0xfff != 0 {
             return Err(Error::invalid_argument("rocm target does not match the ELF architecture or feature flags"));
         }
@@ -318,12 +324,14 @@ impl<'o> Elf<'o> {
         let mut function = None;
         let mut descriptor = None;
         let mut metadata = None;
+
         for index in 0..count {
             let section = table + index * SECTION_HEADER_SIZE;
             let kind = self.number(section + 4, 4)?;
             if kind == SHT_NOBITS {
                 continue;
             }
+
             let offset = self.usize(section + 24, 8)?;
             let length = self.usize(section + 32, 8)?;
             self.range(offset, length)?;
@@ -338,6 +346,7 @@ impl<'o> Elf<'o> {
             if linked >= count || self.usize(section + 56, 8)? != SYMBOL_SIZE || !length.is_multiple_of(SYMBOL_SIZE) {
                 return Err(Error::invalid_argument("invalid rocm ELF symbol table"));
             }
+
             let strings = table + linked * SECTION_HEADER_SIZE;
             if self.number(strings + 4, 4)? != SHT_STRTAB {
                 return Err(Error::invalid_argument("invalid rocm ELF string table"));
@@ -356,6 +365,7 @@ impl<'o> Elf<'o> {
                 let Some(suffix) = name.strip_prefix(entry_name.as_bytes()) else {
                     continue;
                 };
+
                 let is_function = suffix.starts_with(b"\0");
                 if !is_function && !suffix.starts_with(b".kd\0") {
                     continue;
@@ -365,6 +375,7 @@ impl<'o> Elf<'o> {
                 if owner == 0 || owner >= count {
                     return Err(Error::invalid_argument("rocm entry symbols must be global definitions"));
                 }
+
                 let definition = self.validate_symbol(symbol, table + owner * SECTION_HEADER_SIZE, is_function)?;
                 let selected = if is_function { &mut function } else { &mut descriptor };
                 if selected.as_ref().is_some_and(|previous| previous != &definition) {
@@ -403,6 +414,7 @@ impl<'o> Elf<'o> {
         let limit = start
             .checked_add(self.number(section + 32, 8)?)
             .ok_or_else(|| Error::invalid_argument("rocm ELF symbol range overflow"))?;
+
         if self.number(section + 4, 4)? != SHT_PROGBITS
             || flags & SHF_ALLOC == 0
             || size == 0
@@ -446,6 +458,7 @@ impl<'o> Elf<'o> {
 
         let mut executable = false;
         let mut readable = false;
+
         for index in 0..count {
             let header = table + index * PROGRAM_HEADER_SIZE;
             let offset = self.usize(header + 8, 8)?;
@@ -455,6 +468,7 @@ impl<'o> Elf<'o> {
                 return Err(Error::invalid_argument("invalid rocm ELF segment size"));
             }
             self.range(offset, file_size)?;
+
             if self.number(header, 4)? != PT_LOAD || memory_size == 0 {
                 continue;
             }
@@ -464,6 +478,7 @@ impl<'o> Elf<'o> {
             let end = start
                 .checked_add(memory_size)
                 .ok_or_else(|| Error::invalid_argument("rocm ELF segment range overflow"))?;
+
             for (symbol, permission, mapped) in [(function, PF_X, &mut executable), (descriptor, PF_R, &mut readable)] {
                 if symbol.address >= end || symbol.end <= start {
                     continue;
@@ -480,9 +495,11 @@ impl<'o> Elf<'o> {
                 *mapped = true;
             }
         }
+
         if !executable || !readable {
             return Err(Error::invalid_argument("missing rocm ELF load mapping for kernel symbol"));
         }
+
         Ok(())
     }
 
@@ -504,10 +521,12 @@ impl<'o> Elf<'o> {
             if position > offset + length {
                 return Err(Error::invalid_argument("rocm ELF note exceeds its section"));
             }
+
             if name == b"AMDGPU\0" && kind == NT_AMDGPU_METADATA {
                 if metadata.is_some() || value_size > 64 * 1024 {
                     return Err(Error::invalid_argument("invalid rocm metadata count or size"));
                 }
+
                 let mut decoder = MetadataDecoder { bytes: value, position: 0, nodes: 0 };
                 *metadata = Some(decoder.value(0)?);
                 if decoder.position != value.len() {
@@ -515,11 +534,12 @@ impl<'o> Elf<'o> {
                 }
             }
         }
+
         Ok(())
     }
 
-    /// HIP uses the native [kernel descriptor] for the entry address and resources. Verify that the metadata
-    /// describes the same kernel, including wavefront size and dynamic stack use.
+    /// HIP uses the native [kernel descriptor] for the entry address and resources. Verify that the metadata describes
+    /// the same kernel, including wavefront size and dynamic stack use.
     ///
     /// [kernel descriptor]: https://llvm.org/docs/AMDGPUUsage.html#code-object-v3-kernel-descriptor
     fn validate_descriptor(
@@ -541,6 +561,7 @@ impl<'o> Elf<'o> {
         {
             return Err(Error::invalid_argument("rocm kernel descriptor contradicts its metadata"));
         }
+
         Ok(())
     }
 
@@ -588,6 +609,7 @@ impl<'o> Metadata<'o> {
         let [kernel] = self.field("amdhsa.kernels")?.array()? else {
             return Err(Error::invalid_argument("expected one rocm metadata kernel"));
         };
+
         if kernel.field(".name")?.text()? != entry_name
             || kernel.field(".symbol")?.text()?.strip_suffix(".kd") != Some(entry_name)
             || kernel.field(".kernarg_segment_size")?.number()? != parameter_count as u64 * 8
@@ -602,6 +624,7 @@ impl<'o> Metadata<'o> {
         if arguments.len() != parameter_count {
             return Err(Error::invalid_argument("unsupported rocm hidden or extra arguments"));
         }
+
         for (index, argument) in arguments.iter().enumerate() {
             if argument.field(".offset")?.number()? != index as u64 * 8
                 || argument.field(".size")?.number()? != 8
@@ -611,6 +634,7 @@ impl<'o> Metadata<'o> {
                 return Err(Error::invalid_argument("unsupported rocm pointer argument layout"));
             }
         }
+
         Ok(kernel)
     }
 
@@ -629,6 +653,7 @@ impl<'o> Metadata<'o> {
         let [x, y, z] = required.array()? else {
             return Err(Error::invalid_argument("invalid rocm required workgroup size"));
         };
+
         let dimensions = [x.number()?, y.number()?, z.number()?];
         if dimensions == [0; 3] {
             return Ok((maximum, None));
@@ -701,6 +726,7 @@ impl<'o> MetadataDecoder<'o> {
             .bytes
             .get(self.position..end)
             .ok_or_else(|| Error::invalid_argument("truncated rocm metadata"))?;
+
         self.position = end;
         Ok(bytes)
     }
@@ -739,6 +765,7 @@ impl<'o> MetadataDecoder<'o> {
                     .map_err(|_| Error::invalid_argument("rocm metadata is not UTF-8"))?,
             ));
         }
+
         if length > 128 || length > self.bytes.len() - self.position {
             return Err(Error::invalid_argument("rocm metadata container exceeds limits"));
         }
@@ -853,6 +880,7 @@ mod tests {
     #[test]
     fn test_rocm_kernel_artifact_new_invalid_entry_and_arguments() {
         let image: Arc<[u8]> = Arc::from(VECTOR_IMAGE);
+
         assert!(matches!(
             vector(Arc::clone(&image), "missing", "gfx942", 3),
             Err(Error::InvalidArgument { message }) if message == "rocm entry function or kernel descriptor is missing",
@@ -953,6 +981,7 @@ mod tests {
         let marker = b".uses_dynamic_stack\xc2";
         let position = image.windows(marker.len()).position(|window| window == marker).unwrap() + marker.len() - 1;
         image[position] = 0xc3;
+
         assert!(matches!(
             vector(image.into(), "ryft_kernel", "gfx942", 3),
             Err(Error::InvalidArgument { message }) if message == "unsupported rocm kernel argument or execution ABI",
@@ -961,8 +990,8 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_artifact_new_required_workgroup_size() {
-        // Substitute a MessagePack array for an optional field of the same encoded length. These are metadata
-        // checks only. The vector program itself was compiled for 256 threads.
+        // Substitute a MessagePack array for an optional field of the same encoded length. These are metadata checks
+        // only. The vector program itself was compiled for 256 threads.
         let mut image = VECTOR_IMAGE.to_vec();
         let marker = b"\xb8.uniform_work_group_size\x01";
         let start = image.windows(marker.len()).position(|window| window == marker).unwrap();
@@ -978,6 +1007,7 @@ mod tests {
         let artifact =
             RocmKernelArtifact::new(Arc::from(image.as_slice()), "ryft_kernel", "gfx942", 3, dimensions).unwrap();
         assert_eq!(artifact.required_block, Some([64, 1, 1]));
+
         let reshaped = RocmKernelLaunchDimensions::new([1; 3], [32, 2, 1], 0).unwrap();
         assert!(matches!(
             artifact.with_launch_dimensions(reshaped),
@@ -999,6 +1029,7 @@ mod tests {
         let changed = artifact
             .with_launch_dimensions(RocmKernelLaunchDimensions::new([4, 1, 1], [256, 1, 1], 0).unwrap())
             .unwrap();
+
         assert_eq!(changed.launch_dimensions().grid(), [4, 1, 1]);
         assert_eq!(changed.content_hash(), artifact.content_hash());
         assert!(Arc::ptr_eq(&changed.image, &artifact.image));
@@ -1061,6 +1092,7 @@ mod tests {
         let mut image = VECTOR_IMAGE.to_vec();
         image[48..52].copy_from_slice(&0xb4cu32.to_le_bytes());
         let artifact = vector(image.into(), "ryft_kernel", "gfx942", 3).unwrap();
+
         assert_eq!(artifact.validate_device("gfx942:sramecc-:xnack+"), Ok(()));
         assert_eq!(
             artifact.validate_device("gfx942:sramecc+:xnack+"),

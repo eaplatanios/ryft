@@ -9,12 +9,25 @@ API_TABLES = ("CUPTI_ACTIVITY_KIND_RUNTIME", "CUPTI_ACTIVITY_KIND_DRIVER")
 FIELDS = "start,end,deviceId,streamId,correlationId,graphNodeId"
 
 
-def extract(db: sqlite3.Connection, source: Path) -> None:
+def extract(db: sqlite3.Connection, source: Path, *, invocations: bool = False) -> None:
     """Build a minimal re-readable trace. Exclude process information, addresses and unrelated strings."""
     db.execute("ATTACH DATABASE ? AS raw", (source.resolve().as_uri() + "?mode=ro",))
     tables = {r[0] for r in db.execute("SELECT name FROM raw.sqlite_master WHERE type='table'")}
     if not tables.intersection(API_TABLES):
         raise ValueError("missing CUDA API trace")
+    if invocations:
+        # Retain only thread equality. Compiler workers can issue the same kernels as a measured call.
+        driver = next(table for table in reversed(API_TABLES) if table in tables)
+        db.execute("CREATE TABLE Devices AS SELECT cudaId, uuid FROM raw.TARGET_INFO_CUDA_DEVICE")
+        db.execute(f"""
+            CREATE TABLE DriverCalls AS
+            SELECT a.start, a.end, dense_rank() OVER (ORDER BY a.globalTid) AS thread,
+                   a.correlationId, a.returnValue, s.value AS name,
+                   k.registersPerThread AS registers, k.staticSharedMemory + k.dynamicSharedMemory AS shared
+            FROM raw.{driver} a JOIN raw.StringIds s ON a.nameId = s.id
+            LEFT JOIN raw.CUPTI_ACTIVITY_KIND_KERNEL k USING(correlationId)
+            WHERE a.globalTid IS NOT NULL AND (s.value LIKE 'cuLaunchKernel%' OR s.value LIKE 'cuLaunchHostFunc%')
+        """)
     symbols = []
     for table in API_TABLES:
         if table in tables:

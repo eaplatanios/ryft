@@ -16,9 +16,9 @@
 //! # Ownership and Completion
 //!
 //! These adapters borrow resources owned by XLA and PJRT. They neither allocate device memory nor take ownership of
-//! buffers, streams, or CUDA contexts. Constructing a launch frame does not submit work, and successful submission
-//! does not establish device completion. The enclosing runtime must preserve input readiness, output dependencies,
-//! and resource lifetimes through completion of the enqueued work. Rust borrows alone do not enforce these
+//! buffers, streams, or CUDA contexts. Constructing a launch frame does not submit work, and successful submission does
+//! not establish device completion. The enclosing runtime must preserve input readiness, output dependencies, and
+//! resource lifetimes through completion of the enqueued work. Rust borrows alone do not enforce these
 //! asynchronous obligations.
 //!
 //! Keep the launcher available for reuse, then call [`CudaKernelLauncher::shutdown`] while the CUDA contexts it has
@@ -29,10 +29,10 @@
 //! # Errors
 //!
 //! The adapters use this crate's [`Error`] so construction and submission share the launcher's error type. Failures
-//! querying PJRT or XLA metadata become [`Error::Integration`], while non-CUDA clients, devices without CUDA
-//! capability attributes, invalid device pointers, unsupported stream handles, and unsupported version encodings
-//! produce [`Error::InvalidArgument`]. No adapter can establish that an arbitrary raw address belongs to a live CUDA
-//! allocation or that an FFI context actually represents a CUDA invocation.
+//! querying PJRT or XLA metadata become [`Error::Integration`], while non-CUDA clients, devices without CUDA capability
+//! attributes, invalid device pointers, unsupported stream handles, and unsupported version encodings produce
+//! [`Error::InvalidArgument`]. No adapter can establish that an arbitrary raw address belongs to a live CUDA allocation
+//! or that an FFI context actually represents a CUDA invocation.
 
 use std::str::FromStr;
 
@@ -144,6 +144,7 @@ impl DeviceExtension for Device<'_> {
                 )));
             }
         };
+
         parse_cuda_compute_capability(attribute)
     }
 }
@@ -180,10 +181,12 @@ impl<'o> FfiBufferExtension<'o> for FfiBuffer<'o> {
                 self.element_type(),
             )));
         }
+
         let count = self.element_count().map_err(|error| Error::invalid_argument(error.to_string()))?;
         if count == 0 {
             return Err(Error::invalid_argument("CUDA kernel pointer arguments require non-empty FFI buffers"));
         }
+
         // SAFETY: The constructor rejects null. The caller keeps the allocation live for `'o` and through device
         // completion or confines a synthetic address to a mock.
         let pointer = unsafe { CudaDevicePointer::from_c_api(self.data()) }?;
@@ -213,8 +216,8 @@ pub trait FfiExecutionContextExtension<'o> {
     /// A non-null, non-default stream must belong to a CUDA XLA FFI invocation. Its owning CUDA context, the stream,
     /// and referenced allocations must remain live for `'o` and through completion of the enqueued work. The context
     /// must be current when required by [`CudaKernelLauncher::launch`], and the caller must satisfy that function's
-    /// access, ordering, and graph capture requirements. A mock runtime may supply an opaque stream identity only if
-    /// it stays confined to the mock and never reaches CUDA.
+    /// access, ordering, and graph capture requirements. A mock runtime may supply an opaque stream identity only if it
+    /// stays confined to the mock and never reaches CUDA.
     ///
     /// This function exposes the raw stream owned by the runtime inside a [`CudaKernelLaunch`] for interoperability
     /// with [`CudaKernelLauncher`]. It is unsafe because the FFI handle neither proves that it is a CUDA stream nor
@@ -260,6 +263,7 @@ pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, 
                 "invalid CUDA PJRT platform version `{platform_version}`, expected `cuda <encoded-version>`",
             ))
         })?;
+
     let encoded_version = digits.parse::<u32>().map_err(|_| {
         Error::invalid_argument("the encoded CUDA version cannot be represented by the CUDA Driver API")
     })?;
@@ -319,6 +323,7 @@ mod tests {
         // SAFETY: The caller passes valid arguments, and only this callback reads the synthetic context, which points
         // to a live local stream handle cell.
         let arguments = unsafe { &mut *arguments };
+
         // SAFETY: `call_frame` initialized `context` with `stream.as_ptr().cast()`, which outlives the callback.
         arguments.stream = unsafe { *arguments.context.cast::<*mut c_void>() };
         ptr::null_mut()
@@ -353,6 +358,7 @@ mod tests {
         if let Some((major, client)) = cuda_client()? {
             let mut launcher = client.cuda_kernel_launcher().unwrap();
             assert_eq!(launcher.cuda_version(), CudaVersion::new(major, 0).unwrap());
+
             // SAFETY: No modules were preloaded or launched into this fresh launcher.
             assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
         }
@@ -372,6 +378,7 @@ mod tests {
         if let Some((major, client)) = cuda_client()? {
             let mut launcher = client.cuda_kernel_launcher_with_cache_limits(limits).unwrap();
             assert_eq!(launcher.cuda_version(), CudaVersion::new(major, 0).unwrap());
+
             // SAFETY: No modules were preloaded or launched into this fresh launcher.
             assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
         }
@@ -392,14 +399,17 @@ mod tests {
             let capability = device.cuda_compute_capability().unwrap();
             assert_eq!(device.attribute("compute_capability")?, &PjrtValue::String(capability.to_string()));
         }
+
         Ok(())
     }
 
     #[test]
     fn test_ffi_buffer_extension_cuda_kernel_argument() {
         let mut raw_buffer = scalar_buffer(XLA_FFI_DataType_S32, 0x1234);
+
         // SAFETY: `raw_buffer` is a valid stack descriptor whose `dimensions` pointer is null only while `rank == 0`.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
+
         // SAFETY: The sentinel address is only inspected as a handle value and never dereferenced on host or device.
         let argument = unsafe { buffer.cuda_kernel_argument() };
         assert_eq!(argument, Ok(CudaKernelArgument::DevicePointer(test_device_pointer(0x1234))));
@@ -408,6 +418,7 @@ mod tests {
         raw_buffer.data = ptr::null_mut();
         // SAFETY: `raw_buffer` remains a valid rank-0 descriptor.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
+
         // SAFETY: Null pointer rejection happens before constructing a `CudaDevicePointer`.
         assert!(matches!(
             unsafe { buffer.cuda_kernel_argument() },
@@ -421,6 +432,7 @@ mod tests {
             raw_buffer.data_type = data_type;
             // SAFETY: `raw_buffer` remains a valid rank-0 descriptor.
             let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
+
             // SAFETY: Invalid/token element types are rejected before constructing a `CudaDevicePointer`.
             assert!(matches!(
                 unsafe { buffer.cuda_kernel_argument() },
@@ -428,22 +440,26 @@ mod tests {
                     if message == format!("CUDA kernel pointer arguments do not support `{expected_name}` FFI buffers"),
             ));
         }
+
         raw_buffer.data_type = XLA_FFI_DataType_S32;
         let zero_dimensions = [0i64];
         raw_buffer.rank = 1;
         raw_buffer.dimensions = zero_dimensions.as_ptr();
         // SAFETY: `zero_dimensions` outlives `buffer` and has length `raw_buffer.rank`.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
+
         // SAFETY: Zero-element buffers are rejected before constructing a `CudaDevicePointer`.
         assert!(matches!(
             unsafe { buffer.cuda_kernel_argument() },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel pointer arguments require non-empty FFI buffers",
         ));
+
         let negative_dimensions = [-1i64];
         raw_buffer.dimensions = negative_dimensions.as_ptr();
         // SAFETY: `negative_dimensions` outlives `buffer` and has length `raw_buffer.rank`.
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
+
         // SAFETY: Negative extents are rejected before constructing a `CudaDevicePointer`.
         assert!(matches!(
             unsafe { buffer.cuda_kernel_argument() },
@@ -463,6 +479,7 @@ mod tests {
         let raw_stream = ptr::without_provenance_mut(0x40);
         let stream = Cell::new(raw_stream);
         let mut raw = call_frame(&table, &stream);
+
         // SAFETY: `raw` references `table` and `stream`, both of which outlive `frame`.
         let frame = unsafe { FfiCallFrame::from_c_api(&mut raw) }.unwrap();
         let context = frame.context().unwrap();
@@ -471,10 +488,12 @@ mod tests {
             CudaKernelArgument::Scalar(CudaScalarValue::I64(-7)),
         ];
         assert_eq!(context.stream(), Ok(raw_stream));
+
         // SAFETY: The sentinel stream handle is only wrapped and compared, never submitted to a CUDA driver.
         let launch = unsafe { context.cuda_kernel_launch(arguments) }.unwrap();
         assert_eq!(launch.stream(), test_stream(0x40));
         assert_eq!(launch.arguments(), &arguments);
+
         // SAFETY: As above, `raw_stream` is never submitted to a CUDA driver.
         assert_eq!(unsafe { context.cuda_kernel_launch([]) }.unwrap().arguments(), &[]);
 
@@ -485,6 +504,7 @@ mod tests {
             unsafe { context.cuda_kernel_launch(arguments) },
             Err(Error::InvalidArgument { message, .. }) if message == "CUDA stream handle is a null pointer",
         ));
+
         for default_stream in [1usize, 2] {
             stream.set(ptr::without_provenance_mut(default_stream));
             // SAFETY: Default stream sentinels are rejected before constructing a `CudaStream`.
@@ -497,9 +517,11 @@ mod tests {
         // A missing FFI entry point remains an integration error rather than being mistaken for a null stream.
         let missing = XLA_FFI_Api { XLA_FFI_Stream_Get: None, ..table };
         let mut raw = call_frame(&missing, &stream);
+
         // SAFETY: `raw` references `missing` and `stream`, both of which outlive `frame`.
         let frame = unsafe { FfiCallFrame::from_c_api(&mut raw) }.unwrap();
         let context = frame.context().unwrap();
+
         // SAFETY: Missing `XLA_FFI_Stream_Get` is rejected before constructing a `CudaStream`.
         assert!(matches!(
             unsafe { context.cuda_kernel_launch(arguments) },

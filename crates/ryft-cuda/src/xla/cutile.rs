@@ -1,19 +1,18 @@
 //! XLA custom calls for cuTile [`CompiledKernel`] output through the shared CUDA artifact handler.
 //!
-//! The cuTile compiler in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument
-//! expansion. [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the
-//! [`VerifiedKernel`] boundary and delegates custom call construction and payload persistence to
-//! [`CudaKernelCustomCallAdapter`]. A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the
-//! [`Target`] against live [`KernelExecutionFacts`], requiring an exact compute capability match on every device.
-//! When embedding an artifact directly, use [`KernelTarget::admit_execution`] to check those facts before execution.
-//! The [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
-//! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
+//! The cuTile compiler in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument expansion.
+//! [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the [`VerifiedKernel`]
+//! boundary and delegates custom call construction and payload persistence to [`CudaKernelCustomCallAdapter`]. A
+//! [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the [`Target`] against live
+//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. When embedding an artifact
+//! directly, use [`KernelTarget::admit_execution`] to check those facts before execution. The
+//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider) accepts
+//! ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
-//! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration
-//! and lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source
-//! digest. Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the
-//! compiler and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler
-//! to run.
+//! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration and
+//! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source digest.
+//! Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler
+//! and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
 
 use std::borrow::Cow;
 
@@ -62,14 +61,16 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
                 message: "cuTile parameter types differ from the logical kernel boundary".to_owned(),
             });
         }
+
         if output.semantic_key() != kernel.definition().semantic_key()? {
             return Err(KernelCallError::Invalid {
                 message: "cuTile artifact belongs to a different kernel definition".to_owned(),
             });
         }
+
         // A `DimensionFromScalar` proved safe by the input type or by loop bounds may still carry
-        // `EffectClass::OrderedAssertion` in the core program. Preserve the verified XLA assertion token chain
-        // even when lowering has eliminated the check.
+        // `EffectClass::OrderedAssertion` in the core program. Preserve the verified XLA assertion token chain even
+        // when lowering has eliminated the check.
         let assertions = kernel.effects().classes().contains(EffectClass::OrderedAssertion);
         CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET, output.arguments())
             .with_row_major_layouts(true)
@@ -86,6 +87,7 @@ impl KernelTarget for Target {
                 message: "cuTile requires a CUDA 12.0 or newer PJRT platform".to_owned(),
             });
         }
+
         if !facts.has_ffi_extension()
             || facts.pjrt_version().major != VERSION.major
             || facts.pjrt_version().minor < VERSION.minor
@@ -94,11 +96,13 @@ impl KernelTarget for Target {
                 message: "cuTile requires a compatible PJRT FFI extension".to_owned(),
             });
         }
+
         if facts.devices().is_empty() {
             return Err(KernelCallError::Invalid {
                 message: "cuTile execution requires at least one CUDA device".to_owned(),
             });
         }
+
         let (major, minor) = self.compute_capability();
         let capability = Value::String(format!("{major}.{minor}"));
         for device in facts.devices() {
@@ -108,6 +112,7 @@ impl KernelTarget for Target {
                 });
             }
         }
+
         Ok(())
     }
 }
@@ -167,6 +172,7 @@ mod tests {
         let (definition, output) = fixture_output();
         let verified = definition.verify().unwrap();
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
+
         assert_eq!(raw.effect_class(), None);
         assert_eq!(raw.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
         assert_eq!(raw.input_output_aliases(), &[CustomCallInputOutputAlias::new(0, 0)]);
@@ -174,11 +180,13 @@ mod tests {
             raw.attributes().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
             [RUNTIME_REQUIREMENTS_ATTRIBUTE, "ryft.cuda.image", "ryft.cuda.metadata", "ryft.cuda.sha256"],
         );
+
         let (decoded, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap();
         assert_eq!(decoded.parameters(), output.arguments());
         assert!(decoded.row_major_layouts());
         assert!(!decoded.assertions());
         assert_eq!(&artifact, output.artifact());
+
         let custom_call =
             KernelCustomCall::from_output(&verified, output.configuration_key(), &output, &CuTileCustomCallAdapter)
                 .unwrap();
@@ -221,8 +229,8 @@ mod tests {
         let copy = copy.verify().unwrap();
         let output = fixture_output_for(&sum);
 
-        // Both bodies declare the same arrays. Restoring the sum as a copy could drop the second input's
-        // snapshot and enable sections that advance just the first input and the output.
+        // Both bodies declare the same arrays. Restoring the sum as a copy could drop the second input's snapshot and
+        // enable sections that advance just the first input and the output.
         let raw = CuTileCustomCallAdapter.custom_call(&sum, &output).unwrap();
         assert!(matches!(
             CudaKernelCustomCallAdapter::from_custom_call(&copy, &raw),
@@ -264,12 +272,14 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mismatched_parameter: KernelDefinition =
             KernelDefinition::trace(mismatched_parameter_call, |(references, _)| {
                 references[0].write(&references[0].read()?)
             })
             .unwrap();
         let mismatched_parameter = mismatched_parameter.verify().unwrap();
+
         assert!(matches!(
             CuTileCustomCallAdapter.custom_call(&mismatched_parameter, &output),
             Err(KernelCallError::Invalid { message })
@@ -285,6 +295,7 @@ mod tests {
             })
             .unwrap();
         let mismatched_body = mismatched_body.verify().unwrap();
+
         assert!(matches!(
             CuTileCustomCallAdapter.custom_call(&mismatched_body, &output),
             Err(KernelCallError::Invalid { message })
@@ -305,6 +316,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let dimension_definition: KernelDefinition = KernelDefinition::trace(dimension_call, |(references, _)| {
             let context = references[0].context();
             let raw = references[0].read()?;
@@ -317,6 +329,7 @@ mod tests {
                     std::slice::from_ref(&raw),
                 )?
                 .remove(0);
+
             let scalar = context
                 .bind(
                     ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation),
@@ -327,6 +340,7 @@ mod tests {
             references[1].write(&scalar)
         })
         .unwrap();
+
         let dimension_verified = dimension_definition.verify().unwrap();
         let dimension_output = fixture_output_for(&dimension_verified);
         let dimension_raw = CuTileCustomCallAdapter.custom_call(&dimension_verified, &dimension_output).unwrap();
@@ -346,14 +360,16 @@ mod tests {
 
     #[test]
     fn test_cu_tile_custom_call_adapter_custom_call_cache_update() {
-        // Although both checked tile coordinates are constant, the custom call must still sequence assertion
-        // effects and alias its result to the cache, retaining elements outside the selected dynamic row.
+        // Although both checked tile coordinates are constant, the custom call must still sequence assertion effects
+        // and alias its result to the cache, retaining elements outside the selected dynamic row.
         let definition = cache_update();
         let verified = definition.verify().unwrap();
         let output = fixture_output_for(&verified);
         let raw = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
+
         assert_eq!(raw.effect_class(), Some(EffectClass::OrderedAssertion));
         assert_eq!(raw.input_output_aliases(), &[CustomCallInputOutputAlias::new(2, 0)]);
+
         let (decoded, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &raw).unwrap();
         assert!(decoded.assertions());
         assert_eq!(decoded.parameters(), output.arguments());
@@ -420,6 +436,7 @@ mod tests {
             Err(KernelCallError::Invalid { message })
                 if message == "cuTile requires a compatible PJRT FFI extension",
         ));
+
         let mut incompatible_versions = vec![
             Version { major: VERSION.major + 1, minor: VERSION.minor },
             Version { major: VERSION.major + 1, minor: VERSION.minor + 1 },
@@ -427,6 +444,7 @@ mod tests {
         if let Some(older_minor) = VERSION.minor.checked_sub(1) {
             incompatible_versions.push(Version { major: VERSION.major, minor: older_minor });
         }
+
         for incompatible_version in incompatible_versions {
             let execution = KernelExecutionFacts::new(
                 "CUDA",
@@ -436,6 +454,7 @@ mod tests {
                 BTreeMap::new(),
                 vec![device("12.1")],
             );
+
             assert!(matches!(
                 target.admit_execution(&execution),
                 Err(KernelCallError::Invalid { message })
