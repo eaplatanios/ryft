@@ -731,7 +731,8 @@ impl KernelCodeGenerator {
             }
 
             /// Groups a fixed number of requests in one packet. Prepare each request with [`Self::prepare_inputs`]
-            /// and pass them to the group's `try_pack` function in the same order as the staged calls.
+            /// and pass them to the group's `try_pack` function in the same order as the staged calls. Use
+            /// `try_pack_partial` to fill any vacant lanes and [`Self::unpack_group`] to recover the inputs.
             /// Pass the required field alignment in bytes. Use `1` for dense packing.
             ///
             /// # Errors
@@ -818,6 +819,26 @@ impl KernelCodeGenerator {
                 let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
                 #unpack
                 ::core::result::Result::Ok(#results)
+            }
+
+            /// Recovers the inputs of each lane in batch order, including padding in vacant lanes.
+            /// Each element has the same form as the result of [`Self::unpack`].
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the request batch or packed type differs or an array operation fails.
+            #[allow(clippy::type_complexity)]
+            pub fn unpack_group<const __KERNEL_LANES: ::core::primitive::usize, __KernelValue>(
+                &self,
+                __kernel_group: &#kernels::KernelInputGroup<__KERNEL_LANES>,
+                __kernel_packed: &__KernelValue,
+            ) -> ::core::result::Result<[#result; __KERNEL_LANES], #core::ProgramError>
+            where
+                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
+                    + #core::ConvertElementType,
+            {
+                let __kernel_inputs = __kernel_group.unpack_fields::<#count, _>(&self.batch, __kernel_packed)?;
+                ::core::result::Result::Ok(__kernel_inputs.map(|[#(#fields),*]| #results))
             }
 
             /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
@@ -4149,6 +4170,7 @@ mod tests {
                 "try_pack",
                 "prepare_inputs",
                 "unpack",
+                "unpack_group",
                 "try_submit",
                 "try_dispatch",
             ],
