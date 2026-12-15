@@ -5,8 +5,6 @@
 //! complete. Explicit cleanup skips context synchronization when all modules in a partition are already idle and
 //! otherwise synchronizes each affected context at most once before releasing its modules.
 
-// TODO(eaplatanios): Review this.
-
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +14,6 @@ use crate::artifacts::CudaKernelContentAddress;
 use crate::drivers::{CudaContext, CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
 use crate::launches::CudaLaunchParameters;
 use crate::{CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunch, CudaStream, CudaVersion, Error, ffi};
-
-// TODO(eaplatanios): Review this module.
 
 /// Resource limits applied independently to each CUDA context and device kernel cache partition.
 ///
