@@ -211,7 +211,7 @@ pub trait ScanType:
             &body_input_types[..carry_count],
             &body_output_types[..carry_count],
         )?;
-        if carry_types != &body_input_types[..carry_count] {
+        if carry_types != body_input_types[..carry_count] {
             check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
                 &body_input_types[..carry_count],
                 &body_output_types[..carry_count],

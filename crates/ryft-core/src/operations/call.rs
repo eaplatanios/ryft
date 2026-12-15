@@ -1109,7 +1109,7 @@ impl CallOperation<ArrayIrType> {
                             })
                             .filter(|sharding| {
                                 let reshard = ReshardOperation::new(sharding.clone());
-                                reshard.infer_output_types(&[actual.clone()], &[]).is_ok()
+                                reshard.infer_output_types(std::slice::from_ref(actual), &[]).is_ok()
                             })
                             .map(Cow::Owned),
                     }

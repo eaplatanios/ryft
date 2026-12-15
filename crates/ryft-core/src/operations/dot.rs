@@ -1082,7 +1082,7 @@ impl Operation for DotOperation {
                 operation.field("precision", self.precision)?;
             }
             if let Some(accumulation_type) = self.accumulation_type {
-                operation.field("accumulation_type", &accumulation_type)?;
+                operation.field("accumulation_type", accumulation_type)?;
             }
             if let Some(output_sharding) = &self.output_sharding {
                 operation.field("output_sharding", output_sharding)?;
@@ -2372,7 +2372,7 @@ impl Array {
                 .iter()
                 .any(|axis| self.r#type().dimension(*axis).value() == Some(0))
         {
-            return Self::from_fn_elements(output_type, |_| Ok(T::zero()?));
+            return Self::from_fn_elements(output_type, |_| T::zero());
         }
 
         // Floating-point elements narrower than `f32` accumulate at `f32` and round once to their own element type,
@@ -2525,15 +2525,14 @@ impl Array {
                     .dimensions()
                     .iter()
                     .enumerate()
-                    .filter_map(|(axis, dimension)| {
-                        (axis != rhs_group_axis).then(|| {
-                            let is_prefix_axis = dot_dimensions
-                                .lhs_batching_dimensions()
-                                .iter()
-                                .zip(dot_dimensions.rhs_batching_dimensions())
-                                .any(|(lhs_axis, rhs_axis)| *rhs_axis == axis && prefix_axes.contains(lhs_axis));
-                            Dimension::Static(if is_prefix_axis { 1 } else { *dimension })
-                        })
+                    .filter(|(axis, _)| *axis != rhs_group_axis)
+                    .map(|(axis, dimension)| {
+                        let is_prefix_axis = dot_dimensions
+                            .lhs_batching_dimensions()
+                            .iter()
+                            .zip(dot_dimensions.rhs_batching_dimensions())
+                            .any(|(lhs_axis, rhs_axis)| *rhs_axis == axis && prefix_axes.contains(lhs_axis));
+                        Dimension::Static(if is_prefix_axis { 1 } else { *dimension })
                     })
                     .collect(),
             );
@@ -2555,7 +2554,7 @@ impl Array {
             dot_dimensions.rhs_contracting_dimensions()[contracting_position]
         });
 
-        let mut output = Self::from_fn_elements(output_type, |_| Ok(T::zero()?))?;
+        let mut output = Self::from_fn_elements(output_type, |_| T::zero())?;
         for prefix in 0..prefix_count {
             // Decode the group sizes prefix coordinate and restrict both inputs and the output window to it.
             let mut remainder = prefix;
