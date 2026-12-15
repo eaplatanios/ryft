@@ -159,9 +159,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - The same module provides `name::prepare` to [customize a call](#customizing-a-call) and `name::specialize`
 ///     to reuse the same definition and argument checks across calls.
 ///
-/// A [symbolic grid](#symbolic-grids) or a [target-specific operation family](#target-specific-operations) generates
-/// only the definition module. To share part of a computation across kernels, call a [Rust helper](#rust-helpers) or
-/// write an [inline helper](#inline-helpers) in kernel syntax. Both add operations to the caller's program.
+/// A kernel with a [symbolic grid](#symbolic-grids), a [target-specific operation family](#target-specific-operations)
+/// or a peer binding generates only the definition module. To share part of a computation across kernels, call a
+/// [Rust helper](#rust-helpers) or write an [inline helper](#inline-helpers) in kernel syntax. Both add operations to
+/// the caller's program.
 ///
 /// For example, `add(&left, &right)` below returns the sum of two vectors on success. Calling
 /// `add::definition(&left_type, &right_type)` builds the corresponding definition without running the kernel.
@@ -374,14 +375,22 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// `F32`) or an element type parameter, `R` is an integer literal, and `S` is shape metadata.
 ///
 ///   - `#[input(data_type = D, rank = R, ...)]` on `&Array` declares a read-only argument.
+///   - `#[input(peer = local, ...)]` on `&Array` reads the array that the other device of a pair supplies for an
+///     earlier `input` named `local`. The peer inherits its full type from `local` and selects its own window.
 ///   - `#[output(data_type = D, shape = S, ...)]` on `&mut Array` declares a write-only result. The kernel must
 ///     initialize every element. It can accumulate into a window after initializing it, as in `matmul` above.
+///   - `#[output(peer, data_type = D, shape = S, ...)]` on `&mut Array` writes a complete result for the other
+///     device. Only stores are allowed. Neither device can read this result until both finish the call.
 ///   - `#[inout(data_type = D, rank = R, ...)]` on `&mut Array` declares a read-write argument, which is also a result
 ///     that holds its updated value.
 ///   - `#[prefetch(data_type = D)]` on `&Array` declares a rank-0 integer argument whose value is available to the
 ///     window mappings and, as a staged value, to the body. The generated functions take arguments in declaration
 ///     order. The underlying kernel operation and the [prepared arguments](#customizing-a-call) put prefetched values
 ///     after the other inputs.
+///
+/// With either kind of peer binding, pass only the local input types to `name::definition` to construct a `PeerKernel`.
+/// Both devices must supply all local inputs before either starts. Peer kernels require a concrete grid and portable
+/// operations. They do not support `batch`, `inout`, or `prefetch`.
 ///
 /// The `input`, `output`, and `inout` annotations may also declare the window of their parameter that each program
 /// accesses. The default window covers the whole array.

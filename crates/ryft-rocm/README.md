@@ -211,7 +211,7 @@ cargo test -p ryft-rocm
 cargo test -p ryft-rocm --features xla
 ```
 
-## Roadmap to Feature Completeness
+## Roadmap
 
 The first milestone is a verified path from a kernel compiled by Ryft's Triton backend to the same numerical result
 through both a direct HIP launch and an XLA custom call. Kernel compilation stays in [`ryft-triton`][ryft-triton].

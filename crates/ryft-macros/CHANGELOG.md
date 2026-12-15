@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     choose the number of buffers and `window` to trace a compact loop with a staged tile index.
   - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`.
     Each element participates in the same alias checks as the other arguments.
+  - Added `#[input(peer = local)]` to read an input on the other device of a pair and `#[output(peer, ...)]`
+    to write a result for that device. The generated `definition` function takes only local input types and
+    returns a `PeerKernel`.
 
 ### Changed
 
