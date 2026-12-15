@@ -4,25 +4,22 @@
 //! and [`CudaDevicePointer`] values and keeps the underlying resources live through asynchronous execution. Each
 //! [`CudaKernelArgument`] exposes its native storage directly for the driver to copy during submission.
 
-// TODO(eaplatanios): Review this.
-
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
+use serde::{Deserialize, Serialize};
+
+#[cfg(any(feature = "cutile", feature = "xla"))]
 use ryft_core::{
     bf16, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz,
     f8e5m3fnu, f8e8m0fnu, f16,
 };
-#[cfg(any(feature = "cutile", feature = "xla"))]
-use serde::{Deserialize, Serialize};
 
 use crate::artifacts::CudaInputSnapshots;
 use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, ffi};
-
-// TODO(eaplatanios): Review this module.
 
 /// Scalar value supplied in one CUDA kernel launch frame.
 ///
@@ -254,7 +251,7 @@ impl Hash for CudaScalarValue {
 
 /// Borrowed, non-null CUDA device pointer supplied by an external runtime.
 ///
-/// Optional null pointer parameters are not represented by this API.
+/// Optional null pointer parameters are not represented with this API.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaDevicePointer<'o> {
     /// Non-null CUDA device address.
@@ -394,6 +391,7 @@ macro_rules! impl_cuda_scalar_from {
             }
         }
     };
+
     // Converts a bit-backed `ryft_core` floating-point type via `to_bits()`.
     (@bits $source:ty, $variant:ident) => {
         #[cfg(any(feature = "cutile", feature = "xla"))]
@@ -531,24 +529,30 @@ impl<'o> CudaKernelLaunch<'o> {
                 self.arguments.len(),
             )));
         }
+
         for (index, (expected, argument)) in expected.iter().zip(self.arguments.iter()).enumerate() {
             let actual = argument.r#type();
             if *expected != actual {
                 return Err(Error::invalid_argument(format!(
-                    "CUDA kernel `{}` parameter {index} expects `{expected}` but received `{actual}`",
+                    "CUDA kernel `{}` parameter {} expects `{}` but received `{}`",
                     artifact.symbol(),
+                    index,
+                    expected,
+                    actual,
                 )));
             }
+
             if let CudaKernelArgument::Scalar(value) = argument {
                 value.validate()?;
             }
         }
+
         Ok(())
     }
 }
 
-/// Native parameter pointers borrowing one validated launch frame. Only overlapping inputs need additional
-/// storage. The driver copies each pointer value during submission, including any rebased pointers.
+/// Native parameter pointers borrowing one validated launch frame. Only overlapping inputs need additional storage.
+/// The driver copies each pointer value during submission, including any rebased pointers.
 #[derive(Default)]
 pub(crate) struct CudaLaunchParameters<'o> {
     /// Addresses of the host values passed to `cuLaunchKernel`.
@@ -576,6 +580,7 @@ impl<'o> CudaLaunchParameters<'o> {
                 let CudaKernelArgument::DevicePointer(pointer) = arguments[slot] else { unreachable!() };
                 pointer.pointer.addr().get()
             });
+
             for (slot, source, bytes) in conflicts {
                 if let Some(output) = snapshots.section_output(artifact.launch_dimensions()) {
                     let CudaKernelArgument::DevicePointer(pointer) = arguments[output] else { unreachable!() };
@@ -586,7 +591,7 @@ impl<'o> CudaLaunchParameters<'o> {
                         scratch_bytes = size;
                     }
 
-                    // As in memmove, start at the end when shifting right. Each store then misses every
+                    // As in `memmove`, start at the end when shifting right. Each store then misses every
                     // unread section. Within a section blocks can run in any order, so snapshot it if needed.
                     for index in 0..count {
                         let section = if source < destination { count - 1 - index } else { index };
@@ -599,6 +604,7 @@ impl<'o> CudaLaunchParameters<'o> {
                             output: Some((output, (destination + offset) as u64)),
                         });
                     }
+
                     break;
                 }
 
@@ -618,6 +624,7 @@ impl<'o> CudaLaunchParameters<'o> {
                 });
             }
         }
+
         Ok(Self { pointers, bindings, scratch_bytes, owner: PhantomData })
     }
 
@@ -631,8 +638,8 @@ impl<'o> CudaLaunchParameters<'o> {
         if self.section_addresses().is_some() { CudaInputSnapshots::SECTIONS } else { 1 }
     }
 
-    /// Returns the input and output addresses of the first section in execution order. The driver uses
-    /// these to check whether both allocations support CUDA graph updates.
+    /// Returns the input and output addresses of the first section in execution order. The driver uses these to check
+    /// whether both allocations support CUDA graph updates.
     pub(crate) fn section_addresses(&self) -> Option<(u64, u64)> {
         let binding = self.bindings.first()?;
         Some((binding.source, binding.output?.1))
@@ -643,9 +650,9 @@ impl<'o> CudaLaunchParameters<'o> {
         if self.pointers.is_empty() { ptr::null_mut() } else { self.pointers.as_mut_ptr() }
     }
 
-    /// Binds the native arguments for one section and yields the copies that must precede its kernel.
-    /// Call once per section in order with enough scratch for the whole frame. Both ordinary submission
-    /// and graph node updates use the same argument storage and copy offsets.
+    /// Binds the native arguments for one section and yields the copies that must precede its kernel. Call once per
+    /// section in order with enough scratch for the whole frame. Both ordinary submission and graph node updates use
+    /// the same argument storage and copy offsets.
     pub(crate) fn bind(&mut self, scratch: u64, section: usize) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
         let bindings =
             if self.section_count() == 1 { &mut self.bindings[..] } else { &mut self.bindings[section..=section] };
@@ -662,6 +669,7 @@ impl<'o> CudaLaunchParameters<'o> {
                 self.pointers[*slot] = ptr::from_ref(address).cast_mut().cast();
             }
         }
+
         bindings
             .iter()
             .filter(|binding| binding.bytes != 0)
@@ -789,16 +797,18 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+
     #[cfg(feature = "cutile")]
     use ryft_core::{Add, ArrayType, DataType, ReferenceRead, ReferenceWrite};
     #[cfg(feature = "cutile")]
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 
+    use crate::tests::test_artifact;
+
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::CompiledKernel;
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
-    use crate::tests::test_artifact;
 
     use super::*;
 
