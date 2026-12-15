@@ -1,5 +1,4 @@
-//! Policies that decide when a [`training::Checkpointer`](crate::training::Checkpointer) saves a checkpoint,
-//! mirroring `save_decision_policy.py` of the training API of Orbax.
+//! Policies that decide when a [`training::Checkpointer`](crate::training::Checkpointer) saves a checkpoint.
 //!
 //! A [`SaveDecisionPolicy`] decides whether to save a step, given the [`CheckpointMetadata`] of the checkpoints that
 //! already exist, ordered from the oldest to the newest, and a [`DecisionContext`] that says whether a save is in
@@ -16,17 +15,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::errors::CheckpointError;
+use crate::CheckpointError;
 use crate::training::CheckpointMetadata;
 
 // TODO(eaplatanios): Review this module.
 
-/// State of the process that a [`SaveDecisionPolicy`] decides in, which mirrors the `DecisionContext` of Orbax.
+/// Process state available to a [`SaveDecisionPolicy`] when it evaluates a step.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DecisionContext {
-    /// Whether an asynchronous save is in progress.
-    is_saving_in_progress: bool,
-
     /// Step of the asynchronous save in progress, if any.
     in_progress_step: Option<u64>,
 
@@ -44,7 +40,6 @@ impl DecisionContext {
     /// Returns this context with the asynchronous save of `step` in progress, or with none when `step` is [`None`].
     #[inline]
     pub fn with_in_progress_step(mut self, step: Option<u64>) -> Self {
-        self.is_saving_in_progress = step.is_some();
         self.in_progress_step = step;
         self
     }
@@ -59,7 +54,7 @@ impl DecisionContext {
     /// Returns whether an asynchronous save is in progress.
     #[inline]
     pub fn is_saving_in_progress(&self) -> bool {
-        self.is_saving_in_progress
+        self.in_progress_step.is_some()
     }
 
     /// Returns the step of the asynchronous save in progress, if any.
@@ -100,7 +95,7 @@ impl PreemptionSignal {
         self.notified.store(true, Ordering::SeqCst);
     }
 
-    /// Clears the flag (e.g., after the preemption was cancelled).
+    /// Clears the flag (e.g., after the preemption was canceled).
     #[inline]
     pub fn reset(&self) {
         self.notified.store(false, Ordering::SeqCst);
@@ -113,7 +108,7 @@ impl PreemptionSignal {
     }
 }
 
-/// Policy that decides whether to save a checkpoint, which mirrors the `SaveDecisionPolicy` of Orbax.
+/// Policy that decides whether to save a checkpoint at a given step.
 pub trait SaveDecisionPolicy: Send + Sync {
     /// Returns `true` if the checkpoint described by `step` should be saved.
     ///
@@ -207,8 +202,7 @@ impl SaveDecisionPolicy for InitialSavePolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves as often as allowed, which mirrors the `ContinuousCheckpointingPolicy` of Orbax.
-/// It applies these rules in order:
+/// [`SaveDecisionPolicy`] that saves as often as the following rules allow, in order.
 ///
 ///   1. A step that is a multiple of the target interval is saved.
 ///   2. Otherwise, nothing is saved while a save is in progress.
@@ -218,8 +212,7 @@ impl SaveDecisionPolicy for InitialSavePolicy {
 ///   5. Otherwise, a step is saved when there is no minimum interval.
 ///   6. Otherwise, a step is saved once at least the minimum interval has passed since the latest checkpoint.
 ///
-/// Orbax additionally cancels a save in progress that is not on the target interval in the first rule. Saves in
-/// progress are never cancelled here, so a target step waits for the save in progress instead.
+/// A target step waits for any save in progress to finish. Saves are never canceled.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContinuousCheckpointingPolicy {
     /// Minimum time between the latest checkpoint and a new one, if any.
@@ -270,6 +263,7 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
         if context.is_saving_in_progress() {
             return false;
         }
+
         let Some(latest) = previous.last() else {
             return true;
         };
@@ -279,6 +273,7 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
                 return false;
             }
         }
+
         match self.minimum_interval {
             None => true,
             Some(minimum_interval) => {
@@ -288,8 +283,7 @@ impl SaveDecisionPolicy for ContinuousCheckpointingPolicy {
     }
 }
 
-/// [`SaveDecisionPolicy`] that saves when the process is about to be preempted (i.e., when
-/// [`DecisionContext::reached_preemption`] is set), which mirrors the `PreemptionCheckpointingPolicy` of Orbax.
+/// [`SaveDecisionPolicy`] that saves if [`DecisionContext::reached_preemption`] reports an upcoming preemption.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PreemptionCheckpointingPolicy;
 
@@ -339,11 +333,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_decision_context() {
+    fn test_decision_context_new() {
         let context = DecisionContext::new();
         assert!(!context.is_saving_in_progress());
         assert_eq!(context.in_progress_step(), None);
         assert!(!context.reached_preemption());
+
         let context = context.with_in_progress_step(Some(4)).with_reached_preemption(true);
         assert!(context.is_saving_in_progress());
         assert_eq!(context.in_progress_step(), Some(4));
@@ -352,23 +347,26 @@ mod tests {
     }
 
     #[test]
-    fn test_preemption_signal() {
+    fn test_preemption_signal_notify() {
         let signal = PreemptionSignal::new();
         let clone = signal.clone();
         assert!(!signal.is_notified());
+
         clone.notify();
         assert!(signal.is_notified());
+
         signal.reset();
         assert!(!clone.is_notified());
     }
 
     #[test]
-    fn test_fixed_interval_policy() {
+    fn test_fixed_interval_policy_should_save() {
         let policy = FixedIntervalPolicy::new(5).unwrap();
         assert_eq!(
             [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
             [true, false, true, false, true],
         );
+
         assert_eq!(
             FixedIntervalPolicy::new(0),
             Err(CheckpointError::InvalidArgument { message: "save intervals must be positive".to_string() }),
@@ -376,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn test_specific_steps_policy() {
+    fn test_specific_steps_policy_should_save() {
         let policy = SpecificStepsPolicy::new([2, 7]);
         assert_eq!(
             [1, 2, 7, 8].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
@@ -385,17 +383,17 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_save_policy() {
+    fn test_initial_save_policy_should_save() {
         assert!(InitialSavePolicy.should_save(&checkpoint(5, 0, None), &[], &DecisionContext::new()));
         assert!(!InitialSavePolicy.should_save(
             &checkpoint(5, 0, None),
             &[checkpoint(1, 0, None)],
-            &DecisionContext::new()
+            &DecisionContext::new(),
         ));
     }
 
     #[test]
-    fn test_continuous_checkpointing_policy() {
+    fn test_continuous_checkpointing_policy_should_save() {
         let previous = [checkpoint(1, 100, None), checkpoint(2, 200, None)];
         let unlimited = ContinuousCheckpointingPolicy::new(None);
         assert!(unlimited.should_save(&checkpoint(3, 200, None), &previous, &DecisionContext::new()));
@@ -409,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn test_continuous_checkpointing_policy_target_interval() {
+    fn test_continuous_checkpointing_policy_should_save_target_interval() {
         let previous = [checkpoint(1, 100, None)];
         let idle = DecisionContext::new();
         let busy = DecisionContext::new().with_in_progress_step(Some(1));
@@ -430,7 +428,7 @@ mod tests {
         assert!(policy.should_save(&checkpoint(7, 500, None), &previous, &idle));
         assert!(!policy.should_save(&checkpoint(7, 120, None), &previous, &idle));
 
-        // Without a minimum interval, every step outside the deferral window is saved.
+        // A zero target interval disables the target. An ongoing save still defers the next step.
         let unlimited = ContinuousCheckpointingPolicy::new(None).with_target_interval_steps(Some(0));
         assert_eq!(unlimited, ContinuousCheckpointingPolicy::new(None));
         assert!(unlimited.should_save(&checkpoint(7, 100, None), &previous, &idle));
@@ -438,18 +436,18 @@ mod tests {
     }
 
     #[test]
-    fn test_preemption_checkpointing_policy() {
+    fn test_preemption_checkpointing_policy_should_save() {
         let context = DecisionContext::new();
         assert!(!PreemptionCheckpointingPolicy.should_save(&checkpoint(3, 0, None), &[], &context));
         assert!(PreemptionCheckpointingPolicy.should_save(
             &checkpoint(3, 0, None),
             &[],
-            &context.with_reached_preemption(true)
+            &context.with_reached_preemption(true),
         ));
     }
 
     #[test]
-    fn test_any_save_policy() {
+    fn test_any_save_policy_should_save() {
         let policy = AnySavePolicy::new(vec![
             Box::new(FixedIntervalPolicy::new(10).unwrap()),
             Box::new(SpecificStepsPolicy::new([3])),

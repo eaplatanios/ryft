@@ -1,46 +1,35 @@
-//! Contexts of saving and loading, mirroring the `Context` of the Orbax v1 API.
+//! Configuration for saving and loading checkpoints.
 //!
-//! A [`Context`] carries everything that configures how checkpoints are saved and loaded, apart from what is saved
-//! and where. It owns the [`LeafHandler`] that converts the leaves of parameter structures to host arrays and groups
-//! the remaining configuration into option groups, as Orbax does:
+//! A [`Context`] owns the [`LeafHandler`] that converts leaves to and from host arrays. Its options control how those
+//! arrays are stored, which leaves are loaded, and how processes coordinate a save.
 //!
-//!   | Option group               | Orbax counterpart        | Configures                                         |
-//!   |----------------------------|--------------------------|----------------------------------------------------|
-//!   | [`ParameterizedOptions`]   | `PyTreeOptions`          | partial loading, renaming, data type conversion    |
-//!   | [`ArrayOptions`]           | `ArrayOptions`           | the [`ArrayFormat`] of the arrays                  |
-//!   | [`MultiprocessingOptions`] | `MultiprocessingOptions` | the role of this process among saving processes    |
-//!   | [`Atomicity`]              | temporary path classes   | how checkpoints are finalized                      |
+//!   | Option                     | Configures                                       |
+//!   |----------------------------|--------------------------------------------------|
+//!   | [`ParameterizedOptions`]   | Partial loading, renaming, and type conversion   |
+//!   | [`ArrayFormat`]            | How the arrays are stored                        |
+//!   | [`MultiprocessingOptions`] | The role of each process during a save           |
+//!   | [`Atomicity`]              | How a checkpoint is finalized                    |
 //!
-//! Orbax activates a context for a block of code through a context variable, which the free functions of its API pick
-//! up. Ryft has no ambient state, so every function that needs a context takes it as its last argument (e.g.,
-//! [`save`](crate::saving::save) and [`load`](crate::loading::load)), and a
-//! [`training::Checkpointer`](crate::training::Checkpointer) owns the context that it saves and loads with.
+//! Pass the context explicitly to [`save`](crate::saving::save) and [`load`](crate::loading::load). A
+//! [`training::Checkpointer`](crate::training::Checkpointer) owns its context and reuses it across steps.
 
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use ryft_core::ParameterPath;
 
-use crate::formats::ArrayFormat;
-use crate::handlers::parameterized::{ArrayLeafHandler, LeafHandler, ParameterizedHandler};
-use crate::multiprocessing::MultiprocessingOptions;
-use crate::paths::Atomicity;
 #[cfg(feature = "safetensors")]
-use crate::safetensors::SafetensorsFormat;
+use crate::SafetensorsFormat;
+use crate::{ArrayFormat, ArrayLeafHandler, Atomicity, LeafHandler, MultiprocessingOptions, ParameterizedHandler};
 
 // TODO(eaplatanios): Review this module.
 
-/// Options of saving and loading parameter structures, which mirror the `PyTreeOptions` of Orbax. All of the current
-/// options apply to loading.
+/// Options for loading parameter structures.
 ///
-/// By default, loading is strict. Every leaf of the abstract state is loaded from the stored array that is named by
-/// its own path and must have exactly the leaf type of the abstract state, and the checkpoint must not hold arrays
-/// that the abstract state does not name. [`Self::with_partial_load`] ignores such arrays instead, which loads a part
-/// of a saved structure. [`Self::with_names`] and [`Self::with_prefix`] load leaves from arrays with other names
-/// (e.g., after a model was restructured, or to load one substructure of a saved structure), and
-/// [`Self::with_data_type_conversion`] converts stored arrays whose data types differ from the leaf types of the
-/// abstract state. Shapes must always match exactly, because padding and truncating arrays (i.e., the `strict=False`
-/// loading of Orbax) is not supported.
+/// By default, the leaf names and data types in the abstract state must match all stored arrays.
+/// [`Self::with_partial_load`] allows extra stored arrays. Use [`Self::with_names`] to rename leaves or
+/// [`Self::with_prefix`] to load a substructure. [`Self::with_data_type_conversion`] converts stored elements to the
+/// requested data type. Shapes must match exactly in all cases.
 #[derive(Clone, Default)]
 pub struct ParameterizedOptions {
     /// Whether stored arrays that the abstract state does not name are ignored.
@@ -62,25 +51,24 @@ impl ParameterizedOptions {
         Self::default()
     }
 
-    /// Returns these options with stored arrays that the abstract state does not name ignored when `partial_load` is
-    /// `true`, which mirrors the `partial_load` option of the `PyTreeOptions.Loading` of Orbax.
+    /// Returns these options with extra stored arrays ignored when `partial_load` is `true`. All requested leaves must
+    /// still be present.
     #[inline]
     pub fn with_partial_load(mut self, partial_load: bool) -> Self {
         self.partial_load = partial_load;
         self
     }
 
-    /// Returns these options with stored arrays whose data types differ from the leaf types of the abstract state
-    /// converted to those types when `convert` is `true`, which mirrors the `dtype` of the restore arguments of Orbax.
-    /// Conversions follow [`ConvertElementType`](ryft_core::ConvertElementType) of host arrays.
+    /// Returns these options with stored arrays converted to the data types of the abstract state when `convert` is
+    /// `true`. Conversions follow [`ConvertElementType`](ryft_core::ConvertElementType) for host arrays.
     #[inline]
     pub fn with_data_type_conversion(mut self, convert: bool) -> Self {
         self.convert_data_types = convert;
         self
     }
 
-    /// Returns these options with `names` mapping the path of every leaf of the abstract state to the name of the
-    /// stored array to load it from, which mirrors the `transforms` of Orbax.
+    /// Returns these options with `names` mapping each leaf path in the abstract state to the stored array to read.
+    /// Loading resolves each path once. Distinct paths may select the same array.
     #[inline]
     pub fn with_names<N: 'static + Send + Sync + Fn(&ParameterPath) -> String>(mut self, names: N) -> Self {
         self.names = Some(Arc::new(names));
@@ -119,6 +107,11 @@ impl ParameterizedOptions {
             None => path.to_string(),
         }
     }
+
+    /// Returns whether distinct paths can explicitly select the same stored array.
+    pub(crate) fn has_name_mapping(&self) -> bool {
+        self.names.is_some()
+    }
 }
 
 impl Debug for ParameterizedOptions {
@@ -127,41 +120,12 @@ impl Debug for ParameterizedOptions {
             .debug_struct("ParameterizedOptions")
             .field("partial_load", &self.partial_load)
             .field("convert_data_types", &self.convert_data_types)
-            .field("renamed", &self.names.is_some())
+            .field("renamed", &self.has_name_mapping())
             .finish()
     }
 }
 
-/// Options of the arrays of checkpoints, which mirror the `ArrayOptions` of Orbax and select the [`ArrayFormat`] that
-/// stores them.
-#[derive(Clone)]
-pub struct ArrayOptions {
-    /// Storage format of the arrays.
-    format: Arc<dyn ArrayFormat>,
-}
-
-impl ArrayOptions {
-    /// Creates new [`ArrayOptions`] that store arrays in `format`.
-    #[inline]
-    pub fn new(format: Arc<dyn ArrayFormat>) -> Self {
-        Self { format }
-    }
-
-    /// Returns the storage format of the arrays.
-    #[inline]
-    pub fn format(&self) -> &Arc<dyn ArrayFormat> {
-        &self.format
-    }
-}
-
-impl Debug for ArrayOptions {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("ArrayOptions").field("format", &self.format.name()).finish()
-    }
-}
-
-/// Configuration of saving and loading, which mirrors the `Context` of Orbax. Refer to the
-/// [module documentation](self) for its option groups and how it is passed around.
+/// Configuration shared by saves and loads. See the [module documentation](self) for the role of each option group.
 ///
 /// A context is cheap to clone when its leaf handler is, because its array format and name mapping are shared.
 /// [`Default::default`] creates the context for host arrays stored in one safetensors file, with the `safetensors`
@@ -171,11 +135,11 @@ pub struct Context<L: LeafHandler = ArrayLeafHandler> {
     /// Conversion between the leaves of parameter structures and host arrays.
     leaf_handler: L,
 
-    /// Options of saving and loading parameter structures.
+    /// Options for loading parameter structures.
     parameterized_options: ParameterizedOptions,
 
-    /// Options of the arrays of checkpoints.
-    array_options: ArrayOptions,
+    /// Format for storing the arrays of a parameter structure.
+    array_format: Arc<dyn ArrayFormat>,
 
     /// Role of this process among the processes that save checkpoints together.
     multiprocessing_options: MultiprocessingOptions,
@@ -193,23 +157,23 @@ impl<L: LeafHandler> Context<L> {
         Self {
             leaf_handler,
             parameterized_options: ParameterizedOptions::default(),
-            array_options: ArrayOptions::new(array_format),
+            array_format,
             multiprocessing_options: MultiprocessingOptions::default(),
             atomicity: None,
         }
     }
 
-    /// Returns this context with the provided options of saving and loading parameter structures.
+    /// Returns this context with the provided options for loading parameter structures.
     #[inline]
     pub fn with_parameterized_options(mut self, parameterized_options: ParameterizedOptions) -> Self {
         self.parameterized_options = parameterized_options;
         self
     }
 
-    /// Returns this context with the provided options of the arrays of checkpoints.
+    /// Returns this context with `array_format` used to save and load arrays.
     #[inline]
-    pub fn with_array_options(mut self, array_options: ArrayOptions) -> Self {
-        self.array_options = array_options;
+    pub fn with_array_format(mut self, array_format: Arc<dyn ArrayFormat>) -> Self {
+        self.array_format = array_format;
         self
     }
 
@@ -222,8 +186,8 @@ impl<L: LeafHandler> Context<L> {
         self
     }
 
-    /// Returns this context configured to save in the `atomicity` mode on every file system. Saving in
-    /// [`Atomicity::Rename`] mode on a file system that cannot rename atomically is not atomic.
+    /// Returns this context configured to save in the `atomicity` mode. Saving with [`Atomicity::Rename`] requires
+    /// a file system that supports atomic renames.
     #[inline]
     pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
         self.atomicity = Some(atomicity);
@@ -236,16 +200,16 @@ impl<L: LeafHandler> Context<L> {
         &self.leaf_handler
     }
 
-    /// Returns the options of saving and loading parameter structures.
+    /// Returns the options for loading parameter structures.
     #[inline]
     pub fn parameterized_options(&self) -> &ParameterizedOptions {
         &self.parameterized_options
     }
 
-    /// Returns the options of the arrays of checkpoints.
+    /// Returns the format used to save and load arrays.
     #[inline]
-    pub fn array_options(&self) -> &ArrayOptions {
-        &self.array_options
+    pub fn array_format(&self) -> &dyn ArrayFormat {
+        self.array_format.as_ref()
     }
 
     /// Returns the role of this process among the processes that save checkpoints together.
@@ -260,12 +224,11 @@ impl<L: LeafHandler> Context<L> {
         self.atomicity
     }
 
-    /// Returns the [`ParameterizedHandler`] that saves and loads parameter structures with the leaf handler, the array
-    /// format, and the parameterized options of this context, which is the handler of the `state` checkpointable of
-    /// [`save`](crate::saving::save) and [`load`](crate::loading::load).
+    /// Returns the [`ParameterizedHandler`] that [`save`](crate::saving::save) and [`load`](crate::loading::load) use
+    /// for the `state` checkpointable. It borrows this context's leaf handler, array format, and loading options.
     #[inline]
     pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, L> {
-        ParameterizedHandler::new(&self.leaf_handler, self.array_options.format().clone(), &self.parameterized_options)
+        ParameterizedHandler::new(&self.leaf_handler, self.array_format(), &self.parameterized_options)
     }
 }
 
@@ -282,7 +245,7 @@ impl<L: LeafHandler + Debug> Debug for Context<L> {
             .debug_struct("Context")
             .field("leaf_handler", &self.leaf_handler)
             .field("parameterized_options", &self.parameterized_options)
-            .field("array_options", &self.array_options)
+            .field("array_format", &self.array_format.name())
             .field("multiprocessing_options", &self.multiprocessing_options)
             .field("atomicity", &self.atomicity)
             .finish()
@@ -306,30 +269,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_parameterized_options() {
+    fn test_parameterized_options_new() {
         let options = ParameterizedOptions::new();
         assert!(!options.partial_load());
         assert!(!options.convert_data_types());
-        assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "$.weight");
         assert_eq!(
             format!("{options:?}"),
             "ParameterizedOptions { partial_load: false, convert_data_types: false, renamed: false }",
         );
 
-        let options = options.with_partial_load(true).with_data_type_conversion(true).with_prefix("$.0");
+        let options = options.with_partial_load(true).with_data_type_conversion(true);
         assert!(options.partial_load());
         assert!(options.convert_data_types());
-        assert_eq!(options.array_name(&ParameterPath::root()), "$.0");
-        assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "$.0.weight");
-        let options = options.with_names(|path| format!("model/{path}"));
-        assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "model/$.weight");
     }
 
     #[test]
-    fn test_array_options() {
-        let options = ArrayOptions::new(Arc::new(TestFormat));
-        assert_eq!(options.format().name(), "test");
-        assert_eq!(format!("{options:?}"), "ArrayOptions { format: \"test\" }");
+    fn test_parameterized_options_array_name() {
+        let path = ParameterPath::root().field("weight");
+        let options = ParameterizedOptions::new();
+        assert_eq!(options.array_name(&path), "$.weight");
+
+        let options = options.with_prefix("$.0");
+        assert_eq!(options.array_name(&ParameterPath::root()), "$.0");
+        assert_eq!(options.array_name(&path), "$.0.weight");
+
+        let options = options.with_names(|path| format!("model/{path}"));
+        assert_eq!(options.array_name(&path), "model/$.weight");
     }
 
     #[test]
@@ -337,25 +302,40 @@ pub(crate) mod tests {
         let context = test_context();
         assert_eq!(context.leaf_handler(), &ArrayLeafHandler);
         assert!(!context.parameterized_options().partial_load());
-        assert_eq!(context.array_options().format().name(), "test");
+        assert_eq!(context.array_format().name(), "test");
         assert!(context.multiprocessing_options().is_primary());
         assert_eq!(context.atomicity(), None);
-        assert_eq!(context.parameterized_handler().format().name(), "test");
+    }
 
-        let context = context
-            .with_parameterized_options(ParameterizedOptions::new().with_partial_load(true))
-            .with_array_options(ArrayOptions::new(Arc::new(TestFormat)))
-            .with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap())
-            .with_atomicity(Atomicity::CommitFile);
-        assert!(context.parameterized_options().partial_load());
-        assert!(context.parameterized_handler().options().partial_load());
+    #[test]
+    fn test_context_with_array_format() {
+        let format: Arc<dyn ArrayFormat> = Arc::new(TestFormat);
+        let context = test_context().with_array_format(format.clone());
+        assert!(std::ptr::addr_eq(context.array_format(), format.as_ref()));
+        assert!(std::ptr::addr_eq(context.parameterized_handler().format(), format.as_ref()));
+    }
+
+    #[test]
+    fn test_context_with_multiprocessing_options() {
+        let context = test_context().with_multiprocessing_options(MultiprocessingOptions::new(1, 2).unwrap());
         assert!(!context.multiprocessing_options().is_primary());
+    }
+
+    #[test]
+    fn test_context_with_atomicity() {
+        let context = test_context().with_atomicity(Atomicity::CommitFile);
         assert_eq!(context.atomicity(), Some(Atomicity::CommitFile));
+    }
+
+    #[test]
+    fn test_context_parameterized_handler() {
+        let context = test_context().with_parameterized_options(ParameterizedOptions::new().with_partial_load(true));
+        assert!(context.parameterized_handler().options().partial_load());
     }
 
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_context_default() {
-        assert_eq!(Context::default().array_options().format().name(), "safetensors");
+        assert_eq!(Context::default().array_format().name(), "safetensors");
     }
 }

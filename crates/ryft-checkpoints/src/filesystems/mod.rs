@@ -1,25 +1,22 @@
-//! Storage that checkpoints live in, mirroring how Orbax reaches every storage system through `etils.epath.Path`.
+//! Storage for checkpoints on local disks and object stores.
 //!
-//! Every file access of saving, loading, listing, finalizing, and deleting checkpoints goes through a
-//! [`FileSystem`], so that checkpoints can live on a local disk as well as in an object store. A [`CheckpointPath`]
-//! pairs a path with the file system that it belongs to, and the APIs of this crate take checkpoint paths instead of
-//! plain paths. Local paths convert into checkpoint paths of the shared [`LocalFileSystem`], so callers that work
-//! with local directories pass [`Path`]s, [`PathBuf`]s, or strings wherever a function takes
-//! `impl Into<CheckpointPath>`.
+//! [`CheckpointPath`] pairs a path with the [`FileSystem`] that handles checkpoint operations. Local paths (e.g.,
+//! [`Path`]s, [`PathBuf`]s, and strings) convert to checkpoint paths on the shared [`LocalFileSystem`]. Functions that
+//! accept `impl Into<CheckpointPath>` can therefore work with local paths and other storage systems.
 //!
-//! File systems differ in two ways that checkpointing cares about:
+//! Two properties of the file system determine how a checkpoint is written.
 //!
 //!   - **Directories.** Local file systems have real directories. Object stores only have objects whose keys contain
 //!     `/` separators, so a directory exists exactly when an object exists below it, and creating a directory does
 //!     nothing.
 //!   - **Atomic renames.** Local file systems rename a directory in one atomic step, which is how
-//!     [`save_checkpointables`](crate::saving::save_checkpointables) finalizes checkpoints by default. Object stores
-//!     rename by copying and deleting every object, so checkpoints there are finalized with a commit file instead
-//!     (see [`Atomicity`](crate::paths::Atomicity)). [`FileSystem::supports_atomic_rename`] selects the default.
+//!     [`save_checkpointables`](crate::save_checkpointables) finalizes checkpoints by default. Object stores rename by
+//!     copying and deleting every object, so checkpoints there are finalized with a commit file instead (see
+//!     [`Atomicity`](crate::Atomicity)). [`FileSystem::supports_atomic_rename`] selects the default.
 //!
-//! Large files (e.g., the arrays of a parameter structure) are written through a [`FileWriter`], which an object store
-//! uploads when it is finished, and read through a [`FileReader`], which reads byte ranges on demand instead of
-//! loading the whole file.
+//! [`FileReader`] reads byte ranges on demand. A [`FileWriter`] accepts successive writes to a single file. The object
+//! store implementation buffers the entire file in host memory and uploads it in one request when
+//! [`FileWriter::finish`] is called. For safetensors this buffer holds all arrays of one checkpointable.
 //!
 //! The crate provides [`LocalFileSystem`] and, with the `object-store` feature, `ObjectStoreFileSystem`, which stores
 //! checkpoints in any store of the [`object_store`](https://docs.rs/object_store) crate (e.g., S3, GCS, or Azure Blob
@@ -31,7 +28,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use crate::errors::CheckpointError;
+use crate::CheckpointError;
 
 pub mod local;
 #[cfg(feature = "object-store")]
@@ -57,6 +54,13 @@ pub trait FileSystem: Debug + Send + Sync {
     /// when a file exists below it.
     fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError>;
 
+    /// Returns whether `path` itself is a symbolic link. File systems with links must override this so removing a
+    /// checkpoint can unlink the directory without removing files from the target.
+    fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
+        let _ = path;
+        Ok(false)
+    }
+
     /// Returns the names of the immediate children (i.e., files and directories) of the directory `path`, sorted.
     fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError>;
 
@@ -74,8 +78,18 @@ pub trait FileSystem: Debug + Send + Sync {
     /// Reads the whole file at `path`.
     fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError>;
 
-    /// Reads the bytes `range` of the file at `path`, which must lie within the file.
+    /// Reads exactly the bytes in `range` from the file at `path`. Both bounds must lie within the file, in order.
+    /// An empty range is valid up to and including the end of the file.
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
+
+    /// Fills `buffer` from `path` starting at byte `offset` under the same bounds as [`Self::read_range`]. File systems
+    /// can override this function to read directly into the caller's buffer.
+    fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+        let bytes = self.read_range(path, buffer_range(path, offset, buffer.len())?)?;
+        validate_read_length(path, buffer.len(), bytes.len())?;
+        buffer.copy_from_slice(&bytes);
+        Ok(())
+    }
 
     /// Returns the size of the file at `path` in bytes.
     fn size(&self, path: &Path) -> Result<u64, CheckpointError>;
@@ -97,9 +111,8 @@ pub trait FileWriter: Send + Write {
     fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
 }
 
-/// Path of a file or directory together with the [`FileSystem`] that it belongs to, which mirrors the
-/// `etils.epath.Path` that Orbax passes around. Cloning is cheap, because the file system is shared. Two checkpoint
-/// paths are equal when they belong to the same file system instance and have equal paths.
+/// Path of a file or directory together with the [`FileSystem`] that stores it. Cloning a path shares the file system.
+/// Two checkpoint paths are equal when they belong to the same file system instance and have equal paths.
 #[derive(Clone)]
 pub struct CheckpointPath {
     /// File system that the path belongs to.
@@ -191,7 +204,7 @@ impl CheckpointPath {
     /// Returns [`CheckpointError::InvalidArgument`] if `to` belongs to another file system, and the errors of
     /// [`FileSystem::rename`].
     pub fn rename(&self, to: &CheckpointPath) -> Result<(), CheckpointError> {
-        if !self.has_same_filesystem(to) {
+        if !Arc::ptr_eq(&self.filesystem, &to.filesystem) {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("cannot rename `{self}` to `{to}` on another file system"),
             });
@@ -211,6 +224,12 @@ impl CheckpointPath {
         self.filesystem.read_range(&self.path, range)
     }
 
+    /// Fills `buffer` starting at byte `offset` of this file (refer to [`FileSystem::read_range_into`]).
+    #[inline]
+    pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+        self.filesystem.read_range_into(&self.path, offset, buffer)
+    }
+
     /// Returns the size of the file at this path in bytes (refer to [`FileSystem::size`]).
     #[inline]
     pub fn size(&self) -> Result<u64, CheckpointError> {
@@ -228,16 +247,11 @@ impl CheckpointPath {
     pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
         self.filesystem.writer(&self.path)
     }
-
-    /// Returns `true` if `other` belongs to the same file system instance as this path.
-    fn has_same_filesystem(&self, other: &CheckpointPath) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(&self.filesystem), Arc::as_ptr(&other.filesystem))
-    }
 }
 
 impl PartialEq for CheckpointPath {
     fn eq(&self, other: &Self) -> bool {
-        self.has_same_filesystem(other) && self.path == other.path
+        Arc::ptr_eq(&self.filesystem, &other.filesystem) && self.path == other.path
     }
 }
 
@@ -334,11 +348,11 @@ impl Read for FileReader {
         if buffer.is_empty() || self.position >= self.size {
             return Ok(0);
         }
-        let end = self.size.min(self.position + buffer.len() as u64);
-        let bytes = self.path.read_range(self.position..end).map_err(IoError::other)?;
-        buffer[..bytes.len()].copy_from_slice(&bytes);
-        self.position += bytes.len() as u64;
-        Ok(bytes.len())
+
+        let byte_count = (self.size - self.position).min(buffer.len() as u64) as usize;
+        self.path.read_range_into(self.position, &mut buffer[..byte_count]).map_err(IoError::other)?;
+        self.position += byte_count as u64;
+        Ok(byte_count)
     }
 }
 
@@ -360,11 +374,124 @@ impl Seek for FileReader {
 /// conversions.
 static LOCAL_FILE_SYSTEM: LazyLock<Arc<dyn FileSystem>> = LazyLock::new(|| Arc::new(LocalFileSystem));
 
+/// Allocates the destination for a range read, reporting an allocation failure with its source.
+pub(crate) fn read_buffer(source: impl Display, length: usize) -> Result<Vec<u8>, CheckpointError> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|error| CheckpointError::Io {
+        path: source.to_string(),
+        message: format!("cannot allocate {length} bytes for a range read: {error}"),
+    })?;
+    bytes.resize(length, 0);
+    Ok(bytes)
+}
+
+/// Returns the range of a read into a buffer of `length` bytes at `offset` in `path`.
+fn buffer_range(path: &Path, offset: u64, length: usize) -> Result<Range<u64>, CheckpointError> {
+    let end = offset.checked_add(length as u64).ok_or_else(|| CheckpointError::Io {
+        path: path.display().to_string(),
+        message: format!("reading {length} bytes at offset {offset} overflows `u64`"),
+    })?;
+    Ok(offset..end)
+}
+
+/// Returns the byte count of `range` after checking that it fits in one buffer.
+fn validate_range(path: &Path, range: &Range<u64>) -> Result<usize, CheckpointError> {
+    match range.end.checked_sub(range.start) {
+        Some(length) if length <= isize::MAX as u64 => Ok(length as usize),
+        _ => Err(CheckpointError::Io {
+            path: path.display().to_string(),
+            message: format!("invalid byte range {}..{}", range.start, range.end),
+        }),
+    }
+}
+
+/// Rejects a range read that returned a different number of bytes than requested.
+fn validate_read_length(path: &Path, expected: usize, actual: usize) -> Result<(), CheckpointError> {
+    if actual != expected {
+        return Err(CheckpointError::Io {
+            path: path.display().to_string(),
+            message: format!("expected to read {expected} bytes but received {actual}"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::tests::RecordingFileSystem;
+
     use super::*;
+
+    /// Checks that both directory and file names from a listing identify the child that was written.
+    pub(super) fn check_file_system_list(root: &CheckpointPath) {
+        let step = root.join("step%_1");
+        step.create_directory().unwrap();
+        step.join("λ%2F").write(b"state").unwrap();
+        root.join("metadata").write(b"run").unwrap();
+
+        let children = root.list().unwrap();
+        assert_eq!(children, ["metadata", "step%_1"]);
+        let directory = root.join(&children[1]);
+        assert_eq!(directory.is_directory(), Ok(true));
+        let files = directory.list().unwrap();
+        assert_eq!(files, ["λ%2F"]);
+        let file = directory.join(&files[0]);
+        assert_eq!(file.exists(), Ok(true));
+        assert_eq!(file.is_directory(), Ok(false));
+        assert_eq!(file.read(), Ok(b"state".to_vec()));
+    }
+
+    /// Checks that renaming a tree moves its descendants and that removing it deletes all of them.
+    pub(super) fn check_file_system_rename(root: &CheckpointPath) {
+        let source = root.join("source");
+        let destination = root.join("destination");
+        source.join("item").create_directory().unwrap();
+        source.join("item/file").write(b"contents").unwrap();
+        source.join("other").write(b"x").unwrap();
+
+        assert_eq!(source.rename(&destination), Ok(()));
+        assert_eq!(root.list(), Ok(vec!["destination".to_string()]));
+        assert_eq!(destination.join("item/file").read(), Ok(b"contents".to_vec()));
+        assert_eq!(destination.join("other").remove(), Ok(()));
+        assert_eq!(destination.remove(), Ok(()));
+        assert_eq!(root.list(), Ok(Vec::new()));
+    }
+
+    /// Checks that each range read returns exactly the requested bytes or reports an error.
+    pub(super) fn check_file_system_read_range(path: &CheckpointPath) {
+        path.write(b"0123").unwrap();
+        assert_eq!(path.size(), Ok(4));
+        assert_eq!(path.read_range(1..3), Ok(b"12".to_vec()));
+        assert_eq!(path.read_range(4..4), Ok(Vec::new()));
+
+        assert_eq!(
+            path.read_range(Range { start: 3, end: 1 }),
+            Err(CheckpointError::Io { path: path.to_string(), message: "invalid byte range 3..1".to_string() }),
+        );
+        assert_eq!(
+            path.read_range(0..u64::MAX),
+            Err(CheckpointError::Io { path: path.to_string(), message: format!("invalid byte range 0..{}", u64::MAX) }),
+        );
+    }
+
+    /// Checks that a read into an existing buffer honors the offset and rejects an overflowing end.
+    pub(super) fn check_file_system_read_range_into(path: &CheckpointPath) {
+        path.write(b"0123").unwrap();
+        let mut buffer = [0; 2];
+        assert_eq!(path.read_range_into(2, &mut buffer), Ok(()));
+        assert_eq!(&buffer, b"23");
+        assert_eq!(path.read_range_into(4, &mut []), Ok(()));
+
+        assert_eq!(
+            path.read_range_into(u64::MAX, &mut buffer),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: format!("reading 2 bytes at offset {} overflows `u64`", u64::MAX),
+            }),
+        );
+    }
 
     #[test]
     fn test_checkpoint_path_new() {
@@ -380,6 +507,7 @@ mod tests {
         assert_eq!(CheckpointPath::from(Path::new("root/1")), CheckpointPath::from(&PathBuf::from("root/1")));
         assert_eq!(CheckpointPath::from(&path), path);
         assert_eq!(path.to_string(), "root/1");
+        assert_eq!(format!("{path:?}"), r#"CheckpointPath { filesystem: LocalFileSystem, path: "root/1" }"#);
     }
 
     #[test]
@@ -393,41 +521,62 @@ mod tests {
 
     #[test]
     fn test_checkpoint_path_rename() {
-        let directory = tempfile::tempdir().unwrap();
-        let from = CheckpointPath::from(directory.path()).join("a");
-        let to = CheckpointPath::from(directory.path()).join("b");
-        from.write(b"contents").unwrap();
-        assert_eq!(from.rename(&to), Ok(()));
-        assert_eq!(to.read(), Ok(b"contents".to_vec()));
-
-        // Renaming across file system instances is rejected.
-        let other = CheckpointPath::new(Arc::new(LocalFileSystem), directory.path().join("c"));
+        // The shared rename checks cover moves within one file system.
+        let from = CheckpointPath::local("a");
+        let other = CheckpointPath::new(Arc::new(LocalFileSystem), "b");
         assert_eq!(
-            to.rename(&other),
+            from.rename(&other),
             Err(CheckpointError::InvalidArgument {
-                message: format!("cannot rename `{to}` to `{other}` on another file system"),
+                message: "cannot rename `a` to `b` on another file system".to_string(),
             }),
         );
     }
 
     #[test]
-    fn test_file_reader() {
+    fn test_file_reader_open() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::from(directory.path()).join("file");
         path.write(b"0123456789").unwrap();
-        let mut reader = FileReader::open(path.clone()).unwrap();
+        let reader = FileReader::open(path.clone()).unwrap();
         assert_eq!(reader.path(), &path);
         assert_eq!(reader.size(), 10);
+    }
+
+    #[test]
+    fn test_file_reader_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), directory.path().join("file"));
+        path.write(b"012").unwrap();
+        let mut reader = FileReader::open(path).unwrap();
+
+        // A file system that implements only `read_range` also supports short reads at the end of a file.
+        let mut buffer = [0; 4];
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert_eq!(reader.read(&mut buffer).unwrap(), 3);
+        assert_eq!(&buffer, b"012\0");
+        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_file_reader_seek() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(directory.path()).join("file");
+        path.write(b"0123456789").unwrap();
+        let mut reader = FileReader::open(path).unwrap();
 
         let mut buffer = [0u8; 4];
         assert_eq!(reader.seek(SeekFrom::Start(3)).unwrap(), 3);
         reader.read_exact(&mut buffer).unwrap();
         assert_eq!(&buffer, b"3456");
+
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 8);
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"89".to_vec());
+
         assert_eq!(reader.seek(SeekFrom::Current(-10)).unwrap(), 0);
-        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
+        let error = reader.seek(SeekFrom::Current(-1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "cannot seek before the start of the file or past `u64::MAX`");
     }
 }

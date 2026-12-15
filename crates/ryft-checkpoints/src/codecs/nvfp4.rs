@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use ryft_core::{ArrayType, DataType, decode_elements, f4e2m1fn, f8e4m3fn};
+use ryft_core::{f4e2m1fn, f8e4m3fn};
 
 use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 
@@ -48,8 +48,8 @@ impl Nvfp4OuterScale {
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError::InvalidValue`] if `amax` is negative or not finite, or if `denominator` is not
-    /// positive and finite.
+    /// Returns [`CodecError::InvalidValue`] if `amax` is negative or not finite, if `denominator` is not positive and
+    /// finite, or if a derived scale overflows.
     pub fn for_weights(amax: f32, denominator: f32) -> Result<Self, CodecError> {
         if !amax.is_finite() || amax < 0.0 || !denominator.is_finite() || denominator <= 0.0 {
             return Err(CodecError::InvalidValue {
@@ -59,13 +59,24 @@ impl Nvfp4OuterScale {
                 ),
             });
         }
+
+        // Both signs of zero describe an all-zero group. A positive zero lets the reciprocal saturate at `f32::MAX`.
+        let amax = amax.abs();
+        let scale = amax / denominator;
         let encoder_scale = (denominator / amax).min(f32::MAX);
-        Ok(Self { scale: amax / denominator, encoder_scale, decoder_scale: 1.0 / encoder_scale })
+        let decoder_scale = 1.0 / encoder_scale;
+        if !scale.is_finite() || !decoder_scale.is_finite() {
+            return Err(CodecError::InvalidValue {
+                message: "NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
+            });
+        }
+        Ok(Self { scale, encoder_scale, decoder_scale })
     }
 
     /// Creates the outer scale of an activation group (i.e., one token) from its values, as the native reference
     /// kernels compute it. The outer scale is `amax · (1 / 1536)`, where `amax` is the largest magnitude of `values`
-    /// and `1536 = 6 · 256` leaves the upper part of the block scale range unused.
+    /// and `1536 = 6 · 256` leaves the upper part of the block scale range unused. An infinite magnitude produces an
+    /// infinite outer scale, which [`encode_nvfp4`] rejects.
     pub fn for_activations(values: &[f32]) -> Self {
         let amax = values.iter().fold(0.0f32, |amax, value| amax.max(value.abs()));
         let encoder_scale = (1536.0 / amax).min(f32::MAX);
@@ -80,7 +91,7 @@ impl Nvfp4OuterScale {
 }
 
 /// Unpacks NVFP4 element bytes, which hold two 4-bit codes each with the first one in the low nibble, into one code
-/// per byte. The result is the host storage of an [`F4E2M1FN`](DataType::F4E2M1FN) array.
+/// per byte. The result is the host storage of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array.
 pub fn unpack_nvfp4_elements(packed: &[u8]) -> Vec<u8> {
     packed.iter().flat_map(|&byte| [byte & 0x0f, byte >> 4]).collect()
 }
@@ -120,7 +131,7 @@ pub fn pack_nvfp4_elements(codes: &[u8]) -> Result<Vec<u8>, CodecError> {
 /// [`CodecError::InvalidEncoding`] if a block scale is negative or not finite, and
 /// [`CodecError::InvalidValue`] if `outer_scale` is negative or not finite.
 pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Result<Vec<f32>, CodecError> {
-    if packed.len() * 2 != block_scales.len() * NVFP4_BLOCK_SIZE {
+    if block_scales.len().checked_mul(NVFP4_BLOCK_SIZE / 2) != Some(packed.len()) {
         return Err(CodecError::InvalidLayout {
             message: format!(
                 "{} packed NVFP4 bytes hold {} values, which do not match {} block scales of {NVFP4_BLOCK_SIZE} values",
@@ -144,6 +155,7 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
                 message: format!("NVFP4 block scale byte {scale_byte:#04x} is negative or not finite"),
             });
         }
+
         for &byte in block {
             values.push(E2M1_VALUES[(byte & 0x0f) as usize] * scale * outer_scale);
             values.push(E2M1_VALUES[(byte >> 4) as usize] * scale * outer_scale);
@@ -166,7 +178,7 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
 /// # Errors
 ///
 /// Returns [`CodecError::InvalidLayout`] if the number of values is not a multiple of 16, and
-/// [`CodecError::InvalidValue`] if a value is NaN.
+/// [`CodecError::InvalidValue`] if the outer scale is not finite or a value is NaN before or after scaling.
 pub fn encode_nvfp4(
     values: &[f32],
     outer_scale: Nvfp4OuterScale,
@@ -177,45 +189,55 @@ pub fn encode_nvfp4(
             message: format!("{} values do not form NVFP4 blocks of {NVFP4_BLOCK_SIZE} values", values.len()),
         });
     }
-    if values.iter().any(|value| value.is_nan()) {
-        return Err(CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() });
+    if !outer_scale.scale.is_finite() {
+        return Err(CodecError::InvalidValue { message: "NVFP4 outer scale must be finite".to_string() });
     }
 
-    // Quantizes one block with the block scale that maps its largest magnitude to `target`, and returns the scale
-    // byte, the element codes, and the sum of the absolute reconstruction errors.
-    let candidate = |block: &[f32], block_max: f32, target_reciprocal: f32| {
-        let scale = f8e4m3fn::from_f32((block_max * (outer_scale.encoder_scale * target_reciprocal)).min(E4M3_MAXIMUM))
-            .unwrap();
+    // Only the four-over-six rule needs the reconstruction error of each candidate.
+    let compare_errors = scale_selection == Nvfp4ScaleSelection::FourOverSix;
+    let candidate = |block: &[f32], maximum: f32, target_reciprocal: f32| -> Result<_, CodecError> {
+        let scale =
+            f8e4m3fn::from_f32((maximum * (outer_scale.encoder_scale * target_reciprocal)).min(E4M3_MAXIMUM)).unwrap();
         let scale_value = scale.to_f32();
         let inverse = (1.0 / (scale_value * outer_scale.decoder_scale)).min(f32::MAX);
+
         let mut codes = [0u8; NVFP4_BLOCK_SIZE];
         let mut errors = [0.0f32; NVFP4_BLOCK_SIZE];
         for (index, &value) in block.iter().enumerate() {
-            let element = f4e2m1fn::from_f32(value * inverse).unwrap();
+            // Scaling can itself produce a NaN when an infinite value meets a zero reciprocal.
+            let element = f4e2m1fn::from_f32(value * inverse)
+                .map_err(|_| CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() })?;
             codes[index] = element.to_bits();
-            errors[index] = ((element.to_f32() * scale_value) * outer_scale.scale - value).abs();
-        }
-        let mut width = NVFP4_BLOCK_SIZE;
-        while width > 1 {
-            width /= 2;
-            for index in 0..width {
-                errors[index] = errors[2 * index] + errors[2 * index + 1];
+            if compare_errors {
+                errors[index] = ((element.to_f32() * scale_value) * outer_scale.scale - value).abs();
             }
         }
-        (scale.to_bits(), codes, errors[0])
+
+        if compare_errors {
+            // Match the native kernel's pairwise reduction order so rounding cannot change which scale wins.
+            let mut width = NVFP4_BLOCK_SIZE;
+            while width > 1 {
+                width /= 2;
+                for index in 0..width {
+                    errors[index] = errors[2 * index] + errors[2 * index + 1];
+                }
+            }
+        }
+        Ok((scale.to_bits(), codes, errors[0]))
     };
 
     let mut packed = Vec::with_capacity(values.len() / 2);
     let mut block_scales = Vec::with_capacity(values.len() / NVFP4_BLOCK_SIZE);
     for block in values.as_chunks::<NVFP4_BLOCK_SIZE>().0 {
-        let block_max = block.iter().fold(0.0f32, |block_max, value| block_max.max(value.abs()));
-        let (mut scale, mut codes, error) = candidate(block, block_max, 1.0 / 6.0);
-        if scale_selection == Nvfp4ScaleSelection::FourOverSix {
-            let (four_scale, four_codes, four_error) = candidate(block, block_max, 0.25);
+        let maximum = block.iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
+        let (mut scale, mut codes, error) = candidate(block, maximum, 1.0 / 6.0)?;
+        if compare_errors {
+            let (four_scale, four_codes, four_error) = candidate(block, maximum, 0.25)?;
             if four_error < error {
                 (scale, codes) = (four_scale, four_codes);
             }
         }
+
         block_scales.push(scale);
         packed.extend(codes.as_chunks::<2>().0.iter().map(|pair| pair[0] | (pair[1] << 4)));
     }
@@ -223,11 +245,8 @@ pub fn encode_nvfp4(
 }
 
 /// Values of the 16 `e2m1` codes, indexed by code.
-static E2M1_VALUES: LazyLock<[f32; 16]> = LazyLock::new(|| {
-    let codes = (0..16u8).collect::<Vec<_>>();
-    let elements = decode_elements::<f4e2m1fn>(&ArrayType::new_static(DataType::F4E2M1FN, [16]), &codes).unwrap();
-    std::array::from_fn(|code| elements[code].to_f32())
-});
+static E2M1_VALUES: LazyLock<[f32; 16]> =
+    LazyLock::new(|| std::array::from_fn(|code| f4e2m1fn::from_bits(code as u8).unwrap().to_f32()));
 
 #[cfg(test)]
 mod tests {
@@ -263,6 +282,7 @@ mod tests {
             Nvfp4OuterScale::for_weights(0.0, 2688.0),
             Ok(Nvfp4OuterScale { scale: 0.0, encoder_scale: f32::MAX, decoder_scale: 1.0 / f32::MAX }),
         );
+
         assert_eq!(
             Nvfp4OuterScale::for_weights(-1.0, 2688.0),
             Err(CodecError::InvalidValue {
@@ -277,6 +297,12 @@ mod tests {
                 message: "NVFP4 weight outer scales need a finite non-negative `amax` and a finite positive \
                           denominator but got 1 and 0"
                     .to_string(),
+            }),
+        );
+        assert_eq!(
+            Nvfp4OuterScale::for_weights(f32::MAX, 0.5),
+            Err(CodecError::InvalidValue {
+                message: "NVFP4 weight outer scale exceeds the finite `f32` range".to_string(),
             }),
         );
     }
@@ -303,6 +329,7 @@ mod tests {
     fn test_pack_nvfp4_elements() {
         assert_eq!(pack_nvfp4_elements(&[0x0a, 0x0b, 0x02, 0x00, 0x0e, 0x02]), Ok(vec![0xba, 0x02, 0x2e]));
         assert_eq!(pack_nvfp4_elements(&unpack_nvfp4_elements(NVFP4_W13_ROW)), Ok(NVFP4_W13_ROW.to_vec()));
+
         assert_eq!(
             pack_nvfp4_elements(&[1, 2, 3]),
             Err(CodecError::InvalidLayout { message: "cannot pack an odd number of 4-bit codes (3)".to_string() }),
@@ -318,10 +345,9 @@ mod tests {
         // Codes 0xa (-1), 0xb (-1.5), 0x2 (1), 0x0 (0), 0xe (-4), 0x7 (6), and 0x8 (-0) with block scale byte 0x38
         // (i.e., 1) and an outer scale of 0.5.
         let packed = [0xba, 0x02, 0x7e, 0x08, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(
-            decode_nvfp4(&packed, &[0x38], 0.5),
-            Ok(vec![-0.5, -0.75, 0.5, 0.0, -2.0, 3.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-        );
+        let values = decode_nvfp4(&packed, &[0x38], 0.5).unwrap();
+        assert_eq!(values, [-0.5, -0.75, 0.5, 0.0, -2.0, 3.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(values[6].to_bits(), (-0f32).to_bits());
 
         assert_eq!(
             decode_nvfp4(&packed, &[0x38, 0x38], 0.5),
@@ -358,8 +384,6 @@ mod tests {
 
         // The first packed byte is 0xba and the first block scale byte is 0x72 (i.e., 160), so the first two values
         // are -1 and -1.5 times the block scale times the outer scale.
-        assert_eq!(NVFP4_W13_ROW[0], 0xba);
-        assert_eq!(NVFP4_W13_ROW_SCALES[0], 0x72);
         assert_eq!(values[0], -160.0 * (NVFP4_W13_AMAX / 2688.0));
         assert_eq!(values[1], -1.5 * 160.0 * (NVFP4_W13_AMAX / 2688.0));
         assert!(values.iter().all(|value| value.abs() <= NVFP4_W13_AMAX));
@@ -393,9 +417,30 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_nvfp4_outer_scale() {
+        // The sign of a zero magnitude does not affect the scale, but each element keeps its own sign.
+        let scale = Nvfp4OuterScale::for_weights(-0.0, 2688.0).unwrap();
+        assert_eq!(scale.scale().to_bits(), 0f32.to_bits());
+        assert_eq!(encode_nvfp4(&[-0.0; 16], scale, Nvfp4ScaleSelection::Six), Ok((vec![0x88; 8], vec![0x00])));
+
+        let values = [f32::INFINITY; 16];
+        let scale = Nvfp4OuterScale::for_activations(&values);
+        assert_eq!(
+            encode_nvfp4(&values, scale, Nvfp4ScaleSelection::FourOverSix),
+            Err(CodecError::InvalidValue { message: "NVFP4 outer scale must be finite".to_string() }),
+        );
+
+        // A finite outer scale can still overflow when multiplied by the block scale.
+        let scale = Nvfp4OuterScale::for_weights(1e38, 1.0).unwrap();
+        assert_eq!(
+            encode_nvfp4(&values, scale, Nvfp4ScaleSelection::Six),
+            Err(CodecError::InvalidValue { message: "NVFP4 cannot encode NaN values".to_string() }),
+        );
+    }
+
+    #[test]
     fn test_encode_nvfp4_four_over_six() {
-        // The values of this block are 4 and its multiples of one third, so the scale that maps the largest
-        // magnitude to 4 represents the values 4 and 2 exactly while the scale that maps it to 6 cannot.
+        // Mapping the largest magnitude to 4 gives a unit scale that represents the powers of two 4, 2 and 1 exactly.
         let mut values = [0.0f32; 16];
         values[0] = 4.0;
         values[1] = 2.0;
@@ -405,17 +450,15 @@ mod tests {
         let (four_packed, four_scales) = encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
         assert_eq!(decode_nvfp4(&four_packed, &four_scales, 1.0).unwrap()[..3], [4.0, 2.0, 1.0]);
         assert_eq!(four_scales, vec![0x38]);
-        assert_ne!(six_scales, four_scales);
-        assert_ne!(decode_nvfp4(&six_packed, &six_scales, 1.0).unwrap()[..3], [4.0, 2.0, 1.0]);
+        assert_eq!(six_scales, vec![0x33]);
+        assert_eq!(decode_nvfp4(&six_packed, &six_scales, 1.0).unwrap()[..3], [4.125, 2.0625, 1.03125]);
 
-        // A block that the larger scale already represents exactly keeps it, because the comparison is strict.
+        // Both scales encode 6 and 3 exactly. A tie favors the unit scale for target 6 over 1.5 for target 4.
         let mut values = [0.0f32; 16];
         values[0] = 6.0;
         values[1] = 3.0;
-        assert_eq!(
-            encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::FourOverSix),
-            encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::Six),
-        );
+        let (_, scales) = encode_nvfp4(&values, outer_scale, Nvfp4ScaleSelection::FourOverSix).unwrap();
+        assert_eq!(scales, [0x38]);
     }
 
     #[test]

@@ -3,20 +3,24 @@
 //! A [`Checkpoint`] exposes the arrays of one collection through [`ArrayDescriptor`]s and reads their contents on
 //! demand, either completely or as a range of leading axis entries, so that large arrays (e.g., the stacked expert
 //! projections of a mixture of experts layer) can be streamed to their destination without holding a second copy in
-//! host memory. `SafetensorsCheckpoint` (with the `safetensors` feature) implements it for the
-//! safetensors file format. An [`ArraySpecification`] names an array together with the type that a consumer expects
-//! it to have, and parameter structures of specifications describe what importers and handlers read.
+//! host memory. The `safetensors` and `zarr` features provide `SafetensorsCheckpoint` and `ZarrCheckpoint`.
+//! An [`ArraySpecification`] names an array together with the type that a consumer expects it to have, and parameter
+//! structures of specifications describe what importers and handlers read.
 
+#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+use std::borrow::Cow;
 use std::ops::Range;
 
-use ryft_core::{Array, ArrayType, DataType, Parameter};
+use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, Parameter};
+#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+use ryft_core::{Typed, decode_logical_bytes};
 
-use crate::errors::CheckpointError;
+use crate::CheckpointError;
 
 // TODO(eaplatanios): Review this module.
 
 /// Description of one array of a [`Checkpoint`], consisting of its name, its element [`DataType`], its shape, and the
-/// byte range that its contents occupy in the data section of the checkpoint file that stores it.
+/// byte range of its contents. A format with several files can assign virtual ranges in the order of its arrays.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArrayDescriptor {
     /// Name of the array, which is unique within its checkpoint.
@@ -28,7 +32,7 @@ pub struct ArrayDescriptor {
     /// Extents of the dimensions of the array.
     shape: Vec<usize>,
 
-    /// Byte range of the array contents, relative to the start of the data section of its file.
+    /// Byte range of the array contents within the checkpoint's logical data section.
     byte_range: Range<u64>,
 }
 
@@ -63,7 +67,7 @@ impl ArrayDescriptor {
         &self.shape
     }
 
-    /// Returns the byte range of the contents of this array, relative to the start of the data section of its file.
+    /// Returns the byte range of this array within the checkpoint's logical data section.
     #[inline]
     pub fn byte_range(&self) -> Range<u64> {
         self.byte_range.clone()
@@ -72,19 +76,62 @@ impl ArrayDescriptor {
     /// Returns the number of elements of this array, or [`None`] if that number overflows `usize`.
     #[inline]
     pub fn element_count(&self) -> Option<usize> {
-        self.shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
+        element_count(&self.shape)
     }
 
-    /// Returns the number of bytes that the contents of this array occupy.
+    /// Returns the length of this array's byte range. An empty or reversed range has length zero.
     #[inline]
     pub fn byte_count(&self) -> u64 {
-        self.byte_range.end - self.byte_range.start
+        self.byte_range.end.saturating_sub(self.byte_range.start)
     }
 
-    /// Returns the static [`ArrayType`] of the host [`Array`] that holds the contents of this descriptor.
+    /// Returns the dense static [`ArrayType`] of the host [`Array`] that [`Checkpoint::read`] materializes.
     #[inline]
     pub fn array_type(&self) -> ArrayType {
         ArrayType::new_static(self.data_type, self.shape.clone())
+    }
+
+    /// Validates that the byte range holds exactly the logical elements described by the shape and data type.
+    pub(crate) fn validate_byte_range(&self) -> Result<(), String> {
+        let Range { start, end } = self.byte_range;
+        if start > end {
+            return Err(format!("byte range {start}..{end} ends before it starts"));
+        }
+
+        let expected_byte_count =
+            array_byte_count(self.data_type, &self.shape).ok_or_else(|| "byte count overflows".to_string())?;
+        if self.byte_count() != expected_byte_count {
+            return Err(format!(
+                "byte range {start}..{end} holds {} bytes but `{}` elements of shape {:?} occupy \
+                 {expected_byte_count} bytes",
+                self.byte_count(),
+                self.data_type,
+                self.shape,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks a range relative to this array and returns its length as a host buffer size.
+    #[cfg(any(feature = "safetensors", feature = "zarr", test))]
+    pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
+        let Range { start, end } = *range;
+        if start > end || end > self.byte_count() {
+            return Err(CheckpointError::InvalidArray {
+                name: self.name.clone(),
+                message: format!(
+                    "byte range {start}..{end} is not within the {} bytes of the array",
+                    self.byte_count(),
+                ),
+            });
+        }
+        if end - start > isize::MAX as u64 {
+            return Err(CheckpointError::InvalidArray {
+                name: self.name.clone(),
+                message: format!("byte range {start}..{end} is too large for a host buffer"),
+            });
+        }
+        Ok((end - start) as usize)
     }
 }
 
@@ -123,9 +170,8 @@ impl ArraySpecification {
 
 impl Parameter for ArraySpecification {}
 
-/// Named collection of arrays on durable storage. Implementations validate the layout of their storage when they are
-/// constructed, so the descriptors that [`Self::arrays`] returns are consistent with each other and with the size of
-/// the underlying storage, and reading a described array can only fail because the storage itself fails.
+/// Named collection of arrays on durable storage. Implementations validate descriptors and require unique array
+/// names when opening a checkpoint. Reads can still fail if a file is missing, truncated, or contains invalid elements.
 pub trait Checkpoint {
     /// Returns the descriptors of all arrays of this checkpoint in the order of their byte ranges.
     fn arrays(&self) -> &[ArrayDescriptor];
@@ -140,7 +186,7 @@ pub trait Checkpoint {
     /// # Errors
     ///
     /// Returns [`CheckpointError::UnknownArray`] if this checkpoint has no array named `name`,
-    /// [`CheckpointError::InvalidArray`] if `byte_range` does not lie within the array, and
+    /// [`CheckpointError::InvalidArray`] if `byte_range` exceeds the array or the host buffer size limit, and
     /// [`CheckpointError::Io`] if the underlying storage cannot be read.
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
@@ -153,7 +199,7 @@ pub trait Checkpoint {
     fn read(&self, name: &str) -> Result<Array, CheckpointError> {
         let descriptor = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         let bytes = self.read_bytes(name, 0..descriptor.byte_count())?;
-        Ok(Array::new(descriptor.array_type(), bytes_to_native_endian(bytes, descriptor.data_type()))?)
+        Ok(Array::new(descriptor.array_type(), convert_byte_order(bytes, descriptor.data_type()))?)
     }
 
     /// Reads the entries `range` along the leading axis of the array named `name` into a host [`Array`] whose leading
@@ -162,7 +208,7 @@ pub trait Checkpoint {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::read`], and [`CheckpointError::InvalidArray`] if the array has rank zero or if
+    /// Returns the errors of [`Self::read`], and [`CheckpointError::InvalidArray`] if the array has rank 0 or if
     /// `range` does not lie within its leading extent.
     fn read_leading(&self, name: &str, range: Range<usize>) -> Result<Array, CheckpointError> {
         let descriptor = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
@@ -187,20 +233,49 @@ pub trait Checkpoint {
         let entry_byte_count = if leading_extent == 0 { 0 } else { descriptor.byte_count() / leading_extent as u64 };
         let bytes =
             self.read_bytes(name, range.start as u64 * entry_byte_count..range.end as u64 * entry_byte_count)?;
+
         let mut shape = Vec::with_capacity(descriptor.shape().len());
         shape.push(range.end - range.start);
         shape.extend_from_slice(trailing_shape);
         let array_type = ArrayType::new_static(descriptor.data_type(), shape);
-        Ok(Array::new(array_type, bytes_to_native_endian(bytes, descriptor.data_type()))?)
+        Ok(Array::new(array_type, convert_byte_order(bytes, descriptor.data_type()))?)
     }
 }
 
-/// Converts stored little-endian element bytes into the native-endian element bytes of host [`Array`]s, which is the
-/// identity on little-endian hosts.
-fn bytes_to_native_endian(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
+/// Counts the elements of a shape. A zero extent makes the product zero even if an earlier partial product overflows.
+fn element_count(shape: &[usize]) -> Option<usize> {
+    if shape.contains(&0) {
+        return Some(0);
+    }
+    shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
+}
+
+/// Returns the number of logical bytes of a dense array, or [`None`] if its element or byte count overflows.
+pub(crate) fn array_byte_count(data_type: DataType, shape: &[usize]) -> Option<u64> {
+    (element_count(shape)? as u64).checked_mul(ArrayAddressing::element_byte_width_for_data_type(data_type) as u64)
+}
+
+/// Validates and returns logical elements in little-endian row-major order. Dense arrays on little-endian hosts can
+/// share their storage with a synchronous writer, while other layouts must omit any holes and padding.
+#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, CheckpointError> {
+    let addressing = ArrayAddressing::new(array.r#type().into_owned())?;
+    let bytes = array.storage_bytes();
+    if cfg!(target_endian = "little") && addressing.is_dense_row_major() {
+        addressing.validate_storage_bytes(bytes)?;
+        return Ok(Cow::Borrowed(bytes));
+    }
+
+    let bytes = decode_logical_bytes(addressing.r#type(), bytes)?;
+    Ok(Cow::Owned(convert_byte_order(bytes, addressing.r#type().data_type())))
+}
+
+/// Converts between native and little-endian order in either direction.
+fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
     if cfg!(target_endian = "big") {
         // Complex elements consist of two components that are swapped separately.
-        let width = data_type.bit_width().div_ceil(8) / if data_type.is_complex() { 2 } else { 1 };
+        let width =
+            ArrayAddressing::element_byte_width_for_data_type(data_type) / if data_type.is_complex() { 2 } else { 1 };
         if width > 1 {
             bytes.chunks_exact_mut(width).for_each(<[u8]>::reverse);
         }
@@ -208,10 +283,8 @@ fn bytes_to_native_endian(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
     bytes
 }
 
-/// Returns the [`DataType`] that the data type tag `tag` denotes, or [`None`] for tags that have no counterpart among
-/// the data types of Ryft. Data type tags are the names that this crate stores data types under in manifests and
-/// metadata files, which are the data type tags of the safetensors format, so they are available without the
-/// `safetensors` feature.
+/// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag. Manifests use these tags
+/// even without the `safetensors` feature. Leaf metadata falls back to the Ryft name for types without such a tag.
 pub(crate) fn data_type_from_tag(tag: &str) -> Option<DataType> {
     Some(match tag {
         "BOOL" => DataType::Boolean,
@@ -270,7 +343,7 @@ pub(crate) mod tests {
     use ryft_core::bf16;
 
     #[cfg(feature = "safetensors")]
-    use crate::safetensors::{SafetensorsCheckpoint, write_safetensors};
+    use crate::{SafetensorsCheckpoint, write_safetensors};
 
     use super::*;
 
@@ -302,7 +375,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_array_descriptor() {
+    fn test_array_descriptor_new() {
         let descriptor = ArrayDescriptor::new("weights", DataType::BF16, [2, 3], 8..20);
         assert_eq!(descriptor.name(), "weights");
         assert_eq!(descriptor.data_type(), DataType::BF16);
@@ -315,10 +388,11 @@ pub(crate) mod tests {
         // Rank-0 arrays hold one element, and element counts that overflow are reported rather than wrapped.
         assert_eq!(ArrayDescriptor::new("scalar", DataType::F32, [], 0..4).element_count(), Some(1));
         assert_eq!(ArrayDescriptor::new("huge", DataType::U8, [usize::MAX, 2], 0..0).element_count(), None);
+        assert_eq!(ArrayDescriptor::new("empty", DataType::U8, [usize::MAX, 2, 0], 0..0).element_count(), Some(0));
     }
 
     #[test]
-    fn test_array_specification() {
+    fn test_array_specification_new() {
         let specification = ArraySpecification::new("weights", ArrayType::new_static(DataType::F32, [2]));
         assert_eq!(specification.name(), "weights");
         assert_eq!(specification.r#type(), &ArrayType::new_static(DataType::F32, [2]));
@@ -332,7 +406,7 @@ pub(crate) mod tests {
             checkpoint.read("stack"),
             Ok(Array::from_elements(
                 ArrayType::new_static(DataType::F32, [3, 1, 2]),
-                &[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0]
+                &[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0],
             )
             .unwrap()),
         );

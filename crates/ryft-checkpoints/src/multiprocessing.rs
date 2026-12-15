@@ -1,11 +1,9 @@
-//! Coordination of the processes that save one checkpoint together, mirroring the `MultiprocessingOptions`, primary
-//! host, and barriers of Orbax.
+//! Coordinating several processes that save a checkpoint together.
 //!
-//! In multi-process training, every process calls the same checkpointing functions for the same steps. The processes
-//! agree on one directory per checkpoint and synchronize at [`ProcessBarrier`]s, so that the checkpoint is finalized
-//! only once every process has written its part. [`save_checkpointables`](crate::saving::save_checkpointables), with
-//! a [`Context`](crate::contexts::Context) that carries [`MultiprocessingOptions`], saves in four phases that are
-//! separated by barriers whose keys include the destination path, so that distinct saves never collide:
+//! Every process calls the same checkpointing functions for the same steps and agrees on a shared destination.
+//! [`save_checkpointables`](crate::saving::save_checkpointables) uses the [`MultiprocessingOptions`] in its
+//! [`Context`](crate::contexts::Context) to identify the primary process and synchronize at each [`ProcessBarrier`].
+//! Barrier keys include the destination path.
 //!
 //! ```text
 //!   barrier `save_start`
@@ -18,31 +16,28 @@
 //!   primary: call `CheckpointableHandler::finalize` of every checkpointable
 //! ```
 //!
-//! Every saver learns the role of its process from the options that
-//! [`CheckpointableSaver::save`](crate::handlers::CheckpointableSaver::save) receives. In this version, leaves are
-//! assumed to be held completely by every process (i.e., replicated), so the handlers of this crate write arrays,
-//! parameterized metadata, and JSON values only in the primary process, and the other processes write nothing, which
-//! is also what Orbax does for replicated arrays. **Leaves that are split across
-//! processes (i.e., where each process holds only some shards) are not supported yet.** Loading reads every array in
-//! every process, so it needs a file system that every process can read (e.g., a shared disk or an object store).
+//! [`CheckpointableSaver::save`](crate::handlers::CheckpointableSaver::save) receives the role of the calling process.
+//! The built-in handlers assume that each process holds every leaf in full, so only the primary process writes the
+//! values and metadata. They do not support leaves split across processes. Each process loads its own copy from storage
+//! that all processes can read (e.g., a shared disk or an object store).
 //!
-//! The processes must agree on which steps they save, so the save decision policy of a
-//! [`training::Checkpointer`](crate::training::Checkpointer) must then depend on the step only. Policies that decide
-//! from the clock or from a [`PreemptionSignal`](crate::training::PreemptionSignal) are evaluated in every process
-//! separately and can disagree, which leaves the processes that save waiting at a barrier. **The decision of the
-//! primary process is not broadcast to the other processes yet.**
+//! A [`training::Checkpointer`](crate::training::Checkpointer) evaluates its save policy independently in each process.
+//! When processes save together, each waits for the previous asynchronous save before deciding whether to start the
+//! next one. The default policy then agrees across processes. The primary process does not broadcast its decision.
+//! Custom policies must also agree (e.g., [`FixedIntervalPolicy`](crate::training::FixedIntervalPolicy) uses only
+//! the step). A local clock or [`PreemptionSignal`](crate::training::PreemptionSignal) can differ between processes.
+//! Skipping a step on only some processes leaves the others waiting at a barrier.
 //!
-//! A process that fails before a barrier leaves the other processes waiting at that barrier until its timeout, which
-//! is why production barriers should always have one. After a failed save the processes may no longer agree on how
-//! often they have passed each barrier, so a multi-process job should end when a save fails, as a multi-host JAX job
-//! does when one of its processes fails, rather than retry the save.
+//! Set a timeout for production barriers. If one process fails before reaching a barrier, the others wait until the
+//! timeout expires. End the job after a failed save because the processes may have completed different numbers of
+//! rounds and cannot safely retry.
 
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::errors::CheckpointError;
+use crate::CheckpointError;
 
 // TODO(eaplatanios): Review this module.
 
@@ -96,7 +91,7 @@ impl Debug for LocalProcessBarrier {
 
 impl ProcessBarrier for LocalProcessBarrier {
     fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let start = Instant::now();
         let mut rounds = self.rounds.lock().expect("the process barrier lock was poisoned");
         let round = rounds.entry(key.to_string()).or_default();
         let generation = round.generation;
@@ -107,43 +102,35 @@ impl ProcessBarrier for LocalProcessBarrier {
             self.condition.notify_all();
             return Ok(());
         }
+
         loop {
-            let remaining = match deadline {
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(remaining) if !remaining.is_zero() => Some(remaining),
-                    _ => None,
-                },
-                None => Some(Duration::MAX),
-            };
             let round = rounds.get_mut(key).unwrap();
             if round.generation != generation {
                 return Ok(());
             }
-            let Some(remaining) = remaining else {
-                // The participant leaves the round, so that a later attempt with the same key starts from a
-                // consistent count.
+
+            let Some(timeout) = timeout else {
+                rounds = self.condition.wait(rounds).expect("the process barrier lock was poisoned");
+                continue;
+            };
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                // A participant that timed out must not count towards a later attempt on this key.
+                let arrived = round.arrived;
                 round.arrived -= 1;
                 return Err(CheckpointError::Barrier {
                     key: key.to_string(),
-                    message: format!(
-                        "timed out after {} of {} participants arrived",
-                        round.arrived + 1,
-                        self.participant_count,
-                    ),
+                    message: format!("timed out after {arrived} of {} participants arrived", self.participant_count),
                 });
-            };
-            rounds = match deadline {
-                Some(_) => {
-                    self.condition.wait_timeout(rounds, remaining).expect("the process barrier lock was poisoned").0
-                }
-                None => self.condition.wait(rounds).expect("the process barrier lock was poisoned"),
-            };
+            }
+
+            rounds = self.condition.wait_timeout(rounds, remaining).expect("the process barrier lock was poisoned").0;
         }
     }
 }
 
-/// Role of one process among the processes that save checkpoints together, which mirrors the `MultiprocessingOptions`
-/// of Orbax. The default describes a single process that is its own primary process and needs no barrier.
+/// Role of this process among the processes saving a checkpoint. The default describes a single process that acts as
+/// its own primary and needs no barrier.
 #[derive(Clone)]
 pub struct MultiprocessingOptions {
     /// Index of this process.
@@ -155,7 +142,7 @@ pub struct MultiprocessingOptions {
     /// Index of the primary process, or [`None`] if every process acts as the primary process.
     primary_process: Option<usize>,
 
-    /// Barrier across the processes, which is required when there is more than one process.
+    /// Barrier required when several processes save one shared checkpoint.
     barrier: Option<Arc<dyn ProcessBarrier>>,
 
     /// Timeout of every barrier, if any.
@@ -307,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_local_process_barrier() {
+    fn test_local_process_barrier_wait() {
         let barrier = Arc::new(LocalProcessBarrier::new(3));
         assert_eq!(barrier.participant_count(), 3);
 
@@ -326,25 +313,23 @@ mod tests {
     }
 
     #[test]
-    fn test_local_process_barrier_timeout() {
-        // Two of three participants time out instead of waiting forever.
-        let barrier = Arc::new(LocalProcessBarrier::new(3));
-        let threads = (0..2)
-            .map(|_| {
-                let barrier = barrier.clone();
-                std::thread::spawn(move || barrier.wait("partial", Some(Duration::from_millis(50))))
-            })
-            .collect::<Vec<_>>();
-        for thread in threads {
-            assert!(matches!(
-                thread.join().unwrap(),
-                Err(CheckpointError::Barrier { key, message }) if key == "partial" && message.starts_with("timed out"),
-            ));
+    fn test_local_process_barrier_wait_timeout() {
+        let barrier = LocalProcessBarrier::new(2);
+
+        // The participant that timed out does not count towards the next round.
+        for _ in 0..2 {
+            assert_eq!(
+                barrier.wait("partial", Some(Duration::ZERO)),
+                Err(CheckpointError::Barrier {
+                    key: "partial".to_string(),
+                    message: "timed out after 1 of 2 participants arrived".to_string(),
+                }),
+            );
         }
     }
 
     #[test]
-    fn test_multiprocessing_options() {
+    fn test_multiprocessing_options_new() {
         let options = MultiprocessingOptions::default();
         assert_eq!((options.process_index(), options.process_count(), options.primary_process()), (0, 1, Some(0)));
         assert!(options.is_primary());

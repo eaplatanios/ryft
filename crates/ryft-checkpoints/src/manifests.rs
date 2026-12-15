@@ -16,8 +16,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::arrays::{ArrayDescriptor, Checkpoint, data_type_from_tag, data_type_tag};
-use crate::errors::CheckpointError;
+use crate::arrays::{data_type_from_tag, data_type_tag};
+use crate::{ArrayDescriptor, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -92,7 +92,8 @@ impl ArrayRecord {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the data type of `descriptor` has no safetensors tag.
+    /// Returns [`CheckpointError::InvalidManifest`] if the data type of `descriptor` has no safetensors tag or if the
+    /// byte range does not match the data type and shape.
     pub fn from_descriptor(descriptor: &ArrayDescriptor) -> Result<Self, CheckpointError> {
         let data_type = data_type_tag(descriptor.data_type()).ok_or_else(|| CheckpointError::InvalidManifest {
             message: format!(
@@ -101,6 +102,8 @@ impl ArrayRecord {
                 descriptor.data_type(),
             ),
         })?;
+        validate_byte_range(descriptor)?;
+
         let byte_range = descriptor.byte_range();
         Ok(Self {
             name: descriptor.name().to_string(),
@@ -114,17 +117,20 @@ impl ArrayRecord {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the data type tag of this record is not supported.
+    /// Returns [`CheckpointError::InvalidManifest`] if the data type tag of this record is not supported or if the byte
+    /// range does not match the data type and shape.
     pub fn to_descriptor(&self) -> Result<ArrayDescriptor, CheckpointError> {
         let data_type = data_type_from_tag(&self.data_type).ok_or_else(|| CheckpointError::InvalidManifest {
             message: format!("array `{}` has unsupported data type tag `{}`", self.name, self.data_type),
         })?;
-        Ok(ArrayDescriptor::new(
+        let descriptor = ArrayDescriptor::new(
             self.name.clone(),
             data_type,
             self.shape.clone(),
             self.byte_range[0]..self.byte_range[1],
-        ))
+        );
+        validate_byte_range(&descriptor)?;
+        Ok(descriptor)
     }
 }
 
@@ -166,8 +172,8 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if `json` is not a valid manifest or if it names a file or a
-    /// array more than once.
+    /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, invalid array records, duplicate file paths or
+    /// duplicate array names.
     pub fn from_json(json: &str) -> Result<Self, CheckpointError> {
         let serialized: SerializedManifest = serde_json::from_str(json)
             .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
@@ -175,22 +181,7 @@ impl Manifest {
         let manifest =
             Self { repository: serialized.repository, revision: serialized.revision, files: serialized.files, arrays };
 
-        let mut paths = HashSet::new();
-        for file in &manifest.files {
-            if !paths.insert(file.path()) {
-                return Err(CheckpointError::InvalidManifest {
-                    message: format!("file `{}` is recorded more than once", file.path()),
-                });
-            }
-        }
-        let mut names = HashSet::new();
-        for array in &manifest.arrays {
-            if !names.insert(array.name()) {
-                return Err(CheckpointError::InvalidManifest {
-                    message: format!("array `{}` is recorded more than once", array.name()),
-                });
-            }
-        }
+        manifest.validate_names()?;
         Ok(manifest)
     }
 
@@ -242,18 +233,23 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if the data type of an array has no safetensors tag.
+    /// Returns [`CheckpointError::InvalidManifest`] if the manifest names a file or an array more than once, or if
+    /// [`ArrayRecord::from_descriptor`] cannot represent an array.
     pub fn to_json(&self) -> Result<String, CheckpointError> {
+        self.validate_names()?;
+
         // Every value below is a string, a number, or a list of those, so serializing them cannot fail.
         let mut json = String::from("{\n");
         json.push_str(&format!("  \"repository\": {},\n", serde_json::to_string(&self.repository).unwrap()));
         json.push_str(&format!("  \"revision\": {},\n", serde_json::to_string(&self.revision).unwrap()));
+
         json.push_str("  \"files\": [");
         for (index, file) in self.files.iter().enumerate() {
             json.push_str(if index == 0 { "\n    " } else { ",\n    " });
             json.push_str(&serde_json::to_string(file).unwrap());
         }
         json.push_str(if self.files.is_empty() { "],\n" } else { "\n  ],\n" });
+
         json.push_str("  \"arrays\": [");
         for (index, array) in self.arrays.iter().enumerate() {
             json.push_str(if index == 0 { "\n    " } else { ",\n    " });
@@ -269,10 +265,13 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::ManifestMismatch`] that names the first recorded array that `checkpoint` lacks or
-    /// describes differently, or otherwise the first array of `checkpoint` that this manifest does not record.
+    /// Returns [`CheckpointError::InvalidManifest`] for duplicate names or invalid byte ranges. A
+    /// [`CheckpointError::ManifestMismatch`] names the first recorded array that `checkpoint` lacks or describes
+    /// differently, or otherwise the first array of `checkpoint` that this manifest does not record.
     pub fn validate_checkpoint<C: Checkpoint>(&self, checkpoint: &C) -> Result<(), CheckpointError> {
+        let recorded = self.validate_names()?;
         for expected in &self.arrays {
+            validate_byte_range(expected)?;
             match checkpoint.array(expected.name()) {
                 None => {
                     return Err(CheckpointError::ManifestMismatch {
@@ -300,17 +299,12 @@ impl Manifest {
             }
         }
 
-        // Every recorded array is present, so equal counts imply that the checkpoint holds no other array.
-        if checkpoint.arrays().len() != self.arrays.len() {
-            let recorded = self.arrays.iter().map(ArrayDescriptor::name).collect::<HashSet<_>>();
-            let unexpected = checkpoint
-                .arrays()
-                .iter()
-                .find(|array| !recorded.contains(array.name()))
-                .map(ArrayDescriptor::name)
-                .unwrap_or_default();
+        // The recorded names are unique and all are present, so only a longer table can contain an extra array.
+        if checkpoint.arrays().len() > recorded.len()
+            && let Some(array) = checkpoint.arrays().iter().find(|array| !recorded.contains(array.name()))
+        {
             return Err(CheckpointError::ManifestMismatch {
-                message: format!("array `{unexpected}` of the checkpoint is not recorded in the manifest"),
+                message: format!("array `{}` of the checkpoint is not recorded in the manifest", array.name()),
             });
         }
         Ok(())
@@ -326,23 +320,24 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidManifest`] if this manifest records no file at `release_path`,
-    /// [`CheckpointError::Io`] if the file cannot be read, and [`CheckpointError::ManifestMismatch`] if its size or
-    /// digest differs from the recorded one.
+    /// Returns [`CheckpointError::InvalidManifest`] if the manifest has duplicate file paths or records no file at
+    /// `release_path`, [`CheckpointError::Io`] if the file cannot be read, and [`CheckpointError::ManifestMismatch`] if
+    /// its size or digest differs from the recorded one.
     pub fn validate_file<P: AsRef<Path>>(&self, release_path: &str, path: P) -> Result<(), CheckpointError> {
+        self.validate_file_paths()?;
         let record = self.file(release_path).ok_or_else(|| CheckpointError::InvalidManifest {
             message: format!("file `{release_path}` is not recorded in the manifest"),
         })?;
-        let display_path = path.as_ref().display().to_string();
-        let io_error =
-            |error: std::io::Error| CheckpointError::Io { path: display_path.clone(), message: error.to_string() };
-        let mut file = File::open(path.as_ref()).map_err(io_error)?;
-        let byte_count = file.metadata().map_err(io_error)?.len();
+
+        let path = path.as_ref();
+        let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        let byte_count = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?.len();
         if byte_count != record.byte_count() {
             return Err(CheckpointError::ManifestMismatch {
                 message: format!(
-                    "file `{release_path}` is recorded with {} bytes but `{display_path}` holds {byte_count} bytes",
+                    "file `{release_path}` is recorded with {} bytes but `{}` holds {byte_count} bytes",
                     record.byte_count(),
+                    path.display(),
                 ),
             });
         }
@@ -351,19 +346,49 @@ impl Manifest {
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 1 << 20];
             loop {
-                let count = file.read(&mut buffer).map_err(io_error)?;
+                let count = file.read(&mut buffer).map_err(|error| CheckpointError::from_io_error(path, error))?;
                 if count == 0 {
                     break;
                 }
                 hasher.update(&buffer[..count]);
             }
+
             let actual = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             if actual != expected {
                 return Err(CheckpointError::ManifestMismatch {
                     message: format!(
-                        "file `{release_path}` is recorded with SHA-256 digest `{expected}` but `{display_path}` has \
-                         digest `{actual}`",
+                        "file `{release_path}` is recorded with SHA-256 digest `{expected}` but `{}` has digest \
+                         `{actual}`",
+                        path.display(),
                     ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that file paths and array names are unique and returns the recorded array names.
+    fn validate_names(&self) -> Result<HashSet<&str>, CheckpointError> {
+        self.validate_file_paths()?;
+
+        let mut names = HashSet::with_capacity(self.arrays.len());
+        for array in &self.arrays {
+            if !names.insert(array.name()) {
+                return Err(CheckpointError::InvalidManifest {
+                    message: format!("array `{}` is recorded more than once", array.name()),
+                });
+            }
+        }
+        Ok(names)
+    }
+
+    /// Checks the file records without scanning the array table for each file that [`Self::validate_file`] verifies.
+    fn validate_file_paths(&self) -> Result<(), CheckpointError> {
+        let mut paths = HashSet::with_capacity(self.files.len());
+        for file in &self.files {
+            if !paths.insert(file.path()) {
+                return Err(CheckpointError::InvalidManifest {
+                    message: format!("file `{}` is recorded more than once", file.path()),
                 });
             }
         }
@@ -386,6 +411,13 @@ struct SerializedManifest {
 
     /// Records of the arrays of the checkpoint file.
     arrays: Vec<ArrayRecord>,
+}
+
+/// Checks that an array record has exactly enough bytes for its elements.
+fn validate_byte_range(descriptor: &ArrayDescriptor) -> Result<(), CheckpointError> {
+    descriptor.validate_byte_range().map_err(|message| CheckpointError::InvalidManifest {
+        message: format!("array `{}`: {message}", descriptor.name()),
+    })
 }
 
 #[cfg(test)]
@@ -417,31 +449,58 @@ mod tests {
     }
 
     #[test]
-    fn test_file_record() {
+    fn test_file_record_new() {
         let record = FileRecord::new("model.safetensors", 42);
         assert_eq!(record.path(), "model.safetensors");
         assert_eq!(record.byte_count(), 42);
         assert_eq!(record.sha256(), None);
-        assert_eq!(record.with_sha256("ab").sha256(), Some("ab"));
     }
 
     #[test]
-    fn test_array_record() {
+    fn test_file_record_with_sha256() {
+        let record = FileRecord::new("hello", 5).with_sha256(HELLO_SHA256);
+        assert_eq!(record.sha256(), Some(HELLO_SHA256));
+    }
+
+    #[test]
+    fn test_array_record_from_descriptor() {
         let descriptor = ArrayDescriptor::new("weights", DataType::F8E4M3FN, [2, 3], 4..10);
         let record = ArrayRecord::from_descriptor(&descriptor).unwrap();
         assert_eq!(
             serde_json::to_string(&record).unwrap(),
             r#"{"name":"weights","data_type":"F8_E4M3","shape":[2,3],"byte_range":[4,10]}"#,
         );
-        assert_eq!(record.to_descriptor(), Ok(descriptor));
 
-        // Data types without a safetensors tag cannot be recorded, and unknown tags cannot be resolved.
         assert_eq!(
             ArrayRecord::from_descriptor(&ArrayDescriptor::new("narrow", DataType::F4E2M1FN, [1], 0..1)),
             Err(CheckpointError::InvalidManifest {
                 message: "array `narrow` has data type `f4e2m1fn`, which has no safetensors data type tag".to_string(),
             }),
         );
+
+        assert_eq!(
+            ArrayRecord::from_descriptor(&ArrayDescriptor::new("a", DataType::F32, [2], 0..4)),
+            Err(CheckpointError::InvalidManifest {
+                message: "array `a`: byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes"
+                    .to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_array_record_to_descriptor() {
+        let mut record: ArrayRecord =
+            serde_json::from_str(r#"{"name":"a","data_type":"U8","shape":[],"byte_range":[0,1]}"#).unwrap();
+        assert_eq!(record.to_descriptor(), Ok(ArrayDescriptor::new("a", DataType::U8, [], 0..1)));
+
+        record.byte_range = [2, 1];
+        assert_eq!(
+            record.to_descriptor(),
+            Err(CheckpointError::InvalidManifest {
+                message: "array `a`: byte range 2..1 ends before it starts".to_string(),
+            }),
+        );
+
         let unknown: ArrayRecord =
             serde_json::from_str(r#"{"name":"a","data_type":"F4","shape":[],"byte_range":[0,1]}"#).unwrap();
         assert_eq!(
@@ -459,17 +518,6 @@ mod tests {
         assert_eq!(manifest.revision(), "0123abcd");
         assert_eq!(manifest.files(), &[]);
         assert_eq!(manifest.arrays(), &[]);
-        assert_eq!(
-            manifest.to_json().unwrap(),
-            indoc! {r#"
-                {
-                  "repository": "organization/model",
-                  "revision": "0123abcd",
-                  "files": [],
-                  "arrays": []
-                }
-            "#},
-        );
     }
 
     #[cfg(feature = "safetensors")]
@@ -490,6 +538,7 @@ mod tests {
             Manifest::from_json("{}"),
             Err(CheckpointError::InvalidManifest { message }) if message.starts_with("missing field `repository`"),
         ));
+
         let repeated_file = concat!(
             r#"{"repository":"r","revision":"v","files":[{"path":"a","byte_count":1},"#,
             r#"{"path":"a","byte_count":2}],"arrays":[]}"#,
@@ -498,6 +547,7 @@ mod tests {
             Manifest::from_json(repeated_file),
             Err(CheckpointError::InvalidManifest { message: "file `a` is recorded more than once".to_string() }),
         );
+
         let repeated_array = concat!(
             r#"{"repository":"r","revision":"v","files":[],"arrays":["#,
             r#"{"name":"a","data_type":"U8","shape":[1],"byte_range":[0,1]},"#,
@@ -513,8 +563,7 @@ mod tests {
     fn test_manifest_with_files() {
         let manifest = test_manifest();
         assert_eq!(manifest.files().len(), 2);
-        assert_eq!(manifest.file("config.json"), Some(&FileRecord::new("config.json", 3)));
-        assert_eq!(manifest.file("missing.json"), None);
+        assert!(manifest.with_files(Vec::new()).files().is_empty());
     }
 
     #[test]
@@ -524,7 +573,26 @@ mod tests {
     }
 
     #[test]
+    fn test_manifest_file() {
+        let manifest = test_manifest();
+        assert_eq!(manifest.file("config.json"), Some(&FileRecord::new("config.json", 3)));
+        assert_eq!(manifest.file("missing.json"), None);
+    }
+
+    #[test]
     fn test_manifest_to_json() {
+        assert_eq!(
+            Manifest::new("organization/model", "0123abcd").to_json().unwrap(),
+            indoc! {r#"
+                {
+                  "repository": "organization/model",
+                  "revision": "0123abcd",
+                  "files": [],
+                  "arrays": []
+                }
+            "#},
+        );
+
         assert_eq!(
             test_manifest().to_json().unwrap(),
             formatdoc! {r#"
@@ -545,6 +613,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_manifest_to_json_duplicate_names() {
+        let manifest = Manifest::new("r", "v");
+        let files = vec![FileRecord::new("a", 1), FileRecord::new("a", 2)];
+        assert_eq!(
+            manifest.clone().with_files(files).to_json(),
+            Err(CheckpointError::InvalidManifest { message: "file `a` is recorded more than once".to_string() }),
+        );
+
+        let arrays = vec![ArrayDescriptor::new("a", DataType::U8, [1], 0..1); 2];
+        assert_eq!(
+            manifest.with_arrays(arrays).to_json(),
+            Err(CheckpointError::InvalidManifest { message: "array `a` is recorded more than once".to_string() }),
+        );
+    }
+
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_manifest_validate_checkpoint() {
@@ -552,8 +636,14 @@ mod tests {
         let manifest = test_manifest();
         assert_eq!(manifest.validate_checkpoint(&checkpoint), Ok(()));
 
-        // A recorded array that the checkpoint lacks, an array that it describes differently, and an array that the
-        // manifest does not record are each reported by name.
+        // A duplicate can mask a missing entry even when the array counts agree.
+        let mut arrays = manifest.arrays().to_vec();
+        arrays[1] = arrays[0].clone();
+        assert_eq!(
+            manifest.clone().with_arrays(arrays).validate_checkpoint(&checkpoint),
+            Err(CheckpointError::InvalidManifest { message: "array `matrix` is recorded more than once".to_string() }),
+        );
+
         let mut arrays = manifest.arrays().to_vec();
         arrays.push(ArrayDescriptor::new("extra", DataType::U8, [1], 33..34));
         assert_eq!(
@@ -562,6 +652,7 @@ mod tests {
                 message: "array `extra` is missing from the checkpoint".to_string(),
             }),
         );
+
         let mut arrays = manifest.arrays().to_vec();
         arrays[1] = ArrayDescriptor::new("stack", DataType::F32, [3, 2, 1], 8..32);
         assert_eq!(
@@ -572,9 +663,10 @@ mod tests {
                     .to_string(),
             }),
         );
+
         let arrays = manifest.arrays()[..2].to_vec();
         assert_eq!(
-            manifest.clone().with_arrays(arrays).validate_checkpoint(&checkpoint),
+            manifest.with_arrays(arrays).validate_checkpoint(&checkpoint),
             Err(CheckpointError::ManifestMismatch {
                 message: "array `scalar` of the checkpoint is not recorded in the manifest".to_string(),
             }),
@@ -589,19 +681,26 @@ mod tests {
         let manifest = test_manifest();
         assert_eq!(manifest.validate_file("model.safetensors", &path), Ok(()));
 
-        // Unrecorded files, size mismatches, and digest mismatches are reported separately.
+        let files = vec![FileRecord::new("a", 5), FileRecord::new("a", 6)];
+        assert_eq!(
+            manifest.clone().with_files(files).validate_file("a", &path),
+            Err(CheckpointError::InvalidManifest { message: "file `a` is recorded more than once".to_string() }),
+        );
+
         assert_eq!(
             manifest.validate_file("other.bin", &path),
             Err(CheckpointError::InvalidManifest {
                 message: "file `other.bin` is not recorded in the manifest".to_string(),
             }),
         );
+
         assert_eq!(
             manifest.validate_file("config.json", &path),
             Err(CheckpointError::ManifestMismatch {
-                message: format!("file `config.json` is recorded with 3 bytes but `{}` holds 5 bytes", path.display(),),
+                message: format!("file `config.json` is recorded with 3 bytes but `{}` holds 5 bytes", path.display()),
             }),
         );
+
         std::fs::write(&path, b"world").unwrap();
         assert_eq!(
             manifest.validate_file("model.safetensors", &path),
@@ -613,6 +712,7 @@ mod tests {
                 ),
             }),
         );
+
         let missing = directory.path().join("missing.safetensors");
         assert!(matches!(
             manifest.validate_file("model.safetensors", &missing),

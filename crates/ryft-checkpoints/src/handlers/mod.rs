@@ -1,39 +1,29 @@
-//! Checkpointable handlers, which save checkpointables into and load them from their directories of a checkpoint,
-//! mirroring the `CheckpointableHandler` protocol of the Orbax v1 API.
+//! Handlers for saving and loading the named values in a checkpoint.
 //!
-//! A checkpoint holds named checkpointables, each in the subdirectory named after it (refer to the
-//! [`saving`](crate::saving) module). A handler owns the storage format of one kind of checkpointable and nothing
-//! else. It writes a checkpointable into a directory that it is handed and reads it back from such a directory, while
-//! the functions of [`saving`](crate::saving) and [`loading`](crate::loading) own everything around that (i.e.,
-//! temporary directories, atomic finalization, and step metadata). The handler contract is split into three traits:
+//! A handler reads and writes one kind of value in its own directory. The [`saving`](crate::saving) and
+//! [`loading`](crate::loading) modules manage temporary directories, finalization, and step metadata. Three traits
+//! define the handler contract.
 //!
 //!   - [`CheckpointableHandler`] identifies a handler by name, which the step metadata records for every
 //!     checkpointable, and gives it a hook that runs once the checkpoint directory has its final name.
 //!   - [`CheckpointableSaver`] saves checkpointables of one type.
 //!   - [`CheckpointableLoader`] loads checkpointables given an abstract checkpointable of one type.
 //!
-//! Orbax resolves the handler of every checkpointable at runtime from a registry, by the type of the checkpointable
-//! or by its name, and has one `CheckpointableHandler` protocol with `save` and `load`. In Rust, handlers for
-//! different checkpointable types are different implementations, so the checkpointable and the abstract
-//! checkpointable are type parameters of the traits, the compiler selects the implementation, and the caller binds
-//! every checkpointable to its handler (refer to [`Checkpointables`](crate::saving::Checkpointables)). A single handler
-//! type may implement several savers and loaders (e.g., [`ParameterizedHandler`] saves every [`Parameterized`] type
-//! and loads into every abstract structure).
+//! The caller binds each value to its handler in [`Checkpointables`](crate::saving::Checkpointables). The value and its
+//! abstract description are type parameters of the saver and loader traits, so the compiler selects the implementation.
+//! A single handler can support several types. For example, [`ParameterizedHandler`] saves different [`Parameterized`]
+//! structures using the same conversion for their leaves.
 //!
-//! The handlers of this module mirror those of Orbax:
-//!
-//!   | Handler                  | Orbax counterpart               | Stored as                                 |
-//!   |--------------------------|---------------------------------|-------------------------------------------|
-//!   | [`ParameterizedHandler`] | `PyTreeHandler`                 | arrays of an [`ArrayFormat`] and metadata |
-//!   | [`JsonHandler`]          | `JsonHandler`                   | one pretty printed JSON file              |
-//!   | [`StatefulHandler`]      | `StatefulCheckpointableHandler` | whatever the checkpointable writes        |
+//!   | Handler                  | Stored as                                 |
+//!   |--------------------------|-------------------------------------------|
+//!   | [`ParameterizedHandler`] | Arrays of an [`ArrayFormat`] and metadata |
+//!   | [`JsonHandler`]          | One pretty-printed JSON file              |
+//!   | [`StatefulHandler`]      | Whatever the checkpointable writes        |
 //!
 //! [`Parameterized`]: ryft_core::Parameterized
 //! [`ArrayFormat`]: crate::formats::ArrayFormat
 
-use crate::errors::CheckpointError;
-use crate::filesystems::CheckpointPath;
-use crate::multiprocessing::MultiprocessingOptions;
+use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 pub mod json;
 pub mod parameterized;
@@ -48,16 +38,15 @@ pub use stateful::StatefulHandler;
 /// Common contract of all checkpointable handlers, which identifies a handler and lets it act once a checkpoint was
 /// finalized. Saving and loading are provided by [`CheckpointableSaver`] and [`CheckpointableLoader`].
 pub trait CheckpointableHandler {
-    /// Returns the name that identifies the kind of this handler in step metadata, which mirrors the `typestr` of
-    /// Orbax handlers.
+    /// Returns the name that identifies this kind of handler in the step metadata.
     fn name(&self) -> String;
 
-    /// Called once after the checkpoint that this handler saved into was finalized, with the final directory of its
-    /// checkpointable as `directory`. The default implementation does nothing.
+    /// Called by the primary process once per checkpointable after publication, with its final `directory`. The default
+    /// implementation does nothing.
     ///
     /// # Errors
     ///
-    /// Returns a [`CheckpointError`] if finalization fails, in which case the checkpoint stays finalized.
+    /// A failure leaves the checkpoint finalized. Saving calls the remaining handlers and returns the first error.
     fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         let _ = directory;
         Ok(())
@@ -66,9 +55,9 @@ pub trait CheckpointableHandler {
 
 /// [`CheckpointableHandler`] that saves checkpointables of type `T`.
 pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
-    /// Saves `checkpointable` into `directory`, which exists and is empty. The directory belongs to a checkpoint that
-    /// is finalized once all of its checkpointables were saved, which may rename it, so implementations must not
-    /// record its path.
+    /// Saves `checkpointable` into `directory`. The primary process creates it beforehand on file systems with real
+    /// directories. Other processes may already be writing to it. Finalization can rename the directory, so the
+    /// implementation must not record its path.
     ///
     /// Every process that saves the checkpoint calls this function with the same directory and its own
     /// `multiprocessing` options. The handlers of this crate assume that every process holds the whole checkpointable,
@@ -87,8 +76,7 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
 }
 
 /// [`CheckpointableHandler`] that loads checkpointables given an abstract checkpointable of type `A`, which describes
-/// what to load (e.g., the structure and types of a parameter structure, or nothing for self describing
-/// checkpointables).
+/// what to load (e.g., the structure and leaf types of a model, or `()` for a self-describing value).
 pub trait CheckpointableLoader<A>: CheckpointableHandler {
     /// Type of the loaded checkpointable.
     type Output;
@@ -103,12 +91,10 @@ pub trait CheckpointableLoader<A>: CheckpointableHandler {
     fn load(&self, directory: &CheckpointPath, abstract_checkpointable: A) -> Result<Self::Output, CheckpointError>;
 }
 
-/// Object that saves itself into a directory and loads itself back from one, which mirrors the
-/// `StatefulCheckpointable` protocol of Orbax. A [`StatefulHandler`] saves and loads such objects, so that types that
-/// own their storage format (e.g., the state of a data loader) need no handler of their own.
+/// Object that writes its own state to a directory and reads it back. [`StatefulHandler`] lets types that own their
+/// storage format (e.g., a data loader) participate in checkpointing without a separate handler implementation.
 pub trait StatefulCheckpointable {
-    /// Saves this object into `directory`, which exists and is empty. Like [`CheckpointableSaver::save`], this must
-    /// not record the path of `directory`.
+    /// Saves this object into `directory` under the same conditions as [`CheckpointableSaver::save`].
     ///
     /// # Errors
     ///

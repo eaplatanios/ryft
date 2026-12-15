@@ -23,7 +23,7 @@ pub const MXFP8_BLOCK_SIZE: usize = 32;
 /// and [`CodecError::InvalidEncoding`] if an element is not finite or if a scale exponent byte is `255`, which
 /// encodes NaN.
 pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>, CodecError> {
-    if elements.len() != scale_exponents.len() * MXFP8_BLOCK_SIZE {
+    if scale_exponents.len().checked_mul(MXFP8_BLOCK_SIZE) != Some(elements.len()) {
         return Err(CodecError::InvalidLayout {
             message: format!(
                 "{} MXFP8 values do not match {} block scales of {MXFP8_BLOCK_SIZE} values",
@@ -40,6 +40,7 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
                 message: "MXFP8 scale exponent byte 0xff encodes NaN".to_string(),
             });
         }
+
         let scale = (f32::from(exponent) - 127.0).exp2();
         for &byte in block {
             let element = E4M3_VALUES[byte as usize];
@@ -77,8 +78,8 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
     let mut elements = Vec::with_capacity(values.len());
     let mut scale_exponents = Vec::with_capacity(values.len() / MXFP8_BLOCK_SIZE);
     for block in values.as_chunks::<MXFP8_BLOCK_SIZE>().0 {
-        let amax = block.iter().fold(0.0f32, |amax, value| amax.max(value.abs()));
-        let raw_scale = amax * (1.0 / E4M3_MAXIMUM);
+        let maximum = block.iter().fold(0.0f32, |maximum, value| maximum.max(value.abs()));
+        let raw_scale = maximum * (1.0 / E4M3_MAXIMUM);
 
         // Adding the mantissa mask to the bits of a positive value carries into the exponent exactly when the
         // mantissa is not zero, which rounds the value up to a power of two.
@@ -86,6 +87,7 @@ pub fn encode_mxfp8(values: &[f32]) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let exponent = if raw_scale <= minimum_scale { 0 } else { exponent.min(254) };
         let scale = f32::from_bits(exponent << 23).max(minimum_scale);
         let inverse = if exponent == 0 { 127.0f32.exp2() } else { 1.0 / scale };
+
         scale_exponents.push(exponent as u8);
         elements.extend(
             block.iter().map(|&value| {
@@ -137,6 +139,7 @@ mod tests {
             decode_mxfp8(&elements, &[255]),
             Err(CodecError::InvalidEncoding { message: "MXFP8 scale exponent byte 0xff encodes NaN".to_string() }),
         );
+
         elements[5] = 0x7f;
         assert_eq!(
             decode_mxfp8(&elements, &[126]),
@@ -150,8 +153,6 @@ mod tests {
         assert_eq!(values.len(), 64);
 
         // The first element byte is 0xc0 (i.e., -2) and the first scale exponent byte is 0x73 (i.e., 2^-12).
-        assert_eq!(MXFP8_W13_ROW[0], 0xc0);
-        assert_eq!(MXFP8_W13_ROW_SCALES[0], 0x73);
         assert_eq!(values[0], -2.0 * (-12.0f32).exp2());
     }
 

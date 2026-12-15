@@ -1,17 +1,12 @@
 //! Local file system, which stores checkpoints with [`std::fs`].
 //!
-//! Every file is synchronized to durable storage before its write returns, so the files of a checkpoint are on disk
-//! before the checkpoint is finalized and a machine that loses power right afterward cannot leave a finalized
-//! checkpoint whose files are empty or truncated. This is what Orbax gets for its arrays from the file driver of
-//! TensorStore, whose `file_io_sync` option is enabled by default. Directories are not synchronized, as in Orbax, so
-//! the rename that finalizes a checkpoint can itself be lost with the power, which leaves the complete temporary
-//! directory behind instead of the checkpoint.
+//! The local file system synchronizes each file before [`FileSystem::write`] or [`FileWriter::finish`] returns. This
+//! puts file synchronization before checkpoint finalization. Directories are not synchronized, so a power failure can
+//! still lose the rename that publishes the checkpoint.
 //!
-//! On Apple platforms files are synchronized with a plain `fsync`, as TensorStore does, and not with the
-//! `F_FULLFSYNC` request that [`File::sync_all`] makes there. A plain `fsync` hands the data to the drive without
-//! waiting for the drive to empty its own cache, so it protects against a crash of the process or of the operating
-//! system but not fully against a loss of power, and it is far cheaper for formats that write many files. On other
-//! platforms `fsync` waits for the drive already, and [`File::sync_all`] is used.
+//! On Apple platforms the writer uses `fsync`. This hands the data to the drive without waiting for it to empty its
+//! cache. It costs less per file than the `F_FULLFSYNC` request that [`File::sync_all`] makes there, but cached writes
+//! can be lost on power failure. On other platforms the writer calls [`File::sync_all`].
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -20,8 +15,8 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use crate::errors::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter};
+use crate::CheckpointError;
+use crate::filesystems::{FileSystem, FileWriter, buffer_range, read_buffer, validate_range};
 
 // TODO(eaplatanios): Review this module.
 
@@ -48,13 +43,22 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
+    fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
+        // Strip trailing separators so the final component is inspected without following it.
+        match fs::symlink_metadata(path.components().as_path()) {
+            Ok(metadata) => Ok(metadata.is_symlink()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(CheckpointError::from_io_error(path, error)),
+        }
+    }
+
     fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
+        // Names that are not valid Unicode cannot be checkpoint names, so they are skipped.
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(|error| CheckpointError::from_io_error(path, error))? {
             let entry = entry.map_err(|error| CheckpointError::from_io_error(path, error))?;
-            // Names that are not valid Unicode cannot be checkpoint names, so they are skipped.
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
+            if let Ok(name) = entry.file_name().into_string() {
+                names.push(name);
             }
         }
         names.sort();
@@ -66,6 +70,7 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
+        let path = path.components().as_path();
         let result = if self.is_directory(path)? { fs::remove_dir_all(path) } else { fs::remove_file(path) };
         result.map_err(|error| CheckpointError::from_io_error(path, error))
     }
@@ -79,12 +84,19 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        let io_error = |error| CheckpointError::from_io_error(path, error);
-        let mut file = File::open(path).map_err(io_error)?;
-        file.seek(SeekFrom::Start(range.start)).map_err(io_error)?;
-        let mut bytes = vec![0u8; range.end.saturating_sub(range.start) as usize];
-        file.read_exact(&mut bytes).map_err(io_error)?;
+        let length = validate_range(path, &range)?;
+        let mut file = open_range(path, range)?;
+
+        let mut bytes = read_buffer(path.display(), length)?;
+        file.read_exact(&mut bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
         Ok(bytes)
+    }
+
+    fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+        let range = buffer_range(path, offset, buffer.len())?;
+        open_range(path, range)?
+            .read_exact(buffer)
+            .map_err(|error| CheckpointError::from_io_error(path, error))
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -92,10 +104,9 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
-        let io_error = |error| CheckpointError::from_io_error(path, error);
-        let mut file = File::create(path).map_err(io_error)?;
-        file.write_all(bytes).map_err(io_error)?;
-        synchronize(&file).map_err(io_error)
+        let mut file = File::create(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
+        synchronize(&file).map_err(|error| CheckpointError::from_io_error(path, error))
     }
 
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
@@ -133,6 +144,23 @@ impl FileWriter for LocalFileWriter {
     }
 }
 
+/// Checks the end of a range before allocating its buffer and positions the file at its start. Seeking alone also
+/// succeeds past the end of a file, even when the requested range is empty.
+fn open_range(path: &Path, range: Range<u64>) -> Result<File, CheckpointError> {
+    let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
+    let size = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?.len();
+    if range.end > size {
+        return Err(CheckpointError::Io {
+            path: path.display().to_string(),
+            message: format!("byte range {}..{} exceeds the file size of {size} bytes", range.start, range.end),
+        });
+    }
+
+    file.seek(SeekFrom::Start(range.start))
+        .map_err(|error| CheckpointError::from_io_error(path, error))?;
+    Ok(file)
+}
+
 /// Synchronizes the contents and the metadata of `file` to durable storage, as the
 /// [module documentation](self) describes.
 #[cfg(not(target_vendor = "apple"))]
@@ -150,6 +178,7 @@ fn synchronize(file: &File) -> std::io::Result<()> {
         if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
             return Ok(());
         }
+
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error);
@@ -161,44 +190,84 @@ fn synchronize(file: &File) -> std::io::Result<()> {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::filesystems::CheckpointPath;
+    use crate::filesystems::tests::{
+        check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
+        check_file_system_rename,
+    };
+
     use super::*;
 
     #[test]
-    fn test_local_file_system() {
+    fn test_local_file_system_list() {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let filesystem = LocalFileSystem;
-        assert!(filesystem.supports_atomic_rename());
+        check_file_system_list(&CheckpointPath::from(directory.path()));
+    }
 
-        // Directories are real and created recursively, and files are listed with directories by name.
-        let nested = root.join("a").join("b");
-        assert_eq!(filesystem.create_directory(&nested), Ok(()));
-        assert_eq!(filesystem.is_directory(&nested), Ok(true));
-        assert_eq!(filesystem.write(&root.join("a").join("file"), b"0123"), Ok(()));
-        assert_eq!(filesystem.list(&root.join("a")), Ok(vec!["b".to_string(), "file".to_string()]));
-        assert_eq!(filesystem.exists(&root.join("a").join("file")), Ok(true));
-        assert_eq!(filesystem.is_directory(&root.join("a").join("file")), Ok(false));
-        assert_eq!(filesystem.exists(&root.join("missing")), Ok(false));
-        assert_eq!(filesystem.is_directory(&root.join("missing")), Ok(false));
+    #[test]
+    fn test_local_file_system_create_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(directory.path()).join("a/b");
+        assert_eq!(path.exists(), Ok(false));
+        assert_eq!(path.is_directory(), Ok(false));
 
-        // Files are read whole or by byte range, and streamed writes are complete once they are finished.
-        assert_eq!(filesystem.read(&root.join("a").join("file")), Ok(b"0123".to_vec()));
-        assert_eq!(filesystem.read_range(&root.join("a").join("file"), 1..3), Ok(b"12".to_vec()));
-        assert_eq!(filesystem.size(&root.join("a").join("file")), Ok(4));
-        let mut writer = filesystem.writer(&root.join("streamed")).unwrap();
+        assert_eq!(path.create_directory(), Ok(()));
+        assert_eq!(path.is_directory(), Ok(true));
+        assert_eq!(path.list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_local_file_system_remove_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        assert!(matches!(
+            LocalFileSystem.remove(&missing),
+            Err(CheckpointError::Io { path, .. }) if path == missing.display().to_string(),
+        ));
+    }
+
+    #[test]
+    fn test_local_file_system_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(LocalFileSystem.supports_atomic_rename());
+        check_file_system_rename(&CheckpointPath::from(directory.path()));
+    }
+
+    #[test]
+    fn test_local_file_system_read_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(directory.path()).join("file");
+        check_file_system_read_range(&path);
+
+        assert_eq!(
+            path.read_range(3..5),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "byte range 3..5 exceeds the file size of 4 bytes".to_string(),
+            }),
+        );
+        assert_eq!(
+            path.read_range(5..5),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "byte range 5..5 exceeds the file size of 4 bytes".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_local_file_system_read_range_into() {
+        let directory = tempfile::tempdir().unwrap();
+        check_file_system_read_range_into(&CheckpointPath::from(directory.path()).join("file"));
+    }
+
+    #[test]
+    fn test_local_file_system_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("streamed");
+        let mut writer = LocalFileSystem.writer(&path).unwrap();
         writer.write_all(b"abc").unwrap();
         assert_eq!(writer.finish(), Ok(()));
-        assert_eq!(filesystem.read(&root.join("streamed")), Ok(b"abc".to_vec()));
-
-        // Renames move whole trees, and removal deletes files and trees but fails for missing paths.
-        assert_eq!(filesystem.rename(&root.join("a"), &root.join("c")), Ok(()));
-        assert_eq!(filesystem.list(root), Ok(vec!["c".to_string(), "streamed".to_string()]));
-        assert_eq!(filesystem.remove(&root.join("streamed")), Ok(()));
-        assert_eq!(filesystem.remove(&root.join("c")), Ok(()));
-        assert_eq!(filesystem.list(root), Ok(Vec::new()));
-        assert!(matches!(
-            filesystem.remove(&root.join("c")),
-            Err(CheckpointError::Io { path, .. }) if path == root.join("c").display().to_string(),
-        ));
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
     }
 }

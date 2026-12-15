@@ -5,12 +5,11 @@
 
 //! Checkpoints for Ryft parameter structures.
 //!
-//! By default the crate depends on `ryft-core` only among the Ryft crates and works with host
-//! [`Array`](ryft_core::Array)s, so it is independent of the backend that computes with the checkpointed values. Its
-//! saving and loading follow the v1 API of [Orbax](https://orbax.readthedocs.io/en/latest/), the checkpointing library
-//! of JAX, with [`Parameterized`](ryft_core::Parameterized) structures in place of the `PyTree`s of Orbax.
+//! A checkpoint stores a [`Parameterized`](ryft_core::Parameterized) structure by giving each leaf a name and writing
+//! it as a host [`Array`](ryft_core::Array). By default, `ryft-core` is the only Ryft dependency. The storage format is
+//! independent of the backend that computes with the values.
 //!
-//!   - [`contexts`] configures saving and loading ([`Context`], [`ParameterizedOptions`], [`ArrayOptions`]).
+//!   - [`contexts`] configures saving and loading ([`Context`], [`ParameterizedOptions`], [`ArrayFormat`]).
 //!   - [`saving`] saves checkpoints atomically, synchronously or on a background thread ([`save()`], [`save_async`],
 //!     [`save_checkpointables`], [`SaveOptions`], [`Checkpointables`]).
 //!   - [`loading`] loads checkpoints and reads their metadata ([`load()`], [`load_checkpointable`], [`metadata()`],
@@ -51,9 +50,9 @@
 //!
 //! # Saving and Loading
 //!
-//! [`save()`] saves a parameter structure of host arrays as one checkpoint, and [`load()`] loads it into the structure
-//! that an abstract structure of [`ArrayType`](ryft_core::ArrayType)s describes. A [`training::Checkpointer`] saves
-//! one such checkpoint per step and keeps the checkpoints that its preservation policy selects:
+//! [`save()`] writes a parameter structure of host arrays. To restore it with [`load()`], supply the same structure
+//! with an [`ArrayType`](ryft_core::ArrayType) in place of each array. In this example a [`training::Checkpointer`]
+//! saves three steps and keeps the latest two.
 //!
 //! ```rust
 //! # #[cfg(feature = "safetensors")]
@@ -66,6 +65,7 @@
 //! let context = Context::default();
 //! let state = (Array::vector(vec![1.0f32, 2.0])?, vec![Array::scalar(3u8)?]);
 //! let abstract_state = (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::scalar(DataType::U8)]);
+//!
 //! save(directory.path().join("checkpoint"), &state, &SaveOptions::new(), &context)?;
 //! assert_eq!(load(directory.path().join("checkpoint"), abstract_state.clone(), &context)?, state);
 //!
@@ -74,6 +74,7 @@
 //! for step in 1..=3 {
 //!     checkpointer.save(step, &state, &SaveOptions::new())?;
 //! }
+//!
 //! assert_eq!(checkpointer.checkpoints().iter().map(|checkpoint| checkpoint.step()).collect::<Vec<_>>(), [2, 3]);
 //! assert_eq!(checkpointer.load(None, abstract_state)?, state);
 //! # Ok(())
@@ -88,48 +89,35 @@
 //!
 //! # Storage and Atomicity
 //!
-//! Every function that takes a checkpoint location accepts a [`CheckpointPath`], which pairs a path with the
-//! [`FileSystem`] that it belongs to, the counterpart of the `etils.epath.Path` of Orbax. Local paths (e.g., [`Path`]s,
-//! [`PathBuf`]s, and strings) convert into checkpoint paths of the [`LocalFileSystem`]. With the `object-store`
-//! feature, `ObjectStoreFileSystem` stores checkpoints in S3, GCS, Azure Blob Storage, or any other store of the
+//! A [`CheckpointPath`] pairs a path with the [`FileSystem`] that stores the checkpoint. Local paths (e.g., [`Path`]s,
+//! [`PathBuf`]s, and strings) convert to checkpoint paths on the [`LocalFileSystem`]. With the `object-store` feature,
+//! `ObjectStoreFileSystem` stores checkpoints in S3, GCS, Azure Blob Storage, or any other store supported by the
 //! [`object_store`](https://docs.rs/object_store) crate.
 //!
-//! A checkpoint is readable only once it is complete. On file systems that rename directories atomically, it is
-//! written into a temporary directory that is renamed to its final name ([`Atomicity::Rename`]). On object stores, it
-//! is written in place and completed by a commit file ([`Atomicity::CommitFile`]). Checkpoints of both modes are
-//! always readable, and the mode of saving can be overridden with [`Context::with_atomicity`].
+//! Readers recognize checkpoints published in either mode. On file systems with atomic renames, the writer renames a
+//! completed temporary directory to its final name ([`Atomicity::Rename`]). On object stores, it writes in place and
+//! creates a commit file last ([`Atomicity::CommitFile`]). [`Context::with_atomicity`] overrides the default.
+//! Overwriting removes the previous checkpoint before the new one is ready (see [`save_checkpointables`]).
 //!
-//! The [`LocalFileSystem`] synchronizes every file that it writes to durable storage, as the file driver of
-//! TensorStore does for the arrays of Orbax by default, so the files of a checkpoint are on disk before the checkpoint
-//! is finalized. Formats that write many small files pay for this once per file (e.g., `ZarrFormat` writes two files
-//! per array, which it does on several threads to share the cost), while `SafetensorsFormat` writes one file per
-//! checkpointable.
+//! The [`LocalFileSystem`] synchronizes each file before finalization. `SafetensorsFormat` writes all the arrays of a
+//! checkpointable to one file. `ZarrFormat` writes metadata and chunks separately and can write several files
+//! concurrently. It supports uncompressed Zarr version 3 arrays with a regular chunk grid, without OCDBT or sharded
+//! chunks.
 //!
-//! # Differences From Orbax
+//! # Restoring State and Coordinating Saves
 //!
-//! The following parts of the Orbax v1 API are not mirrored:
+//! Pass a [`Context`] explicitly to [`save()`] and [`load()`]. Each save writes the complete structure. To restore a
+//! subset of its leaves, use [`ParameterizedOptions::with_partial_load`]. Shapes must match exactly. To load another
+//! named value, pass its loader to [`load_checkpointable`]. For external safetensors files, use `SafetensorsCheckpoint`
+//! with the [`importers`] module.
 //!
-//!   - A context is never activated through ambient state, and there are no handler registries. Every function takes
-//!     its [`Context`] explicitly, and handlers are chosen statically.
-//!   - `load_checkpointables` does not return a dictionary. [`load_checkpointable`] loads one named checkpointable
-//!     with the loader and the output type that the caller selects.
-//!   - There is no `save_checkpointables_async`, `load_async`, `delete_async`, or cancellation of saves in flight.
-//!   - Partial saving (i.e., the `partial` module of Orbax) and `PLACEHOLDER` leaves are not supported.
-//!   - There is no `CheckpointLayout`. Foreign safetensors files are read through `SafetensorsCheckpoint` and the
-//!     [`importers`] instead.
-//!   - The option groups `AsyncOptions`, `MemoryOptions`, `FileOptions`, `PathwaysOptions`, and `DeletionOptions`
-//!     and the protobuf handler have no counterparts.
-//!   - Checkpoints have no `orbax.checkpoint` indicator file, because there is no older Ryft layout to tell apart, and
-//!     metrics are stored in the step metadata rather than as a checkpointable of their own.
-//!   - The `EveryNStepsClosest`, `CustomSteps`, and `LatestDuration` preservation policies and a [`training::BestN`]
-//!     over a metric function are not provided.
+//! [`save_async`] moves the state to a background thread. Once started, the save runs to completion. Loading, deletion,
+//! and saving several named values together are synchronous. Training metrics live in [`StepMetadata`], where policies
+//! such as [`training::BestN`] can select a metric by name.
 //!
-//! Earlier limits also remain. Loading cannot pad or truncate arrays whose shapes differ from the abstract state.
-//! Leaves that are split across processes (i.e., where each process holds only some shards) are not supported, the
-//! save decision of the primary process is not broadcast to the other processes, and a multi-process save that failed
-//! cannot be retried (refer to [`multiprocessing`]). For storage, the `zarr` feature writes the Zarr version 3 layout
-//! that TensorStore writes for Orbax without OCDBT, but OCDBT itself, compressing Zarr codecs (e.g., `zstd`), and
-//! sharded Zarr arrays (i.e., the `sharding_indexed` codec) are not supported.
+//! When several processes save together, each must hold complete leaves and agree on the steps to save. The primary
+//! process does not broadcast its decisions. A failed save can leave the processes out of sync, so end the job after
+//! such a failure. See [`multiprocessing`] for the coordination protocol.
 //!
 //! [`Path`]: std::path::Path
 //! [`PathBuf`]: std::path::PathBuf
@@ -162,7 +150,7 @@ pub mod zarr;
 
 pub use arrays::{ArrayDescriptor, ArraySpecification, Checkpoint};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
-pub use contexts::{ArrayOptions, Context, ParameterizedOptions};
+pub use contexts::{Context, ParameterizedOptions};
 pub use errors::CheckpointError;
 #[cfg(feature = "object-store")]
 pub use filesystems::ObjectStoreFileSystem;
@@ -188,3 +176,129 @@ pub use xla::{XlaLeafHandler, XlaProcessBarrier};
 pub use zarr::{ZarrCheckpoint, ZarrFormat};
 
 // TODO(eaplatanios): Review this module.
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::path::Path;
+    #[cfg(feature = "zarr")]
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    #[cfg(feature = "zarr")]
+    use std::thread::{self, ThreadId};
+
+    use super::*;
+
+    /// Local file system that can interrupt publication and deletion, and records Zarr chunk access.
+    #[derive(Debug, Default)]
+    pub(crate) struct RecordingFileSystem {
+        /// Reads of byte ranges, in issue order.
+        #[cfg(feature = "zarr")]
+        reads: Mutex<Vec<(PathBuf, Range<u64>)>>,
+
+        /// Whole-file writes and the threads that issued them.
+        #[cfg(feature = "zarr")]
+        writes: Mutex<Vec<(PathBuf, ThreadId)>>,
+
+        /// Path suffix of a write that fails after creating the file.
+        failing_write: Option<&'static str>,
+
+        /// Path suffix of the next directory removal to interrupt after deleting its state.
+        interrupted_removal: Mutex<Option<&'static str>>,
+    }
+
+    impl RecordingFileSystem {
+        /// Makes writes whose paths end in `suffix` fail after the file has become visible.
+        pub(crate) fn with_failing_write(mut self, suffix: &'static str) -> Self {
+            self.failing_write = Some(suffix);
+            self
+        }
+
+        /// Interrupts the first removal of a directory whose path ends in `suffix`.
+        pub(crate) fn with_interrupted_removal(mut self, suffix: &'static str) -> Self {
+            self.interrupted_removal = Mutex::new(Some(suffix));
+            self
+        }
+
+        /// Returns the byte ranges read since the last call.
+        #[cfg(feature = "zarr")]
+        pub(crate) fn take_reads(&self) -> Vec<(PathBuf, Range<u64>)> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+
+        /// Returns the files written since the last call and the threads that wrote them.
+        #[cfg(feature = "zarr")]
+        pub(crate) fn take_writes(&self) -> Vec<(PathBuf, ThreadId)> {
+            std::mem::take(&mut *self.writes.lock().unwrap())
+        }
+    }
+
+    impl FileSystem for RecordingFileSystem {
+        fn supports_atomic_rename(&self) -> bool {
+            true
+        }
+
+        fn exists(&self, path: &Path) -> Result<bool, CheckpointError> {
+            LocalFileSystem.exists(path)
+        }
+
+        fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError> {
+            LocalFileSystem.is_directory(path)
+        }
+
+        fn is_symlink(&self, path: &Path) -> Result<bool, CheckpointError> {
+            LocalFileSystem.is_symlink(path)
+        }
+
+        fn list(&self, path: &Path) -> Result<Vec<String>, CheckpointError> {
+            LocalFileSystem.list(path)
+        }
+
+        fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
+            LocalFileSystem.create_directory(path)
+        }
+
+        fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
+            if self.interrupted_removal.lock().unwrap().take_if(|suffix| path.ends_with(*suffix)).is_some() {
+                LocalFileSystem.remove(&path.join(STATE_CHECKPOINTABLE_NAME))?;
+                return Err(CheckpointError::Io {
+                    path: path.display().to_string(),
+                    message: "interrupted removal".to_string(),
+                });
+            }
+            LocalFileSystem.remove(path)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
+            LocalFileSystem.rename(from, to)
+        }
+
+        fn read(&self, path: &Path) -> Result<Vec<u8>, CheckpointError> {
+            LocalFileSystem.read(path)
+        }
+
+        fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+            #[cfg(feature = "zarr")]
+            self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
+            LocalFileSystem.read_range(path, range)
+        }
+
+        fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
+            LocalFileSystem.size(path)
+        }
+
+        fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+            LocalFileSystem.write(path, bytes)?;
+            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
+                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
+            }
+            #[cfg(feature = "zarr")]
+            self.writes.lock().unwrap().push((path.to_path_buf(), thread::current().id()));
+            Ok(())
+        }
+
+        fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
+            LocalFileSystem.writer(path)
+        }
+    }
+}

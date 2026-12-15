@@ -1,5 +1,4 @@
-//! Policies that decide which checkpoints a [`training::Checkpointer`](crate::training::Checkpointer) keeps,
-//! mirroring `preservation_policy.py` of the training API of Orbax.
+//! Policies that decide which checkpoints a [`training::Checkpointer`](crate::training::Checkpointer) keeps.
 //!
 //! A [`PreservationPolicy`] sees the [`CheckpointMetadata`] of all checkpoints, ordered from the oldest to the newest,
 //! and decides which of them to keep. A checkpointer deletes every checkpoint that its policy does not preserve,
@@ -9,12 +8,12 @@
 use std::cmp::Ordering;
 use std::time::{Duration, SystemTime};
 
-use crate::errors::CheckpointError;
+use crate::CheckpointError;
 use crate::training::CheckpointMetadata;
 
 // TODO(eaplatanios): Review this module.
 
-/// Policy that decides which checkpoints to keep, which mirrors the `PreservationPolicy` of Orbax.
+/// Policy that selects the checkpoints to keep after a save.
 pub trait PreservationPolicy: Send + Sync {
     /// Returns whether to keep every checkpoint of `checkpoints`, which are ordered from the oldest to the newest, in
     /// the same order.
@@ -127,23 +126,21 @@ pub enum MetricMode {
 }
 
 impl MetricMode {
-    /// Compares two metric values such that the better one is [`Ordering::Less`], using the total order of `f64` for
-    /// values that are not `NaN`. A `NaN` is worse than every other value in both modes, so that the checkpoint of a
-    /// diverged step is never the best one.
+    /// Orders better values first. Nonfinite metrics all rank below every finite value in either mode.
     fn compare(self, left: f64, right: f64) -> Ordering {
-        match (left.is_nan(), right.is_nan(), self) {
-            (true, true, _) => Ordering::Equal,
-            (true, false, _) => Ordering::Greater,
-            (false, true, _) => Ordering::Less,
-            (false, false, Self::Maximize) => right.total_cmp(&left),
-            (false, false, Self::Minimize) => left.total_cmp(&right),
+        match (left.is_finite(), right.is_finite(), self) {
+            (true, true, Self::Maximize) => right.total_cmp(&left),
+            (true, true, Self::Minimize) => left.total_cmp(&right),
+            (true, false, _) => Ordering::Less,
+            (false, true, _) => Ordering::Greater,
+            (false, false, _) => Ordering::Equal,
         }
     }
 }
 
 /// [`PreservationPolicy`] that keeps the checkpoints with the best values of one metric. Among checkpoints with equal
-/// values the newer ones are preferred. Checkpoints without the metric are kept or not as a whole, as configured with
-/// [`Self::with_keep_checkpoints_without_metrics`].
+/// values the newer ones are preferred. Every finite value ranks ahead of `NaN` and either infinity, which tie for
+/// last place. [`Self::with_keep_checkpoints_without_metrics`] decides whether to keep checkpoints without the metric.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BestN {
     /// Name of the metric.
@@ -186,6 +183,7 @@ impl PreservationPolicy for BestN {
         ranked.sort_by(|(left_index, left), (right_index, right)| {
             self.mode.compare(*left, *right).then(right_index.cmp(left_index))
         });
+
         let mut preserve = checkpoints
             .iter()
             .map(|checkpoint| checkpoint.metric(&self.metric).is_none() && self.keep_checkpoints_without_metrics)
@@ -232,12 +230,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_preserve_all() {
+    fn test_preserve_all_should_preserve() {
         assert_eq!(PreserveAll.should_preserve(&[checkpoint(1, 0, None), checkpoint(2, 0, None)]), vec![true, true]);
     }
 
     #[test]
-    fn test_latest_n() {
+    fn test_latest_n_should_preserve() {
         let checkpoints = [checkpoint(1, 0, None), checkpoint(2, 0, None), checkpoint(3, 0, None)];
         assert_eq!(LatestN::new(2).should_preserve(&checkpoints), vec![false, true, true]);
         assert_eq!(LatestN::new(5).should_preserve(&checkpoints), vec![true, true, true]);
@@ -245,9 +243,10 @@ mod tests {
     }
 
     #[test]
-    fn test_every_n_steps() {
+    fn test_every_n_steps_should_preserve() {
         let checkpoints = [checkpoint(5, 0, None), checkpoint(10, 0, None), checkpoint(15, 0, None)];
         assert_eq!(EveryNSteps::new(10).unwrap().should_preserve(&checkpoints), vec![false, true, false]);
+
         assert_eq!(
             EveryNSteps::new(0),
             Err(CheckpointError::InvalidArgument { message: "preservation intervals must be positive".to_string() }),
@@ -255,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn test_every_n_seconds() {
+    fn test_every_n_seconds_should_preserve() {
         let checkpoints = [
             checkpoint(1, 100, None),
             checkpoint(2, 130, None),
@@ -270,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn test_best_n() {
+    fn test_best_n_should_preserve() {
         let checkpoints = [
             checkpoint(1, 0, Some(0.5)),
             checkpoint(2, 0, None),
@@ -287,10 +286,21 @@ mod tests {
             vec![true, true, false, true, false],
         );
 
-        // A metric that is not a number is worse than every other value in both modes.
-        let diverged = [checkpoint(1, 0, Some(0.5)), checkpoint(2, 0, Some(f64::NAN)), checkpoint(3, 0, Some(0.75))];
-        assert_eq!(BestN::new("loss", MetricMode::Minimize, 1).should_preserve(&diverged), vec![true, false, false]);
-        assert_eq!(BestN::new("loss", MetricMode::Maximize, 1).should_preserve(&diverged), vec![false, false, true]);
+        // A diverged step cannot displace a finite result, even in the direction favored by the policy.
+        let diverged = [
+            checkpoint(1, 0, Some(0.5)),
+            checkpoint(2, 0, Some(f64::NAN)),
+            checkpoint(3, 0, Some(f64::NEG_INFINITY)),
+            checkpoint(4, 0, Some(f64::INFINITY)),
+        ];
+        assert_eq!(
+            BestN::new("loss", MetricMode::Minimize, 1).should_preserve(&diverged),
+            vec![true, false, false, false],
+        );
+        assert_eq!(
+            BestN::new("loss", MetricMode::Maximize, 1).should_preserve(&diverged),
+            vec![true, false, false, false],
+        );
 
         // Ties prefer the newer checkpoint, and checkpoints without the metric can be deleted.
         assert_eq!(
@@ -308,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn test_any_preservation_policy() {
+    fn test_any_preservation_policy_should_preserve() {
         let checkpoints = [checkpoint(10, 0, None), checkpoint(15, 0, None), checkpoint(17, 0, None)];
         let policy =
             AnyPreservationPolicy::new(vec![Box::new(LatestN::new(1)), Box::new(EveryNSteps::new(10).unwrap())]);

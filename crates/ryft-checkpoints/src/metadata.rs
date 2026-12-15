@@ -1,28 +1,19 @@
-//! Metadata files that describe checkpoints, mirroring the metadata files of Orbax, and the metadata that loading
-//! reports.
+//! Metadata for inspecting a checkpoint without loading its arrays.
 //!
-//! A checkpoint directory carries two kinds of metadata, each stored as one JSON file:
+//! A checkpoint directory contains two kinds of JSON metadata.
 //!
-//!   - [`StepMetadata`] describes one finalized checkpoint and is stored in the [`STEP_METADATA_FILE_NAME`] file of its
-//!     directory, which mirrors the `_CHECKPOINT_METADATA` file of Orbax. It records which handler saved every
-//!     checkpointable, the metrics that the checkpoint was saved with, when saving started and when it was committed,
-//!     and free-form custom metadata. Its presence is what marks a checkpoint directory as finalized (see
-//!     [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized)), because
-//!     [`save_checkpointables`](crate::saving::save_checkpointables) writes it only after every checkpointable was
-//!     saved.
-//!   - [`ParameterizedMetadata`] describes the leaves of one saved parameter structure and is stored in the
-//!     [`PARAMETERIZED_METADATA_FILE_NAME`] file of its checkpointable directory, which mirrors the `_METADATA` file
-//!     that the Orbax `PyTreeHandler` writes. It lets a reader learn what a checkpoint holds without opening its
-//!     arrays.
+//!   - [`StepMetadata`] in [`STEP_METADATA_FILE_NAME`] records the handler for each checkpointable, metrics, custom
+//!     metadata, the start time, and an optional commit time.
+//!     [`save_checkpointables`](crate::saving::save_checkpointables) writes it after every checkpointable has been
+//!     saved. Readers also check the directory name and look for a commit timestamp or commit file (see
+//!     [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized)).
+//!   - [`ParameterizedMetadata`] in [`PARAMETERIZED_METADATA_FILE_NAME`] describes one parameter structure. It lives
+//!     in that checkpointable's directory and lists the format and the path, data type, and shape of every leaf.
 //!
-//! The JSON keys of [`StepMetadata`] are those of Orbax (e.g., `item_handlers` and `init_timestamp_nsecs`), so that
-//! tools that inspect Orbax checkpoints can read the step metadata of Ryft checkpoints as well.
-//!
-//! A [`CheckpointMetadata`] is what [`metadata`](crate::loading::metadata) and
-//! [`checkpointables_metadata`](crate::loading::checkpointables_metadata) return, which mirrors the
-//! `CheckpointMetadata` of the Orbax v1 API. It pairs the path, the timestamps, and the custom metadata of a checkpoint
-//! with the metadata of what was asked for. The collection of checkpoints of a training run has metadata of its own,
-//! which [`training::RootMetadata`](crate::training::RootMetadata) describes.
+//! [`metadata`](crate::loading::metadata) and [`checkpointables_metadata`](crate::loading::checkpointables_metadata)
+//! return [`CheckpointMetadata`], which pairs the requested information with the path, timestamps, metrics, and custom
+//! metadata of the checkpoint. [`training::RootMetadata`](crate::training::RootMetadata) describes the training run as
+//! a whole.
 
 use std::collections::BTreeMap;
 
@@ -30,8 +21,7 @@ use ryft_core::ParameterPath;
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::errors::CheckpointError;
-use crate::filesystems::CheckpointPath;
+use crate::{CheckpointError, CheckpointPath};
 
 // TODO(eaplatanios): Review this module.
 
@@ -42,8 +32,8 @@ pub const STEP_METADATA_FILE_NAME: &str = "_CHECKPOINT_METADATA";
 /// structure.
 pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 
-/// Metadata of one checkpoint as loading reports it, which mirrors the `CheckpointMetadata` of the Orbax v1 API. The
-/// metadata `M` is that of what was asked for (e.g., the [`ParameterizedMetadata`] of the `state` checkpointable).
+/// Metadata of a checkpoint and the information `M` requested by the caller (e.g., the [`ParameterizedMetadata`] of the
+/// `state` checkpointable).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M> {
     /// Path of the checkpoint.
@@ -133,8 +123,7 @@ impl<M> CheckpointMetadata<M> {
 /// Metadata of one finalized checkpoint, stored in the [`STEP_METADATA_FILE_NAME`] file of its directory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepMetadata {
-    /// Name of the handler of every checkpointable, keyed by the name of the checkpointable, which Orbax stores under
-    /// the key `item_handlers`.
+    /// Handler names keyed by checkpointable name, stored under `item_handlers` in JSON.
     #[serde(rename = "item_handlers")]
     checkpointable_handlers: BTreeMap<String, String>,
 
@@ -247,56 +236,6 @@ impl StepMetadata {
     }
 }
 
-/// Value of a metric in the JSON of [`StepMetadata`]. JSON has no numbers that are not finite, and a diverged training
-/// run must still be able to save a checkpoint with the metrics that it has, so such values are stored as the names
-/// that Python, and therefore Orbax, writes for them (i.e., `NaN`, `Infinity`, and `-Infinity`).
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum StoredMetric {
-    Number(f64),
-    Name(String),
-}
-
-/// Serializes the metrics of a [`StepMetadata`] with their values as [`StoredMetric`]s.
-fn serialize_metrics<S: Serializer>(metrics: &Option<BTreeMap<String, f64>>, serializer: S) -> Result<S::Ok, S::Error> {
-    let stored = metrics.as_ref().map(|metrics| {
-        metrics
-            .iter()
-            .map(|(name, value)| {
-                let value = match *value {
-                    value if value.is_nan() => StoredMetric::Name("NaN".to_string()),
-                    f64::INFINITY => StoredMetric::Name("Infinity".to_string()),
-                    f64::NEG_INFINITY => StoredMetric::Name("-Infinity".to_string()),
-                    value => StoredMetric::Number(value),
-                };
-                (name.as_str(), value)
-            })
-            .collect::<BTreeMap<_, _>>()
-    });
-    stored.serialize(serializer)
-}
-
-/// Deserializes the metrics of a [`StepMetadata`] from values that are [`StoredMetric`]s.
-fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error> {
-    let Some(stored) = Option::<BTreeMap<String, StoredMetric>>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let mut metrics = BTreeMap::new();
-    for (name, value) in stored {
-        let value = match value {
-            StoredMetric::Number(value) => value,
-            StoredMetric::Name(value) => match value.as_str() {
-                "NaN" => f64::NAN,
-                "Infinity" => f64::INFINITY,
-                "-Infinity" => f64::NEG_INFINITY,
-                _ => return Err(D::Error::custom(format!("metric `{name}` has the invalid value `{value}`"))),
-            },
-        };
-        metrics.insert(name, value);
-    }
-    Ok(Some(metrics))
-}
-
 /// Metadata of one leaf of a saved parameter structure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafMetadata {
@@ -304,7 +243,7 @@ pub struct LeafMetadata {
     /// that stores the leaf.
     path: ParameterPath,
 
-    /// Safetensors data type tag of the stored leaf (e.g., `BF16`).
+    /// Data type tag of the stored leaf (see [`Self::data_type`]).
     data_type: String,
 
     /// Extents of the dimensions of the stored leaf.
@@ -317,7 +256,7 @@ impl LeafMetadata {
     /// # Parameters
     ///
     ///   - `path`: [`ParameterPath`] of the leaf.
-    ///   - `data_type`: Safetensors data type tag of the stored leaf (e.g., `BF16`).
+    ///   - `data_type`: Data type tag of the stored leaf (see [`Self::data_type`]).
     ///   - `shape`: Extents of the dimensions of the stored leaf.
     #[inline]
     pub fn new<D: Into<String>, S: Into<Vec<usize>>>(path: ParameterPath, data_type: D, shape: S) -> Self {
@@ -330,7 +269,8 @@ impl LeafMetadata {
         &self.path
     }
 
-    /// Returns the safetensors data type tag of the stored leaf.
+    /// Returns the data type tag of the stored leaf. Types with a safetensors tag retain that tag (e.g., `BF16`).
+    /// Other types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
     #[inline]
     pub fn data_type(&self) -> &str {
         &self.data_type
@@ -343,14 +283,14 @@ impl LeafMetadata {
     }
 }
 
-/// Metadata of one saved parameter structure, stored in the [`PARAMETERIZED_METADATA_FILE_NAME`] file of its
-/// checkpointable directory, which mirrors the `PyTreeMetadata` of Orbax.
+/// Metadata of a saved parameter structure, stored in [`PARAMETERIZED_METADATA_FILE_NAME`] in its checkpointable
+/// directory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParameterizedMetadata {
     /// Name of the [`ArrayFormat`](crate::formats::ArrayFormat) that stores the leaves (e.g., `safetensors`).
     format: String,
 
-    /// Metadata of every leaf, in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized).
+    /// Leaf metadata in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters).
     leaves: Vec<LeafMetadata>,
 
     /// Free-form custom metadata.
@@ -412,6 +352,52 @@ impl ParameterizedMetadata {
     }
 }
 
+/// JSON representation of a metric in [`StepMetadata`]. JSON numbers must be finite. To preserve metrics even when
+/// training diverges, the writer encodes nonfinite values as the strings `NaN`, `Infinity`, and `-Infinity`.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredMetric {
+    Number(f64),
+    Name(String),
+}
+
+/// Serializes the metrics of a [`StepMetadata`] with their values as [`StoredMetric`]s.
+fn serialize_metrics<S: Serializer>(metrics: &Option<BTreeMap<String, f64>>, serializer: S) -> Result<S::Ok, S::Error> {
+    let Some(metrics) = metrics else {
+        return serializer.serialize_none();
+    };
+    serializer.collect_map(metrics.iter().map(|(name, value)| {
+        let value = match *value {
+            value if value.is_nan() => StoredMetric::Name("NaN".to_string()),
+            f64::INFINITY => StoredMetric::Name("Infinity".to_string()),
+            f64::NEG_INFINITY => StoredMetric::Name("-Infinity".to_string()),
+            value => StoredMetric::Number(value),
+        };
+        (name, value)
+    }))
+}
+
+/// Deserializes the metrics of a [`StepMetadata`] from values that are [`StoredMetric`]s.
+fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, f64>>, D::Error> {
+    let Some(stored) = Option::<BTreeMap<String, StoredMetric>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut metrics = BTreeMap::new();
+    for (name, value) in stored {
+        let value = match value {
+            StoredMetric::Number(value) => value,
+            StoredMetric::Name(value) => match value.as_str() {
+                "NaN" => f64::NAN,
+                "Infinity" => f64::INFINITY,
+                "-Infinity" => f64::NEG_INFINITY,
+                _ => return Err(D::Error::custom(format!("metric `{name}` has the invalid value `{value}`"))),
+            },
+        };
+        metrics.insert(name, value);
+    }
+    Ok(Some(metrics))
+}
+
 /// Writes `value` as pretty JSON to the file at `path`, replacing an existing file.
 pub(crate) fn write_json<T: Serialize + ?Sized>(path: &CheckpointPath, value: &T) -> Result<(), CheckpointError> {
     let bytes = serde_json::to_vec_pretty(value)
@@ -435,7 +421,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_checkpoint_metadata() {
+    fn test_checkpoint_metadata_new() {
         let step_metadata = StepMetadata::new(BTreeMap::new(), 10)
             .with_commit_timestamp_nanoseconds(20)
             .with_custom_metadata(json!("note"));
@@ -449,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn test_step_metadata() {
+    fn test_step_metadata_new() {
         let metadata = StepMetadata::new(BTreeMap::from([("state".to_string(), "Handler".to_string())]), 10)
             .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])))
             .with_commit_timestamp_nanoseconds(20)
@@ -460,7 +446,7 @@ mod tests {
         assert_eq!(metadata.commit_timestamp_nanoseconds(), Some(20));
         assert_eq!(metadata.custom_metadata(), &json!({"epoch": 3}));
 
-        // The JSON keys are those of Orbax.
+        // The serialized field names are part of the checkpoint format.
         assert_eq!(
             serde_json::to_value(&metadata).unwrap(),
             json!({
@@ -477,7 +463,12 @@ mod tests {
     fn test_step_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(directory.path());
-        let metadata = StepMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1);
+
+        // A one-bit loss of precision here can change which steps a metric-based policy keeps.
+        let loss = 1.0000000000000007f64;
+        let metadata = StepMetadata::new(BTreeMap::from([("a".to_string(), "Handler".to_string())]), 1)
+            .with_metrics(Some(BTreeMap::from([("loss".to_string(), loss)])));
+
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(StepMetadata::read(&directory), Ok(metadata));
     }
@@ -507,6 +498,7 @@ mod tests {
         let metrics = StepMetadata::read(&directory).unwrap().metrics().cloned().unwrap();
         assert!(metrics["loss"].is_nan());
         assert_eq!((metrics["norm"], metrics["score"], metrics["step"]), (f64::INFINITY, f64::NEG_INFINITY, 2.0));
+
         fs::write(&path, r#"{"item_handlers": {}, "metrics": {"loss": "large"}, "init_timestamp_nsecs": 5}"#).unwrap();
         assert!(matches!(
             StepMetadata::read(&directory),
@@ -521,6 +513,7 @@ mod tests {
             Err(CheckpointError::InvalidFile { path: invalid, message })
                 if invalid == path.display().to_string() && message.starts_with("missing field `item_handlers`"),
         ));
+
         fs::remove_file(&path).unwrap();
         assert!(matches!(
             StepMetadata::read(&directory),
@@ -529,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn test_leaf_metadata() {
+    fn test_leaf_metadata_new() {
         let metadata = LeafMetadata::new(ParameterPath::root().field("weights").index(0), "F32", [2, 3]);
         assert_eq!(metadata.path(), &ParameterPath::root().field("weights").index(0));
         assert_eq!(metadata.data_type(), "F32");
@@ -554,6 +547,7 @@ mod tests {
         assert_eq!(metadata.format(), "raw");
         assert_eq!(metadata.leaves(), &leaves);
         assert_eq!(metadata.custom_metadata(), &json!("note"));
+
         let directory = CheckpointPath::from(directory.path());
         assert_eq!(metadata.write(&directory), Ok(()));
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(metadata));

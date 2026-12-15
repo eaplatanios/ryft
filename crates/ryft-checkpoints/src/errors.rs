@@ -5,15 +5,23 @@ use std::path::Path;
 use ryft_core::{ParameterError, ProgramError};
 use thiserror::Error;
 
-use crate::codecs::CodecError;
+use crate::CodecError;
 
 // TODO(eaplatanios): Review this module.
 
-/// Error returned when reading, validating, or importing a checkpoint fails.
+/// Error returned when saving, restoring, validating, importing, or deleting a checkpoint, or when synchronizing
+/// the threads or processes that participate in a save.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum CheckpointError {
     #[error("failed to access checkpoint file `{path}`: {message}")]
     Io { path: String, message: String },
+
+    #[error("{source} (recovery also failed: {recovery})")]
+    Recovery {
+        #[source]
+        source: Box<Self>,
+        recovery: Box<Self>,
+    },
 
     #[error("invalid checkpoint header: {message}")]
     InvalidHeader { message: String },
@@ -74,5 +82,13 @@ impl CheckpointError {
     /// Creates a [`CheckpointError::Io`] for a failed access of `path`.
     pub(crate) fn from_io_error(path: &Path, error: std::io::Error) -> Self {
         Self::Io { path: path.display().to_string(), message: error.to_string() }
+    }
+
+    /// Preserves the original error and reports a second failure during cleanup or reloading.
+    pub(crate) fn with_recovery(self, recovery: Result<(), Self>) -> Self {
+        match recovery {
+            Ok(()) => self,
+            Err(error) => Self::Recovery { source: Box::new(self), recovery: Box::new(error) },
+        }
     }
 }

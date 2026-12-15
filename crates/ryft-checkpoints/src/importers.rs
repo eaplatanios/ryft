@@ -10,8 +10,7 @@
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
-use crate::arrays::{ArraySpecification, Checkpoint};
-use crate::errors::CheckpointError;
+use crate::{ArraySpecification, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -59,8 +58,8 @@ pub trait Importer {
 ///
 /// # Errors
 ///
-/// Returns the first error of `read` or `place`, and [`CheckpointError::InvalidArray`] if `read` returns an array
-/// whose type differs from the specified one.
+/// Returns the first error of `read` or `place`, [`CheckpointError::InvalidArray`] for an array of the wrong type, or
+/// [`CheckpointError::Parameter`] if the result cannot be assembled.
 pub fn import_arrays<S, P, R, F>(specifications: S, mut read: R, mut place: F) -> Result<S::To<P>, CheckpointError>
 where
     S: Parameterized<ArraySpecification>,
@@ -81,54 +80,71 @@ where
                 ),
             });
         }
+
         place(path, array)
     })
 }
 
-// The only test reads arrays from a safetensors checkpoint.
-#[cfg(all(test, feature = "safetensors"))]
+#[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, DataType};
-
-    use crate::arrays::tests::test_checkpoint;
 
     use super::*;
 
     #[test]
     fn test_import_arrays() {
-        let checkpoint = test_checkpoint();
         let specifications = (
             ArraySpecification::new("scalar", ArrayType::scalar(DataType::U8)),
-            vec![ArraySpecification::new("stack", ArrayType::new_static(DataType::F32, [3, 1, 2]))],
+            vec![ArraySpecification::new("vector", ArrayType::new_static(DataType::F32, [2]))],
         );
         let mut placed = Vec::new();
+
         let imported = import_arrays(
-            specifications.clone(),
-            |specification| checkpoint.read(specification.name()),
+            specifications,
+            |specification| match specification.name() {
+                "scalar" => Ok(Array::scalar(3u8)?),
+                "vector" => Ok(Array::vector(vec![1f32, 2.0])?),
+                name => panic!("unexpected array `{name}`"),
+            },
             |path, array| {
                 placed.push(path.to_string());
                 Ok(array)
             },
         );
-        assert_eq!(imported, Ok((checkpoint.read("scalar").unwrap(), vec![checkpoint.read("stack").unwrap()])));
+        assert_eq!(imported, Ok((Array::scalar(3u8).unwrap(), vec![Array::vector(vec![1f32, 2.0]).unwrap()])));
         assert_eq!(placed, vec!["$.0".to_string(), "$.1[0]".to_string()]);
+    }
 
-        // A leaf whose imported type differs from its specification is rejected before it is placed, and errors of
-        // the reading and placing functions are returned unchanged.
-        let mismatched =
-            (ArraySpecification::new("scalar", ArrayType::scalar(DataType::F32)), Vec::<ArraySpecification>::new());
-        assert_eq!(
-            import_arrays(mismatched, |specification| checkpoint.read(specification.name()), |_, array| Ok(array),),
-            Err(CheckpointError::InvalidArray {
-                name: "scalar".to_string(),
-                message: "leaf `$.0` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
-            }),
-        );
+    #[test]
+    fn test_import_arrays_errors() {
+        let specification = ArraySpecification::new("scalar", ArrayType::scalar(DataType::F32));
+
         assert_eq!(
             import_arrays(
-                specifications,
-                |specification| checkpoint.read(specification.name()),
+                specification.clone(),
+                |_| Err(CheckpointError::UnknownArray { name: "scalar".to_string() }),
+                |_, _| -> Result<Array, _> { panic!("a missing array cannot be placed") },
+            ),
+            Err(CheckpointError::UnknownArray { name: "scalar".to_string() }),
+        );
+
+        assert_eq!(
+            import_arrays(
+                specification.clone(),
+                |_| Ok(Array::scalar(3u8)?),
+                |_, _| -> Result<Array, _> { panic!("a mistyped array cannot be placed") },
+            ),
+            Err(CheckpointError::InvalidArray {
+                name: "scalar".to_string(),
+                message: "leaf `$` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
+            }),
+        );
+
+        assert_eq!(
+            import_arrays(
+                specification,
+                |_| Ok(Array::scalar(3f32)?),
                 |_, _| Err::<Array, _>(CheckpointError::Import { message: "no room".to_string() }),
             ),
             Err(CheckpointError::Import { message: "no room".to_string() }),

@@ -3,11 +3,12 @@
 //!
 //! [`ObjectStoreFileSystem`] adapts any [`ObjectStore`] (e.g., Amazon S3, Google Cloud Storage, or Azure Blob Storage,
 //! which downstream crates enable through the `aws`, `gcp`, and `azure` features of `object_store`) to the
-//! [`FileSystem`] contract of this crate. Every path becomes an object key below an optional key prefix, with one key
-//! segment per path component. Object stores have no directories, so a directory exists when an object exists below
-//! it, creating a directory does nothing, and removing or renaming a directory removes or copies every object below
-//! it. Renames are therefore not atomic, and checkpoints in object stores are finalized with commit files (see
-//! [`Atomicity::CommitFile`](crate::paths::Atomicity::CommitFile)).
+//! [`FileSystem`] contract. Each component of a path becomes one percent-encoded key segment below an optional prefix.
+//! Listings decode these segments and skip keys that cannot be addressed through a single child name.
+//!
+//! A directory exists when an object exists below it. Creating a directory does nothing, and removing or renaming a
+//! directory removes or copies every object below it. Renames are therefore not atomic, and checkpoints in object
+//! stores are finalized with commit files (see [`Atomicity::CommitFile`](crate::Atomicity::CommitFile)).
 //!
 //! The `object_store` API is asynchronous, while the API of this crate is synchronous. Every file system owns a
 //! private single threaded [Tokio](https://tokio.rs) runtime that it runs each operation on to completion. A call made
@@ -20,21 +21,22 @@ use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::io::Write;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use object_store::path::Path as ObjectPath;
+use object_store::path::{Path as ObjectPath, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt, PutPayload};
 use tokio::runtime::{Builder, Handle, Runtime};
 
-use crate::errors::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter};
+use crate::CheckpointError;
+use crate::filesystems::{FileSystem, FileWriter, buffer_range, validate_range, validate_read_length};
 
 // TODO(eaplatanios): Review this module.
 
 /// [`FileSystem`] over an [`ObjectStore`], which stores every file as one object. Refer to the
 /// [module documentation](self) for how paths map to keys, what is not atomic, and how the asynchronous object store
 /// is driven.
+#[derive(Clone)]
 pub struct ObjectStoreFileSystem {
     /// Object store that holds the objects.
     store: Arc<dyn ObjectStore>,
@@ -42,8 +44,8 @@ pub struct ObjectStoreFileSystem {
     /// Key prefix of every object, which is the root key when there is no prefix.
     prefix: ObjectPath,
 
-    /// Runtime that drives the asynchronous operations of the object store.
-    runtime: Arc<Runtime>,
+    /// Runtime shared with writers until the last owner takes it for shutdown.
+    runtime: Option<Arc<Runtime>>,
 }
 
 impl ObjectStoreFileSystem {
@@ -57,7 +59,7 @@ impl ObjectStoreFileSystem {
             .enable_all()
             .build()
             .map_err(|error| CheckpointError::Io { path: store.to_string(), message: error.to_string() })?;
-        Ok(Self { store, prefix: ObjectPath::ROOT, runtime: Arc::new(runtime) })
+        Ok(Self { store, prefix: ObjectPath::ROOT, runtime: Some(Arc::new(runtime)) })
     }
 
     /// Returns this file system with every key below `prefix` (e.g., `team/checkpoints`).
@@ -118,21 +120,55 @@ impl ObjectStoreFileSystem {
         Ok(keys)
     }
 
+    /// Reads an exact range while retaining the store's buffer until the caller can copy or take ownership of it.
+    fn range_bytes(&self, path: &Path, range: Range<u64>) -> Result<impl AsRef<[u8]> + Into<Vec<u8>>, CheckpointError> {
+        let length = validate_range(path, &range)?;
+        let key = self.key(path)?;
+
+        // The store rejects empty requests and can truncate a read that extends beyond the end of the object.
+        // Only an empty request needs a separate size query.
+        if length == 0 {
+            let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
+            if range.end > size {
+                return Err(self.error(
+                    path,
+                    format!("empty range at offset {} exceeds the file size of {size} bytes", range.start),
+                ));
+            }
+            return Ok(Default::default());
+        }
+
+        let bytes = self.block_on(self.store.get_range(&key, range)).map_err(|error| self.error(path, error))?;
+        validate_read_length(path, length, bytes.len())?;
+        Ok(bytes)
+    }
+
     /// Runs `future` to completion on the runtime of this file system. Within the asynchronous context of another
     /// Tokio runtime, the runtime runs on a scoped helper thread, because blocking that context would panic.
     fn block_on<F: Send + Future<Output: Send>>(&self, future: F) -> F::Output {
+        let runtime = self.runtime.as_ref().unwrap();
         if Handle::try_current().is_ok() {
             std::thread::scope(|scope| {
-                scope.spawn(|| self.runtime.block_on(future)).join().expect("an object store operation panicked")
+                scope.spawn(|| runtime.block_on(future)).join().expect("an object store operation panicked")
             })
         } else {
-            self.runtime.block_on(future)
+            runtime.block_on(future)
         }
     }
 
     /// Returns the [`CheckpointError::Io`] for a failed access of `path` with the provided message.
     fn error<M: ToString>(&self, path: &Path, message: M) -> CheckpointError {
         CheckpointError::Io { path: path.display().to_string(), message: message.to_string() }
+    }
+}
+
+impl Drop for ObjectStoreFileSystem {
+    fn drop(&mut self) {
+        // Exactly one owner takes the runtime, even if several writers finish concurrently. Blocking shutdown would
+        // panic if that last owner were dropped inside a Tokio future.
+        if let Some(runtime) = Arc::into_inner(self.runtime.take().unwrap()) {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -157,6 +193,7 @@ impl FileSystem for ObjectStoreFileSystem {
         if key.is_root() {
             return Ok(true);
         }
+
         match self.block_on(self.store.head(&key)) {
             Ok(_) => Ok(true),
             Err(ObjectStoreError::NotFound { .. }) => self.is_directory(path),
@@ -169,6 +206,7 @@ impl FileSystem for ObjectStoreFileSystem {
         if key.is_root() {
             return Ok(true);
         }
+
         let listing =
             self.block_on(self.store.list_with_delimiter(Some(&key))).map_err(|error| self.error(path, error))?;
         Ok(!listing.objects.is_empty() || !listing.common_prefixes.is_empty())
@@ -178,11 +216,12 @@ impl FileSystem for ObjectStoreFileSystem {
         let key = self.key(path)?;
         let prefix = (!key.is_root()).then_some(&key);
         let listing = self.block_on(self.store.list_with_delimiter(prefix)).map_err(|error| self.error(path, error))?;
+
         let mut names = listing
             .common_prefixes
             .iter()
             .chain(listing.objects.iter().map(|object| &object.location))
-            .filter_map(|location| location.filename().map(str::to_string))
+            .filter_map(|location| decode_name(location.filename()?))
             .collect::<Vec<_>>();
         names.sort();
         names.dedup();
@@ -207,6 +246,7 @@ impl FileSystem for ObjectStoreFileSystem {
         if keys.is_empty() {
             return Err(self.error(path, "no such file or directory"));
         }
+
         for key in keys {
             self.block_on(self.store.delete(&key)).map_err(|error| self.error(path, error))?;
         }
@@ -214,12 +254,12 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
-        // Every object is copied before any object is deleted, so an interrupted rename leaves the source complete.
         let from_key = self.key(from)?;
         let to_key = self.key(to)?;
         if self.exists(to)? {
             return Err(self.error(to, "the destination already exists"));
         }
+
         let mut moves = Vec::new();
         match self.block_on(self.store.head(&from_key)) {
             Ok(_) => moves.push((from_key.clone(), to_key.clone())),
@@ -227,12 +267,14 @@ impl FileSystem for ObjectStoreFileSystem {
             Err(error) => return Err(self.error(from, error)),
         }
         for key in self.keys_below(&from_key).map_err(|error| self.error(from, error))? {
-            let suffix = key.prefix_match(&from_key).unwrap().collect::<Vec<_>>();
-            moves.push((key.clone(), suffix.into_iter().fold(to_key.clone(), |key, part| key.join(part))));
+            let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), |key, part| key.join(part));
+            moves.push((key, destination));
         }
         if moves.is_empty() {
             return Err(self.error(from, "no such file or directory"));
         }
+
+        // Copy every object before deleting any of them so a failed copy leaves the source complete.
         for (source, destination) in &moves {
             self.block_on(self.store.copy(source, destination)).map_err(|error| self.error(to, error))?;
         }
@@ -247,16 +289,17 @@ impl FileSystem for ObjectStoreFileSystem {
         let bytes = self
             .block_on(async { self.store.get(&key).await?.bytes().await })
             .map_err(|error| self.error(path, error))?;
-        Ok(bytes.to_vec())
+        Ok(bytes.into())
     }
 
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        let key = self.key(path)?;
-        if range.start >= range.end {
-            return Ok(Vec::new());
-        }
-        let bytes = self.block_on(self.store.get_range(&key, range)).map_err(|error| self.error(path, error))?;
-        Ok(bytes.to_vec())
+        Ok(self.range_bytes(path, range)?.into())
+    }
+
+    fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+        let range = buffer_range(path, offset, buffer.len())?;
+        buffer.copy_from_slice(self.range_bytes(path, range)?.as_ref());
+        Ok(())
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -273,16 +316,7 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
         let key = self.key(path)?;
-        Ok(Box::new(ObjectWriter {
-            filesystem: ObjectStoreFileSystem {
-                store: self.store.clone(),
-                prefix: self.prefix.clone(),
-                runtime: self.runtime.clone(),
-            },
-            path: path.to_path_buf(),
-            key,
-            bytes: Vec::new(),
-        }))
+        Ok(Box::new(ObjectWriter { filesystem: self.clone(), path: path.to_path_buf(), key, bytes: Vec::new() }))
     }
 }
 
@@ -294,7 +328,7 @@ struct ObjectWriter {
     filesystem: ObjectStoreFileSystem,
 
     /// Path of the file, which is used in diagnostics.
-    path: std::path::PathBuf,
+    path: PathBuf,
 
     /// Key of the object.
     key: ObjectPath,
@@ -324,12 +358,32 @@ impl FileWriter for ObjectWriter {
     }
 }
 
+/// Reverses the percent encoding of one [`PathPart`]. A key written by another client may encode several path
+/// components or use a different encoding for the same name. Only list names that reopen the original key.
+fn decode_name(segment: &str) -> Option<String> {
+    let mut parts = segment.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (digits, suffix) = part.split_at_checked(2)?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        bytes.extend_from_slice(suffix.as_bytes());
+    }
+
+    let name = String::from_utf8(bytes).ok()?;
+    (Path::new(&name).file_name()? == name.as_str() && PathPart::from(name.as_str()).as_ref() == segment)
+        .then_some(name)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use object_store::memory::InMemory;
     use pretty_assertions::assert_eq;
 
     use crate::filesystems::CheckpointPath;
+    use crate::filesystems::tests::{
+        check_file_system_list, check_file_system_read_range, check_file_system_read_range_into,
+        check_file_system_rename,
+    };
 
     use super::*;
 
@@ -342,67 +396,109 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_new() {
-        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let filesystem = ObjectStoreFileSystem::new(store.clone()).unwrap();
         assert_eq!(filesystem.prefix(), "");
         assert!(!filesystem.supports_atomic_rename());
-        let filesystem = filesystem.with_prefix("a/b").unwrap();
+        assert!(Arc::ptr_eq(filesystem.store(), &store));
+    }
+
+    #[test]
+    fn test_object_store_file_system_with_prefix() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("a/b").unwrap();
         assert_eq!(filesystem.prefix(), "a/b");
-        assert_eq!(filesystem.store().to_string(), "InMemory");
+        assert_eq!(filesystem.key(Path::new("a%b")).unwrap().as_ref(), "a/b/a%25b");
+
         assert!(matches!(
-            ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("a//b"),
-            Err(CheckpointError::InvalidArgument { .. }),
+            filesystem.with_prefix("a//b"),
+            Err(CheckpointError::InvalidArgument { message })
+                if message.starts_with("`a//b` is not a valid object key prefix: "),
         ));
     }
 
     #[test]
-    fn test_object_store_file_system() {
-        let root = test_object_store_root();
+    fn test_object_store_file_system_list() {
+        check_file_system_list(&test_object_store_root());
 
-        // Directories exist exactly when objects exist below them, and creating them does nothing.
-        assert_eq!(root.join("1").create_directory(), Ok(()));
-        assert_eq!(root.join("1").exists(), Ok(false));
-        assert_eq!(root.join("1").join("item").join("file").write(b"0123"), Ok(()));
-        assert_eq!(root.join("1").join("other").write(b"x"), Ok(()));
-        assert_eq!(root.join("1").exists(), Ok(true));
-        assert_eq!(root.join("1").is_directory(), Ok(true));
-        assert_eq!(root.join("1").join("other").is_directory(), Ok(false));
-        assert_eq!(root.join("1").join("other").exists(), Ok(true));
-        assert_eq!(root.join("1").list(), Ok(vec!["item".to_string(), "other".to_string()]));
-        assert_eq!(root.list(), Ok(vec!["1".to_string()]));
-
-        // Files are read whole or by byte range, and streamed writes are uploaded once they are finished.
-        let file = root.join("1").join("item").join("file");
-        assert_eq!(file.read(), Ok(b"0123".to_vec()));
-        assert_eq!(file.read_range(1..3), Ok(b"12".to_vec()));
-        assert_eq!(file.size(), Ok(4));
-        let mut writer = root.join("streamed").writer().unwrap();
-        writer.write_all(b"abc").unwrap();
-        assert_eq!(root.join("streamed").exists(), Ok(false));
-        assert_eq!(writer.finish(), Ok(()));
-        assert_eq!(root.join("streamed").read(), Ok(b"abc".to_vec()));
-
-        // Renames copy whole trees, and removal deletes files and trees but fails for missing paths.
-        assert_eq!(root.join("1").rename(&root.join("2")), Ok(()));
-        assert_eq!(root.list(), Ok(vec!["2".to_string(), "streamed".to_string()]));
-        assert_eq!(root.join("2").join("item").join("file").read(), Ok(b"0123".to_vec()));
-        assert_eq!(root.join("2").remove(), Ok(()));
-        assert_eq!(root.join("streamed").remove(), Ok(()));
-        assert_eq!(root.list(), Ok(Vec::new()));
-        assert_eq!(
-            root.join("2").remove(),
-            Err(CheckpointError::Io { path: "run/2".to_string(), message: "no such file or directory".to_string() }),
-        );
-        assert!(matches!(root.join("..").read(), Err(CheckpointError::Io { .. })));
+        // A foreign key containing an encoded slash cannot be joined as one child.
+        assert_eq!(decode_name("a%2Fb"), None);
+        assert_eq!(decode_name("%2E%2E"), None);
     }
 
     #[test]
-    fn test_object_store_file_system_within_runtime() {
-        // Operations work from within the asynchronous context of another runtime.
-        let root = test_object_store_root();
+    fn test_object_store_file_system_create_directory() {
+        let path = test_object_store_root().join("1");
+        assert_eq!(path.create_directory(), Ok(()));
+        assert_eq!(path.exists(), Ok(false));
+
+        path.join("item").write(b"x").unwrap();
+        assert_eq!(path.exists(), Ok(true));
+        assert_eq!(path.is_directory(), Ok(true));
+    }
+
+    #[test]
+    fn test_object_store_file_system_remove_missing() {
+        assert_eq!(
+            test_object_store_root().join("2").remove(),
+            Err(CheckpointError::Io { path: "run/2".to_string(), message: "no such file or directory".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_object_store_file_system_rename() {
+        check_file_system_rename(&test_object_store_root());
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_parent_directory() {
+        let parent = test_object_store_root().join("..");
+        assert_eq!(
+            parent.read(),
+            Err(CheckpointError::Io {
+                path: parent.to_string(),
+                message: "path has a component that object keys cannot represent".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_range() {
+        let path = test_object_store_root().join("file");
+        check_file_system_read_range(&path);
+
+        assert_eq!(
+            path.read_range(3..5),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "expected to read 2 bytes but received 1".to_string(),
+            }),
+        );
+        assert_eq!(
+            path.read_range(5..5),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_object_store_file_system_read_range_into() {
+        check_file_system_read_range_into(&test_object_store_root().join("file"));
+    }
+
+    #[test]
+    fn test_object_store_file_system_writer() {
+        // The last owner of the private runtime also drops inside the outer future.
         let runtime = Builder::new_current_thread().build().unwrap();
         runtime.block_on(async {
-            root.join("file").write(b"inside").unwrap();
-            assert_eq!(root.join("file").read(), Ok(b"inside".to_vec()));
+            let file = test_object_store_root().join("streamed");
+            let mut writer = file.writer().unwrap();
+            writer.write_all(b"abc").unwrap();
+            assert_eq!(file.exists(), Ok(false));
+
+            assert_eq!(writer.finish(), Ok(()));
+            assert_eq!(file.read(), Ok(b"abc".to_vec()));
         });
     }
 }

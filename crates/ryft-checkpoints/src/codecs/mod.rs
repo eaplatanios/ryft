@@ -10,10 +10,10 @@
 //! The functions of this module operate on host byte slices in the layouts of released checkpoints. Packed NVFP4
 //! elements hold two 4-bit codes per byte with the first value in the low nibble, and bit 3 of a code is its sign.
 //! They serve three purposes. Importers use the decoders to expand packed weights into floating-point parameters.
-//! Exporters use the encoders to pack trained weights again. Tests use both as the reference against which the
-//! quantizers of `ryft-core` that models stage into compiled programs (i.e., `BlockQuantize` and `block_scaled_dot`)
-//! are checked, which is why the encoders mirror the arithmetic of the native reference kernels operation by
-//! operation in `f32` rather than computing in a wider type.
+//! Exporters use the encoders to pack trained weights again. Tests use both to check the quantizers that models stage
+//! into compiled programs (i.e., [`BlockQuantize`](ryft_core::BlockQuantize) and
+//! [`block_scaled_dot`](ryft_core::block_scaled_dot)). The encoders therefore mirror the arithmetic of the native
+//! reference kernels operation by operation in `f32`.
 //!
 //! The encoders implement the rules that were verified to reproduce the bytes of the Inkling 2 Mini release exactly.
 //! NVFP4 block scales map the largest magnitude of a block to the largest element magnitude (i.e., `6`), optionally
@@ -24,7 +24,7 @@
 
 use std::sync::LazyLock;
 
-use ryft_core::{ArrayType, DataType, decode_elements, f8e4m3fn};
+use ryft_core::f8e4m3fn;
 use thiserror::Error;
 
 pub mod mxfp8;
@@ -55,8 +55,5 @@ pub enum CodecError {
 const E4M3_MAXIMUM: f32 = 448.0;
 
 /// Values of the 256 `e4m3` bytes, indexed by byte. The two NaN encodings decode to NaN.
-static E4M3_VALUES: LazyLock<[f32; 256]> = LazyLock::new(|| {
-    let bytes = (0..=255u8).collect::<Vec<_>>();
-    let elements = decode_elements::<f8e4m3fn>(&ArrayType::new_static(DataType::F8E4M3FN, [256]), &bytes).unwrap();
-    std::array::from_fn(|byte| elements[byte].to_f32())
-});
+static E4M3_VALUES: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|byte| f8e4m3fn::from_bits(byte as u8).to_f32()));

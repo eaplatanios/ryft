@@ -1,18 +1,15 @@
-//! Handler for checkpointables that save and load themselves, mirroring the `StatefulCheckpointableHandler` of Orbax.
+//! Handler for checkpointables that save and load their own state.
 //!
 //! A [`StatefulHandler`] delegates to the [`StatefulCheckpointable`] implementation of its checkpointable, which owns
 //! its storage format. Loading replaces the state of an existing object in place, so the abstract checkpointable of a
 //! load is a mutable reference to that object, and the load returns nothing.
 
-use crate::errors::CheckpointError;
-use crate::filesystems::CheckpointPath;
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, StatefulCheckpointable};
-use crate::multiprocessing::MultiprocessingOptions;
+use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
 
-/// [`CheckpointableHandler`] for [`StatefulCheckpointable`]s, which mirrors the `StatefulCheckpointableHandler` of
-/// Orbax. Like every handler of this crate, it saves in the primary process only.
+/// [`CheckpointableHandler`] that delegates to a [`StatefulCheckpointable`]. Only the primary process writes the state.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StatefulHandler;
 
@@ -33,6 +30,7 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableSaver<T> for StatefulHand
         if !multiprocessing.is_primary() {
             return Ok(());
         }
+
         checkpointable.save(directory)
     }
 }
@@ -75,6 +73,7 @@ mod tests {
     fn test_stateful_handler_save() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
+
         assert_eq!(StatefulHandler.name(), "StatefulHandler");
         assert_eq!(StatefulHandler.save(&directory, &Counter(7), &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(std::fs::read_to_string(temporary.path().join("counter")).unwrap(), "7");
@@ -91,6 +90,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         StatefulHandler.save(&directory, &Counter(7), &MultiprocessingOptions::default()).unwrap();
+
         let mut counter = Counter(0);
         assert_eq!(StatefulHandler.load(&directory, &mut counter), Ok(()));
         assert_eq!(counter, Counter(7));
