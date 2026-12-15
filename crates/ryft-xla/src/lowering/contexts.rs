@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ryft_core::{
-    ArrayType, CompositeKey, EagerContext, EffectClass, FlatProgram, LogicalMesh, Operation as CoreOperation,
-    OperationPayloadProjection, ProgramError, Provenance, RegionId, ShardMapBoundary, Sharding,
+    ArrayType, CompositeKey, DotInputPrecision, EagerContext, EffectClass, FlatProgram, LogicalMesh,
+    Operation as CoreOperation, OperationPayloadProjection, ProgramError, Provenance, RegionId, ShardMapBoundary,
+    Sharding,
 };
 use ryft_mlir::dialects::func;
 use ryft_mlir::{AttributeRef, Block, BlockRef, Context as MlirContext, Location, LocationRef, ValueRef};
@@ -216,6 +217,12 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     #[inline]
     pub(crate) fn target_platform(&self) -> Option<&str> {
         self.program.target_platform()
+    }
+
+    /// Returns the default operand precision of ordinary F32 dots.
+    #[inline]
+    pub(crate) fn default_f32_dot_precision(&self) -> DotInputPrecision {
+        self.program.default_f32_dot_precision()
     }
 
     /// Returns the ragged dot lowering strategy for the module.
@@ -739,6 +746,7 @@ impl ProgramLoweringContext {
         Self {
             state: Rc::new(ProgramLoweringContextState {
                 target_platform: None,
+                default_f32_dot_precision: DotInputPrecision::Default,
                 ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
                 lowering_rules: LoweringRules::default(),
                 module: Rc::new(ModuleResources {
@@ -757,6 +765,13 @@ impl ProgramLoweringContext {
     #[inline]
     pub(crate) fn with_target_platform(mut self, target_platform: Option<&str>) -> Self {
         Rc::make_mut(&mut self.state).target_platform = target_platform.map(Rc::from);
+        self
+    }
+
+    /// Sets the default operand precision for ordinary F32 dots throughout this module.
+    #[inline]
+    pub(crate) fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
+        Rc::make_mut(&mut self.state).default_f32_dot_precision = precision;
         self
     }
 
@@ -779,6 +794,12 @@ impl ProgramLoweringContext {
     #[inline]
     pub(crate) fn target_platform(&self) -> Option<&str> {
         self.state.target_platform.as_deref()
+    }
+
+    /// Returns the default operand precision of ordinary F32 dots.
+    #[inline]
+    pub(crate) fn default_f32_dot_precision(&self) -> DotInputPrecision {
+        self.state.default_f32_dot_precision
     }
 
     /// Returns the ragged dot lowering strategy for this module.
@@ -985,6 +1006,9 @@ struct ProgramLoweringContextState {
     /// target information. Lowerings that depend on the platform, such as fused attention, consult this and fall back
     /// to their portable form when it is absent.
     target_platform: Option<Rc<str>>,
+
+    /// Operand precision of ordinary F32 dots that leave both operands at the default.
+    default_f32_dot_precision: DotInputPrecision,
 
     /// Backend representation used to lower ragged dots in this module.
     ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
@@ -1639,6 +1663,14 @@ mod tests {
         assert_eq!(cuda_context.target_platform(), Some("cuda"));
         assert_eq!(cuda_context.with_target_platform(None).target_platform(), None);
         assert_eq!(lowering_context.target_platform(), None);
+    }
+
+    #[test]
+    fn test_program_lowering_context_with_default_f32_dot_precision() {
+        let context = ProgramLoweringContext::new();
+        let precise = context.clone().with_default_f32_dot_precision(DotInputPrecision::Highest);
+        assert_eq!(precise.with_target_platform(Some("cuda")).default_f32_dot_precision(), DotInputPrecision::Highest);
+        assert_eq!(context.default_f32_dot_precision(), DotInputPrecision::Default);
     }
 
     #[test]

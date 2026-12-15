@@ -748,6 +748,7 @@ impl Session {
             .with_shardy_support(supports_shardy)
             .with_lowering_rules(self.lowering_rules().clone())
             .with_reference_bindings(reference_states.to_vec(), donation_flags.clone(), unread_inputs)
+            .with_default_f32_dot_precision(session_options.default_f32_dot_precision().unwrap_or_default())
             .with_ragged_dot_lowering_strategy(session_options.ragged_dot_lowering_strategy().unwrap_or_default());
         let lowering_options = if use_shardy_partitioner {
             lowering_options

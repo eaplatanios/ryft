@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext, EffectClass,
-    EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation, Instruction, Layout,
-    LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
-    Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
+    ArrayType, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, DotInputPrecision,
+    EagerContext, EffectClass, EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation,
+    Instruction, Layout, LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program,
+    ProgramError, Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
     SCAN_OPERATION_NAME, ScanOperation, Shape, Sharding, ShardingDimension, StopGradientOperation, TagOperation,
     TransferToMemoryOperation, Type as CoreType, Typed, TypedProgram, UnreducedKind, Value,
 };
@@ -1040,6 +1040,7 @@ where
     // nested bodies. The entry function binds bufferless placeholders after its hidden inputs for the session constants
     // that only occur as unread instruction inputs.
     let module_context = ProgramLoweringContext::new()
+        .with_default_f32_dot_precision(options.default_f32_dot_precision())
         .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy())
         .with_lowering_rules(options.lowering_rules.clone());
 
@@ -1355,6 +1356,9 @@ pub struct LoweringOptions {
     /// Whether the entry function exports the runtime ordered I/O token chain as an extra input and output.
     export_effects: bool,
 
+    /// Operand precision of ordinary F32 dots that leave both operands at the default.
+    default_f32_dot_precision: DotInputPrecision,
+
     /// Representation of ragged dots.
     ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
 
@@ -1386,6 +1390,7 @@ impl LoweringOptions {
             donated_inputs: Vec::new(),
             unread_inputs: Vec::new(),
             export_effects: false,
+            default_f32_dot_precision: DotInputPrecision::Default,
             ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
             lowering_rules: LoweringRules::default(),
             open_outputs: None,
@@ -1566,6 +1571,14 @@ impl LoweringOptions {
         self
     }
 
+    /// Requests `precision` for ordinary dots with two F32 inputs and default precision. This has the same
+    /// semantics as the [session setting](crate::SessionCompilationOptions::with_default_f32_dot_precision).
+    #[inline]
+    pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
+        self.default_f32_dot_precision = precision;
+        self
+    }
+
     /// Returns these options with `strategy` as the representation of ragged dots.
     #[inline]
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
@@ -1712,6 +1725,12 @@ impl LoweringOptions {
     #[inline]
     pub(crate) fn exports_effects(&self) -> bool {
         self.export_effects
+    }
+
+    /// Returns the default operand precision of ordinary F32 dots.
+    #[inline]
+    pub fn default_f32_dot_precision(&self) -> DotInputPrecision {
+        self.default_f32_dot_precision
     }
 
     /// Returns the representation of ragged dots.
@@ -7660,6 +7679,14 @@ mod tests {
         assert!(options.exports_effects());
         let options = LoweringOptions::new().with_reference_bindings(Vec::new(), Vec::new(), Vec::new());
         assert!(options.exports_effects());
+    }
+
+    #[test]
+    fn test_lowering_options_with_default_f32_dot_precision() {
+        let options = LoweringOptions::new();
+        assert_eq!(options.default_f32_dot_precision(), DotInputPrecision::Default);
+        let options = options.with_default_f32_dot_precision(DotInputPrecision::High);
+        assert_eq!(options.default_f32_dot_precision(), DotInputPrecision::High);
     }
 
     #[test]

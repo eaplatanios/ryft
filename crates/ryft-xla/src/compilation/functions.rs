@@ -1534,10 +1534,10 @@ where
 
     /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
     /// They keep the options that select how programs lower and compile (i.e., the mesh, the PJRT compilation option
-    /// overrides, the kernel compiler binding, the ragged dot lowering strategy, and whether unused inputs are kept)
-    /// and drop the ones that describe this function's own executable (i.e., its PJRT compilation options template,
-    /// donation flags, input extent bucketing, and feedback-directed profile), which do not apply to a derived
-    /// function. `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
+    /// overrides, the kernel compiler binding, the default F32 dot precision, the ragged dot lowering strategy, and
+    /// whether unused inputs are kept). They drop this function's PJRT compilation options template, donation flags,
+    /// input extent bucketing, and feedback-directed profile because these describe only its own executable.
+    /// `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
     /// derived function, which carries the overrides of this function for the inputs and outputs that it shares with
     /// it, so that its executable receives each such input where an execution of this function does, rather than
     /// gathering it at its entry to split it again at the call of this function. A derived function also keeps the
@@ -2310,15 +2310,15 @@ mod tests {
         CompilationCacheDomain, CompilationDomain, CompositeKey, Condition, Context, ConvertElementType, Cos,
         CotangentAccumulator, CotangentDestinationKind, DataType, Device, DifferentiableType, Differentiate,
         DifferentiationError, Dimension, DimensionBounds, DimensionSize, DimensionSizeOperation, DimensionVariable,
-        DispatchCacheKind, DispatchMissReason, DomainTracer, Dot, DotDimensionNumbers, EagerInterpretationDriver,
-        Error as CoreError, EverythingSavable, ForwardModeDifferentiate, Hessian, ImportingContext,
-        InterpretableOperation, Jacobian, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, Mul, Neg,
-        NothingSavable, Parameter, PartialEvaluationOutput, PartitionedProgram, Place, Placeholder, Placement, Program,
-        ProgramBuilder, ProgramError, ProjectedContext, Reduce, ReductionKind, ReferenceAddUpdate, ReferenceFreeze,
-        ReferenceNew, ReferenceRead, ReferenceType, ResidualInputSource, ResidualPolicyReference, ScanOperation,
-        ScanOptions, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, Slice,
-        StagedFunction as CoreStagedFunction, TiledLayout, Trace, Tracer, TracingContext, TranspositionContext, Typed,
-        TypedProgram, UnreducedKind, Value as CoreValue, ValueProjection, WhileOptions, batch, batch_in_parent,
+        DispatchCacheKind, DispatchMissReason, DomainTracer, Dot, DotDimensionNumbers, DotInputPrecision,
+        EagerInterpretationDriver, Error as CoreError, EverythingSavable, ForwardModeDifferentiate, Hessian,
+        ImportingContext, InterpretableOperation, Jacobian, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis,
+        MeshAxisType, Mul, Neg, NothingSavable, Parameter, PartialEvaluationOutput, PartitionedProgram, Place,
+        Placeholder, Placement, Program, ProgramBuilder, ProgramError, ProjectedContext, Reduce, ReductionKind,
+        ReferenceAddUpdate, ReferenceFreeze, ReferenceNew, ReferenceRead, ReferenceType, ResidualInputSource,
+        ResidualPolicyReference, ScanOperation, ScanOptions, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin,
+        Slice, StagedFunction as CoreStagedFunction, TiledLayout, Trace, Tracer, TracingContext, TranspositionContext,
+        Typed, TypedProgram, UnreducedKind, Value as CoreValue, ValueProjection, WhileOptions, batch, batch_in_parent,
         composite, differentiate_at, differentiate_in_parent_at, rematerialize, scan, shard_map, r#while,
     };
     use ryft_macros::Parameterized;
@@ -11922,7 +11922,9 @@ mod tests {
             |x| x.clone() * x,
             scalar_type,
             &session,
-            CompilationOptions::new(mesh).with_ragged_dot_lowering_strategy(strategy),
+            CompilationOptions::new(mesh)
+                .with_default_f32_dot_precision(DotInputPrecision::Highest)
+                .with_ragged_dot_lowering_strategy(strategy),
         )
         .unwrap();
 
@@ -11932,9 +11934,12 @@ mod tests {
         let batched = function
             .batch(&session, BatchAxis::new(0), BatchAxis::new(0), BatchAxisSpecification::default().with_extent(2))
             .unwrap();
-        assert_eq!(gradient.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
-        assert_eq!(jvp.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
-        assert_eq!(batched.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
+        for options in
+            [gradient.function.staged().options(), jvp.function.staged().options(), batched.function.staged().options()]
+        {
+            assert_eq!(options.ragged_dot_lowering_strategy(), Some(strategy));
+            assert_eq!(options.default_f32_dot_precision(), Some(DotInputPrecision::Highest));
+        }
     }
 
     #[test]

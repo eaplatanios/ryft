@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
-    ArrayType, DiskCache, Error as CoreError, Execution, FlatProgram, ProgramError, ReferenceCompletion,
-    ReferenceCompletionBackend, Typed, Zero,
+    ArrayType, DiskCache, DotInputPrecision, Error as CoreError, Execution, FlatProgram, ProgramError,
+    ReferenceCompletion, ReferenceCompletionBackend, Typed, Zero,
 };
 use ryft_kernels::{
     DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
@@ -293,7 +293,7 @@ impl KernelTuningBudget {
 }
 
 /// Immutable, fingerprinted search request with exact semantic, compiler, adapter, device, and workload identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct KernelTuningRequest {
     /// First representative of each effective schedule in caller order.
     candidates: Vec<KernelSchedule>,
@@ -311,7 +311,19 @@ pub struct KernelTuningRequest {
 
     /// Canonical versioned request encoding, including every candidate's compiler key.
     identity: Vec<u8>,
+
+    /// Optional translation for a single read-only lookup after a miss. It is independent of measurement identity.
+    tuning_key_fallback: Option<fn(&[u8]) -> Option<Vec<u8>>>,
 }
+
+impl PartialEq for KernelTuningRequest {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl Eq for KernelTuningRequest {}
 
 impl KernelTuningRequest {
     /// Fingerprints a verified definition and finite schedules using pure configuration queries. Compiler admission
@@ -407,19 +419,6 @@ impl KernelTuningRequest {
             compiler_configurations.push(configuration);
         }
 
-        let keys = candidates
-            .iter()
-            .zip(&compiler_configurations)
-            .map(|(schedule, key)| {
-                (
-                    schedule.pipeline_stages().map(NonZeroUsize::get),
-                    schedule.buffering_depth().map(NonZeroUsize::get),
-                    schedule.maximum_scratch_bytes(),
-                    key,
-                )
-            })
-            .collect::<Vec<_>>();
-
         let semantic = kernel
             .definition()
             .semantic_key()
@@ -433,10 +432,17 @@ impl KernelTuningRequest {
             facts.execution_key()?,
             environment,
             &budget,
-            keys,
+            Self::candidate_keys(&candidates, &compiler_configurations),
         ))?;
 
-        let request = Self { candidates, compiler_configurations, adapter_configuration, budget, identity };
+        let request = Self {
+            candidates,
+            compiler_configurations,
+            adapter_configuration,
+            budget,
+            identity,
+            tuning_key_fallback: adapter.tuning_key_fallback(),
+        };
         request.validate_identity_size()?;
         Ok(request)
     }
@@ -451,6 +457,63 @@ impl KernelTuningRequest {
     #[inline]
     pub fn budget(&self) -> KernelTuningBudget {
         self.budget
+    }
+
+    /// Encodes the requested schedule hints and compiler key for each retained candidate in order.
+    fn candidate_keys(candidates: &[KernelSchedule], configurations: &[Vec<u8>]) -> impl Serialize {
+        candidates
+            .iter()
+            .zip(configurations)
+            .map(|(schedule, key)| {
+                (
+                    schedule.pipeline_stages().map(NonZeroUsize::get),
+                    schedule.buffering_depth().map(NonZeroUsize::get),
+                    schedule.maximum_scratch_bytes(),
+                    key,
+                )
+            })
+            .collect::<Vec<_>>()
+    }
+
+    /// Rebuilds only the final field of the versioned JSON tuple. The first NUL, if present, begins the binary
+    /// seed identity appended by [`SessionKernelTuningRunner::with_seed_inputs`]. Preserve that suffix verbatim.
+    fn fallback(&self) -> Result<Option<Self>, KernelTuningError> {
+        let Some(translate) = self.tuning_key_fallback else {
+            return Ok(None);
+        };
+
+        let Some(configurations) =
+            self.compiler_configurations.iter().map(|key| translate(key)).collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+
+        if configurations == self.compiler_configurations {
+            return Ok(None);
+        }
+
+        let end = self.identity.iter().position(|&byte| byte == 0).unwrap_or(self.identity.len());
+        let (base, seeds) = self.identity.split_at(end);
+        let keys = serde_json::to_vec(&Self::candidate_keys(&self.candidates, &self.compiler_configurations))?;
+        let Some(prefix) = base.strip_suffix(b"]").and_then(|bytes| bytes.strip_suffix(keys.as_slice())) else {
+            return Ok(None);
+        };
+
+        let translated = serde_json::to_vec(&Self::candidate_keys(&self.candidates, &configurations))?;
+        if prefix.len() + translated.len() + 1 + seeds.len() > MAXIMUM_IDENTITY_BYTES {
+            return Ok(None);
+        }
+
+        let identity = [prefix, &translated, b"]", seeds].concat();
+
+        Ok(Some(Self {
+            candidates: self.candidates.clone(),
+            compiler_configurations: configurations,
+            adapter_configuration: self.adapter_configuration.clone(),
+            budget: self.budget,
+            identity,
+            tuning_key_fallback: None,
+        }))
     }
 
     /// Returns the lowercase SHA-256 hexadecimal digest of this request's canonical identity.
@@ -616,7 +679,10 @@ impl KernelTuner {
         self.cache.as_deref()
     }
 
-    /// Loads only a complete compatible measurement record. Corruption remains an explicit error.
+    /// Loads only a complete compatible measurement record. On a miss, an adapter may supply one
+    /// [earlier compiler key](KernelCustomCallAdapter::tuning_key_fallback) per candidate. Measurements validated
+    /// under that identity are returned for `request` without rewriting the cache. Corruption remains an explicit
+    /// error for either lookup.
     ///
     /// # Errors
     ///
@@ -628,16 +694,20 @@ impl KernelTuner {
             return Ok(None);
         };
 
-        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
+        if let Some(result) = Self::load_exact(cache, request)? {
+            return Ok(Some(result));
+        }
+
+        let Some(fallback) = request.fallback()? else {
             return Ok(None);
         };
 
-        if bytes.len() > MAXIMUM_RECORD_BYTES {
-            return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
-        }
+        let Some(mut result) = Self::load_exact(cache, &fallback)? else {
+            return Ok(None);
+        };
 
-        let result = KernelTuningResult { record: serde_json::from_slice(&bytes)? };
-        result.validate(request)?;
+        // Only a fully validated record may be associated with the caller's request for `best_schedule`.
+        result.record.identity_digest = request.identity_digest();
         Ok(Some(result))
     }
 
@@ -663,6 +733,24 @@ impl KernelTuner {
         cancelled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
         self.run_from(Instant::now(), request, runner, cancelled)
+    }
+
+    /// Reads and validates one record against the same request used to address it.
+    fn load_exact(
+        cache: &DiskCache,
+        request: &KernelTuningRequest,
+    ) -> Result<Option<KernelTuningResult>, KernelTuningError> {
+        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
+            return Ok(None);
+        };
+
+        if bytes.len() > MAXIMUM_RECORD_BYTES {
+            return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
+        }
+
+        let result = KernelTuningResult { record: serde_json::from_slice(&bytes)? };
+        result.validate(request)?;
+        Ok(Some(result))
     }
 
     /// Shares a single non-blocking device gate between schedule tuning and whole-family selection.
@@ -1022,8 +1110,8 @@ impl Debug for SessionKernelTuningRunner {
 impl Session {
     /// Combines this session's defaults with `compilation_options` and encodes the effective options and
     /// `sharded_input_types` alongside `environment`. Changes to XLA flags, sharding overrides, layout directives,
-    /// the ragged dot lowering strategy, or a feedback directed profile change the persistent [`KernelTuningRequest`]
-    /// identity.
+    /// default F32 dot precision, ragged dot lowering strategy, or a feedback directed profile change the persistent
+    /// [`KernelTuningRequest`] identity.
     ///
     /// The encoding uses serialized wire representations, JSON, and length-prefixed fields fed to SHA-256.
     /// Using [`std::hash::Hash`] could silently invalidate persisted measurements across compiler versions.
@@ -1083,6 +1171,15 @@ impl Session {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field);
         }
+
+        // Preserve existing measurements for the backend default, including explicit resets of a session override.
+        let precision = merged_session.default_f32_dot_precision().unwrap_or_default();
+        if precision != DotInputPrecision::Default {
+            let field = serde_json::to_vec(&("default_f32_dot_precision", precision))?;
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+
         let options_digest: [u8; 32] = hasher.finalize().into();
 
         let prefix = b"RYFT-SESSION-TUNING-ENV\0";
@@ -2274,6 +2371,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_kernel_tuning_request_fallback() {
+        let mut current = request();
+        assert_eq!(current.fallback().unwrap(), None);
+        current.tuning_key_fallback = Some(|key| Some(key.to_vec()));
+        assert_eq!(current.fallback().unwrap(), None);
+
+        // Both candidates must translate. The longer encoded keys must still fit the request size limit.
+        current.tuning_key_fallback = Some(|key| (key == [1]).then(|| vec![255]));
+        let mut historical = request_with(255, 2, "1", b"empty-workload", current.candidates.clone()).unwrap();
+        assert_eq!(current.fallback().unwrap(), Some(historical.clone()));
+
+        // A custom seed can contain both the JSON encoding of the old key and embedded NUL bytes.
+        let seeds = b"\0\x04\0\0\0\0\0\0\0[1]\0";
+        current.identity.extend_from_slice(seeds);
+        historical.identity.extend_from_slice(seeds);
+        assert_eq!(current.fallback().unwrap(), Some(historical));
+        current.identity.resize(MAXIMUM_IDENTITY_BYTES, 0);
+        assert_eq!(current.fallback().unwrap(), None);
+    }
+
+    #[test]
     fn test_kernel_tuning_result_samples() {
         assert_eq!(
             measurements(&request()).samples(),
@@ -2403,6 +2521,39 @@ pub(super) mod tests {
             tuner.load(&request),
             Err(KernelTuningError::Invalid { message }) if message == "measurement record exceeds size limit",
         ));
+    }
+
+    #[test]
+    fn test_kernel_tuner_load_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Arc::new(DiskCache::open(directory.path()).unwrap());
+        let tuner = KernelTuner::new(Some(cache.clone()));
+        let mut current = request();
+        let historical = request_with(255, 2, "1", b"empty-workload", current.candidates.clone()).unwrap();
+        current.tuning_key_fallback = Some(|key| (key == [1]).then(|| vec![255]));
+
+        // Validate the original identity before associating the measurements with the current request.
+        let payload = serde_json::to_vec(&measurements(&current).record).unwrap();
+        cache.put_auxiliary("kernel-tuning-v1", &historical.identity, &payload).unwrap();
+        assert_eq!(
+            tuner.load(&current),
+            Err(KernelTuningError::Invalid { message: "stale or inconsistent measurement record".into() }),
+        );
+        let previous = serde_json::to_vec(&measurements(&historical).record).unwrap();
+        cache.put_auxiliary("kernel-tuning-v1", &historical.identity, &previous).unwrap();
+        let recovered = tuner.load(&current).unwrap().unwrap();
+        assert_eq!(recovered, measurements(&current));
+        assert_eq!(recovered.best_schedule(&current), Some(&current.candidates[1]));
+        assert_eq!(cache.get_auxiliary("kernel-tuning-v1", &current.identity).unwrap(), None);
+        assert_eq!(cache.get_auxiliary("kernel-tuning-v1", &historical.identity).unwrap(), Some(previous));
+
+        // Disabled persistence, a current hit and a corrupt current record must all bypass the translation.
+        current.tuning_key_fallback = Some(|_| panic!("unexpected fallback"));
+        assert_eq!(KernelTuner::new(None).load(&current).unwrap(), None);
+        cache.put_auxiliary("kernel-tuning-v1", &current.identity, &payload).unwrap();
+        assert_eq!(tuner.load(&current), Ok(Some(recovered)));
+        cache.put_auxiliary("kernel-tuning-v1", &current.identity, b"corrupt").unwrap();
+        assert!(matches!(tuner.load(&current), Err(KernelTuningError::Payload(error)) if error.is_syntax()));
     }
 
     #[test]
@@ -2887,6 +3038,17 @@ pub(super) mod tests {
         // The identity is deterministic, and each of `CompilationOptions` and `SessionCompilationOptions` changes it.
         let baseline = identity(CompilationOptions::new(mesh.clone()));
         assert_eq!(baseline, identity(CompilationOptions::new(mesh.clone())));
+
+        // A different ordinary reference precision can change qualification even for the same kernel.
+        assert_ne!(
+            baseline,
+            identity(CompilationOptions::new(mesh.clone()).with_default_f32_dot_precision(DotInputPrecision::Highest)),
+        );
+        assert_eq!(
+            baseline,
+            identity(CompilationOptions::new(mesh.clone()).with_default_f32_dot_precision(DotInputPrecision::Default)),
+        );
+
         assert_ne!(
             baseline,
             identity(CompilationOptions::new(mesh.clone()).with_automatic_input_layouts(vec![true, false])),

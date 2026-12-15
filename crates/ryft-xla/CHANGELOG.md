@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decisions for standalone kernels and region candidates.
 - Added `KernelCompilerBinding::code_generation_key` to compute a key from the compiler report and the bound custom call
   adapter configuration without reconstructing or verifying the kernel definition.
+- Added `KernelCustomCallAdapter::tuning_key_fallback` for adapters that can reconstruct an earlier compiler key.
+  `KernelTuner::load` tries it only on a schedule cache miss and leaves stored measurements unchanged.
+- Added `with_default_f32_dot_precision` to `SessionCompilationOptions`, `CompilationOptions` and `LoweringOptions`.
+  Ordinary dots with two `F32` inputs and default precision can now request full `F32` products for a kernel reference.
+  Changing the effective precision separates tuning records. The backend default reuses existing records.
 
 ### Changed
 
