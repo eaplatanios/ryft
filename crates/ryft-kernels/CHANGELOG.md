@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `KernelDefinition::interpret_interleaving` to validate a single instruction order and replay it with the same
+  limits and diagnostics as sampled schedules. This also accepts orders from failed runs.
+- Added support for `#[kernel]` cyclic grids with checked task indices shared by block mappings and kernel bodies.
+- Added `BlockMapping::tiling_counts` to bound the block positions along each array axis for separable and mixed-radix
+  tilings.
 - Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
   CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.

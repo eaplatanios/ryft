@@ -385,6 +385,9 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
   The [attribute reference][kernel] lists the operations and their argument forms.
+- To distribute independent tasks over a fixed set of workers, use `#[kernel(grid(task = cyclic(4, 3)))]`. Worker zero
+  handles tasks 0, 4 and 8. Use `task` directly in window mappings and in the body. An optional third argument sets the
+  number of consecutive tasks per worker per round. Mask partial windows in the last round.
 - To defer the number of programs until after tracing, use a bounded [symbolic grid][grid]. To stage operations supplied
   by a compiler, use `#[kernel(extension = E)]` with a type `E` that implements `ryft::kernels::KernelExtension`. Both
   forms generate only the definition module. Each compiler checks which operations it can compile, including those in

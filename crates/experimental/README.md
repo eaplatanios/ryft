@@ -465,6 +465,42 @@ operations and one-time bucket preparation plus upload time in nanoseconds to th
 The audit runs separately because its visit counters can affect assignment. Every task owns one output.
 The ticket grants ownership only. Results become available after successful stream completion.
 
+The [bounded worker tests](src/kernels/persistent.rs) use `#[kernel(grid(task = cyclic(...)))]`.
+One kernel stages a row in private scratch, waits for the copy, updates state in place and returns the
+squared input. The other consumes packed sequences of 0–64 rows and returns the new state and its
+difference from the previous state. Each row has 128 F32 channels. The oracle computes each channel
+independently. The flat copy kernel also exercises serial and sampled host orders and replays a failure.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1
+timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-13,triton,cutile,mosaic-gpu \
+  --lib kernels::persistent:: kernels::queue:: -- --nocapture --test-threads=1
+```
+
+Run the [matching sequence experiment](tools/megakernel_workers.py) on an idle GPU with NumPy, PyTorch
+and Triton installed. It uses the grid-stride pattern from the
+[Triton persistent matrix tutorial](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html).
+Every policy runs the same arithmetic. The queue uses a private, aligned global U32 with a relaxed
+device-scope fetch-add and one terminal claim per worker. No participant spins on another block.
+
+```sh
+timeout 600 python3 crates/experimental/tools/megakernel_workers.py smoke
+timeout 600 python3 crates/experimental/tools/megakernel_workers.py forward > workers-forward.log
+timeout 600 python3 crates/experimental/tools/megakernel_workers.py reverse > workers-reverse.log
+python3 crates/experimental/tools/megakernel_workers_report.py workers-forward.log workers-reverse.log > workers.csv
+```
+
+The audit checks ownership, visit counts, read-only inputs, the terminal counter and both results on two
+requests with poisoned storage. The timed kernel omits the ownership counters. After ten warmups, each
+record holds 40 synchronized calls per policy, with the order rotated and reversed. All calls check results
+outside the timer. Resident calls include queue reset and completion. Fresh calls alternate inputs and add
+planning, pinned host uploads, any bucket ordering and readback of both outputs. Input generation, compilation
+and allocation of the reusable buffers precede the measurements. The [report](tools/megakernel_workers_report.py)
+selects the fastest static median independently in each process and gives p95 for that policy and the queue.
+A positive gain means the queue was faster. Compare policies within this harness because the runtimes and
+buffer ownership differ from Ryft's.
+
 ### Timing submission and completion
 
 The [timeline test](src/kernels/timeline.rs) adds a fifth program, doubling the query tensor. The control

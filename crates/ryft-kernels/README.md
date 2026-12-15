@@ -701,12 +701,25 @@ accesses to the kernel. An ordered assertion in a window mapping or the body sti
 discards all outputs. A backend that cannot preserve that ordering must reject the kernel. Unresolved transformation
 obligations, explicit ordered state and external I/O also prevent admission.
 
-Ryft can check many tiled kernels without visiting every grid point. For example, declare
-`grid(worker = 4, step = sequential(3))` in `#[kernel]`. The macro makes the grid coordinates `worker` and `step`
-available to the parameter mappings. Use `index = [worker + 4 * step]` to assign twelve tiles to four workers.
-Worker zero handles tiles 0, 4 and 8. Each step covers four consecutive tiles, so Ryft can prove that the windows cover
-the output without overlap by checking the strides and the final window. A masked boundary allows a partial last tile or
-idle workers at the end.
+Ryft can check many tiled kernels without visiting every grid point. For example,
+`#[kernel(grid(task = cyclic(4, 3)))]` assigns twelve independent tiles to four workers. Use `index = [task]` to select
+the tile. Worker zero handles tiles 0, 4 and 8. Each round covers four consecutive tiles, so Ryft can prove coverage and
+disjointness by checking the strides and the final window. The body sees the same `task` as the mappings. This is
+equivalent to `grid(worker = 4, step = sequential(3))` with `task = step * 4 + worker`.
+
+For two tiles per worker per round, use `cyclic(4, 3, 2)`. Worker zero now handles pairs `(0, 1)`, `(8, 9)` and
+`(16, 17)`. The grid has a parallel axis `task`, a sequential axis `task.round` and, for chunks larger than one, a
+sequential axis `task.offset`. The offset varies fastest in the task index. Use positive worker and chunk counts. Zero
+rounds give an empty grid. For `n` tasks use `n.div_ceil(workers * chunk)` rounds and mask partial windows. Every slot
+executes the body, so guard any effects outside those windows. Each worker must be able to finish independently, even
+when it runs alone. Round and offset order are independent. For example, with `cyclic(1, 2, 2)`, tasks 1 and 2 have
+coordinates `(0, 0, 1)` and `(0, 1, 0)`. Neither must run before the other.
+
+For flat bodies with in-bounds windows, use `definition.interpret_random_interleavings` to explore instruction orders
+on the host. Pass a recorded `run.order()` to `definition.interpret_interleaving(inputs, &options, run.order())` to
+reproduce a failure. Each entry selects one grid point by its row-major index in the expanded grid and runs its next
+instruction. Ryft checks the entire order, including sequential predecessors and replay limits, before execution. If
+execution fails, the result retains the complete order and the trace up to the failure.
 
 If verification needs to examine more points than the default budget allows, it returns
 `KernelInitializationError::QualificationLimit`. In `definition.verify_with_limit(maximum_programs)`, you supply

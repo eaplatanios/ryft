@@ -58,6 +58,9 @@ matching 4- or 8-byte elements and packs adjacent BF16 pairs into 4-byte transfe
 on a 4-byte boundary in every program. A single row of odd length ends with one scalar transfer.
 For multiple odd-length rows, pad the physical rows to an even width and mask or zero their padding explicitly.
 For a partially masked window, copy the in-bounds prefix and read the remaining elements with a padded load.
+The same checks apply when several grid coordinates select a row. For example, `grid(task = cyclic(4, 3))`
+with `block = [1, 128]` and `index = [task, 0]` lets four workers copy twelve complete rows. A source with
+only eleven rows would leave the final worker without a complete row to copy.
 
 Inside one program, `#[pipeline(8)]` can unroll up to eight tiles using two alternating scratch allocations.
 To let work on one tile overlap the next transfer, set `KernelSchedule::with_buffering_depth` to two. The default

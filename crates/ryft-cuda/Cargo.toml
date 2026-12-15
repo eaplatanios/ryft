@@ -2,7 +2,7 @@
 name = "ryft-cuda"
 version = "0.0.1"
 readme = "README.md"
-description = "CUDA kernel loading and execution support for Ryft."
+description = "CUDA kernel loading, compilation, and execution support for Ryft."
 keywords = ["ryft", "cuda", "gpu", "kernel", "driver"]
 
 authors.workspace = true

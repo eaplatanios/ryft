@@ -55,6 +55,7 @@ mod page_kernel;
 mod page_program;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod pages;
+mod persistent;
 #[cfg(feature = "triton")]
 mod precision;
 mod projections;

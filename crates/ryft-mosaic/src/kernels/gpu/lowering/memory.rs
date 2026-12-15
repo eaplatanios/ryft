@@ -125,34 +125,32 @@ fn copy_error(reason: &str) -> Error {
     Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason: reason.to_owned() }
 }
 
-/// Proves the entire selected box fits every program's mapped window. A separable tiling advances by the
-/// declared block extent, including padding. A masked final block may therefore copy a complete prefix.
+/// Proves the selected box fits every mapped window and returns the block counts for alignment checks.
+/// Both separable and mixed-radix tilings advance by the declared block extent, including padding.
+/// A masked final block may therefore copy a complete prefix.
 pub(super) fn validate_source_window(
     parameter: &KernelParameter,
     transforms: &[ArrayReferenceTransform],
     grid: &Grid,
-) -> Result<Vec<ArraySliceAxis>, Error> {
+) -> Result<(Vec<ArraySliceAxis>, Vec<usize>), Error> {
     let mapping = parameter.mapping();
     let source = parameter.r#type();
     let axes = source_axes(source.data_type(), mapping.block_shape(), transforms)?;
-    let complete = mapping.tiling_axes().zip(source.static_shape()).is_some_and(|(tiling, shape)| {
-        axes.iter().enumerate().all(|(i, selection)| {
-            let programs = match tiling[i] {
-                Some(axis) => grid.axes().get(axis).and_then(|axis| axis.extent().value()),
-                None => Some(1),
-            };
-            programs == Some(0)
-                || programs
-                    .and_then(|count| (count - 1).checked_mul(mapping.block_shape()[i]))
-                    .and_then(|offset| offset.checked_add(selection.start()))
-                    .and_then(|offset| offset.checked_add(selection.size()))
-                    .is_some_and(|limit| limit <= shape.dimensions()[i])
-        })
-    });
-    if !complete {
-        return Err(copy_error("native async copies require complete statically bounded source windows"));
+    let incomplete = || copy_error("native async copies require complete statically bounded source windows");
+    let counts = mapping.tiling_counts(grid).ok_or_else(incomplete)?;
+    let shape = source.static_shape().ok_or_else(incomplete)?;
+    for (i, selection) in axes.iter().enumerate() {
+        if counts[i] > 0
+            && (counts[i] - 1)
+                .checked_mul(mapping.block_shape()[i])
+                .and_then(|offset| offset.checked_add(selection.start()))
+                .and_then(|offset| offset.checked_add(selection.size()))
+                .is_none_or(|limit| limit > shape.dimensions()[i])
+        {
+            return Err(incomplete());
+        }
     }
-    Ok(axes)
+    Ok((axes, counts))
 }
 
 /// Folds a static source selection against the mapped window, preserving the original rank even for
@@ -182,7 +180,7 @@ pub(super) fn validate_group(
 ) -> Result<(), Error> {
     let r#type = source.r#type();
     let mapping = source.mapping();
-    let axes = validate_source_window(source, transforms, grid)?;
+    let (axes, counts) = validate_source_window(source, transforms, grid)?;
     match r#type.data_type() {
         DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64 => return Ok(()),
         DataType::BF16 => {}
@@ -193,16 +191,13 @@ pub(super) fn validate_group(
     }
     // No packed transfer crosses a row boundary. A final scalar is possible on a single row.
     let shape = r#type.static_shape().unwrap();
-    let tiling = mapping.tiling_axes().unwrap();
     let mut odd_stride = true;
     let mut odd_origin = false;
     let mut aligned_rows = true;
     for (dimension, axis) in axes.iter().enumerate().rev() {
         if odd_stride {
             odd_origin ^= !axis.start().is_multiple_of(2);
-            if tiling[dimension].is_some_and(|index| grid.axes()[index].extent().value().unwrap() > 1)
-                && !mapping.block_shape()[dimension].is_multiple_of(2)
-            {
+            if counts[dimension] > 1 && !mapping.block_shape()[dimension].is_multiple_of(2) {
                 aligned_rows = false;
             }
         }
@@ -918,6 +913,40 @@ mod tests {
         assert!(validate_group(&padded.parameters()[0], &row(0), &grid).is_ok());
         assert!(validate_group(&padded.parameters()[0], &row(1), &grid).is_err());
         assert!(validate_group(&padded.parameters()[0], &[], &grid).is_err());
+    }
+
+    #[test]
+    fn test_validate_group_cyclic() {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).unwrap();
+        let source = |rows, width| {
+            let task = MappingExpression::GridCoordinate(1) * MappingExpression::Constant(2)
+                + MappingExpression::GridCoordinate(0);
+            KernelCallOperation::from_windows(
+                grid.clone(),
+                vec![(
+                    ArrayType::new_static(DataType::BF16, [rows, width]),
+                    KernelParameterAccess::ReadOnly,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![1, width],
+                        boundary: BoundaryPolicy::Masked,
+                        indices: vec![task, MappingExpression::Constant(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        assert!(validate_group(&source(6, 128).parameters()[0], &[], &grid).is_ok());
+        assert!(matches!(
+            validate_group(&source(5, 128).parameters()[0], &[], &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "native async copies require complete statically bounded source windows"
+        ));
+        assert!(matches!(
+            validate_group(&source(6, 127).parameters()[0], &[], &grid),
+            Err(Error::Unsupported { reason, .. })
+                if reason == "BF16 copy rows must start at four-byte boundaries in every program"
+        ));
     }
 
     #[test]

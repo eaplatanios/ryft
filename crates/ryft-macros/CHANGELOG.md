@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Enhanced the `#[kernel]` macro:
+  - Added `grid(task = cyclic(workers, rounds))` to distribute independent tasks over a bounded number of workers.
+    An optional third argument sets the number of consecutive tasks per worker per round.
   - Added `name::Binder::contract` to check alternative implementations against a versioned reference using the
     specialization's placed signature and `inout` aliases.
   - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.

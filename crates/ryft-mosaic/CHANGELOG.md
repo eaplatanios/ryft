@@ -6,6 +6,8 @@
 ### Added
 
 - Initial release.
+- Enabled native asynchronous copies from complete cyclic windows. The compiler checks source bounds and
+  the alignment of BF16 pairs across all workers, rounds and offsets.
 - Added `with_tmem_accumulator` and `TmemAccumulator` to accumulate multiple products before loading and releasing
   one tensor memory allocation. Each additional product waits for the previous one.
 - Added asynchronous copies from statically selected batched windows to private scratch across programs with
