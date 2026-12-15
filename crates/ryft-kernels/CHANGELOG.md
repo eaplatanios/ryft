@@ -60,8 +60,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Added support for grouped parallel grid axes. Block mappings and kernel bodies use the same logical coordinates after
   splitting an axis into groups.
 - Added `PeerKernel::new_with_ranks`, `PeerKernel::gathered_type_for_ranks` and `PeerKernel::ranks` for gathers across
-  two to eight devices. Input validation and host interpretation check the group size. Serialized pairs retain their
-  original representation.
+  two to eight devices. Input validation and host interpretation check the group size. Serialized peer kernels require
+  an explicit `ranks` field, including for pairs.
 - Added `PeerKernel::programs_per_shard` to identify independent ranges of a gathered input in a parallel grid.
 - Added `PeerBinding::StagedInput` and `PeerKernel::staged_inputs` to validate copy and publication bounds for multiple
   peer inputs. `PeerKernel::staging` returns the first in parameter order. Programs can use local copies when every

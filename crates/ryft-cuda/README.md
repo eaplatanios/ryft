@@ -221,10 +221,12 @@ position in the gathered array. Each submission copies the missing shards before
 `download` returns the gathered array before the declared outputs on each GPU. Groups of three through eight GPUs
 support one such gather without any other peer bindings.
 
-For a [three-stage matrix product](#artifact-and-abi) on two GPUs, keep both inputs in row order. Each GPU multiplies
-its own rows while a second stream copies the peer's rows. The next launch waits for that copy and writes the remaining
-rows of the product. To run the same compiled program with the copy first, call
-`submit_with_schedule(inputs, CudaCollectiveSchedule::Serial)` instead of `submit(inputs)`.
+For one unchunked gather, use `Options::with_per_shard_launches(true)` to overlap computation with communication.
+`PeerKernel::programs_per_shard()` checks that the parallel grid partitions into equal ranges in rank order and that
+each declared gather window stays inside its range's shard. Each GPU starts with its local range while a second
+stream copies missing shards. Each remaining launch waits only for its own transfer and can run during the next
+copy. Select `submit_with_schedule(inputs, CudaCollectiveSchedule::Serial)` to compare the same compiled kernel with all
+copies issued first. Compilation rejects the option if it cannot prove that the ranges are independent.
 
 On a pair, add `chunk_elements` to copy during execution, for example
 `#[input(gather = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]`. Each shard must contain complete
@@ -283,8 +285,8 @@ destructor failures.
 ## cuTile Compilation
 
 `ryft::cuda::kernels::cutile` lowers verified portable `ryft::kernels` definitions to Tile IR bytecode and normally
-compiles it with `tileiras`, the CUDA toolkit's Tile IR assembler. A [three-stage matrix pipeline](#artifact-and-abi)
-can instead use the companion `ptxas` assembler on compute capability 10.0. The Tile IR lowering uses NVIDIA's
+compiles it with `tileiras`, the CUDA toolkit's Tile IR assembler. A caller can also bind a complete PTX entry point
+to the same kernel and compile it with the companion `ptxas` assembler. The Tile IR lowering uses NVIDIA's
 [`cutile-ir`][cutile-ir] crate, so neither Python nor the cuTile Python distribution is involved. This optional module
 owns the lowering, compiler admission, tool isolation, and the Ryft manifest. It reuses this crate's producer-neutral
 artifacts and launcher without depending on XLA, PJRT, or MLIR.
@@ -371,23 +373,21 @@ any clone is in use. Subsequent probes compare the installed files with the meta
 Compilation checks again before returning the artifact. These checks can detect replacements but cannot make updates
 atomic. Construct a new `Compiler` after an update.
 
-`lowering_sha256()` hashes the Rust lowering sources, PTX template, Tile IR contract, shared kernel analyses and block
-geometry. It ignores comments and whitespace between Rust tokens in both the lowering and the shared analyses. Every
-byte of the template and all Rust literal contents count. The compiler records this digest in every configuration key.
-A change to the digest invalidates cuTile manifests and ahead-of-time bindings and causes a cache miss for schedule
-measurements.
+`lowering_sha256()` hashes the Rust lowering sources, Tile IR contract, shared kernel analyses and block geometry.
+It ignores comments and whitespace between Rust tokens in both the lowering and the shared analyses. The compiler
+records this digest in every configuration key. A change to the digest invalidates cuTile manifests and ahead-of-time
+bindings and causes a cache miss for schedule measurements. An explicit PTX binding has its own digest covering the
+source, symbol, target, logical kernel, peer bindings, launch dimensions and tensor map arguments.
 
 To recreate a binding without an installed compiler, pass the saved configuration key or the key from a restored
 manifest's `CompiledKernel::configuration_key()` to `Compiler::from_configuration`. Both configuration and manifest
 restoration require an exact match with the current lowering digest.
 
-The configuration key records a three-stage request and any associated persistent worker count when the target and
-compiler options permit the matrix pipeline. The local compiler drops the worker count from tuning keys. Other pipeline
-depths, buffering hints, process deadlines and cancellation leave the key unchanged. When
-[choosing a schedule][schedules], use the compiler report and code generation key to skip equivalent candidates. For
-example, a kernel that cannot use the matrix pipeline can share a trial with the default schedule. Each tool runs with a
-search path restricted to its own directory and a private temporary directory. Local kernels use Tile IR version `13.3`
-and peer kernels use version `13.5`.
+The configuration key records the persistent worker bound, shard policy and Tile IR options. Pipeline depth,
+buffering hints, process deadlines and cancellation leave the key unchanged. When [choosing a schedule][schedules],
+use the compiler report and code generation key to skip equivalent candidates. Each tool runs with a search path
+restricted to its own directory and a private temporary directory. Local kernels use Tile IR version `13.3` and peer
+kernels use version `13.5`.
 
 The compiler admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
 and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
@@ -447,25 +447,31 @@ Dense row-major storage has no internal element aliases. Ordinary local Tile IR 
 alignment. CUDA Tile uses launch block dimensions `(1,1,1)`. The assembler chooses the physical thread allocation,
 optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
 
-On compute capability 10.0, `KernelSchedule::with_pipeline_stages` with three stages can select an `sm_100a` kernel for
-packed `BF16` panels. Store each 128 × 128 tile as 16 groups of eight contraction elements per row of the left matrix or
-column of the right matrix. Group row tiles in pairs and add the separate `F32` products in contraction order. The
-compiler checks the entire definition against this pattern. The specialized kernel uses a `(192,1,1)` block and 196,688
-bytes of dynamic shared memory. **Align input and output addresses to 16 bytes** when launching this kernel directly.
-The peer launcher checks this alignment for all arrays. Use the launch dimensions in the artifact for either
-implementation.
+Use `Options::with_static_shapes(true)` to encode the verified dimensions directly in tensor views. The physical
+argument list stays the same. Use `Options::with_cluster_size(Some(2))` to request two cooperating thread blocks per
+logical tile block on compute capability 9.0 or newer. Check the assembler's choice before relying on a particular
+resource allocation.
 
-The same schedule supports a dense `BF16` product with a two-device gather along the first axis. Use
-`#[input(gather = left, block = [128, depth], index = [row, 0])]` for the third parameter after the two matrices. Group
-rows in pairs and use complete 128 × 128 tiles. Each shard must contain an even number of row tiles. Add the separate
-`F32` results from `dot` in contraction order. Use `CudaPeerKernel` to supply the tensor maps and launch the grid once
-per shard. Other programs retain the ordinary Tile IR lowering.
+For an explicit nonempty grid without staged transfers, `KernelSchedule::with_persistent_workers` caps the number of
+blocks in each launch. Each block visits its original logical programs in cyclic order. For example, four workers
+processing six programs visit `[0, 4]`, `[1, 5]`, `[2]` and `[3]`. Per-shard launches add a final signed `i32` argument
+that gives the first logical program index in the shard. Check `compiled.artifact().launch_dimensions().grid()` for
+the actual block count.
 
-For this dense product, `KernelSchedule::with_persistent_workers` caps the number of blocks in each launch. Start with
-one worker per multiprocessor and compare against the default of one block per output tile. Each worker processes its
-own tiles in cyclic order. It can start loading the next tile before storing the current one. Each output starts with a
-fresh accumulator. Workers finish independently, even when the last round has fewer tiles than workers. Check
-`compiled.artifact().launch_dimensions().grid()` for the actual block count.
+Use `#[kernel(extension = TileIntrinsic)]` with `fma(left, right, addend)` for a single rounded F32 operation or
+`mma(left, right, accumulator)` for F16 or BF16 matrices with native F32 accumulation. The helpers live in
+`ryft::cuda::kernels::cutile`. The compiler checks the types and effects of custom `CuTileExtension` implementations
+before emitting the same instructions.
+
+For a complete hand-written kernel, build a `CudaKernelArtifact` with `CudaArtifactFormat::Ptx`, the bytes from
+`include_bytes!("kernel.ptx")`, the entry symbol, target, launch dimensions and `PtxKernel::abi`. Bind it using
+`PtxKernel::bind` for local execution or `PtxKernel::bind_peer` for a peer definition. Both functions are unsafe.
+A per-shard entry can request `PtxTensorMap` arguments for read-only F16, BF16 or F32 matrices. Declare the parameter
+index and transfer shape for each one. The launcher supplies these pointers immediately before the shard offset.
+The caller must ensure that the implementation respects the declared ABI, memory accesses, synchronization and
+numerical semantics for every admitted input. Pass the binding to `Options::with_ptx` and keep the default Tile IR
+implementation as a separate candidate for qualification and tuning. Restore the native artifact with
+`from_manifest_with_ptx` and the same binding.
 
 For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive tile products per iteration and keeps
 their additions in order. An odd number of tiles leaves a final iteration with just one product. Try
@@ -479,10 +485,10 @@ load the right matrix through element pointers. The left tile remains eligible f
 assembler a choice of copy instructions that can overlap with independent products. Measure each combination on the
 target device. The compiler can choose a different occupancy, and larger groups can increase register pressure.
 
-`CompiledKernel::from_manifest` derives logical parameter types from the supplied verified kernel. It reconstructs its
-physical ABI, admission and emitted Tile IR or PTX, then checks the semantic identity, source digest, producer metadata,
-launch dimensions, shared memory size, cubin size and digest, and ELF architecture against the manifest and image. The
-manifest is specific to Ryft's cuTile compiler. Native execution still requires a trusted producer.
+Manifest restoration derives logical parameter types from the supplied verified kernel. It reconstructs the physical
+ABI, admission and emitted Tile IR or PTX, then checks the semantic identity, source digest, producer metadata, launch
+dimensions, shared memory size, cubin size and digest, and ELF architecture against the manifest and image. The manifest
+is specific to Ryft's cuTile compiler. Native execution still requires a trusted producer.
 
 ### Compiler Process
 

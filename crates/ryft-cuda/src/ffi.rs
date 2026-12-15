@@ -11,6 +11,9 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 
+#[cfg(feature = "cutile")]
+use ryft_core::DataType;
+
 use crate::{CudaVersion, Error};
 
 // We represent opaque C types as structs with a particular structure that is following the convention
@@ -830,32 +833,39 @@ impl Api {
         Ok(self.section_graphs.get_or_init(|| api).as_deref())
     }
 
-    /// Encodes a [tensor map] for a dense row-major `BF16` matrix. Each transfer reads 128 rows of 64 elements and
-    /// swizzles each 128-byte row in shared memory. Upload the returned bytes unchanged to aligned device memory.
+    /// Encodes a [tensor map] for a dense, row-major floating-point matrix. Transfer shapes use row and column
+    /// order. The map swizzles 128 bytes at a time in shared memory. Upload it unchanged to aligned device memory.
     ///
     /// # Safety
     ///
-    /// The current context must own a 16-byte aligned mapping at `address` covering `[rows, depth]` with positive `i32`
-    /// extents and a row stride divisible by 16 bytes. Keep it readable through the last use of the map.
+    /// The current context must own a 16-byte aligned mapping at `address` covering `[rows, columns]` with positive
+    /// `i32` extents and a row stride divisible by 16 bytes. Keep it readable through the last use of the map.
     ///
     /// [tensor map]: https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html
     #[cfg(feature = "cutile")]
-    pub(crate) unsafe fn encode_bf16_tensor_map(
+    pub(crate) unsafe fn encode_tensor_map(
         &self,
         address: u64,
-        rows: usize,
-        depth: usize,
+        data_type: DataType,
+        [rows, columns]: [usize; 2],
+        [height, width]: [u32; 2],
     ) -> Result<[u8; 128], Error> {
-        const DATA_TYPE_BFLOAT16: u32 = 9;
         const SWIZZLE_128B: u32 = 3;
         const L2_PROMOTION_256B: u32 = 3;
 
+        // CUtensorMapDataType discriminant and element width in bytes.
+        let (element, bytes) = match data_type {
+            DataType::F16 => (6, 2),
+            DataType::F32 => (7, 4),
+            DataType::BF16 => (9, 2),
+            _ => return Err(Error::invalid_argument("unsupported tensor map data type")),
+        };
         // SAFETY: The signature matches CUDA 12.0 and this API retains the driver through the call.
         let encode = unsafe { self.bootstrap.resolve::<CuTensorMapEncodeTiled>("cuTensorMapEncodeTiled")? };
 
         // CUDA lists the contiguous dimension first. Only the outer dimension has an explicit byte stride.
-        let dimensions = [depth as u64, rows as u64];
-        let strides = [2 * depth as u64];
+        let dimensions = [columns as u64, rows as u64];
+        let strides = [bytes * columns as u64];
         let mut map = CudaTensorMap([0; 128]);
 
         // SAFETY: The caller supplies the live mapping. The aligned output and rank-2 arguments remain valid throughout
@@ -863,12 +873,12 @@ impl Api {
         let status = unsafe {
             encode(
                 &mut map,
-                DATA_TYPE_BFLOAT16,
+                element,
                 2,
                 address as *mut c_void,
                 dimensions.as_ptr(),
                 strides.as_ptr(),
-                [64, 128].as_ptr(),
+                [width, height].as_ptr(),
                 [1, 1].as_ptr(),
                 0,
                 SWIZZLE_128B,

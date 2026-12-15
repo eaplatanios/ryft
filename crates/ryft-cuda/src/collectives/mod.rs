@@ -68,13 +68,13 @@ pub use peers::CudaPeerKernel;
 #[cfg(feature = "cutile")]
 pub(crate) mod storage;
 
-/// Order of the two equally sized matrix products on each rank.
+/// Order of communication and the computation that consumes each shard on a rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CudaCollectiveSchedule {
-    /// Wait for both left shards before starting either product.
+    /// Wait for every shard before starting computation.
     Serial,
 
-    /// Multiply the local shard during the all-gather, then wait for the remote shard.
+    /// Process the local shard during the all-gather, then wait for the remaining shards.
     Overlapped,
 }
 

@@ -324,8 +324,9 @@ impl PeerStaging {
 /// all its inputs supplied explicitly.
 ///
 /// Serialization includes the versioned [kernel source](crate::serialization::KernelSource), bindings and rank count.
-/// Pairs omit the rank count. Deserialization checks the call through [`Self::new_with_ranks`] and recomputes the local
-/// signature. Device ordinals, addresses and runtime resources stay with the launcher.
+/// The `ranks` field is required even for pairs created with [`Self::new`]. Deserialization validates the call through
+/// [`Self::new_with_ranks`] and recomputes the local signature and staging bounds. Device ordinals, addresses and
+/// runtime resources stay with the launcher.
 #[derive(Clone, Debug, Serialize)]
 pub struct PeerKernel {
     /// The physical program on each device.
@@ -335,7 +336,6 @@ pub struct PeerKernel {
     peers: Vec<PeerBinding>,
 
     /// Number of devices that execute the same definition.
-    #[serde(skip_serializing_if = "PeerKernel::is_pair")]
     ranks: usize,
 
     /// Physical parameter indices and byte counts, computed once for repeated uploads in local input order.
@@ -856,16 +856,6 @@ impl PeerKernel {
         }
         Ok(())
     }
-
-    /// Preserves the original serialized representation of pairs.
-    fn is_pair(ranks: &usize) -> bool {
-        *ranks == 2
-    }
-
-    /// Definitions without an explicit rank count describe a pair of devices.
-    fn default_ranks() -> usize {
-        2
-    }
 }
 
 impl<'de> Deserialize<'de> for PeerKernel {
@@ -881,8 +871,7 @@ impl<'de> Deserialize<'de> for PeerKernel {
             #[serde(deserialize_with = "deserialize_bounded_records")]
             peers: Vec<PeerBinding>,
 
-            /// Group size, omitted for pairs.
-            #[serde(default = "PeerKernel::default_ranks")]
+            /// Number of devices that execute the same definition.
             ranks: usize,
         }
 
@@ -898,8 +887,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayElement, DimensionBounds, DimensionVariable, Layout, LogicalMesh, ReferenceAddUpdate,
-        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
+        DimensionBounds, DimensionVariable, Layout, LogicalMesh, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceRead, ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
     };
     use ryft_macros::kernel;
 
@@ -1513,14 +1502,17 @@ mod tests {
         }
 
         let kernel = square::definition(&ArrayType::new_static(DataType::I32, [2])).unwrap();
-        let source = serde_json::to_value(&kernel).unwrap();
+        let mut source = serde_json::to_value(&kernel).unwrap();
         assert!(source.get("gathered_input").is_none());
-        assert!(source.get("ranks").is_none());
-        let restored = serde_json::from_value::<PeerKernel>(source).unwrap();
+        assert_eq!(source["ranks"], 2);
+        let restored = serde_json::from_value::<PeerKernel>(source.clone()).unwrap();
         assert_eq!(restored.ranks(), 2);
         assert_eq!(restored.peers(), &[GatheredInput { parameter: 1, source: 0, chunk_elements: None }]);
         assert_eq!(restored.gathered_input(), Some((1, 0)));
         assert_eq!(restored.staging(), None);
+
+        source.as_object_mut().unwrap().remove("ranks");
+        assert_eq!(serde_json::from_value::<PeerKernel>(source).unwrap_err().to_string(), "missing field `ranks`");
 
         let first = [Array::vector(vec![1i32, -2]).unwrap()];
         let second = [Array::vector(vec![3i32, 4]).unwrap()];
