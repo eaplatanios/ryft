@@ -14,8 +14,6 @@ use crate::artifacts::MAXIMUM_PARAMETER_COUNT;
 use crate::ffi::{HipDeviceProperties, HipModuleLaunchKernel};
 use crate::{Error, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensions, RocmStream};
 
-// TODO(eaplatanios): Review this module.
-
 /// Resolved entry points whose library remains alive until all modules are released.
 pub(super) struct HipDriver {
     /// Native library, absent only for deterministic injected-driver tests.
@@ -318,11 +316,13 @@ impl HipDriver {
         Self::validate_status(unsafe { (self.synchronize)() }, "hipDeviceSynchronize")
     }
 
-    /// Unloads an idle module. The launcher removes the entry only on success so failures remain retryable.
+    /// Unloads an idle module. The launcher retains the image on error because HIP may still reference it.
     ///
     /// # Safety
     ///
-    /// The module must be live on the selected device. It and its functions must have no outstanding users.
+    /// Select the module's original device and exclude all users of the module and its functions. Retry a failed unload
+    /// only in the original context. If HIP reports an error after releasing the handle, retries rely on the runtime
+    /// rejecting that handle without first reassigning it to another module.
     pub(super) unsafe fn unload(&self, module: &HipModule) -> Result<(), Error> {
         // SAFETY: The caller has excluded all users of the module.
         Self::validate_status(unsafe { (self.module_unload)(module.handle as *mut c_void) }, "hipModuleUnload")
@@ -464,6 +464,7 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::RocmDevicePointer;
     use crate::tests::vector_artifact;
 
     use super::*;
@@ -488,7 +489,7 @@ pub(crate) mod tests {
             block: [u32; 3],
             shared_memory_bytes: u32,
             stream: usize,
-            arguments: [usize; 3],
+            arguments: Vec<usize>,
         },
         Synchronize(i32),
         Unload(i32, usize),
@@ -548,7 +549,7 @@ pub(crate) mod tests {
             module_function,
             module_unload,
             function_attribute,
-            launch,
+            launch: launch::<3>,
         };
         (guard, driver)
     }
@@ -659,7 +660,12 @@ pub(crate) mod tests {
     }
 
     /// Uses the module identity for its single function.
-    unsafe extern "C" fn module_function(output: *mut *mut c_void, module: *mut c_void, _: *const c_char) -> i32 {
+    unsafe extern "C" fn module_function(output: *mut *mut c_void, module: *mut c_void, name: *const c_char) -> i32 {
+        // SAFETY: The driver keeps the terminated entry name alive through this call.
+        if name.is_null() || unsafe { CStr::from_ptr(name) } != c"ryft_kernel" {
+            return 1;
+        }
+
         // SAFETY: The driver supplies a writable host slot for the opaque function handle.
         unsafe { output.write(module) };
         call(Call::Function)
@@ -677,8 +683,8 @@ pub(crate) mod tests {
         call(Call::Attribute(attribute))
     }
 
-    /// Copies the complete native launch for either three-pointer fixture.
-    unsafe extern "C" fn launch(
+    /// Reads exactly the number of pointer arguments declared by the simulated function.
+    unsafe extern "C" fn launch<const COUNT: usize>(
         function: *mut c_void,
         grid_x: u32,
         grid_y: u32,
@@ -689,16 +695,16 @@ pub(crate) mod tests {
         shared_memory_bytes: u32,
         stream: *mut c_void,
         arguments: *mut *mut c_void,
-        _: *mut *mut c_void,
+        extra: *mut *mut c_void,
     ) -> i32 {
-        // Both fixtures have three pointers. A broken argument count check must fail without reading a null slot.
-        if arguments.is_null() {
+        // HIP requires a single argument representation. The launcher uses the pointer array.
+        if arguments.is_null() || !extra.is_null() {
             return 1;
         }
 
-        let mut addresses = [0; 3];
+        let mut addresses = vec![0; COUNT];
         for (index, address) in addresses.iter_mut().enumerate() {
-            // SAFETY: The wrapper passes a fixed array with room for all three slots, initialized to null.
+            // SAFETY: Every simulated function fits the driver's fixed argument array, initialized to null.
             let slot = unsafe { *arguments.add(index) };
             if slot.is_null() {
                 return 1;
@@ -743,6 +749,7 @@ pub(crate) mod tests {
     fn test_hip_driver_with_device() {
         let (_guard, driver) = driver();
         let mut closed = false;
+
         assert_eq!(driver.with_device(0, &mut closed, |_| Ok(())), Ok(()));
         assert_eq!(take_calls(), [Call::GetDevice]);
 
@@ -787,6 +794,58 @@ pub(crate) mod tests {
         assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"injected operation panic"));
         assert_eq!(take_calls(), [Call::GetDevice, Call::SetDevice(1), Call::SetDevice(0)]);
         assert_eq!(DEVICE.get(), 0);
+    }
+
+    #[test]
+    fn test_hip_driver_device_limits() {
+        /// Device 0 has the wrong architecture. Device 1 has the correct architecture but smaller wavefronts.
+        unsafe extern "C" fn incompatible(output: *mut HipDeviceProperties, device: i32) -> i32 {
+            // SAFETY: The driver supplies a writable properties structure for this query.
+            let status = unsafe { properties(output, device) };
+
+            // SAFETY: The same structure remains exclusively available until the query returns.
+            let properties = unsafe { &mut *output };
+            if device == 0 {
+                properties.gcnArchName[5] = b'1' as c_char;
+            } else {
+                properties.warpSize = 32;
+            }
+            status
+        }
+
+        let (_guard, mut driver) = driver();
+        driver.properties = incompatible;
+        let artifact = vector_artifact();
+
+        assert!(matches!(
+            driver.device_limits(0, &artifact),
+            Err(Error::InvalidArgument { message })
+                if message == "rocm device architecture does not match the artifact",
+        ));
+        assert!(matches!(
+            driver.device_limits(1, &artifact),
+            Err(Error::InvalidArgument { message }) if message == "rocm kernels require 64-thread wavefronts",
+        ));
+    }
+
+    #[test]
+    fn test_hip_driver_load() {
+        /// Return the address received by HIP as the opaque handle so the test can compare it after the call.
+        unsafe extern "C" fn load(output: *mut *mut c_void, image: *const c_void) -> i32 {
+            // SAFETY: The driver supplies a writable host slot. The handle is never dereferenced.
+            unsafe { output.write(image.cast_mut()) };
+            0
+        }
+
+        let (_guard, mut driver) = driver();
+        driver.module_load = load;
+        let artifact = vector_artifact();
+
+        // SAFETY: The injected loader only records the address of this complete fixture.
+        let module = unsafe { driver.load(&artifact, &mut false) }.unwrap();
+        assert_eq!(module.handle, artifact.image().as_ptr() as usize);
+        assert_eq!(module.handle, module.image.as_ptr() as usize);
+        assert_eq!(unsafe { driver.unload(&module) }, Ok(()));
     }
 
     #[test]
@@ -851,6 +910,38 @@ pub(crate) mod tests {
         ));
         assert_eq!(unsafe { driver.unload(&module) }, Ok(()));
         assert_eq!(take_calls(), [Call::Properties(0), Call::Load(0), Call::Function, Call::Unload(0, 16)]);
+    }
+
+    #[test]
+    fn test_hip_driver_launch() {
+        let (_guard, mut driver) = driver();
+        let artifact = vector_artifact();
+        let function = HipFunction {
+            handle: 16,
+            limits: driver.device_limits(0, &artifact).unwrap(),
+            maximum_threads: 256,
+            static_shared_memory_bytes: 0,
+        };
+        take_calls();
+
+        // Set a high bit to catch narrowed pointers and vary the low bits to catch reordering at both arity limits.
+        let base = 1usize << (usize::BITS - 2);
+        for (count, submit) in [(1, launch::<1> as HipModuleLaunchKernel), (64, launch::<64>)] {
+            driver.launch = submit;
+            let addresses = (1..=count).map(|index| base + 16 * index).collect::<Vec<_>>();
+            let pointers = addresses.iter().map(|&address| {
+                // SAFETY: The injected function copies the pointer values without dereferencing them.
+                unsafe { RocmDevicePointer::from_c_api(ptr::without_provenance_mut(address)) }.unwrap()
+            });
+
+            // SAFETY: The stream is an opaque identifier used only by the injected driver.
+            let stream = unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(8)) }.unwrap();
+            let invocation = RocmKernelLaunch::new(stream, pointers);
+
+            // SAFETY: The simulated function reads exactly the supplied number of pointer arguments.
+            assert_eq!(unsafe { driver.launch(&function, artifact.launch_dimensions(), &invocation) }, Ok(()));
+            assert!(matches!(take_calls().as_slice(), [Call::Launch { arguments, .. }] if *arguments == addresses));
+        }
     }
 
     #[test]

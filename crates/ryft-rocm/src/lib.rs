@@ -17,8 +17,6 @@
 //!
 //! The optional `xla` feature adds custom calls and a session runtime in the `xla` module. The `rocm-10` feature
 //! includes `xla` and selects the ROCm PJRT plugin. The default build is independent of PJRT and XLA.
-#![cfg_attr(feature = "xla", doc = "\nSee [`xla`] for session configuration and the supported kernel ABI.")]
-#![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
 use std::sync::Mutex;
 
@@ -44,18 +42,17 @@ pub enum Error {
 }
 
 pub mod artifacts;
-mod drivers;
-mod ffi;
+pub mod drivers;
+pub mod ffi;
 pub mod launchers;
 pub mod launches;
+
 #[cfg(feature = "xla")]
 pub mod xla;
 
 pub use artifacts::{RocmKernelArtifact, RocmKernelLaunchDimensions};
 pub use launchers::RocmKernelLauncher;
 pub use launches::{RocmDevicePointer, RocmKernelLaunch, RocmStream};
-
-// TODO(eaplatanios): Review this module.
 
 /// Cleanup failures awaiting explicit observation by the application.
 static CLEANUP_ERRORS: Mutex<Vec<Error>> = Mutex::new(Vec::new());

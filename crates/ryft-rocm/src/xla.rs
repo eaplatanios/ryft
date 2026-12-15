@@ -4,16 +4,16 @@
 //! payload records each artifact and its pointer bindings. [`RocmKernelCustomCallAdapter::from_custom_call`] reads and
 //! validates the payload before native loading. Hosts without HIP can build and validate these calls.
 //!
-//! Calls with the [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require the ROCm kernel runtime. It loads HIP, registers a
-//! typed GPU handler with the PJRT plugin and launches artifacts on the invocation's stream. To enable it, add
+//! Calls with the [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require the ROCm kernel runtime. It loads HIP, registers
+//! a typed GPU handler with the PJRT plugin and launches artifacts on the invocation's stream. To enable it, add
 //! [`runtime_provider`] to the session's runtime extensions.
 //!
 //! ```no_run
 //! # use ryft_pjrt::Client;
 //! # use ryft_xla::{Error, RuntimeExtensions, Session};
 //! # unsafe fn trusted_session(client: &'static Client<'static>) -> Result<Session, Error> {
-//! // SAFETY: The caller controls all submitted code and its buffer ABI. PJRT uses the same HIP runtime as the
-//! // launcher. The caller excludes capture and keeps the devices live and able to finish through cleanup.
+//! // SAFETY: The caller controls the code and ABI and excludes capture. PJRT shares the launcher's HIP runtime,
+//! // preserves buffers through completion even on error and allows progress during initialization and cleanup.
 //! let provider = unsafe { ryft_rocm::xla::runtime_provider() };
 //! let extensions = RuntimeExtensions::new().with_provider(provider)?;
 //! Session::builder().client(client).runtime_extensions(extensions).build()
@@ -24,6 +24,9 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use ryft_core::{
     CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, EffectsSummary, Memory, Operation,
@@ -40,16 +43,12 @@ use ryft_xla::{
     ExecutionResources, FfiCallFrameExtension, KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter,
     RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, encode_bounded_metadata,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::artifacts::MAXIMUM_PARAMETER_COUNT;
 use crate::{
     Error, RocmDevicePointer, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensions, RocmKernelLauncher,
     RocmStream,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Custom call target for the built-in ROCm artifact handler.
 pub const ROCM_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.rocm";
@@ -110,13 +109,17 @@ impl RocmKernelCustomCallAdapter {
         Self { target_name: target_name.into() }
     }
 
-    /// Reconstructs an artifact and checks its payload and logical signature before loading native code. If compiler
-    /// annotations are present, the semantic digest must match the verified kernel. To check the configuration digest,
-    /// pass the original producer and adapter keys to [`CustomCallOperationKernelExtension::validate_kernel_identity`].
+    /// Reconstructs an adapter and artifact from a custom call and checks the payload and logical signature before
+    /// loading native code. If the call has `ryft.kernel.*` identity annotations, the semantic digest must match the
+    /// verified kernel. Only the format of the configuration digest is checked here. To verify its value, pass the
+    /// original producer and adapter keys to [`CustomCallOperationKernelExtension::validate_kernel_identity`].
+    ///
+    /// The adapter does not validate producer-specific annotations (e.g., `ryft.triton.*`). Keep the original operation
+    /// to preserve those annotations and any runtime requirements declared by an external handler.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelCallError`] for a corrupt or oversized payload, invalid runtime requirements or compiler
+    /// Returns [`KernelCallError`] for a corrupt or oversized payload, invalid runtime requirements or kernel identity
     /// annotations, an unsupported kernel, or a signature that differs from the verified kernel.
     pub fn from_custom_call<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -224,20 +227,20 @@ impl RocmKernelCustomCallAdapter {
 
         for parameter in logical.parameters() {
             let r#type = parameter.r#type();
-            let shape = r#type
-                .static_shape()
+            let dimensions = r#type
+                .static_dimensions()
                 .filter(|_| r#type.memory() == Memory::Device && r#type.data_type() == DataType::F32)
                 .ok_or_else(|| KernelCallError::Invalid {
                     message: "rocm pointer arguments require static `F32` device arrays".into(),
                 })?;
 
-            if shape.dimensions().contains(&0) {
+            if dimensions.contains(&0) {
                 return Err(KernelCallError::Invalid {
                     message: "rocm pointer arguments require non-empty arrays".into(),
                 });
             }
 
-            parameter_types.push((r#type.data_type().to_pjrt().to_string(), shape.dimensions().to_vec()));
+            parameter_types.push((r#type.data_type().to_pjrt().to_string(), dimensions));
             match parameter.access() {
                 KernelParameterAccess::ReadOnly => {
                     bindings.push(RocmKernelBufferBinding::Input(input_layouts.len()));
@@ -341,10 +344,14 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<RocmKernelArtifact, Ext
 /// managed globals. Keep externally owned buffers and other native resources that the kernel references live through
 /// device completion. Establish completion before reusing them even if the invocation returns an error.
 ///
-/// PJRT and the launcher must share one HIP runtime. Coordinate all HIP users to exclude graph capture during launch
-/// and cleanup, including final session teardown. This includes command buffer recording by other XLA programs. No
-/// graph may retain cached modules. Cleanup can synchronize each device, so all its streams must be able to finish
-/// independently of the caller. Keep the runtime and devices live without reset until cleanup completes.
+/// PJRT and the launcher must share one HIP runtime. The plugin must keep the stream and buffers valid until queued
+/// work completes, even if the handler reports an error after submission. Follow the first launch requirements of
+/// [`RocmKernelLauncher::launch`] if other code registers static managed globals.
+///
+/// Coordinate all HIP users to exclude graph capture during launch and cleanup, including final session teardown. This
+/// includes command buffer recording by other XLA programs. No graph may retain cached modules. Cleanup can synchronize
+/// each device, so all its streams must be able to finish independently of the caller. Keep the runtime and devices
+/// live without reset until cleanup completes.
 pub unsafe fn runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(RocmRuntimeProvider)
 }
@@ -660,6 +667,7 @@ mod tests {
     use std::sync::{OnceLock, Weak};
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayType, CustomCall, CustomCallBatching, EffectClasses, Layout, ReferenceRead, ReferenceWrite,
         StagedFunction, StridedLayout, TiledLayout,
@@ -673,7 +681,7 @@ mod tests {
     };
 
     use crate::launchers::tests::test_launcher;
-    use crate::tests::vector_artifact;
+    use crate::tests::{dot_artifact, vector_artifact};
 
     use super::*;
 
@@ -769,18 +777,32 @@ mod tests {
         output.block_until_ready()
     }
 
-    /// Records completion only after the callback has checked the frame and initialized its scalar output.
+    /// Runs the checks only during execution and records completion after initializing the scalar output.
     ///
     /// # Safety
     ///
-    /// The frame must come from [`execute_on_cpu`] and have one writable 32-bit scalar output in host memory.
-    unsafe fn complete_cpu_call(frame: &FfiCallFrame<'_>, executions: &AtomicUsize) -> Result<(), FfiError> {
-        let FfiOutput::Buffer { buffer } = frame.output(0)?;
+    /// XLA must supply a live frame for a handler registered by [`execute_on_cpu`].
+    unsafe fn dispatch_cpu_call(
+        raw: *mut XLA_FFI_CallFrame,
+        executions: &AtomicUsize,
+        check: impl FnOnce(&FfiCallFrame<'_>) -> Result<(), FfiError>,
+    ) -> *mut XLA_FFI_Error {
+        let callback = |frame: &FfiCallFrame<'_>| {
+            if frame.stage() != FfiExecutionStage::Execution {
+                return Ok(());
+            }
 
-        // SAFETY: Both CPU test signatures have one writable 32-bit scalar result.
-        unsafe { buffer.data().cast::<u32>().write_unaligned(0) };
-        executions.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+            check(frame)?;
+            let FfiOutput::Buffer { buffer } = frame.output(0)?;
+
+            // SAFETY: Both CPU test signatures have one writable 32-bit scalar result in host memory.
+            unsafe { buffer.data().cast::<u32>().write_unaligned(0) };
+            executions.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+
+        // SAFETY: XLA keeps the supplied frame and its buffers live until dispatch returns.
+        unsafe { FfiHandler::dispatch(raw, FfiTypeId::UNKNOWN, callback) }
     }
 
     #[test]
@@ -840,11 +862,26 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_custom_call_adapter_from_custom_call() {
-        let definition = vector_definition();
+        /// Matches the matrix multiplication fixture, whose dynamic LDS requirement is absent from the descriptor.
+        #[kernel(crate = "ryft_kernels")]
+        fn dot(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [32, 32])] output: &mut Array,
+        ) {
+            output.store(left.load().dot(right.load()));
+        }
+
+        let matrix = ArrayType::new_static(DataType::F32, [32, 32]);
+        let definition = dot::definition(&matrix, &matrix).unwrap();
         let verified = definition.verify().unwrap();
-        let operation = vector_call(ROCM_KERNEL_CUSTOM_CALL_TARGET);
+        let artifact = dot_artifact();
+        let expected = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET);
+        let operation = expected.custom_call(&verified, &artifact).unwrap();
+
         let (adapter, restored) = RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
-        assert_eq!(adapter, RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET));
+        assert_eq!(adapter, expected);
+        assert_eq!(restored.launch_dimensions(), artifact.launch_dimensions());
         assert_eq!(adapter.custom_call(&verified, &restored), Ok(operation));
     }
 
@@ -1169,7 +1206,7 @@ mod tests {
 
     #[test]
     fn test_runtime_provider() {
-        // SAFETY: This test only inspects the provider or requests initialization on the CPU.
+        // SAFETY: This test only inspects the provider and the extensions that contain it.
         let provider = unsafe { runtime_provider() };
         assert_eq!(provider.identifier(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
         let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
@@ -1203,8 +1240,19 @@ mod tests {
                 if message == "rocm buffer bindings do not follow canonical declaration order",
         ));
 
-        // Keep the bindings canonical while varying the element type and shape of the first parameter.
+        // The total still matches, but the bindings declare two inputs and only one output.
         envelope.argument_bindings[0] = RocmKernelBufferBinding::Input(0);
+        envelope.input_count = 1;
+        envelope.output_count = 2;
+        assert!(matches!(
+            envelope.artifact(),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm buffer counts differ from the declared signature",
+        ));
+
+        // Restore the counts before varying the element type and shape of the first parameter.
+        envelope.input_count = 2;
+        envelope.output_count = 1;
         for invalid_type in ["F32", "i32"] {
             envelope.parameter_types[0].0 = invalid_type.into();
             assert!(matches!(
@@ -1229,8 +1277,16 @@ mod tests {
                 if message == "invalid rocm custom call schema or parameter count",
         ));
 
-        // Consistent counts must still fit the native pointer ABI.
+        // Reject a mismatched table length before inspecting individual bindings.
         envelope.version = 1;
+        envelope.argument_bindings.truncate(2);
+        assert!(matches!(
+            envelope.artifact(),
+            Err(KernelCallError::Invalid { message })
+                if message == "invalid rocm custom call schema or parameter count",
+        ));
+
+        // Consistent counts must still fit the native pointer ABI.
         envelope.argument_bindings.clear();
         envelope.parameter_types.clear();
         envelope.input_count = 0;
@@ -1248,63 +1304,70 @@ mod tests {
 
         /// Validates real CPU frames against the vector signature, stopping before any HIP calls.
         unsafe extern "C" fn check_buffers(raw: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
-            // SAFETY: XLA keeps the frame live throughout the callback. `execute_on_cpu` supplies a writable 32-bit
-            // scalar output. Input addresses are only compared.
-            unsafe {
-                FfiHandler::dispatch(raw, FfiTypeId::UNKNOWN, |frame| {
-                    if frame.stage() != FfiExecutionStage::Execution {
-                        return Ok(());
-                    }
+            let check = |frame: &FfiCallFrame<'_>| {
+                let mut envelope = RocmEnvelope::from_frame(frame)?;
+                let FfiInput::Buffer { buffer: left } = frame.input(0)?;
 
-                    let mut envelope = RocmEnvelope::from_frame(frame)?;
-                    let FfiInput::Buffer { buffer: left } = frame.input(0)?;
+                // For the F32 scalar only the dimensions differ. For I32 match the scalar shape first.
+                if left.element_type() == FfiBufferType::I32 {
+                    envelope.parameter_types[0].1.clear();
+                }
+                assert!(matches!(
+                    envelope.buffers(frame)?.next().unwrap(),
+                    Err(FfiError::InvalidArgument { message, .. })
+                        if message == "rocm buffer differs from its declared element type or shape",
+                ));
 
-                    // For the F32 scalar only the dimensions differ. For I32 match the scalar shape first.
-                    if left.element_type() == FfiBufferType::I32 {
-                        envelope.parameter_types[0].1.clear();
-                    }
-                    assert!(matches!(
-                        envelope.buffers(frame)?.next().unwrap(),
-                        Err(FfiError::InvalidArgument { message, .. })
-                            if message == "rocm buffer differs from its declared element type or shape",
-                    ));
+                if left.element_type() == FfiBufferType::I32 {
+                    return Ok(());
+                }
 
-                    if left.element_type() == FfiBufferType::I32 {
-                        return complete_cpu_call(frame, &EXECUTIONS);
-                    }
+                // Interleave the output between the inputs. Iterating frame inputs followed by outputs would now return
+                // the right number of pointers in the wrong order.
+                for (_, dimensions) in &mut envelope.parameter_types {
+                    dimensions.clear();
+                }
+                envelope.argument_bindings.swap(1, 2);
 
-                    // Interleave the output between the inputs. Iterating frame inputs followed by outputs would now
-                    // return the right number of pointers in the wrong order.
-                    for (_, dimensions) in &mut envelope.parameter_types {
-                        dimensions.clear();
-                    }
-                    envelope.argument_bindings.swap(1, 2);
-                    let FfiInput::Buffer { buffer: right } = frame.input(1)?;
-                    let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
-                    let buffers = envelope
-                        .buffers(frame)?
-                        .map(|buffer| Ok(buffer?.data()))
-                        .collect::<Result<Vec<_>, FfiError>>()?;
-                    assert_ne!(left.data(), right.data());
-                    assert_ne!(output.data(), left.data());
-                    assert_ne!(output.data(), right.data());
-                    assert_eq!(buffers, [left.data(), output.data(), right.data()]);
+                let FfiInput::Buffer { buffer: right } = frame.input(1)?;
+                let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
 
-                    envelope.input_count = 1;
+                // SAFETY: Only compare addresses while XLA keeps all three scalar buffers live.
+                let [left, right, output] = unsafe { [left.data(), right.data(), output.data()] };
+                assert_ne!(left, right);
+                assert_ne!(output, left);
+                assert_ne!(output, right);
+
+                let buffers = envelope
+                    .buffers(frame)?
+                    .map(|buffer| {
+                        // SAFETY: Each address belongs to the same live frame and is only compared.
+                        Ok(unsafe { buffer?.data() })
+                    })
+                    .collect::<Result<Vec<_>, FfiError>>()?;
+                assert_eq!(buffers, [left, output, right]);
+
+                // Change one side of the signature at a time.
+                for (inputs, outputs) in [(1, 1), (2, 2)] {
+                    envelope.input_count = inputs;
+                    envelope.output_count = outputs;
                     assert!(matches!(
                         envelope.buffers(frame),
                         Err(FfiError::InvalidArgument { message, .. })
                             if message == "rocm frame buffer counts differ from the declared signature",
                     ));
+                }
 
-                    // Even a complete payload must not reach native submission without a session launcher.
-                    assert!(matches!(
-                        launch_rocm_kernel(frame),
-                        Err(FfiError::InvalidArgument { message, .. }) if message == "missing session ROCm runtime",
-                    ));
-                    complete_cpu_call(frame, &EXECUTIONS)
-                })
-            }
+                // Even a complete payload must not reach native submission without a session launcher.
+                assert!(matches!(
+                    launch_rocm_kernel(frame),
+                    Err(FfiError::InvalidArgument { message, .. }) if message == "missing session ROCm runtime",
+                ));
+                Ok(())
+            };
+
+            // SAFETY: Only `execute_on_cpu` registers this handler and XLA supplies its live frame.
+            unsafe { dispatch_cpu_call(raw, &EXECUTIONS, check) }
         }
 
         let operation = vector_call("ryft.test.rocm.buffers");
@@ -1384,27 +1447,22 @@ mod tests {
 
         /// Verifies that the registered pointer still identifies the launcher after dropping the temporary runtime.
         unsafe extern "C" fn check_launcher(raw: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
-            // SAFETY: XLA supplies a live CPU frame with one writable 32-bit scalar output. The test compares the
-            // registered address without dereferencing it.
-            unsafe {
-                FfiHandler::dispatch(raw, FfiTypeId::UNKNOWN, |frame| {
-                    if frame.stage() != FfiExecutionStage::Execution {
-                        return Ok(());
-                    }
+            let check = |frame: &FfiCallFrame<'_>| {
+                // A handler expecting the old runtime struct must never receive the launcher pointer.
+                let previous = FfiTypeId::from_name("ryft.kernel.rocm.runtime");
+                assert!(matches!(
+                    frame.session_runtime_data(previous, "ROCm"),
+                    Err(FfiError::InvalidArgument { message, .. }) if message == "missing session ROCm runtime",
+                ));
 
-                    // A handler expecting the old runtime struct must never receive the launcher pointer.
-                    let previous = FfiTypeId::from_name("ryft.kernel.rocm.runtime");
-                    assert!(matches!(
-                        frame.session_runtime_data(previous, "ROCm"),
-                        Err(FfiError::InvalidArgument { message, .. }) if message == "missing session ROCm runtime",
-                    ));
+                let (_, data) = frame.session_runtime_data(ROCM_LAUNCHER_TYPE_ID, "ROCm")?;
+                let launcher = LAUNCHER.get().unwrap().upgrade().unwrap();
+                assert_eq!(data, Arc::as_ptr(&launcher).cast_mut().cast());
+                Ok(())
+            };
 
-                    let (_, data) = frame.session_runtime_data(ROCM_LAUNCHER_TYPE_ID, "ROCm")?;
-                    let launcher = LAUNCHER.get().unwrap().upgrade().unwrap();
-                    assert_eq!(data, Arc::as_ptr(&launcher).cast_mut().cast());
-                    complete_cpu_call(frame, &EXECUTIONS)
-                })
-            }
+            // SAFETY: Only `execute_on_cpu` registers this handler and XLA supplies its live frame.
+            unsafe { dispatch_cpu_call(raw, &EXECUTIONS, check) }
         }
 
         let extensions = RuntimeExtensions::new().with_provider(Arc::new(Delegate))?;

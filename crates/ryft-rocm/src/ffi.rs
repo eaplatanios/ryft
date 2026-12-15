@@ -5,8 +5,6 @@
 
 use std::ffi::{c_char, c_void};
 
-// TODO(eaplatanios): Review this module.
-
 /// Native device properties returned by `hipGetDevicePropertiesR0600`.
 ///
 /// Field names, types and order mirror `hipDeviceProp_tR0600` in the pinned HIP 7.13 and 7.17 headers. HIP writes the
@@ -19,26 +17,13 @@ pub(super) struct HipDeviceProperties {
     luid: [c_char; 8],
     luidDeviceNodeMask: u32,
     totalGlobalMem: usize,
-
-    /// Maximum combined static and dynamic shared memory per block in bytes.
     pub(super) sharedMemPerBlock: usize,
-
     regsPerBlock: i32,
-
-    /// Threads per wavefront.
     pub(super) warpSize: i32,
-
     memPitch: usize,
-
-    /// Maximum number of threads in one block.
     pub(super) maxThreadsPerBlock: i32,
-
-    /// Upper bounds on the three block dimensions.
     pub(super) maxThreadsDim: [i32; 3],
-
-    /// Upper bounds on the three grid dimensions.
     pub(super) maxGridSize: [i32; 3],
-
     clockRate: i32,
     totalConstMem: usize,
     major: i32,

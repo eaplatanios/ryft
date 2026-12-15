@@ -13,8 +13,6 @@ use sha2::{Digest, Sha256};
 
 use crate::Error;
 
-// TODO(eaplatanios): Review this module.
-
 /// Maximum number of pointer arguments accepted by the artifact and packed by the HIP driver.
 pub(crate) const MAXIMUM_PARAMETER_COUNT: usize = 64;
 
@@ -37,8 +35,8 @@ impl RocmKernelLaunchDimensions {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] for a zero grid or block dimension, more than 1024 threads per block, or a
-    /// total thread count along an axis that exceeds HIP's 32-bit limit.
+    /// Returns [`Error::InvalidArgument`] for a zero grid or block dimension, more than 1024 threads per block,
+    /// or a total thread count along an axis that exceeds HIP's 32-bit limit.
     pub fn new(grid: [u32; 3], block: [u32; 3], dynamic_shared_memory_bytes: u32) -> Result<Self, Error> {
         let threads = block.iter().try_fold(1u32, |total, value| total.checked_mul(*value));
         if grid.contains(&0)
@@ -71,8 +69,9 @@ impl RocmKernelLaunchDimensions {
 /// An immutable AMD HSA code object with one ordinary kernel in its [AMDGPU metadata].
 ///
 /// The supported XLA ABI uses code object version 5, metadata version 1.2 and wavefronts of 64 threads. Each argument
-/// is a 64-bit pointer to global memory. The metadata must explicitly set `.uses_dynamic_stack` to false. Hidden
-/// arguments, initializer and finalizer kernels and managed globals are unsupported.
+/// is a 64-bit pointer to global memory. The metadata must specify unsigned `.sgpr_count` and `.vgpr_count` values and
+/// set `.uses_dynamic_stack` to `false`. Initializers, finalizers, hidden arguments, managed globals and device enqueue
+/// handles are unsupported.
 ///
 /// [AMDGPU metadata]: https://llvm.org/docs/AMDGPUUsage.html#code-object-v5-metadata
 #[derive(Clone)]
@@ -111,8 +110,8 @@ pub struct RocmKernelArtifact {
 impl RocmKernelArtifact {
     /// Checks the exported kernel and its descriptor against the requested target, pointer count and launch dimensions.
     /// Pass the base architecture as `target` (i.e., `gfx908`, `gfx90a` or `gfx942`). The metadata target must use
-    /// XLA's `amdgcn-unknown-amdhsa-amdgiz-` prefix and agree with the ELF header's architecture and explicit XNACK and
-    /// SRAM ECC requirements. The launcher checks these against the device.
+    /// XLA's `amdgcn-unknown-amdhsa-amdgiz-` prefix and agree with the ELF header's architecture and explicit XNACK
+    /// and SRAM ECC requirements. The launcher checks these against the device.
     ///
     /// Only launch trusted compiler output. Structural checks cannot establish what the code does with the pointers or
     /// which grid, block and dynamic shared memory settings are safe. Use the compiler's launch dimensions even when
@@ -478,6 +477,7 @@ impl<'o> Elf<'o> {
             .checked_add(address - start)
             .and_then(|offset| usize::try_from(offset).ok())
             .ok_or_else(|| Error::invalid_argument("rocm ELF symbol range overflow"))?;
+
         Ok(ElfSymbol { address, end, offset })
     }
 
@@ -693,6 +693,15 @@ impl<'o> Metadata<'o> {
             return Err(Error::invalid_argument("unsupported rocm kernel kind"));
         }
 
+        // A device enqueue symbol asks HIP to initialize a runtime handle in device memory during loading.
+        if kernel.optional_field(".device_enqueue_symbol")?.is_some() {
+            return Err(Error::invalid_argument("rocm device enqueue is unsupported"));
+        }
+
+        // HIP reads both register counts from the metadata. The descriptor encodes allocation granules instead.
+        kernel.field(".sgpr_count")?.number()?;
+        kernel.field(".vgpr_count")?.number()?;
+
         if kernel.field(".name")?.text()? != entry_name
             || kernel.field(".symbol")?.text()?.strip_suffix(".kd") != Some(entry_name)
             || kernel.field(".kernarg_segment_size")?.number()? != parameter_count as u64 * 8
@@ -765,9 +774,11 @@ impl<'o> Metadata<'o> {
         if dimensions == [0; 3] {
             return Ok((maximum, None));
         }
+
         if dimensions.iter().any(|&value| value == 0 || value > u64::from(maximum)) {
             return Err(Error::invalid_argument("invalid rocm required workgroup size"));
         }
+
         Ok((maximum, Some(dimensions.map(|value| value as u32))))
     }
 
@@ -897,6 +908,7 @@ impl<'o> MetadataDecoder<'o> {
             }
             fields.push((key, self.value(depth + 1)?));
         }
+
         Ok(Metadata::Map(fields))
     }
 }
@@ -1163,13 +1175,40 @@ mod tests {
         let artifact = vector(image.into(), "ryft_kernel", "gfx942", 3).unwrap();
         assert_eq!(artifact.entry_name(), "ryft_kernel");
 
-        for field in [b"\xa5.kind\xa4init", b"\xa5.kind\xa4fini"] {
+        for field in [b"\xa5.kind\xa4init", b"\xa5.kind\xa4fini", b"\xa5.kind\xa4none"] {
             let image = vector_with_metadata(WORKGROUP_FIELD, field);
             assert!(matches!(
                 vector(image.into(), "ryft_kernel", "gfx942", 3),
                 Err(Error::InvalidArgument { message }) if message == "unsupported rocm kernel kind",
             ));
         }
+    }
+
+    #[test]
+    fn test_rocm_kernel_artifact_new_device_enqueue() {
+        let image = vector_with_metadata(WORKGROUP_FIELD, b"\xb6.device_enqueue_symbol\xa8__handle");
+        assert!(matches!(
+            vector(image.into(), "ryft_kernel", "gfx942", 3),
+            Err(Error::InvalidArgument { message }) if message == "rocm device enqueue is unsupported",
+        ));
+    }
+
+    #[test]
+    fn test_rocm_kernel_artifact_new_register_counts() {
+        // Rename `.sgpr_count` and replace the unsigned `.vgpr_count` value with MessagePack `false` independently.
+        let mut image = VECTOR_IMAGE.to_vec();
+        image[0x396] = b'x';
+        assert!(matches!(
+            vector(image.into(), "ryft_kernel", "gfx942", 3),
+            Err(Error::InvalidArgument { message }) if message == "missing rocm metadata field `.sgpr_count`",
+        ));
+
+        let mut image = VECTOR_IMAGE.to_vec();
+        image[0x406] = 0xc2;
+        assert!(matches!(
+            vector(image.into(), "ryft_kernel", "gfx942", 3),
+            Err(Error::InvalidArgument { message }) if message == "expected a rocm metadata integer",
+        ));
     }
 
     #[test]
