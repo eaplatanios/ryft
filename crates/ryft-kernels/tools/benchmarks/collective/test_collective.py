@@ -102,6 +102,13 @@ class CollectiveTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "NVLink"):
                     provider.check_fabric(order)
 
+    def test_measure(self):
+        with patch.dict("os.environ", RYFT_COLLECTIVE_TUNED="1"), patch("provider.subprocess.check_output") as run:
+            run.return_value = "test result: ok. 1 passed\n"
+            for tuned in (False, True):
+                provider.measure("binary", "inputs", False, "local", tuned)
+                self.assertEqual(run.call_args.kwargs["env"]["RYFT_COLLECTIVE_TUNED"], "1" if tuned else "0")
+
     def test_provider(self):
         base = trial("xla")
         settings = summarize.validate(base, "xla", False, False)
@@ -127,7 +134,25 @@ class CollectiveTest(unittest.TestCase):
             report = replay(peer=peer)
             self.assertEqual(report["calls"]["ryft_peer"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
             self.assertEqual(report["processes"]["peer"]["compile_ns"], 12)
+
+            extra = 32 * 1024**2 + 4096
+            staged_rows = [dict(reverse=reverse, compile_ns=13, setup_ns=110, first_call_ns=28, close_ns=31,
+                                cubin_sha256="c" * 64, ryft_staged=times, staging_bytes=extra, chunk_elements=16384)
+                           for reverse in (False, True)]
+            staged = dict(resident_bytes_per_rank=peer["resident_bytes_per_rank"] + extra, trials=staged_rows)
+            report = replay(peer=peer, staged=staged)
+            self.assertEqual(report["calls"]["ryft_staged"][0], dict(reverse=False, median_ns=18.5, p95_ns=35))
+            self.assertEqual(report["processes"]["staged-reverse"]["compile_ns"], 13)
+            self.assertEqual(report["staged"]["staging_bytes"], extra)
+
             for change in [
+                dict(peer=peer, tuned=False), dict(peer=peer, staged=staged, tuned=True),
+                dict(staged=staged),
+                dict(peer=peer, staged=dict(staged, resident_bytes_per_rank=peer["resident_bytes_per_rank"])),
+                dict(peer=peer, staged=dict(staged, trials=staged_rows[::-1])),
+                dict(peer=peer, staged=dict(staged, trials=[dict(row, cubin_sha256="b" * 64) for row in staged_rows])),
+                dict(peer=peer, staged=dict(staged, trials=[staged_rows[0], dict(staged_rows[1], chunk_elements=0)])),
+                dict(peer=peer, staged=dict(staged, trials=[staged_rows[0], dict(staged_rows[1], staging_bytes=0)])),
                 dict(peer=dict(peer, resident_bytes_per_rank=0)), dict(peer=dict(peer, trials=peer_rows[:1])),
                 dict(peer=dict(peer, trials=[peer_rows[0], dict(peer_rows[1], cubin_sha256="c" * 64)])),
                 dict(peer=dict(peer, trials=[peer_rows[0], dict(peer_rows[1], compile_ns=0)])),
@@ -139,6 +164,34 @@ class CollectiveTest(unittest.TestCase):
             ]:
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     replay(**change)
+
+            local_rows = [dict(reverse=reverse, compile_ns=14, setup_ns=112, first_call_ns=23, close_ns=32,
+                               cubin_sha256="d" * 64, ryft_local=times) for reverse in (False, True)]
+            local = dict(resident_bytes_per_rank=224 * 1024**2, trials=local_rows)
+            with self.assertRaisesRegex(ValueError, "missing cuTile tuning request"):
+                replay(peer=peer, staged=staged, local=local)
+
+            for tuned in (False, True):
+                for row in peer_rows + staged_rows + local_rows:
+                    row.update(unroll=2 if tuned else 1, occupancy=2 if tuned else 0,
+                               tma_stores=not tuned or "ryft_local" in row)
+                report = replay(tuned=tuned, peer=peer, staged=staged, local=local)
+                self.assertIs(report["provider"]["tuned"], tuned)
+                self.assertIs(report["staged"]["tma_stores"], not tuned)
+                self.assertIs(report["local"]["tma_stores"], True)
+            self.assertEqual(report["calls"]["ryft_local"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
+            self.assertEqual(report["processes"]["local"]["compile_ns"], 14)
+            self.assertEqual(report["local"]["resident_bytes_per_rank"], 224 * 1024**2)
+            for invalid in [
+                dict(local, resident_bytes_per_rank=record["resident_bytes_per_rank"]),
+                dict(local, trials=local_rows[::-1]),
+                dict(local, trials=[dict(row, cubin_sha256="c" * 64) for row in local_rows]),
+                dict(local, trials=[local_rows[0], dict(local_rows[1], cubin_sha256="e" * 64)]),
+                dict(local, trials=[local_rows[0], dict(local_rows[1], tma_stores=1)]),
+                dict(local, trials=[local_rows[0], dict(local_rows[1], unroll=1)]),
+            ]:
+                with self.subTest(local=invalid), self.assertRaises(ValueError):
+                    replay(tuned=True, peer=peer, staged=staged, local=invalid)
 
     def test_validate(self):
         for fields in [dict(profile=True), dict(validated=False), dict(order=[]), dict(elapsed_ns={}),

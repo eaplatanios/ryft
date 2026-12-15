@@ -26,7 +26,8 @@
 //!     [`KernelContextExtension::compare_dimension`] compares a dimension with a constant in a form that the
 //!     [initialization analysis](crate::initialization) recognizes when checking the first step of a sequential axis.
 //!     [`KernelContextExtension::for_loop`] and [`KernelContextExtension::while_loop`] stage bounded loops as
-//!     [`WhileOperation`]s with a range or an explicit predicate. [`KernelContextExtension::tile_pipeline`] unrolls a
+//!     [`WhileOperation`]s with a range or an explicit predicate. [`KernelContextExtension::unrolled_for_loop`] groups
+//!     consecutive steps of a range in one staged iteration. [`KernelContextExtension::tile_pipeline`] unrolls a
 //!     bounded sequence of tile copies and consumers within the current region.
 //!     [`KernelContextExtension::tile_pipeline_with_stages`] selects the number of scratch buffers.
 //!     [`KernelContextExtension::tile_pipeline_loop`] repeats a fixed window of copies inside a bounded loop.
@@ -1230,10 +1231,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        let start = i64::try_from(range.start)
-            .map_err(|_| TypeError::invalid("kernel range start exceeds the signed 64-bit index domain"))?;
-        let end = i64::try_from(range.end)
-            .map_err(|_| TypeError::invalid("kernel range end exceeds the signed 64-bit index domain"))?;
+        let (start, end) = control_flow::range_bounds(&range)?;
 
         let index = self.lift(ArrayIrValue::Array(Array::scalar(start)?))?;
         let mut state = vec![index];
@@ -1276,6 +1274,44 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         outputs.remove(0);
 
         Ok(outputs)
+    }
+
+    /// Stages a range in groups of up to `factor` consecutive steps. Each [`Self::for_loop`] iteration runs one full
+    /// group. A shorter final group runs in a separate loop with one iteration. The order of updates and the absolute
+    /// indices match [`Self::for_loop`]. An empty range still traces one step without running it.
+    ///
+    /// The kernel definition's unrolling budget counts the steps traced in one full group and the final group, if
+    /// present. A factor larger than the range length traces only the steps in that range.
+    ///
+    /// # Parameters
+    ///
+    ///   - `range`: Half-open iteration range whose bounds fit in `i64`.
+    ///   - `factor`: Positive maximum number of steps to trace in one loop body.
+    ///   - `inputs`: Initial carried values threaded through every step.
+    ///   - `function`: Receives the scalar `I64` index and the current state. Return the next state with the same
+    ///     types and reference identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for a zero factor, invalid range bounds, incompatible state, a missing or exhausted
+    /// unrolling budget or a failure to trace or bind either loop.
+    #[inline]
+    fn unrolled_for_loop<F>(
+        &self,
+        range: Range<usize>,
+        factor: usize,
+        inputs: Vec<Self::Value>,
+        function: F,
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>>,
+        F: FnMut(
+            Tracer<NestedTracingContext<Self>>,
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
+    {
+        control_flow::unrolled_for_loop(self, range, factor, inputs, function)
     }
 
     /// Stages a [`WhileOperation`] with a runtime predicate and a static upper bound. The predicate and body are each
@@ -2144,7 +2180,7 @@ pub fn kernel_unroll_iteration() -> Result<(), ProgramError> {
     charge_unrolled_iterations(1)
 }
 
-/// Reserve an entire finite pipeline before issuing a copy, or one ordinary unrolled iteration before entering it.
+/// Reserves the traced steps of a grouped loop or tile pipeline, or one fully unrolled step before entering it.
 fn charge_unrolled_iterations(count: usize) -> Result<(), ProgramError> {
     let remaining = UNROLL_BUDGET.get().ok_or_else(|| TypeError::invalid("unrolling requires a kernel definition"))?;
     let remaining = remaining.checked_sub(count).ok_or_else(|| {
@@ -2620,7 +2656,8 @@ mod tests {
         DotDimensionNumbers, EagerContext, EffectClasses, Effects, FlatProgram, IOTA_OPERATION_NAME, InstructionId,
         Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Provenance, ProvenanceScope,
         REFERENCE_ADD_UPDATE_OPERATION_NAME, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceWrite,
-        Select, Shape, TiledLayout, TracerState, TracingContext, TypedProgram, WHILE_OPERATION_NAME, bf16, f16, i4, u4,
+        Select, Shape, SubOperation, TiledLayout, TracerState, TracingContext, TypedProgram, WHILE_OPERATION_NAME,
+        bf16, f16, i4, u4,
     };
 
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
@@ -5244,6 +5281,85 @@ mod tests {
             ProgramError::Type(TypeError::invalid("kernel range end exceeds the signed 64-bit index domain")),
         );
         assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_context_extension_unrolled_for_loop() {
+        let mut calls = 0;
+        let (_, program) = TestContext::trace(
+            |inputs: Vec<_>| {
+                let context = inputs[0].context().clone();
+                with_kernel_unroll_budget(|| {
+                    context.unrolled_for_loop(3..8, 2, inputs, |index, state| {
+                        calls += 1;
+                        index.context().bind(
+                            ArrayIrOperation::Array(ArrayOperation::Sub(SubOperation::new())),
+                            vec![],
+                            &[index.clone(), state[0].clone()],
+                        )
+                    })
+                })
+            },
+            vec![ArrayIrType::Array(ArrayType::scalar(DataType::I64))],
+        )
+        .unwrap();
+
+        // Two iterations of the first body and a shorter final body run all five subtractions in order.
+        assert_eq!(calls, 3);
+        assert_eq!(
+            program.interpret(vec![TestValue::Array(Array::scalar(7i64).unwrap())]),
+            Ok(vec![TestValue::Array(Array::scalar(-2i64).unwrap())]),
+        );
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i64[] .
+                let %1:i64[] = const 0
+                    %2:i64[], %3:i64[] = while [iteration_bound=2] %1 %0 [
+                        condition={
+                            lambda %0:i64[], %1:i64[] .
+                            let %2:i64[] = const 2
+                                %3:bool[] = compare [direction=LessThan] %0 %2
+                            in (%3)
+                        },
+                        body={
+                            lambda %0:i64[], %1:i64[] .
+                            let %2:i64[] = const 2
+                                %3:i64[] = mul %0 %2
+                                %4:i64[] = const 3
+                                %5:i64[] = add %3 %4
+                                %6:i64[] = sub %5 %1
+                                %7:i64[] = const 4
+                                %8:i64[] = add %3 %7
+                                %9:i64[] = sub %8 %6
+                                %10:i64[] = const 1
+                                %11:i64[] = add %0 %10
+                            in (%11, %9)
+                        },
+                    ]
+                    %4:i64[] = const 2
+                    %5:i64[], %6:i64[] = while [iteration_bound=1] %4 %3 [
+                        condition={
+                            lambda %0:i64[], %1:i64[] .
+                            let %2:i64[] = const 3
+                                %3:bool[] = compare [direction=LessThan] %0 %2
+                            in (%3)
+                        },
+                        body={
+                            lambda %0:i64[], %1:i64[] .
+                            let %2:i64[] = const 2
+                                %3:i64[] = mul %0 %2
+                                %4:i64[] = const 3
+                                %5:i64[] = add %3 %4
+                                %6:i64[] = sub %5 %1
+                                %7:i64[] = const 1
+                                %8:i64[] = add %0 %7
+                            in (%8, %6)
+                        },
+                    ]
+                in (%6)"
+            },
+        );
     }
 
     #[test]

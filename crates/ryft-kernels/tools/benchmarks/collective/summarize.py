@@ -50,9 +50,16 @@ def add_provider(directory, summary):
     result = json.loads((directory / "provider.json").read_text())
     if result["settings"] != summary["settings"] or not re.fullmatch("[0-9a-f]{64}", result["binary_sha256"]):
         raise ValueError("mismatched provider inputs, devices or missing executable identity")
-    if result["resident_bytes_per_rank"] != 16 * summary["settings"]["size"] ** 2:
+    elements = summary["settings"]["size"] ** 2
+    if result["resident_bytes_per_rank"] != 16 * elements:
         raise ValueError("unexpected provider resident storage")
     summary["provider"] = {k: result[k] for k in ("binary_sha256", "resident_bytes_per_rank")}
+    if "tuned" in result:
+        if type(result["tuned"]) is not bool or "peer" not in result or (result["tuned"] and "local" not in result):
+            raise ValueError("invalid cuTile tuning request")
+        summary["provider"]["tuned"] = result["tuned"]
+    elif "local" in result:
+        raise ValueError("missing cuTile tuning request")
     add_trials(summary, result["trials"], "provider", ["ryft_serial", "ryft_overlap"])
     if "peer" in result:
         peer = result["peer"]
@@ -60,17 +67,56 @@ def add_provider(directory, summary):
             raise ValueError("unexpected peer resident storage")
         summary["peer"] = dict(resident_bytes_per_rank=peer["resident_bytes_per_rank"])
         add_trials(summary, peer["trials"], "peer", ["ryft_peer"])
+    if "staged" in result:
+        if "peer" not in result:
+            raise ValueError("staged reads require a direct comparison")
+        staged = result["staged"]
+        # The copy retains one BF16 per element and one 32-bit publication flag per chunk.
+        chunk_elements = 16384
+        staging_bytes = 2 * elements + 4 * (elements // chunk_elements)
+        if staged["resident_bytes_per_rank"] != summary["peer"]["resident_bytes_per_rank"] + staging_bytes:
+            raise ValueError("unexpected staged resident storage")
+        for trial in staged["trials"]:
+            if trial.get("chunk_elements") != chunk_elements or trial.get("staging_bytes") != staging_bytes:
+                raise ValueError("unexpected peer staging layout")
+        summary["staged"] = dict(resident_bytes_per_rank=staged["resident_bytes_per_rank"],
+                                 chunk_elements=chunk_elements, staging_bytes=staging_bytes)
+        add_trials(summary, staged["trials"], "staged", ["ryft_staged"])
+        if summary["staged"]["cubin_sha256"] == summary["peer"]["cubin_sha256"]:
+            raise ValueError("staged and direct reads require distinct cubins")
+    if "local" in result:
+        if "staged" not in result:
+            raise ValueError("the local product requires direct and staged comparisons")
+        local = result["local"]
+        # Full BF16 left, one BF16 right shard and one full-height F32 product per rank.
+        if local["resident_bytes_per_rank"] != (4 + 2 + 8) * elements:
+            raise ValueError("unexpected local resident storage")
+        summary["local"] = dict(resident_bytes_per_rank=local["resident_bytes_per_rank"])
+        add_trials(summary, local["trials"], "local", ["ryft_local"])
+        if summary["local"]["cubin_sha256"] in (summary["peer"]["cubin_sha256"], summary["staged"]["cubin_sha256"]):
+            raise ValueError("the local product requires a distinct cubin")
 
 
 def add_trials(summary, trials, label, names):
-    """Keep compilation separate and require the same peer kernel in both processes."""
+    """Keep compilation separate and require the requested cuTile schedule in both processes."""
+    tuned = summary["provider"].get("tuned")
+    schedule = dict(unroll=2 if tuned else 1, occupancy=2 if tuned else 0, tma_stores=not tuned or label == "local")
     for reverse, trial in zip((False, True), trials, strict=True):
         process = label + ("-reverse" if reverse else "")
         costs = {key: trial[key] for key in ("setup_ns", "first_call_ns", "close_ns")}
-        if label == "peer":
+        if label != "provider":
+            if tuned is None:
+                # Reports predating the local product recorded neither a tuning request nor schedule fields.
+                if schedule.keys() & trial.keys():
+                    raise ValueError("missing cuTile tuning request")
+            else:
+                for key, value in schedule.items():
+                    if type(trial.get(key)) is not type(value) or trial[key] != value:
+                        raise ValueError(f"unexpected {label} schedule field {key}")
+                summary[label].update(schedule)
             costs["compile_ns"] = trial["compile_ns"]
             digest = trial["cubin_sha256"]
-            if not re.fullmatch("[0-9a-f]{64}", digest) or summary["peer"].setdefault("cubin_sha256", digest) != digest:
+            if not re.fullmatch("[0-9a-f]{64}", digest) or summary[label].setdefault("cubin_sha256", digest) != digest:
                 raise ValueError("invalid or inconsistent peer cubin")
         if trial["reverse"] is not reverse or any(type(t) is not int or t <= 0 for t in costs.values()):
             raise ValueError("invalid provider order or setup measurements")

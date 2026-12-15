@@ -71,17 +71,17 @@ def check_fabric(devices):
             raise ValueError("the cuTile measurement requires an NVLink pair")
 
 
-def measure(binary, directory, reverse, peer):
+def measure(binary, directory, reverse, case, tuned):
     """Time complete submissions in Rust. Honor the test result before accepting any observations."""
-    env = dict(os.environ, RYFT_COLLECTIVE_INPUTS=str(directory),
+    env = dict(os.environ, RYFT_COLLECTIVE_INPUTS=str(directory), RYFT_COLLECTIVE_TUNED="1" if tuned else "0",
                RYFT_COLLECTIVE_ORDER="reverse" if reverse else "forward")
-    test = "peer::test_peer" if peer else "test_provider"
+    test = "test_provider" if case == "provider" else f"peer::test_{case}"
     output = subprocess.check_output([binary, "--nocapture", "--exact", test], text=True, env=env, timeout=600)
     if "test result: ok. 1 passed" not in output:
         raise ValueError("provider validation did not run")
     result = {}
     for line in output.splitlines():
-        if line.startswith("peer " if peer else "provider "):
+        if line.startswith("provider " if case == "provider" else "peer "):
             _, key, value = line.split(maxsplit=2)
             result[key] = json.loads(value)
     return dict(result, reverse=reverse)
@@ -92,7 +92,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="existing results directory produced by run.sh")
     parser.add_argument("--peer", action="store_true", help="include the cuTile kernel on an NVLink B200 pair")
+    parser.add_argument("--staged", action="store_true", help="compare direct and staged cuTile reads (implies --peer)")
+    parser.add_argument("--local", action="store_true", help="add the resident product (implies --staged and --peer)")
+    parser.add_argument("--tuned", action="store_true", help="use the tuned cuTile schedules (requires --local)")
     args = parser.parse_args()
+    if args.tuned and not args.local:
+        parser.error("--tuned requires --local")
+    staged = args.staged or args.local
+    peer = args.peer or staged
     os.environ.update(OPENBLAS_NUM_THREADS="8", XLA_FLAGS="--xla_gpu_enable_command_buffer=")
     settings = summarize.summarize(args.directory, False)["settings"]
     destination = args.directory / "provider.json"
@@ -100,19 +107,31 @@ def main():
         parser.error("provider.json already exists")
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root)
-        if args.peer:
+        if peer:
             check_fabric(settings["devices"])
-        binary = build(directory, args.peer)
+        binary = build(directory, peer)
         prepare(directory, settings)
-        size = 16 * settings["size"] ** 2
+        elements = settings["size"] ** 2
+        size = 16 * elements
         result = dict(settings=settings, binary_sha256=run.analyze.digest(binary), trials=[],
                       resident_bytes_per_rank=size)
-        if args.peer:
+        cases = ["provider"]
+        if peer:
+            result["tuned"] = args.tuned
             result["peer"] = dict(trials=[], resident_bytes_per_rank=size + 4)
+            cases.append("peer")
+        if staged:
+            result["staged"] = dict(trials=[])
+            cases.append("staged")
+        if args.local:
+            result["local"] = dict(trials=[], resident_bytes_per_rank=14 * elements)
+            cases.append("local")
         for reverse in (False, True):
-            for peer in ((reverse, not reverse) if args.peer else (False,)):
-                record = result["peer"] if peer else result
-                record["trials"].append(measure(binary, directory, reverse, peer))
+            for case in reversed(cases) if reverse else cases:
+                record = result if case == "provider" else result[case]
+                record["trials"].append(measure(binary, directory, reverse, case, args.tuned))
+        if staged:
+            result["staged"]["resident_bytes_per_rank"] = size + 4 + result["staged"]["trials"][0]["staging_bytes"]
     with destination.open("x") as stream:
         json.dump(result, stream, sort_keys=True, indent=2)
         stream.write("\n")

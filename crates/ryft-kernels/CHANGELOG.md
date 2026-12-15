@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `PeerKernel` and `PeerBinding` to read immutable inputs or write exclusive outputs on the other device
   of a pair. Host interpretation returns results in receiving device order. Serialized definitions retain
   the bindings and validate them again on load.
+- Added `BlockMapping::has_complete_tiles` to prove that mapped tiles are aligned and in bounds.
+- Added `PeerBinding::StagedInput` and `PeerKernel::staging` to validate the copy and publication bounds for one peer
+  input. Programs can use an available local copy or read the immutable source directly.
+- Added `KernelContextExtension::unrolled_for_loop` to stage consecutive steps of a range in groups, with a shorter
+  final group when needed. Each step preserves the types and reference identities of the loop state.
 
 ### Changed
 

@@ -468,6 +468,22 @@ impl BlockMapping {
         self.visit_mixed_radix_tiling(grid, |count| counts.push(count)).then_some(counts)
     }
 
+    /// Returns whether every access through this mapping selects a complete aligned block of an array of `shape`.
+    /// Checks the last position on every axis of a [recognized tiling](Self::tiling_counts). The array may extend
+    /// beyond those positions. Programs may visit the same block, so this does not prove disjointness or coverage.
+    /// Use the owning call's specialized grid. Grid axes and blocks must have positive extents.
+    pub fn has_complete_tiles(&self, grid: &Grid, shape: &[usize]) -> bool {
+        shape.len() == self.rank()
+            && grid.axes().iter().all(|axis| axis.extent().value().is_some_and(|extent| extent > 0))
+            && self.tiling_counts(grid).is_some_and(|counts| {
+                counts
+                    .iter()
+                    .zip(&self.block_shape)
+                    .zip(shape)
+                    .all(|((&count, &width), &extent)| width > 0 && count > 0 && count <= extent / width)
+            })
+    }
+
     /// Proves that the nonempty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
     /// combining two or more coordinates into at least one block index. For example, with four workers,
     /// `worker + 4 * step` assigns consecutive blocks to successive workers and then starts the next group.
@@ -2076,6 +2092,23 @@ mod tests {
         let gap = GridCoordinate(1) * Constant(4) + GridCoordinate(0);
         let mapping = indexed_mapping(&grid, vec![1, 4], vec![Constant(0), gap]);
         assert_eq!(mapping.tiling_counts(&grid), None);
+    }
+
+    #[test]
+    fn test_block_mapping_has_complete_tiles() {
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(2)]).unwrap();
+        let index = GridCoordinate(1) * Constant(3) + GridCoordinate(0);
+        let mapping = indexed_mapping(&grid, vec![4, 8], vec![index, Constant(0)]);
+        assert!(mapping.has_complete_tiles(&grid, &[24, 8]));
+        assert!(mapping.has_complete_tiles(&grid, &[25, 8]));
+        assert!(!mapping.has_complete_tiles(&grid, &[23, 8]));
+        assert!(!mapping.has_complete_tiles(&grid, &[24, 7]));
+        assert!(!mapping.has_complete_tiles(&grid, &[24]));
+
+        let repeated = indexed_mapping(&grid, vec![1, 2], vec![GridCoordinate(0), Constant(0)]);
+        assert!(repeated.has_complete_tiles(&grid, &[3, 2]));
+        let empty = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(0)]).unwrap();
+        assert!(!repeated.has_complete_tiles(&empty, &[3, 2]));
     }
 
     #[test]

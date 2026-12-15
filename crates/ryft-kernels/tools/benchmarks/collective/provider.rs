@@ -68,7 +68,12 @@ impl Inputs {
     /// Check each full matrix on the host using the common independent reference.
     fn check(&self, i: usize, rank: usize, gathered: &[bf16], product: &[f32]) {
         assert!(gathered == self.left[i], "invalid gather on rank {rank}");
-        assert_eq!(product.len(), gathered.len());
+        self.check_product(i, rank, product);
+    }
+
+    /// The local control starts with the complete left matrix and only returns the product.
+    fn check_product(&self, i: usize, rank: usize, product: &[f32]) {
+        assert_eq!(product.len(), 2 * WIDTH * WIDTH);
         let reference = self.references[i][rank].chunks_exact(PERIOD);
         for (row, (values, expected)) in product.chunks_exact(WIDTH).zip(reference).enumerate() {
             for chunk in values.chunks(PERIOD) {
