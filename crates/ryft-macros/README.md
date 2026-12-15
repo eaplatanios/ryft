@@ -1,8 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-macros-wordmark.svg"
     alt="ryft-macros" width="480">
-</h1>
+</p>
+
+---
+
+<p align="center">
+  Procedural Macros for Parameters, Operations, and Kernels
+</p>
+
+---
 
 `ryft-macros` provides the procedural macros that [`ryft`][ryft] re-exports. You can use them to describe a model's
 parameters, extend the operations Ryft supports, and write portable kernels. Two more macros render diagrams in rustdoc
@@ -211,7 +219,7 @@ same name.
 
 - `square_samples::definition` uses the input type to determine the output shape and trace the body into a Ryft program.
   Here one program reads and writes the entire vector. You can verify the definition and pass it to a kernel compiler
-  adapter without supplying the samples.
+  without supplying the samples.
 - `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
   for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
   success.
@@ -219,25 +227,49 @@ same name.
   instance, `finish(definition.interpret(vec![input], 1)?)?` runs the program with a verification budget of one and
   checks the result. Use [projected composites][rules] to specify differentiation or batching rules for ordinary calls
   with XLA tracers.
-- `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. For each new vector,
-  `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding, and returns
-  the input and result checker without tracing again. Keep the binder with its definition or compiled executable.
+- `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. Keep the binder with its
+  definition or compiled executable.
+- `binder.contract("square", 1, environment, numerics)?` describes a versioned reference computation with the binder's
+  signature and updates. [Check each implementation][kernel-contracts] against that reference before measuring it.
+- For each new vector, `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding
+  and returns the input and result checker without tracing again.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
 
 To send several read-only arguments together, list them in the attribute (e.g., `#[kernel(batch(samples, offsets))]`).
-After specialization, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. Use
-`let (samples, offsets) = binder.unpack(&packed)?;` in the staged program and pass the values to `bind` as usual.
-The list sets the packing order. Ordinary calls still take separate arguments. To reuse storage, call
-`binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
-`KernelInputBuffers` for transfers that retain the bytes. For independent requests, use
-`binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded `KernelPipeline`. The callback
-receives the packed bytes and returns a pending submission. Match completed results by key. For concurrent host
-dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope` and call
-`binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
-[overlapping independent requests](https://crates.io/crates/ryft-kernels#overlapping-independent-requests)
-for callback lifetimes and cancellation.
+After specialization, `binder.batch()` describes the fields in the order listed. Ordinary calls still take separate
+arguments.
+
+When two independent requests can share an invocation, create `let group = binder.group::<2>(1)?;`. The argument sets
+the byte alignment of each field offset. Use `1` for dense packing or the device kernel's required alignment when it
+can read slices directly. Use the same layout on the host and in the staged program.
+
+For one request, `binder.pack(&samples, &offsets)?` packs the host arrays into one byte vector. To reuse storage,
+call `binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slice, or use `binder.try_pack` with
+`KernelInputBuffers` for transfers that retain the bytes. In the staged program, recover the values with
+`let (samples, offsets) = binder.unpack(&packed)?;` and pass them to `bind` in declaration order.
+
+For a group, allocate `KernelInputBuffers` for `group.batch()`. As each request arrives,
+`binder.prepare_inputs(&samples, &offsets)?` checks the arrays and borrows their bytes. When both requests are ready,
+`group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy.
+In the staged program, `binder.unpack_group(&group, &packed)?` returns an array in lane order. Each element has the
+same type as the result of `binder.unpack`. For these two fields, destructure the result directly:
+
+```rust
+let [(samples_a, offsets_a), (samples_b, offsets_b)] = binder.unpack_group(&group, &packed)?;
+```
+
+To use the same staged program when only the first lane is ready, prepare an inert set of inputs as `padding` and call
+`group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?` on the host. Every lane still executes. Include
+lengths or masks in the batch if the kernel needs to suppress effects in vacant lanes. The caller chooses which results
+to publish.
+
+For independent requests, use `binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded
+`KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results
+by key. For concurrent host dispatch, create `let workers = pipeline.dispatcher(scope, 2)?;` inside `std::thread::scope`
+and call `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
+[overlapping independent requests][overlap] for callback lifetimes and cancellation.
 
 ### Calling a Rust Helper
 
@@ -339,9 +371,12 @@ a Rust `usize`, and `square` contributes a multiplication at each visit. With `L
 while tracing. This time `square` contributes one multiplication over the whole vector. Both programs produce 14 for
 these inputs. For other floating-point values the order of summation can affect rounding.
 
-The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It has no
-independent launch. Use a helper when sharing work between kernels because verification rejects a nested kernel call.
-An ordinary Rust function can still call the two kernels in sequence.
+The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It infers the
+caller's operation family, which must implement `ryft::kernels::KernelExtension`. Use `#[kernel(inline, extension = E)]`
+to restrict the helper to one such family `E`.
+
+An inline helper has no independent launch. Use a helper when sharing work between kernels because verification rejects
+a nested kernel call. An ordinary Rust function can still call the two kernels in sequence.
 
 ### Choosing What to Specialize
 
@@ -349,12 +384,23 @@ An ordinary Rust function can still call the two kernels in sequence.
   limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
   plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
   depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
+- Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
+  read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
+  two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
+- Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
+  and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
+  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.
+  The default is two buffers, including when you omit `window`.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
   The [attribute reference][kernel] lists the operations and their argument forms.
+- To distribute independent tasks over a fixed set of workers, use `#[kernel(grid(task = cyclic(4, 3)))]`. Worker zero
+  handles tasks 0, 4 and 8. Use `task` directly in window mappings and in the body. An optional third argument sets the
+  number of consecutive tasks per worker per round. Mask partial windows in the last round.
 - To defer the number of programs until after tracing, use a bounded [symbolic grid][grid]. To stage operations supplied
-  by a compiler adapter, use `#[kernel(extension = E)]`. Both forms generate only the definition module. Each adapter
-  checks which operations it can compile, including those in nested conditions and loops.
+  by a compiler, use `#[kernel(extension = E)]` with a type `E` that implements `ryft::kernels::KernelExtension`. Both
+  forms generate only the definition module. Each compiler checks which operations it can compile, including those in
+  nested conditions and loops.
 
 Static expressions respect local bindings. A view called `WIDTH` hides a constant of the same name in
 `zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
@@ -511,25 +557,29 @@ Comments and whitespace in the production code count toward the digest.
 - The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
   [`Dot`][dot] uses a capability projection for matrix multiplication.
 - The [kernel example][kernels] uses `#[kernel]` to square five samples in tiles of two and mask the final store.
-- [`PRIVATE_SCRATCH_SHA256`][scratch] uses `sources_sha256!` to track changes to the analysis that checks
-  whether a compiler can represent a scratch allocation as a local value.
+- [`KERNEL_ANALYSIS_SHA256`][kernel-analysis] uses `sources_sha256!` to track changes to the shared kernel analyses for
+  private scratch, counted loops and block mappings.
 - The [macro reference][index] documents all seven macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
-[grid]: https://crates.io/crates/ryft-kernels#specializing-a-grid
+[grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
-[kernels]: https://crates.io/crates/ryft-kernels#example
+[kernel-analysis]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[kernel-contracts]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#checking-alternative-implementations
+[kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
 [operation]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Operation.html
+[overlap]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#overlapping-independent-requests
 [parameter]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameter.html
 [parameterized]: https://docs.rs/ryft-macros/latest/ryft_macros/derive.Parameterized.html
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
-[rules]: https://crates.io/crates/ryft-xla#kernel-rules
-[ryft]: https://crates.io/crates/ryft
-[scratch]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[pipeline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
+[rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
 
 #### License

@@ -69,8 +69,9 @@ impl KernelParser {
 }
 
 impl KernelCodeGenerator {
-    /// Generates a fallible helper with the same projected array arguments as an ordinary Rust helper. Check inputs
-    /// even for direct calls from Rust and keep their metadata available to nested shape expressions.
+    /// Generates a fallible helper with the same projected array arguments as an ordinary Rust helper. The helper
+    /// infers the caller's `KernelExtension` family unless `extension = E` fixes it. It checks inputs even for direct
+    /// calls from Rust and keeps their metadata available to nested shape expressions.
     pub(super) fn generate_inline(&self, function: &syn::ItemFn, inputs: &[syn::Ident]) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let name = &function.sig.ident;
@@ -84,7 +85,7 @@ impl KernelCodeGenerator {
         let family_parameter = self.extension.is_none().then(|| quote!(, __KernelExtension));
         let family_bound = self.extension.is_none().then(|| {
             quote!(
-                __KernelExtension: #core::Operation<Type = #core::ArrayIrType>,
+                __KernelExtension: #kernels::KernelExtension,
             )
         });
 
@@ -248,7 +249,7 @@ mod tests {
                     Constant = #core::ArrayIrValue<#core::Array>,
                     Operation = self::alias::KernelOperation<__KernelExtension>,
                 > + #core::NamedAxes + #core::CapturePlacementContext,
-                __KernelExtension: #core::Operation<Type = #core::ArrayIrType>,
+                __KernelExtension: self::alias::KernelExtension,
                 T: super::ArrayElement,
         );
         assert_eq!(helper.sig, signature);

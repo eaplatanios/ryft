@@ -196,6 +196,24 @@ error: kernel parameter cannot be used directly as shape metadata, so use `input
 199 |     ones::<i32>([input])
     |                  ^^^^^
 
+error: kernel `cyclic` requires worker and round counts and an optional chunk size
+   --> tests/kernels/error_metadata.rs:202:46
+    |
+202 | #[kernel(crate = "ryft_kernels", grid(task = cyclic(2)))]
+    |                                              ^^^^^^^^^
+
+error: kernel `cyclic` already specifies parallel workers and sequential rounds
+   --> tests/kernels/error_metadata.rs:205:55
+    |
+205 | #[kernel(crate = "ryft_kernels", grid(task = parallel(cyclic(2, 3))))]
+    |                                                       ^^^^^^^^^^^^
+
+error: kernel grid coordinate cannot be used as static shape metadata
+   --> tests/kernels/error_metadata.rs:208:59
+    |
+208 | #[kernel(crate = "ryft_kernels", grid(task = cyclic(2, 3, task)))]
+    |                                                           ^^^^
+
 error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62
    |

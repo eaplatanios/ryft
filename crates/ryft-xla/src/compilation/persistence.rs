@@ -8,6 +8,7 @@ use ryft_core::{
     ArrayType, Device, DeviceMesh, ExternalReferenceBinding, LogicalMesh, ReferenceSource, SemanticKeyEncoder,
     SerializedArrayType, SerializedDimensionVariable, Sharding,
 };
+use ryft_kernels::KernelExecutionKey;
 use ryft_pjrt::protos::CompilationOptions as PjrtCompilationOptions;
 use ryft_pjrt::{BufferType, DeviceAssignment, LoadOptions};
 
@@ -25,7 +26,7 @@ use crate::{
 const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 
 /// Metadata schema version emitted by executable serialization.
-const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
+const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 2;
 
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
@@ -231,8 +232,8 @@ pub(super) struct PersistentInvocationMetadata {
     /// Array input shardings in executable order.
     executable_input_shardings: Vec<Sharding>,
 
-    /// Exact execution facts for selected kernels, absent for ordinary executables.
-    kernel_execution_facts: Option<Vec<u8>>,
+    /// Execution key recorded during lowering, or [`None`] for programs without embedded kernels.
+    kernel_execution_key: Option<KernelExecutionKey>,
 }
 
 impl PersistentInvocationMetadata {
@@ -260,7 +261,7 @@ impl PersistentInvocationMetadata {
             automatic_input_layouts: invocation.automatic_input_layouts().to_vec(),
             automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
             executable_input_shardings: invocation.executable_input_shardings().to_vec(),
-            kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
+            kernel_execution_key: invocation.kernel_execution_key().cloned(),
         })
     }
 
@@ -309,8 +310,8 @@ impl PersistentInvocationMetadata {
             result => result?,
         };
 
-        if let Some(expected) = &self.kernel_execution_facts {
-            let actual = crate::kernels::KernelExecutionFacts::from_target(target, &mesh)?.configuration_key()?;
+        if let Some(expected) = &self.kernel_execution_key {
+            let actual = crate::kernels::KernelExecutionFacts::from_target(target, &mesh)?.execution_key()?;
             if expected != &actual {
                 return Ok(None);
             }
@@ -590,7 +591,7 @@ impl PersistentInvocationMetadata {
                 self.donation_flags.into(),
                 executable_input_shardings.into(),
                 output_device_assignment,
-                self.kernel_execution_facts,
+                self.kernel_execution_key,
             )
             .with_automatic_layouts(automatic_input_layouts.into(), automatic_output_layouts.into()),
         ))
@@ -1375,7 +1376,7 @@ mod tests {
             [true, false].into(),
             [sharding.clone(), sharding].into(),
             OutputDeviceAssignment::Fixed,
-            Some(b"facts".to_vec()),
+            Some(KernelExecutionKey::new(b"facts".as_slice()).unwrap()),
         );
 
         // Empty automatic layout flags are omitted from JSON, while concrete and positional encodings record all
@@ -1398,9 +1399,10 @@ mod tests {
         assert_eq!(concrete.donation_flags, vec![true, false]);
         assert!(concrete.automatic_input_layouts.is_empty());
         assert!(concrete.automatic_output_layouts.is_empty());
-        assert_eq!(concrete.kernel_execution_facts.as_deref(), Some(b"facts".as_slice()));
+        assert_eq!(concrete.kernel_execution_key.as_ref(), invocation.kernel_execution_key());
 
         let encoded_json = serde_json::to_value(&concrete).unwrap();
+        assert_eq!(encoded_json["kernel_execution_key"], serde_json::json!(b"facts"));
         assert_eq!(encoded_json.get("automatic_input_layouts"), None);
         assert_eq!(encoded_json.get("automatic_output_layouts"), None);
 
@@ -1554,7 +1556,7 @@ mod tests {
         assert!(decode_with(unknown_device, None, &identity).is_none());
 
         let mut wrong_facts = baseline();
-        wrong_facts.kernel_execution_facts = Some(vec![255]);
+        wrong_facts.kernel_execution_key = Some(KernelExecutionKey::new(vec![255]).unwrap());
         assert!(decode_with(wrong_facts, Some(&mesh), &identity).is_none());
 
         let mut wrong_kinds_json = serde_json::to_value(&identity).unwrap();
@@ -2416,7 +2418,7 @@ mod tests {
             })),
         );
 
-        // Envelope framing and JSON record errors fail, while foreign formats, future schemas, and target or option
+        // Envelope framing and JSON record errors fail, while foreign formats, other schemas, and target or option
         // mismatches return `None`.
         let bytes = session.serialize_program(restored_function.program()).unwrap().unwrap();
         assert!(matches!(
@@ -2443,6 +2445,10 @@ mod tests {
 
         let (_, executable) = decode_envelope(&bytes);
         let encode = |metadata: PersistentExecutableMetadata| encode_envelope(&metadata, executable);
+
+        let mut previous_schema = decode_envelope(&bytes).0;
+        previous_schema.schema_version = 1;
+        assert!(session.restore_compiled_program(lowered, &encode(previous_schema)).unwrap().is_none());
 
         let mut future_schema = decode_envelope(&bytes).0;
         future_schema.schema_version = PERSISTENT_EXECUTABLE_SCHEMA_VERSION + 1;
@@ -2491,18 +2497,17 @@ mod tests {
 
         // Live kernel execution facts, runtime providers, and device assignment arities are checked before loading.
         let facts = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
+        let key = facts.execution_key().unwrap();
         let mut matching_facts = decode_envelope(&bytes).0;
-        matching_facts.invocation.kernel_execution_facts = Some(facts.configuration_key().unwrap());
+        matching_facts.invocation.kernel_execution_key = Some(key.clone());
         let restored_facts = session.restore_compiled_program(lowered, &encode(matching_facts)).unwrap().unwrap();
-        assert_eq!(
-            restored_facts.invocation().kernel_execution_facts(),
-            Some(facts.configuration_key().unwrap().as_slice()),
-        );
+        assert_eq!(restored_facts.invocation().kernel_execution_key(), Some(&key));
 
         let mut mismatching_facts = decode_envelope(&bytes).0;
-        let mut changed_key: serde_json::Value = serde_json::from_slice(&facts.configuration_key().unwrap()).unwrap();
+        let mut changed_key: serde_json::Value = serde_json::from_slice(key.as_bytes()).unwrap();
         changed_key[4] = serde_json::json!(facts.pjrt_version().minor + 1);
-        mismatching_facts.invocation.kernel_execution_facts = Some(serde_json::to_vec(&changed_key).unwrap());
+        mismatching_facts.invocation.kernel_execution_key =
+            Some(KernelExecutionKey::new(serde_json::to_vec(&changed_key).unwrap()).unwrap());
         assert!(session.restore_compiled_program(lowered, &encode(mismatching_facts)).unwrap().is_none());
 
         let mut missing_runtime = decode_envelope(&bytes).0;

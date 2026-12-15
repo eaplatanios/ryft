@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-core-wordmark.svg"
     alt="ryft-core" width="388">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Arrays, Tracing, and Composable Program Transformations
 </p>
+
+---
 
 `ryft-core` lets you write a numerical function in Rust and change how it runs. You can evaluate it on arrays, record
 its operations as a reusable program, compute its derivatives, or apply it to a batch of inputs. The same function works
@@ -218,19 +222,19 @@ Differentiating the mean of the batched losses gives one gradient for the shared
 [contexts]: https://docs.rs/crate/ryft-core/latest/source/src/contexts.rs
 [differentiation]: https://docs.rs/crate/ryft-core/latest/source/src/differentiation/mod.rs
 [interpretation]: https://docs.rs/crate/ryft-core/latest/source/src/interpretation.rs
-[kernel-rules]: https://crates.io/crates/ryft-xla#kernel-rules
-[layer]: https://crates.io/crates/ryft-macros#parameters
+[kernel-rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
+[layer]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
 [operation]: https://docs.rs/crate/ryft-core/latest/source/src/programs/operations.rs
 [operations]: https://docs.rs/crate/ryft-core/latest/source/src/operations/mod.rs
 [parameters]: https://docs.rs/crate/ryft-core/latest/source/src/parameters.rs
 [programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
 [reductions]: https://docs.rs/crate/ryft-core/latest/source/src/operations/reductions.rs
-[ryft]: https://crates.io/crates/ryft
-[ryft-xla]: https://crates.io/crates/ryft-xla
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [tracing]: https://docs.rs/crate/ryft-core/latest/source/src/tracing.rs
 [values]: https://docs.rs/crate/ryft-core/latest/source/src/programs/values.rs
 [xla-compilation-domains]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/domains.rs
-[xla-example]: https://crates.io/crates/ryft-xla#example
+[xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example
 
 #### License
 

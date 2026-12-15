@@ -2,16 +2,16 @@
 //!
 //! A [`Grid`] has an ordered list of logical axes. Each [`GridAxis`] has an extent, an optional name, and a
 //! [`GridExecution`] policy. A grid point has one coordinate per axis. The kernel body runs once per point, and the
-//! block mappings of its parameters turn those coordinates into the windows the program accesses. A compiler adapter
-//! chooses the physical launch dimensions independently of the logical grid axes.
+//! block mappings of its parameters turn those coordinates into the windows the program accesses. A compiler chooses
+//! the physical launch dimensions independently of the logical grid axes.
 //!
 //! # Extents and Names
 //!
 //! Each extent is a [`Dimension`], which is either static or a [`DimensionVariable`] with bounds that execution binds
 //! to a concrete value. [`Grid::new`] requires every dynamic extent to have a finite upper bound, every extent to fit
-//! within [`MAX_DIMENSION_EXTENT`], and the product of the nonzero static extents to fit in a `usize`, so the number
-//! of programs is always bounded. Axes whose extents share a dimension variable must receive the same extent, but
-//! their coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
+//! within [`MAX_DIMENSION_EXTENT`], and the product of the nonzero static extents to fit in a `usize`, so the number of
+//! programs is always bounded. Axes whose extents share a dimension variable must receive the same extent, but their
+//! coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
 //! contains none.
 //!
 //! [`Grid::axis_index_by_name`] resolves an axis name to its position. Names must be non-empty and unique within a
@@ -19,13 +19,13 @@
 //!
 //! # Execution Order
 //!
-//! Programs at different coordinates of a [`GridExecution::Parallel`] axis may run concurrently, and the
-//! coordinates of a [`GridExecution::Sequential`] axis run in increasing order within each fixed tuple of the
-//! other coordinates. Two grid points are therefore ordered only when they agree on every parallel coordinate and all
-//! of their differing sequential coordinates move in the same direction. Points that move in opposite directions along
-//! two sequential axes are incomparable, because serial host replay alone does not establish a semantic order
-//! between them. The [initialization analysis](crate::initialization) uses this partial order to reject overlapping
-//! mutable windows of unordered programs unless all accesses to the parameter are atomic accumulations.
+//! Programs at different coordinates of a [`GridExecution::Parallel`] axis may run concurrently, and the coordinates of
+//! a [`GridExecution::Sequential`] axis run in increasing order within each fixed tuple of the other coordinates. Two
+//! grid points are therefore ordered only when they agree on every parallel coordinate and all of their differing
+//! sequential coordinates move in the same direction. Points that move in opposite directions along two sequential axes
+//! are incomparable, because serial host replay alone does not establish a semantic order between them. The
+//! [initialization analysis](crate::initialization) uses this partial order to reject overlapping mutable windows of
+//! unordered programs unless all accesses to the parameter are atomic accumulations.
 //!
 //! # Enumeration and Specialization
 //!
@@ -146,6 +146,7 @@ impl GridAxis {
         if name.is_empty() {
             return Err(AxisError::EmptyAxisName.into());
         }
+
         self.name = Some(name);
         Ok(self)
     }
@@ -205,11 +206,12 @@ impl Grid {
     /// # Errors
     ///
     /// Returns [`GridError::Dimension`] when a dynamic extent has no finite upper bound or when a static extent or the
-    /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two axes have
-    /// the same name, and [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents overflows
-    /// `usize`.
+    /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two axes have the
+    /// same name, and [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents
+    /// overflows `usize`.
     pub fn new(axes: Vec<GridAxis>) -> Result<Self, GridError> {
         let mut names = HashSet::new();
+
         for axis in &axes {
             let maximum = match axis.extent() {
                 Dimension::Static(extent) => *extent,
@@ -284,6 +286,7 @@ impl Grid {
                 count *= extent;
             }
         }
+
         Some(if empty { 0 } else { count })
     }
 
@@ -303,18 +306,18 @@ impl Grid {
         self.axes.iter().position(|axis| axis.name() == Some(name))
     }
 
-    /// Binds concrete extents and enumerates grid points without changing the grid's specialization identity. Axes
-    /// that share a dimension variable must receive identical extents. Static extents must match, and dynamic extents
-    /// must satisfy their declared bounds. The product of the nonzero extents and the total program count are checked
-    /// before iteration begins.
+    /// Binds concrete extents and enumerates grid points without changing the grid's specialization identity. Axes that
+    /// share a dimension variable must receive identical extents. Static extents must match, and dynamic extents must
+    /// satisfy their declared bounds. The product of the nonzero extents and the total program count are checked before
+    /// iteration begins.
     ///
     /// # Errors
     ///
     /// Returns [`GridError::RankMismatch`] when `extents.len()` differs from [`Self::rank`],
-    /// [`GridError::ExtentMismatch`] when a bound value differs from a static axis extent,
-    /// [`GridError::Dimension`] when a dynamic binding lies outside its declared bounds or disagrees across axes
-    /// that share a [`DimensionVariable`], and [`GridError::ProgramCountOverflow`] when the product of the nonzero
-    /// extents overflows `usize`.
+    /// [`GridError::ExtentMismatch`] when a bound value differs from a static axis extent, [`GridError::Dimension`]
+    /// when a dynamic binding lies outside its declared bounds or disagrees across axes that share a
+    /// [`DimensionVariable`], and [`GridError::ProgramCountOverflow`] when the product of the nonzero extents
+    /// overflows `usize`.
     pub fn points(&self, extents: &[usize]) -> Result<GridPoints, GridError> {
         if extents.len() != self.rank() {
             return Err(GridError::RankMismatch { expected: self.rank(), actual: extents.len() });
@@ -417,6 +420,7 @@ impl Grid {
         assert_eq!(second.len(), self.rank(), "grid coordinate rank must match grid rank");
         let mut increasing = false;
         let mut decreasing = false;
+
         for ((axis, first), second) in self.axes.iter().zip(first).zip(second) {
             if first != second && axis.execution() == GridExecution::Parallel {
                 return false;
@@ -427,8 +431,8 @@ impl Grid {
         !increasing || !decreasing
     }
 
-    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridAxis`]
-    /// records without the axis names, which are diagnostic.
+    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridAxis`] records
+    /// without the axis names, which are diagnostic.
     pub(crate) fn encode_key(
         &self,
         encoder: &mut SemanticKeyEncoder,
@@ -442,8 +446,8 @@ impl Grid {
             .collect()
     }
 
-    /// Encodes this [`Grid`] into [`SerializedGridAxis`] wire records using `encoder`, validating the byte
-    /// lengths of axis names.
+    /// Encodes this [`Grid`] into [`SerializedGridAxis`] wire records using `encoder`, validating the byte lengths of
+    /// axis names.
     pub(crate) fn encode(
         &self,
         encoder: &mut SerializationEncoder,
@@ -475,6 +479,7 @@ impl Grid {
                 Ok(result)
             })
             .collect::<Result<Vec<_>, KernelSerializationError>>()?;
+
         Ok(Self::new(axes).map_err(KernelError::from)?)
     }
 }
@@ -482,6 +487,7 @@ impl Grid {
 impl Display for Grid {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("[")?;
+
         for (index, axis) in self.axes.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(", ")?;
@@ -541,6 +547,7 @@ impl Iterator for GridPoints {
         if self.remaining == 0 {
             return None;
         }
+
         let coordinate = self.coordinate.clone();
         self.remaining -= 1;
         if self.remaining != 0 {
@@ -552,6 +559,7 @@ impl Iterator for GridPoints {
                 self.coordinate[axis] = 0;
             }
         }
+
         Some(coordinate)
     }
 
@@ -675,6 +683,7 @@ mod tests {
     #[test]
     fn test_grid_axis_parallel() {
         assert_eq!(GridAxis::parallel(3), GridAxis::new(Dimension::Static(3), GridExecution::Parallel));
+
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(5)).unwrap());
         assert_eq!(
             GridAxis::parallel(variable.clone()),
@@ -685,6 +694,7 @@ mod tests {
     #[test]
     fn test_grid_axis_sequential() {
         assert_eq!(GridAxis::sequential(3), GridAxis::new(Dimension::Static(3), GridExecution::Sequential));
+
         let variable = DimensionVariable::new("steps", DimensionBounds::non_negative(Some(5)).unwrap());
         assert_eq!(
             GridAxis::sequential(variable.clone()),
@@ -763,6 +773,7 @@ mod tests {
             "Grid { axes: [GridAxis { extent: Static(3), name: Some(\"row\"), execution: Parallel }] }",
         );
         assert_eq!(grid.clone(), grid);
+
         let entries = HashMap::from([(grid.clone(), 7)]);
         assert_eq!(entries.get(&Grid::new(vec![axis.clone()]).unwrap()), Some(&7));
         assert_eq!(entries.get(&Grid::empty()), None);
@@ -771,6 +782,7 @@ mod tests {
         // Multiple unnamed axes and extents right at `MAX_DIMENSION_EXTENT` are admitted.
         assert!(Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).is_ok());
         assert!(Grid::new(vec![GridAxis::parallel(MAX_DIMENSION_EXTENT)]).is_ok());
+
         let widest =
             DimensionVariable::new("widest", DimensionBounds::non_negative(Some(MAX_DIMENSION_EXTENT + 1)).unwrap());
         assert!(Grid::new(vec![GridAxis::parallel(widest)]).is_ok());
@@ -780,6 +792,7 @@ mod tests {
             Grid::new(vec![axis.clone(), axis]),
             Err(GridError::Axis(AxisError::DuplicateAxisName { name: "row".into() })),
         );
+
         let unbounded = DimensionVariable::new("count", DimensionBounds::unbounded());
         assert_eq!(
             Grid::new(vec![GridAxis::parallel(unbounded)]),
@@ -792,6 +805,7 @@ mod tests {
                 maximum: MAX_DIMENSION_EXTENT,
             })),
         );
+
         let too_wide =
             DimensionVariable::new("wide", DimensionBounds::non_negative(Some(MAX_DIMENSION_EXTENT + 2)).unwrap());
         assert_eq!(
@@ -839,6 +853,7 @@ mod tests {
     #[test]
     fn test_grid_static_extents() {
         assert_eq!(Grid::empty().static_extents(), Some(Vec::new()));
+
         let static_grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(0)]).unwrap();
         assert_eq!(static_grid.static_extents(), Some(vec![2, 0]));
 
@@ -887,6 +902,7 @@ mod tests {
             GridAxis::sequential(3).with_name("column").unwrap(),
         ])
         .unwrap();
+
         assert_eq!(grid.axis_index_by_name("row"), Some(0));
         assert_eq!(grid.axis_index_by_name("column"), Some(2));
         assert_eq!(grid.axis_index_by_name("missing"), None);
@@ -912,6 +928,7 @@ mod tests {
         let bounds = DimensionBounds::new(1, Some(4)).unwrap();
         let shared = DimensionVariable::new("count", bounds);
         let grid = Grid::new(vec![GridAxis::parallel(shared.clone()), GridAxis::parallel(shared)]).unwrap();
+
         assert_eq!(grid.points(&[2, 2]).unwrap().count(), 4);
         assert_eq!(
             grid.points(&[2, 3]),
@@ -961,6 +978,7 @@ mod tests {
             GridAxis::parallel(count),
         ])
         .unwrap();
+
         assert_eq!(grid_with_zero_axis.points(&[0, MAX_DIMENSION_EXTENT, 3]), Err(GridError::ProgramCountOverflow));
 
         let zero_grid = Grid::new(vec![GridAxis::parallel(0), GridAxis::parallel(MAX_DIMENSION_EXTENT)]).unwrap();
@@ -976,6 +994,7 @@ mod tests {
             GridAxis::parallel(3),
         ])
         .unwrap();
+
         let specialized = grid.specialize(&[2, 2, 3]).unwrap();
         assert_eq!(specialized.static_extents(), Some(vec![2, 2, 3]));
         assert_eq!(specialized.axes()[0].extent(), &Dimension::Static(2));
@@ -1022,6 +1041,7 @@ mod tests {
             GridAxis::parallel(variable),
         ])
         .unwrap();
+
         assert_eq!(overflow_grid.specialize(&[0, MAX_DIMENSION_EXTENT, 3]), Err(GridError::ProgramCountOverflow));
     }
 
@@ -1036,6 +1056,7 @@ mod tests {
             GridAxis::parallel(5),
         ])
         .unwrap();
+
         let mut renaming = TypeIdentityRenaming::new();
         renaming.insert(source.clone(), target.clone()).unwrap();
         let renamed = grid.rename_type_identities(&renaming).unwrap();
@@ -1050,6 +1071,7 @@ mod tests {
         unbounded
             .insert(source.clone(), DimensionVariable::new("unbounded", DimensionBounds::unbounded()))
             .unwrap();
+
         assert_eq!(
             grid.rename_type_identities(&unbounded),
             Err(TypeError::invalid(
@@ -1061,6 +1083,7 @@ mod tests {
         wider
             .insert(source, DimensionVariable::new("wider", DimensionBounds::non_negative(Some(5)).unwrap()))
             .unwrap();
+
         assert_eq!(
             grid.rename_type_identities(&wider),
             Err(TypeError::invalid(
@@ -1144,6 +1167,7 @@ mod tests {
         ])
         .unwrap();
         let mut renamed_encoder = SemanticKeyEncoder::new();
+
         assert_eq!(renamed_grid.encode_key(&mut renamed_encoder).unwrap(), key);
         assert_eq!(renamed_encoder.into_variables(), encoder.into_variables());
 
@@ -1204,10 +1228,12 @@ mod tests {
             GridAxis::parallel(rows.clone()),
         ])
         .unwrap();
+
         let mut encoder = SerializationEncoder::new();
         let wire = grid.encode(&mut encoder).unwrap();
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
         let decoded = Grid::decode(wire.clone(), &decoder).unwrap();
+
         assert_eq!(decoded.axes()[0].name(), Some("row"));
         assert_eq!(decoded.axes()[0].execution(), GridExecution::Parallel);
         assert_eq!(decoded.axes()[0].extent().variable().unwrap().name(), "rows");
@@ -1236,6 +1262,7 @@ mod tests {
             name: Some(String::new()),
             execution: GridExecution::Parallel,
         }];
+
         assert_eq!(
             Grid::decode(empty_name, &SerializationDecoder::new(Vec::new())),
             Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::Axis(AxisError::EmptyAxisName)))),
@@ -1253,6 +1280,7 @@ mod tests {
                 execution: GridExecution::Sequential,
             },
         ];
+
         assert_eq!(
             Grid::decode(duplicate_names, &SerializationDecoder::new(Vec::new())),
             Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::Axis(AxisError::DuplicateAxisName {
@@ -1272,6 +1300,7 @@ mod tests {
                 execution: GridExecution::Parallel,
             },
         ];
+
         assert_eq!(
             Grid::decode(overflow, &SerializationDecoder::new(Vec::new())),
             Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::ProgramCountOverflow))),
@@ -1322,6 +1351,7 @@ mod tests {
         let mut points = grid.points(&[2, 1, 2]).unwrap();
         assert_eq!(format!("{points:?}"), "GridPoints { extents: [2, 1, 2], coordinate: [0, 0, 0], remaining: 4 }");
         assert_eq!(points.clone(), grid.points(&[2, 1, 2]).unwrap());
+
         let entries = HashMap::from([(points.clone(), 11)]);
         assert_eq!(entries.get(&grid.points(&[2, 1, 2]).unwrap()), Some(&11));
         assert_eq!(points.clone().count(), 4);
@@ -1358,8 +1388,10 @@ mod tests {
             name: Some("row".to_owned()),
             execution: GridExecution::Parallel,
         };
+
         assert_eq!(named.clone(), named);
         assert!(!format!("{named:?}").is_empty());
+
         let json = serde_json::to_string(&named).unwrap();
         assert_eq!(json, r#"{"extent":{"Dynamic":0},"name":"row","execution":"Parallel"}"#);
         assert_eq!(serde_json::from_str::<SerializedGridAxis>(&json).unwrap(), named);
@@ -1370,6 +1402,7 @@ mod tests {
             execution: GridExecution::Sequential,
         };
         let unnamed_json = serde_json::to_string(&unnamed).unwrap();
+
         assert_eq!(unnamed_json, r#"{"extent":{"Static":4},"name":null,"execution":"Sequential"}"#);
         assert_eq!(serde_json::from_str::<SerializedGridAxis>(&unnamed_json).unwrap(), unnamed);
 
@@ -1378,6 +1411,7 @@ mod tests {
             r#"{{"extent":{{"Static":2}},"name":"{}","execution":"Parallel"}}"#,
             "a".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1),
         );
+
         assert!(
             serde_json::from_str::<SerializedGridAxis>(&oversized_json)
                 .unwrap_err()

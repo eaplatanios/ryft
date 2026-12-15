@@ -5,7 +5,7 @@
 //! [`KernelCallContext::call_kernel`](ryft_kernels::KernelCallContext::call_kernel) attaches a kernel call and its
 //! body to the surrounding program for batching, control flow, and rematerialization. For projected arrays, use
 //! [`KernelCallContext::call_projected_kernel`](ryft_kernels::KernelCallContext::call_projected_kernel). Both
-//! functions accept portable kernels and kernels with adapter operations that convert into [`KernelExtension`].
+//! functions accept portable kernels and kernels with compiler extensions that convert into [`KernelExtension`].
 //!
 //! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
 //! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
@@ -80,6 +80,10 @@
 //! submitting work, retains its buffers, and awaits every submitted invocation. Compare schedules under the measured
 //! device and workload conditions.
 //!
+//! For different implementations of one public signature, use [`KernelTuner::prepare_contract`]. It accepts an ordinary
+//! reference and [`KernelRegion`]s that may each contain several calls. Every proposed write must be an explicit array
+//! result. The [selection] module describes qualification and publication of the warmed program.
+//!
 //! # Ahead-of-Time Deployment
 //!
 //! [`Session::compile_kernel`](crate::Session::compile_kernel) compiles a standalone program ahead of time so that a
@@ -139,7 +143,7 @@ use ryft_core::{
     LogicalMesh, Memory, MeshAxisType, Operation, ProgramError, Sharding, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{
-    KERNEL_KEY_VERSION, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
+    KERNEL_KEY_VERSION, KernelCallOperation, KernelCompiler, KernelDefinition, KernelEffects, KernelError,
     KernelExtension as PortableKernelExtension, KernelInitializationError, KernelSchedule, NoKernelExtension,
     VerifiedKernel,
 };
@@ -149,11 +153,15 @@ use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
+pub mod selection;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use selection::{
+    KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelSelectionReport, PreparedKernel,
+};
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
     KernelStagingContext, KernelTarget,
@@ -268,6 +276,9 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 
 /// Validates a kernel compiler's typed output and converts it into an XLA custom call.
 ///
+/// The adapter receives the same [`VerifiedKernel`] as the compiler, so its `Extension` must implement
+/// [`KernelExtension`](ryft_kernels::KernelExtension) even when the compiler output is loaded from a cache.
+///
 /// Implementations are trusted integration code, so they must validate the output's version, buffer argument map,
 /// required buffers, target requirements, and serialized payload before returning. The XLA integration supplies the
 /// adapter for the compiler's output type, which can stay independent of XLA. Both ready and deferred outputs use
@@ -279,7 +290,7 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 /// inputs and outputs. The XLA integration discharges only the reference state that the definition proves local.
 /// An adapter implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`],
 /// preserving their token chain, because the assertions remain observable even when the outputs are unused.
-pub trait KernelCustomCallAdapter<Output, Extension: Operation<Type = Type> = NoKernelExtension> {
+pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = NoKernelExtension> {
     /// Returns deterministic bytes covering target names, buffer mappings, payload schemas, and plugin ABI facts.
     /// The key must remain stable while [`Self::custom_call`] translates a compiler output.
     ///
@@ -302,7 +313,7 @@ pub trait KernelCustomCallAdapter<Output, Extension: Operation<Type = Type> = No
 
 impl<Output, Extension, A> KernelCustomCallAdapter<Output, Extension> for Arc<A>
 where
-    Extension: Operation<Type = Type>,
+    Extension: PortableKernelExtension,
     A: KernelCustomCallAdapter<Output, Extension>,
 {
     #[inline]
@@ -325,10 +336,13 @@ where
 /// as an unverified kernel. Binding emits the selected custom call only after validating the exact logical inputs. Its
 /// attributes participate in existing compilation and persistence keys based on StableHLO.
 ///
+/// The retained [`KernelDefinition`] determines the [extension family](ryft_kernels::KernelExtension) of the call.
+/// Portable kernels use [`NoKernelExtension`].
+///
 /// [`Self::bind`] stages the custom call inside a program that XLA still needs to compile. To compile a standalone
 /// executable and retain it in a [`CompiledKernel`], use [`Session::compile_kernel`](crate::Session::compile_kernel).
 #[derive(Clone, Debug)]
-pub struct KernelCustomCall<Extension: Operation<Type = Type> = NoKernelExtension> {
+pub struct KernelCustomCall<Extension: PortableKernelExtension = NoKernelExtension> {
     /// Immutable body and boundary verified before compilation and custom call construction.
     definition: KernelDefinition<Extension>,
 
@@ -385,9 +399,7 @@ impl<Extension: PortableKernelExtension> KernelCustomCall<Extension> {
         let operation = kernel.build_custom_call(configuration, output, adapter, &adapter_configuration)?;
         Ok(Self { definition: kernel.definition().clone(), operation })
     }
-}
 
-impl<Extension: Operation<Type = Type>> KernelCustomCall<Extension> {
     /// Returns the immutable source retained when the custom call was built.
     #[inline]
     pub fn definition(&self) -> &KernelDefinition<Extension> {
@@ -665,7 +677,7 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
         adapter: &A,
         adapter_configuration: &[u8],
     ) -> Result<CustomCallOperation, KernelCallError> {
-        let required_effect = validate_kernel_effects(&self.effects())?;
+        let required_effect = validate_kernel_effects(self.effects())?;
         let mut custom_call = adapter.custom_call(self, output)?;
 
         // An assertion is observable even when every array output is unused. A trusted adapter must implement
@@ -783,12 +795,15 @@ fn placed_custom_call(
         let mut placed = CustomCallOperation::new(custom_call.target_name(), output_types)
             .with_input_layouts(custom_call.input_layouts().iter().cloned())
             .with_batching(custom_call.batching());
+
         for (name, value) in custom_call.attributes() {
             placed = placed.with_attribute(name.clone(), value.clone());
         }
+
         for alias in custom_call.input_output_aliases() {
             placed = placed.with_input_output_alias(alias.input_index(), alias.output_index())?;
         }
+
         match custom_call.effect_class() {
             Some(effect_class) => placed.with_effect_class(effect_class),
             None => placed,
@@ -814,28 +829,17 @@ fn placed_custom_call(
     Ok(placed)
 }
 
-/// Validates that the effects of a verified kernel consist only of its confined local reference state and optional
-/// ordered assertions, returning the single external effect class that a compiled custom call must preserve (if any).
-fn validate_kernel_effects(effects: &EffectsSummary) -> Result<Option<EffectClass>, KernelCallError> {
-    // The immutable verified definition owns every body reference input and forbids reference constants, captures,
-    // consumption, and escaping references. Removing only this local `OrderedState` is semantic reference discharge
-    // at the operation boundary. External effects need a separately supported token ABI. The effects of a verified
-    // kernel include the assertions of mappings that may fail, which the custom call must preserve like assertions
-    // of the body, and exclude the assertion that keeps a call alive until static qualification completes.
-    if effects.has_explicit_ordered_state() {
-        return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
-    }
-
-    let mut required_effect = None;
-    for effect in effects.classes() {
-        match effect {
-            EffectClass::OrderedState => (),
-            EffectClass::OrderedAssertion => required_effect = Some(effect),
-            _ => return Err(KernelCallError::UnsupportedEffect { effect }),
+/// Returns the effect that the XLA custom call must preserve. Verification confines reference accesses to the kernel,
+/// so only an ordered assertion needs a token. This includes checks in the mapping programs.
+fn validate_kernel_effects(effects: EffectsSummary) -> Result<Option<EffectClass>, KernelCallError> {
+    match KernelEffects::from(effects) {
+        KernelEffects::Local => Ok(None),
+        KernelEffects::OrderedAssertion => Ok(Some(EffectClass::OrderedAssertion)),
+        KernelEffects::DeferredWork => {
+            Err(KernelCallError::Invalid { message: "kernel has unresolved transformation obligations".into() })
         }
+        KernelEffects::Unsupported(effect) => Err(KernelCallError::UnsupportedEffect { effect }),
     }
-
-    Ok(required_effect)
 }
 
 /// Validates that one kernel input's `sharding` is already local to a single device given `bound_axes`, which maps
@@ -937,13 +941,14 @@ pub(crate) mod tests {
 
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, CustomCallBatching, CustomCallUnrolling, DataType,
-        DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, InstructionId, Layout,
-        MeshAxis, Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder, ProvenanceScope,
-        ReferenceRead, ReferenceWrite, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
+        DimensionBounds, DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, Effects, InstructionId,
+        Layout, MeshAxis, Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder,
+        ProvenanceScope, ReferenceRead, ReferenceWrite, ShardingError, StridedLayout, TiledLayout, Tracer,
+        TracingContext,
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, Grid, GridAxis,
-        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelInstructionLocation,
+        KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompilerConfiguration, KernelInstructionLocation,
         KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
         ParameterWindow,
     };
@@ -962,10 +967,9 @@ pub(crate) mod tests {
         pub(super) const REJECT_INSTRUCTION: u32 = u32::MAX - 1;
     }
 
-    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for FixtureCompiler {
+    impl KernelCompilerConfiguration for FixtureCompiler {
         type Target = FixtureTarget;
         type Options = u32;
-        type Output = ();
         type Error = io::Error;
 
         fn configuration_key(
@@ -979,6 +983,10 @@ pub(crate) mod tests {
             key.extend_from_slice(&options.to_le_bytes());
             Ok(key)
         }
+    }
+
+    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for FixtureCompiler {
+        type Output = ();
 
         fn admit(
             &self,
@@ -1070,10 +1078,9 @@ pub(crate) mod tests {
     /// A native CPU handler implements the kernel, so the compiler only supplies a configuration key.
     struct CpuCompiler;
 
-    impl KernelCompiler for CpuCompiler {
+    impl KernelCompilerConfiguration for CpuCompiler {
         type Target = CpuTarget;
         type Options = Vec<u8>;
-        type Output = ();
         type Error = Infallible;
 
         fn configuration_key(
@@ -1085,6 +1092,10 @@ pub(crate) mod tests {
             let _ = (target, schedule);
             Ok(options.clone())
         }
+    }
+
+    impl KernelCompiler for CpuCompiler {
+        type Output = ();
 
         fn admit(
             &self,
@@ -1252,10 +1263,9 @@ pub(crate) mod tests {
         upgrade: Option<u32>,
     }
 
-    impl KernelCompiler for DeferredCompiler {
+    impl KernelCompilerConfiguration for DeferredCompiler {
         type Target = bool;
         type Options = u32;
-        type Output = DeferredCopy;
         type Error = Infallible;
 
         fn configuration_key(
@@ -1267,6 +1277,10 @@ pub(crate) mod tests {
             let _ = (target, schedule);
             Ok([self.version.get().to_le_bytes(), options.to_le_bytes()].concat())
         }
+    }
+
+    impl KernelCompiler for DeferredCompiler {
+        type Output = DeferredCopy;
 
         fn admit(
             &self,
@@ -2205,6 +2219,23 @@ pub(crate) mod tests {
             Err(TypeError::invalid(
                 "selected kernel custom call does not have the output types of the kernel call that it replaces",
             )),
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_effects() {
+        let local = definition().verify().unwrap().effects();
+        assert_eq!(validate_kernel_effects(local), Ok(None));
+        let assertions = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)).summary();
+        assert_eq!(validate_kernel_effects(local.union(assertions)), Ok(Some(EffectClass::OrderedAssertion)));
+        let external = Effects::explicit(EffectClasses::single(EffectClass::OrderedState)).summary();
+        assert_eq!(
+            validate_kernel_effects(assertions.union(external)),
+            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState }),
+        );
+        assert_eq!(
+            validate_kernel_effects(EffectsSummary::DEFERRED_WORK),
+            Err(KernelCallError::Invalid { message: "kernel has unresolved transformation obligations".into() }),
         );
     }
 

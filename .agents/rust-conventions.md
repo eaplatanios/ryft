@@ -44,6 +44,10 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   serialization tags when reordering arms.
 - For small, one-off data-shaping logic used in only one or two nearby methods, prefer inlining the conversion at the
   call site instead of extracting a helper that adds indirection without meaningful reuse.
+- Inline trivial closures at their use sites, including in tests and benchmarks. Avoid naming a local closure just
+  to wrap a call, construct a value, convert data, or check a simple predicate, even when used several times. Prefer
+  direct expressions or pass a function or inline closure to the consuming API. Keep a named closure when it captures
+  substantial shared logic that inlining would obscure.
 - Define bookkeeping types used only within one function at the beginning of that function.
 - When an existing `ryft` abstraction already encodes a concept (for example, mesh axis types), do not introduce a
   parallel ad-hoc representation of the same concept in a new module. Derive semantics from the canonical abstraction
@@ -96,6 +100,10 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 ## Formatting & Naming
 
 - Follow workspace formatting (i.e., `rustfmt.toml`): `max_width = 120`.
+- Use a blank line between distinct steps of a function, including in tests and examples. For instance, separate
+  setup, submission, and cleanup in a longer function, or independent scenarios in a test. Put the blank line before
+  the comment that introduces the next step. Keep short, closely related statements together. Check this spacing
+  when reviewing the diff, since `rustfmt` preserves most existing blank lines.
 - Name a context or callable handle's shared implementation `<Owner>State`, using the owner's full type name
   (e.g., `PartialEvaluationContextState`), and use `state` for a named field holding it. State may include immutable
   configuration as well as mutable resources and execution bookkeeping. Use `<Owner>Payload` for the shared backing
@@ -185,6 +193,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
 - Do not silently discard fallible operations (e.g., `let _ = ...` on `Result`-returning code is disallowed).
 - Use `?` for error propagation when the caller should decide what to do with the error.
 - Use explicit `match`/`if let` when mapping to domain-specific errors.
+- Construct errors inline at the failure site. Where practical, combine checks that share an error into one failure
+  path. Keep formatting and backtrace capture lazy (e.g., with an inline closure in `ok_or_else` or `map_err`).
 - Use `Result<_, Error>` with the crate-specific `Error` type as the return type for functions that can return errors.
 - Colocate domain-specific error types with the module that owns the corresponding API and define those error enums
   immediately after the imports in that file. Use crate-level umbrella error types only for aggregation/wrapping.

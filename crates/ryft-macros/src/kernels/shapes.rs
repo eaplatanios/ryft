@@ -5,7 +5,7 @@ use quote::{ToTokens, format_ident, quote};
 
 use crate::helpers::idents::same_name;
 
-use super::{KernelCodeGenerator, Scope, ShapeAnnotation, identifier, is_reserved, unparen};
+use super::{GridExtent, KernelCodeGenerator, Scope, ShapeAnnotation, identifier, is_reserved, unparen};
 
 impl KernelCodeGenerator {
     /// Generates the `MappingExpression` of one block index or element start of a parameter window, which consists of
@@ -24,7 +24,11 @@ impl KernelCodeGenerator {
                 if let Some(axis) =
                     name.as_ref().and_then(|name| self.axes().iter().position(|axis| same_name(&axis.name, name))) =>
             {
-                Ok(quote!(#kernels::MappingExpression::GridCoordinate(#axis)))
+                let binding = self.axis_binding(axis);
+                match self.axes()[axis].extent {
+                    GridExtent::Cyclic(_) => Ok(quote!(#binding.mapping())),
+                    _ => Ok(quote!(#kernels::MappingExpression::GridCoordinate(#binding))),
+                }
             }
             syn::Expr::Path(_)
                 if let Some(prefetch) = name

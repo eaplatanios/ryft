@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Enhanced the `#[kernel]` macro:
+  - Added `grid(task = cyclic(workers, rounds))` to distribute independent tasks over a bounded number of workers.
+    An optional third argument sets the number of consecutive tasks per worker per round.
+  - Added `name::Binder::contract` to check alternative implementations against a versioned reference using the
+    specialization's placed signature and `inout` aliases.
+  - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
+  - Added `Binder::group` to pack a fixed number of prepared requests into one reusable transfer buffer and recover
+    their typed inputs in request order.
+  - Added `Binder::unpack_group` to recover a fixed array of typed arguments in lane order, including any padding
+    supplied for inactive lanes.
+  - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
+    into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
+    choose the number of buffers and `window` to trace a compact loop with a staged tile index.
+  - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`.
+    Each element participates in the same alias checks as the other arguments.
+
+### Changed
+
+- The operation family of a kernel or inline helper must now implement `ryft_kernels::KernelExtension`. This applies
+  both to the family inferred by `#[kernel(inline)]` and to a family selected with `extension = E`.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

@@ -1,12 +1,16 @@
-<h1 align="center">
+<p align="center">
   <img
     src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-mlir-wordmark.svg"
     alt="ryft-mlir" width="364">
-</h1>
+</p>
+
+---
 
 <p align="center">
   Rust APIs for Building and Transforming MLIR Programs
 </p>
+
+---
 
 `ryft-mlir` lets you build, analyze, and transform programs in Rust using [MLIR](https://mlir.llvm.org/docs/LangRef/),
 a compiler intermediate representation. You can combine typed operations from several _dialects_ in one program.
@@ -156,15 +160,15 @@ operations again after a pass that can replace or remove them.
 [modules]: https://docs.rs/crate/ryft-mlir/latest/source/src/modules.rs
 [operations]: https://docs.rs/crate/ryft-mlir/latest/source/src/operations/operation.rs
 [pass-manager]: https://docs.rs/crate/ryft-mlir/latest/source/src/passes/pass_manager.rs
-[pjrt-example]: https://crates.io/crates/ryft-pjrt#example
+[pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [regions]: https://docs.rs/crate/ryft-mlir/latest/source/src/regions.rs
-[ryft]: https://crates.io/crates/ryft
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/
 [stablehlo-arithmetic]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/arithmetic.rs
 [stablehlo-dot]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/operations/linear_algebra.rs
 [values]: https://docs.rs/crate/ryft-mlir/latest/source/src/values.rs
 [xla-lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
-[xla-sys-example]: https://crates.io/crates/ryft-xla-sys#example
+[xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example
 
 #### License
 

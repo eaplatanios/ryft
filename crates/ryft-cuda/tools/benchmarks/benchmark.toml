@@ -1,0 +1,11 @@
+# The runner merges these entries into its private copy of the ryft-cuda manifest.
+[[example]]
+name = "launches"
+path = "tools/benchmarks/main.rs"
+required-features = ["cutile"]
+
+[features]
+benchmark-crossover = []
+
+[dev-dependencies]
+ryft = { workspace = true, features = ["cuda"] }

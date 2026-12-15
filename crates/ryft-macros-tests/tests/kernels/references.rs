@@ -4,7 +4,7 @@ use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
 use core_alias::{
-    Add, Array, ArrayType, DataType, InstructionId, ProgramError, ReferenceRoot, ReferenceWrite, TypeError,
+    Add, Array, ArrayType, DataType, InstructionId, ProgramError, ReferenceRoot, ReferenceWrite, Sub, TypeError,
 };
 use kernels_alias::{
     KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError, KernelRead,
@@ -43,6 +43,16 @@ fn add<V: Add>(left: &impl KernelRead<V>, right: &impl KernelRead<V>) -> Result<
     left.load()?.add(&right.load()?)
 }
 
+/// Subtracts the second selection from the first and adds the offset.
+fn combine<V: Add + Sub>(
+    values: [&impl KernelRead<V>; 2],
+    offsets: [&impl KernelRead<V>; 1],
+    output: &mut impl KernelWrite<V>,
+) -> Result<(), ProgramError> {
+    let difference = values[0].load()?.sub(&values[1].load()?)?;
+    output.store(&difference.add(&offsets[0].load()?)?)
+}
+
 /// Returns both snapshots in the order they were taken.
 fn update<V>(destination: &mut impl KernelWrite<V>, replacement: &V) -> Result<(V, V), ProgramError> {
     let previous = destination.swap(replacement)?;
@@ -77,6 +87,38 @@ fn test_kernel_reference_helper_tiles() {
         let row = Array::scalar(index).unwrap();
         assert_eq!(extracted(&row, &values, &cache), update_cache(&row, &values, &cache));
     }
+}
+
+#[test]
+fn test_kernel_reference_helper_arrays() {
+    /// The swaps select successive elements before the second array reads the updated position.
+    #[kernel(crate = "kernels_alias")]
+    fn selected(
+        #[input(data_type = I32, rank = 1)] data: &Array,
+        #[inout(data_type = I32, rank = 0)] position: &mut Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        combine(
+            [&data.dynamic_index(0, position.swap(1)), &data.dynamic_index(0, position.swap(2))],
+            [&data.dynamic_index(0, position.load())],
+            &mut output,
+        );
+    }
+
+    /// Only the second element of the first array overlaps the destination.
+    #[kernel(crate = "kernels_alias")]
+    fn overlap(#[inout(data_type = I32, rank = 1)] data: &mut Array) {
+        let first = data.index(0, 0);
+        combine([&first, &data.index(0, 1)], [&first], &mut data.index(0, 1));
+    }
+
+    let data = Array::vector(vec![3i32, 5, 11]).unwrap();
+    let position = Array::scalar(0i32).unwrap();
+    assert_eq!(selected(&data, &position), Ok((Array::scalar(2i32).unwrap(), Array::scalar(9i32).unwrap())));
+
+    let error = TypeError::invalid("kernel helper references must be statically disjoint when either is mutable");
+    let vector = ArrayType::new_static(DataType::I32, [3]);
+    assert_eq!(overlap::definition(&vector).map(|_| ()), Err(KernelError::Program(ProgramError::Type(error))));
 }
 
 #[test]

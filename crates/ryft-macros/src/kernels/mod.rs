@@ -6,6 +6,7 @@ use proc_macro2::{Literal, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
@@ -297,12 +298,15 @@ impl KernelCodeGenerator {
             }
 
             fn visit_meta_list_mut(&mut self, list: &mut syn::MetaList) {
-                // Attribute arguments are opaque tokens. A loop bound uses the same paths as a range endpoint.
-                if list.path.is_ident("bound")
-                    && let Ok(mut expression) = list.parse_args::<syn::Expr>()
+                // Attribute arguments are opaque tokens. Loop bounds and pipeline options can all mention paths.
+                if (list.path.is_ident("bound") || list.path.is_ident("pipeline"))
+                    && let Ok(mut arguments) =
+                        list.parse_args_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
                 {
-                    self.visit_expr_mut(&mut expression);
-                    list.tokens = expression.into_token_stream();
+                    for argument in &mut arguments {
+                        self.visit_expr_mut(argument);
+                    }
+                    list.tokens = arguments.into_token_stream();
                 }
             }
 
@@ -347,8 +351,10 @@ impl KernelCodeGenerator {
         }
 
         for axis in grid.iter_mut().flatten() {
-            if let GridExtent::Static(extent) = &mut axis.extent {
-                paths.visit_expr_mut(extent);
+            match &mut axis.extent {
+                GridExtent::Static(extent) => paths.visit_expr_mut(extent),
+                GridExtent::Cyclic(call) => paths.visit_expr_call_mut(call),
+                GridExtent::Symbolic(_) => {}
             }
         }
 
@@ -391,6 +397,16 @@ impl KernelCodeGenerator {
     /// Returns the grid axes in declaration order, or an empty slice if the kernel declares no grid.
     fn axes(&self) -> &[GridAxis] {
         self.grid.as_deref().unwrap_or_default()
+    }
+
+    /// A cyclic axis expands to two or three physical axes when the definition evaluates its chunk size.
+    fn has_cyclic_axis(&self) -> bool {
+        self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Cyclic(_)))
+    }
+
+    /// Returns a physical index or cyclic assignment. Ordinary grids have fixed indices at macro expansion time.
+    fn axis_binding(&self, index: usize) -> TokenStream {
+        if self.has_cyclic_axis() { format_ident!("__kernel_axis_{index}").to_token_stream() } else { quote!(#index) }
     }
 
     /// The portable callable accepts neither a target-specific operation family nor symbolic launch arguments.
@@ -519,8 +535,7 @@ impl KernelCodeGenerator {
 
             // The ordinary `prepare` path never packs its inputs. Share the placed signature with `specialize` without
             // imposing batch constraints on values that will be passed individually.
-            let batch_methods = batched.then(|| {
-                let methods = self.generate_batch_methods();
+            let signature_method = batched.then(|| {
                 quote! {
                     /// Traces and checks the placed signature without requiring an input batch.
                     #[allow(clippy::too_many_arguments)]
@@ -536,10 +551,9 @@ impl KernelCodeGenerator {
                         #signature
                         ::core::result::Result::Ok((__kernel_definition, __kernel_signature))
                     }
-
-                    #methods
                 }
             });
+            let batch_methods = batched.then(|| self.generate_batch_methods());
 
             let (specialize, prepare) = if batched {
                 let trace = quote!(self::Binder::signature #specialization);
@@ -573,7 +587,25 @@ impl KernelCodeGenerator {
                 }
 
                 impl Binder {
-                    #batch_methods
+                    #signature_method
+
+                    /// Describes a named, versioned reference computation with this specialization's placed
+                    /// signature and in-place updates. Qualify each implementation against the reference before
+                    /// selecting it. Change the version when the reference semantics change.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Rejects an invalid contract or numerical policy, including approximate in-place updates.
+                    pub fn contract(
+                        &self,
+                        __kernel_name: impl ::core::convert::Into<::std::string::String>,
+                        __kernel_version: ::core::primitive::u64,
+                        __kernel_environment: #kernels::KernelEnvironment,
+                        __kernel_numerics: #kernels::KernelNumerics,
+                    ) -> ::core::result::Result<#kernels::KernelContract, #kernels::KernelContractError> {
+                        self.signature
+                            .contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
+                    }
 
                     /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
                     /// inputs in call order and an independent result checker, as in [`prepare`].
@@ -593,6 +625,8 @@ impl KernelCodeGenerator {
                         let __kernel_finish = self.signature.#bind;
                         ::core::result::Result::Ok((#input, __kernel_finish))
                     }
+
+                    #batch_methods
                 }
 
                 /// Traces the kernel for the placed argument types in declaration order and returns the physical
@@ -681,9 +715,11 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Generates the typed host and staging methods of a binder with a declared input batch.
+    /// Generates the binder methods that work with a declared input batch. Keep the `KernelInputBatch` methods
+    /// in declaration order, followed by the `KernelPipeline` methods for submitting independent requests.
     fn generate_batch_methods(&self) -> TokenStream {
         let Self { batch, kernels, core, .. } = self;
+        let count = batch.len();
         let fields = (0..batch.len()).map(|index| format_ident!("__kernel_field_{index}")).collect::<Vec<_>>();
         let packet = quote!(::std::sync::Arc<[::core::primitive::u8]>);
         let (result, results) = Self::result_tuple(&fields);
@@ -692,6 +728,21 @@ impl KernelCodeGenerator {
             /// Returns the batch in the order specified by `batch(...)`.
             pub fn batch(&self) -> &#kernels::KernelInputBatch {
                 &self.batch
+            }
+
+            /// Groups a fixed number of requests in one packet. Prepare each request with [`Self::prepare_inputs`]
+            /// and pass them to the group's `try_pack` function in the same order as the staged calls. Use
+            /// `try_pack_partial` to fill any vacant lanes and [`Self::unpack_group`] to recover the inputs.
+            /// Pass the required field alignment in bytes. Use `1` for dense packing.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for zero requests, a non-power-of-two alignment or an oversized packet or signature.
+            pub fn group<const __KERNEL_LANES: ::core::primitive::usize>(
+                &self,
+                __kernel_alignment: ::core::primitive::usize,
+            ) -> ::core::result::Result<#kernels::KernelInputGroup<__KERNEL_LANES>, #core::ProgramError> {
+                self.batch.group(__kernel_alignment)
             }
 
             /// Packs the host arrays in batch order into one byte vector.
@@ -733,6 +784,61 @@ impl KernelCodeGenerator {
                 #(#batch: &#core::Array),*
             ) -> ::core::result::Result<::core::option::Option<#packet>, #core::ProgramError> {
                 self.batch.try_pack(__kernel_buffers, &[#(#batch),*])
+            }
+
+            /// Validates and borrows one arrived set of arrays in batch order. Pass the result to the pipeline's
+            /// `try_prepare` function to retry admission without checking each input again.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for an input type or storage size that differs from the specialization.
+            #[allow(clippy::too_many_arguments)]
+            pub fn prepare_inputs<'__kernel_owner>(
+                &'__kernel_owner self,
+                #(#batch: &'__kernel_owner #core::Array),*
+            ) -> ::core::result::Result<
+                #kernels::KernelPreparedInputs<'__kernel_owner, #count>,
+                #core::ProgramError,
+            > {
+                self.batch.prepare_inputs([#(#batch),*])
+            }
+
+            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
+            /// Pass the recovered values to [`Self::bind`] in the kernel's argument order.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the packed type differs or an array operation fails.
+            #[allow(clippy::type_complexity)]
+            pub fn unpack<__KernelValue>(&self, __kernel_packed: &__KernelValue)
+                -> ::core::result::Result<#result, #core::ProgramError>
+            where
+                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
+                    + #core::ConvertElementType,
+            {
+                let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
+                #unpack
+                ::core::result::Result::Ok(#results)
+            }
+
+            /// Recovers the inputs of each lane in batch order, including padding in vacant lanes.
+            /// Each element has the same form as the result of [`Self::unpack`].
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the request batch or packed type differs or an array operation fails.
+            #[allow(clippy::type_complexity)]
+            pub fn unpack_group<const __KERNEL_LANES: ::core::primitive::usize, __KernelValue>(
+                &self,
+                __kernel_group: &#kernels::KernelInputGroup<__KERNEL_LANES>,
+                __kernel_packed: &__KernelValue,
+            ) -> ::core::result::Result<[#result; __KERNEL_LANES], #core::ProgramError>
+            where
+                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
+                    + #core::ConvertElementType,
+            {
+                let __kernel_inputs = __kernel_group.unpack_fields::<#count, _>(&self.batch, __kernel_packed)?;
+                ::core::result::Result::Ok(__kernel_inputs.map(|[#(#fields),*]| #results))
             }
 
             /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
@@ -790,23 +896,6 @@ impl KernelCodeGenerator {
                 __kernel_pipeline.try_dispatch(
                     __kernel_dispatcher, &self.batch, __kernel_key, &[#(#batch),*], __kernel_submit,
                 )
-            }
-
-            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
-            ///
-            /// # Errors
-            ///
-            /// Returns an error if the packed type differs or an array operation fails.
-            #[allow(clippy::type_complexity)]
-            pub fn unpack<__KernelValue>(&self, __kernel_packed: &__KernelValue)
-                -> ::core::result::Result<#result, #core::ProgramError>
-            where
-                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
-                    + #core::ConvertElementType,
-            {
-                let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
-                #unpack
-                ::core::result::Result::Ok(#results)
             }
         }
     }
@@ -940,7 +1029,7 @@ impl KernelCodeGenerator {
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
-        let operation = self.generate_operation()?;
+        let (grid_bindings, operation) = self.generate_operation()?;
         let reference_parameters = self
             .parameters
             .iter()
@@ -950,7 +1039,13 @@ impl KernelCodeGenerator {
         let references = reference_parameters.iter().map(|(_, parameter)| &parameter.name).collect::<Vec<_>>();
         let reference_indices = 0..references.len();
         let axes = self.axes().iter().map(|axis| &axis.name).collect::<Vec<_>>();
-        let axis_indices = 0..axes.len();
+        let coordinates = self.axes().iter().enumerate().map(|(index, axis)| {
+            let binding = self.axis_binding(index);
+            match axis.extent {
+                GridExtent::Cyclic(_) => quote!(#binding.coordinate(&__kernel_coordinates)?),
+                _ => quote!(__kernel_coordinates[#binding].clone()),
+            }
+        });
         let prefetches = self.prefetches().map(|parameter| &parameter.name).collect::<Vec<_>>();
         let prefetch_indices = 0..prefetches.len();
 
@@ -987,6 +1082,7 @@ impl KernelCodeGenerator {
                     #(#checks)*
                     #requirement
                     #(#output_types)*
+                    #grid_bindings
                     let __kernel_operation = #operation;
                     #metadata
                     #kernels::__private::trace_kernel(
@@ -1002,7 +1098,7 @@ impl KernelCodeGenerator {
 
                             #(
                                 #[allow(unused_variables)]
-                                let #axes = __kernel_coordinates[#axis_indices].clone();
+                                let #axes = #coordinates;
                             )*
 
                             #(
@@ -1020,13 +1116,71 @@ impl KernelCodeGenerator {
         })
     }
 
-    /// Generates the kernel call operation. For a tiled output, `KernelCallOperation::from_tiled_output` constructs
-    /// a parallel grid over the output tiles with whole array inputs. A kernel without a grid, block windows, or
-    /// `prefetch` parameters runs a single program over whole arrays. Every other kernel constructs its call with
-    /// `KernelCallOperation::from_windows` over its grid, with one window per reference parameter and the types
-    /// of its `prefetch` parameters. The generated expression uses the `definition` function parameters and the
-    /// `__kernel_<output>_type` bindings.
-    fn generate_operation(&self) -> syn::Result<TokenStream> {
+    /// Generates the physical grid axes and any bindings needed by both block mappings and the body. A cyclic
+    /// assignment may add an offset axis depending on specialization, so bind every axis position as we build the grid.
+    /// Without cyclic assignments, emit the fixed axes directly.
+    fn generate_grid_axes(&self) -> syn::Result<(TokenStream, TokenStream)> {
+        let Self { core, kernels, .. } = self;
+        let expanded = self.has_cyclic_axis();
+        let axes = self
+            .axes()
+            .iter()
+            .enumerate()
+            .map(|(index, GridAxis { name, extent, sequential })| {
+                let binding = self.axis_binding(index);
+                let name = name.unraw().to_string();
+                let extent = match extent {
+                    GridExtent::Static(shape) => {
+                        let shape = self.generate_size(shape, None)?;
+                        quote!(#core::Dimension::Static(#shape))
+                    }
+                    GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
+                    GridExtent::Cyclic(call) => {
+                        let workers = self.generate_size(&call.args[0], None)?;
+                        let rounds = self.generate_size(&call.args[1], None)?;
+                        let chunk = match call.args.get(2) {
+                            Some(chunk) => self.generate_size(chunk, None)?,
+                            None => quote!(1),
+                        };
+                        return Ok(quote! {
+                            let #binding = #kernels::__private::CyclicAxis::append(
+                                &mut __kernel_axes, #name, #workers, #rounds, #chunk,
+                            )?;
+                        });
+                    }
+                };
+                let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
+                let axis = quote! {
+                    #kernels::GridAxis::new(
+                        #extent,
+                        #kernels::GridExecution::#execution,
+                    )
+                    .with_name(#name)?
+                };
+                if expanded {
+                    Ok(quote! {
+                        let #binding = __kernel_axes.len();
+                        __kernel_axes.push(#axis);
+                    })
+                } else {
+                    Ok(axis)
+                }
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        Ok(if expanded {
+            (quote! { let mut __kernel_axes = ::std::vec::Vec::new(); #(#axes)* }, quote!(__kernel_axes))
+        } else {
+            (TokenStream::new(), quote!(::std::vec![#(#axes),*]))
+        })
+    }
+
+    /// Generates the shared grid bindings and kernel call operation. For a tiled output,
+    /// `KernelCallOperation::from_tiled_output` constructs a parallel grid over the output tiles with whole array
+    /// inputs. A kernel without a grid, block windows, or `prefetch` parameters runs a single program over whole
+    /// arrays. Every other kernel constructs its call with `KernelCallOperation::from_windows` over its grid, with
+    /// one window per reference parameter and the types of its `prefetch` parameters. The generated expression
+    /// uses the `definition` function parameters and the `__kernel_<output>_type` bindings.
+    fn generate_operation(&self) -> syn::Result<(TokenStream, TokenStream)> {
         let kernels = &self.kernels;
 
         let r#type = |parameter: &Parameter| {
@@ -1044,19 +1198,23 @@ impl KernelCodeGenerator {
             let Window::Tiled(Tiling { tile, boundary }) = &output.window else { unreachable!() };
             let inputs = self.arguments().map(|parameter| &parameter.name);
             let output_type = r#type(output);
+
             // The output keeps its declared position among the references, which the body binds in declaration order.
             let output_index =
                 self.references().position(|parameter| same_name(&parameter.name, &output.name)).unwrap();
             let tile = self.generate_shape(tile, None)?;
             let boundary = boundary.generate(kernels);
-            return Ok(quote!(
-                #kernels::KernelCallOperation::from_tiled_output(
-                    &[#(#inputs.clone()),*],
-                    #output_type,
-                    #output_index,
-                    (#tile).to_vec(),
-                    #boundary,
-                )?
+            return Ok((
+                TokenStream::new(),
+                quote!(
+                    #kernels::KernelCallOperation::from_tiled_output(
+                        &[#(#inputs.clone()),*],
+                        #output_type,
+                        #output_index,
+                        (#tile).to_vec(),
+                        #boundary,
+                    )?
+                ),
             ));
         }
 
@@ -1069,36 +1227,16 @@ impl KernelCodeGenerator {
                 let access = parameter.access.generate(kernels);
                 quote!(#kernels::KernelParameter::whole_array(#r#type, #access)?)
             });
-            return Ok(quote!({
-                let __kernel_parameters = ::std::vec![#(#parameters),*];
-                #kernels::KernelCallOperation::new(#kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
-            }));
+            return Ok((
+                TokenStream::new(),
+                quote!({
+                    let __kernel_parameters = ::std::vec![#(#parameters),*];
+                    #kernels::KernelCallOperation::new(#kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
+                }),
+            ));
         }
 
-        let core = &self.core;
-        let axes = self
-            .axes()
-            .iter()
-            .map(|GridAxis { name, extent, sequential }| {
-                let extent = match extent {
-                    GridExtent::Static(shape) => {
-                        let shape = self.generate_size(shape, None)?;
-                        quote!(#core::Dimension::Static(#shape))
-                    }
-                    GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
-                };
-                let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
-                let name = name.unraw().to_string();
-                Ok(quote! {
-                    #kernels::GridAxis::new(
-                        #extent,
-                        #kernels::GridExecution::#execution,
-                    )
-                    .with_name(#name)?
-                })
-            })
-            .collect::<syn::Result<Vec<_>>>()?;
-
+        let (bindings, axes) = self.generate_grid_axes()?;
         let parameters = self
             .references()
             .map(|parameter| {
@@ -1139,13 +1277,16 @@ impl KernelCodeGenerator {
 
         let prefetches = self.prefetches().map(|parameter| &parameter.name);
 
-        Ok(quote! {
-            #kernels::KernelCallOperation::from_windows(
-                #kernels::Grid::new(::std::vec![#(#axes),*])?,
-                ::std::vec![#(#parameters),*],
-                ::std::vec![#(#prefetches.clone()),*],
-            )?
-        })
+        Ok((
+            bindings,
+            quote! {
+                #kernels::KernelCallOperation::from_windows(
+                    #kernels::Grid::new(#axes)?,
+                    ::std::vec![#(#parameters),*],
+                    ::std::vec![#(#prefetches.clone()),*],
+                )?
+            },
+        ))
     }
 
     /// Generates the lowering of the provided kernel body statements, which declare their bindings in `scope`.
@@ -1174,6 +1315,9 @@ impl KernelCodeGenerator {
                 return self.generate_assignment(&assignment.left, &assignment.right, scope);
             }
             syn::Expr::ForLoop(loop_expression) if !loop_expression.attrs.is_empty() => {
+                if loop_expression.attrs[0].path().is_ident("pipeline") {
+                    return self.generate_tile_pipeline(loop_expression, scope);
+                }
                 return self.generate_unrolled_loop(loop_expression, scope);
             }
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
@@ -2110,16 +2254,24 @@ impl KernelParser {
                     }
 
                     let extent = axis.value()?.parse::<syn::Expr>()?;
-                    let (sequential, extent) = match unparen(&extent) {
+                    let (execution, extent) = match unparen(&extent) {
                         syn::Expr::Call(call) if call.args.len() == 1 => match identifier(&call.func) {
-                            Some(execution) if execution == "sequential" => (true, call.args[0].clone()),
-                            Some(execution) if execution == "parallel" => (false, call.args[0].clone()),
-                            _ => (false, extent),
+                            Some(execution) if execution == "sequential" => (Some(true), call.args[0].clone()),
+                            Some(execution) if execution == "parallel" => (Some(false), call.args[0].clone()),
+                            _ => (None, extent),
                         },
-                        _ => (false, extent),
+                        _ => (None, extent),
                     };
-
-                    axes.push(GridAxis { name, extent: GridExtent::parse(extent)?, sequential });
+                    let extent = GridExtent::parse(extent)?;
+                    if let GridExtent::Cyclic(call) = &extent
+                        && execution.is_some()
+                    {
+                        return Err(syn::Error::new_spanned(
+                            call,
+                            "kernel `cyclic` already specifies parallel workers and sequential rounds",
+                        ));
+                    }
+                    axes.push(GridAxis { name, extent, sequential: execution.unwrap_or(false) });
 
                     Ok(())
                 })?;
@@ -2257,7 +2409,19 @@ impl KernelParser {
         impl<'ast> Visit<'ast> for BodyValidator {
             fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
                 if std::mem::take(&mut self.directive) {
-                    if attribute.path().is_ident("bound") {
+                    if attribute.path().is_ident("pipeline") {
+                        match PipelineArguments::parse(attribute) {
+                            Ok(arguments) => {
+                                self.visit_expr(&arguments.bound);
+                                for option in arguments.window.iter().chain(&arguments.stages) {
+                                    self.visit_expr(option);
+                                }
+                            }
+                            Err(error) => {
+                                self.error.get_or_insert(error);
+                            }
+                        }
+                    } else if attribute.path().is_ident("bound") {
                         match attribute.parse_args::<syn::Expr>() {
                             Ok(expression) => self.visit_expr(&expression),
                             Err(_) => {
@@ -2278,6 +2442,8 @@ impl KernelParser {
                         "use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`"
                     } else if attribute.path().is_ident("unroll") {
                         "use a single `#[unroll]` on a `for` loop"
+                    } else if attribute.path().is_ident("pipeline") {
+                        "use a single `#[pipeline(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("bound") {
                         "use a single `#[bound(...)]` on a `while` loop"
                     } else {
@@ -2843,6 +3009,9 @@ enum GridExtent {
     /// A checked shape expression evaluated while building the definition.
     Static(syn::Expr),
 
+    /// Checked worker and round counts, with an optional size for each contiguous chunk of tasks.
+    Cyclic(syn::ExprCall),
+
     /// A caller-supplied dimension variable whose identity can be shared across axes.
     Symbolic(syn::Ident),
 }
@@ -2850,6 +3019,17 @@ enum GridExtent {
 impl GridExtent {
     /// Parses the extent after removing the optional execution policy.
     fn parse(expression: syn::Expr) -> syn::Result<Self> {
+        if let syn::Expr::Call(call) = unparen(&expression)
+            && identifier(&call.func).is_some_and(|name| name == "cyclic")
+        {
+            if !matches!(call.args.len(), 2 | 3) {
+                return Err(syn::Error::new_spanned(
+                    call,
+                    "kernel `cyclic` requires worker and round counts and an optional chunk size",
+                ));
+            }
+            return Ok(Self::Cyclic(call.clone()));
+        }
         if let syn::Expr::Call(call) = unparen(&expression)
             && identifier(&call.func).is_some_and(|name| name == "symbolic")
         {
@@ -2865,6 +3045,47 @@ impl GridExtent {
             return Ok(Self::Symbolic(name));
         }
         Ok(Self::Static(expression))
+    }
+}
+
+/// Static metadata in a `#[pipeline(...)]` directive.
+struct PipelineArguments {
+    /// Maximum number of tiles in the source.
+    bound: syn::Expr,
+
+    /// Number of tiles per staged iteration. Omitting it unrolls the entire sequence.
+    window: Option<syn::Expr>,
+
+    /// Maximum number of scratch slots, defaulting to two.
+    stages: Option<syn::Expr>,
+}
+
+impl PipelineArguments {
+    /// Parse a single positional bound followed by named options in either order.
+    fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
+        let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
+        attribute.parse_args_with(|input: syn::parse::ParseStream| {
+            let bound = input.parse().map_err(|_| invalid())?;
+            let mut arguments = Self { bound, window: None, stages: None };
+            while !input.is_empty() {
+                input.parse::<syn::Token![,]>().map_err(|_| invalid())?;
+                if input.is_empty() {
+                    break;
+                }
+                let name = input.parse::<syn::Ident>().map_err(|_| invalid())?;
+                let option = match name.unraw().to_string().as_str() {
+                    "window" => &mut arguments.window,
+                    "stages" => &mut arguments.stages,
+                    _ => return Err(syn::Error::new_spanned(name, "expected `window` or `stages` in kernel pipeline")),
+                };
+                if option.is_some() {
+                    return Err(syn::Error::new_spanned(&name, format!("duplicate kernel pipeline option `{name}`")));
+                }
+                input.parse::<syn::Token![=]>()?;
+                *option = Some(input.parse()?);
+            }
+            Ok(arguments)
+        })
     }
 }
 
@@ -3229,6 +3450,8 @@ fn is_reserved(name: &syn::Ident) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pretty_assertions::assert_eq;
     use proc_macro2::{Delimiter, Group, TokenTree};
     use syn::parse_quote;
@@ -3408,186 +3631,98 @@ mod tests {
 
     #[test]
     fn test_kernel_code_generator_generate_kernel_impl() {
-        let extent = input_extent("input", 0);
-        let input = scoped(quote!(input.clone()));
-        let output = scoped(quote!(output.clone()));
-        let load = scoped(quote!(kernels::__private::core::ReferenceRead::read(&(#input))?));
-        let store = scoped(quote!(kernels::__private::core::ReferenceWrite::write(&(#output), &(#load))?));
-        let (module_documentation, definition_documentation) = definition_documentation("copy");
-        assert_eq!(
-            KernelCodeGenerator::generate_kernel_impl(
-                quote!(crate = "kernels"),
-                quote! {
-                    pub fn copy(
-                        #[input(data_type = F32, rank = 1)] input: &Array,
-                        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
-                    ) {
-                        output.store(input.load());
-                    }
-                },
-            )
-            .to_string(),
+        let expansion = syn::parse2::<syn::File>(KernelCodeGenerator::generate_kernel_impl(
+            quote!(crate = "kernels"),
             quote! {
-                #[allow(clippy::cloned_ref_to_slice_refs)]
-                pub fn copy<__KernelValue: kernels::KernelCall>(input: &__KernelValue)
+                pub fn copy(
+                    #[input(data_type = F32, rank = 1)] input: &Array,
+                    #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+                ) {
+                    output.store(input.load());
+                }
+            },
+        ))
+        .unwrap();
+        let [syn::Item::Fn(callable), syn::Item::Mod(module)] = expansion.items.as_slice() else {
+            panic!("expected a callable and its definition module");
+        };
+        assert_eq!(callable.sig.ident, "copy");
+        assert_eq!(module.ident, callable.sig.ident);
+        assert_eq!(module.vis, callable.vis);
+        assert_eq!(module.vis.to_compact_string(), "pub");
+
+        let (_, items) = module.content.as_ref().unwrap();
+        let [syn::Item::Use(_), syn::Item::Struct(binder), syn::Item::Impl(implementation), functions @ ..] =
+            items.as_slice()
+        else {
+            panic!("expected the imports, binder and companion functions");
+        };
+        assert_eq!(binder.ident, "Binder");
+        assert_eq!(binder.vis.to_compact_string(), "pub");
+        assert_eq!(implementation.self_ty.to_compact_string(), "Binder");
+        let methods = implementation
+            .items
+            .iter()
+            .map(|item| {
+                let syn::ImplItem::Fn(method) = item else { panic!("expected a binder method") };
+                assert_eq!(method.vis.to_compact_string(), "pub");
+                (method.sig.ident.to_string(), method)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(methods.keys().map(String::as_str).collect::<Vec<_>>(), ["bind", "contract"]);
+        let contract: Vec<syn::Stmt> = parse_quote! {
+            self.signature.contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
+        };
+        assert_eq!(methods["contract"].block.stmts, contract);
+
+        // The checker captures neither the binder nor the input. A single input and result are passed directly.
+        let signature: syn::Signature = parse_quote! {
+            fn bind<__KernelValue: kernels::KernelCall>(&self, input: &__KernelValue) -> ::core::result::Result<(
+                __KernelValue,
+                impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
                     -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                {
-                    let __kernel_input_type = kernels::__private::core::Typed::r#type(input)
-                        .into_owned()
-                        .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
-                        .map_err(kernels::__private::core::TypeError::from)?;
-                    let __kernel_definition = copy::definition(&__kernel_input_type)
-                        .map_err(kernels::__private::core::ProgramError::custom)?;
-                    let __kernel_outputs = <__KernelValue as kernels::KernelCall>::call_kernel(
-                        &__kernel_definition,
-                        &[input.clone()],
-                    )?;
-                    let [__kernel_output_0] = <[__KernelValue; 1] as ::core::convert::TryFrom<_>>::try_from(
-                        __kernel_outputs,
-                    ).map_err(|__kernel_outputs| kernels::__private::core::ProgramError::InvalidOutputCount {
-                        expected: 1,
-                        actual: __kernel_outputs.len(),
-                    })?;
-                    ::core::result::Result::Ok(__kernel_output_0)
-                }
+                    + use<__KernelValue>,
+            ), kernels::__private::core::ProgramError>
+        };
+        assert_eq!(methods["bind"].sig, signature);
+        let bind: Vec<syn::Stmt> = parse_quote! {
+            let __kernel_finish = self.signature.bind::<__KernelValue, 1, _>(
+                &[("input", input)],
+                |[__kernel_output_0]| __kernel_output_0,
+            )?;
+            ::core::result::Result::Ok((input.clone(), __kernel_finish))
+        };
+        assert_eq!(methods["bind"].block.stmts, bind);
 
-                #[doc = #module_documentation]
-                pub mod copy {
-                    #[allow(unused_imports)]
-                    use super::*;
+        let functions = functions
+            .iter()
+            .map(|item| {
+                let syn::Item::Fn(function) = item else { panic!("expected a companion function") };
+                assert_eq!(function.vis.to_compact_string(), "pub");
+                (function.sig.ident.to_string(), function)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(functions.keys().map(String::as_str).collect::<Vec<_>>(), ["definition", "prepare", "specialize"]);
 
-                    /// Checked argument and result types for repeated calls to one kernel specialization.
-                    #[derive(::core::clone::Clone, ::core::fmt::Debug)]
-                    pub struct Binder {
-                        signature: kernels::__private::KernelSignature,
-                    }
-
-                    impl Binder {
-                        /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
-                        /// inputs in call order and an independent result checker, as in [`prepare`].
-                        ///
-                        /// # Errors
-                        ///
-                        /// Rejects a change to any argument type, including its placement. The result function checks
-                        /// types and count before returning the kernel's single result or tuple.
-                        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-                        pub fn bind<__KernelValue: kernels::KernelCall>(
-                            &self,
-                            input: &__KernelValue
-                        ) -> ::core::result::Result<(
-                            __KernelValue,
-                            impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
-                                -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                                + use<__KernelValue>,
-                        ), kernels::__private::core::ProgramError> {
-                            let __kernel_finish = self.signature.bind::<__KernelValue, 1, _>(
-                                &[("input", input)],
-                                |[__kernel_output_0]| __kernel_output_0,
-                            )?;
-                            ::core::result::Result::Ok((input.clone(), __kernel_finish))
-                        }
-                    }
-
-                    /// Traces the kernel for the placed argument types in declaration order and returns the physical
-                    /// definition and a reusable [`Binder`]. Verify or compile the definition before dispatch.
-                    ///
-                    /// # Errors
-                    ///
-                    /// Returns an error if the definition or the argument placements are invalid.
-                    pub fn specialize(input: &kernels::__private::core::ArrayType)
-                        -> ::core::result::Result<
-                            (kernels::KernelDefinition, self::Binder), kernels::__private::core::ProgramError
-                        >
-                    {
-                        let __kernel_input_type = input.clone()
-                            .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
-                            .map_err(kernels::__private::core::TypeError::from)?;
-                        let __kernel_definition = self::definition(&__kernel_input_type)
-                            .map_err(kernels::__private::core::ProgramError::custom)?;
-                        let __kernel_signature =
-                            kernels::__private::KernelSignature::new(&__kernel_definition, &[input])?;
-                        ::core::result::Result::Ok((
-                            __kernel_definition, self::Binder { signature: __kernel_signature }
-                        ))
-                    }
-
-                    /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
-                    /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
-                    /// as `()`. Supply the outputs and `inout`s in declaration order.
-                    ///
-                    /// # Errors
-                    ///
-                    /// Checks the definition and placement. The result function checks types and count.
-                    #[allow(clippy::type_complexity)]
-                    pub fn prepare<__KernelValue: kernels::KernelCall>(
-                        input: &__KernelValue
-                    ) -> ::core::result::Result<(
-                        kernels::KernelDefinition,
-                        __KernelValue,
-                        impl ::core::ops::FnOnce(::std::vec::Vec<__KernelValue>)
-                            -> ::core::result::Result<__KernelValue, kernels::__private::core::ProgramError>
-                            + use<__KernelValue>,
-                    ), kernels::__private::core::ProgramError> {
-                        let (__kernel_definition, __kernel_binder) = self::specialize(
-                            &kernels::__private::core::Typed::r#type(input)
-                        )?;
-                        let (__kernel_inputs, __kernel_finish) = __kernel_binder.bind::<__KernelValue>(input)?;
-                        ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
-                    }
-
-                    #[doc = #definition_documentation]
-                    #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
-                    pub fn definition(input: &kernels::__private::core::ArrayType)
-                        -> ::core::result::Result<kernels::KernelDefinition, kernels::KernelError>
-                    {
-                        if input.data_type() != kernels::__private::core::DataType::F32
-                            || input.rank() != 1usize
-                        {
-                            return ::core::result::Result::Err(kernels::KernelError::Type(
-                                kernels::__private::core::TypeError::invalid(
-                                    "kernel input `input` requires data type `F32` and rank `1`"
-                                ),
-                            ));
-                        }
-
-                        let __kernel_output_type = kernels::__private::core::ArrayType::new_static(
-                            kernels::__private::core::DataType::F32,
-                            [#extent?]
-                        )
-                        .with_memory(input.memory());
-
-                        let __kernel_operation = {
-                            let __kernel_parameters = ::std::vec![
-                                kernels::KernelParameter::whole_array(
-                                    input.clone(),
-                                    kernels::KernelParameterAccess::ReadOnly
-                                )?,
-                                kernels::KernelParameter::whole_array(
-                                    __kernel_output_type,
-                                    kernels::KernelParameterAccess::WriteOnly
-                                )?
-                            ];
-                            kernels::KernelCallOperation::new(kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
-                        };
-
-                        kernels::__private::trace_kernel(
-                            __kernel_operation,
-                            |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
-                                use kernels::__private::core::Context as _;
-                                let __kernel_context = __kernel_references[0].context().clone();
-                                #[allow(unused_variables)]
-                                let input = __kernel_references[0usize].clone();
-                                #[allow(unused_variables)]
-                                let output = __kernel_references[1usize].clone();
-                                #store;
-                                ::core::result::Result::Ok(())
-                            },
-                        )
-                    }
-                }
-            }
-            .to_string(),
-        );
+        // Only the definition receives the unplaced type. Preparation reuses the resulting binder.
+        let specialize: Vec<syn::Stmt> = parse_quote! {
+            let __kernel_input_type = input.clone()
+                .with_sharding(::core::option::Option::<kernels::__private::core::Sharding>::None)
+                .map_err(kernels::__private::core::TypeError::from)?;
+            let __kernel_definition = self::definition(&__kernel_input_type)
+                .map_err(kernels::__private::core::ProgramError::custom)?;
+            let __kernel_signature = kernels::__private::KernelSignature::new(&__kernel_definition, &[input])?;
+            ::core::result::Result::Ok((__kernel_definition, self::Binder { signature: __kernel_signature }))
+        };
+        assert_eq!(functions["specialize"].block.stmts, specialize);
+        let prepare: Vec<syn::Stmt> = parse_quote! {
+            let (__kernel_definition, __kernel_binder) = self::specialize(
+                &kernels::__private::core::Typed::r#type(input)
+            )?;
+            let (__kernel_inputs, __kernel_finish) = __kernel_binder.bind::<__KernelValue>(input)?;
+            ::core::result::Result::Ok((__kernel_definition, __kernel_inputs, __kernel_finish))
+        };
+        assert_eq!(functions["prepare"].block.stmts, prepare);
 
         // Invalid kernels expand to diagnostics without emitting either generated item.
         assert_eq!(
@@ -3721,6 +3856,8 @@ mod tests {
         let mut body = parse_quote!({
             output.store(zeros::<self::Element>([super::SIZE]));
             output.store(zeros::<<self::Marker as super::Types>::Element>([]));
+            #[pipeline(self::COUNT, stages = super::STAGES, window = self::WIDTH)]
+            for (_, tile) in input {}
         });
         generator.rebase_definition_paths(&mut body);
         assert_eq!(generator.kernels.to_compact_string(), "super::super::kernels");
@@ -3737,6 +3874,8 @@ mod tests {
         let expected: syn::Block = parse_quote!({
             output.store(zeros::<super::Element>([super::super::SIZE]));
             output.store(zeros::<<super::Marker as super::super::Types>::Element>([]));
+            #[pipeline(super::COUNT, stages = super::super::STAGES, window = super::WIDTH)]
+            for (_, tile) in input {}
         });
         assert_eq!(body.to_compact_string(), expected.to_compact_string());
     }
@@ -3902,7 +4041,7 @@ mod tests {
         generator.requirement = Some(parse_quote!(left.shape()[0] == indices.shape()[0]));
         let rows = input_extent("left", 0);
         let count = input_extent("indices", 0);
-        let operation = generator.generate_operation().unwrap();
+        let (_, operation) = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("gather");
         let companion = generator.generate_callable(&function(), true);
         assert_eq!(
@@ -3978,7 +4117,7 @@ mod tests {
         // Every argument is checked and every output type is constructed, and the grid coordinates and prefetched
         // values are bound after the references.
         let generator = mapped_generator();
-        let operation = generator.generate_operation().unwrap();
+        let (_, operation) = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("update");
         let companion = generator.generate_callable(&mapped_function(), true);
         let rows = input_extent("left", 0);
@@ -4051,7 +4190,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_operation() {
         assert_eq!(
-            generator().generate_operation().unwrap().to_string(),
+            generator().generate_operation().unwrap().1.to_string(),
             quote! {
                 kernels::KernelCallOperation::from_tiled_output(
                     &[left.clone(), indices.clone()],
@@ -4068,7 +4207,7 @@ mod tests {
         let mut generator = generator();
         generator.parameters[2].window = Window::WholeArray;
         assert_eq!(
-            generator.generate_operation().unwrap().to_string(),
+            generator.generate_operation().unwrap().1.to_string(),
             quote!({
                 let __kernel_parameters = ::std::vec![
                     kernels::KernelParameter::whole_array(left.clone(), kernels::KernelParameterAccess::ReadOnly)?,
@@ -4087,7 +4226,7 @@ mod tests {
         let generator = mapped_generator();
         let blocks = generator.generate_size(&parse_quote!(left.shape()[0].div_ceil(8)), None).unwrap();
         assert_eq!(
-            generator.generate_operation().unwrap().to_string(),
+            generator.generate_operation().unwrap().1.to_string(),
             quote! {
                 kernels::KernelCallOperation::from_windows(
                     kernels::Grid::new(::std::vec![
@@ -4968,6 +5107,10 @@ mod tests {
         assert_eq!(error(quote!(grid(i = 1, r#i = 2))), "kernel grid axis names must be unique");
         assert_eq!(error(quote!(grid(axes::i = 1))), "kernel grid axes require a name");
         assert_eq!(error(quote!(grid(type = 1))), "kernel grid axes require a name");
+        assert_eq!(
+            error(quote!(grid(task = sequential(cyclic(2, 4))))),
+            "kernel `cyclic` already specifies parallel workers and sequential rounds",
+        );
         let grid = KernelParser::new(quote!(grid(r#type = 1))).grid;
         assert_eq!(grid.unwrap()[0].name, "r#type");
         assert_eq!(
@@ -4978,6 +5121,13 @@ mod tests {
 
     #[test]
     fn test_grid_extent_parse() {
+        for expression in [parse_quote!(cyclic()), parse_quote!(cyclic(2)), parse_quote!(cyclic(1, 2, 3, 4))] {
+            let error = GridExtent::parse(expression).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "kernel `cyclic` requires worker and round counts and an optional chunk size",
+            );
+        }
         for expression in [
             parse_quote!(symbolic()),
             parse_quote!(symbolic(x, y)),

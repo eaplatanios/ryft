@@ -29,8 +29,8 @@
 //!     described by [`ArrayType::encode`](ryft_core::ArrayType::encode).
 //!   - Runtime device placements, operations outside the transport subset (e.g., guards, calls, custom calls,
 //!     composites, and rematerialization), nested kernel calls, static dimensions exceeding
-//!     [`MAX_DIMENSION_EXTENT`](ryft_core::MAX_DIMENSION_EXTENT), and definitions exceeding the transport budgets
-//!     for records, strings, nesting depth, or literal storage fail with [`KernelSerializationError::Unsupported`].
+//!     [`MAX_DIMENSION_EXTENT`](ryft_core::MAX_DIMENSION_EXTENT), and definitions exceeding the transport budgets for
+//!     records, strings, nesting depth, or literal storage fail with [`KernelSerializationError::Unsupported`].
 //!
 //! # Semantic Keys and Schema Versions
 //!
@@ -41,8 +41,8 @@
 //! compared, and it is never decoded.
 //!
 //! Every [`KernelSource`] records [`KERNEL_SOURCE_VERSION`], which is independent of [`KERNEL_KEY_VERSION`].
-//! [`KernelDefinition::from_source`] rejects any other source version with [`KernelSerializationError::Schema`]
-//! before reconstructing the call or the body.
+//! [`KernelDefinition::from_source`] rejects any other source version with [`KernelSerializationError::Schema`] before
+//! reconstructing the call or the body.
 
 use std::fmt::{Debug, Formatter};
 
@@ -61,9 +61,9 @@ use crate::calls::{
 };
 use crate::operations::{KernelExtension, KernelOperation};
 
-/// Errors admitting or reconstructing a portable serialized kernel. The kernel envelope owns the schema version.
-/// A [`SerializationError`] from `ryft-core` retains its category, with type errors wrapped in [`ProgramError::Type`]
-/// and reported as [`Self::Program`].
+/// Errors admitting or reconstructing a portable serialized kernel. The kernel envelope owns the schema version. A
+/// [`SerializationError`] from `ryft-core` retains its category, with type errors wrapped in [`ProgramError::Type`] and
+/// reported as [`Self::Program`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelSerializationError {
     #[error("unsupported kernel source schema version {version}")]
@@ -101,8 +101,8 @@ pub const KERNEL_SOURCE_VERSION: u32 = 1;
 
 /// Version of the encoding of kernel semantic keys, which [`KernelDefinition::semantic_key`] writes in its header and
 /// in its JSON key envelope. The version stays at 1 until the first release of `ryft-kernels`, and unreleased encoding
-/// changes reuse it. After that release, every incompatible change to the encoded semantics increments it. This
-/// version is independent of [`KERNEL_SOURCE_VERSION`] and of adapter artifact and executable persistence versions.
+/// changes reuse it. After that release, every incompatible change to the encoded semantics increments it. This version
+/// is independent of [`KERNEL_SOURCE_VERSION`] and of compiler artifact and executable persistence versions.
 pub const KERNEL_KEY_VERSION: u32 = 1;
 
 /// Versioned wire representation of one [`KernelDefinition`]. [`KernelDefinition::to_source`] produces a source.
@@ -151,15 +151,16 @@ impl KernelDefinition {
     /// # Errors
     ///
     /// Returns [`KernelSerializationError::Schema`] when the source has a different schema version,
-    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds,
-    /// an instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
+    /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds, an
+    /// instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
     /// [`KernelSerializationError::Unsupported`] when it describes a payload outside the transport schema, and
-    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical
-    /// reconstruction or kernel boundary validation fails.
+    /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical reconstruction or
+    /// kernel boundary validation fails.
     pub fn from_source(source: KernelSource) -> Result<Self, KernelSerializationError> {
         if source.version != KERNEL_SOURCE_VERSION {
             return Err(KernelSerializationError::Schema { version: source.version });
         }
+
         let decoder = SerializationDecoder::from_variables(source.variables)?;
         let call = KernelCallOperation::decode(source.call, &decoder)?;
         let body = Program::decode(source.body, &decoder)?;
@@ -188,28 +189,28 @@ impl KernelDefinition {
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Returns a versioned structural key of this definition, which identifies its semantics for caching.
     ///
-    /// The key consists of the header `kernel key {KERNEL_KEY_VERSION}`, a newline, and a compact JSON record.
-    /// It reuses wire records where available and preserves region sharing and arena order. The call, mapping
-    /// programs, and body share a table that numbers dimensions in order of occurrence. Each guard numbers its
-    /// declared dimensions locally and uses the shared table for identities it retains from the program. Bounds
-    /// and repeated identities are significant within each scope.
+    /// The key consists of the header `kernel key {KERNEL_KEY_VERSION}`, a newline, and a compact JSON record. It
+    /// reuses wire records where available and preserves region sharing and arena order. The call, mapping programs,
+    /// and body share a table that numbers dimensions in order of occurrence. Each guard numbers its declared
+    /// dimensions locally and uses the shared table for identities it retains from the program. Bounds and repeated
+    /// identities are significant within each scope.
     ///
-    /// Dimension names, grid axis names, and instruction provenance are diagnostic and are omitted or replaced
-    /// by their defaults. Mesh axis names remain significant.
+    /// Dimension names, grid axis names, and instruction provenance are diagnostic and are omitted or replaced by their
+    /// defaults. Mesh axis names remain significant.
     ///
-    /// The key preserves dimension constants in mappings, the exact logical bytes of array literals in body atoms
-    /// and operation payloads, and the IEEE bits of floating-point metadata. Adapter options, schedules, and
-    /// invocation values are external to the definition.
+    /// The key preserves dimension constants in mappings, the exact logical bytes of array literals in body atoms and
+    /// operation payloads, and the IEEE bits of floating-point metadata. Compiler options, schedules, and invocation
+    /// values are external to the definition.
     ///
-    /// This one-way encoding ignores transport budgets. Nested kernel calls, calls without a device mesh, custom
-    /// calls, attached and named composites, and guards have structural key records even though they have no wire
-    /// records. Extensions supply their exact versioned payloads through [`KernelExtension::semantic_key`].
+    /// This one-way encoding ignores transport budgets. Nested kernel calls, calls without a device mesh, custom calls,
+    /// attached and named composites, and guards have structural key records even though they have no wire records.
+    /// Extensions supply their exact versioned payloads through [`KernelExtension::semantic_key`].
     ///
     /// # Errors
     ///
-    /// Returns a [`TypeError`] for an extension without an exact semantic identity or a payload whose identity
-    /// depends on process or runtime state. Examples include reference constants, guards with discharged reference
-    /// anchors, [`CallOperation`](ryft_core::CallOperation)s with a device or function mesh,
+    /// Returns a [`TypeError`] for an extension without an exact semantic identity or a payload whose identity depends
+    /// on process or runtime state. Examples include reference constants, guards with discharged reference anchors,
+    /// [`CallOperation`](ryft_core::CallOperation)s with a device or function mesh,
     /// [`PlaceOperation`](ryft_core::PlaceOperation), [`RematerializeOperation`](ryft_core::RematerializeOperation),
     /// unnamed [`CompositeOperation`](ryft_core::CompositeOperation)s with retained rules, and
     /// [`CompositeTransposeOperation`](ryft_core::CompositeTransposeOperation) carriers.
@@ -245,8 +246,8 @@ struct KernelKey<Extension: KernelExtension> {
     /// Schema version of the semantic key envelope, which is [`KERNEL_KEY_VERSION`].
     version: u32,
 
-    /// Bounds of the program's nominal [`DimensionVariable`](ryft_core::DimensionVariable)s in identity order.
-    /// Each guard carries a separate table for its declarations.
+    /// Bounds of the program's nominal [`DimensionVariable`](ryft_core::DimensionVariable)s in identity order. Each
+    /// guard carries a separate table for its declarations.
     variables: Vec<SerializedDimensionVariable>,
 
     /// Semantic key record of the kernel call metadata.
@@ -364,6 +365,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut builder = TestBuilder::new();
         let root = builder.add_input(call.body_input_types()[0].clone());
         let mut inputs = vec![root];
@@ -477,6 +479,7 @@ mod tests {
         .unwrap();
         KernelDefinition::trace_with_prefetch(call, |(references, _, prefetched)| {
             let context = references[0].context();
+
             let block = references[0].read()?;
             let broadcast = BroadcastOperation::new(ArrayType::new_static(DataType::I32, [2]), vec![]);
             let offset = context.bind(ArrayOperation::Broadcast(broadcast), vec![], &prefetched)?;
@@ -524,6 +527,7 @@ mod tests {
             },
         )
         .unwrap();
+
         let output = KernelParameter::whole_array(scalar, KernelParameterAccess::WriteOnly).unwrap();
         let call = KernelCallOperation::new(Grid::empty(), vec![output]).unwrap();
         let mut body = TestBuilder::new();
@@ -598,6 +602,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let input_types = call.body_input_types();
         let row_slice = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
         let source_start = DimensionValue::constant(3).unwrap();
@@ -623,6 +628,7 @@ mod tests {
                 ])
                 .unwrap();
         }
+
         let mut builder = TestBuilder::new();
         let inputs = input_types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let source_start = builder.add_constant(ArrayIrValue::Dimension(source_start));
@@ -716,6 +722,7 @@ mod tests {
             .with_side_effect();
         let mut builder = TestBuilder::new();
         builder.add_instruction(ArrayIrOperation::CustomCall(operation), vec![], vec![], None).unwrap();
+
         let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
         let definition = KernelDefinition::new(call, builder.build(vec![], vec![], vec![]).unwrap()).unwrap();
         assert_eq!(
@@ -725,6 +732,7 @@ mod tests {
                 let () = custom_call [target=test.foreign, value={rendering}, has_side_effect=true]
                 in ()"},
         );
+
         let document = key_document(&definition.semantic_key().unwrap());
         operation_key(&document, 0)["Portable"]["CustomCall"]["attributes"].clone()
     }
@@ -822,8 +830,8 @@ mod tests {
         definition.semantic_key().unwrap()
     }
 
-    /// Applies a unary scalar operation to a constant and writes its result to a single output. Each attached
-    /// region implements the scalar identity, including the primal region of a composite or rematerialization.
+    /// Applies a unary scalar operation to a constant and writes its result to a single output. Each attached region
+    /// implements the scalar identity, including the primal region of a composite or rematerialization.
     fn scalar_operation_definition(operation: ArrayIrOperation<Array>) -> KernelDefinition {
         let parameter =
             KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap();
@@ -831,6 +839,7 @@ mod tests {
         let mut body = TestBuilder::new();
         let output = body.add_input(call.parameters()[0].body_type());
         let mut regions = vec![];
+
         for _ in operation.region_slots() {
             let mut identity = TestBuilder::new();
             let input = identity.add_input(ArrayType::scalar(DataType::F32).into());
@@ -843,6 +852,7 @@ mod tests {
                 .unwrap();
             regions.push(body.import_program(identity));
         }
+
         let input = body.add_constant(ArrayIrValue::Array(Array::scalar(1f32).unwrap()));
         let result = body.add_instruction(KernelOperation::Portable(operation), regions, vec![input], None).unwrap()[0];
         body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, result], None).unwrap();
@@ -889,8 +899,8 @@ mod tests {
         KernelDefinition::trace(operation, |_| Ok(())).unwrap()
     }
 
-    /// Writes the same value at each coordinate. The multiplication in the mapping derives its output name from
-    /// `name`, so the fixture also exercises names cached by dimension arithmetic.
+    /// Writes the same value at each coordinate. The multiplication in the mapping derives its output name from `name`,
+    /// so the fixture also exercises names cached by dimension arithmetic.
     fn mapped_definition(name: &str) -> KernelDefinition {
         let coordinate_type = DimensionType::new(name, DimensionBounds::non_negative(Some(2)).unwrap());
         let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
@@ -907,6 +917,7 @@ mod tests {
             BoundaryPolicy::InBounds,
         )
         .unwrap();
+
         let r#type = ArrayType::new_static(DataType::F32, [2]);
         let parameter = KernelParameter::new(r#type, KernelParameterAccess::WriteOnly, mapping).unwrap();
         let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
@@ -937,6 +948,7 @@ mod tests {
             let right_tile = right_tiles.load([depth, column]);
             accumulator += left_tile.dot(right_tile);
         }
+
         output.store(accumulator);
     }
 
@@ -963,15 +975,18 @@ mod tests {
             KernelSerializationError::from(SerializationError::invalid("entry region is out of bounds")).to_string(),
             "invalid serialized kernel source: entry region is out of bounds",
         );
+
         let error = TypeError::invalid("bad layout");
         assert_eq!(
             KernelSerializationError::from(SerializationError::Type(error.clone())),
             KernelSerializationError::Program(ProgramError::Type(error)),
         );
+
         let error = ProgramError::MalformedProgram("missing entry region".to_owned());
         let program = KernelSerializationError::from(SerializationError::Program(error.clone()));
         assert_eq!(program, KernelSerializationError::Program(error));
         assert_eq!(program.to_string(), "encountered malformed program: missing entry region");
+
         let kernel = KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 1, array_rank: 2 });
         assert_eq!(
             KernelSerializationError::from(kernel).to_string(),
@@ -986,6 +1001,7 @@ mod tests {
         assert_eq!(source.clone(), source);
         assert_ne!(source, literal_definition(Array::scalar(0.0f32).unwrap()).to_source().unwrap());
         assert_eq!(format!("{source:?}"), format!("KernelSource {{ version: {KERNEL_SOURCE_VERSION}, .. }}"));
+
         let bytes = serde_json::to_vec(&source).unwrap();
         assert_eq!(serde_json::from_slice::<KernelSource>(&bytes).unwrap(), source);
     }
@@ -1008,8 +1024,8 @@ mod tests {
 
     #[test]
     fn test_kernel_source_deserialize_key_records() {
-        // The JSON payload alone still contains operation variants outside the source schema. Serde appends
-        // the list of all variants of the underlying operation family to each diagnostic.
+        // The JSON payload alone still contains operation variants outside the source schema. Serde appends the list of
+        // all variants of the underlying operation family to each diagnostic.
         let definition = literal_definition(Array::scalar(1f32).unwrap());
         let document = key_document(&definition.semantic_key().unwrap());
         let error = serde_json::from_value::<KernelSource>(document).unwrap_err().to_string();
@@ -1030,6 +1046,7 @@ mod tests {
         assert_eq!(decoded.operation().input_types(), definition.operation().input_types());
         assert_eq!(decoded.operation().output_types(), definition.operation().output_types());
         assert_eq!(decoded.body().to_string(), definition.body().to_string());
+
         let input = Array::scalar(42i32).unwrap();
         assert_eq!(decoded.interpret(vec![input.clone()], 1), Ok(vec![input]));
     }
@@ -1041,6 +1058,7 @@ mod tests {
         wire["version"] = json!(999);
         wire["body"]["entry"] = json!(999);
         let source = serde_json::from_value::<KernelSource>(wire).unwrap();
+
         assert_eq!(source.version(), 999);
         assert_eq!(
             KernelDefinition::from_source(source).unwrap_err(),
@@ -1056,9 +1074,11 @@ mod tests {
         let decoded = KernelDefinition::from_source(source.clone()).unwrap();
         let second = KernelDefinition::from_source(source).unwrap();
         let axes = decoded.operation().grid().axes();
+
         assert_eq!(axes[0].extent(), axes[1].extent());
         assert_ne!(axes[0].extent(), definition.operation().grid().axes()[0].extent());
         assert_ne!(axes[0].extent(), second.operation().grid().axes()[0].extent());
+
         let variable = axes[0].extent().variable().unwrap();
         assert_eq!(variable.name(), "tiles");
         assert_eq!(variable.bounds(), DimensionBounds::non_negative(Some(4)).unwrap());
@@ -1078,6 +1098,7 @@ mod tests {
         let definition = copy_definition();
         let mut wire = serde_json::to_value(&definition).unwrap();
         wire["call"]["parameters"][1]["access"] = json!("ReadOnly");
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Kernel(KernelError::Validation(KernelValidationError::DisallowedAccess {
@@ -1107,6 +1128,7 @@ mod tests {
         let definition = single_axis_definition(GridAxis::parallel(variable));
         let mut wire = serde_json::to_value(definition).unwrap();
         wire["call"]["coordinates"][0] = json!({ "Dynamic": 999 });
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Invalid { message: "dimension identity 999 is out of bounds".to_owned() },
@@ -1134,6 +1156,7 @@ mod tests {
         );
         let mut wire = serde_json::to_value(&definition).unwrap();
         wire["body"]["regions"][0]["instructions"][0]["inputs"] = json!([0]);
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Invalid {
@@ -1153,6 +1176,7 @@ mod tests {
         );
         let mut wire = serde_json::to_value(&definition).unwrap();
         wire["body"]["regions"][0]["instructions"][0]["reference_transforms"][0]["input_index"] = json!(1);
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Invalid {
@@ -1176,6 +1200,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let mut wire = serde_json::to_value(&definition).unwrap();
         wire["body"]["regions"][0]["instructions"][0]["outputs"] = json!([]);
         assert_eq!(
@@ -1230,6 +1255,7 @@ mod tests {
         let sharded = ArrayType::scalar(DataType::I32).with_sharding(sharding.clone()).unwrap();
         let mut wire = serde_json::to_value(copy_definition()).unwrap();
         wire["call"]["parameters"][0]["type"]["sharding"] = json!(sharding);
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Kernel(KernelError::Type(TypeError::invalid(format!(
@@ -1254,6 +1280,7 @@ mod tests {
         let definition = read_definition(vector);
         let mut wire = serde_json::to_value(definition).unwrap();
         wire["call"]["parameters"][0]["type"]["layout"] = json!({"Strided": {"strides": [isize::MAX]}});
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
@@ -1286,6 +1313,7 @@ mod tests {
         let mut wire = serde_json::to_value(definition).unwrap();
         let operation = &mut wire["body"]["regions"][0]["instructions"][0]["operation"];
         operation["Portable"]["Array"]["Zero"]["shape"][0] = json!({"Static": wide});
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Invalid { message: format!("dimension extent {wide} exceeds backend width") },
@@ -1300,6 +1328,7 @@ mod tests {
         let operation = &mut wire["body"]["regions"][0]["instructions"][0]["operation"];
         operation["Portable"]["Array"]["Constant"]["type"]["layout"] =
             json!({"Strided": {"strides": [MAXIMUM_SERIALIZED_LITERAL_BYTES]}});
+
         assert_eq!(
             decode_error(wire),
             KernelSerializationError::Invalid {
@@ -1314,6 +1343,7 @@ mod tests {
         let conservative = tile_definition(false);
         let decoded = roundtrip(&refined);
         let checked = roundtrip(&conservative);
+
         assert!(!decoded.effects().classes().contains(EffectClass::OrderedAssertion));
         assert!(checked.effects().classes().contains(EffectClass::OrderedAssertion));
         assert_eq!(decoded.body().to_string(), refined.body().to_string());
@@ -1333,6 +1363,7 @@ mod tests {
             let region = &mut wire["body"]["regions"][0];
             let start = region["instructions"][index]["inputs"][1].as_u64().unwrap() as usize;
             region["atoms"][start]["Constant"]["Dimension"]["extent"] = json!(4);
+
             assert_eq!(
                 decode_error(wire),
                 KernelSerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
@@ -1527,6 +1558,7 @@ mod tests {
         let mut builder = TestBuilder::new();
         let coordinate = builder.add_input(call.body_input_types().remove(0));
         let shape = Shape::new(vec![Dimension::Static(wide), call.coordinate_types()[0].dimension().clone()]);
+
         let operation = ArrayIrOperation::Zero(ZeroOperation::new(ArrayType::new(DataType::F32, shape)));
         let zero = builder.add_instruction(operation, vec![], vec![coordinate], None).unwrap()[0];
         builder
@@ -1558,6 +1590,7 @@ mod tests {
         let valid = single_axis_definition(GridAxis::parallel(2).with_name(name.clone()).unwrap());
         let oversized = single_axis_definition(GridAxis::parallel(2).with_name(format!("{name}x")).unwrap());
         roundtrip(&valid);
+
         assert_eq!(
             oversized.to_source(),
             Err(KernelSerializationError::Unsupported {
@@ -1599,9 +1632,11 @@ mod tests {
         let operation_keys = operations.map(|definition| definition.semantic_key().unwrap());
         assert_ne!(atom_keys[0], atom_keys[1]);
         assert_ne!(operation_keys[0], operation_keys[1]);
+
         for (index, bytes) in ["0100c07f", "0200c07f"].into_iter().enumerate() {
             let atom = key_document(&atom_keys[index]);
             assert_eq!(atom["body"]["regions"][0]["atoms"][1]["Constant"]["Array"]["bytes"], bytes);
+
             let operation = key_document(&operation_keys[index]);
             assert_eq!(operation_key(&operation, 0)["Portable"]["Array"]["Wire"]["Constant"]["bytes"], bytes);
         }
@@ -1613,17 +1648,20 @@ mod tests {
         let input = Array::vector(vec![1f32, 2.0]).unwrap();
         let indices = Array::matrix(1, 1, vec![5i32]).unwrap();
         let mut cache = HashMap::new();
+
         for (bits, bytes) in [(0x7fc0_0001, "0100c07f"), (0x7fc0_0002, "0200c07f")] {
             let definition = gather_definition(filled_gather(bits));
             let key = definition.semantic_key().unwrap();
             let document = key_document(&key);
             let gather = &operation_key(&document, 2)["Portable"]["Array"]["Wire"]["Gather"];
+
             assert_eq!(gather["mode"]["Fill"]["bytes"], bytes);
             let outputs = definition.interpret(vec![input.clone(), indices.clone()], 1).unwrap();
             let result = outputs[0].elements::<f32>().unwrap()[0].to_bits();
             assert_eq!(result, bits);
             assert_eq!(cache.insert(key, result), None);
         }
+
         let first = gather_definition(filled_gather(0x7fc0_0001)).semantic_key().unwrap();
         let second = gather_definition(filled_gather(0x7fc0_0002)).semantic_key().unwrap();
         assert_eq!(cache.get(&first), Some(&0x7fc0_0001));
@@ -1642,6 +1680,7 @@ mod tests {
             vector_gather().with_unique_indices(true),
         ];
         let keys = variants.map(|operation| gather_definition(operation).semantic_key().unwrap());
+
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
     }
 
@@ -1664,6 +1703,7 @@ mod tests {
             let definition = scatter_definition(operation.clone());
             let inputs = vec![input.clone(), indices.clone(), updates.clone()];
             assert_eq!(definition.interpret(inputs, 1), Ok(vec![Array::vector(expected).unwrap()]));
+
             let key = definition.semantic_key().unwrap();
             assert_eq!(scatter_definition(operation).semantic_key(), Ok(key.clone()));
             assert!(keys.insert(key));
@@ -1684,6 +1724,7 @@ mod tests {
             add.with_unique_indices(true),
         ];
         let keys = variants.map(|operation| scatter_definition(operation).semantic_key().unwrap());
+
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
     }
 
@@ -1716,6 +1757,7 @@ mod tests {
             Some(replicated_manual.clone()),
             Some(replicated_manual.with_varying_manual_axes(["x"]).unwrap()),
         ];
+
         let keys = variants.map(|placement| sharded_definition(placement).semantic_key().unwrap());
         assert_eq!(keys[1], key);
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
@@ -1739,6 +1781,7 @@ mod tests {
             let definition = printed_definition(input.clone(), ArrayOperation::Reduce(reduce));
             let key = definition.semantic_key().unwrap();
             let document = key_document(&key);
+
             assert_eq!(
                 operation_key(&document, 0)["Portable"]["Array"]["Wire"]["Reduce"],
                 json!({"axes": [0], "kind": "Sum", "output_sharding": request}),
@@ -1746,6 +1789,7 @@ mod tests {
             key
         });
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
+
         let reduce = ReduceOperation::new(vec![0], ReductionKind::Sum)
             .with_output_sharding(Sharding::replicated(mesh, 1))
             .unwrap();
@@ -1795,6 +1839,7 @@ mod tests {
             let document = key_document(&key);
             let mut expected = b"test.hidden_key_extension\0v1\0".to_vec();
             expected.extend_from_slice(&payload.to_le_bytes());
+
             assert_eq!(operation_key(&document, 0), &json!({"Extension": expected}));
             assert_eq!(definition.clone().semantic_key(), Ok(key.clone()));
             key
@@ -1823,6 +1868,7 @@ mod tests {
         let columns = DimensionVariable::new("columns", bounds);
         let shared = payload_extension_key(&first, &first);
         let independent = payload_extension_key(&first, &second);
+
         assert_ne!(shared, independent);
         assert_eq!(shared, payload_extension_key(&rows, &rows));
         assert_eq!(independent, payload_extension_key(&rows, &columns));
@@ -1849,6 +1895,7 @@ mod tests {
             operation.with_non_differentiated_count(1).unwrap(),
         ));
         let key = first.semantic_key().unwrap();
+
         assert_eq!(key, repeated.semantic_key().unwrap());
         assert_ne!(key, parameterized.semantic_key().unwrap());
     }
@@ -1860,6 +1907,7 @@ mod tests {
         let second = named_composite(true.into());
         let other = named_composite(false.into());
         assert_ne!(first.definition().id(), second.definition().id());
+
         let key = named_composite_key(&first);
         assert_eq!(key, named_composite_key(&second));
         assert_ne!(key, named_composite_key(&other));
@@ -1893,6 +1941,7 @@ mod tests {
         let first = named_member_composite();
         let second = named_member_composite();
         assert_ne!(first.definition().id(), second.definition().id());
+
         let [first, second] = [&first, &second].map(|rules| {
             let operation = ArrayOperation::Composite(CompositeOperation::new(rules.reference()));
             scalar_operation_definition(operation.into()).semantic_key().unwrap()
@@ -1907,6 +1956,7 @@ mod tests {
         );
         let member_rules =
             CustomRuleRegistration::new(CustomRuleDefinition::<Array, ArrayOperation<Array>>::new("member"));
+
         let operation = ArrayIrOperation::Composite(CompositeOperation::new(rules.reference()));
         let member = ArrayOperation::Composite(CompositeOperation::new(member_rules.reference()));
         let expected = Err(TypeError::invalid(format!(
@@ -1935,6 +1985,7 @@ mod tests {
         let member =
             CompositeTransposeOperation::new(member_rules.reference(), 0, vec![scalar.clone()], vec![scalar.clone()]);
         let lifted = scalar_operation_definition(ArrayOperation::CompositeTranspose(member).into());
+
         let expected = Err(TypeError::invalid(format!(
             "`{COMPOSITE_TRANSPOSE_OPERATION_NAME}` operations with retained rules have no semantic key encoding, \
              because the identity of their rules is local to the process",
@@ -1964,6 +2015,7 @@ mod tests {
         let array_operation = ArrayIrOperation::from(ArrayOperation::Rematerialize(RematerializeOperation::new(
             ResidualPolicyReference::new(NothingSavable),
         )));
+
         assert_eq!(scalar_operation_definition(array_operation).semantic_key(), expected);
         let array_ir_operation =
             ArrayIrOperation::Rematerialize(RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable)));
@@ -1978,6 +2030,7 @@ mod tests {
         let columns = single_axis_definition(axis.with_name("columns").unwrap());
         let restored = KernelDefinition::from_source(rows.to_source().unwrap()).unwrap();
         assert_eq!(restored.operation().grid().axes()[0].name(), Some("rows"));
+
         let key = rows.semantic_key().unwrap();
         assert_eq!(key, unnamed.semantic_key().unwrap());
         assert_eq!(key, columns.semantic_key().unwrap());
@@ -2000,6 +2053,7 @@ mod tests {
         let scoped = copy_definition_with_provenance(Some(provenance.clone()));
         let restored = KernelDefinition::from_source(scoped.to_source().unwrap()).unwrap();
         let instructions = restored.body().entry_region().instructions();
+
         assert_eq!(instructions[0].provenance(), &provenance);
         assert_eq!(instructions[1].provenance(), &provenance);
         assert_eq!(copy.body().entry_region().instructions()[0].provenance(), &Provenance::unknown());
@@ -2039,6 +2093,7 @@ mod tests {
         let specialized = dynamic.specialize_grid(&[2, 2]).unwrap();
         let prefetched = prefetch_definition();
         let bound = prefetched.specialize_prefetch(&[Array::scalar(2i32).unwrap()]).unwrap();
+
         assert_ne!(dynamic.semantic_key().unwrap(), specialized.semantic_key().unwrap());
         assert_ne!(prefetched.semantic_key().unwrap(), bound.semantic_key().unwrap());
         roundtrip(&specialized);
@@ -2078,6 +2133,7 @@ mod tests {
             "provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0}}
         "#}
         .replace('\n', "");
+
         assert_eq!(definition.semantic_key().unwrap(), format!("kernel key 1\n{document}"));
     }
 
@@ -2091,6 +2147,7 @@ mod tests {
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) },
             None,
         );
+
         assert_ne!(first.semantic_key().unwrap(), second.semantic_key().unwrap());
     }
 
@@ -2109,6 +2166,7 @@ mod tests {
                 ],
             )
             .unwrap();
+
             let mut builder = TestBuilder::new();
             let output = builder.add_input(call.body_input_types()[0].clone());
             let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![5i32, 7]).unwrap()));
@@ -2120,6 +2178,7 @@ mod tests {
             builder
                 .add_instruction(MaskedStoreOperation::new(), vec![], vec![output, value, mask], None)
                 .unwrap();
+
             let definition =
                 KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
             definition.semantic_key().unwrap()
@@ -2218,6 +2277,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let dynamic_row = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
@@ -2245,6 +2305,7 @@ mod tests {
                 vec![],
                 &[references[1].clone(), loaded.clone(), mask.clone(), destination_index.clone()],
             )?;
+
             let swapped = context
                 .bind(
                     MaskedSwapOperation::new().with_transforms(vec![dynamic_row.clone()]),
@@ -2260,8 +2321,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         let decoded = roundtrip(&definition);
         assert_eq!(decoded.body().to_string(), definition.body().to_string());
+
         let input = Array::matrix(2, 2, vec![10i32, 20, 30, 40]).unwrap();
         let target = Array::matrix(2, 2, vec![1i32, 2, 3, 4]).unwrap();
         assert_eq!(
@@ -2275,6 +2338,7 @@ mod tests {
         let definition = prefetch_definition();
         let decoded = roundtrip(&definition);
         assert_eq!(decoded.operation().prefetch_types(), &[ArrayType::scalar(DataType::I32)]);
+
         // Both mappings use the same identities for the coordinate and the prefetched index.
         let parameters = decoded.operation().parameters();
         let inputs = parameters[0].mapping().program().input_types();
@@ -2299,6 +2363,7 @@ mod tests {
         let bf16_array = Array::vector(vec![bf16::from_f32(-0.0), bf16::from_f32(1.5)]).unwrap();
         let f8_array = Array::vector(vec![f8e4m3fn::from_bits(0x80), f8e4m3fn::from_f64(1.5).unwrap()]).unwrap();
         let i4_array = Array::vector(vec![i4::new(-8).unwrap(), i4::new(-1).unwrap(), i4::new(7).unwrap()]).unwrap();
+
         for literal in [bf16_array, f8_array, i4_array] {
             let definition = literal_definition(literal.clone());
             let decoded = roundtrip(&definition);
@@ -2316,6 +2381,7 @@ mod tests {
         let definition = tiled_matmul::definition(&left.r#type(), &right.r#type()).unwrap();
         let decoded = roundtrip(&definition);
         let expected = Array::matrix(2, 3, vec![30f32, 36., 42., 66., 81., 96.]).unwrap();
+
         assert_eq!(
             decoded.interpret(vec![left, right], DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS),
             Ok(vec![expected]),
@@ -2341,6 +2407,7 @@ mod tests {
             ],
         )
         .unwrap();
+
         let mut branch = TestBuilder::new();
         let branch_reference = branch.add_input(shared_call.parameters()[0].body_type());
         let branch_index = branch.add_input(ArrayIrType::Array(ArrayType::scalar(DataType::I64)));
@@ -2358,6 +2425,7 @@ mod tests {
         let branch = branch
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
             .unwrap();
+
         let mut shared_body = TestBuilder::new();
         let root_reference = shared_body.add_input(shared_call.parameters()[0].body_type());
         let index = shared_body.add_constant(ArrayIrValue::Array(Array::scalar(1i64).unwrap()));
@@ -2371,12 +2439,14 @@ mod tests {
                 None,
             )
             .unwrap();
+
         let shared_definition =
             KernelDefinition::new(shared_call, shared_body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let decoded_shared = roundtrip(&shared_definition);
         let attached = decoded_shared.body().instructions()[0].regions();
         assert_eq!(attached.len(), 2);
         assert_eq!(attached[0], attached[1]);
+
         let decoded_branch = decoded_shared.body().region_ref(attached[0]).unwrap();
         assert_eq!(
             decoded_branch.instructions()[0].operation().reference_access_descriptor(0).unwrap().bindings(),
@@ -2390,6 +2460,7 @@ mod tests {
         let definition = dynamic_broadcast_definition(Some(layout.clone()));
         let decoded = roundtrip(&definition);
         let axis = &decoded.operation().grid().axes()[0];
+
         assert_eq!(axis.execution(), GridExecution::Sequential);
         let variable = axis.extent().variable().unwrap();
         assert_eq!(variable.name(), "programs");

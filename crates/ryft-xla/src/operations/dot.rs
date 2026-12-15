@@ -33,7 +33,15 @@ impl LowerableOperation for DotOperation {
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
 
+        // Algorithms also report default input precisions. Check the complete request before applying the
+        // module default, and distinguish F32 inputs from narrower inputs accumulated into F32.
         let precision = self.precision();
+        let precision = if precision.is_default() && input_types.iter().all(|input| input.data_type() == DataType::F32)
+        {
+            context.default_f32_dot_precision().into()
+        } else {
+            precision
+        };
 
         // XLA's CPU compiler silently ignores the algorithm of a dot, so a CPU target accepts only the presets whose
         // results it reproduces and rejects every other algorithm instead of computing something else. This is the
@@ -680,6 +688,21 @@ mod tests {
         right_type: ArrayType,
         target_platform: Option<&str>,
     ) -> Result<String, Error> {
+        lowered_dot_module_with_options(
+            operation,
+            left_type,
+            right_type,
+            LoweringOptions::new().with_target_platform(target_platform),
+        )
+    }
+
+    /// Lowers a single contraction with the supplied module defaults.
+    fn lowered_dot_module_with_options(
+        operation: DotOperation,
+        left_type: ArrayType,
+        right_type: ArrayType,
+        options: LoweringOptions,
+    ) -> Result<String, Error> {
         let output_types = operation.infer_output_types(&[left_type.clone(), right_type.clone()], &[])?;
         let mut builder = ProgramBuilder::new();
         let left = builder.add_input(left_type.clone());
@@ -695,12 +718,11 @@ mod tests {
         program
             .to_mlir(
                 "main",
-                &LoweringOptions::new()
+                &options
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
-                    .without_boundary_shardings()
-                    .with_target_platform(target_platform),
+                    .without_boundary_shardings(),
             )
             .map(|module| module.into_stable_hlo())
     }
@@ -963,6 +985,45 @@ mod tests {
             reference_left.dot_with_accumulation_type(&reference_right, &dimensions, DataType::BF16)?;
         assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[bf16::from_f32(5.0)]));
         assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_dot_operation_lower_with_default_f32_dot_precision() -> Result<(), Error> {
+        let options = LoweringOptions::new().with_default_f32_dot_precision(DotInputPrecision::Highest);
+        let matrix = ArrayType::new_static(DataType::F32, [2, 2]);
+        assert_eq!(
+            lowered_dot_module_with_options(DotOperation::matmul(), matrix.clone(), matrix.clone(), options.clone())?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
+                    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], \
+                    precision = [HIGHEST, HIGHEST] : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+                    return %0 : tensor<2x2xf32>
+                  }
+                }
+            "},
+        );
+
+        // Preserve a complete precision request even when one or both per-input flags are default.
+        for operation in [
+            DotOperation::matmul().with_precision((DotInputPrecision::Default, DotInputPrecision::High)),
+            DotOperation::matmul().with_precision(DotAlgorithmPreset::TF32_TF32_F32),
+            DotOperation::matmul().with_precision(DotAlgorithm::new(DataType::F32, DataType::F32, DataType::F32)),
+        ] {
+            assert_eq!(
+                lowered_dot_module_with_options(operation.clone(), matrix.clone(), matrix.clone(), options.clone())?,
+                lowered_dot_module(operation, matrix.clone(), matrix.clone(), None)?,
+            );
+        }
+
+        // An F32 accumulator alone does not request F32 input precision.
+        let small = ArrayType::new_static(DataType::BF16, [2, 2]);
+        let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
+        assert_eq!(
+            lowered_dot_module_with_options(operation.clone(), small.clone(), small.clone(), options)?,
+            lowered_dot_module(operation, small.clone(), small, None)?,
+        );
         Ok(())
     }
 

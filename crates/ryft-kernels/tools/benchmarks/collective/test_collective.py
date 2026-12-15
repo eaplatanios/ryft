@@ -1,0 +1,136 @@
+"""Exercise the host and CUDA trace decoders with only the Python standard library."""
+
+import json
+import sqlite3
+import tempfile
+import unittest
+
+from contextlib import closing
+from pathlib import Path
+
+import inspect_trace
+import summarize
+
+
+def trial(backend, reverse=False, profile=False):
+    """One balanced synthetic process with distinct inputs and an ordered device pair."""
+    names = summarize.CASES[backend]
+    if reverse:
+        names = names[::-1]
+
+    count = 6 if profile else 36
+    order = [names[i:] + names[:i] for i in range(len(names))] * (count // len(names))
+    details = (dict(versions={"nccl": 23207}, library_sha256="9" * 64, resident_bytes_per_rank=18 * 4096**2)
+               if backend == "native" else dict(jax="1", jaxlib="1", devices=["GPU", "GPU"]))
+    return dict(backend=backend, validated=True, profile=profile, reverse=reverse, devices=["left", "right"],
+                size=4096, samples=count, warmup=6, order=order, trace_id="example", details=details,
+                setup_ns=20, first_call_ns=10, numpy="1", xla_flags="", input_sha256=[str(i) * 64 for i in range(4)],
+                oracle_sha256=[["4" * 64, "5" * 64], ["6" * 64, "7" * 64]],
+                elapsed_ns={name: list(range(1, count + 1)) for name in names})
+
+
+def populate(db, record):
+    """Include a same-stream intersection and a genuine two-stream overlap on both GPUs."""
+    db.executescript("""
+        CREATE TABLE TARGET_INFO_CUDA_DEVICE(cudaId, uuid);
+        INSERT INTO TARGET_INFO_CUDA_DEVICE VALUES (0, 'left'), (1, 'right');
+        CREATE TABLE NVTX_EVENTS(textId, text, start, end);
+        CREATE TABLE StringIds(id, value);
+        INSERT INTO StringIds VALUES (1, 'ncclDevKernel_AllGather_RING'), (2, 'nvjet_sm100');
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+            deviceId, start, end, streamId, shortName, gridX, gridY, gridZ, blockX, blockY, blockZ, graphNodeId
+        );
+    """)
+
+    base = 0
+    for i, order in enumerate(record["order"]):
+        for name in order:
+            db.execute("INSERT INTO NVTX_EVENTS VALUES (NULL, ?, ?, ?)", (f"ag/example/{name}/{i}", base, base + 99))
+            tiled = name in ("serial", "overlap")
+            stream = 1 if record["backend"] == "xla" else 2
+            begin = {"xla": 38, "overlap": 20}.get(name, 45)
+            kernels = [(10, 40, 1, 1, 32), (begin, 70, stream, 2, 512 if tiled else 1024)]
+            if tiled:
+                kernels.append((68, 95, stream, 2, 512))
+            for rank in (0, 1):
+                db.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,?,?,?,?,1,1,256,1,1,0)",
+                               [(rank, base + a, base + b, s, k, g) for a, b, s, k, g in kernels])
+            base += 100
+
+
+class CollectiveTest(unittest.TestCase):
+    """Reject missing launches, incompatible trials and changed stream dependencies."""
+
+    def test_summarize(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for backend in summarize.CASES:
+                for suffix in ("", "-reverse"):
+                    row = trial(backend, reverse=bool(suffix))
+                    (root / f"{backend}{suffix}.json").write_text(json.dumps(row))
+
+                row = trial(backend, profile=True)
+                (root / f"trace-{backend}.json").write_text(json.dumps(row))
+                with closing(sqlite3.connect(root / f"trace-{backend}.sqlite")) as db:
+                    populate(db, row)
+                    db.commit()
+
+            report = summarize.summarize(root, False)
+            self.assertEqual(report["calls"]["overlap"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
+            profiled = summarize.summarize(root, True)
+            profiles = profiled.pop("profiles")
+            self.assertEqual(profiled, report)
+            self.assertEqual(profiles["native"]["cases"]["overlap"]["cross_stream_fraction"], 2 / 3)
+            self.assertEqual(profiles["xla"]["cases"]["xla"]["cross_stream_fraction"], 0)
+
+            row = trial("native", reverse=True)
+            row["input_sha256"][0] = "a" * 64
+            (root / "native-reverse.json").write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                summarize.summarize(root, False)
+
+    def test_validate(self):
+        for fields in [dict(profile=True), dict(validated=False), dict(order=[]), dict(elapsed_ns={}),
+                       dict(devices=["one", "one"]), dict(samples=0), dict(oracle_sha256=[])]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                summarize.validate(dict(trial("xla"), **fields), "xla", False, False)
+
+    def test_trace(self):
+        for backend, case, intersection, overlap in [("xla", "xla", 2, 0), ("native", "overlap", 20, 20)]:
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            record = trial(backend, profile=True)
+            populate(db, record)
+            rows, _ = inspect_trace.validate(db, record)
+            self.assertEqual(len(rows[case]), 12)
+            self.assertEqual(rows[case][0]["intersection_ns"], intersection)
+            self.assertEqual(rows[case][0]["cross_stream_ns"], overlap)
+            if backend == "native":
+                self.assertEqual(rows[case][0]["product_ns"], 75)
+                self.assertEqual(rows["serial"][0]["cross_stream_ns"], 0)
+
+    def test_trace_errors(self):
+        for change, error in [
+            ("DELETE FROM TARGET_INFO_CUDA_DEVICE WHERE cudaId=1", "participants"),
+            ("DELETE FROM NVTX_EVENTS WHERE start=0", "NVTX"),
+            ("UPDATE NVTX_EVENTS SET end=1 WHERE start=100", "truncated"),
+            ("DELETE FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE deviceId=1", "launches"),
+            ("CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY AS SELECT 1 AS start, 2 AS end", "transfer"),
+            ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET streamId=1 WHERE start=220", "stream"),
+            ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=135 WHERE start=145", "communication"),
+            ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=235 WHERE start=268", "remote tile"),
+            ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET gridX=1 WHERE start=220", "dimensions"),
+            ("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET graphNodeId=1 WHERE start=10", "graph"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                db = sqlite3.connect(":memory:")
+                self.addCleanup(db.close)
+
+                record = trial("native", profile=True)
+                populate(db, record)
+                db.execute(change)
+                inspect_trace.validate(db, record)
+
+
+if __name__ == "__main__":
+    unittest.main()

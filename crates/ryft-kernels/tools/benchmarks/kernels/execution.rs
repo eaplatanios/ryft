@@ -1,0 +1,346 @@
+//! Compile kernels once, reload them in a fresh session and time synchronized calls on one CUDA device.
+
+use std::borrow::Cow;
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use ryft::cuda::kernels::cutile;
+use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
+use ryft::kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft::mosaic::kernels::gpu;
+use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
+use ryft::pjrt::{Client, Value as PjrtValue};
+use ryft::triton::kernels as triton;
+use ryft::triton::xla::TritonCustomCallAdapter;
+use ryft::xla::{
+    Array as XlaArray, CompilationOptions, Error, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter,
+    KernelTarget, RuntimeExtensions, Session, Value,
+};
+use ryft::{
+    Array, ArrayIrType, ArrayType, CompilationCacheDomain, CompilationTracer, Device, DeviceMesh, ExecutableFunction,
+    Execution, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, StagedFunction, Typed,
+};
+
+#[cfg(feature = "benchmark-cuda")]
+use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_cuda_13_plugin};
+
+use super::qualification::Sample;
+
+/// A CUDA 13 adapter selected by its benchmark switch.
+#[derive(Copy, Clone, Debug)]
+pub(super) enum Backend {
+    Triton,
+    CuTile,
+    Mosaic,
+}
+
+/// Immutable target facts shared by admission, compilation and deployment.
+pub(super) struct DeviceRunner {
+    backend: Backend,
+    capability: (u32, u32),
+    client: &'static Client<'static>,
+    mesh: DeviceMesh,
+}
+
+impl DeviceRunner {
+    /// Adapter used for every executable in this run.
+    pub(super) fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// Use the same device for compiler resource reports and executable compilation.
+    pub(super) fn mosaic_target(&self) -> gpu::Target {
+        let (major, minor) = self.capability;
+        gpu::Target::new(major, minor).unwrap()
+    }
+
+    /// Admit every kernel in a program with the same target, options and schedule.
+    pub(super) fn binding_for(
+        &self,
+        definitions: &[&KernelDefinition],
+        schedule: KernelSchedule,
+    ) -> Result<KernelCompilerBinding, String> {
+        let (major, minor) = self.capability;
+        match self.backend {
+            Backend::Triton => binding(
+                definitions,
+                triton::Compiler::new(),
+                triton::Target::Cuda { major, minor },
+                triton::Options::default(),
+                schedule,
+                TritonCustomCallAdapter,
+            ),
+            Backend::CuTile => {
+                let assembler = env::var_os("RYFT_CUTILE_TILEIRAS")
+                    .or_else(|| env::var_os("CUTILE_TILEIRAS_PATH"))
+                    .expect("set `RYFT_CUTILE_TILEIRAS` to the cuTile assembler path");
+                binding(
+                    definitions,
+                    cutile::Compiler::new(PathBuf::from(assembler)),
+                    cutile::Target::new(major, minor).unwrap(),
+                    cutile::Options::default(),
+                    schedule,
+                    CuTileCustomCallAdapter,
+                )
+            }
+            Backend::Mosaic => binding(
+                definitions,
+                gpu::Compiler,
+                self.mosaic_target(),
+                gpu::Options::default(),
+                schedule,
+                MosaicGpuCustomCallAdapter,
+            ),
+        }
+    }
+
+    /// Compile a complete program and restore it in a separate session on the same device.
+    pub(super) fn compile_inputs(
+        &self,
+        name: &str,
+        input_types: Vec<ArrayIrType>,
+        binding: KernelCompilerBinding,
+        function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
+    ) -> Result<Program, Error> {
+        let producer = self.session()?;
+        let options = CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding);
+
+        let start = Instant::now();
+        let staged = StagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs| Ok(function(inputs)?),
+            vec![],
+            input_types,
+            options,
+        )?;
+        let tracing = start.elapsed();
+
+        let start = Instant::now();
+        let lowered = staged.lower(&producer)?;
+        let lowering = start.elapsed();
+
+        let start = Instant::now();
+        let compiled = lowered.compile(&producer)?;
+        let compilation = start.elapsed();
+
+        let start = Instant::now();
+        let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
+        let session = self.session()?;
+        let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
+        let reload = start.elapsed();
+
+        let statistics = restored.executable().executable().and_then(|executable| executable.memory_statistics());
+        eprintln!("{name} compiled memory {statistics:?}");
+        let executable = compiled.executable().with_compiled_program(Arc::new(restored));
+        eprintln!(
+            "{:?} {} staged {tracing:?}, lowered {lowering:?}, compiled {compilation:?}, serialized and reloaded \
+             {} bytes in {reload:?}",
+            self.backend,
+            name,
+            bytes.len(),
+        );
+
+        Ok(Program {
+            session,
+            mesh: self.mesh.clone(),
+            executable,
+            artifact_bytes: bytes.len() as u64,
+            compilation_duration: tracing + lowering + compilation,
+            reload_duration: reload,
+        })
+    }
+
+    /// Triton and cuTile execute through the Ryft CUDA launcher. Mosaic uses the native XLA provider.
+    fn session(&self) -> Result<Session, Error> {
+        let mut builder = Session::builder().client(self.client);
+        if matches!(self.backend, Backend::Triton | Backend::CuTile) {
+            // SAFETY: Only verified local images and their matching buffer ABIs run on this client. The fixtures keep
+            // inputs live through completion, disable graph capture and reload only their own executables. The shared
+            // client and its device context outlive every session.
+            let provider = unsafe { runtime_provider() };
+            builder = builder.runtime_extensions(RuntimeExtensions::new().with_provider(provider)?);
+        }
+        builder.build()
+    }
+}
+
+/// An executable reloaded from the producer's bytes, with its own submission context.
+pub(super) struct Program {
+    session: Session,
+    mesh: DeviceMesh,
+    executable: ExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>,
+    artifact_bytes: u64,
+    compilation_duration: Duration,
+    reload_duration: Duration,
+}
+
+impl Program {
+    /// Size of the serialized executable including invocation metadata.
+    pub(super) fn artifact_bytes(&self) -> u64 {
+        self.artifact_bytes
+    }
+
+    /// Total time spent tracing, lowering and compiling in the producer session.
+    pub(super) fn compilation_duration(&self) -> Duration {
+        self.compilation_duration
+    }
+
+    /// Time spent serializing, opening a fresh session and loading the executable.
+    pub(super) fn reload_duration(&self) -> Duration {
+        self.reload_duration
+    }
+
+    /// Temporary device storage reported for the whole reloaded executable.
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        let executable = self.executable.compiled_program().executable().executable().unwrap();
+        executable.memory_statistics().unwrap().device_temporary_size_in_bytes as u64
+    }
+
+    /// Uploads just the host inputs when a previous invocation already produced the device state. This is also the
+    /// serial control for the matrix comparison.
+    pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
+        let placed = self.session.with_device_mesh(self.mesh.clone());
+        arrays
+            .iter()
+            .map(|array| {
+                // Dense inputs, including packed byte vectors, are already in upload order.
+                let r#type = array.r#type().into_owned();
+                let bytes = if r#type.layout().is_none() {
+                    Cow::Borrowed(array.storage_bytes())
+                } else {
+                    Cow::Owned(array.logical_bytes())
+                };
+
+                let input = XlaArray::from_host_buffer(&placed, r#type, None, None, bytes).unwrap();
+                input.block_until_ready().unwrap();
+                input
+            })
+            .collect()
+    }
+
+    /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference to the bytes
+    /// until its host transfer callback runs. The returned device array can still be pending.
+    pub(super) fn upload_packet(&self, packet: Arc<[u8]>, r#type: &ArrayType) -> XlaArray {
+        let [device] = self.mesh.devices() else { panic!("expected a single device") };
+        XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, [(device.id(), packet)])
+            .unwrap()
+    }
+
+    /// Keep the inputs alive through asynchronous completion.
+    pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, Error> {
+        self.executable.execute_async(&self.session, inputs.into_iter().map(Value::Array).collect())
+    }
+
+    /// Times dispatch through completion on resident buffers, excluding upload and result readback.
+    pub(super) fn invoke(&self, inputs: &[XlaArray]) -> (Vec<XlaArray>, Duration) {
+        let submitted = Instant::now();
+        let inputs = inputs.iter().cloned().map(Value::Array).collect();
+
+        let outputs = self.executable.execute(&self.session, inputs).unwrap();
+        let outputs = outputs
+            .into_iter()
+            .map(|output| {
+                let Value::Array(array) = output else { panic!("expected an array output") };
+                array.block_until_ready().unwrap();
+                array
+            })
+            .collect();
+        (outputs, submitted.elapsed())
+    }
+}
+
+/// Run only the selected adapters, with command buffers disabled throughout the process.
+pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
+    let switch = match backend {
+        Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
+        Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
+        Backend::Mosaic => "RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS",
+    };
+    if env::var(switch).as_deref() != Ok("1") {
+        return;
+    }
+    assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+
+    let client = cuda_client();
+    let devices = client.addressable_devices().unwrap();
+    let [device] = devices.as_slice() else { panic!("expected one visible CUDA device") };
+    let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else {
+        panic!("the CUDA device must report its compute capability")
+    };
+
+    let (major, minor) = capability.split_once('.').unwrap();
+    let capability = (major.parse().unwrap(), minor.parse().unwrap());
+    let mesh = DeviceMesh::new(
+        LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
+        vec![Device::from_pjrt(device).unwrap()],
+    )
+    .unwrap();
+    eprintln!("adapter {backend:?}, CUDA 13, compute capability {major}.{minor}");
+
+    test(&DeviceRunner { backend, capability, client, mesh });
+}
+
+/// Use a process-wide client with the asynchronous GPU allocator across producer and reload sessions.
+#[cfg(feature = "benchmark-cuda")]
+fn cuda_client() -> &'static Client<'static> {
+    Session::builder()
+        .plugin(load_cuda_13_plugin().expect("failed to load the PJRT CUDA 13 plugin"))
+        .client_options(ClientOptions::GPU(GpuClientOptions {
+            allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+            ..Default::default()
+        }))
+        .build()
+        .expect("failed to create a PJRT CUDA 13 client")
+        .client()
+}
+
+/// Portable builds type-check every adapter without linking the CUDA 13 plugin.
+#[cfg(not(feature = "benchmark-cuda"))]
+fn cuda_client() -> &'static Client<'static> {
+    panic!("CUDA measurements require the `benchmark-cuda` feature")
+}
+
+/// Check all call sites before constructing a compiler binding.
+fn binding<C, A>(
+    definitions: &[&KernelDefinition],
+    compiler: C,
+    target: C::Target,
+    options: C::Options,
+    schedule: KernelSchedule,
+    adapter: A,
+) -> Result<KernelCompilerBinding, String>
+where
+    C: 'static + Send + Sync + KernelCompiler<Error: 'static + Send + Sync>,
+    C::Target: 'static + Send + Sync + KernelTarget,
+    C::Options: 'static + Send + Sync,
+    A: 'static + Send + Sync + KernelCustomCallAdapter<C::Output>,
+{
+    for definition in definitions {
+        let verified = definition.verify().unwrap();
+        compiler.admit(&verified, &target, &options, &schedule).map_err(|error| error.to_string())?;
+    }
+    KernelCompilerBinding::new(compiler, target, options, schedule, adapter, 1024).map_err(|error| error.to_string())
+}
+
+/// Identify the ordered inputs and independent reference results outside the measured interval.
+pub(super) fn sample_digest<'o>(samples: impl IntoIterator<Item = &'o Sample>) -> String {
+    let mut hash = Sha256::new();
+
+    for sample in samples {
+        for arrays in [sample.inputs(), sample.expected()] {
+            hash.update((arrays.len() as u64).to_le_bytes());
+            for array in arrays {
+                let signature = array.r#type().to_string();
+                let bytes = array.storage_bytes();
+                hash.update((signature.len() as u64).to_le_bytes());
+                hash.update(signature.as_bytes());
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+        }
+    }
+    hex::encode(hash.finalize())
+}
