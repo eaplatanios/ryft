@@ -11,8 +11,6 @@ use libloading::Library;
 
 use crate::{CudaVersion, Error};
 
-// TODO(eaplatanios): Review this module.
-
 // We represent opaque C types as structs with a particular structure that is following the convention
 // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
 #[repr(C)]
@@ -445,17 +443,22 @@ macro_rules! driver_api {
             /// required entry point is absent.
             pub(crate) fn load(required_version: CudaVersion) -> Result<Self, Error> {
                 let library = load_library()?;
+
                 // SAFETY: `library` remains owned by `Self` through teardown and each bootstrap typedef matches the
                 // canonical CUDA Driver API symbol of the same name.
                 let initialize = unsafe { load_bootstrap_symbol::<CuInit>(&library, b"cuInit\0")? };
+
                 // SAFETY: Same lifetime and signature guarantee as `cuInit` above.
                 let driver_get_version =
                     unsafe { load_bootstrap_symbol::<CuDriverGetVersion>(&library, b"cuDriverGetVersion\0")? };
+
                 // SAFETY: Same lifetime and signature guarantee as `cuInit` above.
                 let get_error_name = unsafe { load_bootstrap_symbol::<CuGetErrorName>(&library, b"cuGetErrorName\0")? };
+
                 // SAFETY: Same lifetime and signature guarantee as `cuInit` above.
                 let get_error_string =
                     unsafe { load_bootstrap_symbol::<CuGetErrorString>(&library, b"cuGetErrorString\0")? };
+
                 let bootstrap = initialize_driver(
                     required_version.encoded() as i32,
                     initialize,
@@ -465,6 +468,7 @@ macro_rules! driver_api {
                     // SAFETY: Same lifetime and signature guarantee as `cuInit` above.
                     || unsafe { load_bootstrap_symbol(&library, b"cuGetProcAddress_v2\0") },
                 )?;
+
                 Self::from_bootstrap(library, bootstrap)
             }
 
@@ -567,6 +571,7 @@ driver_api! {
 
 driver_api! {
     @optional GraphApi, graph_api,
+
     /// Queries the attributes of a single device pointer.
     pointer_get_attributes: CuPointerGetAttributes = "cuPointerGetAttributes",
 
@@ -600,6 +605,7 @@ driver_api! {
 
 driver_api! {
     @optional GraphNodeApi, graph_node_api,
+
     /// Creates an empty source graph.
     graph_create: CuGraphCreate = "cuGraphCreate",
 
@@ -682,10 +688,12 @@ impl BootstrapApi {
                 "the CUDA entry point `{name}` has an unsupported function pointer representation",
             )));
         }
+
         let name =
             CString::new(name).map_err(|_| Error::internal("a CUDA entry point name must not contain a NUL byte"))?;
         let mut function = std::ptr::null_mut();
         let mut symbol_status = 0;
+
         self.validate_status(
             // SAFETY: `name` is NUL-terminated and both output pointers reference valid local stack variables.
             unsafe {
@@ -699,6 +707,7 @@ impl BootstrapApi {
             },
             "cuGetProcAddress_v2",
         )?;
+
         if symbol_status != 0 || function.is_null() {
             return Err(Error::unavailable(format!(
                 "the CUDA driver could not resolve entry point `{}` at API version {}: {}",
@@ -707,6 +716,7 @@ impl BootstrapApi {
                 procedure_address_status_description(symbol_status),
             )));
         }
+
         // SAFETY: `size_of::<T>()` was verified to equal `size_of::<*mut c_void>()`, `function` is non-null, and the
         // caller guarantees `T` matches `name` at `ENTRY_POINT_ABI_VERSION`.
         Ok(unsafe { std::mem::transmute_copy(&function) })
@@ -733,7 +743,9 @@ where
 {
     // SAFETY: `cuInit(0)` is CUDA's global idempotent initialization entry point with valid flag `0`.
     validate_driver_status(unsafe { initialize(0) }, "cuInit", get_error_name, get_error_string)?;
+
     let mut driver_version = 0;
+
     validate_driver_status(
         // SAFETY: `driver_version` is a valid writable output `i32`.
         unsafe { driver_get_version(&mut driver_version) },
@@ -741,7 +753,9 @@ where
         get_error_name,
         get_error_string,
     )?;
+
     validate_driver_version(required_driver_version, driver_version)?;
+
     Ok(BootstrapApi { get_procedure_address: load_get_procedure_address()?, get_error_name, get_error_string })
 }
 
@@ -791,6 +805,7 @@ fn driver_error(
     get_error_string: CuGetErrorString,
 ) -> Error {
     let mut name = std::ptr::null();
+
     // SAFETY: `name` is a valid output pointer for `cuGetErrorName`.
     let name_status = unsafe { get_error_name(code, &mut name) };
     let name = if name_status == SUCCESS && !name.is_null() {
@@ -799,7 +814,9 @@ fn driver_error(
     } else {
         "CUDA_ERROR_UNKNOWN".to_string()
     };
+
     let mut message = std::ptr::null();
+
     // SAFETY: `message` is a valid output pointer for `cuGetErrorString`.
     let message_status = unsafe { get_error_string(code, &mut message) };
     let message = if message_status == SUCCESS && !message.is_null() {
@@ -808,6 +825,7 @@ fn driver_error(
     } else {
         "unknown CUDA driver error".to_string()
     };
+
     Error::driver(operation, code, name, message)
 }
 
@@ -850,21 +868,25 @@ fn load_library() -> Result<Library, Error> {
     if candidates.is_empty() {
         return Err(Error::unavailable(format!("the CUDA Driver API is unavailable on `{}`", std::env::consts::OS)));
     }
+
     let mut errors = Vec::new();
-    // SAFETY: Loading a dynamic library executes its platform loader initialization routines, and `candidates`
-    // contains only the canonical system CUDA Driver API library names for the current target OS.
+
+    // SAFETY: Loading a dynamic library executes its platform loader initialization routines, and `candidates` contains
+    // only the canonical system CUDA Driver API library names for the current target OS.
     for candidate in candidates {
         match unsafe { Library::new(*candidate) } {
             Ok(library) => return Ok(library),
             Err(error) => errors.push(format!("`{candidate}`: {error}")),
         }
     }
+
     Err(Error::unavailable(format!("failed to load the canonical CUDA driver library; {}", errors.join("; "))))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;
+
     #[cfg(target_pointer_width = "64")]
     use std::mem::offset_of;
 
@@ -878,9 +900,12 @@ pub(crate) mod tests {
     pub(crate) fn stub_api(get_error_name: CuGetErrorName, get_error_string: CuGetErrorString) -> Api {
         #[cfg(unix)]
         let library = libloading::os::unix::Library::this().into();
+
         #[cfg(windows)]
         let library = libloading::os::windows::Library::this().unwrap().into();
+
         let bootstrap = BootstrapApi { get_procedure_address: resolve, get_error_name, get_error_string };
+
         Api::from_bootstrap(library, bootstrap).unwrap()
     }
 
@@ -970,8 +995,10 @@ pub(crate) mod tests {
     unsafe extern "C" fn get_error_name(error: i32, name: *mut *const c_char) -> i32 {
         STATE.with_borrow_mut(|state| {
             state.diagnostic_queries.push(("cuGetErrorName", error));
+
             // SAFETY: The adapter supplies a writable output slot and the returned string is static.
             unsafe { *name = if state.null_diagnostics { std::ptr::null() } else { c"CUDA_ERROR_TEST".as_ptr() } };
+
             state.diagnostic_result
         })
     }
@@ -980,10 +1007,12 @@ pub(crate) mod tests {
     unsafe extern "C" fn get_error_string(error: i32, message: *mut *const c_char) -> i32 {
         STATE.with_borrow_mut(|state| {
             state.diagnostic_queries.push(("cuGetErrorString", error));
+
             // SAFETY: The adapter supplies a writable output slot and the returned string is static.
             unsafe {
                 *message = if state.null_diagnostics { std::ptr::null() } else { c"injected test failure".as_ptr() }
             };
+
             state.diagnostic_result
         })
     }
