@@ -1,0 +1,240 @@
+// Three 64 KiB slots hold one pair of BF16 panels each. The final 80 bytes hold three sets of
+// eight-byte barriers and the address returned by the warp allocating tensor memory.
+.version 8.8
+.target sm_100a
+.address_size 64
+
+.extern .shared .align 1024 .b8 panels[];
+
+.visible .entry ryft_cutile_kernel(
+    .param .u64 left, .param .u32 a0, .param .u32 a1, .param .u32 a2, .param .u32 a3, $a
+    .param .u64 right, .param .u32 b0, .param .u32 b1, .param .u32 b2, .param .u32 b3, $b
+    $peer
+    .param .u64 output, .param .u32 c0, .param .u32 c1, .param .u32 c2, .param .u32 c3$maps
+)
+.reqntid 192, 1, 1
+{
+    .reg .b32 tid, lane, index, row, col, base, ready, done, ack, allocation, tm, slot, phase, previous, step, tmp;
+    .reg .pred leader, consumer, issuer, complete, first, more, wrap;
+    .reg .b64 address, offset;
+
+    // Decode the grouped row axis. Consecutive programs use different left panels with the same right panel.
+    mov.u32 tid, %tid.x;
+    and.b32 lane, tid, 31;
+    mov.u32 index, %ctaid.x;
+    $cyclic
+    // Count this block's tiles, including the last partial wave. All warps use the same bound.
+    .reg .b32 grid, limit, part;
+    mov.u32 grid, %nctaid.x;
+    mov.u32 part, 0;
+    sub.u32 tmp, $last, index;
+    div.u32 tmp, tmp, grid;
+    mad.lo.u32 limit, tmp, $steps, $steps;
+    $single
+    $both
+    $shard
+    $decode
+    shr.u32 tmp, index, 1;
+    rem.u32 col, tmp, $columns;
+    div.u32 row, tmp, $columns;
+    and.b32 tmp, index, 1;
+    mad.lo.u32 row, row, 2, tmp;
+    $decoded
+
+    mov.u32 base, panels;
+    add.u32 ready, base, 196608;
+    add.u32 done, ready, 24;
+    add.u32 ack, done, 24;
+    add.u32 allocation, ack, 24;
+    setp.ge.u32 issuer, tid, 160;
+    setp.lt.u32 consumer, tid, 128;
+    setp.eq.u32 leader, lane, 0;
+    setp.ge.u32 complete, tid, 3;
+    @complete bra ALLOCATE;
+    mad.lo.u32 tmp, tid, 8, ready;
+    mbarrier.init.shared::cta.b64 [tmp], 1;
+    mbarrier.init.shared::cta.b64 [tmp+24], 1;
+    mbarrier.init.shared::cta.b64 [tmp+48], 4;
+    fence.proxy.async.shared::cta;
+ALLOCATE:
+    @!issuer bra START;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [allocation], 512;
+    tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+START:
+    bar.sync 0;
+    ld.shared.u32 tm, [allocation];
+    mov.u32 phase, 0;
+    mov.u32 slot, 0;
+    mov.u32 step, 0;
+    @consumer bra ADD;
+    @!leader bra FINISH;
+    @issuer bra MULTIPLY;
+
+    // The copy warp may overwrite a pair of panels as soon as the matrix unit has consumed it.
+    // Its completion barrier counts bytes from both operands, even when one arrives much earlier.
+    .reg .b64 a, b;
+    .reg .b32 dst;
+    $panels
+    ld.param.u64 a, [left];
+    ld.param.u64 b, [right];
+    mul.wide.u32 offset, row, $stride;
+    add.u64 a, a, offset;
+    mul.wide.u32 offset, col, $stride;
+    add.u64 b, b, offset;
+    $dense
+    // Acquire both immutable maps once per block. The other warps retain their output tile coordinates.
+    .reg .b32 k, k2, n2;
+    ld.param.u64 a, [rows];
+    ld.param.u64 b, [weights];
+    fence.proxy.tensormap::generic.acquire.sys [a], 128;
+    fence.proxy.tensormap::generic.acquire.sys [b], 128;
+    $both
+    $origin
+COPY:
+    mad.lo.u32 tmp, slot, 8, done;
+    xor.b32 previous, phase, 1;
+    setp.lt.u32 first, step, 3;
+    @first bra LOAD;
+WAIT_READ:
+    mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], previous;
+    @!complete bra WAIT_READ;
+LOAD:
+    mad.lo.u32 dst, slot, 65536, base;
+    mad.lo.u32 tmp, slot, 8, ready;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [tmp], 65536;
+    $panels
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [a], 32768, [tmp];
+    add.u32 dst, dst, 32768;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [dst], [b], 32768, [tmp];
+    add.u64 a, a, 32768;
+    add.u64 b, b, 32768;
+    $dense
+    // Each map loads two 128 × 64 tiles. Advance along K on the left and N on the right.
+    mul.lo.u32 k, $depth, 128;
+    add.u32 k2, k, 64;
+    cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [a, {k, row}], [tmp];
+    add.u32 dst, dst, 16384;
+    cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [a, {k2, row}], [tmp];
+    add.u32 dst, dst, 16384;
+    cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [b, {col, k}], [tmp];
+    add.u32 dst, dst, 16384;
+    cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [b, {n2, k}], [tmp];
+    $both
+    $next
+    $cyclic
+    setp.ge.u32 complete, step, limit;
+    @complete bra FINISH;
+    rem.u32 part, step, $steps;
+    setp.ne.u32 more, part, 0;
+    @more bra COPY;
+    // The next tile can start loading while the previous one is still multiplying or storing.
+    add.u32 index, index, grid;
+    $position
+    $origin
+    bra COPY;
+    $single
+    @more bra COPY;
+    bra FINISH;
+    $both
+
+    // A tensor-memory slot remains live until all four consumer warps have loaded its previous result.
+    // The first 16-wide instruction starts a fresh F32 dot. The next seven accumulate into that dot alone.
+MULTIPLY:
+    .reg .b64 lhs, rhs;
+    .reg .b32 product, descriptor;
+    .reg .pred accumulate;
+    mov.u32 descriptor, $descriptor;
+ISSUE:
+    $stage
+    mad.lo.u32 tmp, slot, 8, ready;
+WAIT_LOAD:
+    mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], phase;
+    @!complete bra WAIT_LOAD;
+    mad.lo.u32 tmp, slot, 8, ack;
+    xor.b32 previous, phase, 1;
+    setp.lt.u32 first, step, 3;
+    @first bra DOT;
+WAIT_ADD:
+    mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], previous;
+    @!complete bra WAIT_ADD;
+DOT:
+    tcgen05.fence::after_thread_sync;
+    mad.lo.u32 product, slot, 128, tm;
+    // Relative addresses use units of 16 bytes. A panel stores 128 rows of eight adjacent BF16 values
+    // per slice. The next slice is 128 units away and a group of eight rows spans eight units.
+    // Dense tiles use a 128-byte swizzle. Eight rows span 64 units and the second half of B is 1024
+    // units from the first. Instruction bit 16 transposes this row-major B for the matrix unit.
+    mad.lo.u32 tmp, slot, 65536, base;
+    shr.u32 tmp, tmp, 4;
+    cvt.u64.u32 lhs, tmp;
+    add.u64 rhs, lhs, $rhs;
+    add.u64 lhs, lhs, $lhs;
+    mov.pred accumulate, 0;
+    $dot
+    mad.lo.u32 tmp, slot, 8, done;
+    tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [tmp];
+    $end
+    bra FINISH;
+
+    // Each lane reads two adjacent columns in two rows of each 16 by 8 fragment. The upper and
+    // lower halves of each warp's 32 rows have distinct tensor-memory addresses.
+ADD:
+    .reg .b32 value<32>;
+    .reg .b64 total<64>, pair;
+    .reg .b32 pointer, source;
+    and.b32 tmp, tid, 96;
+    shl.b32 tmp, tmp, 16;
+    add.u32 pointer, tm, tmp;
+CLEAR:
+    $zero
+REDUCE:
+    mad.lo.u32 tmp, slot, 8, done;
+WAIT_PRODUCT:
+    mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], phase;
+    @!complete bra WAIT_PRODUCT;
+    tcgen05.fence::after_thread_sync;
+    mad.lo.u32 source, slot, 128, pointer;
+    $sum
+    tcgen05.fence::before_thread_sync;
+    bar.warp.sync 0xffffffff;
+    mad.lo.u32 tmp, slot, 8, ack;
+    @leader mbarrier.arrive.shared::cta.b64 _, [tmp];
+    $next
+    $cyclic
+    rem.u32 part, step, $steps;
+    setp.ne.u32 more, part, 0;
+    $single
+    $both
+    @more bra REDUCE;
+
+    // A group of four lanes writes one 32-byte sector. The second row is eight strides below the first.
+    // Bit 4 of the row is selected by the tensor-memory load and restored in the store offset.
+    .reg .b32 x, y;
+    and.b32 x, tid, 96;
+    shr.u32 tmp, lane, 2;
+    add.u32 x, x, tmp;
+    and.b32 y, lane, 3;
+    shl.b32 y, y, 3;
+    mad.lo.u32 x, row, 128, x;
+    mul.wide.u32 offset, x, $width;
+    mad.lo.u32 y, col, 512, y;
+    cvt.u64.u32 address, y;
+    add.u64 offset, offset, address;
+    ld.param.u64 address, [output];
+    add.u64 address, address, offset;
+    $store
+    $cyclic
+    setp.ge.u32 complete, step, limit;
+    @complete bra FINISH;
+    add.u32 index, index, grid;
+    $position
+    bra CLEAR;
+    $single
+    $both
+FINISH:
+    bar.sync 0;
+    @!issuer bra EXIT;
+    tcgen05.dealloc.cta_group::1.sync.aligned.b32 tm, 512;
+EXIT:
+    ret;
+}

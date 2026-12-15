@@ -129,6 +129,15 @@ class CollectiveTest(unittest.TestCase):
                 self.assertEqual(env["RYFT_COLLECTIVE_TUNED"], "1" if tuned else "0")
                 self.assertEqual(env["RYFT_COLLECTIVE_REUSE"], "1" if reuse else "0")
 
+            run.return_value = "peer ryft_tile [42]\ntest result: ok. 1 passed\n"
+            case = "tile_cluster4_2_148_overlap"
+            record = provider.measure("binary", "inputs", False, case, True, True)
+            self.assertEqual(record["ryft_" + case], [42])
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["RYFT_COLLECTIVE_TILE"], "cluster4_2")
+            self.assertEqual(env["RYFT_COLLECTIVE_WORKERS"], "148")
+            self.assertEqual(env["RYFT_COLLECTIVE_COPY"], "overlap")
+
     def test_provider(self):
         base = trial("xla")
         settings = summarize.validate(base, "xla", False, False)
@@ -341,6 +350,27 @@ class CollectiveTest(unittest.TestCase):
                 invalid = dict(second, trials=[dict(row, **change) for row in second["trials"]])
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     replay(**controls, persistent_serial=first, persistent_gather=invalid)
+
+            # Current native entries map both shards of A together. Flat Tile IR uses no additional storage.
+            dense = 224 * 1024**2
+            native = dict(controls, persistent_serial=first, persistent_gather=second, tensor_maps_per_rank=2)
+            for name in summarize.SHARD_GATHERS:
+                native[name] = dict(native[name], resident_bytes_per_rank=dense + 256)
+            tiles = dict(tile_modes=["flat2"])
+            for name in summarize.tile_cases(tiles["tile_modes"]):
+                rows = [dict(reverse=reverse, setup_ns=3, first_call_ns=4, close_ns=5, compile_ns=6,
+                             cubin_sha256="3" * 64, **summarize.schedule({}, name), **{"ryft_" + name: times})
+                        for reverse in (False, True)]
+                tiles[name] = dict(resident_bytes_per_rank=dense, trials=rows)
+            report = replay(**native, **tiles)
+            self.assertEqual(report["tile_flat2_1_0_serial"]["blocks_per_shard"], 512)
+            self.assertEqual(len(summarize.TILE_CASES), 52)
+            overlap = tiles.pop("tile_flat2_1_0_overlap")
+            with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+                replay(**native, **tiles)
+            overlap["trials"][0]["gather_overlap"] = False
+            with self.assertRaisesRegex(ValueError, "gather_overlap"):
+                replay(**native, **tiles, tile_flat2_1_0_overlap=overlap)
 
             for case in (first, second):
                 for row in case["trials"]:

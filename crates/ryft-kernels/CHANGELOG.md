@@ -55,20 +55,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   pair. Host interpretation returns results in receiving device order. Serialized definitions retain the bindings and
   validate them again on load.
 - Added `BlockMapping::has_complete_tiles` to prove that mapped tiles are aligned and in bounds.
-- Added `PeerBinding::StagedInput` and `PeerKernel::staged_inputs` to validate copy and publication bounds for multiple
-  peer inputs. `PeerKernel::staging` returns the first in parameter order. Programs can use local copies when every
-  staged window is ready or read the immutable sources directly. Windows can span partial rows when they tile each shard
-  exactly and each contiguous run in row-major order covers whole chunks.
 - Added `KernelContextExtension::unrolled_for_loop` to stage consecutive steps of a range in groups, with a shorter
   final group when needed. Each step preserves the types and reference identities of the loop state.
 - Added support for grouped parallel grid axes. Block mappings and kernel bodies use the same logical coordinates after
   splitting an axis into groups.
-- Added `PeerBinding::GatheredInput`, `PeerKernel::gathered_type` and `PeerKernel::gathered_input` for reading inputs as
-  one array in rank order. Each device receives the gathered array before the declared outputs. A pair can publish
-  chunks during execution instead of copying the remote input before launch.
 - Added `PeerKernel::new_with_ranks`, `PeerKernel::gathered_type_for_ranks` and `PeerKernel::ranks` for gathers across
   two to eight devices. Input validation and host interpretation check the group size. Serialized pairs retain their
   original representation.
+- Added `PeerKernel::programs_per_shard` to identify independent ranges of a gathered input in a parallel grid.
+- Added `PeerBinding::StagedInput` and `PeerKernel::staged_inputs` to validate copy and publication bounds for multiple
+  peer inputs. `PeerKernel::staging` returns the first in parameter order. Programs can use local copies when every
+  staged window is ready or read the immutable sources directly. Windows can span partial rows when they tile each shard
+  exactly and each contiguous run in row-major order covers whole chunks.
+- Added `PeerBinding::GatheredInput`, `PeerKernel::gathered_type` and `PeerKernel::gathered_input` for reading inputs as
+  one array in rank order. Each device receives the gathered array before the declared outputs. A pair can publish
+  chunks during execution instead of copying the remote input before launch.
 - Added `PeerBinding::SummedInput` and `PeerKernel::summed_input` for reading an elementwise `I32` or `U32` sum across
   two to eight devices. Addition wraps modulo 2³². Each device receives only the declared outputs.
 - Added `PeerBinding::MulticastOutput` and `PeerKernel::multicast_output` for writing one `I32` or `U32` shard per

@@ -78,6 +78,8 @@ To include cuTile on two NVLink-connected B200s, add one flag to the first comma
 - `--panels` includes `--packed` and adds the three-stage resident matrix product.
 - `--overlap` includes `--panels` and compares two schedules for gathering A during a three-stage product.
 - `--persistent` includes `--overlap` and repeats both copy schedules with 148 persistent workers per GPU.
+- `--tile-schedules` includes `--persistent` and compares ordinary Tile IR against the explicit native implementations.
+  Supply mode names to restrict the comparison, for example `--tile-schedules ordinary cluster2 flat2`.
 
 Use `RYFT_CUTILE_TILEIRAS` to select a CUDA 13.5 or newer assembler with matching `ptxas` and NVVM. Each flag enables
 `cutile` for the temporary target. The runner checks the physical UUIDs against `nvidia-smi topo -m`. With `--local` it
@@ -144,12 +146,25 @@ launches one block per tile. The persistent grid launches 148 blocks and each bl
 `ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather` to hold the copy
 schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
 
-These cases request three pipeline stages with default compiler options. The runner restores the compiled kernel from
-its manifest and cubin before launching it. It checks the block dimensions `[192, 1, 1]` to reject an ordinary Tile IR
-fallback. Each order records `pipeline_stages`, `block_threads` and the separate restoration cost `restore_ns`. For the
-dense gathers the runner also checks the physical grid size. Offline analysis checks `blocks_per_shard`,
-`gather_overlap` and, for the persistent grid, `persistent_workers` in both orders. The compiler options describe the
-request. In particular, `tma_stores` allows the compiler to select TMA stores without requiring their use.
+On Linux, `--panels` runs both native GPU tests before timing. They check short contractions, incomplete waves and
+bitwise agreement with the ordinary Tile IR implementation on two B200s.
+
+The three-stage cases explicitly bind [the PTX entry](product.ptx) to their verified [definitions](products.rs).
+The runner restores the compiled kernel from its manifest, cubin and binding before launching it. It checks the block
+dimensions `[192, 1, 1]` to reject an ordinary Tile IR fallback. Each order records `pipeline_stages`, `block_threads`
+and the separate restoration cost `restore_ns`. For the dense gathers the runner also checks the physical grid size.
+Offline analysis checks `blocks_per_shard`, `gather_overlap` and, for the persistent grid, `persistent_workers` in both
+orders. The compiler options describe the request. In particular, `tma_stores` allows the compiler to select TMA stores
+without requiring their use.
+
+The Tile IR comparison runs the same logical gather and ordered F32 additions with two rows per group. The
+`ordinary` and `static` modes compare runtime and constant view shapes. The `mixed` mode uses constant shapes and
+pointer loads for B. The `tuned` mode uses pointer loads for B with an occupancy hint of two. The `cluster2` and
+`cluster4` modes use constant shapes and request cooperating groups of two or four thread blocks. Each runs with
+unroll factors one and two, with the full grid and with 148 persistent workers. The `flat2` and `flat4` modes combine
+two or four output columns of tiles and their contractions into a single loop. They include the initial zero fill for
+dynamic stores and use one block per combined window. The full comparison runs 26 Tile IR programs in both serial
+and overlapped order. Each pair must use identical cubins. Replay the results with `summarize.py --provider` as above.
 
 The runner overrides inherited `RYFT_COLLECTIVE_TUNED` and `RYFT_COLLECTIVE_REUSE` values. Offline analysis checks
 `unroll`, `occupancy`, `tma_stores`, `row_group` and `pointer_loads` in both orders for each cuTile case. A row group of
@@ -160,8 +175,8 @@ repeats validation. Compilation includes the kernel definition. Each variant mus
 Each grid uses one cubin for both copy schedules. Different grids must produce distinct cubins. Direct reads add a
 four-byte rank scalar to each device's 256 MiB of logical storage. Staging adds a 32 MiB copy and 4 KiB of publication
 flags per device. The local product and the default gathered input each retain 224 MiB per device. The chunked gather
-adds 8 KiB of flags. The three-stage gathers add three 128-byte tensor maps per device, one for each shard of A and one
-for the local shard of B. These counts exclude allocation rounding and runtime workspaces.
+adds 8 KiB of flags. The native dense gathers add two 128-byte tensor maps per device, one for all of A and one for the
+local shard of B. Tile IR needs no extra maps. These counts exclude allocation rounding and runtime workspaces.
 
 [The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference hashes, NumPy
 version and XLA flags against both control runs. Two fresh processes validate both input generations before and after

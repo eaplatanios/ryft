@@ -13,7 +13,7 @@ use ryft_kernels::{KernelPending, KernelSchedule, PeerBinding, PeerKernel};
 use ryft_macros::kernel;
 
 use super::packing::{pack_matrix_panels, pack_matrix_tiles, panel_dot};
-use super::{Inputs, WIDTH};
+use super::{Inputs, WIDTH, products};
 
 const ROWS: usize = 128;
 const COLUMNS: usize = 128;
@@ -81,6 +81,35 @@ fn shared_product<const GROUP: usize, const UNROLL: usize>(
     }
     product.store(total);
 }
+
+/// Flatten the output-column and contraction loops so the compiler can prefetch the next product. The dynamic
+/// store needs an initialized window. Its initial zero fill counts toward the measured time.
+#[kernel(crate = "ryft_kernels", grid(row = grouped(2 * ROW_TILES, 2), column = WIDTH / (COLUMNS * COUNT)))]
+fn flat_product<const COUNT: usize>(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2, block = [WIDTH, COUNT * COLUMNS], index = [0, column])] right: &Array,
+    #[input(gather = left, block = [ROWS, WIDTH], index = [row, 0])] gathered: &Array,
+    #[output(data_type = F32, shape = [2 * WIDTH, WIDTH], block = [ROWS, COUNT * COLUMNS], index = [row, column])]
+    product: &mut Array,
+) {
+    let tiles = gathered.tiles([ROWS, DEPTH]).pad(0.0);
+    let weights = right.tiles([DEPTH, COLUMNS]).pad(0.0);
+    product.store(zeros::<f32>([ROWS, COUNT * COLUMNS]));
+    let output = product.tiles([ROWS, COLUMNS]);
+    let mut total = zeros::<f32>([ROWS, COLUMNS]);
+    for i in 0..COUNT * 32 {
+        let step = i % 32;
+        let tile = i / 32;
+        total += tiles.load([0, step]).dot::<f32>(weights.load([step, tile]));
+        if step == 31 {
+            output.store([0, tile as u32], total);
+            total = zeros::<f32>([ROWS, COLUMNS]);
+        }
+    }
+}
+
+// The scalar operators in the kernel above use the fixed number of contraction steps in this workload.
+const _: () = assert!(WIDTH == 32 * DEPTH);
 
 /// Time both ranks through completion with the complete left matrix already resident on each device.
 /// The paired launcher requires a peer binding. The body never reads it, so the product has no remote loads.
@@ -186,12 +215,13 @@ enum Case {
     PackedGather,
     PanelLocal,
     PanelGather { schedule: CudaCollectiveSchedule, persistent: bool },
+    TileGather { schedule: CudaCollectiveSchedule, persistent: bool },
 }
 
 impl Case {
     /// Select the schedule before starting the clock. Validation and timing submit the same work.
     fn submit(self, kernel: &mut CudaPeerKernel, generation: CudaCollectiveGeneration) -> Duration {
-        if let Self::PanelGather { schedule, .. } = self {
+        if let Self::PanelGather { schedule, .. } | Self::TileGather { schedule, .. } = self {
             let start = Instant::now();
             kernel.submit_with_schedule(generation, schedule).unwrap().r#await().unwrap();
             start.elapsed()
@@ -226,7 +256,8 @@ fn validate<const N: usize>(
                 | Case::Chunked
                 | Case::Gather
                 | Case::PackedGather
-                | Case::PanelGather { .. },
+                | Case::PanelGather { .. }
+                | Case::TileGather { .. },
                 [gathered],
             ) => {
                 assert_eq!(*gathered.r#type(), ArrayType::new_static(DataType::BF16, [2 * WIDTH, WIDTH]));
@@ -264,10 +295,30 @@ fn measure<const N: usize>(
     define: impl FnOnce(bool, bool) -> PeerKernel,
 ) {
     let panels = matches!(case, Case::PanelLocal | Case::PanelGather { .. });
-    let tuned = !panels && env::var("RYFT_COLLECTIVE_TUNED").as_deref() == Ok("1");
-    let unroll = tuned && !matches!(case, Case::Direct | Case::Staged);
-    let reuse = unroll && env::var("RYFT_COLLECTIVE_REUSE").as_deref() == Ok("1");
-    let options = if tuned {
+    let tile = matches!(case, Case::TileGather { .. });
+    let variant = if tile { env::var("RYFT_COLLECTIVE_TILE").unwrap() } else { String::new() };
+    let tuned = !tile && !panels && env::var("RYFT_COLLECTIVE_TUNED").as_deref() == Ok("1");
+    let unroll = variant.ends_with("_2") || (tuned && !matches!(case, Case::Direct | Case::Staged));
+    let reuse = tuned && unroll && env::var("RYFT_COLLECTIVE_REUSE").as_deref() == Ok("1");
+    let options = if tile {
+        let base = Options::new().with_per_shard_launches(true);
+        let mode = variant.split_once('_').unwrap().0;
+        let size = match mode {
+            "cluster2" => Some(2),
+            "cluster4" => Some(4),
+            _ => None,
+        };
+        let fixed = !matches!(mode, "ordinary" | "tuned");
+        println!("peer cluster_size {}", size.unwrap_or(0));
+        println!("peer static_shapes {fixed}");
+        let options = base.with_static_shapes(fixed).with_cluster_size(size).unwrap();
+        match mode {
+            "ordinary" | "static" | "cluster2" | "cluster4" | "flat2" | "flat4" => options,
+            "mixed" => options.with_pointer_loads([1]),
+            "tuned" => options.with_pointer_loads([1]).with_occupancy(Some(2)).unwrap(),
+            _ => panic!("unknown tile schedule"),
+        }
+    } else if tuned {
         Options::new()
             .with_occupancy(Some(2))
             .unwrap()
@@ -277,16 +328,15 @@ fn measure<const N: usize>(
         Options::new()
     };
     let mut schedule = KernelSchedule::default();
-    if panels {
-        schedule = schedule.with_pipeline_stages(NonZeroUsize::new(3).unwrap());
-    }
-    if matches!(case, Case::PanelGather { persistent: true, .. }) {
+    if matches!(case, Case::PanelGather { persistent: true, .. } | Case::TileGather { persistent: true, .. }) {
         schedule = schedule.with_persistent_workers(NonZeroUsize::new(PERSISTENT_WORKERS).unwrap());
         println!("peer persistent_workers {PERSISTENT_WORKERS}");
     }
 
     let start = Instant::now();
     let definition = define(unroll, reuse);
+    let native = panels.then(|| products::bind(&definition, &schedule));
+    let options = if let Some(binding) = &native { options.with_ptx(binding.clone()) } else { options };
     let compiled = Compiler::from_env()
         .compile_peer_with_options(&definition, Target::new(10, 0).unwrap(), &options, &schedule)
         .unwrap();
@@ -294,11 +344,15 @@ fn measure<const N: usize>(
     let digest = hex::encode(Sha256::digest(compiled.artifact().bytes()));
 
     // Exercise the restored artifact and reject a fallback to the ordinary Tile IR launch.
-    let compiled = if panels {
+    let compiled = if let Some(binding) = &native {
         let start = Instant::now();
-        let restored =
-            CompiledPeerKernel::from_manifest(&definition, compiled.manifest(), compiled.artifact().bytes().to_vec())
-                .unwrap();
+        let restored = CompiledPeerKernel::from_manifest_with_ptx(
+            &definition,
+            compiled.manifest(),
+            compiled.artifact().bytes().to_vec(),
+            binding,
+        )
+        .unwrap();
         println!("peer restore_ns {}", start.elapsed().as_nanos());
         let launch = restored.artifact().launch_dimensions();
         assert_eq!(restored.uses_per_shard_launches(), matches!(case, Case::PanelGather { .. }));
@@ -309,7 +363,17 @@ fn measure<const N: usize>(
             println!("peer blocks_per_shard {}", launch.grid()[0]);
         }
         println!("peer block_threads {}", launch.block()[0]);
-        println!("peer pipeline_stages {}", schedule.pipeline_stages().unwrap());
+        println!("peer pipeline_stages 3");
+        restored
+    } else if tile {
+        let restored =
+            CompiledPeerKernel::from_manifest(&definition, compiled.manifest(), compiled.artifact().bytes().to_vec())
+                .unwrap();
+        assert!(restored.uses_per_shard_launches());
+        let launch = restored.artifact().launch_dimensions();
+        assert_eq!(launch.block(), [1, 1, 1]);
+        println!("peer blocks_per_shard {}", launch.grid()[0]);
+        println!("peer block_threads {}", launch.block()[0]);
         restored
     } else {
         compiled
@@ -356,6 +420,10 @@ fn measure<const N: usize>(
         Case::PackedGather => "ryft_packed_gather",
         Case::PackedLocal => "ryft_packed_local",
         Case::PanelLocal => "ryft_panel_local",
+        Case::TileGather { schedule, .. } => {
+            println!("peer gather_overlap {}", schedule == CudaCollectiveSchedule::Overlapped);
+            "ryft_tile"
+        }
         Case::PanelGather { schedule, persistent } => {
             let overlap = schedule == CudaCollectiveSchedule::Overlapped;
             println!("peer gather_overlap {overlap}");
@@ -368,7 +436,7 @@ fn measure<const N: usize>(
         }
     };
     println!("peer unroll {}", if unroll { 2 } else { 1 });
-    println!("peer row_group {}", if reuse || panels { 2 } else { 1 });
+    println!("peer row_group {}", if reuse || panels || tile { 2 } else { 1 });
     println!("peer pointer_loads {:?}", options.pointer_loads());
     println!("peer occupancy {}", options.occupancy().unwrap_or(0));
     println!("peer tma_stores {}", options.tma_stores());
@@ -388,6 +456,30 @@ fn test_peer() {
 #[test]
 fn test_staged() {
     measure_gather(Case::Staged);
+}
+
+/// Compare a Tile IR variant against both native launch schedules with the same inputs and reference.
+#[test]
+fn test_tile() {
+    let variant = env::var("RYFT_COLLECTIVE_TILE").unwrap();
+    let schedule = match env::var("RYFT_COLLECTIVE_COPY").unwrap().as_str() {
+        "serial" => CudaCollectiveSchedule::Serial,
+        "overlap" => CudaCollectiveSchedule::Overlapped,
+        _ => panic!("unknown copy schedule"),
+    };
+    let persistent = env::var("RYFT_COLLECTIVE_WORKERS").unwrap() == "148";
+    let inputs = Inputs::read();
+    let matrix = ArrayType::new_static(DataType::BF16, [WIDTH, WIDTH]);
+    let shards = shards(&inputs, &matrix);
+    measure(Case::TileGather { schedule, persistent }, &inputs, &shards, |unroll, _| {
+        let define = match variant.as_str() {
+            "flat2_1" => flat_product::definition::<2>,
+            "flat4_1" => flat_product::definition::<4>,
+            _ if unroll => shared_product::definition::<2, 2>,
+            _ => shared_product::definition::<2, 1>,
+        };
+        define(&matrix, &matrix).unwrap()
+    });
 }
 
 /// The three-stage schedules use the ordinary dense product with paired rows and no loop unrolling.

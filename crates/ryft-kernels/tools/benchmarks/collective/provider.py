@@ -23,12 +23,12 @@ import run
 def build(directory, peer):
     """Register the test only in a temporary workspace. No CUDA toolkit or extra dependencies are needed to build."""
     workspace = run.copy_workspace(directory)
-    tests = workspace / "crates/ryft-cuda/tests"
-    tests.mkdir(exist_ok=True)
+    tests = workspace / "crates/ryft-cuda/tests/provider"
+    tests.mkdir(parents=True, exist_ok=True)
     source = workspace / "crates/ryft-kernels/tools/benchmarks/collective/provider.rs"
-    shutil.copy(source, tests / "provider.rs")
+    shutil.copy(source, tests / "main.rs")
     if peer:
-        for name in ("packing.rs", "peer.rs"):
+        for name in ("packing.rs", "peer.rs", "products.rs", "product.ptx"):
             shutil.copy(source.with_name(name), tests / name)
     run.resolve_workspace(workspace, "ryft-cuda")
     features = "cutile" if peer else "collectives"
@@ -40,8 +40,8 @@ def build(directory, peer):
     # Hash and run the private copy throughout the comparison.
     binary = Path(shutil.copy2(binary, directory / Path(binary).name))
     if peer:
-        # Check host layouts and the inline dot in a separate process before any GPU measurements.
-        subprocess.run([binary, "packing::tests::"], stdout=sys.stderr, check=True, timeout=600)
+        # Check host layouts, the inline dot and native bindings before any GPU measurements.
+        subprocess.run([binary, "packing::tests::", "products::tests::"], stdout=sys.stderr, check=True, timeout=600)
     return binary
 
 
@@ -84,6 +84,11 @@ def measure(binary, directory, reverse, case, tuned, reuse):
                RYFT_COLLECTIVE_ORDER="reverse" if reverse else "forward",
                RYFT_COLLECTIVE_TUNED="1" if tuned else "0", RYFT_COLLECTIVE_REUSE="1" if reuse else "0")
     test = "test_provider" if case == "provider" else f"peer::test_{case}"
+    if case in summarize.TILE_CASES:
+        mode, unroll, workers, copy = summarize.TILE_CASES[case]
+        env.update(RYFT_COLLECTIVE_TILE=f"{mode}_{unroll}", RYFT_COLLECTIVE_WORKERS=str(workers),
+                   RYFT_COLLECTIVE_COPY=copy)
+        test = "peer::test_tile"
     output = subprocess.check_output([binary, "--nocapture", "--exact", test], text=True, env=env, timeout=600)
     if "test result: ok. 1 passed" not in output:
         raise ValueError("provider validation did not run")
@@ -91,6 +96,8 @@ def measure(binary, directory, reverse, case, tuned, reuse):
     for line in output.splitlines():
         if line.startswith("provider " if case == "provider" else "peer "):
             _, key, value = line.split(maxsplit=2)
+            if key == "ryft_tile" and case in summarize.TILE_CASES:
+                key = "ryft_" + case
             result[key] = json.loads(value)
     return dict(result, reverse=reverse)
 
@@ -109,7 +116,14 @@ def main():
     parser.add_argument("--panels", action="store_true", help="add the three-stage resident product (implies --packed)")
     parser.add_argument("--overlap", action="store_true", help="compare copy schedules (implies --panels)")
     parser.add_argument("--persistent", action="store_true", help="also use 148 persistent workers (implies --overlap)")
+    parser.add_argument("--tile-schedules", nargs="*", choices=summarize.TILE_MODES,
+                        help="compare selected Tile IR schedules or all modes if omitted (implies --persistent)")
     args = parser.parse_args()
+    if args.tile_schedules is not None:
+        args.persistent = True
+        args.tile_schedules = args.tile_schedules or list(summarize.TILE_MODES)
+        if len(set(args.tile_schedules)) != len(args.tile_schedules):
+            parser.error("repeated Tile IR schedule")
     if args.persistent:
         args.overlap = True
     if args.overlap:
@@ -137,6 +151,12 @@ def main():
             check_fabric(settings["devices"])
         binary = build(directory, peer)
         prepare(directory, settings)
+        if args.panels:
+            # Exercise short and uneven native loops against the portable implementations before timing.
+            output = subprocess.check_output([binary, "--ignored", "--test-threads=1", "products::tests::"],
+                                             text=True, timeout=600)
+            if "test result: ok. 2 passed" not in output:
+                raise ValueError("native product validation did not run")
         elements = settings["size"] ** 2
         size = 16 * elements
         result = dict(settings=settings, binary_sha256=run.analyze.digest(binary), trials=[],
@@ -165,10 +185,17 @@ def main():
             result["panel_local"] = dict(trials=[], resident_bytes_per_rank=14 * elements)
             cases.append("panel_local")
         if args.overlap:
-            # Each rank maps both shards of A and its own shard of B.
+            # Each rank maps all of A and its own shard of B.
+            result["tensor_maps_per_rank"] = 2
             gathers = summarize.SHARD_GATHERS if args.persistent else summarize.PANEL_GATHERS
+            storage = 14 * elements + result["tensor_maps_per_rank"] * 128
             for case in gathers:
-                result[case] = dict(trials=[], resident_bytes_per_rank=14 * elements + 3 * 128)
+                result[case] = dict(trials=[], resident_bytes_per_rank=storage)
+                cases.append(case)
+        if args.tile_schedules:
+            result["tile_modes"] = args.tile_schedules
+            for case in summarize.tile_cases(args.tile_schedules):
+                result[case] = dict(trials=[], resident_bytes_per_rank=14 * elements)
                 cases.append(case)
         for reverse in (False, True):
             for case in reversed(cases) if reverse else cases:

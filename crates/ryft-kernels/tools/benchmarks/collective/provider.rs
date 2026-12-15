@@ -12,6 +12,8 @@ use ryft_kernels::KernelPending;
 mod packing;
 #[cfg(feature = "cutile")]
 mod peer;
+#[cfg(feature = "cutile")]
+mod products;
 
 const WIDTH: usize = 4096;
 const PERIOD: usize = 251;

@@ -16,6 +16,25 @@ CASES = {"xla": ["xla", "xla_split"], "native": ["whole", "serial", "overlap"], 
 PANEL_GATHERS = ("panel_serial", "panel_gather")
 PERSISTENT_GATHERS = ("persistent_serial", "persistent_gather")
 SHARD_GATHERS = PANEL_GATHERS + PERSISTENT_GATHERS
+TILE_MODES = ("ordinary", "static", "tuned", "mixed", "cluster2", "cluster4", "flat2", "flat4")
+
+
+def tile_cases(modes):
+    """Enumerate both copy orders for every selected implementation and worker count."""
+    cases = {}
+    for mode in modes:
+        if mode not in TILE_MODES:
+            raise ValueError("unknown Tile IR schedule")
+        flat = mode.startswith("flat")
+        for unroll in (1,) if flat else (1, 2):
+            for workers in (0,) if flat else (0, 148):
+                for copy in ("serial", "overlap"):
+                    label = f"tile_{mode}_{unroll}_{workers}_{copy}"
+                    cases[label] = (mode, unroll, workers, copy)
+    return cases
+
+
+TILE_CASES = tile_cases(TILE_MODES)
 
 
 def validate(trial, backend, reverse, profiled):
@@ -130,7 +149,11 @@ def add_provider(directory, summary):
             raise ValueError("packing requires the packed controls and the original gather comparison")
         for label in comparisons:
             record = result[label]
-            storage = 14 * elements + (3 * 128 if label in SHARD_GATHERS else 0)
+            # Older records used one tensor map per shard of A. A single full-matrix map now covers both.
+            maps = result.get("tensor_maps_per_rank", 3)
+            if "tensor_maps_per_rank" in result and (type(maps) is not int or maps != 2):
+                raise ValueError("unexpected tensor map count")
+            storage = 14 * elements + (maps * 128 if label in SHARD_GATHERS else 0)
             if record["resident_bytes_per_rank"] != storage:
                 raise ValueError(f"unexpected {label} resident storage")
             summary[label] = dict(resident_bytes_per_rank=storage)
@@ -145,9 +168,37 @@ def add_provider(directory, summary):
         if len({summary[label]["cubin_sha256"] for label in cases}) != len(cases):
             raise ValueError("different products require distinct cubins")
 
+    modes = result.get("tile_modes", [])
+    if not isinstance(modes, list) or any(mode not in TILE_MODES for mode in modes) or len(set(modes)) != len(modes):
+        raise ValueError("invalid Tile IR schedule selection")
+    cases = tile_cases(modes)
+    if {key for key in result if key.startswith("tile_") and key != "tile_modes"} != cases.keys():
+        raise ValueError("missing or unexpected Tile IR comparisons")
+    for label, (_, _, _, copy) in cases.items():
+        record = result[label]
+        if "persistent_gather" not in summary or record["resident_bytes_per_rank"] != 14 * elements:
+            raise ValueError("Tile IR comparisons require native controls and dense arrays")
+        summary[label] = dict(resident_bytes_per_rank=14 * elements)
+        add_trials(summary, record["trials"], label, ["ryft_" + label])
+        if copy == "overlap":
+            serial = label.removesuffix("overlap") + "serial"
+            if summary[serial]["cubin_sha256"] != summary[label]["cubin_sha256"]:
+                raise ValueError("both copy schedules must use the same Tile IR cubin")
+
 
 def schedule(provider, label):
     """Return the exact fields recorded by each generation of the cuTile runner."""
+    if label in TILE_CASES:
+        mode, unroll, workers, copy = TILE_CASES[label]
+        tiles = 1024 // {"flat2": 2, "flat4": 4}.get(mode, 1)
+        expected = dict(unroll=unroll, occupancy=2 if mode == "tuned" else 0, tma_stores=True, row_group=2,
+                        pointer_loads=[1] if mode in ("mixed", "tuned") else [], block_threads=1,
+                        cluster_size={"cluster2": 2, "cluster4": 4}.get(mode, 0),
+                        static_shapes=mode not in ("ordinary", "tuned"),
+                        blocks_per_shard=workers or tiles, gather_overlap=copy == "overlap")
+        if workers:
+            expected["persistent_workers"] = workers
+        return expected
     if label == "panel_local" or label in SHARD_GATHERS:
         expected = dict(unroll=1, occupancy=0, tma_stores=True, row_group=2, pointer_loads=[],
                         pipeline_stages=3, block_threads=192)
@@ -190,7 +241,7 @@ def add_trials(summary, trials, label, names):
                         raise ValueError(f"unexpected {label} staging layout")
             keys = trial.keys() & {"unroll", "occupancy", "tma_stores", "row_group", "pointer_loads",
                                    "pipeline_stages", "block_threads", "blocks_per_shard", "gather_overlap",
-                                   "persistent_workers"}
+                                   "persistent_workers", "static_shapes", "cluster_size"}
             if keys != expected.keys():
                 raise ValueError(f"incomplete or unexpected {label} schedule")
             for key, value in expected.items():
