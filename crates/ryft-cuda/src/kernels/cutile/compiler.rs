@@ -366,9 +366,11 @@ impl Compiler {
 
         self.validate_progress(deadline)?;
 
+        // On Windows, `process-wrap` assigns the suspended compiler to a job before it can spawn descendants. Its Unix
+        // `try_wait` can reap the leader too early, so we use `waitid` with `WNOWAIT` to keep the group ID reserved
+        // until we signal the group.
         #[cfg(unix)]
         let child = command.env("TMPDIR", directory).process_group(0).spawn();
-
         #[cfg(windows)]
         let child = {
             command.env("TEMP", directory).env("TMP", directory);
@@ -376,7 +378,6 @@ impl Compiler {
                 command.env("SystemRoot", root);
             }
 
-            // The wrapper starts the process suspended so it cannot spawn a child before joining the job.
             CommandWrap::from(command).wrap(JobObject).spawn()
         };
 
