@@ -42,10 +42,10 @@
 //! thread to one through eight committed groups. The default is one. Issue two copies to distinct scratch
 //! allocations before the first wait and select depth two to overlap the second transfer with use of the
 //! first result. Each wait publishes its completed prefix to the block. The remaining copies still reserve
-//! their destinations. Static source windows support 4- and 8-byte elements, plus aligned BF16 pairs with
+//! their destinations. Static source windows support 4- and 8-byte elements, plus aligned F16 or BF16 pairs with
 //! scalar cleanup of a final unpaired element.
 //!
-//! A bounded loop directly in the entry region can copy complete contiguous F32 or BF16 tiles from a
+//! A bounded loop directly in the entry region can copy complete contiguous F32, F16 or BF16 tiles from a
 //! read-only input. After any static leading indices, one scalar I64 index selects the tile along the
 //! next leading axis. Each iteration copies into whole, 16-byte aligned scratch buffers allocated in
 //! the body and waits for all copies before reuse. This requires one block per cluster, a body without
@@ -489,7 +489,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let mut dot = false;
         let mut copy = false;
         let mut groups = false;
-        // A lone BF16 value uses scalar cleanup only. Empty windows cannot produce any copy groups either.
+        // A lone 16-bit value uses scalar cleanup only. Empty windows cannot produce any copy groups either.
         let issues_group = |id: InstructionId| {
             let destination = body.instruction(id).unwrap().inputs()[1];
             let destination = body.region(id.region()).unwrap().atoms()[destination.index()].r#type();
@@ -497,7 +497,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             let array = reference.referent();
             let count = array.element_count().ok().flatten().unwrap_or(0);
             match array.data_type() {
-                DataType::BF16 => count >= 2,
+                DataType::F16 | DataType::BF16 => count >= 2,
                 data_type => count != 0 && matches!(data_type.bit_width(), 32 | 64),
             }
         };

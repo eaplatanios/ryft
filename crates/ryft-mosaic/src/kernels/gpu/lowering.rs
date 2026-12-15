@@ -2049,7 +2049,7 @@ mod tests {
         Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
         DimensionValue, DimensionVariable, EffectClasses, GuardOperation, Layout, MAX_DIMENSION_EXTENT,
         NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceAtomicAddUpdate, ReferenceRead,
-        ReferenceWrite, ReferenceWriteOperation, RegionId, Reshape, StridedLayout, WhileOperation, bf16,
+        ReferenceWrite, ReferenceWriteOperation, RegionId, Reshape, StridedLayout, WhileOperation, bf16, f16,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation,
@@ -2495,12 +2495,14 @@ mod tests {
         let target = Target::new(12, 1).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(2).unwrap());
-        for (data_type, width) in [(DataType::F32, 1), (DataType::BF16, 2)] {
+        for (data_type, width) in [(DataType::F32, 1), (DataType::F16, 2), (DataType::BF16, 2)] {
             let mut storage = Vec::new();
             for tiles in [4, 64, 65] {
                 let input = ArrayType::new_static(data_type, [3, tiles, 2, 4]);
                 let definition = if data_type == DataType::F32 {
                     loop_copies::definition::<f32>(&input).unwrap()
+                } else if data_type == DataType::F16 {
+                    loop_copies::definition::<f16>(&input).unwrap()
                 } else {
                     loop_copies::definition::<bf16>(&input).unwrap()
                 };
@@ -2589,7 +2591,7 @@ mod tests {
         }
         assert_eq!(
             rejection(&input(2, 127)),
-            ("async_copy", "BF16 copy rows must start at four-byte boundaries in every program".to_owned())
+            ("async_copy", "16-bit copy rows must start at four-byte boundaries in every program".to_owned())
         );
     }
 
@@ -3977,8 +3979,8 @@ mod tests {
 
     #[test]
     fn test_validate_rejects_async_copy_element_types() {
-        // Half precision uses a different transport. The paired path currently admits BF16.
-        let r#type = ArrayType::new_static(DataType::F16, [4]);
+        // Single-byte elements have no grouped transport.
+        let r#type = ArrayType::new_static(DataType::U8, [4]);
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
@@ -3999,7 +4001,7 @@ mod tests {
             validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .map_err(Error::into_cause),
             Err(Error::Unsupported { operation: "async_copy", reason })
-                if reason == "native async copies require 4- or 8-byte elements or aligned BF16 pairs",
+                if reason == "native async copies require 4- or 8-byte elements or aligned F16 or BF16 pairs",
         ));
     }
 

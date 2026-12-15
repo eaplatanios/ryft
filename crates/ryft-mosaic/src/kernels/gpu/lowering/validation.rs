@@ -704,7 +704,7 @@ fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &Verifie
                 && uses[operand.index()] == 1
                 && operation.transforms().is_empty()
                 && source.access() == KernelParameterAccess::ReadOnly
-                && source.r#type().data_type() == DataType::BF16
+                && matches!(source.r#type().data_type(), DataType::F16 | DataType::BF16)
                 && super::memory::validate_group(source, &[], call.grid()).is_ok()
         });
         if !eligible {

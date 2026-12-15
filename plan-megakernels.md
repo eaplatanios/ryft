@@ -6,10 +6,11 @@
 **[Phases 1–4 are implemented](#implementation-status).** A kernel author can now qualify several definitions
 against one ordinary implementation and deploy the measured choice.
 [Phase 5](#phase-5--rotating-buffers-and-warp-specialization) now has bounded tile loops and a verified
-Mosaic copy path. [Phase 6](#phase-6--bounded-persistent-workers) adds checked cyclic grids and exact
-schedule replay. The Spark comparisons favor static assignment. Prepared dispatch and both pipeline forms
-remain opt-in. Warp specialization, physical counters and execution on three other target classes still need
-hardware access. The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
+Mosaic copy path. The [B200 qualification](#b200-qualification) adds fixed series of tensor memory products,
+bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-persistent-workers) adds
+checked cyclic grids and exact schedule replay. Both machines favor static assignment. A two-GPU experiment
+supports pursuing a CUDA provider in Phase 8. Hardware qualification still needs Hopper and AMD GPUs.
+The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
 Keep Inkling 2 Mini as a benchmark workload.
 
@@ -30,10 +31,10 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 2     | Dispatch cost, physical traffic and replay | 2A now, 2B after 1 and 2A            |
 | 3     | Pallas, Triton and hardware comparisons    | Start with 1, repeat after changes   |
 | 4     | Finite native tile pipeline                | Use the controls from 3              |
-| 5     | Rotating tile loop and warp roles          | Loop implemented, warp roles gated   |
+| 5     | Rotating tile loop and warp roles          | Bounded warp roles tested on B200    |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
-| 8     | Native device communication                | Conditional on a topology bottleneck |
+| 8     | Native device communication                | Two-rank B200 control passed         |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
@@ -114,7 +115,9 @@ ordinary down unless a new comparison clears the [existing gate](#projection-bou
       copy, completion, wakeup, publication and drain. Track slot starvation, queue occupancy and bytes.
       Use paired controls to isolate device unpacking and dense result assembly. Correlate device events to
       requests. Report CPU and GPU intervals separately and count overlapping intervals once.
-- [ ] On a runner with authorized hardware counters, measure physical reads and writes, cache behavior,
+- [x] Measure [B200 physical traffic](#b200-qualification), L2 hit rates, occupancy and warp stalls for
+      the ordinary and fused controls with separate timing runs. Keep the exact launch and replay records.
+- [ ] Repeat with a fixed XLA algorithm and warm-cache controls. Measure physical reads and writes, cache behavior,
       occupancy and warp stalls for the ordinary step and selected kernels. Record metric definitions,
       replay passes and launch identities. Use a separate unprofiled run for latency. Keep the original
       Stage 0 item open if Spark permissions still prevent access. Qualify another target separately.
@@ -177,7 +180,8 @@ traffic. Keep inline available when tail latency or contention outweighs the gai
       supported. Include required rejection of WGMMA and tensor memory on GB10.
 - [ ] Run the Triton/ROCm launcher and artifact test on an AMD device.
 - [ ] Run WGMMA on a compatible Hopper target.
-- [ ] Run the tensor-memory path on a supported target.
+- [x] Run tensor memory on [B200](#b200-qualification). Check the matrix instructions, completion, reload,
+      exact results, input preservation and the unsupported WGMMA path.
 
 **Exit.** A reader can reproduce every comparison and identify unsupported rows. Report device spans and
 whole-call results even when they disagree. Hardware availability controls qualification. Do not infer a
@@ -233,14 +237,15 @@ loops as the first comparison for explicit scheduling.
 - [ ] Reopen cross-window transfers only when the drained boundary measurably limits a competitive workload.
       A group that survives a backedge needs explicit generation and phase tracking, producer and consumer
       sets, uniform barriers and delayed release through the last asynchronous matrix read.
-- [ ] Lower one eligible Mosaic path with asynchronous global-to-shared transfers, pipelined matrix work and
+- [x] Lower one eligible Mosaic path with asynchronous global-to-shared transfers, pipelined matrix work and
       distinct producer and consumer warps. Check descriptor lifetimes, phase advancement and cleanup on
       short loops. Compare a shared-work schedule against specialized warps on the same hardware. Use the
       [Pallas Mosaic GPU pipeline](https://docs.jax.dev/en/latest/pallas/gpu/pipelining.html) as a control.
 
-**Remaining gate.** The pinned Mosaic compiler rejected both `wgmma` and `tcgen05` on GB10. Qualify
-asynchronous matrix work on an admitted target before adding warp roles. Compare to the fastest ordinary
-loop as well as the finite pipeline, and include short sequences, tails and the cost of synchronization.
+**Remaining gate.** The [B200 comparison](#b200-qualification) qualifies bounded accumulation on one
+block. Each product still waits for its predecessor before reusing the packed operands. No outstanding
+group survives a loop backedge. Require evidence that a boundary drain limits an otherwise competitive
+loop before adding generation tracking across windows. Keep dedicated producer warps opt-in.
 
 ## Phase 6 — Bounded persistent workers
 
@@ -300,11 +305,12 @@ Keep this work in the existing crates. Do not add a serving runtime to qualify a
 
 ## Phase 8 — One native device communication path
 
-**Start when** a two-device trace attributes a material, recoverable gap to communication. Keep the ordinary
+**The [two-rank B200 control](#b200-qualification) passed.** A native CUDA provider still needs the
+lifetime and failure contracts below. Keep the ordinary
 XLA collective as the baseline. The existing [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
 coordinates host transfers and can supply a correctness control.
 
-- [ ] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
+- [x] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
       explicit XLA communication, separate communication and compute, and overlapped execution. Include a
       [Pallas collective comparison](https://docs.jax.dev/en/latest/pallas/gpu/collective_matmul.html)
       only with compatible hardware and semantics.
@@ -1185,11 +1191,9 @@ tests, 18 XLA tests and 26 doctests were ignored. Strict library Clippy and rust
 macros and Mosaic. Test Clippy retained existing warnings. The Spark passed all 23 tests in the worker,
 queue, persistent and tile suites with all three CUDA paths enabled.
 
-The first milestone leaves hardware qualification open above. Phase 5 now covers windowed rotation with
-ordinary consumers. Its original 8,785-line allowance included new operations, interpretation and serialization.
-Reusing existing regions removed that work for windowed rotation. If the hardware and performance gates open,
-allow roughly 5,000–8,000 more nonblank lines for lifetimes across windows, native asynchronous matrix
-consumers, warp roles and their qualification. Reassess after selecting the hardware and instruction family.
+The original Phase 5 allowance included new operations, interpretation and serialization. Existing regions,
+borrowed references and tensor memory operations cover bounded rotation and warp roles. Re-estimate only
+the unimplemented cross-window work if the performance gate opens.
 The original budgets for Phases 6, 8 and 9 total 34,722 lines. The conditional Phase 6 budgets include
 device protocols that the measurements did not justify. Re-estimate them if a workload opens those gates.
 Keep 960 lines for the Phase 7 kernel comparison once the service is available.

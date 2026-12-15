@@ -5,6 +5,7 @@
 //! before the address calculation checks the runtime extents of the original parameter.
 
 use cutile_ir::ir::ScalarType;
+
 use ryft_core::{ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, ComparisonDirection, DataType};
 
 use crate::kernels::cutile::Error;
@@ -17,10 +18,12 @@ impl Value {
     /// axes move. The enclosing limits and the validity of any fixed coordinates still constrain the access.
     pub(super) fn offset_window(&self, shape: &[usize], offsets: &[Self]) -> Result<Self, Error> {
         let Self::Reference { parameter, starts, limits, axes, fixed, validity, .. } = self else { unreachable!() };
+
         let mut offset_starts = Vec::with_capacity(starts.len());
         for (start, offset) in starts.iter().zip(offsets) {
             offset_starts.push(Expression::add(start.clone(), offset.expression()?.clone()));
         }
+
         Ok(Self::Reference {
             parameter: *parameter,
             starts: offset_starts,
@@ -47,6 +50,7 @@ impl Lowering {
         if extent == 0 {
             return Err(unsupported(operation, "cannot index an empty reference axis"));
         }
+
         let mut index = self.converted(operation, index, data_type, DataType::I64)?;
         if data_type.is_signed() {
             let zero = self.function.scalar(ScalarType::I64, 0)?;
@@ -119,6 +123,7 @@ impl Lowering {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -154,7 +159,9 @@ impl Lowering {
         let Value::Reference { parameter, starts, shape, limits, axes, fixed, validity } = reference else {
             unreachable!()
         };
+
         validate_tile(operation, shape)?;
+
         if fixed.is_empty() {
             return Ok((*parameter, vec![Expression::dimension(0)], Expression::TRUE));
         }
@@ -359,6 +366,7 @@ impl Lowering {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrValue, ArraySliceAxis, ArrayType, Placeholder, ProgramBuilder, ReferenceReadOperation,
         ReferenceWriteOperation, Typed,

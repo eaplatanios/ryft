@@ -91,8 +91,8 @@ across warps and `specialized` assigns three producer warps. Every reloaded exec
 integer reference exactly in F32 and preserve both input sets. Four warmups precede 32 synchronized calls per
 variant, rotating which variant runs first.
 
-Before timing, both builds also check a seven-product series under a 16 KiB shared memory budget. The test
-changes the inputs across repeated calls and checks all three producer warp counts. The separate
+Before timing, both builds check seven-product series in F16 and BF16 under a 16 KiB shared memory budget.
+The test changes the inputs across repeated calls and checks all three producer warp counts. The separate
 [Pallas control](pallas/USAGE.md) uses the timed shapes and the same exact samples.
 
 For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting

@@ -92,6 +92,7 @@ use std::iter::repeat_n;
 use std::ops::{Range, RangeInclusive};
 
 use cutile_ir::ir::ScalarType;
+
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
     AtomId, CONSTANT_OPERATION_NAME, ComparisonDirection, Concretizable, DataType, DimensionOperation, DimensionValue,
@@ -112,8 +113,6 @@ use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, val
 
 pub mod memory;
 pub mod reductions;
-
-// TODO(eaplatanios): Review this module.
 
 /// Checked Tile IR and the exact logical parameter ABI of its entry function.
 #[derive(Debug)]
@@ -209,6 +208,7 @@ pub(super) fn lower(
     }
 
     let mut grid = launch_grid(kernel)?;
+
     // A verified kernel has a grid with static extents.
     let extents = call.grid().static_extents().unwrap();
 
@@ -2477,6 +2477,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AbsOperation, AddOperation, AndOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         ArraySliceAxis, AssertOperation, Atan2Operation, BroadcastLikeOperation, BroadcastOperation, CeilOperation,

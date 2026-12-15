@@ -13,8 +13,8 @@ use ryft::mosaic::kernels::gpu::{
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::KernelCompilerBinding;
 use ryft::{
-    Add, Array, ArrayIrType, ArrayType, DataType, Dot, DotDimensionNumbers, ParameterProjection, ProgramError,
-    ProjectedValue, StagingContext, Tracer, bf16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, DataType, Dot, DotDimensionNumbers, ParameterProjection,
+    ProgramError, ProjectedValue, StagingContext, Tracer, bf16, f16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, run, sample_digest};
@@ -77,19 +77,19 @@ fn pipelined(
 
 /// Seven products exercise both alternating buffers with different contents on reuse and an odd tail.
 #[kernel(extension = GpuOperation)]
-fn series(
-    #[input(data_type = BF16, rank = 2)] a: &Array,
-    #[input(data_type = BF16, rank = 2)] b: &Array,
-    #[input(data_type = BF16, rank = 2)] c: &Array,
-    #[input(data_type = BF16, rank = 2)] d: &Array,
+fn series<T: ArrayElement>(
+    #[input(data_type = T, rank = 2)] a: &Array,
+    #[input(data_type = T, rank = 2)] b: &Array,
+    #[input(data_type = T, rank = 2)] c: &Array,
+    #[input(data_type = T, rank = 2)] d: &Array,
     #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
 ) {
     output.store(tmem_matmul_sum([&a, &c, &c, &a, &a, &c, &a], [&b, &d, &d, &b, &b, &d, &b]));
 }
 
 /// The prime period exceeds both dimensions. Every row and column is distinct, all inputs fit exactly
-/// in BF16, and every partial sum has magnitude at most 7 × 16 × 125², well inside the exact F32 integer range.
-fn sample(counts: &[i32], seed: usize) -> Sample {
+/// in F16 and BF16, and every partial sum has magnitude at most 7 × 16 × 125², well inside the exact F32 integer range.
+fn sample<T: ArrayElement>(counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
     let mut inputs = Vec::with_capacity(counts.len() * 2);
     let mut expected = vec![0i32; ROWS * COLUMNS];
     for (pair, count) in counts.iter().enumerate() {
@@ -105,7 +105,7 @@ fn sample(counts: &[i32], seed: usize) -> Sample {
                 }
             }
         }
-        let encode = |values: Vec<i32>| values.into_iter().map(|v| bf16::from_f32(v as f32)).collect();
+        let encode = |values: Vec<i32>| values.into_iter().map(|v| convert(v as f32)).collect();
         inputs.push(Array::matrix(ROWS, CONTRACTION, encode(left)).unwrap());
         inputs.push(Array::matrix(CONTRACTION, COLUMNS, encode(right)).unwrap());
     }
@@ -145,7 +145,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
         if reverse {
             variants.reverse();
         }
-        let samples = [0, 1].map(|seed| sample(&[1, 1][..products], seed));
+        let samples = [0, 1].map(|seed| sample(&[1, 1][..products], seed, bf16::from_f32));
         let digest = sample_digest(&samples);
         let mut programs = Vec::new();
         for (variant, definition, schedule) in variants {
@@ -186,39 +186,45 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
+/// Exercise both half-precision encodings under the same bounded storage and warp schedules.
+fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
+    let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
+    let left = ArrayType::new_static(T::data_type(), [ROWS, CONTRACTION]);
+    let right = ArrayType::new_static(T::data_type(), [CONTRACTION, COLUMNS]);
+    let definition = series::definition::<T>(&left, &right, &left, &right).unwrap();
+    for warps in 1..=3 {
+        let schedule = KernelSchedule::new()
+            .with_producer_warps(NonZeroUsize::new(warps).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_maximum_scratch_bytes(16 * 1024);
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+            Compiler,
+            target.clone(),
+            Options::default(),
+            schedule,
+            MosaicGpuCustomCallAdapter,
+            1024,
+        )
+        .unwrap();
+        let program = runner
+            .compile_inputs("series", definition.operation().input_types(), binding, |inputs| {
+                inputs[0].context().call_kernel(&definition, &inputs)
+            })
+            .unwrap();
+        for seed in [0, 1, 0] {
+            let sample = sample(&[4, 3], seed, convert);
+            check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a CUDA 13 device with tensor memory"]
 fn test_tensor_memory_reuse_on_cuda() {
     let mut launched = false;
     run(Backend::Mosaic, |runner| {
-        let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
-        let left = ArrayType::new_static(DataType::BF16, [ROWS, CONTRACTION]);
-        let right = ArrayType::new_static(DataType::BF16, [CONTRACTION, COLUMNS]);
-        let definition = series::definition(&left, &right, &left, &right).unwrap();
-        for warps in 1..=3 {
-            let schedule = KernelSchedule::new()
-                .with_producer_warps(NonZeroUsize::new(warps).unwrap())
-                .with_buffering_depth(NonZeroUsize::new(2).unwrap())
-                .with_maximum_scratch_bytes(16 * 1024);
-            let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-                Compiler,
-                target.clone(),
-                Options::default(),
-                schedule,
-                MosaicGpuCustomCallAdapter,
-                1024,
-            )
-            .unwrap();
-            let program = runner
-                .compile_inputs("series", definition.operation().input_types(), binding, |inputs| {
-                    inputs[0].context().call_kernel(&definition, &inputs)
-                })
-                .unwrap();
-            for seed in [0, 1, 0] {
-                let sample = sample(&[4, 3], seed);
-                check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
-            }
-        }
+        check_series(runner, bf16::from_f32);
+        check_series(runner, f16::from_f32);
         launched = true;
     });
     assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");

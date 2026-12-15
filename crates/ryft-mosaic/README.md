@@ -54,7 +54,7 @@ rejected before native construction.
 
 Asynchronous copies move complete static selections of read-only global windows into private shared scratch.
 For example, two programs can each select a different F32 row of an array of shape `[2, 67]`. The compiler accepts
-matching 4- or 8-byte elements and packs adjacent BF16 pairs into 4-byte transfers. Every BF16 pair must start
+matching 4- or 8-byte elements and packs adjacent F16 or BF16 pairs into 4-byte transfers. Each pair must start
 on a 4-byte boundary in every program. A single row of odd length ends with one scalar transfer.
 For multiple odd-length rows, pad the physical rows to an even width and mask or zero their padding explicitly.
 For a partially masked window, copy the in-bounds prefix and read the remaining elements with a padded load.
@@ -169,7 +169,7 @@ fn sum_products(
 ```
 
 The helper loads each pair after the previous product commits. On a single block of four warps, the compiler can
-issue asynchronous copies for complete, aligned BF16 windows of read-only parameters. A buffering depth of two
+issue asynchronous copies for complete, aligned F16 or BF16 windows of read-only parameters. A buffering depth of two
 keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
 producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero
 issues the matrix instructions. Check the compiler report before relying on a choice. A longer series increases the staged

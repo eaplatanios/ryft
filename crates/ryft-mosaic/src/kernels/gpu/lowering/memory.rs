@@ -171,7 +171,7 @@ fn source_axes(
         .ok_or_else(|| copy_error("native async copies require static source selections"))
 }
 
-/// Proves that a selected BF16 pair is adjacent and aligned in both arrays, including after translating the
+/// Proves that a selected F16 or BF16 pair is adjacent and aligned in both arrays, including after translating the
 /// source to any program in the grid. Checking stride parity avoids forming a potentially overflowing offset.
 pub(super) fn validate_group(
     source: &KernelParameter,
@@ -183,8 +183,8 @@ pub(super) fn validate_group(
     let (axes, counts) = validate_source_window(source, transforms, grid)?;
     match r#type.data_type() {
         DataType::I32 | DataType::U32 | DataType::F32 | DataType::I64 | DataType::U64 | DataType::F64 => return Ok(()),
-        DataType::BF16 => {}
-        _ => return Err(copy_error("native async copies require 4- or 8-byte elements or aligned BF16 pairs")),
+        DataType::F16 | DataType::BF16 => {}
+        _ => return Err(copy_error("native async copies require 4- or 8-byte elements or aligned F16 or BF16 pairs")),
     }
     if axes.iter().any(|axis| axis.size() == 0) || axes.iter().all(|axis| axis.size() == 1) {
         return Ok(());
@@ -207,7 +207,7 @@ pub(super) fn validate_group(
         odd_stride &= !shape.dimensions()[dimension].is_multiple_of(2);
     }
     if odd_origin || !aligned_rows {
-        return Err(copy_error("BF16 copy rows must start at four-byte boundaries in every program"));
+        return Err(copy_error("16-bit copy rows must start at four-byte boundaries in every program"));
     }
     Ok(())
 }
@@ -278,14 +278,14 @@ pub(super) fn validate_loop_copy<Extension: KernelExtension>(
         || inputs.len() != 3
         || transforms.len() > shape.len()
         || shape.contains(&0)
-        || !matches!(r#type.data_type(), DataType::F32 | DataType::BF16)
+        || !matches!(r#type.data_type(), DataType::F32 | DataType::F16 | DataType::BF16)
         || !r#type
             .static_shape()
             .is_some_and(|root| root.dimensions()[transforms.len()..] == shape[transforms.len()..])
         || !matches!(region.atoms()[inputs[2].index()].r#type().as_ref(),
             ArrayIrType::Array(index) if index.data_type() == DataType::I64 && index.rank() == 0)
     {
-        return Err(copy_error("loop copies require a leading dynamic I64 index and complete F32 or BF16 tiles"));
+        return Err(copy_error("loop copies require a leading dynamic I64 index and complete F32, F16 or BF16 tiles"));
     }
     // Prove alignment and bounds for every possible row, not just for the first iteration.
     validate_group(parameter, &[], definition.operation().grid())
@@ -419,7 +419,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Issues aligned transfers from a verified source to a full scratch allocation. Each thread
-    /// owns its strided set of transfers, including when one instruction packs two adjacent BF16 elements.
+    /// owns its strided set of transfers, including when one instruction packs two adjacent 16-bit elements.
     pub(super) fn async_copy(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -460,9 +460,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a static scratch destination"));
         };
-        // Complete BF16 matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
+        // Complete F16 and BF16 matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
         // so a physical row stride divisible by eight also aligns every program's origin to a 16-byte sector.
-        let width = if data_type != DataType::BF16 {
+        let width = if !matches!(data_type, DataType::F16 | DataType::BF16) {
             1
         } else if matrix_producers.is_some() && super::shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
             8
@@ -858,7 +858,7 @@ mod tests {
         assert!(matches!(
             validate(&definition(1, source, 16), &target, &options),
             Err(Error::Unsupported { operation: "async_copy", reason })
-                if reason == "loop copies require a leading dynamic I64 index and complete F32 or BF16 tiles"
+                if reason == "loop copies require a leading dynamic I64 index and complete F32, F16 or BF16 tiles"
         ));
         assert!(matches!(
             validate(&definition(0, KernelParameterAccess::ReadWrite, 16), &target, &options),
@@ -947,7 +947,7 @@ mod tests {
         assert!(matches!(
             validate_group(&unaligned.parameters()[0], &row(0), &grid),
             Err(Error::Unsupported { reason, .. })
-                if reason == "BF16 copy rows must start at four-byte boundaries in every program"
+                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
         ));
         // An even stride between programs permits a selected odd row length and scalar cleanup.
         let padded = source(2, 127);
@@ -986,7 +986,7 @@ mod tests {
         assert!(matches!(
             validate_group(&source(6, 127).parameters()[0], &[], &grid),
             Err(Error::Unsupported { reason, .. })
-                if reason == "BF16 copy rows must start at four-byte boundaries in every program"
+                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
         ));
     }
 
