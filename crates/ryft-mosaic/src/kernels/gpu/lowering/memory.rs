@@ -1,8 +1,8 @@
 //! Native copies from global to shared memory.
 //!
 //! Ordinary transfers form per-thread groups. Waiting publishes a completed prefix of those groups to the block.
-//! A TMA copy uses a separate transaction barrier and must complete before the next transfer. Both paths record the
-//! destination's storage owner so that reads through aliases participate in synchronization checks.
+//! Each TMA copy uses its own transaction barrier and can complete independently. Both paths record the destination's
+//! storage owner so that reads through aliases participate in synchronization checks.
 
 use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
@@ -333,9 +333,8 @@ fn copy_element(mut index: usize, axes: &[ArraySliceAxis], width: usize) -> Arra
     ArrayReferenceTransform::Slice { axes: selection }
 }
 
-/// The portable verifier reserves the complete pending scratch destination, including aliases. This permits unrelated
-/// work before an ordinary group wait. Initializing another TMA barrier requires a block rendezvous, so each TMA
-/// transfer must complete before the next issue.
+/// Checks the number of outstanding copies in one region. The portable verifier reserves pending destinations,
+/// including aliases, so independent work can proceed until the matching wait.
 pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
     operations: impl IntoIterator<Item = &'o KernelOperation<Extension>>,
     tma: bool,
@@ -346,7 +345,10 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
     let mut last_issue = 0;
     for (index, operation) in operations.into_iter().enumerate() {
         match operation {
-            KernelOperation::AsyncCopy(_) if !tma || pending == 0 => {
+            KernelOperation::AsyncCopy(_) => {
+                if tma && pending == 2 {
+                    return Err((index, copy_error("at most two TMA copies may be pending")));
+                }
                 pending += 1;
                 last_issue = index;
             }
@@ -359,16 +361,6 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
                     return Err((index, error));
                 };
                 pending = remaining;
-            }
-            KernelOperation::Scratch(_)
-            | KernelOperation::Portable(ArrayIrOperation::Dimension(_) | ArrayIrOperation::DimensionSize(_)) => {}
-            _ if tma && pending != 0 => {
-                let error = Error::Unsupported {
-                    operation: operation.name(),
-                    reason: "wait for the pending TMA copy before issuing another copy or doing cooperative work"
-                        .to_owned(),
-                };
-                return Err((index, error));
             }
             _ => {}
         }
@@ -417,13 +409,7 @@ impl<'c, 't> Lowering<'c, 't> {
         bindings: &[Lowered<'c, 't>],
     ) -> Result<Reference<'c, 't>, Error> {
         if !bindings.is_empty() {
-            let mut view = source.clone();
-            let mut bindings = bindings;
-            for transform in transforms {
-                let (indices, remaining) = bindings.split_at(transform.binding_count());
-                view = self.apply_transform(block, &view, transform, indices)?;
-                bindings = remaining;
-            }
+            let mut view = self.apply_transforms(block, source, transforms, bindings)?;
 
             // Every tile has the same layout and an immutable source, so tile zero represents the transfer for
             // synchronization checks. The actual address uses the offset and strides computed above.
@@ -593,6 +579,37 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(CopyToken::Group(token))
     }
 
+    /// Orders each thread's shared-memory accesses before the asynchronous proxy reads or reuses the tile.
+    pub(super) fn fence_async_shared(&self, block: &mut DetachedBlock<'c, 't>) -> Result<(), Error> {
+        block.append_operation(nvvm::fence_proxy(
+            &[],
+            &[],
+            &[
+                ("kind", self.context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared)?.as_ref()),
+                ("space", self.context.nvvm_shared_space_attribute(nvvm::SharedSpace::Cta)?.as_ref()),
+            ],
+            false,
+            self.location,
+        )?)?;
+        Ok(())
+    }
+
+    /// Initializes the barrier once, then orders every thread's previous accesses before issuing the transfer.
+    pub(super) fn initialize_barrier(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        barrier: KernelValue<'c, 't>,
+    ) -> Result<(), Error> {
+        self.with_participants(block, false, false, |lowering, body| {
+            let one = lowering.tma_i32(body, 1)?;
+            body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
+            body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
+            Ok(())
+        })?;
+        self.fence_async_shared(block)?;
+        self.barrier(block)
+    }
+
     /// Issues one whole-window tensor transfer with a leader-owned transaction barrier.
     fn tma_copy(
         &mut self,
@@ -616,13 +633,7 @@ impl<'c, 't> Lowering<'c, 't> {
             0,
             SynchronizationEvent::InitializeBarrier { barrier: owner, arrival_count: 1 },
         )?;
-        self.with_participants(block, false, false, |lowering, body| {
-            let one = lowering.tma_i32(body, 1)?;
-            body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
-            body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
-            Ok(())
-        })?;
-        self.barrier(block)?;
+        self.initialize_barrier(block, barrier)?;
 
         self.record_synchronization(None, 0, SynchronizationEvent::ArriveExpectTransaction { barrier: owner, bytes })?;
         self.record_synchronization(
@@ -717,8 +728,8 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Completes the smallest FIFO prefix that contains the requested token. A wait for a later copy
-    /// or a capacity drain may already have completed it. Publication still uses a CTA barrier.
+    /// Completes one TMA transaction or the smallest FIFO prefix containing an ordinary copy. A CTA barrier
+    /// publishes the result even if a wait for a later group or a capacity drain already completed the copy.
     pub(super) fn wait(&mut self, block: &mut DetachedBlock<'c, 't>, token: CopyToken<'c, 't>) -> Result<(), Error> {
         let token = match token {
             CopyToken::Group(token) => token,
@@ -755,8 +766,9 @@ mod tests {
     };
     use ryft_kernels::{
         AsyncCopyOperation, BoundaryPolicy, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
-        MappingExpression, ParameterWindow, WaitOperation,
+        KernelSchedule, MappingExpression, ParameterWindow, WaitOperation,
     };
+    use ryft_macros::kernel;
     use ryft_mlir::{Block, Context, Module, Operation, Value, WalkOrder, WalkResult};
 
     use crate::kernels::gpu::lowering::tests::lowering;
@@ -1020,18 +1032,14 @@ mod tests {
             ConstantOperation::new(Array::vector(vec![1i32]).unwrap()),
         )));
 
-        // Ordinary groups can overlap. A TMA copy must finish before the next cooperative operation.
-        assert!(validate_async_copies([&copy, &wait, &compute, &copy, &wait], true).is_ok());
-        let overlap = [&copy, &copy, &wait, &compute, &wait];
-        assert!(validate_async_copies(overlap, false).is_ok());
-        let expected = "wait for the pending TMA copy before issuing another copy or doing cooperative work";
+        let overlap = [&copy, &copy, &wait, &compute, &copy, &wait, &wait];
+        assert!(validate_async_copies(overlap, true).is_ok());
+        let three = [&copy, &copy, &copy, &wait, &wait, &wait];
+        assert!(validate_async_copies(three, false).is_ok());
         assert!(matches!(
-            validate_async_copies(overlap, true),
-            Err((1, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })) if reason == expected,
-        ));
-        assert!(matches!(
-            validate_async_copies([&copy, &compute, &wait], true),
-            Err((1, Error::Unsupported { operation: "constant", reason })) if reason == expected,
+            validate_async_copies(three, true),
+            Err((2, Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason }))
+                if reason == "at most two TMA copies may be pending",
         ));
 
         assert!(matches!(validate_async_copies([&copy], false),
@@ -1163,6 +1171,7 @@ mod tests {
             [
                 "nvvm.mbarrier.init",
                 "nvvm.fence.mbarrier.init",
+                "nvvm.fence.proxy",
                 "gpu.barrier",
                 "nvvm.mbarrier.arrive.expect_tx",
                 "nvvm.cp.async.bulk.tensor.shared.cluster.global",
@@ -1173,6 +1182,53 @@ mod tests {
             ],
         );
 
+        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+    }
+
+    #[test]
+    fn test_lowering_wait_tma_out_of_order() {
+        /// Consume the second tile while the first copy still owns its destination.
+        #[kernel(crate = "ryft_kernels")]
+        fn overlap(
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [4])] output: &mut Array,
+        ) {
+            let left = scratch_aligned::<f32>([4], 16);
+            let right = scratch_aligned::<f32>([4], 16);
+            let first = input.copy_to(left);
+            let second = input.copy_to(right);
+            second.wait();
+            let snapshot = right.load();
+            first.wait();
+            output.store(snapshot + left.load());
+        }
+
+        let definition = overlap::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let options = Options::default().with_tma(true);
+        let (module, _, _, bytes) =
+            module(&context, &kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
+
+        // Each tile rounds up to 128 bytes, plus up to 112 bytes of padding and a 16-byte barrier slot.
+        // The two snapshots and their sum use one 16-byte slot each.
+        assert_eq!(bytes, 2 * (128 + 112 + 16) + 3 * 16);
+        let mut barriers = Vec::new();
+        let mut waits = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            match operation.name().as_str().unwrap() {
+                "nvvm.cp.async.bulk.tensor.shared.cluster.global" => {
+                    assert!(waits.is_empty());
+                    barriers.push(operation.operand_value(3).unwrap());
+                }
+                "nvvm.mbarrier.try_wait.parity" => waits.push(operation.operand_value(0).unwrap()),
+                _ => {}
+            }
+            WalkResult::Advance
+        });
+        assert_eq!(barriers.len(), 2);
+        assert_ne!(barriers[0], barriers[1]);
+        assert_eq!(waits, [barriers[1], barriers[0]]);
         module::tests::assert_deserializes(&module::serialize(&module).unwrap());
     }
 }

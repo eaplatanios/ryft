@@ -31,6 +31,8 @@
 
 ### Changed
 
+- Ignore comments and whitespace between Rust tokens in the lowering digest, including the shared kernel analyses.
+  Regenerate compiler configurations, AOT bundles and tuning records once for the new digest.
 - Use the schedule from the compiler report for code generation keys. Scratch limits still distinguish tuning
   trials even when they produce identical code.
 - Report the native kernel's dynamic shared memory requirement and the configured limit when it exceeds the budget.

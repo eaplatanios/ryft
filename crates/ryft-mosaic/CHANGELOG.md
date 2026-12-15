@@ -33,10 +33,14 @@
 
 ### Changed
 
+- Keep the Mosaic GPU compiler configuration key at schema 1 until release. The lowering and shared kernel analysis
+  digests now ignore comments and whitespace between Rust tokens. Regenerate ahead-of-time bundles and tuning records
+  once for the new key.
 - Avoided reading discarded swap results and repeated searches through array literals. Limited the effective
   buffering depth to the number of copy groups that can overlap.
 - Forwarded single-use tensor memory operands and final results directly between complete, aligned global
-  windows and the native matrix operations, including across two-dimensional grids.
+  windows and the native matrix operations, including across two-dimensional grids. Two-block MXFP8 and
+  NVFP4 products can pack both operands directly and store each block's own rows.
   Grouped tensor memory loads to reduce the number of waits. Consecutive, equally shaped products with eligible
   F16 or BF16 reads reuse shared storage after the matching wait.
 - Reuse the existing compiler report when computing a GPU code generation key. Tuning no longer repeats the

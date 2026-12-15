@@ -3,8 +3,8 @@
 //! Instruction and shared descriptors follow PTX 9.2 sections 9.7.16.4.1–2. Operand packing uses eight-row atoms with
 //! 32 bytes per row, the 32-byte swizzle, and 256-byte base alignment. All lanes of warp zero allocate and deallocate
 //! collectively. The elected CTA's thread zero issues MMA and commits its completion barriers. After completion, each
-//! CTA's four warps load their own 128 accumulator rows using `tcgen05.ld.32x32b` and `wait::ld`. Cooperative kernels
-//! then exchange row halves through cluster shared memory.
+//! CTA's four warps load their own 128 accumulator rows using `tcgen05.ld.32x32b` and `wait::ld`. Each CTA can
+//! write those rows directly into a complete output window. Only shared results need to exchange row halves.
 //!
 //! Each CTA needs the left scales for its own 128 rows and the right scales for every output column. The native
 //! `32x128b.warpx4` copy replicates these scales across all four warps within the CTA. They become readable after
@@ -16,7 +16,7 @@ use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
 
 use crate::kernels::gpu::lowering::module::element_type;
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Reference, append, shape};
+use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Reference, Storage, append, shape};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
@@ -282,23 +282,7 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
         let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
-        self.with_participants(block, false, false, |lowering, body| {
-            let one = lowering.tmem_integer(body, 32, 1)?;
-            body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
-            body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
-            Ok(())
-        })?;
-        block.append_operation(nvvm::fence_proxy(
-            &[],
-            &[],
-            &[
-                ("kind", self.context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared)?.as_ref()),
-                ("space", self.context.nvvm_shared_space_attribute(nvvm::SharedSpace::Cta)?.as_ref()),
-            ],
-            false,
-            self.location,
-        )?)?;
-        self.barrier(block)?;
+        self.initialize_barrier(block, barrier)?;
         block.append_operation(nvvm::tcgen05_fence(
             &[],
             &[],
@@ -547,23 +531,7 @@ impl<'c, 't> Lowering<'c, 't> {
         })?;
 
         let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
-        self.with_participants(block, false, false, |lowering, body| {
-            let one = lowering.tmem_integer(body, 32, 1)?;
-            body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
-            body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
-            Ok(())
-        })?;
-        block.append_operation(nvvm::fence_proxy(
-            &[],
-            &[],
-            &[
-                ("kind", self.context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared)?.as_ref()),
-                ("space", self.context.nvvm_shared_space_attribute(nvvm::SharedSpace::Cta)?.as_ref()),
-            ],
-            false,
-            self.location,
-        )?)?;
-        self.barrier(block)?;
+        self.initialize_barrier(block, barrier)?;
         let address = self.mma_descriptor_address(block, transport)?;
         let fields = self.tmem_integer(block, 64, (1 << 46) | (8 << 32))?;
         let descriptor = append(block, arith::ori(address, fields, self.location)?)?;
@@ -793,7 +761,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?)?;
         }
-        if self.cluster_rank.is_some() {
+        if self.cluster_rank.is_some() && matches!(output.buffer.storage, Storage::Shared(_)) {
             self.cluster_gather_rows(block, &output.buffer, 128)
         } else {
             self.barrier(block)
@@ -1199,17 +1167,6 @@ mod tests {
                 .with_blocks_per_cluster((rows / 128) as u32)
                 .unwrap();
 
-            // The two-block case stages two full-height left matrices. The shared storage for both operands,
-            // result and transports needs more than the default 48 KiB budget.
-            let target = if rows == 256 {
-                assert!(matches!(
-                    Compiler.module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()),
-                    Err(Error::SharedMemory { required: 50_224, maximum: 49_152 }),
-                ));
-                target.with_maximum_shared_memory_bytes(65_536).unwrap()
-            } else {
-                target
-            };
             let module = Compiler
                 .module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())
                 .unwrap();
@@ -1270,13 +1227,13 @@ mod tests {
     fn test_tmem_mapped_product() {
         // The last column of the result can be clipped independently of either operand.
         #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 2, column = 3))]
-        fn mapped<const COLUMNS: usize>(
-            #[input(data_type = F16, rank = 2, block = [128, 16], index = [row, 0])] left: &Array,
+        fn mapped<const ROWS: usize, const COLUMNS: usize>(
+            #[input(data_type = F16, rank = 2, block = [ROWS, 16], index = [row, 0])] left: &Array,
             #[input(data_type = F16, rank = 2, block = [16, 32], index = [0, column])] right: &Array,
             #[output(
                 data_type = F32,
-                shape = [256, COLUMNS],
-                block = [128, 32],
+                shape = [left.shape()[0], COLUMNS],
+                block = [ROWS, 32],
                 index = [row, column],
                 boundary = masked,
             )]
@@ -1285,22 +1242,39 @@ mod tests {
             output.store(tmem_matmul(left.load(), right.load()));
         }
 
-        let left = ArrayType::new_static(DataType::F16, [256, 16]);
-        let right = ArrayType::new_static(DataType::F16, [16, 96]);
-        let context = Context::new();
-        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = Options::default();
-        let schedule = KernelSchedule::default();
-        let storage = |definition: KernelDefinition<GpuOperation>| {
-            let kernel = definition.verify().unwrap();
-            let plan = validate(&kernel, &target, &options, &schedule).unwrap();
-            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-            assert_eq!(module.verify(), Ok(true));
-            plan.shared_memory_bytes
-        };
-        let complete = storage(mapped::definition::<96>(&left, &right).unwrap());
-        let clipped = storage(mapped::definition::<95>(&left, &right).unwrap());
-        assert_eq!(clipped, complete + 128 * 32 * 4);
+        fn check<const ROWS: usize>() {
+            let left = ArrayType::new_static(DataType::F16, [2 * ROWS, 16]);
+            let right = ArrayType::new_static(DataType::F16, [16, 96]);
+            let context = Context::new();
+            let target = Target::new(10, 0)
+                .unwrap()
+                .with_threads_per_block(128)
+                .unwrap()
+                .with_blocks_per_cluster((ROWS / 128) as u32)
+                .unwrap();
+            let options = Options::default();
+            let schedule = KernelSchedule::default();
+            let lower = |definition: KernelDefinition<GpuOperation>| {
+                let kernel = definition.verify().unwrap();
+                let plan = validate(&kernel, &target, &options, &schedule).unwrap();
+                let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+                assert_eq!(module.verify(), Ok(true));
+
+                let mut gathered = false;
+                module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                    gathered |= operation.name().as_str() == Ok("nvvm.mapa");
+                    WalkResult::Advance
+                });
+                (plan.shared_memory_bytes, gathered)
+            };
+            let (complete, gathered) = lower(mapped::definition::<ROWS, 96>(&left, &right).unwrap());
+            assert!(!gathered);
+            let clipped = lower(mapped::definition::<ROWS, 95>(&left, &right).unwrap());
+            assert_eq!(clipped, (complete + ROWS * 32 * 4, ROWS == 256));
+        }
+
+        check::<128>();
+        check::<256>();
     }
 
     #[test]
@@ -1460,35 +1434,53 @@ mod tests {
     }
 
     #[test]
-    fn test_tmem_wait_before_publication() {
+    fn test_tmem_wait_publishes_transpose() {
         let left = ArrayType::new_static(DataType::BF16, [128, 32]);
         let right = ArrayType::new_static(DataType::BF16, [32, 32]);
         let product = product::definition::<bf16>(&left, &right).unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
-        for wait in [false, true] {
+        for dependent in [false, true] {
             let definition = KernelDefinition::trace(product.operation().clone(), |(references, _)| {
                 let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
                 let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
                 let result = with_tmem_accumulator(&left, &right, |accumulator| {
-                    if wait {
-                        accumulator.wait()?;
-                    }
-                    accumulator.accumulate(&left, &right.matrix_transpose()?)
+                    let next = right.matrix_transpose()?;
+                    let next = if dependent { next.matrix_transpose()? } else { next };
+                    accumulator.accumulate(&left, &next)
                 })?;
                 references[2].write(result.value())
             })
             .unwrap();
             let kernel = definition.verify().unwrap();
-            if wait {
-                let context = Context::new();
-                Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
-            } else {
-                let result = validate(&kernel, &target, &options, &schedule);
-                assert!(matches!(result, Err(Error::Instruction { location, source })
-                    if location.instruction().index() == 5 && matches!(*source, Error::Unsupported { operation: "transpose", .. })));
+            if dependent {
+                // The second transpose would read the first one's shared result before the wait.
+                assert!(matches!(
+                    validate(&kernel, &target, &options, &schedule),
+                    Err(Error::Instruction { location, source })
+                        if location.instruction().index() == 5
+                            && matches!(*source, Error::Unsupported { operation: "transpose", .. })
+                ));
+                continue;
             }
+
+            let context = Context::new();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            let mut operations = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().as_str().unwrap() {
+                    "nvvm.tcgen05.commit" => operations.push("commit"),
+                    "memref.store" => operations.push("store"),
+                    "nvvm.mbarrier.try_wait.parity" => operations.push("wait"),
+                    "gpu.barrier" => operations.push("barrier"),
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            assert!(operations.windows(4).any(|window| window == ["commit", "store", "wait", "barrier"]));
+            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
         }
     }
 
@@ -1719,13 +1711,11 @@ mod tests {
                 .unwrap()
                 .with_blocks_per_cluster((rows / 128) as u32)
                 .unwrap();
-            let target = if packed { target.with_maximum_shared_memory_bytes(131_072).unwrap() } else { target };
 
-            // Packing just the local left scales lets the two-block MXFP8 product fit the default 48 KiB budget.
-            if rows == 256 && !packed {
-                let plan = validate(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-                assert_eq!(plan.shared_memory_bytes, 48_960);
-            }
+            // Both operands can be packed directly. Only a tile consumed by arithmetic needs a snapshot.
+            let target = if post_scale { target.with_maximum_shared_memory_bytes(131_072).unwrap() } else { target };
+            let plan = validate(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            assert_eq!(plan.matrix.direct.len(), if post_scale { 2 } else { 3 });
 
             let module = Compiler
                 .module(&context, &verified, &target, &Options::default(), &KernelSchedule::default())

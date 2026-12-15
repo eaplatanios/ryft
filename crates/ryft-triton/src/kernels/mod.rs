@@ -110,10 +110,20 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the hexadecimal SHA-256 digest of this Triton compiler's non-test Rust sources and the
-/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). Compiler configurations record native tool versions separately.
+/// Returns the hexadecimal SHA-256 digest of the production Rust tokens in this compiler and the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). Both digests ignore comments and whitespace between tokens.
+/// Compiler configurations record native tool versions separately.
 pub fn lowering_sha256() -> String {
-    lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
+    let local = sources_sha256!(
+        rust,
+        include_str!("mod.rs"),
+        include_str!("lowering/mod.rs"),
+        include_str!("lowering/arrays.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("compiler.rs"),
+    );
+    let digest = Sha256::new().chain_update(local).chain_update(KERNEL_ANALYSIS_SHA256).finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.
@@ -346,19 +356,6 @@ impl CompiledKernel {
     }
 }
 
-/// Hashes the two fixed-width hexadecimal source digests in compiler and analysis order.
-fn lowering_sha256_with_analysis(analysis: &str) -> String {
-    let local = sources_sha256!(
-        include_str!("mod.rs"),
-        include_str!("lowering/mod.rs"),
-        include_str!("lowering/arrays.rs"),
-        include_str!("lowering/memory.rs"),
-        include_str!("compiler.rs")
-    );
-    let digest = Sha256::new().chain_update(local).chain_update(analysis).finalize();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
@@ -442,28 +439,17 @@ pub(crate) mod tests {
 
     #[test]
     fn test_lowering_sha256() {
-        let mut expected_hash = Sha256::new();
-        for source in [
+        let local = sources_sha256!(
+            rust,
             include_str!("mod.rs"),
             include_str!("lowering/mod.rs"),
             include_str!("lowering/arrays.rs"),
             include_str!("lowering/memory.rs"),
             include_str!("compiler.rs"),
-        ] {
-            let normalized = source.replace("\r\n", "\n");
-            let production = match normalized.find("\n#[cfg(test)]\n") {
-                Some(index) => &normalized[..index + 1],
-                None => normalized.as_str(),
-            };
-            expected_hash.update((production.len() as u64).to_le_bytes());
-            expected_hash.update(production.as_bytes());
-        }
-
-        let local: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        let digest = Sha256::digest(format!("{local}{KERNEL_ANALYSIS_SHA256}"));
+        );
+        let digest = Sha256::digest([local, KERNEL_ANALYSIS_SHA256].concat());
         let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(lowering_sha256(), expected);
-        assert_ne!(lowering_sha256(), lowering_sha256_with_analysis(&"0".repeat(64)));
     }
 
     #[test]

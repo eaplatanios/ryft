@@ -25,9 +25,10 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
-             cuda envelope 1 with {}; \
-             rocm envelope 1; static global pointers",
+             cuda envelope {} with {}; rocm envelope {}; static global pointers",
+            CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
+            RocmKernelCustomCallAdapter::ENVELOPE_VERSION,
         )
         .into_bytes())
     }
@@ -320,9 +321,13 @@ mod tests {
     fn test_triton_custom_call_adapter_configuration_key() {
         assert_eq!(
             String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
-            "Triton embedding 1; compiler schema 1; \
-             cuda envelope 1 with binary image and effective input and output layouts; \
-             rocm envelope 1; static global pointers"
+            format!(
+                "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
+                 cuda envelope {} with binary image and effective input and output layouts; \
+                 rocm envelope {}; static global pointers",
+                CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
+                RocmKernelCustomCallAdapter::ENVELOPE_VERSION,
+            ),
         );
     }
 

@@ -144,7 +144,8 @@ at compute capability 12.1 rejects this protocol.
 For explicit tensor memory operations, allocate in order of nonincreasing physical column count, even after
 a release. Include the rounded widths of scale allocations. Repeating the body on a sequential grid requires
 equal widths. In a two-block scaled product, use separate left and right scale allocations. Each block packs
-its own 128 rows of left scales and the full set of right scales.
+its own 128 rows of left scales and the full set of right scales. When the final load goes directly to a complete
+output tile, each block writes its own rows. A clipped store needs shared memory for the full result on each block.
 
 ## Compiling for Mosaic GPU
 
@@ -223,8 +224,9 @@ The compiler reports conservative shared-memory requirements for all live source
 native alignment. The XLA integration admits at most 48 KiB of shared memory per block and checks exact compute
 capability, pinned CUDA/PJRT compatibility and the physical argument layout. The adapter also checks that the
 compiled source belongs to the supplied kernel definition. The native compilation provider validates
-the installed PTX assembler and driver. The source configuration key includes the pinned XLA/JAX revisions and Mosaic
-serialization versions.
+the installed PTX assembler and driver. The source configuration key includes the pinned XLA/JAX revisions, Mosaic
+serialization versions, and digests of the GPU lowering and shared kernel analyses. Both digests ignore comments and
+whitespace between Rust tokens. Changes to literal contents, including spaces in strings, still count.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count
 for warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups.

@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 
+SCHEMA_VERSION = 1
+
 # Include implementation, dialect, runtime and FFI changes, not merely exported symbol names.
 SCOPES = {
     "jax": ["jax/experimental/mosaic/gpu", "jaxlib/mosaic/dialect/gpu", "jaxlib/mosaic/gpu"],
@@ -70,14 +72,14 @@ def snapshot(roots, expected_pins):
             root, "status", "--porcelain", "--untracked-files=all", "--", *scopes
         ):
             raise ValueError(f"{owner} checkout changed while collecting its surface")
-    return {"schema": 1, "pins": expected_pins, "scopes": SCOPES, "files": dict(sorted(files.items()))}
+    return {"schema": SCHEMA_VERSION, "pins": expected_pins, "scopes": SCOPES, "files": dict(sorted(files.items()))}
 
 
 def validate(document):
     """Validate a snapshot before comparing identities or accepting decisions."""
     if not isinstance(document, dict) or set(document) != {"schema", "pins", "scopes", "files"}:
         raise ValueError("invalid surface snapshot fields")
-    if type(document["schema"]) is not int or document["schema"] != 1 or document["scopes"] != SCOPES:
+    if type(document["schema"]) is not int or document["schema"] != SCHEMA_VERSION or document["scopes"] != SCOPES:
         raise ValueError("unsupported surface schema or scope")
     if not isinstance(document["pins"], dict) or set(document["pins"]) != set(SCOPES):
         raise ValueError("invalid source pins")

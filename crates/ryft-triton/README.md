@@ -174,8 +174,9 @@ Native failures retain bounded diagnostics.
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
 architecture, warp count, pipeline stages, scratch budget and the construction and output limits. The lowering digest
-covers the compiler and the shared kernel analyses for private scratch, counted loops and block mappings. It contains no
-executable hash or subprocess protocol.
+covers the compiler and the shared kernel analyses for private scratch, counted loops and block mappings. Both inputs
+ignore comments and whitespace between Rust tokens. Changes to literal contents, including spaces in strings, still
+change the digest. It contains no executable hash or subprocess protocol.
 
 The [schedule comparison][schedules] uses the default of two pipeline stages and tries one and three stages. Triton
 accepts one through eight stages and rejects explicit buffering depth. The comparison also tries

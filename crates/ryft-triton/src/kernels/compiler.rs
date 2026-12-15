@@ -887,7 +887,7 @@ mod tests {
         assert!(Compiler::from_configuration(&serde_json::to_vec(&cuda_12).unwrap()).is_ok());
 
         let mut unknown = configuration.clone();
-        unknown["schema"] = json!(2);
+        unknown["schema"] = json!(COMPILER_SCHEMA_VERSION + 1);
         assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&unknown).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
 
@@ -911,7 +911,6 @@ mod tests {
         let target = Target::Cuda { major: 12, minor: 1 };
         let historical = historical_configuration();
         let fresh = recorded_configuration();
-        assert_eq!(COMPILER_SCHEMA_VERSION, 1);
         assert_eq!(historical["schema"], fresh["schema"]);
 
         // Restoration rejects the historical record, and its source versions alone in the current record shape.

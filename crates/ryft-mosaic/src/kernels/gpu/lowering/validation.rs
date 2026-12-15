@@ -88,9 +88,7 @@ impl Plan {
         let mut uses = vec![0; body.regions().len()];
         let mut counted = vec![None; body.regions().len()];
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
-            if let KernelOperation::Extension(extension) = instruction.operation()
-                && let GpuOperation::Tmem(operation) = extension.clone().into()
-            {
+            if let Some(operation) = tmem_operation(instruction) {
                 if id.region() != body.entry_region_ref().id() {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
@@ -119,8 +117,8 @@ impl Plan {
             }
         }
 
-        if uses_tmem && target.blocks_per_cluster() == 1 {
-            matrix = matrix_plan(kernel);
+        if uses_tmem {
+            plan_matrix_parameters(kernel, target, &mut matrix);
         }
 
         for (region_index, region) in body.regions().iter().enumerate() {
@@ -483,6 +481,34 @@ fn requires_barrier<Extension: KernelExtension>(
     }
 }
 
+/// Returns the native tensor-memory operation, if any, at an instruction.
+fn tmem_operation<Extension: KernelExtension + Into<GpuOperation>>(
+    instruction: &Instruction<KernelOperation<Extension>>,
+) -> Option<TmemOperation> {
+    if let KernelOperation::Extension(extension) = instruction.operation()
+        && let GpuOperation::Tmem(operation) = extension.clone().into()
+    {
+        Some(operation)
+    } else {
+        None
+    }
+}
+
+/// An ordinary array operation reads immutable inputs and writes its own result. Between a commit and its wait
+/// no consumer can observe that result before the wait's block barrier publishes it.
+pub(super) fn overlaps_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
+    instructions: &[Instruction<KernelOperation<Extension>>],
+    index: usize,
+) -> bool {
+    let (Some(commit), Some(wait)) = (instructions[..index].last(), instructions.get(index + 1)) else {
+        return false;
+    };
+    matches!(instructions[index].operation(), KernelOperation::Portable(ArrayIrOperation::Array(_)))
+        && tmem_operation(commit) == Some(TmemOperation::Commit)
+        && tmem_operation(wait) == Some(TmemOperation::Wait)
+        && commit.inputs() == wait.inputs()
+}
+
 /// Plans native allocations and completion barriers in entry-region execution order. The portable verifier
 /// checks token pairing. Native placement also requires direct operands and ordered physical allocations.
 fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
@@ -508,14 +534,12 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
     let mut validate = |index: usize| {
         let instruction = &region.instructions()[index];
         let id = InstructionId::new(region.id(), index);
-        let operation = match instruction.operation() {
-            KernelOperation::Extension(extension) => Some(extension.clone().into()),
-            _ => None,
-        };
+        let operation = tmem_operation(instruction);
 
         // A second issue or publication of shared results would reach a barrier before the wait.
         if pending.is_some()
-            && !matches!(operation, Some(GpuOperation::Tmem(TmemOperation::Commit | TmemOperation::Wait)))
+            && !matches!(operation, Some(TmemOperation::Commit | TmemOperation::Wait))
+            && !overlaps_tensor_memory(region.instructions(), index)
             && requires_barrier(instruction, |atom| {
                 let result = ValueId::new(region.id(), atom);
                 indices[atom.index()]
@@ -530,7 +554,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
             });
         }
 
-        let Some(GpuOperation::Tmem(operation)) = operation else {
+        let Some(operation) = operation else {
             if instruction.inputs().iter().any(|input| {
                 let owner = ValueId::new(region.id(), *input);
                 allocations.contains_key(&owner) || pending == Some(owner)
@@ -677,20 +701,28 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
 /// Forwards a complete, immutable tile directly to operand packing and a final load directly to its sole store.
 /// A deferred read cannot change the observed value. The only instruction that can move past the write is the
 /// private release of the same accumulator. Keep separate snapshots for copies, views and all other consumers.
-fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
+fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
-    prefetches: &HashSet<ValueId>,
-    uses: &[usize],
-) -> HashMap<ValueId, AtomId> {
+    target: &Target,
+    plan: &mut MatrixPlan,
+) {
     let entry = kernel.definition().body().entry_region_ref();
     let call = kernel.definition().operation();
     let mut operands = HashSet::new();
+    let mut uses = vec![0; entry.atoms().len()];
     for instruction in entry.instructions() {
-        if matches!(instruction.operation(), KernelOperation::Extension(extension)
-            if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Mma { .. })))
+        for input in instruction.inputs() {
+            uses[input.index()] += 1;
+        }
+        if let Some(TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }) =
+            tmem_operation(instruction)
         {
             operands.extend(instruction.inputs()[..2].iter().copied());
         }
+    }
+
+    if target.blocks_per_cluster() == 1 {
+        plan_matrix_prefetches(kernel, &uses, plan);
     }
 
     let complete = |input, access| {
@@ -704,7 +736,7 @@ fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
             && parameter.r#type().static_shape().unwrap().dimensions()[1].is_multiple_of(columns)
             && super::memory::validate_source_window(parameter, &[], call.grid()).is_ok()
     };
-    let mut direct = HashMap::new();
+
     for instruction in entry.instructions() {
         let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(read)) = instruction.operation() else {
             continue;
@@ -713,62 +745,55 @@ fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         let id = ValueId::new(entry.id(), output);
         if uses[output.index()] == 1
             && operands.contains(&output)
-            && !prefetches.contains(&id)
+            && !plan.prefetches.contains(&id)
             && read.transforms().is_empty()
             && complete(instruction.inputs()[0], KernelParameterAccess::ReadOnly)
         {
-            direct.insert(id, instruction.inputs()[0]);
+            plan.direct.insert(id, instruction.inputs()[0]);
         }
     }
-    for window in entry.instructions().windows(3) {
-        let [load, release, store] = window else { unreachable!() };
-        let KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write)) = store.operation() else {
+
+    for (index, load) in entry.instructions().iter().enumerate() {
+        if tmem_operation(load) != Some(TmemOperation::Load) {
             continue;
-        };
-        if matches!(load.operation(), KernelOperation::Extension(extension)
-            if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Load)))
-            && matches!(release.operation(), KernelOperation::Extension(extension)
-                if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Release)))
+        }
+
+        let mut remaining = &entry.instructions()[index + 1..];
+        if let [release, rest @ ..] = remaining
+            && tmem_operation(release) == Some(TmemOperation::Release)
             && load.inputs() == release.inputs()
+        {
+            remaining = rest;
+        }
+        if let Some(store) = remaining.first()
+            && let KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write)) = store.operation()
             && load.outputs() == &store.inputs()[1..]
             && uses[load.outputs()[0].index()] == 1
             && write.transforms().is_empty()
             && complete(store.inputs()[0], KernelParameterAccess::WriteOnly)
         {
-            direct.insert(ValueId::new(entry.id(), load.outputs()[0]), store.inputs()[0]);
+            plan.direct.insert(ValueId::new(entry.id(), load.outputs()[0]), store.inputs()[0]);
         }
     }
-    direct
 }
 
 /// Finds pairs of direct reads that can share the publication barrier of the preceding product. Both reads must
 /// target complete, aligned windows of immutable parameters. No other instruction can observe an unfinished snapshot
 /// because the wait immediately follows both reads and precedes the first use of either result.
-fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &VerifiedKernel<'_, Extension>) -> MatrixPlan {
+fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    uses: &[usize],
+    plan: &mut MatrixPlan,
+) {
     let entry = kernel.definition().body().entry_region_ref();
     let call = kernel.definition().operation();
-    let mut uses = vec![0; entry.atoms().len()];
-    for instruction in entry.instructions() {
-        for input in instruction.inputs() {
-            uses[input.index()] += 1;
-        }
-    }
-
-    let mut plan = MatrixPlan::default();
     let mut preceding = None;
     for (index, window) in entry.instructions().windows(6).enumerate() {
         let [issue, commit, left, right, wait, accumulate] = window else { unreachable!() };
-        let matrix = |op: &KernelOperation<Extension>| match op {
-            KernelOperation::Extension(extension) => match extension.clone().into() {
-                GpuOperation::Tmem(operation) => Some(operation),
-                _ => None,
-            },
-            _ => None,
-        };
-        if !matches!(matrix(issue.operation()), Some(TmemOperation::Mma { .. }))
-            || !matches!(matrix(commit.operation()), Some(TmemOperation::Commit))
-            || !matches!(matrix(wait.operation()), Some(TmemOperation::Wait))
-            || !matches!(matrix(accumulate.operation()), Some(TmemOperation::Mma { accumulate: true }))
+        if !matches!(tmem_operation(issue), Some(TmemOperation::Mma { .. }))
+            || tmem_operation(commit) != Some(TmemOperation::Commit)
+            || tmem_operation(wait) != Some(TmemOperation::Wait)
+            || tmem_operation(accumulate) != Some(TmemOperation::Mma { accumulate: true })
             || issue.outputs() != commit.inputs()
             || commit.inputs() != wait.inputs()
             || issue.inputs()[2] != accumulate.inputs()[2]
@@ -829,8 +854,6 @@ fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &Verifie
         }
         preceding = Some((next, [value(issue.inputs()[0]), value(issue.inputs()[1])]));
     }
-    plan.direct = matrix_parameters(kernel, &plan.prefetches, &uses);
-    plan
 }
 
 /// An I64 expression formed solely from literals and induction variables has the same value on

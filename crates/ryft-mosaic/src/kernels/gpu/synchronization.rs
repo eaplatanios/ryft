@@ -20,9 +20,9 @@
 //!
 //! TMA transaction barriers track the copy token and count the exact bytes transferred. A wait acquires the transfers
 //! of one generation for the waiting thread. A subsequent CTA barrier publishes that completion to the other threads.
-//! Reuse and invalidation require the entire CTA to have acquired completion. A barrier cannot complete a generation
-//! before a wait. The simulator distinguishes stale generations even when their native parity matches. Lowering checks
-//! address spaces, descriptors, swizzles and alignment.
+//! Other pending transfers keep their reservations across the CTA barrier. Reuse and invalidation require every
+//! thread to have acquired completion. The simulator distinguishes stale generations even when their native parity
+//! matches. Lowering checks address spaces, descriptors, swizzles and alignment.
 //!
 //! WGMMA requires all 128 threads of one warpgroup to reach the same fence, issue, commit and wait instructions.
 //! Register fences and asynchronous proxy fences establish separate dependencies. A partial wait releases the oldest
@@ -902,6 +902,15 @@ impl CtaSynchronization {
                     }
                     for (storage_block, access) in [(*source_block, source_access), (*block as u32, destination_access)]
                     {
+                        // The preceding local barrier published only the transactions that the storage owner waited on.
+                        let owner = &states[storage_block as usize];
+                        if owner.transactions.iter().any(|(barrier, state)| {
+                            !state.invalidated
+                                && !owner.acquired.contains_key(&(*barrier, state.generation))
+                                && state.copies.iter().any(|copy| access.conflicts_with(copy))
+                        }) {
+                            return Err(error("accesses an unpublished transaction"));
+                        }
                         for (other_storage, other_block, other_thread, other_access) in &accesses {
                             if *other_storage == storage_block
                                 && access.overlaps(other_access)
@@ -1416,7 +1425,7 @@ impl CtaState {
                     }
                     for access in sources.iter().chain(std::iter::once(&destination)) {
                         for copy in uncommitted.iter().flatten().chain(groups.iter().flatten().flatten()) {
-                            if access.overlaps(&copy.destination) || access.writes && access.overlaps(&copy.source) {
+                            if access.conflicts_with(copy) {
                                 return Err(error("matrix issue accesses an unfinished asynchronous copy"));
                             }
                         }
@@ -1425,9 +1434,7 @@ impl CtaState {
                                 && acquired
                                     .get(&(*barrier, state.generation))
                                     .is_none_or(|observers| !observers.iter().all(|observed| *observed))
-                                && state.copies.iter().any(|copy| {
-                                    access.overlaps(&copy.destination) || access.writes && access.overlaps(&copy.source)
-                                })
+                                && state.copies.iter().any(|copy| access.conflicts_with(copy))
                             {
                                 return Err(error("matrix issue accesses an unpublished transaction"));
                             }
@@ -1574,17 +1581,11 @@ impl CtaState {
             }
             for (barrier, state) in transactions.iter_mut() {
                 state.initialization_published = true;
-                if state.invalidated || state.arrivals == 0 {
-                    continue;
+                if !state.invalidated
+                    && let Some(observers) = acquired.get_mut(&(*barrier, state.generation))
+                {
+                    observers.fill(true);
                 }
-                let observers = acquired.get_mut(&(*barrier, state.generation)).ok_or_else(|| {
-                    SynchronizationError::TransactionBarrier {
-                        barrier: *barrier,
-                        instruction: waiting[0].2,
-                        reason: "reaches a cta barrier before its generation is waited",
-                    }
-                })?;
-                observers.fill(true);
             }
 
             // This rendezvous does not order a pending write with a future read on a different thread.
@@ -1722,7 +1723,7 @@ impl CtaState {
                 }
             }
             for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
-                if access.overlaps(&copy.destination) || (access.writes && access.overlaps(&copy.source)) {
+                if access.conflicts_with(copy) {
                     return Err(SynchronizationError::PendingAccess {
                         thread: thread as u32,
                         instruction,
@@ -1737,7 +1738,7 @@ impl CtaState {
                     continue;
                 }
                 for copy in &state.copies {
-                    if access.overlaps(&copy.destination) || (access.writes && access.overlaps(&copy.source)) {
+                    if access.conflicts_with(copy) {
                         return Err(SynchronizationError::PendingAccess {
                             thread: thread as u32,
                             instruction,
@@ -1871,6 +1872,11 @@ impl CtaState {
 }
 
 impl Access {
+    /// A pending copy permits concurrent reads of its source and reserves its entire destination.
+    fn conflicts_with(&self, copy: &PendingCopy) -> bool {
+        self.overlaps(&copy.destination) || self.writes && self.overlaps(&copy.source)
+    }
+
     /// Returns whether two canonical selections address any common physical bytes of the same storage owner.
     fn overlaps(&self, other: &Self) -> bool {
         self.value == other.value
@@ -1915,26 +1921,29 @@ mod tests {
         .unwrap()
     }
 
-    /// Records the lowering's leader-owned initialization, CTA publication, and one pending 16-byte TMA transfer.
-    fn transaction_plan(participants: u32) -> CtaSynchronization {
-        let mut plan = plan(participants);
-        plan.record(0, instruction(0), SynchronizationEvent::InitializeBarrier { barrier: value(2), arrival_count: 1 })
+    /// Records leader-owned initialization, CTA publication and one pending 16-byte TMA transfer.
+    fn issue_transaction(plan: &mut CtaSynchronization, index: usize, destination: ValueId, barrier: ValueId) {
+        plan.record(0, instruction(index), SynchronizationEvent::InitializeBarrier { barrier, arrival_count: 1 })
             .unwrap();
-        for thread in 0..participants {
-            plan.record(thread, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
-        }
-        plan.record(0, instruction(2), SynchronizationEvent::ArriveExpectTransaction { barrier: value(2), bytes: 16 })
+        collective(plan, index + 1, SynchronizationEvent::Barrier { site: index });
+        plan.record(0, instruction(index + 2), SynchronizationEvent::ArriveExpectTransaction { barrier, bytes: 16 })
             .unwrap();
         plan.record(
             0,
-            instruction(3),
+            instruction(index + 3),
             SynchronizationEvent::TmaCopy {
-                barrier: value(2),
+                barrier,
                 source: (value(0), transform(0, 16)),
-                destination: (value(1), transform(0, 16)),
+                destination: (destination, transform(0, 16)),
             },
         )
         .unwrap();
+    }
+
+    /// Leaves one TMA transfer outstanding on the first transaction barrier.
+    fn transaction_plan(participants: u32) -> CtaSynchronization {
+        let mut plan = plan(participants);
+        issue_transaction(&mut plan, 0, value(1), value(2));
         plan
     }
 
@@ -2571,17 +2580,6 @@ mod tests {
 
     #[test]
     fn test_cta_synchronization_simulate_transaction_visibility() {
-        let mut pending = transaction_plan(1);
-        pending.record(0, instruction(4), SynchronizationEvent::Barrier { site: 1 }).unwrap();
-        assert_eq!(
-            pending.simulate(),
-            Err(SynchronizationError::TransactionBarrier {
-                barrier: value(2),
-                instruction: instruction(4),
-                reason: "reaches a cta barrier before its generation is waited",
-            })
-        );
-
         let mut unpublished = transaction_plan(2);
         unpublished
             .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
@@ -2612,17 +2610,30 @@ mod tests {
 
     #[test]
     fn test_cta_synchronization_simulate_transaction_reservations() {
-        for (owner, mode) in [(value(0), ReferenceAccessMode::Write), (value(1), ReferenceAccessMode::Read)] {
-            let mut plan = transaction_plan(1);
+        let mut pending = transaction_plan(2);
+        pending.storage.insert(value(3), ArrayType::new_static(DataType::U8, [16]));
+        issue_transaction(&mut pending, 4, value(3), value(4));
+        pending
+            .record(0, instruction(8), SynchronizationEvent::WaitBarrier { barrier: value(4), generation: 0 })
+            .unwrap();
+        collective(&mut pending, 9, SynchronizationEvent::Barrier { site: 9 });
+
+        // Publishing the second transaction leaves the first source and destination reserved.
+        for (owner, mode) in [
+            (value(0), ReferenceAccessMode::Write),
+            (value(1), ReferenceAccessMode::Read),
+            (value(1), ReferenceAccessMode::Write),
+        ] {
+            let mut plan = pending.clone();
             plan.record(
-                0,
-                instruction(4),
+                1,
+                instruction(10),
                 SynchronizationEvent::Access { value: owner, transform: transform(0, 16), mode },
             )
             .unwrap();
             assert_eq!(
                 plan.simulate(),
-                Err(SynchronizationError::PendingAccess { thread: 0, instruction: instruction(4), value: owner })
+                Err(SynchronizationError::PendingAccess { thread: 1, instruction: instruction(10), value: owner })
             );
         }
 
@@ -3339,6 +3350,35 @@ mod tests {
             Err(SynchronizationError::ClusterCopy {
                 instruction: instruction(2),
                 reason: "requires uniform participation between cluster publication barriers",
+            })
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_pending_transaction() {
+        let mut reader = plan(1);
+        let mut owner = transaction_plan(1);
+        for (block, plan) in [&mut reader, &mut owner].into_iter().enumerate() {
+            plan.storage.insert(value(3), ArrayType::new_static(DataType::U8, [16]));
+            collective(plan, 4, SynchronizationEvent::Barrier { site: 4 });
+            collective(plan, 5, SynchronizationEvent::ClusterBarrier { site: 5 });
+            collective(
+                plan,
+                6,
+                SynchronizationEvent::DistributedCopy {
+                    source_block: (1 - block) as u32,
+                    source: (value(1), transform(0, 16)),
+                    destination: (value(3), transform(0, 16)),
+                },
+            );
+            collective(plan, 7, SynchronizationEvent::Barrier { site: 7 });
+            collective(plan, 8, SynchronizationEvent::ClusterBarrier { site: 8 });
+        }
+        assert_eq!(
+            reader.simulate_cluster(&owner),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(6),
+                reason: "accesses an unpublished transaction"
             })
         );
     }

@@ -151,16 +151,7 @@ impl<'c, 't> Lowering<'c, 't> {
             })?;
         }
 
-        block.append_operation(nvvm::fence_proxy(
-            &[],
-            &[],
-            &[
-                ("kind", self.context.nvvm_proxy_kind_attribute(nvvm::ProxyKind::AsyncShared)?.as_ref()),
-                ("space", self.context.nvvm_shared_space_attribute(nvvm::SharedSpace::Cta)?.as_ref()),
-            ],
-            false,
-            self.location,
-        )?)?;
+        self.fence_async_shared(block)?;
         self.wgmma_event(SynchronizationEvent::AsyncProxyFence)?;
         self.barrier(block)?;
 

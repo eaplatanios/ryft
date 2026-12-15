@@ -1,8 +1,9 @@
 //! Mosaic GPU compilation for the Hopper-or-newer baseline.
 //!
 //! A logical program executes within one CUDA thread block or a two-block cluster. Tile values use cooperative,
-//! thread-strided work and CTA-local storage. Cluster execution replicates local arrays, assigns global writes to
-//! one block, and preserves visibility with cluster barriers. Ordinary dot uses scalar accumulation by default.
+//! thread-strided work and CTA-local storage. Clusters replicate local arrays and synchronize with cluster barriers.
+//! One block performs ordinary global writes. For a direct tensor memory store, each block writes its own rows.
+//! Ordinary dot uses scalar accumulation by default.
 //! Explicit options or GPU extensions select checked native tensor-core instructions. Exponential accepts
 //! the default or highest accuracy. Admission rejects explicit tolerances that the compiler cannot guarantee.
 //! Uniform control flow preserves barrier participation. Admission rejects unsupported operations and memory layouts
@@ -37,7 +38,8 @@
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits
 //! compute capability 10.1; CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
 //! distinction before execution. [`Options::with_tma`] selects whole-box global-to-shared transfers with checked
-//! descriptor geometry. Wait for each TMA copy before issuing another.
+//! descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on their tokens in
+//! either order. Each wait publishes only its own transfer.
 //!
 //! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each
 //! thread to one through eight committed groups. The default is one. Issue two copies to distinct scratch
@@ -295,8 +297,9 @@ impl Options {
         self
     }
 
-    /// Selects TMA for asynchronous global-to-shared copies. Before construction the compiler checks descriptor
-    /// geometry, alignment and target support and rejects ineligible copies.
+    /// Selects TMA for asynchronous global-to-shared copies. The compiler checks descriptor geometry, alignment
+    /// and target support. Each copy has its own transaction barrier. At most two may be pending, independent of
+    /// the [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups.
     pub fn with_tma(mut self, tma: bool) -> Self {
         self.tma = tma;
         self
@@ -405,9 +408,8 @@ impl CompiledKernel {
 ///
 /// The configuration key identifies the pinned native sources, the target, the options and the effective schedule
 /// parameters (i.e., pipeline stages, copy depth and scratch budget). It includes separate SHA-256 digests for this
-/// compiler and the [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Any edit to the non-test sources
-/// covered by either digest, including a formatting or documentation edit, changes the key and conservatively
-/// invalidates ahead-of-time bundles and tuning records.
+/// compiler and the [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Both digests ignore comments and
+/// whitespace between Rust tokens. A change to either digest invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
 
@@ -439,9 +441,9 @@ impl KernelCompilerConfiguration for Compiler {
         // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
         // tuning records of a different lowering never match this key. TMA has its own completion barriers.
         Ok(format!(
-            "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
-             {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; producer_warps={:?}; \
-             maximum_scratch_bytes={:?}",
+            "mosaic gpu {COMPILER_SCHEMA_VERSION}; lowering {}; analysis {}; xla {}; jax {}; \
+             serde {}; resource {}; {target:?}; {options:?}; pipeline_stages={:?}; copy_depth={}; \
+             producer_warps={:?}; maximum_scratch_bytes={:?}",
             LOWERING_SHA256,
             ryft_kernels::KERNEL_ANALYSIS_SHA256,
             ryft_xla_sys::XLA_COMMIT,
@@ -709,8 +711,13 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
-/// Hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU compiler.
+/// Version of the Mosaic GPU compiler configuration key. It stays at 1 until the first release of this crate.
+/// The lowering and analysis digests distinguish development builds that use the same schema.
+const COMPILER_SCHEMA_VERSION: u32 = 1;
+
+/// Hexadecimal SHA-256 digest of the production Rust tokens in this Mosaic GPU compiler.
 const LOWERING_SHA256: &str = sources_sha256!(
+    rust,
     include_str!("mod.rs"),
     include_str!("authoring.rs"),
     include_str!("lowering/mod.rs"),
@@ -971,10 +978,8 @@ mod tests {
 
     #[test]
     fn test_compiler_configuration_key_lowering() {
-        // The key identifies the non-test Rust sources of this compiler so that an executable or tuning record of a
-        // different lowering or admission policy never matches it.
-        let mut expected_hash = Sha256::new();
-        for source in [
+        let fingerprint = sources_sha256!(
+            rust,
             include_str!("mod.rs"),
             include_str!("authoring.rs"),
             include_str!("lowering/mod.rs"),
@@ -989,25 +994,16 @@ mod tests {
             include_str!("operations.rs"),
             include_str!("synchronization.rs"),
             include_str!("tmem.rs"),
-        ] {
-            let normalized = source.replace("\r\n", "\n");
-            let production = match normalized.find("\n#[cfg(test)]\n") {
-                Some(index) => &normalized[..index + 1],
-                None => normalized.as_str(),
-            };
-            expected_hash.update((production.len() as u64).to_le_bytes());
-            expected_hash.update(production.as_bytes());
-        }
-        let fingerprint: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(LOWERING_SHA256, fingerprint);
+        );
+
         let (target, options, schedule) = (Target::new(9, 0).unwrap(), Options::default(), KernelSchedule::default());
         let key = Compiler.configuration_key(&target, &options, &schedule).unwrap();
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
-                "mosaic gpu 3; lowering {}; analysis {}; xla {}; jax {}; serde {}; resource {}; \
-                 {target:?}; {options:?}; pipeline_stages={:?}; copy_depth=1; producer_warps=None; \
-                 maximum_scratch_bytes={:?}",
+                "mosaic gpu {COMPILER_SCHEMA_VERSION}; lowering {}; analysis {}; xla {}; jax {}; \
+                 serde {}; resource {}; {target:?}; {options:?}; pipeline_stages={:?}; copy_depth=1; \
+                 producer_warps=None; maximum_scratch_bytes={:?}",
                 fingerprint,
                 ryft_kernels::KERNEL_ANALYSIS_SHA256,
                 ryft_xla_sys::XLA_COMMIT,

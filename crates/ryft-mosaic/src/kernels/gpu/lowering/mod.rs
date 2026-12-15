@@ -825,16 +825,8 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             KernelOperation::Scratch(_)
             | KernelOperation::MaskedLoad(_)
             | KernelOperation::MaskedStore(_)
-            | KernelOperation::MaskedSwap(_) => true,
-            KernelOperation::WindowMask(operation) => {
-                if !operation.transforms().is_empty() {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason: "window masks do not yet support reference transforms".to_owned(),
-                    });
-                }
-                true
-            }
+            | KernelOperation::MaskedSwap(_)
+            | KernelOperation::WindowMask(_) => true,
             KernelOperation::AsyncCopy(operation) => {
                 if instruction_id.region() != entry.id() {
                     return memory::validate_loop_copy(kernel, instruction_id, operation, target, options);
@@ -1435,6 +1427,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             &[],
                             &buffer,
                         )?;
+                        self.barrier(block)?;
                         Lowered::Array(buffer)
                     }
                     ArrayIrValue::Reference(_) => {
@@ -1481,19 +1474,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     if descriptor.transforms().is_empty() || matches!(operation, KernelOperation::AsyncCopy(_)) {
                         continue;
                     }
-                    let mut reference = inputs[input_index].reference().clone();
-                    let mut binding_index = descriptor.bindings().start;
-                    for transform in descriptor.transforms() {
-                        let count = transform.binding_count();
-                        reference = self.apply_transform(
-                            block,
-                            &reference,
-                            transform,
-                            &inputs[binding_index..binding_index + count],
-                        )?;
-                        binding_index += count;
-                    }
-                    inputs[input_index] = Lowered::Reference(reference);
+                    inputs[input_index] = Lowered::Reference(self.apply_transforms(
+                        block,
+                        inputs[input_index].reference(),
+                        descriptor.transforms(),
+                        &inputs[descriptor.bindings()],
+                    )?);
                 }
             }
             if has_reference_access && !matches!(operation, KernelOperation::AsyncCopy(_)) {
@@ -1569,6 +1555,9 @@ impl<'c, 't> Lowering<'c, 't> {
                         self.wgmma(block, &arrays[..2], output(), &[scratch[0], scratch[1]], self.mma_stages, scales)?;
                     } else {
                         self.array(block, operation, &arrays, output())?;
+                        if !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
+                            self.barrier(block)?;
+                        }
                     }
                     vec![Lowered::Array(output().clone())]
                 }
@@ -1885,16 +1874,16 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.write(block, inputs[0].reference(), inputs[1].array(), Some(inputs[2].array()))?;
                     vec![]
                 }
-                KernelOperation::WindowMask(_) => {
-                    // The reference input is not a reference access, so it keeps its native representation, and only
-                    // ordinary memory views carry window validity.
+                KernelOperation::WindowMask(mask) => {
+                    // Computing validity has no memory effect, so the access descriptors leave the view intact.
                     let Lowered::Reference(reference) = &inputs[0] else {
                         return Err(Error::Unsupported {
                             operation: instruction.operation().name(),
                             reason: "window masks require an ordinary memory reference".to_owned(),
                         });
                     };
-                    self.window_mask(block, reference, output())?;
+                    let view = self.apply_transforms(block, reference, mask.transforms(), &inputs[1..])?;
+                    self.window_mask(block, &view, output())?;
                     vec![Lowered::Array(output().clone())]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
@@ -2107,6 +2096,23 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::U8 | DataType::U32 => append(block, arith::extui(value, wide, self.location)?),
             _ => Ok(value),
         }
+    }
+
+    /// Applies each transform to the preceding view, consuming its dynamic indices in source order.
+    fn apply_transforms(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        source: &Reference<'c, 't>,
+        transforms: &[ArrayReferenceTransform],
+        mut bindings: &[Lowered<'c, 't>],
+    ) -> Result<Reference<'c, 't>, Error> {
+        let mut view = source.clone();
+        for transform in transforms {
+            let (indices, rest) = bindings.split_at(transform.binding_count());
+            view = self.apply_transform(block, &view, transform, indices)?;
+            bindings = rest;
+        }
+        Ok(view)
     }
 
     /// Composes canonical static slices and clamped indices without changing allocation ownership.
@@ -3458,10 +3464,13 @@ mod tests {
         assert_serializes(&module);
 
         let batched = definition.batched(2, &[Some(0)], 10).unwrap();
-        assert_eq!(
-            rejection(&batched),
-            ("window_mask", "window masks do not yet support reference transforms".to_owned()),
-        );
+        let expected = Array::matrix(2, 3, vec![5i32, 7, 5, 5, 7, 5]).unwrap();
+        assert_eq!(batched.interpret(vec![], 4), Ok(vec![expected]));
+        let verified = batched.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let (module, _, _, _) =
+            super::module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        module::tests::assert_deserializes(&serialize(&module).unwrap());
     }
 
     #[test]
@@ -3686,7 +3695,7 @@ mod tests {
     #[test]
     fn test_module_reference_swap() {
         let array = ArrayType::new_static(DataType::F32, [4]);
-        for (masked, live) in [(false, false), (true, false), (false, true)] {
+        for (masked, live) in [(false, false), (true, false), (false, true), (true, true)] {
             let access = if live { KernelParameterAccess::ReadWrite } else { KernelParameterAccess::WriteOnly };
             let operation = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),

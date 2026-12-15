@@ -14,7 +14,7 @@ class SurfaceTests(unittest.TestCase):
     def snapshot(self):
         """Construct a complete explicit scope inventory for comparison tests."""
         return {
-            "schema": 1,
+            "schema": surface.SCHEMA_VERSION,
             "pins": {owner: "a" * 40 for owner in surface.SCOPES},
             "scopes": surface.SCOPES,
             "files": {f"{owner}/{scope}/file.cc": "b" * 64
