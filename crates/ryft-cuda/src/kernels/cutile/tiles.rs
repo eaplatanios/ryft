@@ -42,14 +42,13 @@ use cutile_ir::ir::{
     FuncType, IntegerOverflow, Location, MemoryOrdering, MemoryScope, Module, OptimizationHints, PaddingValue,
     PartitionViewType, PointerType, RoundingMode, ScalarType, TensorViewType, TileElementType, TileType, Type,
 };
+
 use ryft_core::{ComparisonDirection, DataType};
 use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
 
 use crate::kernels::cutile::Error;
 
 pub(super) use cutile_ir::ir::Signedness;
-
-// TODO(eaplatanios): Review this module.
 
 /// Associative reduction or scan operator over a tile axis.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1912,6 +1911,7 @@ fn collect_fusions(
         for operand in &operation.operands {
             users.entry(*operand).or_default().push(operation.id);
         }
+
         for nested in &operation.blocks {
             collect_fusions(nested, products, users, candidates);
         }

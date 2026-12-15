@@ -16,30 +16,30 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+
+use sha2::{Digest, Sha256};
 
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
     KernelSchedule, KernelSetting, NoKernelExtension, VerifiedKernel,
 };
-use sha2::{Digest, Sha256};
 
 use crate::kernels::cutile::{
     COMPILER_SCHEMA_VERSION, CompiledKernel, Configuration, Error, MAXIMUM_MANIFEST_BYTES,
     MINIMUM_CUDA_TOOLKIT_VERSION, Manifest, Options, Target, Toolchain, Versions, lowering,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler owns
 /// no CUDA runtime resources.
@@ -198,6 +198,7 @@ impl Compiler {
         // A FIFO must not block the probe waiting for a writer before we can inspect the open descriptor.
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
+
         let mut file = options.open(path).map_err(|source| Error::Unavailable { path: path.to_owned(), source })?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -914,6 +915,7 @@ fn supervise(
                 if reasons.is_empty() {
                     reasons.push("timed out".into());
                 }
+
                 return Err(reasons.join(", "));
             }
         }
@@ -931,8 +933,10 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
 
     let mut options = File::options();
     options.read(true);
+
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -955,18 +959,22 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+
     #[cfg(unix)]
     use std::ffi::CString;
-    use std::num::NonZeroUsize;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use std::sync::mpsc;
 
-    #[cfg(unix)]
-    use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
+
+    #[cfg(unix)]
+    use indoc::indoc;
+
+    use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
 
     #[cfg(unix)]
     use crate::CudaKernelParameterBinding;
@@ -974,7 +982,6 @@ mod tests {
     use crate::kernels::cutile::lowering_sha256;
     #[cfg(unix)]
     use crate::kernels::cutile::tests::{cubin, test_toolchain};
-    use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
 
     use super::*;
 
