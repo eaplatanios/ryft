@@ -4,14 +4,15 @@
 //! Floating-point extrema propagate NaNs in the combiner and normalize their payload once at the output.
 //! [Argmax](ArgMaxOperation) only compares the intermediate maximum, so its payload is immaterial.
 
-use cutile_ir::ir::ScalarType;
+use cutile_ir::ir::{ScalarType, Signedness};
+
 use ryft_core::{
     ArgMaxOperation, ArrayType, ComparisonDirection, CumulativeKind, CumulativeOperation, DataType, Operation,
     ReduceOperation, ReductionKind, bf16, f16,
 };
 
 use crate::kernels::cutile::Error;
-use crate::kernels::cutile::tiles::{Reduction, Signedness, Value as TileValue};
+use crate::kernels::cutile::tiles::{Reduction, Value as TileValue};
 
 use super::{
     Expression, Lowering, element, is_fp8, max_bound_bits, min_bound_bits, one_bits, physical_shape, signedness,

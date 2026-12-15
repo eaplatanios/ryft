@@ -40,15 +40,14 @@ use cutile_ir::capabilities::TargetCapabilities;
 use cutile_ir::ir::{
     AtomicRMWMode, Attribute, BlockId, Bounded, ComparisonOrdering, ComparisonPredicate, DYNAMIC, DenseElements, DivBy,
     FuncType, IntegerOverflow, Location, MemoryOrdering, MemoryScope, Module, OptimizationHints, PaddingValue,
-    PartitionViewType, PointerType, RoundingMode, ScalarType, TensorViewType, TileElementType, TileType, Type,
+    PartitionViewType, PointerType, RoundingMode, ScalarType, Signedness, TensorViewType, TileElementType, TileType,
+    Type,
 };
 
 use ryft_core::{ComparisonDirection, DataType};
 use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
 
 use crate::kernels::cutile::Error;
-
-pub(super) use cutile_ir::ir::Signedness;
 
 /// Associative reduction or scan operator over a tile axis.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

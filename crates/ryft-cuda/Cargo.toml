@@ -28,6 +28,7 @@ cutile = [
     "dep:cutile-ir",
     "dep:hex",
     "dep:libc",
+    "dep:process-wrap",
     "dep:serde",
     "dep:serde_json",
     "dep:tempfile",
@@ -53,6 +54,9 @@ thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { workspace = true, optional = true, features = ["std", "job-object"] }
 
 [dev-dependencies]
 indoc.workspace = true

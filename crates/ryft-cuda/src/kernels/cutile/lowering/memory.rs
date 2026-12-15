@@ -4,12 +4,12 @@
 //! window. Tile offsets move the origin within that view. Window masks account for padding and projected coordinates
 //! before the address calculation checks the runtime extents of the original parameter.
 
-use cutile_ir::ir::ScalarType;
+use cutile_ir::ir::{ScalarType, Signedness};
 
 use ryft_core::{ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, ComparisonDirection, DataType};
 
 use crate::kernels::cutile::Error;
-use crate::kernels::cutile::tiles::{Signedness, Value as TileValue, common_shape};
+use crate::kernels::cutile::tiles::{Value as TileValue, common_shape};
 
 use super::{Expression, Lowering, Value, element, signedness, unsupported, validate_tile};
 

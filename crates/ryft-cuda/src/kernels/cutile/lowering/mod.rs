@@ -91,7 +91,7 @@ use std::cmp::Ordering;
 use std::iter::repeat_n;
 use std::ops::{Range, RangeInclusive};
 
-use cutile_ir::ir::ScalarType;
+use cutile_ir::ir::{ScalarType, Signedness};
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
@@ -107,7 +107,7 @@ use ryft_kernels::{
 
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 use crate::kernels::cutile::tiles::{
-    Function, Signedness, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
+    Function, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
 use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
 
@@ -893,327 +893,347 @@ impl Lowering {
             }
         }
 
-        let mut lower = |id: InstructionId, instruction: &Instruction<KernelOperation>| {
-            self.charge(1)?;
-            let mut inputs =
-                instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
-            let operation = instruction.operation();
-            let types = instruction
-                .inputs()
-                .iter()
-                .map(|id| region.atoms()[id.index()].r#type().into_owned())
-                .collect::<Vec<_>>();
+        for (index, instruction) in region.instructions().iter().enumerate() {
+            let id = InstructionId::new(region.id(), index);
 
-            let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
-            if descriptors.iter().any(Option::is_some) {
-                let count = operation.base_input_count();
-                let (base, bindings) = inputs.split_at_mut(count);
-                for (reference, descriptor) in base.iter_mut().zip(&descriptors) {
-                    let Some(descriptor) = descriptor else { continue };
-                    let range = descriptor.bindings();
-                    self.apply_transforms(
-                        operation.name(),
-                        reference,
-                        descriptor.transforms(),
-                        &bindings[range.start - count..range.end - count],
-                        &types[range],
-                    )?;
-                }
-                inputs.truncate(count);
-            }
+            // Attach the instruction's source location to failures from any step of its lowering.
+            let results = (|| {
+                self.charge(1)?;
+                let mut inputs =
+                    instruction.inputs().iter().map(|id| values[id.index()].clone().unwrap()).collect::<Vec<_>>();
+                let operation = instruction.operation();
+                let types = instruction
+                    .inputs()
+                    .iter()
+                    .map(|id| region.atoms()[id.index()].r#type().into_owned())
+                    .collect::<Vec<_>>();
 
-            let tile_window = |shape: &[usize], validation: Result<(), TileLoadWindowError>| {
-                validation.map_err(|error| match error {
-                    TileLoadWindowError::Type(error) => Error::Type(error),
-                    TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
-                })?;
-                let [base, offsets @ .., value] = inputs.as_slice() else { unreachable!() };
-                Ok::<_, Error>((base.offset_window(shape, offsets)?, value.expression()?))
-            };
-
-            let results = match operation {
-                // `ArrayOperation::Assert` has zero outputs, so it is matched before array operations with one output.
-                KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
-                    return Err(unsupported(operation.name(), "runtime assertions require native failure propagation"));
-                }
-                KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
-                    let input_types = types
-                        .iter()
-                        .map(|r#type| match r#type {
-                            ArrayIrType::Array(r#type) => Ok(r#type.clone()),
-                            _ => Err(unsupported(operation.name(), "array operation received a non-array value")),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    let [output] = instruction.outputs() else {
-                        return Err(unsupported(
+                let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
+                if descriptors.iter().any(Option::is_some) {
+                    let count = operation.base_input_count();
+                    let (base, bindings) = inputs.split_at_mut(count);
+                    for (reference, descriptor) in base.iter_mut().zip(&descriptors) {
+                        let Some(descriptor) = descriptor else { continue };
+                        let range = descriptor.bindings();
+                        self.apply_transforms(
                             operation.name(),
-                            "array operations must have exactly one array result",
-                        ));
-                    };
-                    let output = region.atoms()[output.index()].r#type();
-                    let ArrayIrType::Array(output) = output.as_ref() else { unreachable!() };
-                    let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
-                    vec![Value::Expression(self.array(operation, &inputs, &input_types, output)?)]
-                }
-                KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
-                    let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
-                    vec![Value::computed(self.arithmetic(operation, &inputs)?)]
-                }
-                KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
-                    let ArrayIrType::Array(input) = &types[0] else {
-                        return Err(unsupported(operation.name(), "dimension size requires an array input"));
-                    };
-                    let extent = input.shape().dimensions()[operation.axis()]
-                        .value()
-                        .ok_or_else(|| unsupported(operation.name(), "dynamic dimension size is unsupported"))?;
-
-                    validate_shape(operation.name(), input)?;
-                    vec![Value::Expression(Expression::dimension(extent))]
-                }
-                KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
-                    let ArrayIrType::Array(input) = &types[0] else { unreachable!() };
-                    let Some(range) = operation.input_extent_range(input.data_type()) else {
-                        return Err(unsupported(
-                            operation.name(),
-                            "input cannot represent any extent in the declared range",
-                        ));
-                    };
-
-                    if !operation.is_infallible_for(input.data_type())
-                        && !facts.proves_extent(instruction.inputs()[0], induction.as_ref(), &range)
-                    {
-                        return Err(unsupported(
-                            operation.name(),
-                            "checked dimension decoding requires a qualified failure path",
-                        ));
+                            reference,
+                            descriptor.transforms(),
+                            &bindings[range.start - count..range.end - count],
+                            &types[range],
+                        )?;
                     }
-                    vec![Value::computed(self.converted(
-                        operation.name(),
-                        inputs[0].expression()?,
-                        input.data_type(),
-                        DataType::I64,
-                    )?)]
+                    inputs.truncate(count);
                 }
 
-                // A dimension already is a signed `i64` scalar.
-                KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
-                    vec![Value::computed(self.emit(inputs[0].expression()?)?)]
-                }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) => {
-                    let tile = if let Value::Scratch(slot) = inputs[0] {
-                        slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?
-                    } else {
-                        self.read(operation.name(), &inputs[0], None)?
-                    };
-                    vec![Value::computed(tile)]
-                }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(operation)) => {
-                    if matches!(inputs[0], Value::Scratch(_)) {
-                        let tile = self.emit(inputs[1].expression()?)?;
-                        values[instruction.inputs()[0].index()] = Some(Value::Scratch(Some(tile)));
-                    } else {
-                        self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                    }
-                    vec![]
-                }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(operation)) => {
-                    let previous = if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
-                        vec![]
-                    } else {
-                        vec![Value::computed(self.read(operation.name(), &inputs[0], None)?)]
-                    };
-                    self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                    previous
-                }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(operation)) => {
-                    // The update loads, adds, and stores one window under a single pointer and mask computation. A
-                    // rank-0 parameter has no window indices, so its single element is loaded and stored directly.
-                    let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
-                    let ArrayIrType::Array(update_type) = &types[1] else { unreachable!() };
-                    let data_type = reference.referent().data_type();
-                    if is_fp8(data_type) {
-                        return Err(unsupported(operation.name(), "FP8 additive updates require explicit widening"));
-                    }
-
-                    let update = inputs[1].expression()?;
-                    let update_type = update_type.data_type();
-                    if matches!(&inputs[0], Value::Reference { fixed, .. } if fixed.is_empty()) {
-                        let current = self.read(operation.name(), &inputs[0], None)?;
-                        let update = self.converted(operation.name(), update, update_type, data_type)?;
-                        let sum = self.function.add(current, update)?;
-                        self.write(operation.name(), &inputs[0], &Expression::Tile(sum))?;
-                    } else {
-                        let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
-
-                        let padding = self.function.scalar(element(operation.name(), data_type)?, 0)?;
-                        let current = self.function.load_pointers(pointers, mask, padding)?;
-                        let update = self.converted(operation.name(), update, update_type, data_type)?;
-                        let sum = self.function.add(current, update)?;
-                        self.function.store_pointers(pointers, sum, mask)?;
-                    }
-                    vec![]
-                }
-                KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(operation)) => {
-                    let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
-                    let ArrayIrType::Array(update_type) = &types[1] else { unreachable!() };
-                    let data_type = reference.referent().data_type();
-                    self.validate_atomic_add(operation.name(), data_type)?;
-                    let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
-                    let update =
-                        self.converted(operation.name(), inputs[1].expression()?, update_type.data_type(), data_type)?;
-                    self.function.atomic_add(pointers, update, Some(mask))?;
-                    vec![]
-                }
-                KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
-                    let (left, right) = (self.emit(inputs[0].expression()?)?, self.emit(inputs[1].expression()?)?);
-                    vec![Value::computed(self.function.compare(
-                        operation.direction(),
-                        left,
-                        right,
-                        Signedness::Signed,
-                    )?)]
-                }
-                KernelOperation::Portable(ArrayIrOperation::Condition(operation)) => {
-                    let ArrayIrType::Array(predicate_type) = &types[0] else { unreachable!() };
-                    if predicate_type.rank() != 0 {
-                        return Err(unsupported(operation.name(), "batched predicates require per item masking"));
-                    }
-                    self.condition(region, instruction, &inputs, kernel)?
-                }
-                KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
-                    // Kernel verification rejects unbounded loops, including loops in nested regions.
-                    self.while_loop(&facts, instruction, inputs, operation.iteration_bound().unwrap(), kernel)?
-                }
-                KernelOperation::Portable(ArrayIrOperation::Assert(operation)) => {
-                    return Err(unsupported(operation.name(), "runtime assertions require native failure propagation"));
-                }
-                KernelOperation::Scratch(operation) => {
-                    let slot = kernel.private_scratch(id).ok_or_else(|| {
-                        unsupported(operation.name(), "scratch requires whole private accesses in the entry region")
+                let tile_window = |shape: &[usize], validation: Result<(), TileLoadWindowError>| {
+                    validation.map_err(|error| match error {
+                        TileLoadWindowError::Type(error) => Error::Type(error),
+                        TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
                     })?;
-                    let r#type = slot.referent();
-                    if r#type.data_type() != DataType::F32
-                        || r#type.memory() != Memory::Device
-                        || r#type.sharding().is_some()
-                        || !r#type.has_contiguous_row_major_layout()
-                        || slot.alignment() > 16
-                    {
+                    let [base, offsets @ .., value] = inputs.as_slice() else { unreachable!() };
+                    Ok::<_, Error>((base.offset_window(shape, offsets)?, value.expression()?))
+                };
+
+                Ok(match operation {
+                    // Match the zero-output assertion before array operations with one output.
+                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
                         return Err(unsupported(
                             operation.name(),
-                            "scratch requires dense unsharded row-major F32 device arrays with alignment at most 16",
+                            "runtime assertions require native failure propagation",
                         ));
                     }
-                    validate_shape(operation.name(), r#type)?;
-                    vec![Value::Scratch(None)]
-                }
-                KernelOperation::TileLoad(operation) => {
-                    let (reference, padding) =
-                        tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
-                    vec![Value::computed(self.read(operation.name(), &reference, Some(padding))?)]
-                }
-                KernelOperation::TileStore(operation) => {
-                    let (reference, value) =
-                        tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
-                    self.write(operation.name(), &reference, value)?;
-                    vec![]
-                }
-                KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
-                    // Read the projected window with its original parameter strides at issue. Only the matching wait
-                    // makes this program's snapshot visible to reads of its private scratch slot.
-                    let snapshot = self.read(operation.name(), &inputs[0], None)?;
-                    vec![Value::PendingCopy { destination: instruction.inputs()[1], snapshot }]
-                }
-                KernelOperation::Wait(_) => {
-                    let Value::PendingCopy { destination, snapshot } = inputs[0] else {
-                        return Err(unsupported(operation.name(), "wait requires an outstanding private copy"));
-                    };
-                    values[destination.index()] = Some(Value::Scratch(Some(snapshot)));
-                    vec![]
-                }
-                KernelOperation::MaskedLoad(operation) => {
-                    let (parameter, indices, mask) =
-                        self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
-                    vec![Value::computed(self.masked_gather(
-                        operation.name(),
-                        parameter,
-                        &indices,
-                        mask,
-                        inputs[2].expression()?,
-                    )?)]
-                }
-                KernelOperation::MaskedStore(operation) => {
-                    let (parameter, indices, mask) =
-                        self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
-                    self.scatter(parameter, &indices, inputs[1].expression()?, &Expression::Tile(mask))?;
-                    vec![]
-                }
-                KernelOperation::MaskedSwap(operation) => {
-                    let (parameter, indices, logical_mask) =
-                        self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
-                    if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
-                        self.scatter(parameter, &indices, inputs[1].expression()?, &Expression::Tile(logical_mask))?;
-                        vec![]
-                    } else {
-                        let indices = self.emit_all(&indices)?;
+                    KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                        let input_types = types
+                            .iter()
+                            .map(|r#type| match r#type {
+                                ArrayIrType::Array(r#type) => Ok(r#type.clone()),
+                                _ => Err(unsupported(operation.name(), "array operation received a non-array value")),
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
 
-                        let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, logical_mask)?;
-                        let padding =
-                            self.function.scalar(element(operation.name(), self.globals[parameter].data_type)?, 0)?;
-
-                        let loaded = self.function.load_pointers(pointers, bounded_mask, padding)?;
-                        let other = self.emit(inputs[3].expression()?)?;
-                        let previous = self.function.select(logical_mask, loaded, other)?;
-                        let value = self.emit(inputs[1].expression()?)?;
-                        self.function.store_pointers(pointers, value, bounded_mask)?;
-                        vec![Value::computed(previous)]
+                        let [output] = instruction.outputs() else {
+                            return Err(unsupported(
+                                operation.name(),
+                                "array operations must have exactly one array result",
+                            ));
+                        };
+                        let output = region.atoms()[output.index()].r#type();
+                        let ArrayIrType::Array(output) = output.as_ref() else { unreachable!() };
+                        let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
+                        vec![Value::Expression(self.array(operation, &inputs, &input_types, output)?)]
                     }
-                }
-                KernelOperation::MaskedAtomicAddUpdate(operation) => {
-                    let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
-                    let data_type = reference.referent().data_type();
-                    self.validate_atomic_add(operation.name(), data_type)?;
-                    let (parameter, indices, mask) =
-                        self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
-                    let indices = self.emit_all(&indices)?;
-                    let value = self.emit(inputs[1].expression()?)?;
-                    let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, mask)?;
-                    self.function.atomic_add(pointers, value, Some(bounded_mask))?;
-                    vec![]
-                }
-                KernelOperation::WindowMask(operation) => {
-                    let mut reference = inputs[0].clone();
-                    self.apply_transforms(
-                        operation.name(),
-                        &mut reference,
-                        operation.transforms(),
-                        &inputs[1..],
-                        &types[1..],
-                    )?;
-                    let Value::Reference { shape, .. } = &reference else { unreachable!() };
-                    let (_, _, mask) = self.window(operation.name(), &reference)?;
-                    let shape = physical_shape(shape);
-                    vec![Value::computed(if mask == Expression::TRUE {
-                        self.function.full(&shape, ScalarType::I1, 1)?
-                    } else {
-                        let mask = self.emit(&mask)?;
-                        self.function.broadcast(mask, &shape)?
-                    })]
-                }
-                operation => {
-                    return Err(unsupported(operation.name(), "operation is outside the portable cuTile subset"));
-                }
-            };
+                    KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
+                        let inputs = inputs.iter().map(Value::expression).collect::<Result<Vec<_>, _>>()?;
+                        vec![Value::computed(self.arithmetic(operation, &inputs)?)]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
+                        let ArrayIrType::Array(input) = &types[0] else {
+                            return Err(unsupported(operation.name(), "dimension size requires an array input"));
+                        };
+                        let extent = input.shape().dimensions()[operation.axis()]
+                            .value()
+                            .ok_or_else(|| unsupported(operation.name(), "dynamic dimension size is unsupported"))?;
+
+                        validate_shape(operation.name(), input)?;
+                        vec![Value::Expression(Expression::dimension(extent))]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
+                        let ArrayIrType::Array(input) = &types[0] else { unreachable!() };
+                        let Some(range) = operation.input_extent_range(input.data_type()) else {
+                            return Err(unsupported(
+                                operation.name(),
+                                "input cannot represent any extent in the declared range",
+                            ));
+                        };
+
+                        if !operation.is_infallible_for(input.data_type())
+                            && !facts.proves_extent(instruction.inputs()[0], induction.as_ref(), &range)
+                        {
+                            return Err(unsupported(
+                                operation.name(),
+                                "checked dimension decoding requires a qualified failure path",
+                            ));
+                        }
+                        vec![Value::computed(self.converted(
+                            operation.name(),
+                            inputs[0].expression()?,
+                            input.data_type(),
+                            DataType::I64,
+                        )?)]
+                    }
+
+                    // A dimension already is a signed `i64` scalar.
+                    KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => {
+                        vec![Value::computed(self.emit(inputs[0].expression()?)?)]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) => {
+                        let tile = if let Value::Scratch(slot) = inputs[0] {
+                            slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?
+                        } else {
+                            self.read(operation.name(), &inputs[0], None)?
+                        };
+                        vec![Value::computed(tile)]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(operation)) => {
+                        if matches!(inputs[0], Value::Scratch(_)) {
+                            let tile = self.emit(inputs[1].expression()?)?;
+                            values[instruction.inputs()[0].index()] = Some(Value::Scratch(Some(tile)));
+                        } else {
+                            self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
+                        }
+                        vec![]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(operation)) => {
+                        let previous = if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
+                            vec![]
+                        } else {
+                            vec![Value::computed(self.read(operation.name(), &inputs[0], None)?)]
+                        };
+                        self.write(operation.name(), &inputs[0], inputs[1].expression()?)?;
+                        previous
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(operation)) => {
+                        // The update loads, adds, and stores one window under a single pointer and mask computation. A
+                        // rank-0 parameter has no window indices, so its single element is loaded and stored directly.
+                        let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
+                        let ArrayIrType::Array(update_type) = &types[1] else { unreachable!() };
+                        let data_type = reference.referent().data_type();
+                        if is_fp8(data_type) {
+                            return Err(unsupported(
+                                operation.name(),
+                                "FP8 additive updates require explicit widening",
+                            ));
+                        }
+
+                        let update = inputs[1].expression()?;
+                        let update_type = update_type.data_type();
+                        if matches!(&inputs[0], Value::Reference { fixed, .. } if fixed.is_empty()) {
+                            let current = self.read(operation.name(), &inputs[0], None)?;
+                            let update = self.converted(operation.name(), update, update_type, data_type)?;
+                            let sum = self.function.add(current, update)?;
+                            self.write(operation.name(), &inputs[0], &Expression::Tile(sum))?;
+                        } else {
+                            let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
+
+                            let padding = self.function.scalar(element(operation.name(), data_type)?, 0)?;
+                            let current = self.function.load_pointers(pointers, mask, padding)?;
+                            let update = self.converted(operation.name(), update, update_type, data_type)?;
+                            let sum = self.function.add(current, update)?;
+                            self.function.store_pointers(pointers, sum, mask)?;
+                        }
+                        vec![]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(operation)) => {
+                        let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
+                        let ArrayIrType::Array(update_type) = &types[1] else { unreachable!() };
+                        let data_type = reference.referent().data_type();
+                        self.validate_atomic_add(operation.name(), data_type)?;
+                        let (_, pointers, mask) = self.window_pointers(operation.name(), &inputs[0])?;
+                        let update = self.converted(
+                            operation.name(),
+                            inputs[1].expression()?,
+                            update_type.data_type(),
+                            data_type,
+                        )?;
+                        self.function.atomic_add(pointers, update, Some(mask))?;
+                        vec![]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
+                        let (left, right) = (self.emit(inputs[0].expression()?)?, self.emit(inputs[1].expression()?)?);
+                        vec![Value::computed(self.function.compare(
+                            operation.direction(),
+                            left,
+                            right,
+                            Signedness::Signed,
+                        )?)]
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::Condition(operation)) => {
+                        let ArrayIrType::Array(predicate_type) = &types[0] else { unreachable!() };
+                        if predicate_type.rank() != 0 {
+                            return Err(unsupported(operation.name(), "batched predicates require per item masking"));
+                        }
+                        self.condition(region, instruction, &inputs, kernel)?
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
+                        // Kernel verification rejects unbounded loops, including loops in nested regions.
+                        self.while_loop(&facts, instruction, inputs, operation.iteration_bound().unwrap(), kernel)?
+                    }
+                    KernelOperation::Portable(ArrayIrOperation::Assert(operation)) => {
+                        return Err(unsupported(
+                            operation.name(),
+                            "runtime assertions require native failure propagation",
+                        ));
+                    }
+                    KernelOperation::Scratch(operation) => {
+                        let slot = kernel.private_scratch(id).ok_or_else(|| {
+                            unsupported(operation.name(), "scratch requires whole private accesses in the entry region")
+                        })?;
+                        let r#type = slot.referent();
+                        if r#type.data_type() != DataType::F32
+                            || r#type.memory() != Memory::Device
+                            || r#type.sharding().is_some()
+                            || !r#type.has_contiguous_row_major_layout()
+                            || slot.alignment() > 16
+                        {
+                            return Err(unsupported(
+                                operation.name(),
+                                "scratch requires dense unsharded row-major F32 device arrays with alignment \
+                                 at most 16",
+                            ));
+                        }
+                        validate_shape(operation.name(), r#type)?;
+                        vec![Value::Scratch(None)]
+                    }
+                    KernelOperation::TileLoad(operation) => {
+                        let (reference, padding) =
+                            tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
+                        vec![Value::computed(self.read(operation.name(), &reference, Some(padding))?)]
+                    }
+                    KernelOperation::TileStore(operation) => {
+                        let (reference, value) =
+                            tile_window(operation.block_shape(), operation.validate_total_windows(&types))?;
+                        self.write(operation.name(), &reference, value)?;
+                        vec![]
+                    }
+                    KernelOperation::AsyncCopy(operation) if matches!(inputs[1], Value::Scratch(_)) => {
+                        // Read the projected window with its original strides at issue. Only the matching wait makes
+                        // this program's snapshot visible to reads of its private scratch slot.
+                        let snapshot = self.read(operation.name(), &inputs[0], None)?;
+                        vec![Value::PendingCopy { destination: instruction.inputs()[1], snapshot }]
+                    }
+                    KernelOperation::Wait(_) => {
+                        let Value::PendingCopy { destination, snapshot } = inputs[0] else {
+                            return Err(unsupported(operation.name(), "wait requires an outstanding private copy"));
+                        };
+                        values[destination.index()] = Some(Value::Scratch(Some(snapshot)));
+                        vec![]
+                    }
+                    KernelOperation::MaskedLoad(operation) => {
+                        let (parameter, indices, mask) =
+                            self.masked_window(operation.name(), &inputs[0], inputs[1].expression()?)?;
+                        vec![Value::computed(self.masked_gather(
+                            operation.name(),
+                            parameter,
+                            &indices,
+                            mask,
+                            inputs[2].expression()?,
+                        )?)]
+                    }
+                    KernelOperation::MaskedStore(operation) => {
+                        let (parameter, indices, mask) =
+                            self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
+                        self.scatter(parameter, &indices, inputs[1].expression()?, &Expression::Tile(mask))?;
+                        vec![]
+                    }
+                    KernelOperation::MaskedSwap(operation) => {
+                        let (parameter, indices, logical_mask) =
+                            self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
+                        if references.swap_lowering(id) == Some(KernelSwapLowering::Store) {
+                            self.scatter(
+                                parameter,
+                                &indices,
+                                inputs[1].expression()?,
+                                &Expression::Tile(logical_mask),
+                            )?;
+                            vec![]
+                        } else {
+                            let indices = self.emit_all(&indices)?;
+
+                            let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, logical_mask)?;
+                            let padding = self
+                                .function
+                                .scalar(element(operation.name(), self.globals[parameter].data_type)?, 0)?;
+
+                            let loaded = self.function.load_pointers(pointers, bounded_mask, padding)?;
+                            let other = self.emit(inputs[3].expression()?)?;
+                            let previous = self.function.select(logical_mask, loaded, other)?;
+                            let value = self.emit(inputs[1].expression()?)?;
+                            self.function.store_pointers(pointers, value, bounded_mask)?;
+                            vec![Value::computed(previous)]
+                        }
+                    }
+                    KernelOperation::MaskedAtomicAddUpdate(operation) => {
+                        let ArrayIrType::Reference(reference) = &types[0] else { unreachable!() };
+                        let data_type = reference.referent().data_type();
+                        self.validate_atomic_add(operation.name(), data_type)?;
+                        let (parameter, indices, mask) =
+                            self.masked_window(operation.name(), &inputs[0], inputs[2].expression()?)?;
+                        let indices = self.emit_all(&indices)?;
+                        let value = self.emit(inputs[1].expression()?)?;
+                        let (pointers, bounded_mask) = self.element_pointers(parameter, &indices, mask)?;
+                        self.function.atomic_add(pointers, value, Some(bounded_mask))?;
+                        vec![]
+                    }
+                    KernelOperation::WindowMask(operation) => {
+                        let mut reference = inputs[0].clone();
+                        self.apply_transforms(
+                            operation.name(),
+                            &mut reference,
+                            operation.transforms(),
+                            &inputs[1..],
+                            &types[1..],
+                        )?;
+                        let Value::Reference { shape, .. } = &reference else { unreachable!() };
+                        let (_, _, mask) = self.window(operation.name(), &reference)?;
+                        let shape = physical_shape(shape);
+                        vec![Value::computed(if mask == Expression::TRUE {
+                            self.function.full(&shape, ScalarType::I1, 1)?
+                        } else {
+                            let mask = self.emit(&mask)?;
+                            self.function.broadcast(mask, &shape)?
+                        })]
+                    }
+                    operation => {
+                        return Err(unsupported(operation.name(), "operation is outside the portable cuTile subset"));
+                    }
+                })
+            })()
+            .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
 
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
-            Ok(())
-        };
-
-        for (index, instruction) in region.instructions().iter().enumerate() {
-            let id = InstructionId::new(region.id(), index);
-            lower(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
         }
 
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
