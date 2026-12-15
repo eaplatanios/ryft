@@ -16,9 +16,10 @@ use crate::helpers::idents::{IdentHelpers, same_name};
 use crate::helpers::symbols::Symbol;
 use crate::helpers::tokens::TokensHelpers;
 use crate::kernels::functions::CallResults;
-use crate::kernels::generics::InlineHelper;
+use crate::kernels::generics::{InlineHelper, parse_data_type};
 use crate::kernels::shapes::{integer_literal, parse_integer};
-use crate::kernels::views::{TileView, View};
+use crate::kernels::specialization::has_directive;
+use crate::kernels::views::{TileView, View, is_view};
 
 mod capabilities;
 mod control_flow;
@@ -1554,7 +1555,7 @@ impl KernelCodeGenerator {
         };
 
         if let syn::Expr::MethodCall(call) = unparen(&initializer.expr)
-            && (call.method == "pad" || call.method == "tiles" || views::is_view(&initializer.expr))
+            && (call.method == "pad" || call.method == "tiles" || is_view(&initializer.expr))
         {
             return self.declare_view(pattern, &initializer.expr, scope);
         }
@@ -2596,7 +2597,7 @@ impl KernelParser {
             }
 
             fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
-                self.directive = specialization::has_directive(statement);
+                self.directive = has_directive(statement);
                 syn::visit::visit_stmt(self, statement);
             }
         }
@@ -2887,7 +2888,7 @@ impl KernelParser {
         let data_type = data_type
             .get()
             .ok_or_else(|| syn::Error::new_spanned(annotation, "kernel parameters require `data_type` metadata"))?;
-        let (data_type, generic_element) = generics::parse_data_type(&data_type, generics)?;
+        let (data_type, generic_element) = parse_data_type(&data_type, generics)?;
         let shape = match access {
             Access::Output => ShapeAnnotation::Shape(
                 shape

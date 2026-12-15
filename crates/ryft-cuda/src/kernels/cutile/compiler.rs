@@ -41,11 +41,15 @@ use ryft_kernels::{
     KernelSchedule, KernelSetting, PeerKernel, VerifiedKernel,
 };
 
+use crate::kernels::cutile::intrinsics::CuTileExtension;
 use crate::kernels::cutile::{
-    Assembly, COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, CuTileExtension, Error,
+    Assembly, COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, Error,
     MAXIMUM_MANIFEST_BYTES, Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key,
     staging_bytes,
 };
+
+#[cfg(windows)]
+use crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION;
 
 /// Compiles verified kernels with the selected CUDA toolkit or checks compatibility with a recorded configuration. The
 /// compiler owns no CUDA runtime resources.
@@ -100,7 +104,7 @@ impl Compiler {
 
         #[cfg(windows)]
         let default = {
-            let (major, minor) = crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION;
+            let (major, minor) = MINIMUM_CUDA_TOOLKIT_VERSION;
             let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
             PathBuf::from(root).join(format!("NVIDIA GPU Computing Toolkit/CUDA/v{major}.{minor}/bin/tileiras.exe"))
         };
@@ -1167,11 +1171,15 @@ mod tests {
     use crate::kernels::cutile::tests::{definition, dot_definition, peer_copy, private_copy};
 
     #[cfg(unix)]
-    use crate::CudaKernelParameterBinding;
-    #[cfg(unix)]
     use crate::kernels::cutile::lowering_sha256;
     #[cfg(unix)]
+    use crate::kernels::cutile::ptx::PtxKernel;
+    #[cfg(unix)]
     use crate::kernels::cutile::tests::{cubin, test_toolchain};
+    #[cfg(unix)]
+    use crate::tests::test_cubin;
+    #[cfg(unix)]
+    use crate::{CudaArtifactFormat, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterBinding};
 
     use super::*;
 
@@ -1479,7 +1487,7 @@ mod tests {
         // Both matrix loads and the store use complete partition views.
         script(&root.join("bin/ptxas"), "echo 'Cuda compilation tools, release 13.5, V13.5.1'");
         let compiler = Compiler::new(tileiras);
-        let cubin = crate::tests::test_cubin(100, &[]);
+        let cubin = test_cubin(100, &[]);
         fs::write(root.join("fixture.cubin"), &cubin).unwrap();
         let result = compiler.compile_peer(&peer, target, &schedule).unwrap();
         let bytecode = fs::read(root.join("received.tilebc")).unwrap();
@@ -2340,9 +2348,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_compiler_compile_ptx() {
-        use crate::kernels::cutile::PtxKernel;
-        use crate::{CudaArtifactFormat, CudaKernelArtifact, CudaKernelLaunchDimensions};
-
         let (_guard, directory) = directory();
         let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 1");
@@ -2358,7 +2363,7 @@ mod tests {
                 fixture = fixture,
             ),
         );
-        let cubin = crate::tests::test_cubin(100, &[]);
+        let cubin = test_cubin(100, &[]);
         fs::write(directory.join("fixture.cubin"), &cubin).unwrap();
 
         let compiler = Compiler::new(tileiras);

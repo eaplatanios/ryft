@@ -59,18 +59,19 @@ use std::sync::Arc;
 
 use ryft_core::macros::{check_builders, check_count};
 use ryft_core::{
-    AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
+    Add, AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
     ComparisonDirection, ConstantOperation, Context, DataType, Dimension, DimensionAddOperation, DimensionBounds,
     DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMemberType,
     DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType,
-    DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation, Operation,
-    ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
-    ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
-    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch,
-    ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
+    DimensionValue, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, Mul, NestedTracingContext, OneOperation,
+    Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue,
+    ReferenceAccessMode, ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceTransform, ReferenceView,
+    SaturatingSubOperation, SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed,
+    Value, ValueDomainDispatch, ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
+use crate::authoring::control_flow::{bind_loop, range_bounds, tile_pipeline, tile_pipeline_loop, unrolled_for_loop};
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis, GridExecution};
@@ -1287,7 +1288,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        let (start, end) = control_flow::range_bounds(&range)?;
+        let (start, end) = range_bounds(&range)?;
 
         let index = self.lift(ArrayIrValue::Array(Array::scalar(start)?))?;
         let mut state = vec![index];
@@ -1323,7 +1324,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         )?;
 
         let operation = WhileOperation::new().with_iteration_bound(range.end.saturating_sub(range.start).max(1))?;
-        let mut outputs = control_flow::bind_loop(self, operation, state, condition, body)?;
+        let mut outputs = bind_loop(self, operation, state, condition, body)?;
 
         // `WhileOperation` returns the entire loop state, starting with the final index. Discard that internal index so
         // `for_loop` returns only the caller's carried values.
@@ -1367,7 +1368,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        control_flow::unrolled_for_loop(self, range, factor, inputs, function)
+        unrolled_for_loop(self, range, factor, inputs, function)
     }
 
     /// Stages a [`WhileOperation`] with a runtime predicate and a static upper bound. The predicate and body are each
@@ -1459,7 +1460,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             body = body.with_boundary(&[], &[])?;
         }
 
-        control_flow::bind_loop(self, operation, inputs, condition, body)
+        bind_loop(self, operation, inputs, condition, body)
     }
 
     /// Stages a [`ScratchOperation`] that allocates logically uninitialized storage with the canonical element type of
@@ -1540,7 +1541,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             + From<WaitOperation>
             + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     {
-        control_flow::tile_pipeline(self, source, maximum_tiles, stages, consume)
+        tile_pipeline(self, source, maximum_tiles, stages, consume)
     }
 
     /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
@@ -1584,7 +1585,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        control_flow::tile_pipeline_loop(self, source, maximum_tiles, window, stages, inputs, consume)
+        tile_pipeline_loop(self, source, maximum_tiles, window, stages, inputs, consume)
     }
 
     /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices
@@ -2453,7 +2454,7 @@ fn axis_coordinate<Extension: KernelExtension>(
     let mut index = coordinate(leading)?.clone();
     for (axis, radix) in digits {
         let factor = index.context().lift(ArrayIrValue::Dimension(DimensionValue::constant(radix)?))?;
-        index = ryft_core::Add::add(&ryft_core::Mul::mul(&index, &factor)?, coordinate(axis)?)?;
+        index = index.mul(&factor)?.add(coordinate(axis)?)?;
     }
 
     Ok(index)

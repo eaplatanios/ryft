@@ -1417,10 +1417,13 @@ pub(super) mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
+    use crate::graphs::tests::resolve as resolve_graph;
     use crate::launches::tests::test_stream;
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
     use crate::{CudaKernelAbi, CudaKernelLaunch};
 
+    #[cfg(feature = "cutile")]
+    use crate::collectives::storage::tests::resolve as resolve_storage;
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     #[cfg(feature = "cutile")]
@@ -1679,9 +1682,9 @@ pub(super) mod tests {
                 graph_update_kernel as ffi::CuGraphExecKernelNodeSetParams as *mut c_void
             }
             name => {
-                let pointer = crate::graphs::tests::resolve(name);
+                let pointer = resolve_graph(name);
                 #[cfg(feature = "cutile")]
-                let pointer = pointer.or_else(|| crate::collectives::storage::tests::resolve(name));
+                let pointer = pointer.or_else(|| resolve_storage(name));
                 let Some(pointer) = pointer else { return 1 };
                 pointer
             }

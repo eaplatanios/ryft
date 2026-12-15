@@ -20,13 +20,12 @@
 //!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads,
 //!      unused loops and conditions that perform no memory writes, and unused loop-carried values and condition
 //!      results.
-//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens.
-//!      A caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively
-//!      treating all parameters as potentially aliased. A load waits for the last store or acquire and joins the
-//!      last operation. An acquire also orders all subsequent reads of the published data. A store or atomic
-//!      read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses memory
-//!      carries the token of the last operation after its other values, followed by the token of the last store when
-//!      it writes memory.
+//!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens. A
+//!      caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively treating
+//!      all parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
+//!      An acquire also orders all subsequent reads of the published data. A store or atomic read-modify-write waits
+//!      for the last operation and becomes both. A loop or a condition that accesses memory carries the token of the
+//!      last operation after its other values, followed by the token of the last store when it writes memory.
 //!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it. The
 //!      fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
@@ -42,8 +41,8 @@ use cutile_ir::capabilities::TargetCapabilities;
 use cutile_ir::ir::{
     AtomicRMWMode, Attribute, BlockId, Bounded, ComparisonOrdering, ComparisonPredicate, DYNAMIC, DenseElements, DivBy,
     FuncType, IntegerOverflow, Location, MemoryOrdering, MemoryScope, Module, OptimizationHints, PaddingValue,
-    PartitionViewType, PointerType, RoundingMode, ScalarType, Signedness, TensorViewType, TileElementType, TileType,
-    Type,
+    PartitionViewType, PointerAttribute, PointerType, RoundingMode, ScalarType, Signedness, TensorViewType,
+    TileElementType, TileType, Type,
 };
 
 use ryft_core::{ComparisonDirection, DataType};
@@ -98,6 +97,9 @@ pub(super) struct Function {
     /// Whether ordinary partition stores may use shared memory for a TMA transfer.
     tma_stores: bool,
 
+    /// Optional cooperating blocks per tile block.
+    cluster_size: Option<u32>,
+
     /// Number of operations recorded so far.
     operations: usize,
 }
@@ -107,12 +109,18 @@ impl Function {
     pub(super) fn new(inputs: Vec<Type>) -> (Self, Vec<Value>) {
         let arguments = (0..inputs.len()).map(Value).collect::<Vec<_>>();
         let entry = Block { arguments: arguments.clone(), operations: vec![] };
-        (Self { types: inputs, blocks: vec![entry], tma_stores: true, operations: 0 }, arguments)
+        (Self { types: inputs, blocks: vec![entry], tma_stores: true, cluster_size: None, operations: 0 }, arguments)
     }
 
     /// Selects the store policy before emitting the body. Publication flags always use a system release.
     pub(super) fn with_tma_stores(mut self, enabled: bool) -> Self {
         self.tma_stores = enabled;
+        self
+    }
+
+    /// Sets the number of cooperating thread blocks per tile block. With `None`, the compiler chooses the size.
+    pub(super) fn with_cluster_size(mut self, size: Option<u32>) -> Self {
+        self.cluster_size = size;
         self
     }
 
@@ -178,6 +186,29 @@ impl Function {
         Ok(self.append(Opcode::MakeTensorView, operands, vec![result], attributes)[0])
     }
 
+    /// Creates a view with the positive dimensions of a verified static array. The entry still takes every shape
+    /// and stride argument, but the view has no dynamic dimension inputs.
+    pub(super) fn static_tensor_view(
+        &mut self,
+        pointer: Value,
+        extents: &[i32],
+        strides: &[i64],
+    ) -> Result<Value, Error> {
+        let (shape, element_type) = self.pointee(pointer)?;
+        if !shape.is_empty()
+            || extents.len() != strides.len()
+            || extents.iter().any(|&size| size <= 0)
+            || strides.iter().any(|&stride| stride <= 0)
+        {
+            return Err(invalid("static tensor views require a scalar pointer, positive dimensions and strides"));
+        }
+        let shape = extents.iter().map(|&size| i64::from(size)).collect();
+        let view = TensorViewType { element_type, shape, strides: strides.to_vec() };
+        let result = self.preserve_pointer_attribute(pointer, Type::TensorView(view));
+        let segments = vec![("operandSegmentSizes", operand_segments(&[1, 0, 0]))];
+        Ok(self.append(Opcode::MakeTensorView, vec![pointer], vec![result], segments)[0])
+    }
+
     /// Appends a view of the tensor view `view` as a grid of tiles with shape `tile_shape`. Elements of a tile that lie
     /// outside the array read as `padding`, and reading them without a padding value is undefined.
     pub(super) fn partition_view(
@@ -210,18 +241,35 @@ impl Function {
         Ok(self.append(Opcode::MakePartitionView, vec![view], vec![result], vec![])[0])
     }
 
-    /// Appends a weakly ordered load of the tile at grid position `indices` of the partition view `view`.
+    /// Reads a complete tile. A multicast view represents the sum of immutable I32 or U32 inputs. The driver finishes
+    /// every upload before launching any consumer, so relaxed system ordering suffices for the sum.
     pub(super) fn load(&mut self, view: Value, indices: &[Value]) -> Result<Value, Error> {
         let tile = self.partition_tile(view, indices)?;
+        let operands = [&[view], indices].concat();
+        if self.r#type(view).pointer_attribute() == Some(PointerAttribute::Multicast) {
+            // Tile IR 13.5 encodes addition as reduction zero. Integer addition has the same low 32 bits for signed and
+            // unsigned inputs. A multicast address must never reach an ordinary load.
+            let mut attributes = multicast_attributes(indices.len());
+            attributes.push(("reduction", Attribute::i32(0)));
+            return Ok(self.append(Opcode::MultimemLoadReduceViewTko, operands, vec![tile], attributes)[0]);
+        }
         let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
-        Ok(self.append(Opcode::LoadViewTko, [&[view], indices].concat(), vec![tile], attributes)[0])
+        Ok(self.append(Opcode::LoadViewTko, operands, vec![tile], attributes)[0])
     }
 
-    /// Appends a weakly ordered store of `tile` at grid position `indices` of the partition view `view`.
+    /// Stores a complete tile. A multicast view covers one rank's exclusive shard of every replica. The driver waits
+    /// for all writers before exposing any result, so stores need no in-kernel publication.
     pub(super) fn store(&mut self, view: Value, indices: &[Value], tile: Value) -> Result<(), Error> {
         if self.partition_tile(view, indices)? != *self.r#type(tile) {
             return Err(invalid("stores require a tile of the partition view"));
         }
+        if self.r#type(view).pointer_attribute() == Some(PointerAttribute::Multicast) {
+            // Tile IR takes the multicast view before the tile, reversing the order of an ordinary store.
+            let operands = [&[view, tile], indices].concat();
+            self.append(Opcode::MultimemStoreViewTko, operands, vec![], multicast_attributes(indices.len()));
+            return Ok(());
+        }
+
         let mut attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
         if !self.tma_stores {
             let hints = vec![("allow_tma".into(), Attribute::Bool(false))];
@@ -235,13 +283,13 @@ impl Function {
     }
 
     /// Loads the publication flags of a complete input window. The resulting token also orders later loads.
-    pub(super) fn acquire(&mut self, flags: Value, window: Value) -> Result<Value, Error> {
-        let tile = self.partition_tile(flags, &[window])?;
+    pub(super) fn acquire(&mut self, flags: Value, window: &[Value]) -> Result<Value, Error> {
+        let tile = self.partition_tile(flags, window)?;
         let attributes = vec![
             ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)),
             ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
         ];
-        Ok(self.append(Opcode::LoadViewTko, vec![flags, window], vec![tile], attributes)[0])
+        Ok(self.append(Opcode::LoadViewTko, [&[flags], window].concat(), vec![tile], attributes)[0])
     }
 
     /// Publishes a completed copy to a reader on another device after all preceding memory operations.
@@ -799,6 +847,19 @@ impl Function {
         Ok(self.append_nested(Opcode::Scan, vec![value], vec![result], attributes, vec![body])[0])
     }
 
+    /// Emits an explicitly fused operation independently of the optional contraction pass.
+    pub(super) fn fused_multiply_add(&mut self, left: Value, right: Value, addend: Value) -> Result<Value, Error> {
+        let r#type = self.r#type(addend).clone();
+        if self.r#type(left) != &r#type
+            || self.r#type(right) != &r#type
+            || self.scalar_tile(addend)?.1 != ScalarType::F32
+        {
+            return Err(invalid("fused multiply-add requires three identical F32 tiles"));
+        }
+        let attributes = vec![("rounding_mode", Attribute::i32(RoundingMode::NearestEven as i64))];
+        Ok(self.append(Opcode::Fma, vec![left, right, addend], vec![r#type], attributes)[0])
+    }
+
     /// Appends the sum of the floating-point tile `accumulator` and the matrix product of the floating-point tiles
     /// `left` and `right` (i.e., either rank-2 matrices or rank-3 batched matrices).
     pub(super) fn multiply_matrices(&mut self, left: Value, right: Value, accumulator: Value) -> Result<Value, Error> {
@@ -1072,8 +1133,8 @@ impl Function {
         })
     }
 
-    /// A pointer or view retains the classification of its base through changes of shape. Loaded data has no
-    /// pointer classification, even when it came from the other rank.
+    /// A pointer or view retains the classification of its base through changes of shape. Loaded data has no pointer
+    /// classification, even when it came from the other rank.
     fn preserve_pointer_attribute(&self, base: Value, result: Type) -> Type {
         match self.r#type(base).pointer_attribute() {
             Some(attribute) => result.with_pointer_attribute(attribute),
@@ -1322,7 +1383,7 @@ impl Function {
         let mut operations = Vec::with_capacity(block.operations.len());
         for mut operation in std::mem::take(&mut block.operations) {
             match operation.opcode {
-                Opcode::LoadViewTko | Opcode::LoadPtrTko => {
+                Opcode::LoadViewTko | Opcode::MultimemLoadReduceViewTko | Opcode::LoadPtrTko => {
                     let groups: &[usize] = if operation.opcode == Opcode::LoadPtrTko {
                         &[1, 1, 1, 1]
                     } else {
@@ -1350,10 +1411,10 @@ impl Function {
                     tokens.last_operation = join.results[0];
                     operations.push(join);
                 }
-                Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => {
-                    let groups: &[usize] = match operation.opcode {
+                opcode if operation.writes_memory() => {
+                    let groups: &[usize] = match opcode {
                         Opcode::StorePtrTko => &[1, 1, 1, 1],
-                        Opcode::StoreViewTko => &[1, 1, operation.operands.len() - 2, 1],
+                        Opcode::StoreViewTko | Opcode::MultimemStoreViewTko => &[1, 1, operation.operands.len() - 2, 1],
                         Opcode::AtomicRMW => {
                             let mask = usize::from(operation.operands.len() == 3);
                             if mask == 1 { &[1, 1, 1, 1] } else { &[1, 1, 0, 1] }
@@ -1514,6 +1575,9 @@ impl Function {
             .attr("function_type", Attribute::Type(Type::Func(FuncType { inputs, results: vec![] })))
             .region(region);
         let mut hints = Vec::new();
+        if let Some(size) = self.cluster_size {
+            hints.push(("num_cta_in_cga".into(), Attribute::i32(i64::from(size))));
+        }
         if let Some(warps) = worker_warps {
             hints.push(("num_worker_warps_per_cta".into(), Attribute::i32(i64::from(warps))));
         }
@@ -1664,6 +1728,14 @@ struct Operation {
 }
 
 impl Operation {
+    /// Writes must survive dead code elimination and order later memory operations, even inside a loop or branch.
+    fn writes_memory(&self) -> bool {
+        matches!(
+            self.opcode,
+            Opcode::StoreViewTko | Opcode::MultimemStoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW
+        )
+    }
+
     /// An acquire orders subsequent reads, including those reached through a loop or condition.
     fn is_acquire(&self) -> bool {
         self.attributes
@@ -1771,7 +1843,7 @@ impl Dependencies {
                     let dependencies =
                         operation.operands.iter().map(|value| value.0).chain(control).collect::<Vec<_>>();
 
-                    if matches!(operation.opcode, Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW) {
+                    if operation.writes_memory() {
                         self.used.extend(&dependencies);
                     }
                     for result in &operation.results {
@@ -1836,6 +1908,15 @@ fn operand_segments(sizes: &[usize]) -> Attribute {
     Attribute::Array(sizes.iter().map(|&size| Attribute::i32(size as i64)).collect())
 }
 
+/// The peer launcher orders all accesses to multicast storage across launches. Each partition has complete tiles.
+fn multicast_attributes(rank: usize) -> Vec<(&'static str, Attribute)> {
+    vec![
+        ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Relaxed as i64)),
+        ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ("inbounds", Attribute::dense_bool_array(std::iter::repeat_n(true, rank))),
+    ]
+}
+
 /// Validates that `shape` consists of positive powers of two whose product fits within [`MAXIMUM_TILE_ELEMENTS`].
 fn validate_tile_shape(shape: &[i64]) -> Result<usize, Error> {
     let mut count = 1i64;
@@ -1861,8 +1942,8 @@ fn is_arithmetic_float(element: ScalarType) -> bool {
     matches!(element, ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64)
 }
 
-/// Returns whether `element` is a supported floating-point scalar type, including FP8 and `tf32` storage and
-/// conversion types.
+/// Returns whether `element` is a supported floating-point scalar type, including FP8 and `tf32` storage and conversion
+/// types.
 fn is_float(element: ScalarType) -> bool {
     matches!(
         element,
@@ -1928,7 +2009,7 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
             }
             Opcode::Continue => keep(&mut operation.operands, carried, 0),
             Opcode::Yield => keep(&mut operation.operands, yielded, 0),
-            Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => {}
+            _ if operation.writes_memory() => {}
             _ => {
                 if !operation.results.iter().any(|result| used[result.0]) {
                     continue;
@@ -1948,8 +2029,8 @@ fn access(block: &Block) -> Access {
         .iter()
         .map(|operation| match operation.opcode {
             Opcode::LoadViewTko if operation.is_acquire() => Access::Store,
-            Opcode::LoadViewTko | Opcode::LoadPtrTko => Access::Load,
-            Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => Access::Store,
+            Opcode::LoadViewTko | Opcode::MultimemLoadReduceViewTko | Opcode::LoadPtrTko => Access::Load,
+            _ if operation.writes_memory() => Access::Store,
             _ => operation.blocks.iter().map(access).max().unwrap_or(Access::None),
         })
         .max()
@@ -4080,8 +4161,8 @@ mod tests {
     #[test]
     fn test_function_hoist_loop_invariants() {
         // Constants and pure operations independent of all loops move ahead of the outer loop, pure operations
-        // depending on the outer counter move ahead of the inner loop, and operations inside condition branches stay
-        // in place.
+        // depending on the outer counter move ahead of the inner loop, and operations inside condition branches
+        // stay in place.
         let (mut function, _, target, index, _) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());

@@ -6,10 +6,10 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 
 use crate::helpers::idents::same_name;
+use crate::kernels::views::is_view;
 
 use super::{
     Access, Binding, Boundary, GeneratedValue, KernelCodeGenerator, Scope, ValueKind, identifier, is_reserved, unparen,
-    views,
 };
 
 /// Result contract imposed by the surrounding kernel syntax.
@@ -200,7 +200,7 @@ impl KernelCodeGenerator {
                 return Err(syn::Error::new_spanned(argument, "kernel functions require staged values as arguments"));
             }
 
-            if views::is_view(argument)
+            if is_view(argument)
                 || identifier(argument).is_some_and(|name| scope.tile(&name).is_some() || scope.view(&name).is_some())
             {
                 return Err(syn::Error::new_spanned(

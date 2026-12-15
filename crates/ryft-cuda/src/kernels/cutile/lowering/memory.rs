@@ -6,15 +6,16 @@
 
 use std::ops::Range;
 
-use cutile_ir::ir::{ScalarType, Signedness};
+use cutile_ir::ir::{PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, AtomId, ComparisonDirection,
     DataType, DimensionOperation, Typed,
 };
-use ryft_kernels::KernelOperation;
+use ryft_kernels::{KERNEL_CALL_OPERATION_NAME, KernelOperation};
 
 use crate::kernels::cutile::Error;
+use crate::kernels::cutile::intrinsics::CuTileExtension;
 use crate::kernels::cutile::tiles::{Value as TileValue, common_shape};
 
 use super::{Expression, Lowering, ScalarFacts, Value, element, signedness, unsupported, validate_tile};
@@ -43,10 +44,10 @@ impl Value {
     }
 }
 
-impl ScalarFacts<'_> {
+impl<E: CuTileExtension> ScalarFacts<'_, E> {
     /// Checks that every tile offset is a multiple of its extent and the tile fits its enclosing matrix window.
-    /// A clamped tile index can include the first completely masked tile in its type even when a counted loop
-    /// visits only full tiles. In that case use the proven range of the loop index before conversion.
+    /// A clamped tile index can include the first completely masked tile in its type even when a counted loop visits
+    /// only full tiles. In that case use the proven range of the loop index before conversion.
     pub(super) fn partition_tile(
         &self,
         base: &Value,
@@ -291,6 +292,15 @@ impl Lowering {
         indices: &[TileValue],
         mask: TileValue,
     ) -> Result<(TileValue, TileValue), Error> {
+        if self.function.r#type(self.globals[parameter].pointer).pointer_attribute()
+            == Some(PointerAttribute::Multicast)
+        {
+            return Err(unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                "multicast access requires complete aligned power-of-two tiles and partition views",
+            ));
+        }
+
         let mut shape = Vec::new();
         for &index in indices {
             shape = common_shape(&shape, self.function.shape(index)?)?;
@@ -379,31 +389,36 @@ impl Lowering {
         self.function.select(mask, loaded, other)
     }
 
-    /// Returns an unpadded partition and its tile coordinates for complete matrix accesses. The start is a
-    /// nonnegative multiple of the tile extent and cannot exceed the signed `i32` parameter extent.
+    /// Returns an unpadded partition and its tile coordinates for complete accesses. The start is a nonnegative
+    /// multiple of the tile extent and cannot exceed the signed `i32` parameter extent.
     fn partition(
         &mut self,
         operation: &'static str,
         reference: &Value,
-    ) -> Result<Option<(TileValue, [TileValue; 2])>, Error> {
+    ) -> Result<Option<(TileValue, Vec<TileValue>)>, Error> {
         let Value::Reference { parameter, starts, shape, partition: true, .. } = reference else { return Ok(None) };
-        let global = &self.globals[*parameter];
         if !shape.iter().all(|extent| extent.is_power_of_two()) {
             return Ok(None);
         }
+
         validate_tile(operation, shape)?;
-        let dimensions = [shape[0] as i32, shape[1] as i32];
+
+        let global = &self.globals[*parameter];
+        let dimensions = shape.iter().map(|&extent| extent as i32).collect::<Vec<_>>();
         let view = self.function.partition_view(global.view, &dimensions, None)?;
-        let mut index = |axis: usize| {
-            let start = self.emit(&starts[axis])?;
+        let mut indices = Vec::with_capacity(dimensions.len());
+        for (start, &dimension) in starts.iter().zip(&dimensions) {
+            let start = self.emit(start)?;
             let start = self.function.truncate(start, ScalarType::I32)?;
-            if dimensions[axis] == 1 {
-                return Ok(start);
-            }
-            let width = self.function.scalar(ScalarType::I32, dimensions[axis] as u64)?;
-            self.function.integer_divide(start, width, Signedness::Unsigned)
-        };
-        Ok(Some((view, [index(0)?, index(1)?])))
+            indices.push(if dimension == 1 {
+                start
+            } else {
+                let width = self.function.scalar(ScalarType::I32, dimension as u64)?;
+                self.function.integer_divide(start, width, Signedness::Unsigned)?
+            });
+        }
+
+        Ok(Some((view, indices)))
     }
 
     /// Appends the load of a clipped global window, whose invalid elements are those of `other`, or zero without it.
@@ -520,8 +535,8 @@ mod tests {
             output.store(total);
         }
 
-        // The same induction visits two full tiles, a partial tile or a completely masked tile. Only the
-        // first case may use a partition load. In particular, divisibility alone would admit the last case.
+        // The same induction visits two full tiles, a partial tile or a completely masked tile. Only the first case may
+        // use a partition load. In particular, divisibility alone would admit the last case.
         for (width, expected) in
             [(4, vec![2f32, 4.0, 10.0, 12.0]), (3, vec![2.0, 8.0, 8.0, 11.0]), (2, vec![7.0, 8.0, 9.0, 10.0])]
         {
@@ -870,8 +885,8 @@ mod tests {
             output.store(tiles.load([0, 1]) + input.slice([.., 1..3]).load());
         }
 
-        // The second column tile is always inside the mapped window. The slice has the same shape but
-        // starts halfway through the first tile and must keep its original element coordinates.
+        // The second column tile is always inside the mapped window. The slice has the same shape but starts halfway
+        // through the first tile and must keep its original element coordinates.
         let input = Array::matrix(4, 4, (0..16).map(|i| i as f32).collect()).unwrap();
         let definition = sum::definition(&input.r#type()).unwrap();
         let expected = Array::matrix(4, 2, vec![3f32, 5.0, 11.0, 13.0, 19.0, 21.0, 27.0, 29.0]).unwrap();

@@ -18,6 +18,7 @@ use diagrams::DiagramRenderer;
 use kernels::KernelCodeGenerator;
 use operations::OperationCodeGenerator;
 use parameters::ParameterizedCodeGenerator;
+use sources::sources_sha256 as expand_sources_sha256;
 
 /// Computes the SHA-256 digest of an ordered sequence of source files and string literals at compile time. The result
 /// is a `&'static str` containing 64 lowercase hexadecimal digits. A kernel compiler can include the digest in its
@@ -55,7 +56,7 @@ use parameters::ParameterizedCodeGenerator;
 /// ```
 #[proc_macro]
 pub fn sources_sha256(input: TokenStream) -> TokenStream {
-    sources::sources_sha256(input.into(), proc_macro::Span::call_site().local_file().as_deref())
+    expand_sources_sha256(input.into(), proc_macro::Span::call_site().local_file().as_deref())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -49,31 +49,36 @@
 //! arguments and states what the static extents imply. Each extent is assumed to be a multiple of the largest power of
 //! two that divides its static value, and to be non-negative. All divisibility assumptions come first, and each
 //! parameter then repeats the divisibility of its extents after their bounds and builds its tensor view. The strides
-//! are static in the view types.
+//! are static in the view types. With [static shapes](Options::with_static_shapes), both the extents and the
+//! strides are constants in the view and the ABI stays the same.
 //!
 //! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The decoding
 //! takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with a floor
 //! division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration becomes a
 //! loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a negative block
-//! index keeps that block from executing the body.
+//! index keeps that block from executing the body. [Persistent workers](KernelSchedule::with_persistent_workers)
+//! advance by the physical grid width before decoding each logical index.
+//! A [per-shard entry](Options::with_per_shard_launches) adds its starting
+//! index after the loop bounds check and before decoding the coordinates.
 //!
 //! When there are no logical grid axes, the lowering can distribute large whole-array maps across multiple physical
 //! blocks. Each block applies the same instructions to disjoint windows. The parameter shapes, strides and reference
 //! identities stay unchanged.
 //!
 //! Reads and writes of complete, aligned matrix tiles use partition views when the grid and index bounds prove that
-//! every lane is valid. Whole reads and writes of a rank-0 parameter access the only tile of a partition view with
-//! one element per tile. Other accesses compute one pointer per element and load, store or atomically accumulate
-//! under the intersection of the validity mask with the elements whose indices lie inside the runtime extents.
+//! every lane is valid, unless [`Options::with_pointer_loads`] selects an input for element addressing. Whole reads
+//! and writes of a rank-0 parameter access the only tile of a partition view with one element per tile. Other accesses
+//! compute one pointer per element and load, store or atomically accumulate under the intersection of the validity mask
+//! with the elements whose indices lie inside the runtime extents.
 //!
 //! # Loops and Conditions
 //!
 //! An exact counted loop uses the native loop counter and the trip count proved by [`VerifiedKernel::counted_loop`].
-//! Other bounded loops carry a Boolean activity flag after their ordinary values.
-//! An iteration evaluates the predicate only while the flag holds, and it runs the body and updates the carried values
-//! only when the predicate holds, so every iteration after the first false predicate changes nothing. A `condition` is
-//! one Tile IR condition whose results are the array and dimension results of the selected branch while unchanged
-//! reference views pass through statically.
+//! Other bounded loops carry a Boolean activity flag after their ordinary values. An iteration evaluates the predicate
+//! only while the flag holds, and it runs the body and updates the carried values only when the predicate holds, so
+//! every iteration after the first false predicate changes nothing. A `condition` is one Tile IR condition whose
+//! results are the array and dimension results of the selected branch while unchanged reference views pass through
+//! statically.
 //!
 //! # Correspondence with the cuTile Python Frontend
 //!
@@ -102,11 +107,12 @@ use ryft_core::{
     validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelOperation, KernelSchedule,
-    KernelSwapLowering, NoKernelExtension, PeerBinding, PeerKernel, TileLoadWindowError, VerifiedKernel,
+    BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelExtensionMemorySemantics,
+    KernelOperation, KernelSchedule, KernelSwapLowering, PeerBinding, PeerKernel, TileLoadWindowError, VerifiedKernel,
 };
 
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
+use crate::kernels::cutile::intrinsics::{CuTileExtension, TileIntrinsic};
 use crate::kernels::cutile::tiles::{
     Function, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
@@ -131,6 +137,9 @@ pub(super) struct TileIr {
     /// Physical launch grid, including any subdivision of a whole-array map. Sequential axes stay in the kernel.
     grid: [u32; 3],
 
+    /// Number of consecutive programs per physical launch when splitting the grid by rank.
+    programs_per_shard: Option<u32>,
+
     /// Array constraints in canonical body reference order.
     parameters: Vec<Parameter>,
 }
@@ -144,6 +153,11 @@ impl TileIr {
     /// Returns the physical parallel launch grid.
     pub(super) fn grid(&self) -> [u32; 3] {
         self.grid
+    }
+
+    /// Returns the number of logical programs per shard, or `None` when a single launch covers the full grid.
+    pub(super) fn programs_per_shard(&self) -> Option<u32> {
+        self.programs_per_shard
     }
 
     /// Returns the constraints of the array parameters.
@@ -171,8 +185,9 @@ impl TileIr {
 /// module invariant, [`Error::Unsupported`] when the kernel, schedule, or `target` uses capabilities outside the
 /// admitted cuTile subset, and [`Error::Program`] or [`Error::Type`] when canonical program or type queries fail.
 /// Failures while lowering an instruction are wrapped in [`Error::Instruction`] with its source location.
-pub(super) fn lower(
-    kernel: &VerifiedKernel<'_, NoKernelExtension>,
+#[cfg(test)]
+pub(super) fn lower<E: CuTileExtension>(
+    kernel: &VerifiedKernel<'_, E>,
     target: Target,
     options: &Options,
     schedule: &KernelSchedule,
@@ -180,11 +195,11 @@ pub(super) fn lower(
     lower_with_peers(kernel, None, target, options, schedule)
 }
 
-/// Classifies the inputs and outputs selected by a [peer definition](ryft_kernels::PeerKernel) for unicast
-/// access. Peer outputs have already been checked for exclusive stores, excluding device-scoped atomics and
-/// reads after initialization. The launcher resolves the addresses on the other rank before either rank starts.
-pub(super) fn lower_with_peers(
-    kernel: &VerifiedKernel<'_>,
+/// Classifies the inputs and outputs selected by a [peer definition](ryft_kernels::PeerKernel) for unicast or multicast
+/// access. Peer outputs have already been checked for exclusive stores, excluding device-scoped atomics and reads after
+/// initialization. The launcher resolves all addresses before any rank starts.
+pub(super) fn lower_with_peers<E: CuTileExtension>(
+    kernel: &VerifiedKernel<'_, E>,
     peer: Option<&PeerKernel>,
     target: Target,
     options: &Options,
@@ -196,6 +211,16 @@ pub(super) fn lower_with_peers(
             "cuTile does not expose a validated compiler scratch-memory bound",
         ));
     }
+
+    if options.cluster_size.is_some_and(|size| size > 1) && target.compute_capability().0 < 9 {
+        return Err(unsupported(
+            KERNEL_CALL_OPERATION_NAME,
+            "cooperative CTAs require compute capability 9.0 or newer",
+        ));
+    }
+
+    options.validate_pointer_loads(kernel)?;
+
     let call = kernel.definition().operation();
     if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(unsupported(
@@ -205,7 +230,22 @@ pub(super) fn lower_with_peers(
     }
 
     let peers = peer.map_or(&[][..], PeerKernel::peers);
-    let staging = peer.and_then(PeerKernel::staging);
+    let staging = peer.map_or(&[][..], PeerKernel::staged_inputs);
+    let gather = peer.and_then(PeerKernel::gathered_input);
+    let output = peer.and_then(PeerKernel::multicast_output).map(|(parameter, _)| parameter);
+    let multicast = peer.and_then(PeerKernel::summed_input).map(|(parameter, _)| parameter).or(output);
+    if let Some(shard) = gather.map(|(_, source)| source).or(output) {
+        // Each rank binds its own shard within the larger allocation as an aligned array base.
+        let array = call.parameters()[shard].r#type();
+        let bytes = ArrayAddressing::new(array.into_owned())?.storage_byte_len();
+        if !(bytes as u64).is_multiple_of(PEER_PARAMETER_ALIGNMENT) {
+            let kind = if gather.is_some() { "gathered" } else { "multicast output" };
+            return Err(unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                &format!("each {kind} shard must occupy a multiple of {PEER_PARAMETER_ALIGNMENT} bytes"),
+            ));
+        }
+    }
 
     let mut remaining = options.maximum_instructions();
     charge(&mut remaining, call.parameters().len())?;
@@ -223,7 +263,13 @@ pub(super) fn lower_with_peers(
 
         // Every data type that a parameter admits has an element type.
         let mut base = pointer(element_type(r#type.data_type()).unwrap());
-        if peers.binary_search_by_key(&index, PeerBinding::parameter).is_ok() {
+
+        // A completed gather lives entirely on this device. A chunked one retains a remote fallback.
+        let local = staging.is_empty() && gather.is_some_and(|(parameter, _)| parameter == index);
+
+        if multicast == Some(index) {
+            base = base.with_pointer_attribute(PointerAttribute::Multicast);
+        } else if !local && peers.binary_search_by_key(&index, PeerBinding::parameter).is_ok() {
             base = base.with_pointer_attribute(PointerAttribute::Unicast);
         }
 
@@ -233,27 +279,45 @@ pub(super) fn lower_with_peers(
     }
 
     let mut grid = launch_grid(kernel)?;
+    let programs_per_shard = if options.per_shard {
+        // The full grid already fits in i32. Each range uses the original array bases and receives a linear offset.
+        let count = peer.and_then(PeerKernel::programs_per_shard).ok_or_else(|| {
+            unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                "per-shard launches require independent rank-ordered gather windows",
+            )
+        })?;
+        grid[0] = count as u32;
+        inputs.push(tile(&[], ScalarType::I32));
+        Some(grid[0])
+    } else {
+        None
+    };
+
     let scratch = inputs.len();
-    if let Some(layout) = staging {
-        staging::prepare(layout, data_types[layout.parameter()], &mut grid, &mut inputs)?;
-    }
+    staging::prepare(staging, &data_types, &mut grid, &mut inputs)?;
 
     // A verified kernel has a grid with static extents.
     let extents = call.grid().static_extents().unwrap();
 
     // Every parameter contributes its pointer, its extents, and its strides to the arguments, in that order.
     let (mut function, arguments) = Function::new(inputs);
+    function.cluster_size = options.cluster_size;
+
     let mut bases = Vec::new();
     let mut divisible = Vec::new();
     let mut argument = 0;
 
     for parameter in &parameters {
         bases.push(argument);
-        for (axis, extent) in parameter.shape.iter().enumerate() {
-            let value = arguments[argument + 1 + axis];
-            let divisor = 1u64 << extent.trailing_zeros();
-            divisible.push(if divisor > 1 { function.assume_divisible_by(value, divisor)? } else { value });
+        if !options.static_shapes {
+            for (axis, extent) in parameter.shape.iter().enumerate() {
+                let value = arguments[argument + 1 + axis];
+                let divisor = 1u64 << extent.trailing_zeros();
+                divisible.push(if divisor > 1 { function.assume_divisible_by(value, divisor)? } else { value });
+            }
         }
+
         argument += 1 + 2 * parameter.shape.len();
     }
 
@@ -261,22 +325,31 @@ pub(super) fn lower_with_peers(
     let mut globals = Vec::new();
     for ((parameter, base), data_type) in parameters.iter().zip(bases).zip(data_types) {
         let mut assumed = Vec::new();
-        for extent in &parameter.shape {
-            let bounded = function.assume_non_negative(divisible.next().unwrap())?;
-            let divisor = 1u64 << extent.trailing_zeros();
-            assumed.push(if divisor > 1 { function.assume_divisible_by(bounded, divisor)? } else { bounded });
+        for &extent in &parameter.shape {
+            if options.static_shapes {
+                assumed.push(function.scalar(ScalarType::I32, extent as u64)?);
+            } else {
+                let bounded = function.assume_non_negative(divisible.next().unwrap())?;
+                let divisor = 1u64 << extent.trailing_zeros();
+                assumed.push(if divisor > 1 { function.assume_divisible_by(bounded, divisor)? } else { bounded });
+            }
         }
 
         let strides = parameter.strides.iter().map(|&stride| stride as i64).collect::<Vec<_>>();
 
-        // The paired launcher owns and checks every allocation. Local callers may supply unaligned subviews.
+        // The peer launcher owns and checks every allocation. Local callers may supply unaligned subviews.
         let pointer = if peers.is_empty() {
             arguments[base]
         } else {
             function.assume_divisible_by(arguments[base], PEER_PARAMETER_ALIGNMENT)?
         };
 
-        let view = function.tensor_view(pointer, &assumed, &strides)?;
+        let view = if options.static_shapes {
+            function.static_tensor_view(pointer, &parameter.shape, &strides)?
+        } else {
+            function.tensor_view(pointer, &assumed, &strides)?
+        };
+
         globals.push(Global { pointer, extents: assumed, strides, view, data_type });
     }
 
@@ -296,13 +369,48 @@ pub(super) fn lower_with_peers(
     };
 
     let mut block = None;
-    let producer = if let Some(layout) = staging {
-        let (index, producer) = lowering.begin_staging(layout, &arguments[scratch..])?;
-        block = Some(index);
-        Some(producer)
-    } else {
-        None
-    };
+    let mut producers = Vec::with_capacity(staging.len());
+    if !staging.is_empty() {
+        let [mut index, _, _] = lowering.function.block_index();
+        for (layout, addresses) in staging.iter().zip(arguments[scratch..].as_chunks::<4>().0) {
+            let (next, producer) = lowering.begin_staging(index, layout, addresses)?;
+            producers.push(producer);
+            index = next;
+        }
+        block = Some(lowering.function.extend(index, ScalarType::I64, Signedness::Signed)?);
+    }
+
+    let mut loops = Vec::new();
+    if let Some(workers) = schedule.persistent_workers() {
+        if !staging.is_empty() || extents.is_empty() || guard.is_some() {
+            return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "persistent workers require a nonempty unstaged grid"));
+        }
+
+        let programs = grid[0];
+        grid[0] = workers.get().min(programs as usize) as u32;
+        if grid[0] < programs {
+            if programs - 1 > i32::MAX as u32 - grid[0] {
+                return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "persistent worker increment exceeds signed i32"));
+            }
+
+            // Each block walks a cyclic subset of the original flattened grid. Decoding the logical coordinate
+            // inside this loop keeps grouped mappings and sequential inner axes unchanged, even on a short last wave.
+            let [start, _, _] = lowering.function.block_index();
+            let end = lowering.function.scalar(ScalarType::I32, programs.into())?;
+            let step = lowering.function.scalar(ScalarType::I32, grid[0].into())?;
+            loops.push([start, end, step]);
+            let index = lowering.function.begin(&[tile(&[], ScalarType::I32)])[0];
+
+            lowering.enter(KERNEL_CALL_OPERATION_NAME)?;
+            block = Some(lowering.function.extend(index, ScalarType::I64, Signedness::Signed)?);
+        }
+    }
+
+    if programs_per_shard.is_some() {
+        let index = lowering.block_index(block)?;
+        let offset = lowering.function.extend(arguments[scratch - 1], ScalarType::I64, Signedness::Signed)?;
+        block = Some(lowering.function.add(index, offset)?);
+    }
 
     let mut coordinates = vec![None; extents.len()];
     for axis in (0..extents.len()).rev() {
@@ -320,7 +428,6 @@ pub(super) fn lower_with_peers(
         }
     }
 
-    let mut loops = Vec::new();
     for axis in 0..extents.len() {
         if call.grid().axes()[axis].execution() == GridExecution::Sequential {
             let extent = extents[axis];
@@ -368,27 +475,31 @@ pub(super) fn lower_with_peers(
 
         let axes = (0..shape.len()).collect();
         let fixed = vec![None; shape.len()];
-        let partition = match parameters[parameter].shape.as_slice() {
-            [rows, columns] => {
-                declaration.mapping().has_complete_tiles(call.grid(), &[*rows as usize, *columns as usize])
-            }
-            _ => false,
-        };
+        let dimensions = &parameters[parameter].shape;
+        let partition = (dimensions.len() == 2 || multicast == Some(parameter))
+            && options.pointer_loads().binary_search(&parameter).is_err()
+            && declaration
+                .mapping()
+                .has_complete_tiles(call.grid(), &dimensions.iter().map(|&extent| extent as usize).collect::<Vec<_>>());
+
         inputs.push(Value::Reference { parameter, starts, shape, limits, axes, fixed, validity: vec![], partition });
     }
 
     // An explicit grid fixes the partition, even when it specifies just one invocation.
     let entry = kernel.definition().body().entry_region_ref();
-    if extents.is_empty() {
+
+    // Multicast loads and stores require complete partitions. Subdivision produces masked element pointers.
+    if extents.is_empty() && multicast.is_none() {
         grid[0] = lowering.split_elementwise(entry, &parameters, &mut inputs)?;
     }
 
     inputs.extend(coordinates.into_iter().map(Value::Expression));
-    if let Some(producer) = producer {
-        lowering.end_staging(producer, kernel, &inputs)?;
-    } else {
+    if producers.is_empty() {
         lowering.region(ScalarFacts::new(entry), &inputs, kernel, None)?;
+    } else {
+        lowering.end_staging(producers, kernel, &inputs)?;
     }
+
     for [start, end, step] in loops.into_iter().rev() {
         lowering.function.continue_with(&[]);
         let body = lowering.function.end();
@@ -422,6 +533,7 @@ pub(super) fn lower_with_peers(
         #[cfg(test)]
         text: module.to_mlir_text(),
         bytecode,
+        programs_per_shard,
         grid,
         parameters,
     })
@@ -515,7 +627,7 @@ enum Value {
         /// Validity constraints retained for indexed axes.
         validity: Vec<Expression>,
 
-        /// Every matrix window starts on a multiple of its shape and fits inside the parameter and enclosing view.
+        /// Every window starts on a multiple of its shape and fits inside the parameter and enclosing view.
         partition: bool,
     },
 }
@@ -558,17 +670,17 @@ struct Global {
 }
 
 /// Region-local definitions used to prove that a checked dimension conversion cannot fail.
-struct ScalarFacts<'r> {
+struct ScalarFacts<'r, E: CuTileExtension> {
     /// Region whose atom identifiers the proof uses.
-    region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation>,
+    region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation<E>>,
 
     /// Defining instruction of each result, absent for inputs and literal constants.
-    producers: Vec<Option<&'r Instruction<KernelOperation>>>,
+    producers: Vec<Option<&'r Instruction<KernelOperation<E>>>>,
 }
 
-impl<'r> ScalarFacts<'r> {
+impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
     /// Indexes each result once so that checking a conversion takes constant time.
-    fn new(region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation>) -> Self {
+    fn new(region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation<E>>) -> Self {
         let mut producers = vec![None; region.atoms().len()];
         for instruction in region.instructions() {
             for output in instruction.outputs() {
@@ -632,8 +744,8 @@ impl<'r> ScalarFacts<'r> {
     }
 
     /// Checks a constant or both reachable extremes of a loop index, including the monotone clamp
-    /// `select(i < limit, i, limit)` inserted by tile indexing. Check all intermediate arithmetic before applying
-    /// the clamp. A wrapped index could otherwise address an earlier tile.
+    /// `select(i < limit, i, limit)` inserted by tile indexing. Check all intermediate arithmetic before applying the
+    /// clamp. A wrapped index could otherwise address an earlier tile.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
         let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
             let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
@@ -655,31 +767,61 @@ impl<'r> ScalarFacts<'r> {
             return usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
         }
 
+        // Partial unrolling contributes a scale and an offset. Allow the author a second scale and offset to group
+        // loads within each iteration. Bound the walk independently of the region's instruction count.
         let Some(induction) = induction else { return false };
-        let Some((stride, offset)) = self.induction_offsets(index) else { return false };
+
+        // A flattened loop often uses the quotient as the output tile and the remainder as the contraction
+        // index. Remainders can wrap between the endpoints, so check their full range for a positive divisor.
+        if let Some((ArrayOperation::Rem(_), [input, divisor])) = self.array(index)
+            && let Some(divisor) = self.constant(*divisor)
+            && divisor > 0
+            && self.region.input_ids().first() == Some(input)
+            && induction.start >= 0
+        {
+            return [0, divisor - 1].into_iter().all(|value| {
+                usize::try_from(i128::from(value).min(maximum)).is_ok_and(|extent| range.contains(&extent))
+            });
+        }
+
         induction.is_empty()
             || [induction.start, induction.end - 1].into_iter().all(|value| {
-                value
-                    .checked_mul(stride)
-                    .and_then(|product| product.checked_add(offset))
+                self.induction_value(index, value, 4)
                     .and_then(|index| usize::try_from(i128::from(index).min(maximum)).ok())
                     .is_some_and(|extent| range.contains(&extent))
             })
     }
 
-    /// Recognizes `step * stride + offset` from a partially unrolled range or windowed pipeline. Either operation may
-    /// be absent. The induction variable and both constants must have the same signed 64-bit scalar type, so the
-    /// multiply and add are monotone between the two endpoints whenever both intermediate results fit.
-    fn induction_offsets(&self, index: AtomId) -> Option<(i64, i64)> {
-        let (base, offset) = match self.array(index) {
-            Some((ArrayOperation::Add(_), [base, offset])) => (*base, self.constant(*offset)?),
-            _ => (index, 0),
+    /// Evaluates a monotone chain of signed 64-bit operations at one endpoint of a counted range. Each operation
+    /// has a constant operand. Division also requires that the constant be a positive divisor. Check each
+    /// intermediate in program order before accepting the final value.
+    fn induction_value(&self, index: AtomId, value: i64, remaining: usize) -> Option<i64> {
+        if self.region.input_ids().first() == Some(&index) {
+            return Some(value);
+        }
+
+        let remaining = remaining.checked_sub(1)?;
+        let (operation, [left, right]) = self.array(index)? else { return None };
+        if matches!(operation, ArrayOperation::Div(_)) {
+            let divisor = self.constant(*right)?;
+            if divisor <= 0 {
+                return None;
+            }
+            return Some(self.induction_value(*left, value, remaining)? / divisor);
+        }
+
+        let (left, right) = if let Some(right) = self.constant(*right) {
+            (self.induction_value(*left, value, remaining)?, right)
+        } else {
+            (self.constant(*left)?, self.induction_value(*right, value, remaining)?)
         };
-        let (step, stride) = match self.array(base) {
-            Some((ArrayOperation::Mul(_), [step, stride])) => (*step, self.constant(*stride)?),
-            _ => (base, 1),
-        };
-        (self.region.input_ids().first() == Some(&step)).then_some((stride, offset))
+
+        match operation {
+            ArrayOperation::Add(_) => left.checked_add(right),
+            ArrayOperation::Sub(_) => left.checked_sub(right),
+            ArrayOperation::Mul(_) => left.checked_mul(right),
+            _ => None,
+        }
     }
 }
 
@@ -851,9 +993,9 @@ impl Lowering {
 
     /// Splits a whole-array map with no logical grid axes into independent blocks and returns the block count. Returns
     /// one and leaves the windows unchanged when the body needs the ordinary lowering.
-    fn split_elementwise(
+    fn split_elementwise<E: CuTileExtension>(
         &mut self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<E>>,
         parameters: &[Parameter],
         inputs: &mut [Value],
     ) -> Result<u32, Error> {
@@ -946,11 +1088,11 @@ impl Lowering {
     }
 
     /// Replays a canonical [`RegionRef`] as Tile IR without executing or unrolling dynamic control flow.
-    fn region(
+    fn region<E: CuTileExtension>(
         &mut self,
-        facts: ScalarFacts<'_>,
+        facts: ScalarFacts<'_, E>,
         inputs: &[Value],
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         induction: Option<Range<i64>>,
     ) -> Result<Vec<Value>, Error> {
         let region = facts.region;
@@ -1017,6 +1159,38 @@ impl Lowering {
                 };
 
                 Ok(match operation {
+                    KernelOperation::Extension(extension) => {
+                        let intrinsic = extension.intrinsic();
+                        if !instruction.regions().is_empty()
+                            || descriptors.iter().any(Option::is_some)
+                            || !extension.effects().classes().is_empty()
+                            || !matches!(extension.memory_semantics()?, KernelExtensionMemorySemantics::Synchronous)
+                        {
+                            return Err(unsupported(
+                                operation.name(),
+                                "cuTile intrinsics require pure array operations",
+                            ));
+                        }
+
+                        let expected = intrinsic.infer_output_types(&types, &[])?;
+                        let [result] = instruction.outputs() else {
+                            return Err(unsupported(operation.name(), "cuTile intrinsics require exactly one result"));
+                        };
+
+                        if region.atoms()[result.index()].r#type().as_ref() != &expected[0] {
+                            return Err(unsupported(operation.name(), "incorrect cuTile intrinsic result type"));
+                        }
+
+                        let left = self.emit(inputs[0].expression()?)?;
+                        let right = self.emit(inputs[1].expression()?)?;
+                        let accumulator = self.emit(inputs[2].expression()?)?;
+                        let result = match intrinsic {
+                            TileIntrinsic::Fma => self.function.fused_multiply_add(left, right, accumulator)?,
+                            TileIntrinsic::Mma => self.function.multiply_matrices(left, right, accumulator)?,
+                        };
+
+                        vec![Value::computed(result)]
+                    }
                     // Match the zero-output assertion before array operations with one output.
                     KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
                         return Err(unsupported(
@@ -1322,12 +1496,12 @@ impl Lowering {
 
     /// Lowers the selected branch's array and dimension results. References pass through unchanged when both branches
     /// select the same window.
-    fn condition(
+    fn condition<E: CuTileExtension>(
         &mut self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-        instruction: &Instruction<KernelOperation>,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<E>>,
+        instruction: &Instruction<KernelOperation<E>>,
         inputs: &[Value],
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
     ) -> Result<Vec<Value>, Error> {
         let operation = instruction.operation().name();
         let [then, otherwise] = instruction.regions() else {
@@ -1375,15 +1549,15 @@ impl Lowering {
     }
 
     /// Emits a [counted loop](VerifiedKernel::counted_loop) over its exact trip count or a bounded loop with an
-    /// activity flag. Only the latter evaluates the predicate, stopping after the first false result. Reference
-    /// windows stay fixed in both cases.
-    fn while_loop(
+    /// activity flag. Only the latter evaluates the predicate, stopping after the first false result. Reference windows
+    /// stay fixed in both cases.
+    fn while_loop<E: CuTileExtension>(
         &mut self,
-        facts: &ScalarFacts<'_>,
+        facts: &ScalarFacts<'_, E>,
         id: InstructionId,
         mut carries: Vec<Value>,
         bound: usize,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
     ) -> Result<Vec<Value>, Error> {
         let instruction = &facts.region.instructions()[id.index()];
         let operation = instruction.operation().name();
@@ -1399,8 +1573,8 @@ impl Lowering {
         let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
         let counted = kernel.counted_loop(id);
 
-        // Capture invariant coordinates directly. Retain floating-point block arguments so a product formed before
-        // the loop cannot contract with an addition inside it and change where the product rounds.
+        // Capture invariant coordinates directly. Retain floating-point block arguments so a product formed before the
+        // loop cannot contract with an addition inside it and change where the product rounds.
         let mut positions = Vec::new();
         let mut initial = Vec::new();
         for (position, carry) in carries.iter().enumerate() {
@@ -2295,8 +2469,8 @@ impl Lowering {
         let (operand_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) =
             dot_precision(dot, sources, data_type)?;
 
-        // Only physical padding needs a mask. A full tile already contains the author's chosen values for
-        // any out-of-bounds loads. Preserve them and keep the contraction and accumulator precision unchanged.
+        // Only physical padding needs a mask. A full tile already contains the author's chosen values for any
+        // out-of-bounds loads. Preserve them and keep the contraction and accumulator precision unchanged.
         let mut operand = |index: usize, shape: &[usize]| {
             let mut value = self.converted(operation, inputs[index], sources[index], operand_data_type)?;
             if shape.iter().any(|extent| !extent.is_power_of_two()) {
@@ -2645,8 +2819,18 @@ mod tests {
         WindowMaskOperation,
     };
     use ryft_macros::kernel;
+    #[cfg(feature = "xla")]
+    use ryft_xla::KernelCustomCallAdapter;
 
-    use crate::kernels::cutile::tests::{cache_update, partial_matmul, peer_copy, private_copy};
+    use crate::kernels::cutile::intrinsics::{fma, mma};
+    use crate::kernels::cutile::tests::{
+        cache_update, multicast_output, partial_matmul, peer_copy, private_copy, summed_input,
+    };
+
+    #[cfg(feature = "xla")]
+    use crate::kernels::cutile::tests::fixture_output_for;
+    #[cfg(feature = "xla")]
+    use crate::xla::cutile::CuTileCustomCallAdapter;
 
     use super::*;
 
@@ -3419,9 +3603,82 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_with_peers_summed_input() {
+        let peer = summed_input::<4, 8>();
+        let kernel = peer.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let module = lower_with_peers(&kernel, Some(&peer), target, &Options::default(), &schedule).unwrap();
+        assert_eq!(module.text().matches("multimem_load_reduce_view_tko").count(), 1);
+        assert_eq!(module.text().matches(" = load_ptr_tko ").count(), 0);
+
+        // Neither an explicitly requested pointer load nor a padded tile may read a multicast mapping.
+        let padded = summed_input::<4, 6>();
+        for (definition, options) in [(&peer, Options::new().with_pointer_loads([1])), (&padded, Options::default())] {
+            let kernel = definition.definition().verify().unwrap();
+            let error = lower_with_peers(&kernel, Some(definition), target, &options, &schedule).unwrap_err();
+            assert!(matches!(error.into_cause(), Error::Unsupported { reason, .. }
+                if reason == "multicast access requires complete aligned power-of-two tiles and partition views"));
+        }
+    }
+
+    #[test]
+    fn test_lower_with_peers_multicast_output() {
+        let peer = multicast_output::<4, 8>();
+        let kernel = peer.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let options = Options::default().with_tma_stores(false);
+        let module = lower_with_peers(&kernel, Some(&peer), target, &options, &schedule).unwrap();
+        assert_eq!(&module.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(
+            module.text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<i32, #cuda_tile.ptr_attr<multicast>>>, %1: tile<i32>, \
+                      %2: tile<i32>) {
+                    %3 = make_token : token
+                    %4 = assume div_by<8>, %1 : tile<i32>
+                    %5 = assume bounded<0, ?>, %4 : tile<i32>
+                    %6 = assume div_by<8>, %5 : tile<i32>
+                    %7 = assume div_by<16>, %0 : tile<ptr<i32, #cuda_tile.ptr_attr<multicast>>>
+                    %8 = make_tensor_view %7, shape = [%6], strides = [1] : tile<i32> -> tensor_view<?xi32, \
+                        strides=[1], #cuda_tile.ptr_attr<multicast>>
+                    %9 = constant <i32: 0> : tile<8xi32>
+                    %10 = make_partition_view %8 : partition_view<tile=(8), tensor_view<?xi32, strides=[1], \
+                        #cuda_tile.ptr_attr<multicast>>>
+                    %11 = constant <i64: 0> : tile<i64>
+                    %12 = trunci %11 : tile<i64> -> tile<i32>
+                    %13 = constant <i32: 8> : tile<i32>
+                    %14 = divi %12, %13 unsigned : tile<i32>
+                    %15 = multimem_store_view_tko %10, %9, %14, %3 {memory_ordering_semantics = 1, \
+                        memory_scope = 2, inbounds = [true]} : (partition_view<tile=(8), tensor_view<?xi32, \
+                        strides=[1], #cuda_tile.ptr_attr<multicast>>>, tile<8xi32>, tile<i32>, token) -> (token)
+                    return
+                  }
+                }
+            "},
+        );
+
+        // A 12-element shard preserves alignment but would require element stores to mask its padding.
+        let padded = multicast_output::<4, 12>();
+        let kernel = padded.definition().verify().unwrap();
+        let error = lower_with_peers(&kernel, Some(&padded), target, &options, &schedule).unwrap_err();
+        assert!(matches!(error.into_cause(), Error::Unsupported { reason, .. }
+            if reason == "multicast access requires complete aligned power-of-two tiles and partition views"));
+
+        // A two-element tile would fit a partition but misalign the second rank's base.
+        let unaligned = multicast_output::<4, 2>();
+        let kernel = unaligned.definition().verify().unwrap();
+        let error = lower_with_peers(&kernel, Some(&unaligned), target, &options, &schedule).unwrap_err();
+        assert!(matches!(error, Error::Unsupported { reason, .. }
+            if reason == "each multicast output shard must occupy a multiple of 16 bytes"));
+    }
+
+    #[test]
     fn test_lower_with_peers_masked_output() {
-        // Only the destination of this tiled product is remote. Its partial edge tiles use masked pointer
-        // stores, which must retain the classification through the address calculation.
+        // Only the destination of this tiled product is remote. Its partial edge tiles use masked pointer stores, which
+        // must retain the classification through the address calculation.
         let definition = PeerKernel::new(partial_matmul(), vec![PeerBinding::Output { parameter: 2 }]).unwrap();
         let kernel = definition.definition().verify().unwrap();
         let target = Target::new(10, 0).unwrap();
@@ -4180,13 +4437,54 @@ mod tests {
         )
         .unwrap();
 
-        let boundary_assertion = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
+        let boundary_assertion: KernelDefinition = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
         let verified = boundary_assertion.verify().unwrap();
         assert!(matches!(
             lower(&verified, default_target(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "kernel_call", reason })
                 if reason == "runtime checks in grid or block mappings require native failure propagation",
         ));
+    }
+
+    #[test]
+    fn test_lower_intrinsics() {
+        #[kernel(crate = "ryft_kernels", extension = TileIntrinsic)]
+        fn multiply(
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[input(data_type = F32, rank = 2)] addend: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
+        ) {
+            let value = addend.load();
+            let result = mma(left.load(), right.load(), value);
+            output.store(fma(result, value, value));
+        }
+
+        let a = ArrayType::new_static(DataType::BF16, [64, 32]);
+        let b = ArrayType::new_static(DataType::BF16, [32, 128]);
+        let c = ArrayType::new_static(DataType::F32, [64, 128]);
+        let definition = multiply::definition(&a, &b, &c).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let ordinary = lower(&kernel, target, &Options::new(), &schedule).unwrap();
+        assert!(ordinary.text().contains(" = mmaf "));
+        assert!(ordinary.text().contains(" = fma "));
+        #[cfg(feature = "xla")]
+        {
+            let artifact = fixture_output_for(&kernel);
+            CuTileCustomCallAdapter.custom_call(&kernel, &artifact).unwrap();
+        }
+        let options = Options::new().with_static_shapes(true).with_cluster_size(Some(2)).unwrap();
+        let specialized = lower(&kernel, target, &options, &schedule).unwrap();
+        assert!(specialized.text().contains("num_cta_in_cga"));
+        assert_ne!(ordinary.bytecode(), specialized.bytecode());
+        assert!(Options::new().with_cluster_size(Some(3)).is_err());
+        assert!(multiply::definition(&b, &b, &c).is_err());
+        let mismatched = ArrayType::new_static(DataType::F32, [32, 128]);
+        assert!(multiply::definition(&a, &b, &mismatched).is_err());
+        let wrong = ArrayIrType::Array(a);
+        assert!(TileIntrinsic::Fma.infer_output_types(&[wrong.clone(), wrong.clone(), wrong], &[]).is_err());
     }
 
     #[test]
@@ -4489,7 +4787,10 @@ mod tests {
         enum Index {
             Counter,
             Other,
+            Quotient(i64),
+            Remainder(i64),
             Affine { stride: i64, offset: i64 },
+            Reversed { last: i64, scale: i64 },
             Select { compare: i64, fallback: i64 },
         }
         let define = |start: Option<i64>, end: i64, step: i64, index: Index| {
@@ -4525,6 +4826,17 @@ mod tests {
                         let selected = match index {
                             Index::Counter => counter.clone(),
                             Index::Other => state[1].clone(),
+                            Index::Quotient(divisor) | Index::Remainder(divisor) => {
+                                let value = context.lift(ArrayIrValue::Array(Array::scalar(divisor)?))?;
+                                let operation = if matches!(index, Index::Quotient(_)) {
+                                    ArrayOperation::Div(DivOperation::new())
+                                } else {
+                                    ArrayOperation::Rem(RemOperation::new())
+                                };
+                                context
+                                    .bind(ArrayIrOperation::from(operation), vec![], &[counter.clone(), value])?
+                                    .remove(0)
+                            }
                             Index::Affine { stride, offset } => {
                                 let stride = context.lift(ArrayIrValue::Array(Array::scalar(stride)?))?;
                                 let offset = context.lift(ArrayIrValue::Array(Array::scalar(offset)?))?;
@@ -4532,6 +4844,14 @@ mod tests {
                                 let add = ArrayIrOperation::from(AddOperation::new());
                                 let base = context.bind(multiply, vec![], &[counter.clone(), stride])?.remove(0);
                                 context.bind(add, vec![], &[base, offset])?.remove(0)
+                            }
+                            Index::Reversed { last, scale } => {
+                                let last = context.lift(ArrayIrValue::Array(Array::scalar(last)?))?;
+                                let scale = context.lift(ArrayIrValue::Array(Array::scalar(scale)?))?;
+                                let subtract = ArrayIrOperation::from(ArrayOperation::Sub(SubOperation::new()));
+                                let multiply = ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new()));
+                                let base = context.bind(subtract, vec![], &[last, counter.clone()])?.remove(0);
+                                context.bind(multiply, vec![], &[base, scale])?.remove(0)
                             }
                             Index::Select { compare, fallback } => {
                                 let limit = context.lift(ArrayIrValue::Array(Array::scalar(compare)?))?;
@@ -4574,8 +4894,11 @@ mod tests {
             (3, 3, Index::Counter, 7i64),
             (2, 3, Index::Counter, 2),
             (0, 3, Index::Counter, 2),
+            (2, 6, Index::Quotient(2), 2),
+            (1, 5, Index::Remainder(3), 1),
             (0, 2, Index::Affine { stride: 2, offset: 0 }, 2),
             (0, 3, Index::Affine { stride: -1, offset: 2 }, 0),
+            (1, 4, Index::Reversed { last: 3, scale: 1 }, 0),
             (0, 4, Index::Select { compare: 2, fallback: 2 }, 2),
         ] {
             let definition = define(Some(start), end, 1, index);
@@ -4587,12 +4910,18 @@ mod tests {
         for definition in [
             define(Some(-1), 2, 1, Index::Counter),
             define(Some(0), 4, 1, Index::Counter),
+            define(Some(3), 7, 1, Index::Quotient(2)),
+            define(Some(0), 3, 1, Index::Quotient(0)),
+            // Both endpoints are valid, but the interior iteration at 3 is outside the declared bounds.
+            define(Some(2), 6, 1, Index::Remainder(4)),
+            define(Some(-1), 2, 1, Index::Remainder(3)),
             define(None, 2, 1, Index::Counter),
             define(Some(0), 2, 1, Index::Other),
             define(Some(0), 2, 2, Index::Counter),
             define(Some(0), 3, 1, Index::Affine { stride: 2, offset: 0 }),
             define(Some(0), 2, 1, Index::Affine { stride: -1, offset: 3 }),
             // A wrapped multiplication or addition could bring the final value back into the valid range.
+            define(Some(-1), 0, 1, Index::Reversed { last: i64::MAX, scale: 0 }),
             define(Some(2), 3, 1, Index::Affine { stride: i64::MIN, offset: 1 }),
             define(Some(-1), 0, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
             define(Some(1), 2, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
@@ -4657,6 +4986,70 @@ mod tests {
             assert_eq!(module.text().matches(" = mmaf ").count(), 3);
             assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 8 { 6 } else { 0 });
             assert_eq!(module.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 0 } else { 6 });
+
+            // The right operand uses pointers. An incomplete left tile must keep its mask too. Independent loads across
+            // the two products in the first group all depend on the same preceding store token.
+            let options = Options::default().with_pointer_loads([1]);
+            let verified = definition.verify().unwrap();
+            let mixed = lower(&verified, Target::new(10, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
+            assert_eq!(mixed.text().matches(" = load_view_tko ").count(), if depth == 8 { 3 } else { 0 });
+            assert_eq!(mixed.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 3 } else { 6 });
+            assert_eq!(mixed.text().matches(" = store_view_tko ").count(), 1);
+            let tokens = mixed
+                .text()
+                .lines()
+                .filter(|line| line.contains(" = load_"))
+                .map(|line| line.split_once("token").unwrap().1.split_once(" : ").unwrap().0.replace(' ', ""))
+                .collect::<Vec<_>>();
+            assert_eq!(tokens.len(), 6);
+            assert!(tokens[..4].iter().all(|token| token == &tokens[0]));
+        }
+    }
+
+    #[test]
+    fn test_lower_dimension_decoding_grouped_products() {
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [2, 2])] out: &mut Array,
+        ) {
+            let a = left.tiles([2, 2]).pad(0.0);
+            let b = right.tiles([2, 2]).pad(0.0);
+            let mut total = zeros::<f32>([2, 2]);
+            #[unroll(2)]
+            for step in 0..4 {
+                let first = a.load([0, 2 * step]).dot(b.load([2 * step, 0]));
+                let second = a.load([0, 1 + 2 * step]).dot(b.load([1 + 2 * step, 0]));
+                total += first;
+                total += second;
+            }
+            out.store(total);
+        }
+
+        // The unroll factor and the two explicit products both contribute a scale and an offset. Only the second
+        // product of the second iteration can reach tile seven.
+        for depth in [14, 16] {
+            let left = ArrayType::new_static(DataType::F32, [2, depth]);
+            let right = ArrayType::new_static(DataType::F32, [depth, 2]);
+            let definition = product::definition(&left, &right).unwrap();
+            let module = lowered(&definition);
+            assert_eq!(module.text().matches(" = mmaf ").count(), 4);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 16 { 8 } else { 6 });
+        }
+    }
+
+    #[test]
+    fn test_lower_pointer_loads_invalid_parameter() {
+        // A scalar, a vector, a mutable matrix and a missing parameter.
+        let kernel = cache_update();
+        let verified = kernel.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        for index in 0..4 {
+            let options = Options::default().with_pointer_loads([index]);
+            let error = lower(&verified, target, &options, &KernelSchedule::default()).unwrap_err();
+            assert!(matches!(error, Error::Invalid { message }
+                if message == format!("pointer loads require a read-only matrix at parameter {index}")));
         }
     }
 

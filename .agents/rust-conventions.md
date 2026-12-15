@@ -131,6 +131,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
     `ArrayType` from `crate::arrays::types::arrays::ArrayType`, not from `crate::arrays::ArrayType`. Items defined
     directly in the shared top-level module remain imported from that module. When the defining module is private to
     a sibling, use its nearest accessible intentional facade instead of widening module visibility solely for imports.
+  - Keep a private sealing module's name visible in bounds and implementations outside that module. Write
+    `sealed::Sealed` or `private::Sealed` inline and omit the import of the sealing trait.
   - Group compatible leaf imports from the same exact module path into one brace group (aliased items such as
     `Complex as ComplexNumber` participate in the group). Keep imports that descend into nested module paths in separate
     `use` statements, and never merge imports across different `#[cfg]`, visibility, or other attribute boundaries.

@@ -887,8 +887,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        DimensionBounds, DimensionVariable, Layout, LogicalMesh, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
-        ReferenceRead, ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
+        ArrayElement, DimensionBounds, DimensionVariable, Layout, LogicalMesh, ReferenceAddUpdate,
+        ReferenceAtomicAddUpdate, ReferenceRead, ReferenceSwap, ReferenceWrite, Sharding, StridedLayout, TiledLayout,
     };
     use ryft_macros::kernel;
 
