@@ -1,15 +1,15 @@
 //! Bounded `tileiras` discovery, subprocess invocation, and compiler manifests.
 //!
-//! [`Compiler`] writes the Tile IR bytecode produced by the lowering into a private temporary directory, assembles it
-//! with the selected `tileiras`, and authors the manifest of the resulting cubin, which records the toolchain, the ABI,
-//! and the SHA-256 digest of the bytecode. [`CompiledKernel::from_manifest`] compares that digest against the current
-//! lowering on every restoration. The relocatable compiler configuration key records the lowering digest together with
-//! the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, [`Target`], code generation
-//! [`Options`], and [`KernelSchedule`] bounds without launching compiler subprocesses. [`Compiler::from_configuration`]
-//! restores that key for ahead-of-time and tuning compatibility checks without a compiler installation.
+//! [`Compiler`] writes Tile IR bytecode or specialized PTX into a private temporary directory and assembles it with
+//! `tileiras` or its companion `ptxas`. The manifest of the resulting cubin records the toolchain, ABI and SHA-256
+//! digest of the assembler input. [`CompiledKernel::from_manifest`] compares that digest against the current lowering
+//! on every restoration. The relocatable compiler configuration key records the lowering digest together with the
+//! SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, [`Target`], code generation [`Options`],
+//! and [`KernelSchedule`] bounds without launching compiler subprocesses. [`Compiler::from_configuration`] restores
+//! that key for ahead-of-time and tuning compatibility checks without a compiler installation.
 //!
-//! `tileiras` loads NVVM from its own installation and runs the `ptxas` beside it. Each tool runs with `PATH` set
-//! to its own directory and temporary files redirected to a private directory. On Windows the tool also inherits
+//! `tileiras` loads NVVM from its own installation and runs the `ptxas` beside it. Each tool runs with `PATH` set to
+//! its own directory and temporary files redirected to a private directory. On Windows the tool also inherits
 //! `SystemRoot`. The caller's toolkit overrides (e.g., `CUDA_HOME`) cannot redirect companion selection during
 //! execution.
 
@@ -38,16 +38,17 @@ use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
-    KernelSchedule, KernelSetting, NoKernelExtension, PeerKernel, VerifiedKernel,
+    KernelSchedule, KernelSetting, PeerKernel, VerifiedKernel,
 };
 
 use crate::kernels::cutile::{
-    COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, Error, MAXIMUM_MANIFEST_BYTES,
-    Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key, staging_bytes,
+    Assembly, COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, CuTileExtension, Error,
+    MAXIMUM_MANIFEST_BYTES, Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key,
+    staging_bytes,
 };
 
-/// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler owns
-/// no CUDA runtime resources.
+/// Compiles verified kernels with the selected CUDA toolkit or checks compatibility with a recorded configuration. The
+/// compiler owns no CUDA runtime resources.
 ///
 /// Keep the installation stable for the lifetime of this compiler and its clones. The first probe resolves the
 /// executable path and hashes `tileiras`, `ptxas`, and `libnvvm`. Later probes compare file metadata, including the
@@ -91,8 +92,8 @@ impl Compiler {
     /// `RYFT_CUTILE_TILEIRAS` and then `CUTILE_TILEIRAS_PATH` override discovery even if the specified path is missing.
     /// Otherwise, discovery checks the NVIDIA wheels and executables in `VIRTUAL_ENV` and `CONDA_PREFIX`, the toolkit
     /// roots in `CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH`, the default toolkit installation and finally `PATH`.
-    /// If none contains the assembler, admission or compilation reports [`KernelCompilationError::Unavailable`] for
-    /// the default installation after lowering.
+    /// If none contains the assembler, admission or compilation reports [`KernelCompilationError::Unavailable`] for the
+    /// default installation after lowering.
     pub fn from_env() -> Self {
         #[cfg(not(windows))]
         let default = "/usr/local/cuda/bin/tileiras";
@@ -149,16 +150,18 @@ impl Compiler {
         &self.tileiras
     }
 
-    /// Compiles the same physical program for both ranks of a [`PeerKernel`] with default [`Options`].
-    /// Unicast pointers address peer inputs, peer outputs and any remote staging storage. The
+    /// Compiles the same physical program for all ranks of a [`PeerKernel`] with default [`Options`]. Unicast pointers
+    /// address peer inputs, peer outputs and any remote staging storage. Summed inputs and multicast outputs require
+    /// multicast mappings and complete, aligned power-of-two tiles accessed through partition views. Each gathered
+    /// input shard or multicast output shard must occupy a multiple of 16 bytes. The
     /// [launcher](crate::collectives::CudaPeerKernel) supplies the NVLink mappings and resets the publication flags
-    /// before either rank starts. A staged copy tile and a consumer's flag tile must each fit in 64 KiB.
+    /// before any rank starts. Each copy tile and the combined flags checked by a consumer must fit in 64 KiB.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Initialization`] if the body fails verification, [`Error::Unsupported`] for unsupported
-    /// targets or operations, and [`Error::Incompatible`] for compiler versions older than CUDA 13.5. Propagates
-    /// errors from lowering, assembling or validating the resulting cubin.
+    /// Returns [`Error::Initialization`] if the body fails verification, [`Error::Unsupported`] for unsupported targets
+    /// or operations, and [`Error::Incompatible`] for compiler versions older than CUDA 13.5. Propagates errors from
+    /// lowering, assembling or validating the resulting cubin.
     pub fn compile_peer(
         &self,
         kernel: &PeerKernel,
@@ -168,9 +171,13 @@ impl Compiler {
         self.compile_peer_with_options(kernel, target, &Options::default(), schedule)
     }
 
-    /// Compiles both ranks of a [paired kernel](PeerKernel) with explicit cuTile [options](Options). The target,
-    /// options and schedule apply to both ranks. Manifest restoration repeats lowering with the same code generation
-    /// settings, including the store policy for staged copies and outputs.
+    /// Compiles all ranks of a [peer kernel](PeerKernel) with explicit cuTile [options](Options). The target, options
+    /// and schedule apply to all ranks. Manifest restoration repeats lowering with the same code generation settings,
+    /// including the store policy for staged copies and outputs.
+    ///
+    /// The [persistent worker count](KernelSchedule::with_persistent_workers) caps the number of blocks in each
+    /// launch of a nonempty explicit grid without staged exchanges. Each block visits its tiles in cyclic order.
+    /// Use [per-shard launches](Options::with_per_shard_launches) for independently mapped gathers.
     ///
     /// # Errors
     ///
@@ -189,18 +196,18 @@ impl Compiler {
     }
 
     /// Assembles the verified program with the peer bindings from its definition, if any.
-    fn compile_with_peers(
+    fn compile_with_peers<E: CuTileExtension>(
         &self,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         peer: Option<&PeerKernel>,
         target: Target,
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, Error> {
         let deadline = self.validate_invocation(options)?;
-        let lowered = lowering::lower_with_peers(kernel, peer, target, options, schedule)?;
+        let assembly = Assembly::new(kernel, peer, target, options, schedule)?;
         let peers = peer.map_or(&[][..], PeerKernel::peers);
-        let semantic_key = semantic_key(kernel, peers)?;
+        let semantic_key = semantic_key(kernel, peer)?;
 
         let (versions, pinned) = self.versions(options, deadline)?;
         if !peers.is_empty() {
@@ -214,39 +221,52 @@ impl Compiler {
         let configuration_key = serde_json::to_vec(&configuration)?;
 
         let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("kernel.tilebc"), lowered.bytecode())?;
-        let architecture = target.architecture();
+        let (tool, source, line_info) = if assembly.ptx.is_some() {
+            (&pinned.ptxas, "kernel.ptx", "--generate-line-info")
+        } else {
+            (&pinned.tileiras, "kernel.tilebc", "--lineinfo")
+        };
+        fs::write(directory.path().join(source), assembly.source())?;
         let optimization = format!("-O{}", options.optimization_level());
-        let mut arguments = vec!["--gpu-name", &architecture, &optimization];
+        let mut arguments = vec!["--gpu-name", &assembly.target, &optimization];
         if options.line_info() {
-            arguments.push("--lineinfo");
+            arguments.push(line_info);
         }
-        arguments.extend(["-o", "kernel.cubin", "kernel.tilebc"]);
+        arguments.extend(["-o", "kernel.cubin", source]);
 
         let compiler_deadline = deadline.min(Instant::now() + options.compiler_timeout());
-        let (stdout, stderr) = self.run(&pinned.tileiras, directory.path(), &arguments, compiler_deadline, options)?;
+        let (stdout, stderr) = self.run(tool, directory.path(), &arguments, compiler_deadline, options)?;
 
         let read_output = || -> Result<CompiledKernel, Error> {
             let cubin = read_output_file(directory.path(), "kernel.cubin", options.maximum_artifact_bytes())?;
+            let tensor_maps = assembly.tensor_maps();
             let manifest = Manifest {
                 schema: COMPILER_SCHEMA_VERSION,
                 versions,
                 semantic_digest: hex::encode(Sha256::digest(&semantic_key)),
                 configuration_key,
-                target: architecture,
-                symbol: "ryft_cutile_kernel".into(),
+                source_sha256: hex::encode(Sha256::digest(assembly.source())),
+                target: assembly.target,
+                symbol: assembly.ptx.as_ref().map_or("ryft_cutile_kernel", |ptx| ptx.artifact.symbol()).into(),
                 calling_convention: "cutile_python_v2".into(),
-                source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
                 staging_bytes: staging_bytes(peer),
-                grid: lowered.grid(),
-                parameters: lowered.into_parameters(),
-                block: [1, 1, 1],
-                shared_memory_bytes: 0,
+                grid: assembly.grid,
+                parameters: assembly.tile_ir.into_parameters(),
+                block: assembly.block,
+                shared_memory_bytes: assembly.shared_memory_bytes,
                 size_bytes: cubin.len(),
                 sha256: hex::encode(Sha256::digest(&cubin)),
             };
 
-            CompiledKernel::from_compilation(kernel, manifest, cubin, semantic_key)
+            CompiledKernel::from_compilation(
+                kernel,
+                peer,
+                manifest,
+                cubin,
+                semantic_key,
+                assembly.programs_per_shard,
+                tensor_maps,
+            )
         };
 
         let output = match read_output() {
@@ -259,9 +279,11 @@ impl Compiler {
 
         // The tools can change between the probe and assembly. Never publish the new image under an old key.
         pinned.validate_files()?;
+
         if self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Tool { reason: "canceled".into(), stdout, stderr });
         }
+
         if Instant::now() >= deadline {
             return Err(Error::Tool { reason: "timed out".into(), stdout, stderr });
         }
@@ -269,22 +291,25 @@ impl Compiler {
         Ok(output)
     }
 
-    /// Encodes relocatable compiler identity, including the lowering digest used for compatibility, installed
-    /// [`Toolchain`] file digests computed without launching compiler processes, and code generation options while
-    /// excluding host paths, ignored schedule hints, deadlines, and cancellation state.
-    fn key(&self, target: Target, options: &Options, schedule: &KernelSchedule) -> Result<Vec<u8>, Error> {
+    /// Validates the requested configuration even when a body-specific tuning key can omit some of its settings.
+    fn configuration(
+        &self,
+        target: Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Configuration, Error> {
         if let Some(recorded) = &self.configuration {
             if !recorded.matches(target, options, schedule) {
                 return Err(Error::Invalid {
                     message: "requested options differ from recorded compiler configuration".into(),
                 });
             }
-            return Ok(serde_json::to_vec(recorded)?);
+            return Ok(recorded.clone());
         }
 
         let deadline = self.validate_invocation(options)?;
         let pinned = self.installation(deadline)?;
-        Ok(serde_json::to_vec(&Configuration::new(pinned.toolchain.clone(), target, options, schedule))?)
+        Ok(Configuration::new(pinned.toolchain.clone(), target, options, schedule))
     }
 
     /// Rejects an empty `tileiras` executable path before lowering or installation inspection.
@@ -571,25 +596,74 @@ impl KernelCompilerConfiguration for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
+        let configuration = self.configuration(*target, options, schedule)?;
+        Ok(serde_json::to_vec(&configuration).map_err(Error::from)?)
+    }
+
+    fn code_generation_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        report: &KernelCompilerReport,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        let mut configuration = self.configuration(*target, options, &report.requested_schedule())?;
+        configuration.persistent_workers = report.effective_schedule().persistent_workers();
+        Ok(serde_json::to_vec(&configuration).map_err(Error::from)?)
     }
 }
 
-impl KernelCompiler for Compiler {
+impl<E: CuTileExtension> KernelCompiler<E> for Compiler {
     type Output = CompiledKernel;
 
     fn report(
         &self,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
-        let _ = target;
-        let mut report = KernelCompilerReport::new(*schedule, KernelSchedule::new())
+        let mut effective = KernelSchedule::new();
+        let extents = kernel.definition().operation().grid().static_extents().unwrap();
+        let explicit = !extents.is_empty() && !extents.contains(&0);
+        if explicit && let Some(workers) = schedule.persistent_workers() {
+            effective = effective.with_persistent_workers(workers);
+        }
+
+        let mut report = KernelCompilerReport::new(*schedule, effective)
             .with_setting("optimization_level", KernelSetting::Applied(options.optimization_level().to_string()))
-            .with_setting("line_info", KernelSetting::Applied(options.line_info().to_string()))
-            .with_dense_body(kernel, |id, operation| match operation {
+            .with_setting("line_info", KernelSetting::Applied(options.line_info().to_string()));
+
+        if !explicit && let Some(workers) = schedule.persistent_workers() {
+            report = report.with_setting(
+                "persistent_workers",
+                KernelSetting::Rejected {
+                    requested: workers.to_string(),
+                    reason: "persistent workers require a nonempty unstaged grid".into(),
+                },
+            );
+        }
+
+        if options.per_shard {
+            report = report.with_setting(
+                "per_shard",
+                KernelSetting::Rejected {
+                    requested: "true".into(),
+                    reason: "per-shard launches require a peer gather".into(),
+                },
+            );
+        }
+
+        if let Some(ptx) = &options.ptx {
+            let setting = match semantic_key(kernel, None).and_then(|key| ptx.validate(&key, *target, options)) {
+                Ok(()) => KernelSetting::Applied(ptx.digest()),
+                Err(error) => KernelSetting::Rejected { requested: ptx.digest(), reason: error.to_string() },
+            };
+            report = report.with_setting("ptx", setting);
+        } else {
+            report = report.with_dense_body(kernel, |id, operation| match operation {
+                KernelOperation::Extension(operation) => {
+                    Some(KernelSetting::Applied(operation.intrinsic().to_string()))
+                }
                 KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
                     requested: "async copy".into(),
                     effective: "private snapshot published at wait".into(),
@@ -621,6 +695,32 @@ impl KernelCompiler for Compiler {
                 }
                 _ => None,
             });
+        }
+
+        if options.static_shapes {
+            report = report.with_setting("static_shapes", KernelSetting::Applied("true".into()));
+        }
+
+        if let Some(size) = options.cluster_size {
+            let setting = if size > 1 && target.compute_capability().0 < 9 {
+                KernelSetting::Rejected {
+                    requested: size.to_string(),
+                    reason: "cooperative CTAs require compute capability 9.0 or newer".into(),
+                }
+            } else {
+                KernelSetting::Applied(size.to_string())
+            };
+            report = report.with_setting("cluster_size", setting);
+        }
+
+        if !options.pointer_loads().is_empty() {
+            let requested = format!("{:?}", options.pointer_loads());
+            let setting = match options.validate_pointer_loads(kernel) {
+                Ok(()) => KernelSetting::Applied(requested),
+                Err(error) => KernelSetting::Rejected { requested, reason: error.to_string() },
+            };
+            report = report.with_setting("pointer_loads", setting);
+        }
 
         if !options.tma_stores() {
             report = report.with_setting("tma_stores", KernelSetting::Applied("false".into()));
@@ -647,13 +747,13 @@ impl KernelCompiler for Compiler {
 
     fn admit(
         &self,
-        kernel: &VerifiedKernel<'_, NoKernelExtension>,
+        kernel: &VerifiedKernel<'_, E>,
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
         let deadline = self.validate_invocation(options)?;
-        lowering::lower(kernel, *target, options, schedule)?;
+        Assembly::new(kernel, None, *target, options, schedule)?;
         self.versions(options, deadline)?;
         Ok(())
     }
@@ -661,7 +761,7 @@ impl KernelCompiler for Compiler {
     #[inline]
     fn compile(
         &self,
-        kernel: &VerifiedKernel<'_, NoKernelExtension>,
+        kernel: &VerifiedKernel<'_, E>,
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
@@ -1048,10 +1148,9 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     #[cfg(unix)]
     use std::ffi::CString;
+    use std::num::NonZeroUsize;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
@@ -1306,6 +1405,13 @@ mod tests {
         // Malformed and stale configurations are rejected.
         assert!(matches!(Compiler::from_configuration(b"not-json"), Err(Error::Json(_))));
 
+        let mut zero_workers = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        zero_workers["persistent_workers"] = serde_json::json!(0);
+        assert!(matches!(
+            Compiler::from_configuration(&serde_json::to_vec(&zero_workers).unwrap()),
+            Err(Error::Json(_))
+        ));
+
         let mut wrong_digest = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
         wrong_digest["lowering_sha256"] = serde_json::Value::from("0".repeat(64));
         assert!(matches!(
@@ -1383,14 +1489,17 @@ mod tests {
         let restored = CompiledPeerKernel::from_manifest(&peer, result.manifest(), cubin.clone()).unwrap();
         assert_eq!(restored.compiled(), result.compiled());
 
-        // Restore the same program under an explicit store policy. The compiler and replay must agree on which
-        // stores carry the hint, including a remote destination.
-        let options = Options::default().with_tma_stores(false);
+        // Restore an explicit policy for both the remote operand and the remote destination.
+        let options = Options::default().with_pointer_loads([1]).with_tma_stores(false);
         let tuned = compiler.compile_peer_with_options(&peer, target, &options, &schedule).unwrap();
         assert_ne!(fs::read(root.join("received.tilebc")).unwrap(), bytecode);
         assert_eq!(
             compiler.report(&verified, &target, &options, &schedule).settings()["tma_stores"],
             KernelSetting::Applied("false".into()),
+        );
+        assert_eq!(
+            compiler.report(&verified, &target, &options, &schedule).settings()["pointer_loads"],
+            KernelSetting::Applied("[1]".into()),
         );
         let restored = CompiledPeerKernel::from_manifest(&peer, tuned.manifest(), cubin).unwrap();
         assert_eq!(restored.compiled(), tuned.compiled());
@@ -1911,11 +2020,14 @@ mod tests {
             key,
         );
 
+        assert_ne!(
+            compiler.configuration_key(&target, &short.clone().with_pointer_loads([1]), &schedule).unwrap(),
+            key
+        );
         assert_ne!(compiler.configuration_key(&target, &short.clone().with_tma_stores(false), &schedule).unwrap(), key);
 
-        // `pipeline_stages` and `buffering_depth` are ignored by cuTile lowering and compilation, so schedules that
-        // differ only in those hints produce identical configuration keys for `KernelTuner` deduplication, while an
-        // explicit scratch budget changes the key.
+        // This target ignores both pipeline stages and buffering depth, so the tuner can deduplicate these schedules.
+        // An explicit scratch budget still changes the key.
         assert_eq!(
             compiler
                 .configuration_key(&target, &short, &schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()))
@@ -1968,6 +2080,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_code_generation_key() {
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::new();
+        let stages = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::new(3).unwrap());
+        let key =
+            |schedule| serde_json::to_vec(&Configuration::new(test_toolchain(), target, &options, &schedule)).unwrap();
+        let ordinary = key(KernelSchedule::new());
+        let requested = key(stages);
+        assert_eq!(ordinary, requested);
+        let restored = Compiler::from_configuration(&requested).unwrap();
+        let copy = definition(false);
+        let report = restored.report(&copy.verify().unwrap(), &target, &options, &stages);
+        assert_eq!(restored.code_generation_key(&target, &options, &report).unwrap(), ordinary);
+        let workers = key(stages.with_persistent_workers(NonZeroUsize::MIN));
+        assert_ne!(workers, requested);
+        let incompatible = Compiler::from_configuration(&workers).unwrap();
+        assert!(incompatible.code_generation_key(&target, &options, &report).is_err());
+    }
+
     #[test]
     fn test_compiler_report() {
         let compiler = Compiler::new("tileiras");
@@ -2017,6 +2150,12 @@ mod tests {
                 if message == "kernel requires `pipeline_stages` but the compiler ignored it",
         ));
         assert_eq!(report.require_applied("layout[0]"), Ok(()));
+
+        let invalid = options.with_pointer_loads([0]);
+        let report = compiler.report(&kernel, &target, &invalid, &KernelSchedule::new());
+        assert!(matches!(&report.settings()["pointer_loads"], KernelSetting::Rejected { requested, reason }
+            if requested == "[0]" && reason.contains("read-only matrix at parameter 0")));
+        assert_eq!(report.tuning_key(vec![1]), None);
     }
 
     #[test]
@@ -2185,7 +2324,7 @@ mod tests {
             ],
         );
         assert_eq!(output.semantic_key(), definition.semantic_key().unwrap());
-        assert_eq!(output.configuration_key(), compiler.key(target, &options, &schedule).unwrap());
+        assert_eq!(output.configuration_key(), compiler.configuration_key(&target, &options, &schedule).unwrap());
 
         let bytecode = fs::read(directory.join("received.tilebc")).unwrap();
         assert_eq!(bytecode, lowering::lower(&kernel, target, &options, &schedule).unwrap().bytecode());
@@ -2196,6 +2335,74 @@ mod tests {
 
         let restored = CompiledKernel::from_manifest(&kernel, output.manifest(), cubin).unwrap();
         assert_eq!(restored, output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_compile_ptx() {
+        use crate::kernels::cutile::PtxKernel;
+        use crate::{CudaArtifactFormat, CudaKernelArtifact, CudaKernelLaunchDimensions};
+
+        let (_guard, directory) = directory();
+        let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
+        let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 1");
+        script(
+            &directory.join("bin/ptxas"),
+            &format!(
+                indoc! {r#"
+                    if [ "$1" = --version ]; then echo 'Cuda compilation tools, release 13.3, V13.3.73'; exit; fi
+                    printf '%s' "$*" > '{fixture}/received.args'
+                    /bin/cp kernel.ptx '{fixture}/received.ptx'
+                    /bin/cp '{fixture}/fixture.cubin' kernel.cubin
+                "#},
+                fixture = fixture,
+            ),
+        );
+        let cubin = crate::tests::test_cubin(100, &[]);
+        fs::write(directory.join("fixture.cubin"), &cubin).unwrap();
+
+        let compiler = Compiler::new(tileiras);
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let original = definition(false);
+        let kernel = original.verify().unwrap();
+        let launch = CudaKernelLaunchDimensions::from_1d(1, 32).unwrap();
+        let bind = |source: &str| {
+            let artifact = CudaKernelArtifact::new(
+                CudaArtifactFormat::Ptx,
+                source.as_bytes(),
+                "copy",
+                "sm_100a",
+                launch,
+                PtxKernel::abi(&kernel, false, 0).unwrap(),
+            )
+            .unwrap();
+            // SAFETY: The fixture assembler only copies the source. Neither image is ever executed.
+            unsafe { PtxKernel::bind(&kernel, artifact) }.unwrap()
+        };
+        let native = bind(".version 8.8");
+        let options = Options::new().with_line_info(true).with_ptx(native.clone());
+        let report = compiler.report(&kernel, &target, &options, &schedule);
+        report.require_applied("ptx").unwrap();
+        let other = definition(true);
+        assert!(compiler.admit(&other.verify().unwrap(), &target, &options, &schedule).is_err());
+        assert!(compiler.admit(&kernel, &Target::new(10, 3).unwrap(), &options, &schedule).is_err());
+
+        let output = kernel.compile(&compiler, &target, &options, &schedule).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.join("received.args")).unwrap(),
+            "--gpu-name sm_100a -O3 --generate-line-info -o kernel.cubin kernel.ptx",
+        );
+        let ptx = fs::read(directory.join("received.ptx")).unwrap();
+        let manifest = serde_json::from_slice::<Manifest>(output.manifest()).unwrap();
+        assert_eq!(manifest.source_sha256, hex::encode(Sha256::digest(ptx)));
+        assert_eq!(output.artifact().target_architecture(), "sm_100a");
+        assert_eq!(output.artifact().symbol(), "copy");
+        assert_eq!(output.artifact().launch_dimensions(), launch);
+        assert!(CompiledKernel::from_manifest(&kernel, output.manifest(), cubin.clone()).is_err());
+        let changed = bind(".version 8.7");
+        assert!(CompiledKernel::from_manifest_with_ptx(&kernel, output.manifest(), cubin.clone(), &changed).is_err());
+        assert_eq!(CompiledKernel::from_manifest_with_ptx(&kernel, output.manifest(), cubin, &native).unwrap(), output);
     }
 
     #[cfg(any(unix, windows))]
