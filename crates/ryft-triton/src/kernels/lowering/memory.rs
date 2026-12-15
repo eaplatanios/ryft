@@ -866,8 +866,7 @@ mod tests {
 
     use crate::kernels::Options;
 
-    use super::super::lower;
-    use super::super::tests::{lowered_module, rejection};
+    use super::super::tests::{lower, lowered_module, rejection};
     use super::*;
 
     /// Replaces six columns of one row, leaving the other rows unchanged.

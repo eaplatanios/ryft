@@ -50,8 +50,8 @@ pub(in crate::kernels::gpu) struct Plan {
     /// Whether the final CTA epilogue must relinquish its tensor-memory allocation permit.
     pub(super) uses_tmem: bool,
 
-    /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
-    pub(in crate::kernels::gpu) prefetches: HashSet<ValueId>,
+    /// Physical storage decisions for single-block tensor memory products.
+    pub(in crate::kernels::gpu) matrix: MatrixPlan,
 
     /// Number of threads assigned to each prefetched operand. Warp zero issues the matrix work.
     pub(super) producers: u32,
@@ -65,9 +65,6 @@ impl Plan {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Self, Error> {
-        if !options.tma() && super::copy_depth(schedule) > 8 {
-            return Err(Error::Invalid { message: "copy buffering depth must be in [1, 8]".to_owned() });
-        }
         if options.mma().is_some()
             || kernel.definition().body().entry_region_ref().instructions_in_closure().any(|(_, instruction)| {
                 matches!(instruction.operation(), KernelOperation::Extension(extension)
@@ -495,6 +492,15 @@ impl Plan {
             storage.extend(tma_copies.iter().map(|copy| (copy.token, ArrayType::scalar(DataType::U64))));
         }
         storage.sort_by_key(|(value, _)| *value);
+        // TMA applies to explicit copies. The implicit reads of an MMA pair still use ordinary copy groups.
+        let matrix = if uses_tmem && target.blocks_per_cluster() == 1 {
+            let plan = matrix_plan(kernel);
+            storage.retain(|(id, _)| !plan.direct.contains_key(id) && !plan.slots.contains_key(id));
+            instruction_scratch.retain(|(id, _)| !plan.transports.contains_key(id));
+            plan
+        } else {
+            MatrixPlan::default()
+        };
         let maximum = schedule.maximum_scratch_bytes().unwrap_or(usize::MAX).min(target.maximum_shared_memory_bytes());
         let mut shared_memory_bytes = 0usize;
         for (owner, r#type) in &storage {
@@ -529,14 +535,12 @@ impl Plan {
                 }
             }
         }
-        let prefetches = if uses_tmem && target.blocks_per_cluster() == 1 && !options.tma() {
-            matrix_prefetches(kernel)
-        } else {
-            HashSet::new()
-        };
+        if (!options.tma() || !matrix.prefetches.is_empty()) && super::copy_depth(schedule) > 8 {
+            return Err(Error::CopyDepth);
+        }
         let producers = match schedule.producer_warps().map(|count| count.get()) {
             None => target.threads_per_block(),
-            Some(_) if prefetches.is_empty() => target.threads_per_block(),
+            Some(_) if matrix.prefetches.is_empty() => target.threads_per_block(),
             Some(warps @ 1..=3) => 32 * warps as u32,
             Some(requested) => return Err(Error::ProducerWarps { requested }),
         };
@@ -553,7 +557,7 @@ impl Plan {
             tma_copies,
             instruction_scratch,
             uses_tmem,
-            prefetches,
+            matrix,
             producers,
         })
     }
@@ -574,16 +578,101 @@ impl Plan {
     }
 }
 
+/// Single-block matrix transfers. All unrecognized inputs, effects and schedules retain separate storage.
+#[derive(Default)]
+pub(in crate::kernels::gpu) struct MatrixPlan {
+    /// Matrix operands and results that use a complete global parameter instead of a shared snapshot.
+    pub(super) direct: HashMap<ValueId, AtomId>,
+
+    /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
+    pub(in crate::kernels::gpu) prefetches: HashSet<ValueId>,
+
+    /// Physical owner of an operand snapshot or completion barrier reused after its previous lifetime.
+    pub(super) slots: HashMap<ValueId, ValueId>,
+
+    /// Instruction owning the two swizzled shared operands used by another product after a full wait.
+    pub(super) transports: HashMap<InstructionId, InstructionId>,
+}
+
+/// Forwards a complete, immutable matrix directly to operand packing and a final load directly to its sole store.
+/// A deferred read cannot change the observed value. The only instruction that can move past the write is the
+/// private release of the same accumulator. Keep separate snapshots for copies, views and all other consumers.
+fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    prefetches: &HashSet<ValueId>,
+    uses: &[usize],
+) -> HashMap<ValueId, AtomId> {
+    let entry = kernel.definition().body().entry_region_ref();
+    let call = kernel.definition().operation();
+    let mut operands = HashSet::new();
+    for instruction in entry.instructions() {
+        if matches!(instruction.operation(), KernelOperation::Extension(extension)
+            if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Mma { .. })))
+        {
+            operands.extend(instruction.inputs()[..2].iter().copied());
+        }
+    }
+
+    let complete = |input, access| {
+        let Some(index) = entry.input_ids().iter().position(|id| *id == input) else { return false };
+        let parameter = &call.parameters()[index];
+        parameter.access() == access
+            && parameter.mapping().block_shape() == parameter.r#type().static_shape().unwrap().dimensions()
+            && parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
+    };
+    let mut direct = HashMap::new();
+    for instruction in entry.instructions() {
+        let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(read)) = instruction.operation() else {
+            continue;
+        };
+        let output = instruction.outputs()[0];
+        let id = ValueId::new(entry.id(), output);
+        if uses[output.index()] == 1
+            && operands.contains(&output)
+            && !prefetches.contains(&id)
+            && read.transforms().is_empty()
+            && complete(instruction.inputs()[0], KernelParameterAccess::ReadOnly)
+        {
+            direct.insert(id, instruction.inputs()[0]);
+        }
+    }
+    for window in entry.instructions().windows(3) {
+        let [load, release, store] = window else { unreachable!() };
+        let KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write)) = store.operation() else {
+            continue;
+        };
+        if matches!(load.operation(), KernelOperation::Extension(extension)
+            if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Load)))
+            && matches!(release.operation(), KernelOperation::Extension(extension)
+                if matches!(extension.clone().into(), GpuOperation::Tmem(TmemOperation::Release)))
+            && load.inputs() == release.inputs()
+            && load.outputs() == &store.inputs()[1..]
+            && uses[load.outputs()[0].index()] == 1
+            && write.transforms().is_empty()
+            && complete(store.inputs()[0], KernelParameterAccess::WriteOnly)
+        {
+            direct.insert(ValueId::new(entry.id(), load.outputs()[0]), store.inputs()[0]);
+        }
+    }
+    direct
+}
+
 /// Finds pairs of direct reads that can share the publication barrier of the preceding product. Both reads must
 /// target complete, aligned windows of immutable parameters. No other instruction can observe an unfinished snapshot
 /// because the wait immediately follows both reads and precedes the first use of either result.
-fn matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
-    kernel: &VerifiedKernel<'_, Extension>,
-) -> HashSet<ValueId> {
+fn matrix_plan<Extension: KernelExtension + Into<GpuOperation>>(kernel: &VerifiedKernel<'_, Extension>) -> MatrixPlan {
     let entry = kernel.definition().body().entry_region_ref();
     let call = kernel.definition().operation();
-    let mut prefetches = HashSet::new();
-    for window in entry.instructions().windows(6) {
+    let mut uses = vec![0; entry.atoms().len()];
+    for instruction in entry.instructions() {
+        for input in instruction.inputs() {
+            uses[input.index()] += 1;
+        }
+    }
+
+    let mut plan = MatrixPlan::default();
+    let mut preceding = None;
+    for (index, window) in entry.instructions().windows(6).enumerate() {
         let [issue, commit, left, right, wait, accumulate] = window else { unreachable!() };
         let matrix = |op: &KernelOperation<Extension>| match op {
             KernelOperation::Extension(extension) => match extension.clone().into() {
@@ -612,18 +701,54 @@ fn matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
             };
             let source = &call.parameters()[index];
             read.outputs() == [*operand]
+                && uses[operand.index()] == 1
                 && operation.transforms().is_empty()
                 && source.access() == KernelParameterAccess::ReadOnly
                 && source.r#type().data_type() == DataType::BF16
                 && super::memory::validate_group(source, &[], call.grid()).is_ok()
         });
-        if eligible {
-            for input in &accumulate.inputs()[..2] {
-                prefetches.insert(ValueId::new(entry.id(), *input));
+        if !eligible {
+            continue;
+        }
+
+        let value = |id| ValueId::new(entry.id(), id);
+        let inputs = [value(accumulate.inputs()[0]), value(accumulate.inputs()[1])];
+        plan.prefetches.extend(inputs);
+        if !issue.inputs()[..2]
+            .iter()
+            .zip(&inputs)
+            .all(|(old, new)| entry.atoms()[old.index()].r#type() == entry.atoms()[new.atom().index()].r#type())
+        {
+            continue;
+        }
+
+        // The wait completes the previous asynchronous reads and invalidates the barrier before the
+        // next pack. Each subsequent issue can reinitialize the same barrier at phase zero.
+        let current = InstructionId::new(entry.id(), index);
+        let next = InstructionId::new(entry.id(), index + window.len() - 1);
+        let transport = plan.transports.get(&current).copied().unwrap_or(current);
+        plan.transports.insert(next, transport);
+        let token = value(issue.outputs()[0]);
+        let barrier = plan.slots.get(&token).copied().unwrap_or(token);
+        plan.slots.insert(value(accumulate.outputs()[0]), barrier);
+
+        // During a prefetch the current product still owns its operands. Only reuse snapshots from
+        // two products back in the same uninterrupted chain. They had exactly one consumer and its
+        // matching wait completed before the current issue.
+        if let Some((expected, previous)) = preceding
+            && expected == current
+        {
+            for (input, old) in inputs.into_iter().zip(previous) {
+                if plan.prefetches.contains(&old) {
+                    let slot = plan.slots.get(&old).copied().unwrap_or(old);
+                    plan.slots.insert(input, slot);
+                }
             }
         }
+        preceding = Some((next, [value(issue.inputs()[0]), value(issue.inputs()[1])]));
     }
-    prefetches
+    plan.direct = matrix_parameters(kernel, &plan.prefetches, &uses);
+    plan
 }
 
 /// An I64 expression formed solely from literals and induction variables has the same value on

@@ -75,9 +75,12 @@ specify the expected cases, order, reference policy, environment and sample coun
   rotates the first schedule. A finite schedule that exceeds shared memory at 32 tiles must report its required
   bytes and the device limit. Such a case is unsupported and receives no ratio.
 
-On a GPU with tensor memory, opt into the [tensor memory workload](kernels/tensor_memory.rs) separately.
+Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both
+builds. Both revisions must support producer warps. Other workloads can still compare earlier revisions.
+Use `--check` to type-check the selected workload without a GPU.
 
 ```sh
+python3 "$tools/run.py" --workloads tensor_memory --check
 python3 "$tools/run.py" --gpu 4 --workloads tensor_memory --profile
 ```
 
@@ -87,6 +90,10 @@ that load the next input pair while accumulating. Both use two buffers. The `sha
 across warps and `specialized` assigns three producer warps. Every reloaded executable must match an independent
 integer reference exactly in F32 and preserve both input sets. Four warmups precede 32 synchronized calls per
 variant, rotating which variant runs first.
+
+Before timing, both builds also check a seven-product series under a 16 KiB shared memory budget. The test
+changes the inputs across repeated calls and checks all three producer warp counts. The separate
+[Pallas control](pallas/USAGE.md) uses the timed shapes and the same exact samples.
 
 For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting
 the Mosaic kernels. It checks the validation readbacks, input replacements and rotating kernel sequence.

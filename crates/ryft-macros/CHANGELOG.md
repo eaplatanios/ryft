@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
     into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
     choose the number of buffers and `window` to trace a compact loop with a staged tile index.
+  - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`.
+    Each element participates in the same alias checks as the other arguments.
 
 ### Changed
 

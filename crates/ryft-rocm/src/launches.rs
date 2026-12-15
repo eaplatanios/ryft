@@ -36,15 +36,20 @@ impl<'o> RocmDevicePointer<'o> {
     /// The caller chooses `'o` because a raw address carries no lifetime. The allocation must remain valid on the
     /// stream device for that borrow and through completion of any submitted work, including after a submission error.
     /// The address must satisfy the kernel's alignment, bounds, permissions and aliasing requirements.
-    pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
+    pub unsafe fn from_c_api(pointer: *mut c_void) -> Result<Self, Error> {
         Ok(Self {
             pointer: NonNull::new(pointer).ok_or_else(|| Error::invalid_argument("rocm device pointer is null"))?,
             owner: PhantomData,
         })
     }
 
-    /// Returns the borrowed address for native pointer argument packing.
-    pub(crate) fn as_raw(self) -> *mut c_void {
+    /// Returns the borrowed device address for use with HIP.
+    ///
+    /// # Safety
+    ///
+    /// Keep the allocation live and respect its bounds, permissions, aliasing and stream ordering while using the
+    /// address. The returned pointer carries no lifetime.
+    pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.pointer.as_ptr()
     }
 }
@@ -68,18 +73,24 @@ impl<'o> RocmStream<'o> {
     ///
     /// # Safety
     ///
-    /// The caller chooses `'o` because a raw handle carries no lifetime. The explicit stream must belong to its
-    /// device's primary context and remain valid for that borrow and through completion of all submitted work,
-    /// including after a submission error. The caller owns ordering and completion.
-    pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
+    /// The caller chooses `'o` because a raw handle carries no lifetime. Use an explicit stream from the same HIP
+    /// runtime instance as the launcher. It must belong to its device's primary context and remain valid for the
+    /// borrow and through completion of all submitted work, including after a submission error. The caller owns
+    /// ordering and completion.
+    pub unsafe fn from_c_api(pointer: *mut c_void) -> Result<Self, Error> {
         if (pointer as usize) <= 2 {
             return Err(Error::invalid_argument("rocm stream must be an explicit non-default stream"));
         }
         Ok(Self { pointer: NonNull::new(pointer).unwrap(), owner: PhantomData })
     }
 
-    /// Returns the borrowed native stream handle.
-    pub(crate) fn as_raw(self) -> *mut c_void {
+    /// Returns the borrowed stream handle for use with HIP.
+    ///
+    /// # Safety
+    ///
+    /// Use the handle only with the HIP runtime that owns it and keep the stream live until its work completes.
+    /// The returned pointer carries no lifetime.
+    pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.pointer.as_ptr()
     }
 }
@@ -113,6 +124,8 @@ impl<'o> RocmKernelLaunch<'o> {
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -120,32 +133,59 @@ mod tests {
     // All addresses in these tests are opaque stand-ins. They never reach HIP or get dereferenced.
 
     #[test]
-    fn test_rocm_device_pointer_from_raw() {
-        let pointer = std::ptr::without_provenance_mut(16);
-        assert_eq!(unsafe { RocmDevicePointer::from_raw(pointer) }.unwrap().as_raw(), pointer);
+    fn test_rocm_device_pointer_from_c_api() {
+        let pointer = ptr::without_provenance_mut(16);
+        let argument = unsafe { RocmDevicePointer::from_c_api(pointer) }.unwrap();
+        assert_eq!(unsafe { RocmDevicePointer::from_c_api(pointer) }, Ok(argument));
+        assert_ne!(unsafe { RocmDevicePointer::from_c_api(ptr::without_provenance_mut(32)) }.unwrap(), argument);
         assert_eq!(
-            unsafe { RocmDevicePointer::from_raw(std::ptr::null_mut()) },
+            format!("{argument:?}"),
+            format!("RocmDevicePointer {{ pointer: {pointer:p}, owner: {:?} }}", PhantomData::<&c_void>),
+        );
+
+        assert_eq!(
+            unsafe { RocmDevicePointer::from_c_api(ptr::null_mut()) },
             Err(Error::invalid_argument("rocm device pointer is null")),
         );
     }
 
     #[test]
-    fn test_rocm_stream_from_raw() {
+    fn test_rocm_device_pointer_to_c_api() {
+        let pointer = ptr::without_provenance_mut(16);
+        let argument = unsafe { RocmDevicePointer::from_c_api(pointer) }.unwrap();
+        assert_eq!(unsafe { argument.to_c_api() }, pointer);
+    }
+
+    #[test]
+    fn test_rocm_stream_from_c_api() {
         for address in 0..=2 {
             assert_eq!(
-                unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(address)) },
+                unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(address)) },
                 Err(Error::invalid_argument("rocm stream must be an explicit non-default stream")),
             );
         }
 
-        let pointer = std::ptr::without_provenance_mut(16);
-        assert_eq!(unsafe { RocmStream::from_raw(pointer) }.unwrap().as_raw(), pointer);
+        let pointer = ptr::without_provenance_mut(16);
+        let stream = unsafe { RocmStream::from_c_api(pointer) }.unwrap();
+        assert_eq!(unsafe { RocmStream::from_c_api(pointer) }, Ok(stream));
+        assert_ne!(unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(32)) }.unwrap(), stream);
+        assert_eq!(
+            format!("{stream:?}"),
+            format!("RocmStream {{ pointer: {pointer:p}, owner: {:?} }}", PhantomData::<&c_void>),
+        );
+    }
+
+    #[test]
+    fn test_rocm_stream_to_c_api() {
+        let pointer = ptr::without_provenance_mut(16);
+        let stream = unsafe { RocmStream::from_c_api(pointer) }.unwrap();
+        assert_eq!(unsafe { stream.to_c_api() }, pointer);
     }
 
     #[test]
     fn test_rocm_kernel_launch_new() {
-        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
-        let argument = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(32)) }.unwrap();
+        let stream = unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(16)) }.unwrap();
+        let argument = unsafe { RocmDevicePointer::from_c_api(ptr::without_provenance_mut(32)) }.unwrap();
         let mut arguments = std::iter::once(argument);
         let launch = RocmKernelLaunch::new(stream, &mut arguments);
 
@@ -155,15 +195,15 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_launch_stream() {
-        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
+        let stream = unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(16)) }.unwrap();
         assert_eq!(RocmKernelLaunch::new(stream, []).stream(), stream);
     }
 
     #[test]
     fn test_rocm_kernel_launch_arguments() {
-        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
-        let first = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(32)) }.unwrap();
-        let second = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(64)) }.unwrap();
+        let stream = unsafe { RocmStream::from_c_api(ptr::without_provenance_mut(16)) }.unwrap();
+        let first = unsafe { RocmDevicePointer::from_c_api(ptr::without_provenance_mut(32)) }.unwrap();
+        let second = unsafe { RocmDevicePointer::from_c_api(ptr::without_provenance_mut(64)) }.unwrap();
         assert_eq!(RocmKernelLaunch::new(stream, [first, second]).arguments(), &[first, second]);
     }
 }

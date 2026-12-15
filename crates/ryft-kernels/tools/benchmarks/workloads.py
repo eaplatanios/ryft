@@ -23,6 +23,14 @@ PAIRS = [("AB", "forward"), ("BA", "reverse"), ("AA", "forward"),
          ("BA", "forward"), ("AB", "reverse"), ("AA", "reverse")]
 
 
+def features(names, *, check=False):
+    """Enable tensor memory on request and omit the platform plugin for portable checks."""
+    enabled = [] if check else ["benchmark-cuda"]
+    if "tensor_memory" in names:
+        enabled.append("benchmark-tensor-memory")
+    return ",".join(enabled)
+
+
 def protocol(workloads, adapters, profile):
     """Describe every requested test, policy, shape and process before starting the first trial."""
     for names, choices in ((workloads, TESTS), (adapters, SWITCHES)):

@@ -427,11 +427,10 @@ impl<'c, 't> Lowering<'c, 't> {
         destination: &Reference<'c, 't>,
         token: ValueId,
     ) -> Result<CopyToken<'c, 't>, Error> {
-        let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
-        self.issue_copy(block, source, destination, token, participants)
+        self.issue_copy(block, source, destination, token, None)
     }
 
-    /// Distributes copies over the last `producers` threads of the CTA. Every thread commits and waits for the same
+    /// Distributes copies over the selected trailing threads of the CTA. Every thread commits and waits for the same
     /// groups, including threads that issue matrix instructions instead of copying.
     pub(super) fn issue_copy(
         &mut self,
@@ -439,7 +438,7 @@ impl<'c, 't> Lowering<'c, 't> {
         source: &Reference<'c, 't>,
         destination: &Reference<'c, 't>,
         token: ValueId,
-        producers: u32,
+        matrix_producers: Option<u32>,
     ) -> Result<CopyToken<'c, 't>, Error> {
         if !matches!(source.buffer.storage, Storage::Global(_))
             || !matches!(destination.buffer.storage, Storage::Shared(_))
@@ -461,12 +460,21 @@ impl<'c, 't> Lowering<'c, 't> {
         let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a static scratch destination"));
         };
-        let width = if data_type == DataType::BF16 { 2 } else { 1 };
+        // Complete BF16 matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
+        // so a physical row stride divisible by eight also aligns every program's origin to a 16-byte sector.
+        let width = if data_type != DataType::BF16 {
+            1
+        } else if matrix_producers.is_some() && super::shape(&source.buffer.r#type)?[1].is_multiple_of(8) {
+            8
+        } else {
+            2
+        };
         let transfers = count / width;
         if transfers != 0 && self.copy_groups.len() == self.copy_depth {
             self.wait_groups(block, self.copy_depth - 1)?;
         }
         let participants = self.synchronization.as_ref().unwrap()[0].participants().get();
+        let producers = matrix_producers.unwrap_or(participants);
         let start = participants - producers;
         for thread in start..participants {
             for index in ((thread - start) as usize..transfers).step_by(producers as usize) {
@@ -487,7 +495,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 let start = self.index(block, start as usize)?;
                 let active = append(
                     block,
-                    arith::cmpi(self.thread, start, arith::IntegerComparisonPredicate::UnsignedGreaterThanOrEqual, self.location)?,
+                    arith::cmpi(
+                        self.thread,
+                        start,
+                        arith::IntegerComparisonPredicate::UnsignedGreaterThanOrEqual,
+                        self.location,
+                    )?,
                 )?;
                 let local = append(block, arith::subi(self.thread, start, self.location)?)?;
                 let upper = self.index(block, transfers)?;

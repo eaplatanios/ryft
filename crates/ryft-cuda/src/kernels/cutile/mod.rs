@@ -26,10 +26,8 @@
 //! digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code generation options. It
 //! excludes host paths.
 //!
-//! A reviewed change that preserves compiler behavior can retain the previous lowering digest for that exact revision
-//! of the sources. Restoring a compatible configuration with [`Compiler::from_configuration`] preserves its recorded
-//! digest so the original binding and tuning request can reproduce their keys. Every unreviewed revision uses its own
-//! [`lowering_sha256`].
+//! [Restoring a configuration](Compiler::from_configuration) requires an exact match with [`lowering_sha256`]. A change
+//! to any hashed input invalidates earlier configurations, manifests, and tuning records.
 //!
 //! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma). This
@@ -54,7 +52,7 @@ use ryft_kernels::{
 };
 use ryft_macros::sources_sha256;
 
-use crate::kernels::{CUTILE_BLOCK_ELEMENTS, REVIEWED_CUTILE_LOWERING_SHA256};
+use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelParameterBinding,
@@ -141,12 +139,26 @@ pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
 /// Version of the lowering, manifest, and validated output contract.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
-/// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract and the
-/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). This always identifies the current sources, even when the compiler
-/// configuration retains an earlier digest for compatibility.
+/// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract, the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256), and the number of elements per block of a subdivided map.
 #[inline]
 pub fn lowering_sha256() -> String {
-    lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
+    let local = sources_sha256!(
+        include_str!("mod.rs"),
+        include_str!("lowering/mod.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("lowering/reductions.rs"),
+        include_str!("tiles.rs"),
+        include_str!("compiler.rs"),
+        "cutile-ir=0.5.1;schema=1",
+    );
+    hex::encode(
+        Sha256::new()
+            .chain_update(local)
+            .chain_update(KERNEL_ANALYSIS_SHA256)
+            .chain_update((CUTILE_BLOCK_ELEMENTS as u64).to_le_bytes())
+            .finalize(),
+    )
 }
 
 /// Exact CUDA target architecture, independent of any runtime device or CUDA context.
@@ -625,12 +637,6 @@ const MAXIMUM_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 /// Absolute ceiling on a produced or restored cubin.
 const MAXIMUM_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Configuration digest from before the feature merge (`58b1b8668`), retained for new compilations.
-const PRE_MERGE_LOWERING_SHA256: &str = "231aa1243c34a2bb9b4800a564436f269912a82c454c0c2d08b971d2ed6ed9fa";
-
-/// Digest written between the feature merge and restoration of the pre-merge key. Only existing records use it.
-const INTERMEDIATE_LOWERING_SHA256: &str = "7eefed274001513895f9cbb5d1ffa953a405bce1207f1ae7b387ce9cdec34318";
-
 /// Serialized architecture record shared across compiler configuration keys.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -684,7 +690,7 @@ struct Configuration {
     /// Lowering and contract schema.
     schema: u32,
 
-    /// Lowering digest selected by the producer and preserved on restoration.
+    /// Digest of the producer's lowering, computed by [`lowering_sha256`].
     lowering_sha256: String,
 
     /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
@@ -715,7 +721,7 @@ impl Configuration {
     fn new(toolchain: Toolchain, target: Target, options: &Options, schedule: &KernelSchedule) -> Self {
         Self {
             schema: COMPILER_SCHEMA_VERSION,
-            lowering_sha256: compatible_lowering_sha256(&lowering_sha256()).to_owned(),
+            lowering_sha256: lowering_sha256(),
             toolchain,
             target,
             optimization_level: options.optimization_level(),
@@ -748,7 +754,7 @@ impl Configuration {
                 ),
             });
         }
-        if !matches_lowering_sha256(&lowering_sha256(), &self.lowering_sha256) {
+        if self.lowering_sha256 != lowering_sha256() {
             return Err(Error::Invalid {
                 message: "recorded compiler configuration belongs to a different cuTile lowering".into(),
             });
@@ -949,53 +955,6 @@ struct Manifest {
 
     /// Digest of the Tile IR bytecode from which the cubin was compiled.
     source_sha256: String,
-}
-
-/// Hashes the compiler and analysis digests and the block geometry shared with the runtime.
-fn lowering_sha256_with_analysis(analysis: &str) -> String {
-    let local = sources_sha256!(
-        include_str!("mod.rs"),
-        include_str!("lowering/mod.rs"),
-        include_str!("lowering/memory.rs"),
-        include_str!("lowering/reductions.rs"),
-        include_str!("tiles.rs"),
-        include_str!("compiler.rs"),
-        "cutile-ir=0.5.1;schema=1",
-    );
-    hex::encode(
-        Sha256::new()
-            .chain_update(local)
-            .chain_update(analysis)
-            .chain_update((CUTILE_BLOCK_ELEMENTS as u64).to_le_bytes())
-            .finalize(),
-    )
-}
-
-/// Selects the configuration digest for new compilations and cache lookups.
-fn compatible_lowering_sha256(source: &str) -> &str {
-    if source == REVIEWED_CUTILE_LOWERING_SHA256 { PRE_MERGE_LOWERING_SHA256 } else { source }
-}
-
-/// Checks the producer's digest without rewriting the key used for ahead-of-time loading and tuning lookup.
-fn matches_lowering_sha256(source: &str, recorded: &str) -> bool {
-    recorded == compatible_lowering_sha256(source)
-        || (source == REVIEWED_CUTILE_LOWERING_SHA256 && recorded == INTERMEDIATE_LOWERING_SHA256)
-}
-
-/// Reconstructs the intermediate build's tuning key only for a canonical pre-merge configuration of the reviewed
-/// compiler. All other fields, including the toolchain and schedule bounds, must survive the round trip exactly.
-#[cfg(feature = "xla")]
-pub(crate) fn intermediate_tuning_key(key: &[u8]) -> Option<Vec<u8>> {
-    let mut configuration: Configuration = serde_json::from_slice(key).ok()?;
-    if configuration.lowering_sha256 != PRE_MERGE_LOWERING_SHA256
-        || lowering_sha256() != REVIEWED_CUTILE_LOWERING_SHA256
-        || serde_json::to_vec(&configuration).ok()? != key
-    {
-        return None;
-    }
-
-    configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
-    serde_json::to_vec(&configuration).ok()
 }
 
 /// Checks whether all sharding placement is local to the manually partitioned program.
@@ -1369,7 +1328,6 @@ pub(crate) mod tests {
         let mut combined = [local.as_str(), KERNEL_ANALYSIS_SHA256].concat().into_bytes();
         combined.extend(1024u64.to_le_bytes());
         assert_eq!(lowering_sha256(), hex::encode(Sha256::digest(combined)));
-        assert_ne!(lowering_sha256(), lowering_sha256_with_analysis(&"0".repeat(64)));
     }
 
     #[test]
@@ -1963,9 +1921,7 @@ pub(crate) mod tests {
                 if message == "unsupported compiler configuration schema `99` (expected `1`)",
         ));
 
-        // The reviewed source digest itself was never a producer key.
-        let wrong_digest =
-            Configuration { lowering_sha256: REVIEWED_CUTILE_LOWERING_SHA256.to_owned(), ..valid.clone() };
+        let wrong_digest = Configuration { lowering_sha256: "0".repeat(64), ..valid.clone() };
         assert!(matches!(
             wrong_digest.validate(),
             Err(Error::Invalid { message })
@@ -2082,47 +2038,6 @@ pub(crate) mod tests {
             let versions = Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: digest.into() };
             assert!(!versions.is_compatible(), "{tileiras} / {ptxas} / {digest}");
         }
-    }
-
-    #[test]
-    fn test_compatible_lowering_sha256() {
-        assert_eq!(compatible_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256), PRE_MERGE_LOWERING_SHA256);
-
-        let changed = lowering_sha256_with_analysis(&"0".repeat(64));
-        assert_eq!(compatible_lowering_sha256(&changed), changed);
-    }
-
-    #[test]
-    fn test_matches_lowering_sha256() {
-        assert!(matches_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256, PRE_MERGE_LOWERING_SHA256));
-        assert!(matches_lowering_sha256(REVIEWED_CUTILE_LOWERING_SHA256, INTERMEDIATE_LOWERING_SHA256));
-
-        let changed = lowering_sha256_with_analysis(&"0".repeat(64));
-        assert!(matches_lowering_sha256(&changed, &changed));
-        assert!(!matches_lowering_sha256(&changed, PRE_MERGE_LOWERING_SHA256));
-        assert!(!matches_lowering_sha256(&changed, INTERMEDIATE_LOWERING_SHA256));
-    }
-
-    #[cfg(feature = "xla")]
-    #[test]
-    fn test_intermediate_tuning_key() {
-        let mut configuration = Configuration::new(
-            test_toolchain(),
-            Target::new(12, 1).unwrap(),
-            &Options::default().with_optimization_level(2).unwrap().with_line_info(true),
-            &KernelSchedule::default().with_maximum_scratch_bytes(4096),
-        );
-        let key = serde_json::to_vec(&configuration).unwrap();
-        configuration.lowering_sha256 = INTERMEDIATE_LOWERING_SHA256.to_owned();
-        let historical = serde_json::to_vec(&configuration).unwrap();
-
-        assert_eq!(
-            intermediate_tuning_key(&key),
-            (lowering_sha256() == REVIEWED_CUTILE_LOWERING_SHA256).then_some(historical.clone()),
-        );
-        assert_eq!(intermediate_tuning_key(&historical), None);
-        assert_eq!(intermediate_tuning_key(&[key.as_slice(), b" "].concat()), None);
-        assert_eq!(intermediate_tuning_key(b"invalid"), None);
     }
 
     #[test]

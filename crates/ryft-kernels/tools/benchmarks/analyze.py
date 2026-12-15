@@ -14,8 +14,6 @@ from statistics import median
 
 import workloads
 
-FEATURES = "benchmark-cuda"
-
 
 def digest(path):
     """Hash binaries and raw traces without loading them into memory."""
@@ -62,7 +60,9 @@ def read_trial(output, manifest, job):
 def provenance(manifest):
     """Check collection settings before deriving any filenames from the manifest."""
     info = manifest["device"]
-    if (manifest["schema"] != 2 or info["features"] != FEATURES or not re.fullmatch(r"\d+\.\d+", info["capability"])
+    if info["features"] != workloads.features(manifest["selection"]["workloads"]):
+        raise ValueError("unexpected Cargo features for selected workloads")
+    if (manifest["schema"] != 2 or not re.fullmatch(r"\d+\.\d+", info["capability"])
             or not all(info[k] for k in ("uuid", "name", "driver", "compiler", "cargo"))):
         raise ValueError("unknown schema or incomplete machine details")
     inputs = manifest["inputs"]

@@ -1,8 +1,11 @@
 //! Asynchronous submission and bounded module retention across HIP devices.
 //!
-//! A [`RocmKernelLauncher`] serializes module lookup, submission and eviction. A cache hit reuses the loaded function
-//! and device limits, but each invocation can supply different dimensions and pointers. Eviction and shutdown wait on
-//! the owning device before releasing modules that may still be in use.
+//! A [`RocmKernelLauncher`] serializes module lookup, submission and cleanup. A cache hit reuses the loaded function
+//! and device limits, but each invocation can supply different dimensions and pointers. A miss can fail at capacity
+//! so submission never has to wait for another device to finish before it can make progress.
+//!
+//! At a point where all queued work can complete, [clear the cache](RocmKernelLauncher::clear_cache) to admit new
+//! modules or [shut down](RocmKernelLauncher::shutdown) to release the launcher permanently.
 
 use std::sync::Mutex;
 
@@ -14,8 +17,9 @@ use crate::{Error, RocmKernelArtifact, RocmKernelLaunch};
 /// A HIP launcher with a shared budget for modules in the devices' primary contexts.
 ///
 /// The cache holds at most 128 modules and 256 MiB of source images by default. The latter bounds the sum of the image
-/// lengths and does not predict the native memory used by HIP. Only a miss that needs eviction or a
-/// [shutdown](Self::shutdown) waits for outstanding work. Both can wait for unrelated streams on the same device.
+/// lengths and does not predict the native memory used by HIP. Modules retain their original image allocations until
+/// unloaded. A full cache continues to serve hits. Call [`Self::clear_cache`] between workloads when no outstanding
+/// work depends on a future submission.
 ///
 /// Drop attempts shutdown and reports failures through [`Error::take_cleanup_errors`]. Call [`Self::shutdown`]
 /// explicitly before tearing down the embedding runtime to allow cleanup to be retried.
@@ -23,7 +27,7 @@ pub struct RocmKernelLauncher {
     /// Driver retained through the lifetime of all loaded modules.
     driver: HipDriver,
 
-    /// Module ownership and recency order, shared by all submitting threads.
+    /// Modules owned by the launcher, shared by all submitting threads.
     state: Mutex<RocmKernelLauncherState>,
 
     /// Maximum number of modules retained across all devices.
@@ -72,10 +76,13 @@ impl RocmKernelLauncher {
     ///
     /// # Errors
     ///
-    /// Validation, capture, cache, device selection and module errors can prevent submission. A failure during or after
-    /// the native launch returns [`Error::Submission`] with the original cause. Work may already be queued in that
-    /// case. Keep the stream and buffers alive until completion and avoid blind retries. If restoring the caller's
-    /// device fails, the launcher accepts only cleanup requests.
+    /// Returns [`Error::InvalidArgument`] for a wrong argument count or an image larger than the entire byte budget.
+    /// If a new module would exceed the remaining capacity, returns [`Error::Unavailable`] without waiting for
+    /// outstanding work or submitting the kernel. Validation, capture, device selection and module errors can also
+    /// prevent submission. A failed device restoration or an ambiguous module load closes the launcher.
+    ///
+    /// A failure during or after the native launch returns [`Error::Submission`] with the original cause. Work may
+    /// already be queued in that case. Keep the stream and buffers alive until completion and avoid blind retries.
     ///
     /// # Safety
     ///
@@ -85,13 +92,14 @@ impl RocmKernelLauncher {
     /// and allocations valid on the same primary context through asynchronous completion.
     ///
     /// Keep the HIP runtime and all devices used by this launcher valid without reset through shutdown or drop. Exclude
-    /// HIP graph capture throughout the process during this call and cleanup, including drop. Eviction can synchronize
-    /// a device and invalidate captures on other devices. No graph may reference the modules. Callbacks that can block
-    /// device completion must not reenter the launcher.
+    /// HIP graph capture throughout the process during this call and cleanup, including drop. No graph may reference
+    /// the modules. All device work must be able to complete independently of the launcher during cleanup. Use the
+    /// same HIP runtime instance for the launcher, streams and allocations.
     pub unsafe fn launch(&self, artifact: &RocmKernelArtifact, launch: &RocmKernelLaunch<'_>) -> Result<(), Error> {
         if launch.arguments().len() != artifact.parameter_count() {
             return Err(Error::invalid_argument("rocm launch argument count does not match the artifact"));
         }
+
         let bytes = artifact.image().len();
         if bytes > self.maximum_artifact_bytes {
             return Err(Error::invalid_argument("rocm artifact exceeds the launcher cache byte budget"));
@@ -109,24 +117,38 @@ impl RocmKernelLauncher {
             kernel.device == device && kernel.content_hash == content_hash && kernel.function.is_some()
         });
 
-        // Geometry is independent of the image digest. Reject incompatible launches before changing cache order.
+        // Keep the latest function last for repeated lookups. On a miss, loading appends it in the same position.
         let limits = if let Some(index) = index {
+            // Geometry is independent of the image digest. Check it before changing the cache.
             state.kernels[index].function.as_ref().unwrap().validate(dimensions)?;
-            state.kernels[index..].rotate_left(1);
+            let last = state.kernels.len() - 1;
+            if index != last {
+                state.kernels.swap(index, last);
+            }
             None
         } else {
-            // Finish any evictions on their owning devices before selecting the incoming device.
-            let limits = self.driver.device_limits(device, artifact)?;
-            state.make_room(&self.driver, self.maximum_entries, self.maximum_artifact_bytes - bytes)?;
-            Some(limits)
+            // A failed rollback owns a module that never submitted work. Only that module can be unloaded here.
+            if state.kernels.first().is_some_and(|kernel| kernel.function.is_none()) {
+                state.drain(&self.driver, 1)?;
+            }
+
+            // A device-wide wait here could depend on this very launch, for example through a collective.
+            if state.kernels.len() >= self.maximum_entries
+                || state.kernels.iter().map(|kernel| kernel.module.image_bytes()).sum::<usize>()
+                    > self.maximum_artifact_bytes - bytes
+            {
+                return Err(Error::unavailable("rocm launcher cache is full"));
+            }
+
+            Some(self.driver.device_limits(device, artifact)?)
         };
 
         let RocmKernelLauncherState { kernels, closed } = &mut *state;
         let mut submitted = false;
-        let result = self.driver.with_device(device, closed, || {
+        let result = self.driver.with_device(device, closed, |closed| {
             if let Some(limits) = limits {
                 // SAFETY: The caller supplies a complete, trusted image for the selected device.
-                unsafe { self.load(kernels, device, artifact, limits) }?;
+                unsafe { self.load(kernels, closed, device, artifact, limits) }?;
             }
 
             let function = kernels.last().unwrap().function.as_ref().unwrap();
@@ -141,6 +163,25 @@ impl RocmKernelLauncher {
         result.map_err(|error| if submitted { Error::Submission { source: Box::new(error) } } else { error })
     }
 
+    /// Waits for outstanding work and releases the cached modules. A successful clear allows an open launcher to
+    /// load a new set of kernels. It never reopens a launcher closed by a previous failure or [`Self::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// A device selection, synchronization, unload or restoration failure closes the launcher to new submissions.
+    /// Call [`Self::shutdown`] to retry incomplete cleanup.
+    ///
+    /// # Safety
+    ///
+    /// All streams on the affected devices must be able to finish without another submission or callback into the
+    /// launcher. Keep the runtime and primary contexts valid without reset. Exclude HIP graph capture throughout
+    /// the process and ensure no graph references a cached module.
+    pub unsafe fn clear_cache(&self) -> Result<(), Error> {
+        let mut state = self.state.lock().expect("rocm launcher mutex poisoned");
+        let count = state.kernels.len();
+        state.drain(&self.driver, count).inspect_err(|_| state.closed = true)
+    }
+
     /// Closes the launcher to new submissions, waits on affected devices and unloads their modules. Calling this again
     /// retries incomplete cleanup. A successful shutdown has no further work to do.
     ///
@@ -150,9 +191,7 @@ impl RocmKernelLauncher {
     ///
     /// # Safety
     ///
-    /// The runtime owns the primary contexts. They must remain valid without reset through cleanup. Exclude HIP graph
-    /// capture throughout the process and ensure no graph references a cached module. Callbacks that can block
-    /// synchronization must not reenter this launcher.
+    /// Follow the same device lifetime, progress and graph capture requirements as [`Self::clear_cache`].
     pub unsafe fn shutdown(&self) -> Result<(), Error> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.closed = true;
@@ -168,6 +207,7 @@ impl RocmKernelLauncher {
     unsafe fn load(
         &self,
         kernels: &mut Vec<RocmLoadedKernel>,
+        closed: &mut bool,
         device: i32,
         artifact: &RocmKernelArtifact,
         limits: HipDeviceLimits,
@@ -175,9 +215,8 @@ impl RocmKernelLauncher {
         let mut kernel = RocmLoadedKernel {
             device,
             content_hash: artifact.content_hash(),
-            bytes: artifact.image().len(),
             // SAFETY: The caller guarantees a trusted image for this device.
-            module: unsafe { self.driver.load(artifact) }?,
+            module: unsafe { self.driver.load(artifact, closed) }?,
             function: None,
         };
 
@@ -206,8 +245,12 @@ impl Drop for RocmKernelLauncher {
         if let Err(error) = unsafe { self.shutdown() } {
             error.record_cleanup();
 
-            // Keep the library alive if native work could still reference one of its modules.
-            if !self.state.get_mut().unwrap_or_else(|error| error.into_inner()).kernels.is_empty() {
+            // A live module may still reference its original image. Preserve both the images and HIP itself.
+            let state = self.state.get_mut().unwrap_or_else(|error| error.into_inner());
+            if !state.kernels.is_empty() {
+                for kernel in state.kernels.drain(..) {
+                    std::mem::forget(kernel.module);
+                }
                 self.driver.keep_library_loaded();
             }
         }
@@ -216,40 +259,20 @@ impl Drop for RocmKernelLauncher {
 
 /// Cache state protected by the launcher's submission lock.
 struct RocmKernelLauncherState {
-    /// Owned modules ordered from least to most recently used.
+    /// The last entry is the latest successful lookup. A failed rollback, if any, is always first.
     kernels: Vec<RocmLoadedKernel>,
 
-    /// Whether shutdown has begun or device restoration has failed.
+    /// Whether shutdown has begun or a failure prevents further submissions.
     closed: bool,
 }
 
 impl RocmKernelLauncherState {
-    /// Retains the most recent entries that fit alongside the incoming module. Failed rollbacks are always at the front
-    /// and get another cleanup attempt before the next load.
-    fn make_room(
-        &mut self,
-        driver: &HipDriver,
-        maximum_entries: usize,
-        mut remaining_bytes: usize,
-    ) -> Result<(), Error> {
-        let mut count = self.kernels.len();
-        for kernel in self.kernels.iter().rev().take(maximum_entries - 1) {
-            if kernel.function.is_none() || kernel.bytes > remaining_bytes {
-                break;
-            }
-            remaining_bytes -= kernel.bytes;
-            count -= 1;
-        }
-
-        self.drain(driver, count)
-    }
-
-    /// Unloads the oldest `count` modules with at most one wait per affected device. Remove each module as soon as
+    /// Unloads the first `count` modules with at most one wait per affected device. Remove each module as soon as
     /// unloading succeeds so that a later error cannot cause a second unload.
     fn drain(&mut self, driver: &HipDriver, mut count: usize) -> Result<(), Error> {
         while count > 0 {
             let device = self.kernels[0].device;
-            driver.with_device(device, &mut self.closed, || {
+            driver.with_device(device, &mut self.closed, |_| {
                 let mut synchronized = false;
                 let mut index = 0;
 
@@ -267,6 +290,8 @@ impl RocmKernelLauncherState {
 
                     // SAFETY: All prior work has completed or this module never launched. The lock excludes users.
                     unsafe { driver.unload(&kernel.module) }?;
+
+                    // The next entry shifts into this slot. Shrink the prefix without advancing the index.
                     self.kernels.remove(index);
                     count -= 1;
                 }
@@ -287,9 +312,6 @@ struct RocmLoadedKernel {
     /// Image and entry identity independent of launch dimensions.
     content_hash: [u8; 32],
 
-    /// Source image length charged against the byte limit.
-    bytes: usize,
-
     /// Native module owned by the launcher.
     module: HipModule,
 
@@ -300,7 +322,8 @@ struct RocmLoadedKernel {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::ptr;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
 
@@ -320,8 +343,14 @@ pub(crate) mod tests {
     /// Exercises a destructor failure under the shared driver test lock held by the cleanup queue test.
     pub(crate) fn drop_with_unload_failure(driver: HipDriver) {
         let launcher = RocmKernelLauncher::from_driver(driver, 1, 1024 * 1024).unwrap();
-        unsafe { launcher.launch(&vector_artifact(), &launch(0)) }.unwrap();
+        let artifact = vector_artifact();
+        let image = Arc::downgrade(&artifact.shared_image());
+        unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
+        drop(artifact);
+
         fail([Call::Unload(0, 16)]);
+        drop(launcher);
+        assert_eq!(image.strong_count(), 1);
     }
 
     /// Supplies opaque stream and allocation addresses that only the injected driver receives.
@@ -329,8 +358,9 @@ pub(crate) mod tests {
         // SAFETY: No address is passed to HIP or dereferenced by the injected driver.
         unsafe {
             RocmKernelLaunch::new(
-                RocmStream::from_raw(ptr::without_provenance_mut(8 + device)).unwrap(),
-                [16, 32, 48].map(|address| RocmDevicePointer::from_raw(ptr::without_provenance_mut(address)).unwrap()),
+                RocmStream::from_c_api(ptr::without_provenance_mut(8 + device)).unwrap(),
+                [16, 32, 48]
+                    .map(|address| RocmDevicePointer::from_c_api(ptr::without_provenance_mut(address)).unwrap()),
             )
         }
     }
@@ -359,8 +389,10 @@ pub(crate) mod tests {
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     #[test]
     fn test_rocm_kernel_launcher_new() {
-        assert!(matches!(RocmKernelLauncher::new(), Err(Error::Unavailable { message })
-            if message == "rocm kernel execution requires 64-bit Linux"));
+        assert!(matches!(
+            RocmKernelLauncher::new(),
+            Err(Error::Unavailable { message }) if message == "rocm kernel execution requires 64-bit Linux",
+        ));
     }
 
     #[test]
@@ -368,7 +400,7 @@ pub(crate) mod tests {
         for (entries, bytes) in [(0, 1), (1, 0)] {
             assert!(matches!(
                 RocmKernelLauncher::with_cache_limits(entries, bytes),
-                Err(Error::InvalidArgument { message }) if message == "rocm cache limits must be positive"
+                Err(Error::InvalidArgument { message }) if message == "rocm cache limits must be positive",
             ));
         }
     }
@@ -385,6 +417,7 @@ pub(crate) mod tests {
             [
                 Call::Version,
                 Call::Initialize,
+                Call::StreamDevice,
                 Call::Capture,
                 Call::Properties(0),
                 Call::GetDevice,
@@ -393,7 +426,7 @@ pub(crate) mod tests {
                 Call::Attribute(0),
                 Call::Attribute(1),
                 vector_launch(0),
-            ]
+            ],
         );
 
         // Changing dimensions reuses the same function and resource queries.
@@ -403,6 +436,7 @@ pub(crate) mod tests {
         assert_eq!(
             take_calls(),
             [
+                Call::StreamDevice,
                 Call::Capture,
                 Call::GetDevice,
                 Call::Launch {
@@ -414,7 +448,7 @@ pub(crate) mod tests {
                     stream: 8,
                     arguments: [16, 32, 48],
                 },
-            ]
+            ],
         );
     }
 
@@ -427,19 +461,27 @@ pub(crate) mod tests {
 
         assert_eq!(
             unsafe { launcher.launch(&artifact, &empty) },
-            Err(Error::invalid_argument("rocm launch argument count does not match the artifact"))
+            Err(Error::invalid_argument("rocm launch argument count does not match the artifact")),
         );
         assert_eq!(
             unsafe { launcher.launch(&dot_artifact(), &launch(0)) },
-            Err(Error::invalid_argument("rocm artifact exceeds the launcher cache byte budget"))
+            Err(Error::invalid_argument("rocm artifact exceeds the launcher cache byte budget")),
         );
+
+        // Membership must be checked before querying capture on a stream from another runtime.
+        fail([Call::StreamDevice]);
+        assert_eq!(
+            unsafe { launcher.launch(&artifact, &launch(0)) },
+            Err(Error::internal("hip returned an invalid stream device")),
+        );
+        assert_eq!(take_calls(), [Call::Version, Call::Initialize, Call::StreamDevice]);
 
         set_capture(1);
         assert_eq!(
             unsafe { launcher.launch(&artifact, &launch(0)) },
-            Err(Error::unavailable("rocm graph capture is unsupported"))
+            Err(Error::unavailable("rocm graph capture is unsupported")),
         );
-        assert_eq!(take_calls(), [Call::Version, Call::Initialize, Call::Capture]);
+        assert_eq!(take_calls(), [Call::StreamDevice, Call::Capture]);
     }
 
     #[test]
@@ -451,6 +493,8 @@ pub(crate) mod tests {
         unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
         unsafe { launcher.launch(&dot_artifact(), &launch(0)) }.unwrap();
 
+        take_calls();
+        DEVICE.set(1);
         for (grid, block, bytes, message) in [
             ([1, 65536, 1], [256, 1, 1], 0, "rocm launch dimensions exceed device limits"),
             ([1; 3], [1, 1, 128], 0, "rocm launch dimensions exceed device limits"),
@@ -460,11 +504,12 @@ pub(crate) mod tests {
             let dimensions = RocmKernelLaunchDimensions::new(grid, block, bytes).unwrap();
             let changed = artifact.with_launch_dimensions(dimensions).unwrap();
             assert_eq!(unsafe { launcher.launch(&changed, &launch(0)) }, Err(Error::invalid_argument(message)));
+            assert_eq!(take_calls(), [Call::StreamDevice, Call::Capture]);
+            assert_eq!(DEVICE.get(), 1);
         }
 
-        // Invalid attempts must not promote the entry or change the caller's device.
+        // The original entry remains usable at the exact combined shared memory limit.
         assert_eq!(launcher.state.lock().unwrap().kernels[0].content_hash, artifact.content_hash());
-        assert_eq!(take_calls().last(), Some(&Call::Capture));
 
         let dimensions = RocmKernelLaunchDimensions::new([1; 3], [256, 1, 1], 64512).unwrap();
         let changed = artifact.with_launch_dimensions(dimensions).unwrap();
@@ -480,54 +525,34 @@ pub(crate) mod tests {
 
         assert_eq!(
             unsafe { launcher.launch(&artifact, &launch(0)) },
-            Err(Error::invalid_argument("rocm static and dynamic shared memory exceed device limits"))
+            Err(Error::invalid_argument("rocm static and dynamic shared memory exceed device limits")),
         );
         assert!(launcher.state.lock().unwrap().kernels.is_empty());
         assert!(take_calls().ends_with(&[Call::Attribute(1), Call::Unload(0, 16)]));
     }
 
     #[test]
-    fn test_rocm_kernel_launcher_launch_eviction() {
-        let (_guard, driver) = driver();
-        let launcher = RocmKernelLauncher::from_driver(driver, 1, 1024 * 1024).unwrap();
+    fn test_rocm_kernel_launcher_launch_cache_limits() {
         let artifact = vector_artifact();
-        DEVICE.set(2);
+        let bytes = artifact.image().len();
 
-        unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
-        assert_eq!(DEVICE.get(), 2);
-        unsafe { launcher.launch(&artifact, &launch(1)) }.unwrap();
-        assert_eq!(DEVICE.get(), 2);
-        unsafe { launcher.shutdown() }.unwrap();
-        assert_eq!(DEVICE.get(), 2);
+        // Exhaust each budget independently. Device 0 could be waiting on work that needs device 1.
+        for (entries, budget) in [(1, 2 * bytes), (2, bytes)] {
+            let (_guard, driver) = driver();
+            let launcher = RocmKernelLauncher::from_driver(driver, entries, budget).unwrap();
+            unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
+            take_calls();
 
-        assert_eq!(
-            module_calls(),
-            [
-                Call::Load(0),
-                Call::Synchronize(0),
-                Call::Unload(0, 16),
-                Call::Load(1),
-                Call::Synchronize(1),
-                Call::Unload(1, 32),
-            ]
-        );
-    }
+            assert_eq!(
+                unsafe { launcher.launch(&artifact, &launch(1)) },
+                Err(Error::unavailable("rocm launcher cache is full")),
+            );
+            assert_eq!(take_calls(), [Call::StreamDevice, Call::Capture]);
 
-    #[test]
-    fn test_rocm_kernel_launcher_launch_byte_budget() {
-        let (_guard, driver) = driver();
-        let artifact = vector_artifact();
-        let launcher = RocmKernelLauncher::from_driver(driver, 3, 2 * artifact.image().len()).unwrap();
-
-        // The second use of device 0 promotes it ahead of device 1. Only the byte budget forces an eviction.
-        for device in [0, 1, 0, 2] {
-            assert_eq!(unsafe { launcher.launch(&artifact, &launch(device)) }, Ok(()));
+            // Capacity failures leave existing modules available.
+            assert_eq!(unsafe { launcher.launch(&artifact, &launch(0)) }, Ok(()));
+            assert!(module_calls().is_empty());
         }
-
-        assert_eq!(
-            module_calls(),
-            [Call::Load(0), Call::Load(1), Call::Synchronize(1), Call::Unload(1, 32), Call::Load(2)]
-        );
     }
 
     #[test]
@@ -536,17 +561,20 @@ pub(crate) mod tests {
         let launcher = RocmKernelLauncher::from_driver(driver, 2, 1024 * 1024).unwrap();
         let artifact = vector_artifact();
 
+        let image = Arc::downgrade(&artifact.shared_image());
+
         // A failed lookup needs no device wait. If its unload fails too, retain ownership until the next miss.
         fail([Call::Function, Call::Unload(0, 16)]);
         assert_eq!(
             unsafe { launcher.launch(&artifact, &launch(0)) },
-            Err(Error::Driver { operation: "hipModuleGetFunction", code: 700 })
+            Err(Error::Driver { operation: "hipModuleGetFunction", code: 700 }),
         );
         assert_eq!(Error::take_cleanup_errors(), [Error::Driver { operation: "hipModuleUnload", code: 700 }]);
-        assert_eq!(launcher.state.lock().unwrap().kernels.len(), 1);
+        drop(artifact);
+        assert_eq!(image.strong_count(), 1);
 
-        assert_eq!(unsafe { launcher.launch(&artifact, &launch(0)) }, Ok(()));
-        assert_eq!(launcher.state.lock().unwrap().kernels.len(), 1);
+        assert_eq!(unsafe { launcher.launch(&vector_artifact(), &launch(0)) }, Ok(()));
+        assert_eq!(image.strong_count(), 0);
         assert_eq!(module_calls(), [Call::Load(0), Call::Unload(0, 16), Call::Unload(0, 16), Call::Load(0)]);
     }
 
@@ -560,8 +588,8 @@ pub(crate) mod tests {
         assert_eq!(
             unsafe { launcher.launch(&vector_artifact(), &launch(1)) },
             Err(Error::Submission {
-                source: Box::new(Error::Driver { operation: "hipModuleLaunchKernel", code: 700 })
-            })
+                source: Box::new(Error::Driver { operation: "hipModuleLaunchKernel", code: 700 }),
+            }),
         );
         assert_eq!(Error::take_cleanup_errors(), [Error::Driver { operation: "hipSetDevice", code: 700 }]);
 
@@ -578,13 +606,13 @@ pub(crate) mod tests {
         fail([Call::SetDevice(0)]);
         assert_eq!(
             unsafe { launcher.launch(&artifact, &launch(1)) },
-            Err(Error::Submission { source: Box::new(Error::Driver { operation: "hipSetDevice", code: 700 }) })
+            Err(Error::Submission { source: Box::new(Error::Driver { operation: "hipSetDevice", code: 700 }) }),
         );
         assert!(take_calls().ends_with(&[vector_launch(1), Call::SetDevice(0)]));
 
         assert_eq!(
             unsafe { launcher.launch(&artifact, &launch(1)) },
-            Err(Error::unavailable("rocm launcher is shut down"))
+            Err(Error::unavailable("rocm launcher is shut down")),
         );
 
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
@@ -595,17 +623,55 @@ pub(crate) mod tests {
     fn test_rocm_kernel_launcher_launch_concurrent() {
         let (_guard, driver) = driver();
         let launcher = Arc::new(RocmKernelLauncher::from_driver(driver, 1, 1024 * 1024).unwrap());
-        let first = Arc::clone(&launcher);
-        let second = Arc::clone(&launcher);
 
-        let first = std::thread::spawn(move || unsafe { first.launch(&vector_artifact(), &launch(0)) });
-        let second = std::thread::spawn(move || unsafe { second.launch(&vector_artifact(), &launch(0)) });
-        assert_eq!(first.join().unwrap(), Ok(()));
-        assert_eq!(second.join().unwrap(), Ok(()));
+        // Both callers must be ready to submit before either can populate the cache.
+        let (ready, started) = mpsc::channel();
+        let state = launcher.state.lock().unwrap();
+        let threads = [0, 1].map(|_| {
+            let launcher = Arc::clone(&launcher);
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                let artifact = vector_artifact();
+                ready.send(()).unwrap();
+                unsafe { launcher.launch(&artifact, &launch(0)) }
+            })
+        });
+        for _ in &threads {
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        drop(state);
+
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), Ok(()));
+        }
 
         let calls = take_calls();
         assert_eq!(calls.iter().filter(|call| **call == Call::Load(0)).count(), 1);
         assert_eq!(calls.iter().filter(|call| **call == vector_launch(0)).count(), 2);
+    }
+
+    #[test]
+    fn test_rocm_kernel_launcher_clear_cache() {
+        let (_guard, driver) = driver();
+        let launcher = RocmKernelLauncher::from_driver(driver, 1, 1024 * 1024).unwrap();
+        let artifact = vector_artifact();
+        let image = Arc::downgrade(&artifact.shared_image());
+        DEVICE.set(2);
+
+        unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
+        drop(artifact);
+        assert_eq!(DEVICE.get(), 2);
+
+        // An equal image at another address must not replace the allocation borrowed by HIP.
+        unsafe { launcher.launch(&vector_artifact(), &launch(0)) }.unwrap();
+        assert_eq!(image.strong_count(), 1);
+        assert_eq!(unsafe { launcher.clear_cache() }, Ok(()));
+        assert_eq!(image.strong_count(), 0);
+        assert_eq!(DEVICE.get(), 2);
+
+        assert_eq!(unsafe { launcher.launch(&vector_artifact(), &launch(1)) }, Ok(()));
+        assert_eq!(DEVICE.get(), 2);
+        assert_eq!(module_calls(), [Call::Load(0), Call::Synchronize(0), Call::Unload(0, 16), Call::Load(1)]);
     }
 
     #[test]
@@ -619,31 +685,47 @@ pub(crate) mod tests {
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
         assert!(take_calls().ends_with(&[Call::Synchronize(0), Call::Unload(0, 16), Call::Unload(0, 32)]));
         assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+        assert_eq!(
+            unsafe { launcher.launch(&vector_artifact(), &launch(0)) },
+            Err(Error::unavailable("rocm launcher is shut down")),
+        );
         assert!(take_calls().is_empty());
     }
 
     #[test]
     fn test_rocm_kernel_launcher_shutdown_failure() {
-        for (failure, operation) in
-            [(Call::Synchronize(0), "hipDeviceSynchronize"), (Call::Unload(0, 16), "hipModuleUnload")]
-        {
-            let (_guard, driver) = driver();
-            let launcher = RocmKernelLauncher::from_driver(driver, 1, 1024 * 1024).unwrap();
-            let artifact = vector_artifact();
-            unsafe { launcher.launch(&artifact, &launch(0)) }.unwrap();
+        let (_guard, driver) = driver();
+        let launcher = RocmKernelLauncher::from_driver(driver, 2, 1024 * 1024).unwrap();
+        let first = vector_artifact();
+        let second = dot_artifact();
+        let images = [&first, &second].map(|artifact| Arc::downgrade(&artifact.shared_image()));
+        unsafe { launcher.launch(&first, &launch(0)) }.unwrap();
+        unsafe { launcher.launch(&second, &launch(0)) }.unwrap();
+        drop((first, second));
+        take_calls();
 
-            fail([failure]);
-            assert_eq!(unsafe { launcher.shutdown() }, Err(Error::Driver { operation, code: 700 }));
-            assert_eq!(launcher.state.lock().unwrap().kernels.len(), 1);
+        // A failed wait preserves both entries. A later failure releases only the successfully unloaded image.
+        fail([Call::Synchronize(0), Call::Unload(0, 32)]);
+        assert_eq!(
+            unsafe { launcher.clear_cache() },
+            Err(Error::Driver { operation: "hipDeviceSynchronize", code: 700 }),
+        );
+        assert_eq!(images.each_ref().map(|image| image.strong_count()), [1, 1]);
+        assert_eq!(
+            unsafe { launcher.launch(&vector_artifact(), &launch(0)) },
+            Err(Error::unavailable("rocm launcher is shut down")),
+        );
 
-            assert_eq!(
-                unsafe { launcher.launch(&artifact, &launch(0)) },
-                Err(Error::unavailable("rocm launcher is shut down"))
-            );
+        assert_eq!(unsafe { launcher.shutdown() }, Err(Error::Driver { operation: "hipModuleUnload", code: 700 }));
+        assert_eq!(images.each_ref().map(|image| image.strong_count()), [0, 1]);
+        assert_eq!(
+            module_calls(),
+            [Call::Synchronize(0), Call::Synchronize(0), Call::Unload(0, 16), Call::Unload(0, 32)],
+        );
 
-            assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
-            assert!(launcher.state.lock().unwrap().kernels.is_empty());
-        }
+        assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
+        assert_eq!(images[1].strong_count(), 0);
+        assert_eq!(module_calls(), [Call::Synchronize(0), Call::Unload(0, 32)]);
     }
 
     #[test]

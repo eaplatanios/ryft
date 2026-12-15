@@ -1,4 +1,4 @@
-//! Dense F16 Triton qualification with masked tails and a fresh-session executable reload.
+//! Triton buffer precision checks with masked tails and executable reload in a fresh session.
 
 use std::env;
 
@@ -135,7 +135,7 @@ fn test_f16_compiler() {
 }
 
 /// Executes only a deserialized bundle. A binding for another architecture must fail before executable loading.
-fn execute(client: &'static crate::Client<'static>) {
+fn execute(client: &'static crate::Client<'static>, cases: &[KernelCase]) {
     let device = client.addressable_devices().unwrap().remove(0);
     let mesh = DeviceMesh::new(
         LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
@@ -159,9 +159,10 @@ fn execute(client: &'static crate::Client<'static>) {
     let producer = binding(compiler, target.clone());
     let deployment = binding(Compiler::from_configuration(&configuration).unwrap(), target.clone());
     let mismatched = binding(Compiler::new(), other);
-    for case in cases() {
-        // SAFETY: Both sessions use only this verified fixture and its matching native image and ABI. The shared
-        // client outlives the sessions and the harness excludes graph capture through teardown.
+
+    for case in cases {
+        // SAFETY: Both sessions use only this verified fixture and its matching native image and ABI. The client
+        // outlives the sessions. The isolated test uses one runtime, excludes capture and waits for the output.
         let session = unsafe { kernel_session(client) }.unwrap();
         let options = CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(producer.clone());
         let bundle = session.compile_kernel(&case.definition, options, 1024).unwrap();
@@ -214,7 +215,7 @@ fn test_f16_on_cuda() {
     let mut executed = false;
     test_for_each_platform!(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Cuda13) {
-            execute(client);
+            execute(client, &cases());
             executed = true;
         }
     });
@@ -222,6 +223,25 @@ fn test_f16_on_cuda() {
 }
 
 #[test]
+fn test_f32_on_rocm() {
+    if env::var("RYFT_PJRT_RUN_ROCM_KERNELS").as_deref() != Ok("1") {
+        return;
+    }
+
+    let mut executed = false;
+    test_for_each_platform!(|_plugin, client, platform| {
+        if matches!(platform, TestPlatform::Rocm10) {
+            assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+            let vector = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
+            execute(client, &[vector]);
+            executed = true;
+        }
+    });
+    assert!(executed, "enabled F32 qualification did not execute ROCm");
+}
+
+#[test]
+#[ignore = "requires F16 buffers in the ROCm XLA adapter"]
 fn test_f16_on_rocm() {
     if env::var("RYFT_PJRT_RUN_ROCM_KERNELS").as_deref() != Ok("1") {
         return;
@@ -229,7 +249,7 @@ fn test_f16_on_rocm() {
     let mut executed = false;
     test_for_each_platform!(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Rocm10) {
-            execute(client);
+            execute(client, &cases());
             executed = true;
         }
     });

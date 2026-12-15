@@ -293,7 +293,7 @@ impl KernelTuningBudget {
 }
 
 /// Immutable, fingerprinted search request with exact semantic, compiler, adapter, device, and workload identity.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelTuningRequest {
     /// First representative of each effective schedule in caller order.
     candidates: Vec<KernelSchedule>,
@@ -311,19 +311,7 @@ pub struct KernelTuningRequest {
 
     /// Canonical versioned request encoding, including every candidate's compiler key.
     identity: Vec<u8>,
-
-    /// Optional translation for a single read-only lookup after a miss. It is independent of measurement identity.
-    tuning_key_fallback: Option<fn(&[u8]) -> Option<Vec<u8>>>,
 }
-
-impl PartialEq for KernelTuningRequest {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.identity == other.identity
-    }
-}
-
-impl Eq for KernelTuningRequest {}
 
 impl KernelTuningRequest {
     /// Fingerprints a verified definition and finite schedules using pure configuration queries. Compiler admission
@@ -375,6 +363,16 @@ impl KernelTuningRequest {
         Compiler::Target: KernelTarget,
         Adapter: KernelCustomCallAdapter<Compiler::Output, Extension>,
     {
+        /// Preserve the original four-element tuple for searches without an explicit producer warp count.
+        #[derive(Serialize)]
+        struct CandidateKey<'o>(
+            Option<NonZeroUsize>,
+            Option<NonZeroUsize>,
+            Option<usize>,
+            &'o [u8],
+            #[serde(skip_serializing_if = "Option::is_none")] Option<NonZeroUsize>,
+        );
+
         if candidates.is_empty() || candidates.len() > budget.maximum_candidates || environment.is_empty() {
             return Err(KernelTuningError::Invalid {
                 message: "empty search, excessive candidates, or empty environment".into(),
@@ -424,6 +422,20 @@ impl KernelTuningRequest {
             .semantic_key()
             .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
 
+        let keys = candidates
+            .iter()
+            .zip(&compiler_configurations)
+            .map(|(schedule, key)| {
+                CandidateKey(
+                    schedule.pipeline_stages(),
+                    schedule.buffering_depth(),
+                    schedule.maximum_scratch_bytes(),
+                    key,
+                    schedule.producer_warps(),
+                )
+            })
+            .collect::<Vec<_>>();
+
         let identity = serde_json::to_vec(&(
             1,
             "host-submit-completion-upper-median-v1",
@@ -432,17 +444,10 @@ impl KernelTuningRequest {
             facts.execution_key()?,
             environment,
             &budget,
-            Self::candidate_keys(&candidates, &compiler_configurations),
+            keys,
         ))?;
 
-        let request = Self {
-            candidates,
-            compiler_configurations,
-            adapter_configuration,
-            budget,
-            identity,
-            tuning_key_fallback: adapter.tuning_key_fallback(),
-        };
+        let request = Self { candidates, compiler_configurations, adapter_configuration, budget, identity };
         request.validate_identity_size()?;
         Ok(request)
     }
@@ -457,63 +462,6 @@ impl KernelTuningRequest {
     #[inline]
     pub fn budget(&self) -> KernelTuningBudget {
         self.budget
-    }
-
-    /// Encodes the requested schedule hints and compiler key for each retained candidate in order.
-    fn candidate_keys(candidates: &[KernelSchedule], configurations: &[Vec<u8>]) -> impl Serialize {
-        candidates
-            .iter()
-            .zip(configurations)
-            .map(|(schedule, key)| {
-                (
-                    schedule.pipeline_stages().map(NonZeroUsize::get),
-                    schedule.buffering_depth().map(NonZeroUsize::get),
-                    schedule.maximum_scratch_bytes(),
-                    key,
-                )
-            })
-            .collect::<Vec<_>>()
-    }
-
-    /// Rebuilds only the final field of the versioned JSON tuple. The first NUL, if present, begins the binary
-    /// seed identity appended by [`SessionKernelTuningRunner::with_seed_inputs`]. Preserve that suffix verbatim.
-    fn fallback(&self) -> Result<Option<Self>, KernelTuningError> {
-        let Some(translate) = self.tuning_key_fallback else {
-            return Ok(None);
-        };
-
-        let Some(configurations) =
-            self.compiler_configurations.iter().map(|key| translate(key)).collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-
-        if configurations == self.compiler_configurations {
-            return Ok(None);
-        }
-
-        let end = memchr::memchr(0, &self.identity).unwrap_or(self.identity.len());
-        let (base, seeds) = self.identity.split_at(end);
-        let keys = serde_json::to_vec(&Self::candidate_keys(&self.candidates, &self.compiler_configurations))?;
-        let Some(prefix) = base.strip_suffix(b"]").and_then(|bytes| bytes.strip_suffix(keys.as_slice())) else {
-            return Ok(None);
-        };
-
-        let translated = serde_json::to_vec(&Self::candidate_keys(&self.candidates, &configurations))?;
-        if prefix.len() + translated.len() + 1 + seeds.len() > MAXIMUM_IDENTITY_BYTES {
-            return Ok(None);
-        }
-
-        let identity = [prefix, &translated, b"]", seeds].concat();
-
-        Ok(Some(Self {
-            candidates: self.candidates.clone(),
-            compiler_configurations: configurations,
-            adapter_configuration: self.adapter_configuration.clone(),
-            budget: self.budget,
-            identity,
-            tuning_key_fallback: None,
-        }))
     }
 
     /// Returns the lowercase SHA-256 hexadecimal digest of this request's canonical identity.
@@ -679,10 +627,8 @@ impl KernelTuner {
         self.cache.as_deref()
     }
 
-    /// Loads only a complete compatible measurement record. On a miss, an adapter may supply one
-    /// [earlier compiler key](KernelCustomCallAdapter::tuning_key_fallback) per candidate. Measurements validated
-    /// under that identity are returned for `request` without rewriting the cache. Corruption remains an explicit
-    /// error for either lookup.
+    /// Loads the measurements for this exact request. Returns [`None`] when persistence is disabled or the cache has
+    /// no matching record.
     ///
     /// # Errors
     ///
@@ -694,20 +640,16 @@ impl KernelTuner {
             return Ok(None);
         };
 
-        if let Some(result) = Self::load_exact(cache, request)? {
-            return Ok(Some(result));
+        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
+            return Ok(None);
+        };
+
+        if bytes.len() > MAXIMUM_RECORD_BYTES {
+            return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
         }
 
-        let Some(fallback) = request.fallback()? else {
-            return Ok(None);
-        };
-
-        let Some(mut result) = Self::load_exact(cache, &fallback)? else {
-            return Ok(None);
-        };
-
-        // Only a fully validated record may be associated with the caller's request for `best_schedule`.
-        result.record.identity_digest = request.identity_digest();
+        let result = KernelTuningResult { record: serde_json::from_slice(&bytes)? };
+        result.validate(request)?;
         Ok(Some(result))
     }
 
@@ -733,24 +675,6 @@ impl KernelTuner {
         cancelled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
         self.run_from(Instant::now(), request, runner, cancelled)
-    }
-
-    /// Reads and validates one record against the same request used to address it.
-    fn load_exact(
-        cache: &DiskCache,
-        request: &KernelTuningRequest,
-    ) -> Result<Option<KernelTuningResult>, KernelTuningError> {
-        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
-            return Ok(None);
-        };
-
-        if bytes.len() > MAXIMUM_RECORD_BYTES {
-            return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
-        }
-
-        let result = KernelTuningResult { record: serde_json::from_slice(&bytes)? };
-        result.validate(request)?;
-        Ok(Some(result))
     }
 
     /// Shares a single non-blocking device gate between schedule tuning and whole-family selection.
@@ -1842,7 +1766,7 @@ pub(super) mod tests {
             self.reports.fetch_add(1, Ordering::Relaxed);
             // The fixture needs no scratch. An explicit limit still constrains admission even when the compiler
             // omits it from both the effective schedule and its code generation key.
-            let effective = schedule.without_buffering_depth().without_maximum_scratch_bytes();
+            let effective = schedule.without_buffering_depth().without_producer_warps().without_maximum_scratch_bytes();
             let report = KernelCompilerReport::new(*schedule, effective);
             if let Some(depth) = schedule.buffering_depth()
                 && depth.get() > 8
@@ -2220,8 +2144,10 @@ pub(super) mod tests {
         );
         let [first, second]: [KernelSchedule; 2] = session_candidates().try_into().unwrap();
         let alias = first.with_buffering_depth(NonZeroUsize::MIN);
+        let producers = first.with_producer_warps(NonZeroUsize::MIN);
         let rejected = first.with_buffering_depth(NonZeroUsize::new(9).unwrap());
         let limited = first.with_maximum_scratch_bytes(0);
+
         let request = KernelTuningRequest::new(
             &definition.verify().unwrap(),
             &compiler,
@@ -2230,14 +2156,16 @@ pub(super) mod tests {
             &Adapter(2),
             &facts,
             b"workload",
-            vec![alias, first, rejected, second, limited],
-            KernelTuningBudget::new(5, 1, 2, Duration::from_secs(10)).unwrap(),
+            vec![alias, first, producers, rejected, second, limited],
+            KernelTuningBudget::new(6, 1, 2, Duration::from_secs(10)).unwrap(),
         )
         .unwrap();
-        assert_eq!(compiler.reports.load(Ordering::Relaxed), 5);
+
+        assert_eq!(compiler.reports.load(Ordering::Relaxed), 6);
         assert_eq!(request.candidates(), &[alias, rejected, second, limited]);
         assert_eq!(request.compiler_configurations.len(), 4);
         assert!(compiler.compiled_schedules.lock().unwrap().is_empty());
+
         // A compiler that does not report its treatment of this hint cannot authorize deduplication.
         let unknown = request_with(1, 2, "1", b"workload", vec![alias, first]).unwrap();
         assert_eq!(unknown.candidates(), &[alias, first]);
@@ -2249,6 +2177,14 @@ pub(super) mod tests {
         let identity: serde_json::Value = serde_json::from_slice(&baseline.identity).unwrap();
         let execution = br#"[1,"fixture","1",0,115,false,[],[]]"#;
         assert_eq!(identity[4], serde_json::json!(execution.as_slice()));
+        assert_eq!(identity[7], serde_json::json!([[null, null, null, [1]], [null, null, 0, [1]]]));
+
+        // The compiler key is constant even when the requested warp count differs.
+        let mut candidates = baseline.candidates.clone();
+        candidates[0] = candidates[0].with_producer_warps(NonZeroUsize::MIN);
+        let changed = request_with(1, 2, "1", b"empty-workload", candidates).unwrap();
+        assert_ne!(baseline.identity, changed.identity);
+        assert_eq!(measurements(&baseline).best_schedule(&changed), None);
 
         for (options, adapter, platform, environment) in [
             (3, 2, "1", b"empty-workload".as_slice()),
@@ -2371,27 +2307,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn test_kernel_tuning_request_fallback() {
-        let mut current = request();
-        assert_eq!(current.fallback().unwrap(), None);
-        current.tuning_key_fallback = Some(|key| Some(key.to_vec()));
-        assert_eq!(current.fallback().unwrap(), None);
-
-        // Both candidates must translate. The longer encoded keys must still fit the request size limit.
-        current.tuning_key_fallback = Some(|key| (key == [1]).then(|| vec![255]));
-        let mut historical = request_with(255, 2, "1", b"empty-workload", current.candidates.clone()).unwrap();
-        assert_eq!(current.fallback().unwrap(), Some(historical.clone()));
-
-        // A custom seed can contain both the JSON encoding of the old key and embedded NUL bytes.
-        let seeds = b"\0\x04\0\0\0\0\0\0\0[1]\0";
-        current.identity.extend_from_slice(seeds);
-        historical.identity.extend_from_slice(seeds);
-        assert_eq!(current.fallback().unwrap(), Some(historical));
-        current.identity.resize(MAXIMUM_IDENTITY_BYTES, 0);
-        assert_eq!(current.fallback().unwrap(), None);
-    }
-
-    #[test]
     fn test_kernel_tuning_result_samples() {
         assert_eq!(
             measurements(&request()).samples(),
@@ -2487,6 +2402,10 @@ pub(super) mod tests {
         let result = tuner.run(&request, &mut Runner::default(), &AtomicBool::new(false)).unwrap();
         assert_eq!(tuner.load(&request), Ok(Some(result)));
 
+        // Measurements for the same schedules under a different compiler key are a cache miss.
+        let changed = request_with(3, 2, "1", b"empty-workload", request.candidates.clone()).unwrap();
+        assert_eq!(tuner.load(&changed), Ok(None));
+
         // All of these payloads have a valid checksum. Loading still checks identity, sample counts, timing,
         // and the recorded winner before returning any measurements.
         let reject = |record: MeasurementRecord| {
@@ -2521,39 +2440,6 @@ pub(super) mod tests {
             tuner.load(&request),
             Err(KernelTuningError::Invalid { message }) if message == "measurement record exceeds size limit",
         ));
-    }
-
-    #[test]
-    fn test_kernel_tuner_load_fallback() {
-        let directory = tempfile::tempdir().unwrap();
-        let cache = Arc::new(DiskCache::open(directory.path()).unwrap());
-        let tuner = KernelTuner::new(Some(cache.clone()));
-        let mut current = request();
-        let historical = request_with(255, 2, "1", b"empty-workload", current.candidates.clone()).unwrap();
-        current.tuning_key_fallback = Some(|key| (key == [1]).then(|| vec![255]));
-
-        // Validate the original identity before associating the measurements with the current request.
-        let payload = serde_json::to_vec(&measurements(&current).record).unwrap();
-        cache.put_auxiliary("kernel-tuning-v1", &historical.identity, &payload).unwrap();
-        assert_eq!(
-            tuner.load(&current),
-            Err(KernelTuningError::Invalid { message: "stale or inconsistent measurement record".into() }),
-        );
-        let previous = serde_json::to_vec(&measurements(&historical).record).unwrap();
-        cache.put_auxiliary("kernel-tuning-v1", &historical.identity, &previous).unwrap();
-        let recovered = tuner.load(&current).unwrap().unwrap();
-        assert_eq!(recovered, measurements(&current));
-        assert_eq!(recovered.best_schedule(&current), Some(&current.candidates[1]));
-        assert_eq!(cache.get_auxiliary("kernel-tuning-v1", &current.identity).unwrap(), None);
-        assert_eq!(cache.get_auxiliary("kernel-tuning-v1", &historical.identity).unwrap(), Some(previous));
-
-        // Disabled persistence, a current hit and a corrupt current record must all bypass the translation.
-        current.tuning_key_fallback = Some(|_| panic!("unexpected fallback"));
-        assert_eq!(KernelTuner::new(None).load(&current).unwrap(), None);
-        cache.put_auxiliary("kernel-tuning-v1", &current.identity, &payload).unwrap();
-        assert_eq!(tuner.load(&current), Ok(Some(recovered)));
-        cache.put_auxiliary("kernel-tuning-v1", &current.identity, b"corrupt").unwrap();
-        assert!(matches!(tuner.load(&current), Err(KernelTuningError::Payload(error)) if error.is_syntax()));
     }
 
     #[test]

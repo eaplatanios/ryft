@@ -9,8 +9,8 @@
 //!
 //! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and
 //! compiler selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper
-//! calls. Use [`with_tmem_accumulator`] to accumulate several products in one private allocation. All three helpers
-//! can be traced in nested regions. Native tensor memory operations require the entry region.
+//! calls. Use [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom
+//! work between them. Native tensor memory operations require the entry region.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an F32 scalar to a
 //! naturally aligned global F32 scalar. Declare `total` as an in-bounds read-write parameter and access it only
@@ -61,7 +61,7 @@ use std::num::NonZeroUsize;
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, InstructionId, Operation as CoreOperation,
-    ProgramError, Provenance, TypeError, Typed,
+    ProgramError, Provenance, TypeError, Typed, ValueId,
 };
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelExtension,
@@ -77,7 +77,7 @@ mod lowering;
 mod operations;
 mod tmem;
 
-pub use authoring::{TmemAccumulator, nvfp4_matmul, tmem_matmul, with_tmem_accumulator};
+pub use authoring::{TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
 pub use operations::GpuOperation;
 pub use tmem::TmemOperation;
 
@@ -105,6 +105,10 @@ pub enum Error {
         /// Specific configuration failure.
         message: String,
     },
+
+    /// The hardware supports at most eight committed groups per thread.
+    #[error("copy buffering depth must be in [1, 8]")]
+    CopyDepth,
 
     /// The requested producer warps would leave no warp to issue the matrix instructions.
     #[error("tensor-memory prefetch requires one to three producer warps, got {requested}")]
@@ -439,7 +443,7 @@ impl KernelCompilerConfiguration for Compiler {
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
             schedule.pipeline_stages(),
-            if options.tma() { 1 } else { lowering::copy_depth(schedule) },
+            lowering::copy_depth(schedule),
             schedule.producer_warps(),
             schedule.maximum_scratch_bytes(),
         )
@@ -477,13 +481,14 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
     ) -> KernelCompilerReport {
         let body = kernel.definition().body();
         let plan = lowering::validate(kernel, target, options, schedule);
-        let prefetch = plan.as_ref().is_ok_and(|plan| !plan.prefetches.is_empty());
-        let failure = plan.err();
+        let prefetches = plan.as_ref().ok().map(|plan| &plan.matrix.prefetches);
+        let prefetch = prefetches.is_some_and(|reads| !reads.is_empty());
+        let failure = plan.as_ref().err();
         let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
         let mut wgmma = false;
         let mut dot = false;
         let mut copy = false;
-        let mut groups = prefetch;
+        let mut groups = false;
         // A lone BF16 value uses scalar cleanup only. Empty windows cannot produce any copy groups either.
         let issues_group = |id: InstructionId| {
             let destination = body.instruction(id).unwrap().inputs()[1];
@@ -516,7 +521,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::MIN);
         let depth = schedule.buffering_depth().unwrap_or(NonZeroUsize::MIN);
         let mma_requested = wgmma || options.mma().is_some();
-        let mma_failure = failure.as_ref().filter(|_| mma_requested && (!wgmma_target || stages.get() > 8));
+        let mma_failure = failure.filter(|_| mma_requested && (!wgmma_target || stages.get() > 8));
         let mut effective = schedule.without_pipeline_stages().without_buffering_depth();
         if !prefetch {
             effective = effective.without_producer_warps();
@@ -524,7 +529,9 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         if (wgmma || (dot && options.mma().is_some())) && wgmma_target && stages.get() <= 8 {
             effective = effective.with_pipeline_stages(stages);
         }
-        if groups && depth.get() <= 8 {
+        if (groups || prefetch) && depth.get() <= 8 {
+            // A matrix wait drains both reads. A deeper queue only matters for explicit copies.
+            let depth = if groups { depth } else { depth.min(NonZeroUsize::new(2).unwrap()) };
             effective = effective.with_buffering_depth(depth);
         }
         if matches!(failure, Some(Error::SharedMemory { .. })) {
@@ -550,6 +557,14 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 return Some(KernelSetting::Rejected { requested: "WGMMA".into(), reason: error.to_string() });
             }
             match operation {
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
+                    if prefetches.is_some_and(|reads| {
+                        let output = body.instruction(id).unwrap().outputs()[0];
+                        reads.contains(&ValueId::new(id.region(), output))
+                    }) =>
+                {
+                    Some(KernelSetting::Applied("cp.async".into()))
+                }
                 KernelOperation::AsyncCopy(_) if options.tma() => Some(KernelSetting::Applied("TMA".into())),
                 KernelOperation::AsyncCopy(_) if issues_group(id) => Some(KernelSetting::Applied("cp.async".into())),
                 KernelOperation::AsyncCopy(_) => Some(KernelSetting::Emulated {
@@ -593,7 +608,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             };
             report = report.with_setting("mma", choice);
         }
-        if !options.tma() && depth.get() > 8 {
+        if matches!(failure, Some(Error::CopyDepth)) {
             report = report.with_setting(
                 "buffering_depth",
                 KernelSetting::Rejected {

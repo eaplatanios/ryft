@@ -1030,13 +1030,15 @@ fn test_nonpositive_exp_sum() {
 /// # Safety
 ///
 /// Restrict all submissions through this session and its clones to fixture kernels with a trusted image and matching
-/// buffer ABI. Coordinate all users of its device contexts to exclude graph capture through teardown.
+/// buffer ABI. Coordinate all users of its device contexts to exclude graph capture through teardown. On ROCm, use
+/// one HIP runtime for PJRT and the launcher, exclude capture process-wide and allow all streams to finish during
+/// session teardown.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 unsafe fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
     let builder = ryft_xla::Session::builder().client(client);
     #[cfg(any(feature = "cutile", feature = "triton"))]
     let builder = {
-        // SAFETY: The caller vouches for all native code, its buffer ABI, and capture exclusion through teardown.
+        // SAFETY: The caller guarantees the buffer ABI, runtime and device lifetimes, and capture exclusion.
         let provider = unsafe {
             #[cfg(feature = "triton")]
             if client.platform_name()?.eq_ignore_ascii_case("rocm") {

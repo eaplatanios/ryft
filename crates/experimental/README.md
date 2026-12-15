@@ -94,11 +94,14 @@ RYFT_KERNEL_MATRIX=1 RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test --l
   kernels::precision::test_f16_compiler kernels::gpu::test_native_products_on_cuda
 ```
 
-The [precision fixtures](src/kernels/precision.rs) compile masked F16 products and reductions for CUDA and
-gfx942. Only a real launch counts as device qualification. On an AMD host, enable `RYFT_PJRT_RUN_ROCM_KERNELS=1`
-and run `kernels::precision::test_f16_on_rocm` with features `triton,rocm-10`. The Mosaic native product test
-uses the live device capability. It requires WGMMA on Hopper and tensor memory on a supported datacenter
-target. On GB10 it checks both rejections before submitting either operation.
+The [precision fixtures](src/kernels/precision.rs) compile masked F16 products and reductions for CUDA and `gfx942`.
+The ROCm XLA adapter currently accepts F32 buffers. On an AMD host, set `XLA_FLAGS=--xla_gpu_enable_command_buffer=`
+and `RYFT_PJRT_RUN_ROCM_KERNELS=1` before running `kernels::precision::test_f32_on_rocm` with features `triton,rocm-10`
+to execute a masked vector addition after reloading the executable in a fresh session. Only a real launch counts
+as device qualification.
+
+The Mosaic native product test uses the live device capability. It requires WGMMA on Hopper and tensor memory on a
+supported datacenter target. On GB10 it checks both rejections before submitting either operation.
 
 The [runner](src/kernels/execution.rs) stages the kernel and its merge, if present, into one program. It reloads
 the serialized executable in a fresh session before comparing results. The first three sources reuse one program

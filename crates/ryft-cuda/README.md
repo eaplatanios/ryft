@@ -260,18 +260,13 @@ a `Compiler` or any clone is in use. Subsequent probes compare the installed fil
 hashing them. Compilation checks again before returning the artifact. These checks can detect replacements but
 cannot make updates atomic. Construct a new `Compiler` after an update.
 
-`lowering_sha256()` hashes the current Rust lowering sources, Tile IR contract, shared kernel analyses, and
-block geometry. For the exact sources reviewed after the feature merge, new compilations use the pre-merge
-digest. A change to any hashed input automatically selects a new digest and makes both historical keys ineligible.
+`lowering_sha256()` hashes the current Rust lowering sources, Tile IR contract, shared kernel analyses, and block
+geometry. The compiler records this digest in every configuration key. A change to any hashed input invalidates existing
+cuTile manifests and ahead-of-time bindings and causes a cache miss for schedule measurements.
 
-`KernelTuner::load` looks up the current schedule measurements first. On a miss, `CuTileCustomCallAdapter`
-can reconstruct the intermediate build's compiler keys from the current request. The tuner makes one more lookup,
-preserving the original workload, seeds, device, and candidate order. It never copies or rewrites the measurements.
-Corrupt records still produce errors. Whole-contract selection uses a separate cache.
-
-Manifest restoration accepts either historical digest. To load an intermediate build's ahead-of-time bundle,
-recreate the original binding with `Compiler::from_configuration`. It accepts the saved configuration key or
-the key from `CompiledKernel::configuration_key()` after restoring the manifest and requires no installed compiler.
+To recreate a binding without an installed compiler, pass the saved configuration key or the key from a restored
+manifest's `CompiledKernel::configuration_key()` to `Compiler::from_configuration`. Both configuration and manifest
+restoration require an exact match with the current lowering digest.
 
 Ignored pipeline stage and buffering depth hints, process deadlines, and cancellation do not change the key.
 Each tool runs with an environment containing only a search path with its own directory and a private temporary

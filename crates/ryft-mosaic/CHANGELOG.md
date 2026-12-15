@@ -6,6 +6,9 @@
 ### Added
 
 - Initial release.
+- Added `tmem_matmul_sum` for a fixed sequence of products in one F32 accumulator. Eligible BF16 operand loads
+  can overlap the previous product on one block. All warps share the copies by default. A kernel schedule can
+  dedicate one to three warps to the copies.
 - Enabled native asynchronous copies from complete cyclic windows. The compiler checks source bounds and
   the alignment of BF16 pairs across all workers, rounds and offsets.
 - Added `with_tmem_accumulator` and `TmemAccumulator` to accumulate multiple products before loading and releasing
@@ -29,9 +32,17 @@
 
 ### Changed
 
+- Forwarded eligible single-use tensor memory operands and final results directly to and from global buffers.
+  Grouped tensor memory loads to reduce the number of waits. Consecutive, equally shaped products with eligible
+  BF16 reads reuse shared storage after the matching wait.
 - Reuse the existing compiler report when computing a GPU code generation key. Tuning no longer repeats the
   analysis of active instructions, memory limits and ignored hints for that key.
 - Reduced shared memory and copies in bounded loops by reserving snapshots only for arrays forwarded to a different
   carry position.
 - Included the ordinary copy depth in compiler configuration keys. The synchronization checker now tracks
   the number of outstanding groups in `WaitGroup` and checks their reservations across `PipelineBarrier` events.
+
+### Fixed
+
+- Preserved tensor memory matrix instruction settings across Mosaic GPU serialization. The runtime can now
+  reconstruct the product on Blackwell without relying on unsupported NVVM attribute deserialization.

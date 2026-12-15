@@ -346,15 +346,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let index = body.argument(0)?.as_ref();
         function(self, &mut body, index)?;
         body.append_operation(scf::r#yield(&[], self.location)?)?;
-        block.append_operation(scf::r#for(
-            first,
-            upper,
-            stride,
-            &[],
-            false,
-            body.try_into()?,
-            self.location,
-        )?)?;
+        block.append_operation(scf::r#for(first, upper, stride, &[], false, body.try_into()?, self.location)?)?;
         Ok(())
     }
 
@@ -1362,7 +1354,7 @@ impl<'c, 't> Lowering<'c, 't> {
             {
                 // An admitted pair of operand reads ends at its matrix wait. Drain the producers here, then use
                 // that wait's CTA barrier to publish the snapshots and the completed matrix work together.
-                let prefetch = self.copy_groups.iter().all(|(owner, _)| plan.prefetches.contains(owner));
+                let prefetch = self.copy_groups.iter().all(|(owner, _)| plan.matrix.prefetches.contains(owner));
                 self.wait_groups(block, 0)?;
                 if !prefetch {
                     self.barrier(block)?;
@@ -1402,10 +1394,12 @@ impl<'c, 't> Lowering<'c, 't> {
             let output_buffers = output_ids
                 .iter()
                 .map(|id| {
-                    if let Some(input) = plan.accumulator(*id) {
+                    if let Some(input) = plan.matrix.direct.get(id) {
+                        Some(values[input.index()].as_ref().unwrap().reference().buffer.clone())
+                    } else if let Some(input) = plan.accumulator(*id) {
                         Some(values[input.index()].as_ref().unwrap().array().clone())
                     } else {
-                        self.storage.get(id).cloned()
+                        self.storage.get(plan.matrix.slots.get(id).unwrap_or(id)).cloned()
                     }
                 })
                 .collect::<Vec<_>>();
@@ -1525,7 +1519,9 @@ impl<'c, 't> Lowering<'c, 't> {
                             } else {
                                 None
                             };
-                            let scratch = self.instruction_scratch[&self.current_instruction.unwrap()].clone();
+                            let instruction = self.current_instruction.unwrap();
+                            let transport = plan.matrix.transports.get(&instruction).unwrap_or(&instruction);
+                            let scratch = self.instruction_scratch[transport].clone();
                             vec![Lowered::TmemToken(self.tmem_mma(
                                 block,
                                 &[inputs[0].array().clone(), inputs[1].array().clone()],
@@ -1673,19 +1669,21 @@ impl<'c, 't> Lowering<'c, 't> {
                     ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceFreeze(_),
                 ) => {
                     // A dynamic view supplied trailing index bindings before resolving the access path.
-                    if plan.prefetches.contains(&output_ids[0]) {
+                    if plan.matrix.prefetches.contains(&output_ids[0]) {
                         let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
                         let destination = self.reference(block, output().clone())?;
-                        self.issue_copy(block, &source, &destination, output_ids[0], plan.producers)?;
+                        self.issue_copy(block, &source, &destination, output_ids[0], Some(plan.producers))?;
                     } else if instruction.inputs().len() > inputs.len() {
                         self.read_matrix(block, inputs[0].reference(), output())?;
-                    } else {
+                    } else if !plan.matrix.direct.contains_key(&output_ids[0]) {
                         self.read(block, inputs[0].reference(), output(), None, None)?;
                     }
                     vec![Lowered::Array(output().clone())]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
-                    self.write(block, inputs[0].reference(), inputs[1].array(), None)?;
+                    if !plan.matrix.direct.contains_key(&ValueId::new(region.id(), instruction.inputs()[1])) {
+                        self.write(block, inputs[0].reference(), inputs[1].array(), None)?;
+                    }
                     vec![]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) => {
@@ -2472,10 +2470,7 @@ mod tests {
         }
         let definition = tile_sum::definition::<f32>(&ArrayType::new_static(DataType::F32, [2, 4])).unwrap();
         let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(9).unwrap());
-        assert!(matches!(
-            validate(&definition.verify().unwrap(), &target, &options, &schedule),
-            Err(Error::Invalid { message }) if message == "copy buffering depth must be in [1, 8]"
-        ));
+        assert!(matches!(validate(&definition.verify().unwrap(), &target, &options, &schedule), Err(Error::CopyDepth)));
     }
 
     #[test]

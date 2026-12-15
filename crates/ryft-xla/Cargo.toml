@@ -29,7 +29,6 @@ ryft-xla-sys.workspace = true
 half.workspace = true
 hex.workspace = true
 libloading.workspace = true
-memchr.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true

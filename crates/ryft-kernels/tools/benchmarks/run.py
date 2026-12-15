@@ -91,7 +91,7 @@ def snapshot(directory, baseline, exported):
                 sources={label: analyze.tree_digest(directory / label) for label in "AB"})
 
 
-def build(directory, label, check):
+def build(directory, label, check, features):
     """Build in the same workspace with the same lockfile. Save A before Cargo can replace its binary."""
     workspace = directory / "workspace"
     for path in SOURCES:
@@ -100,6 +100,8 @@ def build(directory, label, check):
         (workspace / path / "lib.rs").touch()
     args = ["cargo", "check" if check else "test", "--locked", "-p", "ryft-kernels",
             "--test", "kernel_benchmarks", "--target-dir", TARGET / "build"]
+    if features:
+        args.extend(["--features", features])
     if label == "A":
         # Resolve only the new local edges. Reject any newly selected version or checksum before building.
         lock = workspace / "Cargo.lock"
@@ -111,8 +113,7 @@ def build(directory, label, check):
     if check:
         subprocess.run(args, cwd=workspace, check=True, timeout=600)
     else:
-        messages = command(*args, "--features", analyze.FEATURES, "--release", "--no-run",
-                           "--message-format=json-render-diagnostics", cwd=workspace)
+        messages = command(*args, "--release", "--no-run", "--message-format=json-render-diagnostics", cwd=workspace)
         artifacts = (json.loads(line) for line in messages.splitlines())
         (executable,) = (item["executable"] for item in artifacts if item.get("executable"))
         shutil.copy(executable, directory / f"test-{label}")
@@ -159,8 +160,7 @@ def machine(profile, gpu=None):
         raise ValueError(f"expected one visible physical GPU matching {gpu or 'the CUDA device UUID'}")
     info = matches[0]
     info.update(compiler=command("rustc", "-Vv"), cargo=command("cargo", "-V"),
-                cpu_affinity=sorted(os.sched_getaffinity(0)), rustflags=os.getenv("RUSTFLAGS"),
-                features=analyze.FEATURES)
+                cpu_affinity=sorted(os.sched_getaffinity(0)), rustflags=os.getenv("RUSTFLAGS"))
     assembler = os.getenv("RYFT_CUTILE_TILEIRAS") or os.getenv("CUTILE_TILEIRAS_PATH")
     if assembler:
         info["tileiras"] = command(assembler, "--version")
@@ -247,17 +247,28 @@ def main():
     adapters = args.adapters or defaults
     selection = dict(workloads=args.workloads, adapters=adapters, profile=False)
     workloads.protocol(**dict(selection, profile=args.profile))
+    features = workloads.features(args.workloads, check=args.check)
     device = None if args.check else machine(args.profile, args.gpu)
     TARGET.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ryft-kernels-") as temporary:
         directory = Path(temporary)
         inputs = snapshot(directory, args.baseline, args.baseline_dir)
         for label in "AB":
-            build(directory, label, args.check)
+            build(directory, label, args.check, features)
         inputs["resolved_lock"] = analyze.digest(directory / "workspace/Cargo.lock")
         if args.check:
             return
-        metadata = dict(schema=2, inputs=inputs, device=device, tools=analyze.tool_digests(),
+        if "tensor_memory" in args.workloads:
+            # Check repeated buffer reuse separately so these kernels cannot enter either timing trace.
+            test = "kernels::tensor_memory::test_tensor_memory_reuse_on_cuda"
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=device["uuid"], XLA_FLAGS=workloads.FLAGS,
+                       RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS="1")
+            for label in "AB":
+                result = subprocess.run([directory / f"test-{label}", "--ignored", "--exact", test], env=env,
+                                        cwd=directory / "workspace", stdout=subprocess.PIPE, text=True, timeout=600)
+                if result.returncode or f"test {test} ... ok" not in result.stdout:
+                    raise ValueError(f"tensor memory reuse failed on build {label}\n{result.stdout}")
+        metadata = dict(schema=2, inputs=inputs, device=dict(device, features=features), tools=analyze.tool_digests(),
                         binaries={label: analyze.digest(directory / f"test-{label}") for label in "AB"})
         measure(directory, metadata, selection)
         if args.profile:

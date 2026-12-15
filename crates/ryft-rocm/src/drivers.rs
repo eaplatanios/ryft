@@ -6,6 +6,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
+use std::sync::Arc;
 
 use libloading::Library;
 
@@ -18,7 +19,7 @@ use crate::{Error, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensi
 /// Resolved entry points whose library remains alive until all modules are released.
 pub(super) struct HipDriver {
     /// Native library, absent only for deterministic injected-driver tests.
-    library: Option<Library>,
+    library: Option<Arc<Library>>,
 
     /// Queries runtime version before any versioned structure crosses the boundary.
     runtime_version: unsafe extern "C" fn(*mut i32) -> i32,
@@ -87,7 +88,7 @@ impl HipDriver {
                 module_unload: Self::symbol(&library, c"hipModuleUnload")?,
                 function_attribute: Self::symbol(&library, c"hipFuncGetAttribute")?,
                 launch: Self::symbol(&library, c"hipModuleLaunchKernel")?,
-                library: Some(library),
+                library: Some(Arc::new(library)),
             })
         }
     }
@@ -100,7 +101,7 @@ impl HipDriver {
         Self::validate_status(unsafe { (self.runtime_version)(&mut version) }, "hipRuntimeGetVersion")?;
         if !matches!(version / 100_000, 713 | 717) {
             return Err(Error::unavailable(format!(
-                "hip runtime version `{version}` is outside the supported HIP 7.13 and 7.17 releases"
+                "hip runtime version `{version}` is outside the supported HIP 7.13 and 7.17 releases",
             )));
         }
 
@@ -108,20 +109,24 @@ impl HipDriver {
         Self::validate_status(unsafe { (self.initialize)(0) }, "hipInit")
     }
 
-    /// Rejects graph capture and obtains the device that owns the explicit stream.
+    /// Validates the explicit stream's device before HIP inspects the stream for graph capture.
     pub(super) fn stream_device(&self, stream: RocmStream<'_>) -> Result<i32, Error> {
-        let mut capture = -1;
-
-        // SAFETY: The stream borrow guarantees a live explicit stream. HIP writes a capture status to `capture`.
-        Self::validate_status(unsafe { (self.stream_capture)(stream.as_raw(), &mut capture) }, "hipStreamIsCapturing")?;
-        if capture != 0 {
-            return Err(Error::unavailable("rocm graph capture is unsupported"));
-        }
-
-        // SAFETY: The same stream remains borrowed for the entire query.
-        let device = unsafe { (self.stream_device)(stream.as_raw()) };
+        // The device query checks membership in this runtime. The capture query assumes membership.
+        // SAFETY: The caller borrows an explicit stream from this HIP runtime throughout both queries.
+        let device = unsafe { (self.stream_device)(stream.to_c_api()) };
         if device < 0 {
             return Err(Error::internal("hip returned an invalid stream device"));
+        }
+
+        let mut capture = -1;
+
+        // SAFETY: The stream remains live and HIP writes one capture status.
+        Self::validate_status(
+            unsafe { (self.stream_capture)(stream.to_c_api(), &mut capture) },
+            "hipStreamIsCapturing",
+        )?;
+        if capture != 0 {
+            return Err(Error::unavailable("rocm graph capture is unsupported"));
         }
 
         Ok(device)
@@ -133,7 +138,7 @@ impl HipDriver {
         &self,
         device: i32,
         closed: &mut bool,
-        operation: impl FnOnce() -> Result<(), Error>,
+        operation: impl FnOnce(&mut bool) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // Popping a HIP context does not restore the thread's selected device on the supported runtimes.
         let mut previous = -1;
@@ -144,12 +149,16 @@ impl HipDriver {
             return Err(Error::internal("hip returned an invalid current device"));
         }
         if previous == device {
-            return operation();
+            return operation(closed);
         }
 
-        // SAFETY: Both ordinals come from HIP. The caller excludes device reset while we hold modules.
-        Self::validate_status(unsafe { (self.set_device)(device) }, "hipSetDevice")?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation));
+        // HIP can report an asynchronous error after changing the device. Restore the caller's selection even
+        // when the initial switch fails, and never run the operation after a failed switch.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Both ordinals come from HIP. The caller excludes device reset while we hold modules.
+            Self::validate_status(unsafe { (self.set_device)(device) }, "hipSetDevice")?;
+            operation(closed)
+        }));
 
         // SAFETY: Restoration runs on the same thread with the previously selected device.
         if let Err(error) = Self::validate_status(unsafe { (self.set_device)(previous) }, "hipSetDevice") {
@@ -196,25 +205,33 @@ impl HipDriver {
         Ok(limits)
     }
 
-    /// Loads the complete HSACO image on the selected device.
+    /// Loads the HSACO image on the selected device and retains its backing allocation for the HSA reader.
     ///
     /// # Safety
     ///
-    /// HIP reads an image without a length parameter. The caller must supply a trusted, complete code object.
-    pub(super) unsafe fn load(&self, artifact: &RocmKernelArtifact) -> Result<HipModule, Error> {
+    /// HIP reads an image without a length parameter. The caller must supply a trusted, complete code object and
+    /// keep the returned module alive until a successful unload.
+    pub(super) unsafe fn load(&self, artifact: &RocmKernelArtifact, closed: &mut bool) -> Result<HipModule, Error> {
+        let image = artifact.shared_image();
         let mut module = ptr::null_mut();
 
-        // SAFETY: The caller guarantees a complete image and the artifact keeps its bytes alive during loading.
-        Self::validate_status(
-            unsafe { (self.module_load)(&mut module, artifact.image().as_ptr().cast()) },
-            "hipModuleLoadData",
-        )?;
+        // SAFETY: The image is complete and remains at this address until HIP releases its reader.
+        let status = unsafe { (self.module_load)(&mut module, image.as_ptr().cast()) };
+        if let Err(error) = Self::validate_status(status, "hipModuleLoadData") {
+            // HIP can publish a module before reporting a GPU error. We cannot safely unload an unconfirmed
+            // handle or release storage it may reference. Stop admitting launches so this loss is bounded.
+            if !module.is_null() {
+                *closed = true;
+                std::mem::forget((image, self.library.clone()));
+            }
+            return Err(error);
+        }
 
         if module.is_null() {
             return Err(Error::internal("hip returned a null module"));
         }
 
-        Ok(HipModule(module as usize))
+        Ok(HipModule { handle: module as usize, image })
     }
 
     /// Resolves the kernel and its fixed resource requirements while its owning module is live.
@@ -232,7 +249,7 @@ impl HipDriver {
 
         // SAFETY: The launcher owns the module on this device and the terminated entry name spans the query.
         Self::validate_status(
-            unsafe { (self.module_function)(&mut function, module.0 as *mut c_void, entry.as_ptr()) },
+            unsafe { (self.module_function)(&mut function, module.handle as *mut c_void, entry.as_ptr()) },
             "hipModuleGetFunction",
         )?;
 
@@ -268,7 +285,8 @@ impl HipDriver {
         let mut values = [ptr::null_mut(); MAXIMUM_PARAMETER_COUNT];
         let mut arguments = [ptr::null_mut(); MAXIMUM_PARAMETER_COUNT];
         for (index, pointer) in launch.arguments().iter().enumerate() {
-            values[index] = pointer.as_raw();
+            // SAFETY: The caller keeps every allocation live through completion on the stream's device.
+            values[index] = unsafe { pointer.to_c_api() };
             arguments[index] = ptr::from_mut(&mut values[index]).cast();
         }
 
@@ -284,7 +302,7 @@ impl HipDriver {
                     block[1],
                     block[2],
                     dimensions.dynamic_shared_memory_bytes(),
-                    launch.stream().as_raw(),
+                    launch.stream().to_c_api(),
                     arguments.as_mut_ptr(),
                     ptr::null_mut(),
                 )
@@ -306,7 +324,7 @@ impl HipDriver {
     /// The module must be live on the selected device. It and its functions must have no outstanding users.
     pub(super) unsafe fn unload(&self, module: &HipModule) -> Result<(), Error> {
         // SAFETY: The caller has excluded all users of the module.
-        Self::validate_status(unsafe { (self.module_unload)(module.0 as *mut c_void) }, "hipModuleUnload")
+        Self::validate_status(unsafe { (self.module_unload)(module.handle as *mut c_void) }, "hipModuleUnload")
     }
 
     /// Prevents unloading HIP if final cleanup left modules that could still be in use.
@@ -345,7 +363,20 @@ impl HipDriver {
 }
 
 /// The launcher owns each module until a successful unload on the same device.
-pub(super) struct HipModule(usize);
+pub(super) struct HipModule {
+    /// Opaque module handle on its owning device.
+    handle: usize,
+
+    /// Original allocation passed to `hipModuleLoadData`, borrowed by the native code object reader.
+    image: Arc<[u8]>,
+}
+
+impl HipModule {
+    /// Returns the size charged to the launcher's image budget.
+    pub(super) fn image_bytes(&self) -> usize {
+        self.image.len()
+    }
+}
 
 /// Immutable resource limits for a device with 64 threads per wavefront.
 pub(super) struct HipDeviceLimits {
@@ -432,6 +463,8 @@ pub(crate) mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::tests::vector_artifact;
+
     use super::*;
 
     /// Observations at the injected HIP boundary. Loads, waits and unloads record the selected device.
@@ -439,6 +472,7 @@ pub(crate) mod tests {
     pub(crate) enum Call {
         Version,
         Initialize,
+        StreamDevice,
         Capture,
         GetDevice,
         SetDevice(i32),
@@ -562,6 +596,9 @@ pub(crate) mod tests {
 
     /// Each device has one stream at address `8 + device`.
     unsafe extern "C" fn stream_device(stream: *mut c_void) -> i32 {
+        if call(Call::StreamDevice) != 0 {
+            return -1;
+        }
         stream as i32 - 8
     }
 
@@ -649,8 +686,22 @@ pub(crate) mod tests {
         arguments: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> i32 {
-        // SAFETY: Both fixtures have three arguments. Each host slot stores a pointer to the device address.
-        let arguments = std::array::from_fn(|index| unsafe { *(*arguments.add(index)).cast::<*mut c_void>() as usize });
+        // Both fixtures have three pointers. A broken argument count check must fail without reading a null slot.
+        if arguments.is_null() {
+            return 1;
+        }
+
+        let mut addresses = [0; 3];
+        for (index, address) in addresses.iter_mut().enumerate() {
+            // SAFETY: The wrapper passes a fixed array with room for all three slots, initialized to null.
+            let slot = unsafe { *arguments.add(index) };
+            if slot.is_null() {
+                return 1;
+            }
+
+            // SAFETY: Each populated slot points to a live host variable containing a device address.
+            *address = unsafe { *slot.cast::<*mut c_void>() } as usize;
+        }
 
         call(Call::Launch {
             device: DEVICE.get(),
@@ -659,7 +710,7 @@ pub(crate) mod tests {
             block: [block_x, block_y, block_z],
             shared_memory_bytes,
             stream: stream as usize,
-            arguments,
+            arguments: addresses,
         })
     }
 
@@ -677,8 +728,8 @@ pub(crate) mod tests {
         assert_eq!(
             driver.initialize(),
             Err(Error::unavailable(
-                "hip runtime version `71600000` is outside the supported HIP 7.13 and 7.17 releases"
-            ))
+                "hip runtime version `71600000` is outside the supported HIP 7.13 and 7.17 releases",
+            )),
         );
         assert_eq!(take_calls(), [Call::Version]);
     }
@@ -687,11 +738,11 @@ pub(crate) mod tests {
     fn test_hip_driver_with_device() {
         let (_guard, driver) = driver();
         let mut closed = false;
-        assert_eq!(driver.with_device(0, &mut closed, || Ok(())), Ok(()));
+        assert_eq!(driver.with_device(0, &mut closed, |_| Ok(())), Ok(()));
         assert_eq!(take_calls(), [Call::GetDevice]);
 
         let error = Error::invalid_argument("test operation failed");
-        assert_eq!(driver.with_device(1, &mut closed, || Err(error.clone())), Err(error));
+        assert_eq!(driver.with_device(1, &mut closed, |_| Err(error.clone())), Err(error));
         assert_eq!(take_calls(), [Call::GetDevice, Call::SetDevice(1), Call::SetDevice(0)]);
         assert_eq!(DEVICE.get(), 0);
         assert!(!closed);
@@ -699,15 +750,26 @@ pub(crate) mod tests {
 
     #[test]
     fn test_hip_driver_with_device_selection_failure() {
-        let (_guard, driver) = driver();
-        let mut closed = false;
-        fail([Call::SetDevice(1)]);
-        assert_eq!(
-            driver.with_device(1, &mut closed, || panic!("operation must not run")),
-            Err(Error::Driver { operation: "hipSetDevice", code: 700 })
-        );
-        assert_eq!(take_calls(), [Call::GetDevice, Call::SetDevice(1)]);
-        assert!(!closed);
+        /// HIP can return an asynchronous error after a successful device change.
+        unsafe extern "C" fn select_then_report(device: i32) -> i32 {
+            DEVICE.set(device);
+            call(Call::SetDevice(device))
+        }
+
+        let (_guard, mut driver) = driver();
+        for select in [set_device as unsafe extern "C" fn(i32) -> i32, select_then_report] {
+            driver.set_device = select;
+            let mut closed = false;
+            fail([Call::SetDevice(1)]);
+
+            assert_eq!(
+                driver.with_device(1, &mut closed, |_| panic!("operation must not run")),
+                Err(Error::Driver { operation: "hipSetDevice", code: 700 }),
+            );
+            assert_eq!(take_calls(), [Call::GetDevice, Call::SetDevice(1), Call::SetDevice(0)]);
+            assert_eq!(DEVICE.get(), 0);
+            assert!(!closed);
+        }
     }
 
     #[test]
@@ -715,10 +777,74 @@ pub(crate) mod tests {
         let (_guard, driver) = driver();
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            driver.with_device(1, &mut false, || panic!("injected operation panic"))
+            driver.with_device(1, &mut false, |_| panic!("injected operation panic"))
         }));
-        assert!(panic.is_err());
+        assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"injected operation panic"));
         assert_eq!(take_calls(), [Call::GetDevice, Call::SetDevice(1), Call::SetDevice(0)]);
         assert_eq!(DEVICE.get(), 0);
+    }
+
+    #[test]
+    fn test_hip_driver_load_invalid_outputs() {
+        /// Simulates an ordinary error, a missing handle on success and a late error after publication.
+        unsafe extern "C" fn load(output: *mut *mut c_void, _: *const c_void) -> i32 {
+            if DEVICE.get() == 2 {
+                // SAFETY: The driver supplies a writable host slot for the returned module.
+                unsafe { output.write(ptr::without_provenance_mut(16)) };
+            }
+            call(Call::Load(DEVICE.get()))
+        }
+
+        let (_guard, mut driver) = driver();
+        driver.module_load = load;
+        let artifact = vector_artifact();
+        let image = Arc::downgrade(&artifact.shared_image());
+        let mut closed = false;
+        fail([Call::Load(0), Call::Load(2)]);
+
+        assert!(matches!(
+            unsafe { driver.load(&artifact, &mut closed) },
+            Err(Error::Driver { operation: "hipModuleLoadData", code: 700 }),
+        ));
+        assert!(!closed);
+
+        DEVICE.set(1);
+        assert!(matches!(
+            unsafe { driver.load(&artifact, &mut closed) },
+            Err(Error::Internal { message }) if message == "hip returned a null module",
+        ));
+        assert!(!closed);
+        assert_eq!(image.strong_count(), 1);
+
+        DEVICE.set(2);
+        assert!(matches!(
+            unsafe { driver.load(&artifact, &mut closed) },
+            Err(Error::Driver { operation: "hipModuleLoadData", code: 700 }),
+        ));
+        drop(artifact);
+        assert!(closed);
+        assert_eq!(image.strong_count(), 1);
+        assert_eq!(take_calls(), [Call::Load(0), Call::Load(1), Call::Load(2)]);
+    }
+
+    #[test]
+    fn test_hip_driver_function_null_handle() {
+        /// Leaves the output slot untouched despite returning success.
+        unsafe extern "C" fn missing(_: *mut *mut c_void, _: *mut c_void, _: *const c_char) -> i32 {
+            call(Call::Function)
+        }
+
+        let (_guard, mut driver) = driver();
+        driver.module_function = missing;
+        let artifact = vector_artifact();
+        let limits = driver.device_limits(0, &artifact).unwrap();
+        let module = unsafe { driver.load(&artifact, &mut false) }.unwrap();
+
+        assert!(matches!(
+            driver.function(&module, &artifact, limits),
+            Err(Error::Internal { message }) if message == "hip returned a null function",
+        ));
+        assert_eq!(unsafe { driver.unload(&module) }, Ok(()));
+        assert_eq!(take_calls(), [Call::Properties(0), Call::Load(0), Call::Function, Call::Unload(0, 16)]);
     }
 }

@@ -28,7 +28,7 @@ def request(name="pages", profile=False):
     inputs = dict(shared=DIGEST, fixtures=DIGEST, attention=DIGEST, lock=DIGEST, resolved_lock=DIGEST,
                   sources=builds, baseline="before")
     device = dict(uuid="GPU-1", name="test", capability="12.1", driver="1", compiler="rustc", cargo="cargo",
-                  features=analyze.FEATURES)
+                  features=workloads.features(selection["workloads"]))
     return dict(schema=2, selection=selection, plan=workloads.protocol(**selection), files={}, inputs=inputs,
                 device=device, binaries=builds, tools=analyze.tool_digests())
 
@@ -202,6 +202,17 @@ class BenchmarkTest(unittest.TestCase):
                                 (["pages", "pages"], ["Mosaic"]), (["pages"], ["CuTile", "CuTile"])]:
             with self.subTest(names=names, adapters=adapters), self.assertRaises(ValueError):
                 workloads.protocol(names, adapters, False)
+
+    def test_features(self):
+        self.assertEqual(workloads.features(workloads.DEFAULTS, check=True), "")
+        self.assertEqual(workloads.features(workloads.DEFAULTS), "benchmark-cuda")
+        names = ["matrix", "tensor_memory"]
+        self.assertEqual(workloads.features(names, check=True), "benchmark-tensor-memory")
+        self.assertEqual(workloads.features(names), "benchmark-cuda,benchmark-tensor-memory")
+        manifest = request("tensor_memory")
+        manifest["device"]["features"] = "benchmark-cuda"
+        with self.assertRaisesRegex(ValueError, "unexpected Cargo features"):
+            analyze.provenance(manifest)
 
     def test_validate(self):
         plan = request()["plan"]
@@ -412,7 +423,7 @@ class BenchmarkTest(unittest.TestCase):
         devices = "0, GPU-abc, NVIDIA GB10, 12.1, 590\n4, GPU-def, NVIDIA B200, 10.0, 600"
         commands = {"nvidia-smi": devices, "rustc": "rustc", "cargo": "cargo", "nsys": "nsys"}
         expected = dict(index=4, uuid="GPU-def", name="NVIDIA B200", capability="10.0", driver="600",
-                        compiler="rustc", cargo="cargo", cpu_affinity=[1, 2], rustflags=None, features=analyze.FEATURES)
+                        compiler="rustc", cargo="cargo", cpu_affinity=[1, 2], rustflags=None)
         with (patch.dict(run.os.environ, {"CUDA_VISIBLE_DEVICES": "4"}, clear=True),
               patch.object(run.os, "sched_getaffinity", create=True, return_value={2, 1}),
               patch.object(run, "command", side_effect=lambda name, *args: commands[name]),

@@ -21,7 +21,7 @@ use ryft_kernels::VerifiedKernel;
 use ryft_pjrt::{VERSION, Value};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target, intermediate_tuning_key};
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 
@@ -42,10 +42,6 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
             CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
         )
         .into_bytes())
-    }
-
-    fn tuning_key_fallback(&self) -> Option<fn(&[u8]) -> Option<Vec<u8>>> {
-        Some(intermediate_tuning_key)
     }
 
     fn custom_call(

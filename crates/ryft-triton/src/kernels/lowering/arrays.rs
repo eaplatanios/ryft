@@ -122,7 +122,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let take_left = append(block, arith::ori(left_nan, greater, location)?)?;
         let selected = append(block, arith::select(take_left, left, right, location)?)?;
 
-        // Equal numbers have identical bits except for signed zeros. AND keeps the sign only if both zeros are negative.
+        // Equal numbers have identical bits except for signed zeros. AND keeps the sign only for two negative zeros.
         let equal = append(block, arith::cmpf(left, right, FloatPredicate::Equal, location)?)?;
         let integer = self.context.signless_integer_type(32);
         let left = append(block, arith::bitcast(left, integer, location)?)?;
@@ -592,15 +592,15 @@ fn float_comparison(direction: ComparisonDirection) -> arith::FloatingPointCompa
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Layout, StridedLayout, Typed, f16};
+    use ryft_core::{ArrayElement, Layout, StridedLayout, Typed, f16};
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_macros::kernel;
     use ryft_mlir::Context;
 
     use crate::kernels::{Compiler, Options, Target};
 
-    use super::super::lower;
-    use super::super::tests::{lowered_module, rejection};
+    use super::super::lower_for_target;
+    use super::super::tests::{lower, lowered_module, rejection};
     use super::*;
 
     /// Reduces the last logical axis, including rows that require physical padding.
@@ -812,6 +812,41 @@ mod tests {
                 Err(Error::Unsupported { operation: DOT_OPERATION_NAME, reason })
                     if reason == "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
             ));
+        }
+    }
+
+    #[test]
+    fn test_lower_sm100_maximum() {
+        /// A padded reduction across a full warp triggers Triton's floating-point reduction on SM100.
+        #[kernel(crate = "ryft_kernels")]
+        fn maxima<T: ArrayElement>(
+            #[input(data_type = T, rank = 2)] input: &Array,
+            #[output(data_type = T, shape = [input.shape()[0]])] output: &mut Array,
+        ) {
+            output.store(input.load().reduce_max([1]));
+        }
+
+        let context = Context::new();
+        let target = Target::Cuda { major: 10, minor: 0 };
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        for definition in [
+            maxima::definition::<f32>(&ArrayType::new_static(DataType::F32, [4, 127])).unwrap(),
+            maxima::definition::<f16>(&ArrayType::new_static(DataType::F16, [4, 127])).unwrap(),
+        ] {
+            let kernel = definition.verify().unwrap();
+            let lowered = lower_for_target(&context, &kernel, &target, &options, &schedule).unwrap();
+            let module = lowered.module.to_string();
+            assert_eq!(module.matches("arith.maximumf").count(), 0);
+            assert_eq!(module.matches("arith.cmpf une").count(), 1);
+            assert_eq!(module.matches("arith.cmpf ogt").count(), 1);
+            assert_eq!(module.matches("arith.cmpf oeq").count(), 1);
+            assert_eq!(module.matches("arith.bitcast").count(), 3);
+            assert_eq!(lowered_module(&definition).matches("arith.maximumf").count(), 1);
+
+            if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() == Some("1") {
+                Compiler::new().compile(&kernel, &target, &options, &schedule).unwrap();
+            }
         }
     }
 

@@ -4,7 +4,8 @@
 
 ### Added
 
-- Support CUDA compute capability `10.0` (SM100) for direct Triton compilation and XLA execution.
+- Support CUDA compute capability `10.0` (SM100) for direct Triton compilation and XLA execution. F32 and F16
+  maximum reductions preserve NaNs and signed zeros without requiring architecture-specific warp instructions.
 - Support CUDA 12.9 direct compilation with assembler 12.9.86 and PTX 8.8.
 - Direct typed Triton lowering and native compiler invocation for portable Ryft kernels.
 - Report effective compiler stages, rejected buffering overrides, ignored producer warp counts, layout and precision

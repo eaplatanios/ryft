@@ -165,14 +165,18 @@ RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
   --features triton,cuda-13 kernels::triton:: -- --nocapture --test-threads=1
 ```
 
-The F16 tests exercise a masked matrix product and padded reductions, reject a bundle binding for another
-architecture and compare the reloaded executable's output byte for byte. Run each command on its matching GPU.
+The CUDA test exercises a masked F16 matrix product and padded reductions. The [ROCm XLA adapter][rocm-adapter]
+currently accepts F32 buffers, so the AMD test runs a masked F32 vector addition. Both tests reject a bundle
+binding for another architecture and compare the reloaded executable's output byte for byte. Run each command on
+its matching GPU.
+
+[rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
 
 ```sh
 RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
   --features triton,cuda-13 kernels::precision::test_f16_on_cuda -- --nocapture --test-threads=1
-RYFT_PJRT_RUN_ROCM_KERNELS=1 cargo test -p ryft-experimental --lib \
-  --features triton,rocm-10 kernels::precision::test_f16_on_rocm -- --nocapture --test-threads=1
+XLA_FLAGS=--xla_gpu_enable_command_buffer= RYFT_PJRT_RUN_ROCM_KERNELS=1 cargo test -p ryft-experimental --lib \
+  --features triton,rocm-10 kernels::precision::test_f32_on_rocm -- --nocapture --test-threads=1
 ```
 
 With both compiler targets in the linked archive, `RYFT_RUN_TRITON_COMPILER_TESTS=1` enables

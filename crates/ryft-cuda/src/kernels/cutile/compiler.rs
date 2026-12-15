@@ -99,10 +99,9 @@ impl Compiler {
     /// A restored compiler can reproduce and verify its
     /// [configuration key](KernelCompilerConfiguration::configuration_key) for its recorded target, code generation
     /// options and schedule. Both [`KernelCompiler::admit`] and [`KernelCompiler::compile`] fail with
-    /// [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`]. When the current
-    /// [lowering](crate::kernels::cutile::lowering_sha256) accepts an earlier producer's digest, the restored compiler
-    /// retains that digest for exact binding and tuning lookups. Configuration records cannot authenticate native code
-    /// or its producer.
+    /// [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`]. The recorded digest must match the current
+    /// [lowering](crate::kernels::cutile::lowering_sha256). Configuration records cannot authenticate native code or
+    /// its producer.
     ///
     /// # Errors
     ///
@@ -972,10 +971,10 @@ mod tests {
     #[cfg(unix)]
     use crate::CudaKernelParameterBinding;
     #[cfg(unix)]
+    use crate::kernels::cutile::lowering_sha256;
+    #[cfg(unix)]
     use crate::kernels::cutile::tests::{cubin, test_toolchain};
     use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
-    #[cfg(unix)]
-    use crate::kernels::cutile::{compatible_lowering_sha256, lowering_sha256};
 
     use super::*;
 
@@ -1673,7 +1672,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let key = compiler.configuration_key(&target, &Options::default(), &schedule).unwrap();
         let configuration = serde_json::from_slice::<serde_json::Value>(&key).unwrap();
-        assert_eq!(configuration["lowering_sha256"], compatible_lowering_sha256(&lowering_sha256()));
+        assert_eq!(configuration["lowering_sha256"], lowering_sha256());
         assert_eq!(
             configuration["toolchain"]["tileiras_sha256"],
             serde_json::Value::from(hex::encode(Sha256::digest(fs::read(&tileiras).unwrap()))),

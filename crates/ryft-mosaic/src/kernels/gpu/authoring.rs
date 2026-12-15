@@ -7,7 +7,7 @@
 use ryft_core::{
     ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError, Typed, ValueProjection,
 };
-use ryft_kernels::KernelOperation;
+use ryft_kernels::{KernelOperation, KernelRead};
 
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
@@ -62,6 +62,38 @@ where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
     with_tmem_accumulator(left, right, |_| Ok(()))
+}
+
+/// Accumulates a nonempty sequence of matrix products in one tensor memory allocation, in argument order.
+/// For example, `tmem_matmul_sum([&a, &c], [&b, &d])` in a kernel computes `a × b + c × d`. Each corresponding
+/// pair must satisfy the [`tmem_matmul`] contract and produce the same output shape.
+///
+/// The array length is fixed at staging time. Each pair loads after the previous product commits and before
+/// its completion wait. This lets the compiler overlap eligible reads with matrix execution. Use
+/// [`with_tmem_accumulator`] to stage custom work between products or supply previously loaded values.
+///
+/// # Errors
+///
+/// Returns a [`ProgramError`] for an empty sequence, an invalid load or product, or a failure to stage the
+/// tensor memory operations. Propagate failures to abort the enclosing trace.
+pub fn tmem_matmul_sum<C, const N: usize>(
+    left: [&impl KernelRead<ProjectedValue<ArrayType, Tracer<C>>>; N],
+    right: [&impl KernelRead<ProjectedValue<ArrayType, Tracer<C>>>; N],
+) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError>
+where
+    C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
+{
+    let mut pairs = left.into_iter().zip(right);
+    let Some((left, right)) = pairs.next() else {
+        return Err(TypeError::invalid("tensor memory accumulation requires at least one product").into());
+    };
+
+    with_tmem_accumulator(&left.load()?, &right.load()?, |accumulator| {
+        for (left, right) in pairs {
+            accumulator.accumulate(&left.load()?, &right.load()?)?;
+        }
+        Ok(())
+    })
 }
 
 /// Stages the product of `left` and `right` and lends its [`TmemAccumulator`] to `function` for additional products.
@@ -497,6 +529,16 @@ mod tests {
             output.store(product(left.load(), right.load()));
         }
 
+        /// A singleton series has the operation sequence of a direct product.
+        #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
+        fn single(
+            #[input(data_type = F16, rank = 2)] left: &Array,
+            #[input(data_type = F16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
+        ) {
+            output.store(tmem_matmul_sum([&left], [&right]));
+        }
+
         /// Calls an inline helper with the same constraint.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn wrapped(
@@ -511,7 +553,11 @@ mod tests {
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
         let direct = direct::definition(&left, &right).unwrap();
         direct.verify().unwrap();
-        for definition in [ordinary::definition(&left, &right).unwrap(), wrapped::definition(&left, &right).unwrap()] {
+        for definition in [
+            ordinary::definition(&left, &right).unwrap(),
+            single::definition(&left, &right).unwrap(),
+            wrapped::definition(&left, &right).unwrap(),
+        ] {
             definition.verify().unwrap();
             assert_eq!(definition.body().to_string(), direct.body().to_string());
             assert_eq!(definition.effects(), direct.effects());

@@ -9,10 +9,10 @@
 
 use ryft_core::{ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, ValueId};
 use ryft_mlir::dialects::builtin::VectorTypeDimension;
-use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf};
+use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape};
+use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, element_type, shape};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
@@ -158,7 +158,22 @@ impl<'c, 't> Lowering<'c, 't> {
             let local_major = if operand == 0 { 128 } else { columns / if collective { 2 } else { 1 } };
             let source_columns = if contraction_minor { contraction } else { columns };
             let local_columns = if contraction_minor { contraction } else { local_major };
-            self.distributed(block, local_major * contraction, |lowering, body, index| {
+            // The swizzle preserves each 16-byte sector. Move a full sector of the left matrix and transpose
+            // four adjacent right elements per thread. Block-scaled formats retain their own packing.
+            let lanes = if scales.is_some() {
+                1
+            } else if operand == 0 {
+                8
+            } else {
+                4
+            };
+            self.distributed(block, local_major * contraction / lanes, |lowering, body, index| {
+                let index = if lanes == 1 {
+                    index
+                } else {
+                    let stride = lowering.index(body, lanes)?;
+                    append(body, arith::muli(index, stride, lowering.location)?)?
+                };
                 let width = lowering.index(body, local_columns)?;
                 let row = append(body, arith::divui(index, width, lowering.location)?)?;
                 let column = append(body, arith::remui(index, width, lowering.location)?)?;
@@ -178,6 +193,58 @@ impl<'c, 't> Lowering<'c, 't> {
                 let width = lowering.index(body, source_columns)?;
                 let source_index = append(body, arith::muli(source_row, width, lowering.location)?)?;
                 let source_index = append(body, arith::addi(source_index, source_column, lowering.location)?)?;
+                if lanes > 1 {
+                    let element = element_type(lowering.context, source.r#type.data_type())?;
+                    let vector = lowering.context.vector_type(
+                        element,
+                        &[VectorTypeDimension::Fixed(lanes)],
+                        lowering.location,
+                    )?;
+                    let values = append(
+                        body,
+                        vector::load(
+                            vector::LoadArguments {
+                                base: source.memref(),
+                                indices: vec![source_index],
+                                result_type: vector.as_ref(),
+                                non_temporal: None,
+                                alignment: None,
+                            },
+                            lowering.location,
+                        )?,
+                    )?;
+                    if !contraction_minor {
+                        for lane in 0..lanes {
+                            let offset = lowering.tmem_integer(body, 32, lane as u64)?;
+                            let value =
+                                append(body, llvm::extract_element(values, offset, element, lowering.location)?)?;
+                            let offset = lowering.index(body, lane)?;
+                            let major = append(body, arith::addi(major, offset, lowering.location)?)?;
+                            let index =
+                                lowering.mma_swizzled_index(body, major, reduction, contraction, element_bytes)?;
+                            body.append_operation(memref::store(
+                                value,
+                                transport[operand],
+                                &[index],
+                                false,
+                                None,
+                                lowering.location,
+                            )?)?;
+                        }
+                        return Ok(());
+                    }
+                    body.append_operation(vector::store(
+                        vector::StoreArguments {
+                            value_to_store: values,
+                            base: transport[operand],
+                            indices: vec![swizzled],
+                            non_temporal: None,
+                            alignment: None,
+                        },
+                        lowering.location,
+                    )?)?;
+                    return Ok(());
+                }
                 let value = lowering.load(body, source, source_index)?;
                 let value = if packed {
                     let signs = scales.unwrap()[operand].scale_signs.as_ref().unwrap();
@@ -658,7 +725,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let integer = self.context.signless_integer_type(32);
         // Every admitted tile has a multiple of 32 columns. Group the loads to amortize the per-thread wait.
         const WIDTH: usize = 16;
-        let vector = self.context.vector_type(integer, &[VectorTypeDimension::Fixed(WIDTH)], self.location)?;
+        let dimensions = [VectorTypeDimension::Fixed(WIDTH)];
+        let vector = self.context.vector_type(integer, &dimensions, self.location)?;
+        let floats = self.context.vector_type(self.context.float32_type(), &dimensions, self.location)?;
         let width = self.index(block, source.columns)?;
         let row = if let Some(rank) = self.cluster_rank {
             let rows = self.index(block, 128)?;
@@ -699,14 +768,20 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 self.location,
             )?)?;
-            for lane in 0..WIDTH {
-                let offset = self.tmem_integer(block, 32, lane as u64)?;
-                let bits = append(block, llvm::extract_element(values, offset, integer.as_ref(), self.location)?)?;
-                let value = append(block, arith::bitcast(bits, self.context.float32_type(), self.location)?)?;
-                let column = self.index(block, column + lane)?;
-                let index = append(block, arith::addi(row_start, column, self.location)?)?;
-                self.store(block, output, index, value)?;
-            }
+            // Each lane owns a full row and every row contains a whole number of vectors.
+            let values = append(block, arith::bitcast(values, floats, self.location)?)?;
+            let column = self.index(block, column)?;
+            let index = append(block, arith::addi(row_start, column, self.location)?)?;
+            block.append_operation(vector::store(
+                vector::StoreArguments {
+                    value_to_store: values,
+                    base: output.memref(),
+                    indices: vec![index],
+                    non_temporal: None,
+                    alignment: None,
+                },
+                self.location,
+            )?)?;
         }
         if self.cluster_rank.is_some() { self.cluster_gather_rows(block, output, 128) } else { self.barrier(block) }
     }
@@ -813,6 +888,8 @@ impl<'c, 't> Lowering<'c, 't> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use pretty_assertions::assert_eq;
     #[cfg(feature = "xla")]
     use ryft_core::TracingContext;
@@ -822,8 +899,8 @@ mod tests {
         Tracer as CoreTracer, bf16, f16,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
-        KernelSchedule,
+        Grid, KernelCallOperation, KernelCompiler, KernelCompilerConfiguration, KernelDefinition, KernelOperation,
+        KernelParameter, KernelParameterAccess, KernelSchedule, KernelSetting,
     };
     #[cfg(feature = "xla")]
     use ryft_kernels::{KernelCallContext, KernelExtension};
@@ -832,8 +909,8 @@ mod tests {
     #[cfg(feature = "xla")]
     use ryft_xla::{Constant, Operation as XlaOperation, Tracer};
 
-    use crate::kernels::gpu::authoring::{tmem_matmul, with_tmem_accumulator};
-    use crate::kernels::gpu::lowering::module;
+    use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
+    use crate::kernels::gpu::lowering::{module, validate};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, Options};
@@ -894,6 +971,18 @@ mod tests {
         #[output(data_type = F32, shape = [first.shape()[0], right.shape()[1]])] output: &mut Array,
     ) {
         output.store(sum(first.load(), second.load(), right.load()));
+    }
+
+    /// Reuse the first operand pair after a different product to exercise consecutive prefetches.
+    #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
+    fn series(
+        #[input(data_type = BF16, rank = 2)] a: &Array,
+        #[input(data_type = BF16, rank = 2)] b: &Array,
+        #[input(data_type = BF16, rank = 2)] c: &Array,
+        #[input(data_type = BF16, rank = 2)] d: &Array,
+        #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+    ) {
+        output.store(tmem_matmul_sum([&a, &c, &c, &a, &a], [&b, &d, &d, &b, &b]));
     }
 
     #[test]
@@ -1026,7 +1115,11 @@ mod tests {
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 let name = operation.name().as_str().unwrap().to_owned();
                 if name == "llvm.call_intrinsic" {
-                    assert_eq!(operation.attribute("intrin").unwrap().unwrap().to_string(), "\"llvm.nvvm.tcgen05.mma.shared\"");
+                    assert_eq!(
+                        operation.attribute("intrin").unwrap().unwrap().to_string(),
+                        "\"llvm.nvvm.tcgen05.mma.shared\""
+                    );
+                    assert_eq!(operation.operand_count(), 9);
                     assert_eq!(operation.result_count(), 0);
                     operations.push(name);
                 } else if name.starts_with("nvvm.tcgen05") || name == "nvvm.mbarrier.try_wait.parity" {
@@ -1139,6 +1232,96 @@ mod tests {
             assert_eq!(loads, 2);
             module::tests::assert_deserializes(&module::serialize(&module).unwrap());
         }
+    }
+
+    #[test]
+    fn test_tmem_matmul_sum() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let definition = series::definition(&left, &right, &left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        // One pair of swizzled operands, two alternating input pairs and a single reinitialized barrier.
+        let plan = validate(&kernel, &target, &options, &schedule).unwrap();
+        assert_eq!(plan.instruction_scratch.len(), 1);
+        assert_eq!(plan.shared_memory_bytes, 15_872);
+        let mut keys = Vec::new();
+        for warps in 0..=3 {
+            let schedule = match NonZeroUsize::new(warps) {
+                None => schedule,
+                Some(warps) => schedule.with_producer_warps(warps),
+            };
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.effective_schedule(), schedule);
+            let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+            assert!(!keys.contains(&key));
+            keys.push(key);
+
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            let mut operations = Vec::new();
+            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                match operation.name().as_str().unwrap() {
+                    "llvm.call_intrinsic" => operations.push("issue"),
+                    "nvvm.tcgen05.commit" => operations.push("commit"),
+                    "nvgpu.device_async_copy" => operations.push("copy"),
+                    "nvgpu.device_async_wait" => operations.push("drain"),
+                    "nvvm.mbarrier.try_wait.parity" => operations.push("wait"),
+                    "nvvm.tcgen05.dealloc" => operations.push("release"),
+                    _ => {}
+                }
+                WalkResult::Advance
+            });
+            let mut expected = ["issue", "commit", "copy", "copy", "drain", "wait"].repeat(4);
+            expected.extend(["issue", "commit", "wait", "release"]);
+            assert_eq!(operations, expected);
+            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_tmem_matmul_sum_schedule() {
+        let left = ArrayType::new_static(DataType::BF16, [128, 16]);
+        let right = ArrayType::new_static(DataType::BF16, [16, 32]);
+        let definition = series::definition(&left, &right, &left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        let key = Compiler.code_generation_key(&target, &options, &report).unwrap();
+
+        // The two implicit copies drain at the next wait, even when TMA is enabled for explicit copies.
+        let tma = options.clone().with_tma(true);
+        let deeper = schedule.with_buffering_depth(NonZeroUsize::new(4).unwrap());
+        let report = Compiler.report(&kernel, &target, &tma, &deeper);
+        assert_eq!(report.settings()["tma"], KernelSetting::Ignored("TMA".into()));
+        assert_eq!(report.effective_schedule(), schedule);
+        assert_eq!(Compiler.code_generation_key(&target, &tma, &report).unwrap(), key);
+        let invalid = schedule.with_producer_warps(NonZeroUsize::new(4).unwrap());
+        let report = Compiler.report(&kernel, &target, &options, &invalid);
+        assert!(matches!(report.settings()["producer_warps"], KernelSetting::Rejected { .. }));
+        assert!(Compiler.admit(&kernel, &target, &options, &invalid).is_err());
+
+        let wider_left = ArrayType::new_static(DataType::BF16, [128, 32]);
+        let taller_right = ArrayType::new_static(DataType::BF16, [32, 32]);
+        let mixed = series::definition(&left, &right, &wider_left, &taller_right).unwrap();
+        let mixed = mixed.verify().unwrap();
+        let larger = target.clone().with_maximum_shared_memory_bytes(65_536).unwrap();
+        let plan = validate(&mixed, &larger, &options, &schedule).unwrap();
+        assert_eq!(plan.instruction_scratch.len(), 3);
+        assert!(plan.shared_memory_bytes > target.maximum_shared_memory_bytes());
+        assert!(Compiler.admit(&mixed, &target, &options, &schedule).is_err());
+
+        // Eager snapshots have no work for a separate producer warp.
+        let eager = sum_of_products::definition(&left, &left, &right).unwrap();
+        let eager = eager.verify().unwrap();
+        let report = Compiler.report(&eager, &target, &options, &invalid);
+        assert_eq!(report.settings()["producer_warps"], KernelSetting::Ignored("4".into()));
+        assert_eq!(report.effective_schedule(), KernelSchedule::new());
     }
 
     #[test]
@@ -1450,6 +1633,8 @@ mod tests {
                         "llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32"
                     };
                     assert_eq!(operation.attribute("intrin").unwrap().unwrap().to_string(), format!("\"{intrinsic}\""));
+                    assert_eq!(operation.operand_count(), 10);
+                    assert_eq!(operation.result_count(), 0);
                     operations.push(name);
                 } else if matches!(name.as_str(), "nvvm.tcgen05.cp" | "nvvm.tcgen05.commit") {
                     operations.push(name);

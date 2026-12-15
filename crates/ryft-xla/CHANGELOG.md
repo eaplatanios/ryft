@@ -18,8 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decisions for standalone kernels and region candidates.
 - Added `KernelCompilerBinding::code_generation_key` to compute a key from the compiler report and the bound custom call
   adapter configuration without reconstructing or verifying the kernel definition.
-- Added `KernelCustomCallAdapter::tuning_key_fallback` for adapters that can reconstruct an earlier compiler key.
-  `KernelTuner::load` tries it only on a schedule cache miss and leaves stored measurements unchanged.
 - Added `with_default_f32_dot_precision` to `SessionCompilationOptions`, `CompilationOptions` and `LoweringOptions`.
   Ordinary dots with two `F32` inputs and default precision can now request full `F32` products for a kernel reference.
   Changing the effective precision separates tuning records. The backend default reuses existing records.
@@ -33,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Kernel validation and swap classification operate on the reconstructed `ryft_kernels::KernelOperation` body.
 - Region selection verifies each portable call once and reuses its compiler report for the code generation key.
   Both tuners use `KernelCompilerReport::tuning_key` to identify requests that can share one measurement.
+- `KernelTuningRequest` includes explicit producer warp counts in the measurement cache key. Schedules that omit the
+  hint retain their existing encoding.
 - Renamed `KernelExecutionFacts::configuration_key` to `execution_key`. It now returns a `KernelExecutionKey`.
   Use `InvocationMetadata::kernel_execution_key` to borrow the recorded key and `as_bytes` to access its encoding.
 - Persistent executables now use schema version 2 and record `kernel_execution_key`. The new field name also changes

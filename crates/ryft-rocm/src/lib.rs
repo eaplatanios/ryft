@@ -10,13 +10,15 @@
 //! [`RocmDevicePointer`] arguments from the embedding runtime and pass that [`RocmKernelLaunch`] to
 //! [`RocmKernelLauncher::launch`].
 //!
-//! The launcher caches modules on their owning devices. The runtime owns its primary contexts, streams, allocations and
-//! completion fences. Keep them valid through asynchronous execution, including on [`Error::Submission`], and call
-//! [`RocmKernelLauncher::shutdown`] before tearing down the devices. Native execution requires 64-bit Linux and has yet
-//! to be qualified on AMD hardware.
+//! The launcher retains each loaded module and its image. Use [`RocmKernelLauncher::clear_cache`] between workloads
+//! to free space and [`RocmKernelLauncher::shutdown`] before tearing down the devices. The runtime owns its primary
+//! contexts, streams, allocations and completion fences. Keep them valid through asynchronous execution, including
+//! on [`Error::Submission`]. Native execution requires 64-bit Linux and has yet to be qualified on AMD hardware.
 //!
 //! The optional `xla` feature adds custom calls and a session runtime in the `xla` module. The `rocm-10` feature
 //! includes `xla` and selects the ROCm PJRT plugin. The default build is independent of PJRT and XLA.
+#![cfg_attr(feature = "xla", doc = "\nSee [`xla`] for session configuration and the supported kernel ABI.")]
+#![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
 use std::sync::Mutex;
 
@@ -41,11 +43,11 @@ pub enum Error {
     Internal { message: String },
 }
 
-mod artifacts;
+pub mod artifacts;
 mod drivers;
 mod ffi;
-mod launchers;
-mod launches;
+pub mod launchers;
+pub mod launches;
 #[cfg(feature = "xla")]
 pub mod xla;
 

@@ -299,16 +299,6 @@ pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = N
     /// Returns a [`KernelCallError`] if the adapter cannot determine its configuration.
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError>;
 
-    /// Returns an optional translation from a current compiler configuration key to an earlier key whose schedule
-    /// measurements remain valid. [`KernelTuner::load`] calls the translation only after a cache miss. Returning
-    /// [`None`] for any candidate disables the second lookup for the entire request.
-    ///
-    /// The adapter must ensure that the earlier compiler made the same admission and code generation decisions
-    /// for every translated key. This translation applies only to schedule measurements.
-    fn tuning_key_fallback(&self) -> Option<fn(&[u8]) -> Option<Vec<u8>>> {
-        None
-    }
-
     /// Validates the typed output and builds the complete [`CustomCallOperation`] for the provided [`VerifiedKernel`].
     ///
     /// # Errors
@@ -329,11 +319,6 @@ where
     #[inline]
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         self.as_ref().configuration_key()
-    }
-
-    #[inline]
-    fn tuning_key_fallback(&self) -> Option<fn(&[u8]) -> Option<Vec<u8>>> {
-        self.as_ref().tuning_key_fallback()
     }
 
     #[inline]

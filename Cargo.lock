@@ -2145,7 +2145,6 @@ dependencies = [
  "hex",
  "indoc",
  "libloading 0.9.1",
- "memchr",
  "num-complex",
  "pretty_assertions",
  "prost",

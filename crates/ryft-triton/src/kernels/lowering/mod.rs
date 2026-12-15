@@ -1314,16 +1314,6 @@ fn unsupported(operation: &'static str, reason: &str) -> Error {
 }
 
 #[cfg(test)]
-fn lower<'c, 't>(
-    context: &'c Context<'t>,
-    kernel: &VerifiedKernel<'_>,
-    options: &Options,
-    schedule: &KernelSchedule,
-) -> Result<Lowered<'c, 't>, Error> {
-    lower_for_target(context, kernel, &Target::Cuda { major: 12, minor: 1 }, options, schedule)
-}
-
-#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
@@ -1370,6 +1360,16 @@ mod tests {
             vec![],
         )
         .unwrap()
+    }
+
+    /// Uses the ordinary SM121 path for tests that do not request a target-specific lowering.
+    pub(super) fn lower<'c, 't>(
+        context: &'c Context<'t>,
+        kernel: &VerifiedKernel<'_>,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Lowered<'c, 't>, Error> {
+        lower_for_target(context, kernel, &Target::Cuda { major: 12, minor: 1 }, options, schedule)
     }
 
     /// Lowers `definition` and returns its complete native module.

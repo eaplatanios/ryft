@@ -109,7 +109,7 @@ pub(crate) mod tests {
                 let $client = ryft_xla::Session::builder()
                     .plugin($plugin.clone())
                     .client_options($crate::ClientOptions::GPU($crate::GpuClientOptions {
-                        allocator: $crate::GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                        platform: Some($crate::GpuPlatform::ROCm),
                         ..Default::default()
                     }))
                     .build()

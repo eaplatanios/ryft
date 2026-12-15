@@ -9,5 +9,6 @@ mod page_program;
 mod pages;
 mod qualification;
 mod readback;
+#[cfg(feature = "benchmark-tensor-memory")]
 mod tensor_memory;
 mod traffic;

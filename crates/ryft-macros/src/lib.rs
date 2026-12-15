@@ -743,8 +743,12 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// A helper can also borrow references and views. In `update(&source, &mut destination, value)`, use
 /// `&impl KernelRead<V>` and `&mut impl KernelWrite<V>` from the [kernel namespace](#kernel-namespace) for the first
 /// two parameters and `&V` for the array value. Each borrow preserves the selected view and its access restrictions.
-/// Use `tile_load` and `tile_store` on borrowed tile views. Shared reads can overlap. If either borrow is mutable,
-/// views of the same storage must be provably disjoint. References and copy tokens cannot be returned.
+/// Use `tile_load` and `tile_store` on borrowed tile views. References and copy tokens cannot be returned.
+///
+/// To pass a fixed number of shared borrows together, use a non-empty array literal such as
+/// `combine([&first, &second], &mut output)`. The helper takes the array by value as `[&impl KernelRead<V>; 2]`.
+/// The macro checks all borrows in the call together, including each array element. Shared reads can overlap. If
+/// either borrow is mutable, views of the same storage must be provably disjoint.
 ///
 /// Helpers execute trusted Rust code **while tracing**. Both branches of a staged `if` and the body of a staged
 /// zero-trip loop are traced. A host side effect in a helper can therefore occur even if the corresponding operations

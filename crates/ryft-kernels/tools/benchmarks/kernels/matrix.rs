@@ -180,7 +180,7 @@ fn variants<const TILES: usize>(sample: &Sample) -> Vec<Variant> {
 }
 
 /// Check the result and every resident input bit for bit, including signed zeros.
-fn check_product(program: &Program, inputs: &[DeviceArray], sample: &Sample) {
+pub(super) fn check_product(program: &Program, inputs: &[DeviceArray], sample: &Sample) {
     let (outputs, _) = program.invoke(inputs);
     let [output] = outputs.as_slice() else { panic!("expected one product") };
     let [expected] = sample.expected() else { unreachable!() };

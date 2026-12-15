@@ -149,9 +149,35 @@ separately. Use the portable kernel form when a generated callable is needed.
 
 ### Reusing Tensor Memory
 
-To compute `a × b + c × d` with one F32 accumulator, call [`with_tmem_accumulator`][authoring] from an ordinary
-Rust helper. The helper takes borrowed staged arrays, so a kernel can call it as
-`sum_products(a.load(), b.load(), c.load(), d.load())`.
+Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one F32 accumulator. The two arrays
+group the left and right inputs, respectively. The kernel below computes `a × b + c × d`.
+
+```rust
+use ryft::{Array, kernel};
+use ryft_mosaic::kernels::gpu::{GpuOperation, tmem_matmul_sum};
+
+#[kernel(extension = GpuOperation)]
+fn sum_products(
+    #[input(data_type = BF16, rank = 2)] a: &Array,
+    #[input(data_type = BF16, rank = 2)] b: &Array,
+    #[input(data_type = BF16, rank = 2)] c: &Array,
+    #[input(data_type = BF16, rank = 2)] d: &Array,
+    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+) {
+    output.store(tmem_matmul_sum([&a, &c], [&b, &d]));
+}
+```
+
+The helper loads each pair after the previous product commits. On a single block of four warps, the compiler can
+issue asynchronous copies for complete, aligned BF16 windows of read-only parameters. A buffering depth of two
+keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
+producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero
+issues the matrix instructions. Check the compiler report before relying on a choice. A longer series increases the staged
+program size. Consecutive, equally shaped products using these reads alternate two pairs of input buffers and
+reuse the same operand storage and completion barrier after each wait. Changes of shape can require more storage.
+
+For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper.
+The following version accepts previously loaded values as `sum_products(a.load(), b.load(), c.load(), d.load())`.
 
 ```rust
 use ryft::kernels::KernelOperation;
