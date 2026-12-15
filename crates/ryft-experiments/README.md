@@ -79,6 +79,55 @@ Each series starts and ends with a logits download outside the timed interval. I
 size in `final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed
 order. Collect ordinary-only runs separately to check for drift.
 
+### Checking greedy feedback
+
+Use `--greedy-steps` to validate a sequence of resident steps instead of timing one step. For example, the
+following batch starts with one shared token. The first row generates tokens while the second is still
+reading its prompt, then becomes inactive for the final two steps.
+
+```sh
+cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
+  --platform cpu --batch-size 2 --capacity 8 --prefix-lengths 1,3 --shared-prefix 1 \
+  --greedy-steps 3 --refresh-output
+```
+
+As in the timing profile, each prompt includes the prefix and one more input token. The last input yields
+the first prediction. The final prediction has yet to enter the cache, so the example finishes with four
+and six computed tokens. One submitted call is drained and discarded before retrying the same inputs.
+
+A separate device call selects the token and its log probability and chooses the next input for each row.
+This keeps the ordinary decoder executable identical across the mixed and serial runs. The extra call
+materializes logits on the device. The candidate downloads only token IDs and model log probabilities
+during generation. The report counts these bytes separately from the final cache snapshot.
+
+With `--mini`, supply one literal `--prompt` per row in place of the synthetic prefix options. The release
+tokenizer must reproduce the text without interpreting special tokens. This mode does not apply a chat
+template. The JSON includes each prompt's token IDs for independent replay. Use public test inputs.
+
+```sh
+cargo run --release -p ryft-experiments --features performance-benchmarking,cuda-13 --bin inkling2_decode -- \
+  --mini "$mini" --platform cuda --capacity 8 --greedy-steps 3 --prompt "The answer is" --prompt "The answer is four"
+```
+
+The ordinary reference runs one active row at a time at the same compiled width. It downloads the logits,
+selects the first maximum independently and normalizes in double precision. Validation requires identical
+token IDs and cache bytes and absolute log probability error of at most `2e-5`. The optional `--refresh-output`
+negates the output projection on device and repeats both runs from the empty cache with the same executables.
+This synthetic weight change exercises replacement without training. The memory estimate counts four caches
+and any replacement projection. Use the CUDA setup above with `--append-kernel` to check the same feedback
+path with the cuTile cache update. Both profiles use contiguous per-row caches.
+
+To isolate the cuTile stores from the model's BF16 arithmetic, use the same CUDA environment and run
+the following check. It compares both updated arrays against raw host bytes for the two-row, eight-slot
+test shape. Each case discards one completed call and retries from the original buffers, including paused
+and out-of-range positions.
+
+```sh
+RYFT_INKLING2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft-experiments \
+  --features cutile,cuda-13 --lib -- --exact inkling2_decode::benchmark::test_append_on_cuda \
+  --nocapture --test-threads=1
+```
+
 ### Comparing projections
 
 To measure the cost of gathering selected expert matrices, use the same CUDA setup and run both orders in

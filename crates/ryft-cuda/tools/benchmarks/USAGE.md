@@ -15,10 +15,11 @@ absolute path of `tileiras` to record its version. The first visible GPU must su
 python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD
 ```
 
-A is the specified Git revision and B is the working copy of `ryft-cuda`, including unstaged edits. With a clean
-checkout, use a previous revision such as `HEAD^` to measure a change. Both builds use the working versions of the
-other crates, so pick a trusted revision compatible with today's dependencies and launch API. The runner copies
-both CUDA packages and the lockfile into a temporary workspace and builds one release example linking both versions.
+A uses the launcher from the specified Git revision and B uses the working launcher, including unstaged edits.
+With a clean checkout, use a previous revision such as `HEAD^` to measure a change. Both builds use the working
+`Cargo.toml`, `src/kernels` and workspace dependencies so they can validate the same cuTile manifest even when
+the compiler source has changed. Choose a trusted revision compatible with the current compiler and launch API.
+The runner builds one release example linking both launchers with `cutile` in a temporary workspace.
 
 Each workload runs serially in four fresh processes. Use `--runs 8` for more samples and `--cpu 18` to pin measurement
 to CPU 18 if available. For a host-only change, add the same-graph crossover experiment with the following command.

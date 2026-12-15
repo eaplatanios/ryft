@@ -7,11 +7,12 @@
 //!
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default,
 //! it does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
-//! Enable `cutile` for cuTile lowering and artifact validation and `cutile-compiler` for optional ahead-of-time
-//! compilation with `tileiras` (i.e., CUDA 13.3 or newer) under the `kernels` module. The `xla` feature adds the
-//! `xla` module, which embeds CUDA artifacts in XLA programs, provides their session runtime, and adapts PJRT clients
-//! and XLA FFI resources to [`CudaKernelLauncher`]. The `cuda-12` and `cuda-13` features include `xla` and select its
-//! PJRT plugin.
+//! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling
+//! a new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
+//!
+//! The `xla` feature adds the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session
+//! runtime, and adapts PJRT clients and XLA FFI resources to [`CudaKernelLauncher`]. The `cuda-12` and `cuda-13`
+//! features include `xla` and select its PJRT plugin.
 //!
 //! # Type and Ownership Model
 //!

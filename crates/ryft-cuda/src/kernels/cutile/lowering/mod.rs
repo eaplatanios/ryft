@@ -149,7 +149,6 @@ impl TileIr {
     }
 
     /// Takes ownership of the constraints of the array parameters.
-    #[cfg(any(test, feature = "cutile-compiler"))]
     pub(super) fn into_parameters(self) -> Vec<Parameter> {
         self.parameters
     }
@@ -2394,8 +2393,8 @@ mod tests {
         TransposeOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, f8e4m3fn,
     };
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelParameter,
-        KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
+        Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelContextExtension, KernelDefinition,
+        KernelParameter, KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
         TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
         WindowMaskOperation,
     };
@@ -6668,26 +6667,24 @@ mod tests {
             Error::Unsupported { operation: "reference_atomic_add_update", reason }
                 if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
         ));
-        #[cfg(feature = "cutile-compiler")]
-        {
-            let expected = location.clone();
-            let error = ryft_kernels::KernelCompilationError::from(error);
-            assert!(matches!(
-                error,
-                ryft_kernels::KernelCompilationError::Unsupported {
-                    owner,
-                    operation: "reference_atomic_add_update",
-                    capability,
-                    requested,
-                    location: Some(location),
-                    source: Some(source),
-                } if owner == "ryft_cuda::kernels::cutile"
-                    && capability == "cuTile lowering"
-                    && requested == "`bf16` atomic addition requires CUDA target `sm_90` or newer"
-                    && *location == expected
-                    && matches!(*source, Error::Unsupported { .. }),
-            ));
-        }
+
+        let expected = location.clone();
+        let error = KernelCompilationError::from(error);
+        assert!(matches!(
+            error,
+            KernelCompilationError::Unsupported {
+                owner,
+                operation: "reference_atomic_add_update",
+                capability,
+                requested,
+                location: Some(location),
+                source: Some(source),
+            } if owner == "ryft_cuda::kernels::cutile"
+                && capability == "cuTile lowering"
+                && requested == "`bf16` atomic addition requires CUDA target `sm_90` or newer"
+                && *location == expected
+                && matches!(*source, Error::Unsupported { .. }),
+        ));
     }
 
     #[test]

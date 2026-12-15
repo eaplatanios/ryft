@@ -3,11 +3,11 @@
 //! [`Compiler`] writes the Tile IR bytecode produced by the lowering into a private temporary directory, assembles it
 //! with the selected `tileiras`, and authors the manifest of the resulting cubin, which records the toolchain, the
 //! ABI, and the SHA-256 digest of the bytecode. [`CompiledKernel::from_manifest`] compares that digest against the
-//! current lowering on every restoration. The relocatable compiler configuration key identifies the non-test Rust
-//! sources of this compiler together with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm`
-//! files, [`Target`], code generation [`Options`], and [`KernelSchedule`] bounds without launching compiler
-//! subprocesses, while [`Compiler::from_configuration`] restores that key for ahead-of-time and tuning compatibility
-//! checks without a compiler installation.
+//! current lowering on every restoration. The relocatable compiler configuration key records the lowering digest
+//! together with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, [`Target`], code
+//! generation [`Options`], and [`KernelSchedule`] bounds without launching compiler subprocesses.
+//! [`Compiler::from_configuration`] restores that key for ahead-of-time and tuning compatibility checks without a
+//! compiler installation.
 //!
 //! `tileiras` loads `libnvvm` from the installation that contains it and runs the `ptxas` beside it. Every tool runs
 //! with an isolated environment containing only `PATH` set to the tool's directory and `TMPDIR` set to a private
@@ -101,8 +101,8 @@ impl Compiler {
     /// [configuration key](KernelCompilerConfiguration::configuration_key)
     /// for its recorded target, code generation options and schedule. Both [`KernelCompiler::admit`] and
     /// [`KernelCompiler::compile`] fail with [`KernelCompilationError::Compiler`] wrapping [`Error::Invalid`].
-    /// Configuration records must match the current [`lowering_sha256`](crate::kernels::cutile::lowering_sha256).
-    /// They cannot authenticate native code or its producer.
+    /// Configuration records must match the compiler's [lowering digest](crate::kernels::cutile::lowering_sha256)
+    /// after any reviewed compatibility mapping. They cannot authenticate native code or its producer.
     ///
     /// # Errors
     ///
@@ -135,7 +135,7 @@ impl Compiler {
         &self.tileiras
     }
 
-    /// Encodes relocatable compiler identity, including [`lowering_sha256`](crate::kernels::cutile::lowering_sha256),
+    /// Encodes relocatable compiler identity, including the lowering digest used for compatibility,
     /// installed [`Toolchain`] file digests computed without launching compiler processes, and code generation options
     /// while excluding host paths, ignored schedule hints, deadlines, and cancellation state.
     fn key(&self, target: Target, options: &Options, schedule: &KernelSchedule) -> Result<Vec<u8>, Error> {
@@ -916,10 +916,10 @@ mod tests {
     #[cfg(unix)]
     use crate::CudaKernelParameterBinding;
     #[cfg(unix)]
-    use crate::kernels::cutile::lowering_sha256;
-    #[cfg(unix)]
     use crate::kernels::cutile::tests::{cubin, test_toolchain};
     use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
+    #[cfg(unix)]
+    use crate::kernels::cutile::{compatible_lowering_sha256, lowering_sha256};
 
     use super::*;
 
@@ -1597,7 +1597,7 @@ mod tests {
         let schedule = KernelSchedule::default();
         let key = compiler.configuration_key(&target, &Options::default(), &schedule).unwrap();
         let configuration = serde_json::from_slice::<serde_json::Value>(&key).unwrap();
-        assert_eq!(configuration["lowering_sha256"], serde_json::Value::from(lowering_sha256()));
+        assert_eq!(configuration["lowering_sha256"], compatible_lowering_sha256(&lowering_sha256()));
         assert_eq!(
             configuration["toolchain"]["tileiras_sha256"],
             serde_json::Value::from(hex::encode(Sha256::digest(fs::read(&tileiras).unwrap()))),

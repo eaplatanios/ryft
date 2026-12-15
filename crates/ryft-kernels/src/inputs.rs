@@ -7,6 +7,8 @@
 //! the transport. When admission can take several attempts, [prepare](KernelInputBatch::prepare_inputs) the arrived
 //! inputs once. The borrowed arrays cannot change between validation and copying. When several compatible requests
 //! are already available, use a [group](KernelInputBatch::group) to send their prepared inputs in one packet.
+//! [Fill vacant lanes](KernelInputGroup::try_pack_partial) with an explicit set of inputs if the kernel knows
+//! how to skip inactive requests.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -330,6 +332,11 @@ impl KernelInputBatch {
         self.ranges.last().map_or(0, |range| range.end)
     }
 
+    /// The usual case shares the signature with the binder. Independently specialized binders can agree too.
+    fn matches_inputs(&self, types: &Arc<[ArrayType]>) -> bool {
+        Arc::ptr_eq(&self.input_types, types) || self.input_types() == types.as_ref()
+    }
+
     /// Checks every field independently before touching a destination or advancing the reuse cursor.
     fn validate_inputs(&self, inputs: &[&Array]) -> Result<(), ProgramError> {
         check_count!("input", inputs, self.input_types.len(), ProgramError);
@@ -402,15 +409,36 @@ impl<const LANES: usize> KernelInputGroup<LANES> {
         buffers: &mut KernelInputBuffers,
         requests: &[KernelPreparedInputs<'_, FIELDS>; LANES],
     ) -> Result<Option<Arc<[u8]>>, ProgramError> {
-        buffers.validate_batch(&self.batch)?;
-        for (index, request) in requests.iter().enumerate() {
-            let types = &request.batch.input_types;
-            if !Arc::ptr_eq(types, &self.input_types) && *types != self.input_types {
-                return Err(TypeError::invalid(format!("input group request {index} has a different batch")).into());
-            }
+        self.try_pack_lanes(buffers, |index| &requests[index])
+    }
+
+    /// Packs requests at their assigned lane indices, copying `padding` into every vacant lane. Returns `Ok(None)`
+    /// if every slot is busy. As in [`Self::try_pack`], keep the packet alive until the transport finishes reading it.
+    ///
+    /// The layout is identical to a full group, even when all lanes are vacant. The packet carries no implicit activity
+    /// flags. Include an activity field in the batch when needed and ensure the kernel guards any effects of processing
+    /// the padding. For example, give an inactive sequence a length of zero and skip its stores.
+    ///
+    /// # Parameters
+    ///
+    ///   - `buffers`: Slots created for [`Self::batch`].
+    ///   - `requests`: Prepared inputs for each active request and [`None`] for each vacant lane.
+    ///   - `padding`: Prepared inputs for one inactive request.
+    ///
+    /// # Errors
+    ///
+    /// Rejects incompatible buffers, requests or padding before taking a slot. Padding must match even when every lane
+    /// is occupied.
+    pub fn try_pack_partial<const FIELDS: usize>(
+        &self,
+        buffers: &mut KernelInputBuffers,
+        requests: &[Option<KernelPreparedInputs<'_, FIELDS>>; LANES],
+        padding: &KernelPreparedInputs<'_, FIELDS>,
+    ) -> Result<Option<Arc<[u8]>>, ProgramError> {
+        if !padding.batch.matches_inputs(&self.input_types) {
+            return Err(TypeError::invalid("input group padding has a different batch").into());
         }
-        let fields = requests.iter().flat_map(|request| request.fields.iter().copied());
-        Ok(buffers.try_fill(|destination| self.batch.copy_inputs(destination, fields)))
+        self.try_pack_lanes(buffers, |index| requests[index].as_ref().unwrap_or(padding))
     }
 
     /// Unpacks the packet eagerly or during staging. Each result contains the fields of the corresponding request
@@ -425,6 +453,55 @@ impl<const LANES: usize> KernelInputGroup<LANES> {
     {
         let mut fields = self.batch.unpack(packed)?.into_iter();
         Ok(std::array::from_fn(|_| fields.by_ref().take(self.input_types.len()).collect()))
+    }
+
+    /// Recovers a fixed number of fields per lane using the given request batch. A generated binder uses this function
+    /// to return each lane in its declared batch order without allocating a vector per request. Like [`Self::unpack`],
+    /// this includes the fields of all vacant lanes.
+    ///
+    /// # Parameters
+    ///
+    ///   - `batch`: Expected signature of one request before grouping.
+    ///   - `packed`: Complete byte vector, eagerly or during staging.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an incompatible request signature or field count before unpacking. Propagates type and domain errors
+    /// from [`KernelInputBatch::unpack`].
+    pub fn unpack_fields<const FIELDS: usize, V>(
+        &self,
+        batch: &KernelInputBatch,
+        packed: &V,
+    ) -> Result<[[V; FIELDS]; LANES], ProgramError>
+    where
+        V: Typed<Type = ArrayType> + Slice + Reshape + ConvertElementType,
+    {
+        if !batch.matches_inputs(&self.input_types) {
+            return Err(TypeError::invalid("input group has a different request batch").into());
+        }
+
+        check_count!("output", self.input_types, FIELDS, ProgramError);
+
+        let mut fields = self.batch.unpack(packed)?.into_iter();
+
+        // Group construction repeated this signature exactly once per lane.
+        Ok(std::array::from_fn(|_| std::array::from_fn(|_| fields.next().unwrap())))
+    }
+
+    /// Validate the entire group before reserving a slot, then copy directly into it in lane order.
+    fn try_pack_lanes<'o, const FIELDS: usize>(
+        &self,
+        buffers: &mut KernelInputBuffers,
+        request: impl Fn(usize) -> &'o KernelPreparedInputs<'o, FIELDS>,
+    ) -> Result<Option<Arc<[u8]>>, ProgramError> {
+        buffers.validate_batch(&self.batch)?;
+        for index in 0..LANES {
+            if !request(index).batch.matches_inputs(&self.input_types) {
+                return Err(TypeError::invalid(format!("input group request {index} has a different batch")).into());
+            }
+        }
+        let fields = (0..LANES).flat_map(|index| request(index).fields.iter().copied());
+        Ok(buffers.try_fill(|destination| self.batch.copy_inputs(destination, fields)))
     }
 }
 
@@ -500,11 +577,9 @@ impl KernelInputBuffers {
         Ok(Self { input_types: Arc::clone(&batch.input_types), slots, next: 0 })
     }
 
-    /// The usual case shares the signature with the binder. Independently specialized binders can agree too.
+    /// Check the slot length in addition to the field types because aligned groups can include padding.
     fn validate_batch(&self, batch: &KernelInputBatch) -> Result<(), ProgramError> {
-        if self.slots[0].len() != batch.byte_len()
-            || (!Arc::ptr_eq(&self.input_types, &batch.input_types) && self.input_types != batch.input_types)
-        {
+        if self.slots[0].len() != batch.byte_len() || !batch.matches_inputs(&self.input_types) {
             return Err(TypeError::invalid("kernel input buffers belong to a different input batch").into());
         }
         Ok(())
@@ -1096,6 +1171,60 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_input_group_try_pack_partial() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U8)]).unwrap();
+        let group = batch.group::<3>(4).unwrap();
+        let mut buffers = KernelInputBuffers::new(group.batch(), 1).unwrap();
+        let first = Array::scalar(1u8).unwrap();
+        let second = Array::scalar(2u8).unwrap();
+        let inactive = Array::scalar(255u8).unwrap();
+        let padding = batch.prepare_inputs([&inactive]).unwrap();
+        let lanes =
+            [Some(batch.prepare_inputs([&first]).unwrap()), None, Some(batch.prepare_inputs([&second]).unwrap())];
+        let packet = group.try_pack_partial(&mut buffers, &lanes, &padding).unwrap().unwrap();
+        assert_eq!(&*packet, &[1, 0, 0, 0, 255, 0, 0, 0, 2]);
+
+        // Empty groups use the same slot and overwrite every previously active lane.
+        let empty = [None, None, None];
+        assert_eq!(group.try_pack_partial(&mut buffers, &empty, &padding), Ok(None));
+        let address = packet.as_ptr();
+        drop(packet);
+        let reused = group.try_pack_partial(&mut buffers, &empty, &padding).unwrap().unwrap();
+        assert_eq!(reused.as_ptr(), address);
+        assert_eq!(&*reused, &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_kernel_input_group_try_pack_partial_mismatch() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U8)]).unwrap();
+        let other = KernelInputBatch::new(vec![ArrayType::scalar(DataType::I8)]).unwrap();
+        let group = batch.group::<2>(4).unwrap();
+        let value = Array::scalar(1u8).unwrap();
+        let signed = Array::scalar(1i8).unwrap();
+        let padding = batch.prepare_inputs([&value]).unwrap();
+        let wrong = other.prepare_inputs([&signed]).unwrap();
+        let full = [Some(batch.prepare_inputs([&value]).unwrap()), Some(batch.prepare_inputs([&value]).unwrap())];
+        let invalid = [None, Some(other.prepare_inputs([&signed]).unwrap())];
+        let mut dense = KernelInputBuffers::new(batch.group::<2>(1).unwrap().batch(), 1).unwrap();
+        assert_eq!(
+            group.try_pack_partial(&mut dense, &[None, None], &padding),
+            Err(TypeError::invalid("kernel input buffers belong to a different input batch").into()),
+        );
+
+        let mut buffers = KernelInputBuffers::new(group.batch(), 1).unwrap();
+        let packet = group.try_pack_partial(&mut buffers, &full, &padding).unwrap().unwrap();
+        assert_eq!(
+            group.try_pack_partial(&mut buffers, &full, &wrong),
+            Err(TypeError::invalid("input group padding has a different batch").into()),
+        );
+        let error = ProgramError::Type(TypeError::invalid("input group request 1 has a different batch"));
+        assert_eq!(group.try_pack_partial(&mut buffers, &invalid, &padding), Err(error.clone()));
+        drop(packet);
+        assert_eq!(group.try_pack_partial(&mut buffers, &invalid, &padding), Err(error));
+        assert_eq!(&*buffers.slots[0], &[1, 0, 0, 0, 1]);
+    }
+
+    #[test]
     fn test_kernel_input_group_unpack() {
         let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::F32)]).unwrap();
         let group = batch.group::<2>(1).unwrap();
@@ -1147,6 +1276,29 @@ mod tests {
             program.interpret(vec![ArrayIrValue::Array(packed)]),
             Ok(vec![ArrayIrValue::Array(second), ArrayIrValue::Array(first)]),
         );
+    }
+
+    #[test]
+    fn test_kernel_input_group_unpack_fields() {
+        let batch = KernelInputBatch::new(vec![ArrayType::scalar(DataType::I16)]).unwrap();
+        let equal = KernelInputBatch::new(vec![ArrayType::scalar(DataType::I16)]).unwrap();
+        let other = KernelInputBatch::new(vec![ArrayType::scalar(DataType::U16)]).unwrap();
+        let group = batch.group::<2>(4).unwrap();
+        let first = Array::scalar(-9i16).unwrap();
+        let second = Array::scalar(3i16).unwrap();
+        let packed = group.batch().pack(&[&first, &second]).unwrap();
+        assert_eq!(group.unpack_fields(&equal, &packed), Ok([[first], [second]]));
+        assert_eq!(
+            group.unpack_fields::<1, _>(&other, &packed),
+            Err(TypeError::invalid("input group has a different request batch").into()),
+        );
+        assert_eq!(
+            group.unpack_fields::<2, _>(&batch, &packed),
+            Err(ProgramError::InvalidOutputCount { expected: 2, actual: 1 }),
+        );
+        let empty = KernelInputBatch::new(vec![]).unwrap();
+        let packet = empty.pack(&[]).unwrap();
+        assert_eq!(empty.group::<2>(1).unwrap().unpack_fields(&empty, &packet), Ok([[], []]));
     }
 
     #[test]

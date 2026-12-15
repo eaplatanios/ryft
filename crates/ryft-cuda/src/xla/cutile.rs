@@ -9,11 +9,11 @@
 //! The [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
 //! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
-//! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration,
-//! including [`lowering_sha256`](crate::kernels::cutile::lowering_sha256), and lowers the [`VerifiedKernel`] again to
-//! verify that the emitted Tile IR bytecode matches the recorded source digest. Before loading the native executable,
-//! [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler and adapter configuration against the
-//! [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
+//! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration
+//! and lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source
+//! digest. Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the
+//! compiler and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler
+//! to run.
 
 use std::borrow::Cow;
 

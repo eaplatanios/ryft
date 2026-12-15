@@ -38,8 +38,10 @@ def prepare(workspace, baseline):
     """Share the working dependencies while keeping both CUDA packages and the lockfile private."""
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml"):
         shutil.copy2(ROOT / name, workspace)
+    # Compare launchers with one compiler. Both copies validate the manifest against its source digest.
     archive = subprocess.check_output(
-        ["git", "archive", baseline, "crates/ryft-cuda/Cargo.toml", "crates/ryft-cuda/src"], cwd=ROOT, timeout=600
+        ["git", "archive", baseline, "crates/ryft-cuda/src", ":(exclude)crates/ryft-cuda/src/kernels"],
+        cwd=ROOT, timeout=600,
     )
     subprocess.run(["tar", "-xf", "-"], cwd=workspace, input=archive, check=True, timeout=600)
     crates = workspace / "crates"
@@ -47,6 +49,8 @@ def prepare(workspace, baseline):
     earlier = current.rename(crates / "ryft-cuda-before")
     shutil.copytree(HERE.parents[1] / "src", current / "src")
     shutil.copy2(HERE.parents[1] / "Cargo.toml", current)
+    shutil.copytree(current / "src/kernels", earlier / "src/kernels")
+    shutil.copy2(current / "Cargo.toml", earlier)
     for crate in (ROOT / "crates").iterdir():
         if crate.name != current.name and (crate / "Cargo.toml").is_file():
             (crates / crate.name).symlink_to(crate, target_is_directory=True)
@@ -57,7 +61,7 @@ def prepare(workspace, baseline):
     manifest = earlier / "Cargo.toml"
     manifest.write_text(manifest.read_text().replace('name = "ryft-cuda"', 'name = "ryft-cuda-before"', 1))
     manifest = current / "Cargo.toml"
-    dependency = 'ryft-cuda-before = { path = "../ryft-cuda-before", features = ["cutile-compiler"] }'
+    dependency = 'ryft-cuda-before = { path = "../ryft-cuda-before", features = ["cutile"] }'
     text = manifest.read_text().replace("[dev-dependencies]", f"[dev-dependencies]\n{dependency}", 1)
     manifest.write_text(text.replace("[features]", "[features]\nbenchmark-crossover = []", 1))
     example = current / "examples" / "launches"
@@ -69,7 +73,7 @@ def prepare(workspace, baseline):
 
 def build(workspace, crossover, check):
     """Build and retain the ordinary executable before patching either temporary graph wrapper."""
-    features = "cutile-compiler"
+    features = "cutile"
     if crossover:
         for name in ("ryft-cuda-before", "ryft-cuda"):
             graph = workspace / "crates" / name / "src/graphs.rs"

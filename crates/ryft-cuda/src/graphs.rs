@@ -474,31 +474,29 @@ enum State {
 pub(super) mod tests {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     use std::time::Instant;
 
     use pretty_assertions::assert_eq;
     #[cfg(feature = "cutile")]
     use ryft_core::{Array, ArrayType, DataType};
     #[cfg(feature = "cutile")]
-    use ryft_kernels::KernelDefinition;
-    #[cfg(feature = "cutile-compiler")]
-    use ryft_kernels::KernelSchedule;
+    use ryft_kernels::{KernelDefinition, KernelSchedule};
     #[cfg(feature = "cutile")]
     use ryft_macros::kernel;
 
     use crate::drivers::tests::{calls, captured_scalars, fail, graph_driver, record, set_stream};
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     use crate::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     use crate::launchers::tests::TestContext;
     #[cfg(feature = "cutile")]
     use crate::launches::tests::shifted_copy;
     use crate::launches::tests::{test_device_pointer, test_stream};
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact};
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     use crate::{CudaKernelLauncher, CudaKernelParameterBinding};
     use crate::{CudaKernelParameterType, CudaScalarType};
 
@@ -716,7 +714,7 @@ pub(super) mod tests {
     #[cfg(feature = "cutile")]
     const WORDS: usize = 4 * 128;
 
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     impl TestContext {
         /// Returns device-wide free bytes. Changes also include module loads and unrelated device activity.
         fn free_bytes(&self) -> usize {
@@ -1173,7 +1171,7 @@ pub(super) mod tests {
 
     // Compare a captured gather followed by an ordinary update to a graph of both kernels and to the uncaptured
     // pair. The grids distinguish the kernels in device traces even though their entry point names are identical.
-    #[cfg(feature = "cutile-compiler")]
+    #[cfg(feature = "cutile")]
     #[test]
     #[ignore = "requires a CUDA device and tileiras"]
     fn test_cuda_kernel_graph_launch_gpu() {

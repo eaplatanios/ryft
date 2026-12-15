@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `inkling2_decode --greedy-steps` for serial validation of device feedback, changing active rows and
+  cancellation. Use `--prompt` with the release tokenizer or `--refresh-output` to change projection weights.
 - Initial release with the Inkling 2 mixed precision training experiment.
 - `inkling2_decode` benchmarks a resident Inkling 2 token step on one device, compares its logits with a
   full-sequence evaluation and optionally checks a cuTile KV update against the ordinary implementation.

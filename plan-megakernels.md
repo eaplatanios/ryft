@@ -12,10 +12,9 @@ remain opt-in. Warp specialization, physical counters and execution on three oth
 hardware access.
 Keep Inkling 2 Mini as a benchmark workload.
 
-The original budget was **23,783 lines across 98 files** for Phases 1–4. Funding every kernel branch
-including service integration brings the estimate to **69,800 lines across 170 files**. If this effort also has
-to supply the missing inference infrastructure, the combined estimate is **184,479 lines across 221 files**.
-The [scope table](#estimates) separates those cases and gives the ranges.
+The original budget was **23,783 lines across 97 files** for Phases 1–4. Funding every kernel branch
+including the benchmark side of service qualification brings the estimate to **68,250 lines across 161 files**.
+The [scope table](#estimates) gives ranges for the existing crates.
 
 The prior megakernels plan completed 27 of 29 items
 through Stage 4. Two are open. Physical traffic and warp stalls belong to **2A** below. Full-checkpoint
@@ -32,7 +31,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 4     | Finite native tile pipeline                | Use the controls from 3              |
 | 5     | Rotating tile loop and warp roles          | Loop implemented, warp roles gated   |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
-| 7     | Full-checkpoint service qualification      | 1–3, selected profile and S1–S3      |
+| 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
 | 8     | Native device communication                | Conditional on a topology bottleneck |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
@@ -42,7 +41,8 @@ This plan numbers new work independently. It does not reset any completed stage.
   of useful overlap before extending the lifetime of asynchronous work. Reopen dynamic claims in 6 only for a
   new payload with demonstrated imbalance. Assess 8 and 9 independently. Stop and retain a negative result when
   a gate fails. Do not spend the rest of a conditional budget to complete a checklist.
-- **Service.** Phase 7 needs a qualified bounded profile and the shared [inference work](#service-prerequisites).
+- **Service.** Phase 7 needs a qualified bounded profile and the
+  [inference work](plan-inference.md#single-worker-service-prerequisites).
   It can run without 5, 6, 8 or 9. The service uses the existing static path until another one qualifies.
 
 A phase is complete when its code, evidence, failure cases, limitations, examples and documentation are
@@ -278,29 +278,21 @@ would require a separate protocol.
 
 ## Phase 7 — Qualify the selected region in service
 
-**Dependency.** Use the embedded engine and benchmark harness from the [shared work](#service-prerequisites).
-These estimates charge Phase 7 only for adding the qualified profile, its controls and attribution.
+**Dependency.** The [inference plan](plan-inference.md#single-worker-service-prerequisites) owns the
+engine, model integration, learner, transport, external baselines and service acceptance criteria.
+Keep this work in the existing crates. Do not add a serving runtime to qualify a kernel.
 
-- [ ] Bind a selected variant and the ordinary fallback to the same service profile. Start with direct
-      gate/up and ordinary down where the compiler and precision match. Revalidate exact outputs, routing,
-      cache state, aliases and cancellation across several contexts, mixed batches and weight generations.
-- [ ] Run the full pinned checkpoint on the same hardware as supported, tuned SGLang and vLLM configurations
-      and the strongest eligible rollout baseline. Freeze resources, quality, traces, lag and SLOs in advance.
-      Separate controlled numerical and optimized quality tracks. Report unsupported scenarios explicitly.
-- [ ] Measure first accepted token at the client, inter-token and inter-burst tails, session goodput,
-      cold start and load recovery. Test open-loop overload, closed-loop tool use, prefix changes, fixed
-      policies and churn. Count all allocated GPU time, discarded work, memory, network costs and drain.
-- [ ] From optimizer completion, measure time to acknowledge K distinct eligible groups at the learner and
-      distinct accepted actions per allocated GPU-second. Include policy publication, grading, retries,
-      retention, failures and stale work. Check synchronous and bounded-lag modes. No credit for duplicates,
-      unacknowledged outputs or groups already queued at the beginning.
+- [x] Exercise changing membership in a fixed-width packet, one compact readback and independent
+      decisions for each page. Require exact agreement on published bytes and generations, including
+      cancellation, and check lane and weight changes with the same compiled program.
+- [ ] Once the service is available, supply the selected kernel and ordinary fallback under one
+      contract. Start with direct gate/up and ordinary down where the precision and compiler match.
+      Verify routing, outputs, aliases and state before collecting paired traces.
+- [ ] Use the [service comparison](plan-inference.md#service-qualification-for-the-kernel-comparison)
+      to attribute measured differences to the kernel. Keep failed signatures on the ordinary path.
 
-**Exit.** Apply the [registered service budgets](plan-inference.md#quantitative-targets-and-cost-budgets).
-Report competitiveness at 95% of the best validated session goodput. Assess leadership separately at 20%
-higher session goodput or 20% less time to consume K groups. Enforce quality, memory, lag and the 5%
-control regression guardrail. Report host-induced steady-state gaps against 5% and extra dense rows against
-10%. Require no per-token compilation, implicit shape synchronization, full-logit readback or pool-sized
-copies in steady state. Keep the Stage 4 service gate open for any unmet required criterion.
+**Exit.** Stage 4 stays open until the registered comparison passes. The
+[kernel checks](#kernel-prerequisites-for-phase-7) alone cannot establish service performance.
 
 ## Phase 8 — One native device communication path
 
@@ -341,31 +333,6 @@ cost or missed optimization is measurable.
 **Exit.** Demonstrate the same correctness and performance as the explicit implementation within the
 declared bounds, including compilation cost and cache reuse. Retain explicit author control.
 
-## Service prerequisites
-
-The [inference plan](plan-inference.md#21-implementation-size-estimate) owns this work. A
-`ryft-inference` crate is planned and absent from this checkout. The estimates below separate a single
-worker group sufficient for the registered Mini workloads from the complete multi-platform inference
-roadmap. Count each shared line once across projects. Reconcile actual files before starting Phase 7.
-
-- [ ] **S1.** Implement the backend-neutral request lifecycle, virtual-clock executor, admission,
-      scheduling, page leases, prefix reuse, transactions, sampling and streaming. Demonstrate cancellation,
-      backpressure, generation changes, fairness and failure-safe reclamation in deterministic tests.
-- [ ] **S2.** Reuse the existing importer, decoder and tokenizer. Provide efficient prefill, paged execution,
-      mixed membership, selected logits, scoring, device feedback, a bounded draft/verify control and the
-      image path for the registered workloads. Keep model semantics in `ryft-models`, serving state in the
-      engine, and backend types in its `xla` module. Verify the full checkpoint against independent fixtures,
-      measure buffer reuse and compare against the serial model before enabling concurrent execution.
-- [ ] **S3.** Integrate real updates and the learner with bounded retention, credit accounting, action
-      provenance, replay and deduplication. Build a measured client transport, trace driver, grading and
-      retry fixtures, external baseline adapters and independent accounting. Require real acknowledgments,
-      timeout handling and a held-out cohort before using the results for Phase 7.
-
-These are projected paths and allowances for one measured deployment, including a benchmark client. They
-exclude a general public serving API, fleet routing, multi-node fault tolerance, additional models and
-platforms, and a replacement for an external engine. Reuse an existing service implementation if it meets
-the same contracts. Add only the missing portion of the shared estimate in that case.
-
 ## Verification and adoption
 
 - [x] Reuse existing operations. Check construction, signatures, effects, references, aliasing, discharge,
@@ -398,17 +365,13 @@ distinct and each line has one owner. Amounts are planning estimates, not predic
 | Scope                       | Files | Production |   Tests |   Docs |   Total |           Range |
 |-----------------------------|------:|-----------:|--------:|-------:|--------:|----------------:|
 | First milestone             |    97 |      4,815 |  16,418 |  2,550 |  23,783 |   15,400–35,700 |
-| Service integration only    |    14 |        350 |   1,925 |    235 |   2,510 |     1,600–3,900 |
-| First milestone and service |   109 |      5,165 |  18,343 |  2,785 |  26,293 |   17,000–39,600 |
+| Service comparison only     |     6 |          5 |     875 |     80 |     960 |       600–1,500 |
+| First milestone and service |   101 |      4,820 |  17,293 |  2,630 |  24,743 |   16,000–37,200 |
 | Conditional work only       |   122 |     12,012 |  26,672 |  4,823 |  43,507 |   23,900–80,500 |
-| All kernel work             |   169 |     17,177 |  45,015 |  7,608 |  69,800 |  41,000–120,100 |
-| Shared prerequisites only   |    64 |     33,331 |  71,347 | 10,001 | 114,679 |  63,000–206,500 |
-| First, service and shared   |   162 |     38,496 |  89,690 | 12,786 | 140,972 |  80,100–246,000 |
-| All work from this tree     |   220 |     50,508 | 116,362 | 17,609 | 184,479 | 104,000–326,500 |
+| All kernel work             |   161 |     16,832 |  43,965 |  7,453 |  68,250 |  40,000–117,700 |
 
-The first four phases stand alone. Adding 7 assumes an available service. The full kernel estimate includes
-every gated branch. The combined estimate also funds the shared prerequisites from this checkout. Do not add
-these cumulative rows together or add the original megakernel and inference budgets to them.
+The first four phases stand alone. Adding 7 assumes an available service. The full kernel estimate
+includes every gated branch. Count each shared path once and do not sum the cumulative rows.
 
 ### Estimates by phase
 
@@ -420,12 +383,9 @@ these cumulative rows together or add the original megakernel and inference budg
 | 4     |    31 |      1,553 |  3,844 |   632 |  6,029 |
 | 5     |    41 |      2,666 |  5,192 |   927 |  8,785 |
 | 6     |    85 |      5,226 | 12,150 | 2,231 | 19,607 |
-| 7     |    14 |        350 |  1,925 |   235 |  2,510 |
+| 7     |     6 |          5 |    875 |    80 |    960 |
 | 8     |    55 |      2,860 |  6,030 | 1,166 | 10,056 |
 | 9     |    30 |      1,260 |  3,300 |   499 |  5,059 |
-| S1    |    16 |     11,383 | 22,213 | 3,501 | 37,097 |
-| S2    |    32 |     16,140 | 30,435 | 4,495 | 51,070 |
-| S3    |    24 |      5,808 | 18,699 | 2,005 | 26,512 |
 
 ### Allocations by task
 
@@ -442,12 +402,9 @@ these cumulative rows together or add the original megakernel and inference budg
 | 6A   | Independent work claims            |    62 |      1,758 |  4,300 |   776 |  6,834 |
 | 6B   | Publication and progress           |    56 |      2,613 |  5,865 | 1,055 |  9,533 |
 | 6C   | Residency and launch contracts     |    27 |        855 |  1,985 |   400 |  3,240 |
-| 7    | Service qualification              |    14 |        350 |  1,925 |   235 |  2,510 |
+| 7    | Service qualification              |     6 |          5 |    875 |    80 |    960 |
 | 8    | Device peer communication          |    55 |      2,860 |  6,030 | 1,166 | 10,056 |
 | 9    | Automatic outlining                |    30 |      1,260 |  3,300 |   499 |  5,059 |
-| S1   | Embedded engine and state          |    16 |     11,383 | 22,213 | 3,501 | 37,097 |
-| S2   | Model and single-worker backend    |    32 |     16,140 | 30,435 | 4,495 | 51,070 |
-| S3   | Updates, learner and baselines     |    24 |      5,808 | 18,699 | 2,005 | 26,512 |
 
 ### Counting and uncertainty
 
@@ -463,7 +420,7 @@ these cumulative rows together or add the original megakernel and inference budg
   follow-up used 15,556 against 10,635. The
   composition work used 10,118 against 20,027. Test reuse, diagnostic
   coverage and backend admission account for considerable uncertainty. Do not apply a uniform test ratio.
-- Allow 65–150% on 1–4, 55–185% on 5, 6, 8 and 9, 65–155% on 7, and 55–180% on S1–S3.
+- Allow 65–150% on 1–4, 55–185% on 5, 6, 8 and 9, and 65–155% on 7.
   Sum the corresponding bounds and round outward to hundreds. These are planning ranges. Individual file
   estimates are less certain than aggregates. Hardware access, profiler permissions, numerical mismatches,
   unsuccessful experiments and platform bring-up can dominate elapsed time with little surviving code.
@@ -474,11 +431,9 @@ these cumulative rows together or add the original megakernel and inference budg
 ## File estimates
 
 Each table uses paths relative to the indicated crate.
-A bare phase number in the Items column includes all its tasks. The kernel tables charge Phase 7 only
-for integration with the shared service. The final tables show its prerequisites. Shared paths can have
-distinct allocations in each.
-`Existing` includes files already in the working tree. `New` indicates a proposed file. `Planned` refers to
-a future path under `ryft-inference`. Preserve module ownership and use `mod.rs` for modules with children.
+A bare phase number in the Items column includes all its tasks. Phase 7 covers the kernel comparison
+in the existing benchmark crate. `Existing` includes files already in the working tree and `New`
+indicates a proposed file. Preserve module ownership and use `mod.rs` for modules with children.
 
 ### Kernel work by file
 
@@ -751,144 +706,14 @@ a future path under `ryft-inference`. Preserve module ownership and use `mod.rs`
 
 </details>
 
-<details>
-<summary>crates/ryft-inference · 8 files · 1,550 lines</summary>
-
-| Path                     | Status  | Items | Prod | Tests | Docs | Total |
-|--------------------------|---------|-------|-----:|------:|-----:|------:|
-| `README.md`              | Planned | 7     |    0 |     0 |   55 |    55 |
-| `src/conformance.rs`     | Planned | 7     |    0 |   295 |    0 |   295 |
-| `src/rollouts.rs`        | Planned | 7     |   30 |   135 |   10 |   175 |
-| `src/scheduling.rs`      | Planned | 7     |   40 |   110 |   10 |   160 |
-| `src/xla/execution.rs`   | Planned | 7     |   85 |   170 |   20 |   275 |
-| `src/xla/megakernels.rs` | Planned | 7     |  110 |   200 |   35 |   345 |
-| `src/xla/mod.rs`         | Planned | 7     |    5 |     0 |    5 |    10 |
-| `src/xla/profiles.rs`    | Planned | 7     |   75 |   140 |   20 |   235 |
-| Total                    |         |       |  345 | 1,050 |  155 | 1,550 |
-
-</details>
-
-### Shared service work by file
-
-<details>
-<summary>crates/ryft-xla · 5 files · 2,381 lines</summary>
-
-| Path                          | Status   | Items | Prod | Tests | Docs | Total |
-|-------------------------------|----------|-------|-----:|------:|-----:|------:|
-| `CHANGELOG.md`                | Existing | S2    |    0 |     0 |    6 |     6 |
-| `src/arrays/retained.rs`      | Existing | S2    |  140 |   330 |   40 |   510 |
-| `src/arrays/transfers.rs`     | Existing | S2    |  175 |   380 |   45 |   600 |
-| `src/compilation/analysis.rs` | Existing | S2    |  145 |   310 |   40 |   495 |
-| `src/execution.rs`            | Existing | S2    |  225 |   480 |   65 |   770 |
-| Total                         |          |       |  685 | 1,500 |  196 | 2,381 |
-
-</details>
-
-<details>
-<summary>crates/ryft-pjrt · 2 files · 319 lines</summary>
-
-| Path              | Status   | Items | Prod | Tests | Docs | Total |
-|-------------------|----------|-------|-----:|------:|-----:|------:|
-| `CHANGELOG.md`    | Existing | S2    |    0 |     0 |    4 |     4 |
-| `src/programs.rs` | Existing | S2    |   95 |   195 |   25 |   315 |
-| Total             |          |       |   95 |   195 |   29 |   319 |
-
-</details>
-
-<details>
-<summary>crates/ryft-experiments · 15 files · 9,502 lines</summary>
-
-| Path                                    | Status   | Items | Prod | Tests | Docs | Total |
-|-----------------------------------------|----------|-------|-----:|------:|-----:|------:|
-| `Cargo.toml`                            | Existing | S3    |   18 |     6 |    0 |    24 |
-| `README.md`                             | Existing | S3    |    0 |     0 |  310 |   310 |
-| `src/bin/inkling2_training.rs`          | Existing | S3    |  145 |   235 |   40 |   420 |
-| `src/inkling2.rs`                       | Existing | S3    |  495 |   985 |  120 | 1,600 |
-| `src/inkling2_decode/client.rs`         | New      | S3    |    0 |   840 |    0 |   840 |
-| `src/inkling2_decode/cohorts.rs`        | New      | S3    |    0 | 1,220 |    0 | 1,220 |
-| `src/inkling2_decode/learner.rs`        | New      | S3    |    0 | 1,340 |    0 | 1,340 |
-| `src/inkling2_decode/metrics.rs`        | New      | S3    |    0 |   880 |    0 |   880 |
-| `src/inkling2_decode/mod.rs`            | Existing | S3    |    0 |    20 |    0 |    20 |
-| `src/inkling2_decode/traces.rs`         | New      | S3    |    0 |   845 |    0 |   845 |
-| `tools/inkling2_baselines.py`           | New      | S3    |    0 |   750 |    0 |   750 |
-| `tools/inkling2_baselines_test.py`      | New      | S3    |    0 |   465 |    0 |   465 |
-| `tools/inkling2_requirements.txt`       | New      | S3    |    0 |    18 |    0 |    18 |
-| `tools/inkling2_service_report.py`      | New      | S3    |    0 |   435 |    0 |   435 |
-| `tools/inkling2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
-| Total                                   |          |       |  658 | 8,374 |  470 | 9,502 |
-
-</details>
-
-<details>
-<summary>crates/ryft-inference · 29 files · 90,079 lines</summary>
-
-| Path                         | Status  | Items      |   Prod |  Tests |  Docs |  Total |
-|------------------------------|---------|------------|-------:|-------:|------:|-------:|
-| `CHANGELOG.md`               | Planned | S1         |      0 |      0 |    18 |     18 |
-| `Cargo.toml`                 | Planned | S1         |     70 |     18 |     8 |     96 |
-| `README.md`                  | Planned | S1, S2, S3 |      0 |      0 |   480 |    480 |
-| `src/conformance.rs`         | Planned | S1, S3     |    975 |  2,745 |   190 |  3,910 |
-| `src/engines.rs`             | Planned | S1, S3     |  1,980 |  3,540 |   555 |  6,075 |
-| `src/executors.rs`           | Planned | S1         |    930 |  1,670 |   280 |  2,880 |
-| `src/lib.rs`                 | Planned | S1         |     90 |     65 |   165 |    320 |
-| `src/publication.rs`         | Planned | S3         |  1,230 |  2,340 |   340 |  3,910 |
-| `src/requests.rs`            | Planned | S1         |  1,100 |  2,070 |   365 |  3,535 |
-| `src/rollouts.rs`            | Planned | S3         |  1,650 |  3,210 |   475 |  5,335 |
-| `src/sampling.rs`            | Planned | S1         |    820 |  1,650 |   215 |  2,685 |
-| `src/scheduling.rs`          | Planned | S1, S3     |  2,120 |  4,195 |   550 |  6,865 |
-| `src/speculation.rs`         | Planned | S2         |    830 |  1,660 |   235 |  2,725 |
-| `src/states/mod.rs`          | Planned | S1         |  1,220 |  2,440 |   335 |  3,995 |
-| `src/states/pages.rs`        | Planned | S1         |  1,270 |  2,680 |   350 |  4,300 |
-| `src/states/prefixes.rs`     | Planned | S1         |    960 |  1,830 |   225 |  3,015 |
-| `src/states/transactions.rs` | Planned | S1, S3     |  1,070 |  2,265 |   345 |  3,680 |
-| `src/xla/attention.rs`       | Planned | S2         |    980 |  1,870 |   250 |  3,100 |
-| `src/xla/decode.rs`          | Planned | S2         |    870 |  1,585 |   265 |  2,720 |
-| `src/xla/execution.rs`       | Planned | S2, S3     |  1,695 |  2,880 |   440 |  5,015 |
-| `src/xla/experts.rs`         | Planned | S2         |  1,120 |  2,150 |   265 |  3,535 |
-| `src/xla/mod.rs`             | Planned | S2         |    380 |    610 |   125 |  1,115 |
-| `src/xla/prefill.rs`         | Planned | S2         |    755 |  1,310 |   190 |  2,255 |
-| `src/xla/profiles.rs`        | Planned | S2         |    910 |  1,830 |   240 |  2,980 |
-| `src/xla/sampling.rs`        | Planned | S2         |    510 |    945 |   115 |  1,570 |
-| `src/xla/scoring.rs`         | Planned | S2         |    690 |  1,310 |   175 |  2,175 |
-| `src/xla/speculation.rs`     | Planned | S2         |    790 |  1,420 |   190 |  2,400 |
-| `src/xla/states.rs`          | Planned | S2         |  1,460 |  2,690 |   380 |  4,530 |
-| `src/xla/weights.rs`         | Planned | S2, S3     |  1,630 |  2,830 |   400 |  4,860 |
-| Total                        |         |            | 28,105 | 53,808 | 8,166 | 90,079 |
-
-</details>
-
-<details>
-<summary>crates/ryft-models · 11 files · 12,375 lines</summary>
-
-| Path                            | Status   | Items |  Prod | Tests |  Docs |  Total |
-|---------------------------------|----------|-------|------:|------:|------:|-------:|
-| `CHANGELOG.md`                  | Existing | S2    |     0 |     0 |    12 |     12 |
-| `README.md`                     | Existing | S2    |     0 |     0 |    95 |     95 |
-| `src/experts.rs`                | Existing | S2    |   250 |   525 |    65 |    840 |
-| `src/inkling2/configuration.rs` | Existing | S2    |    95 |   185 |    28 |    308 |
-| `src/inkling2/decoder.rs`       | Existing | S2    |   685 | 1,420 |   215 |  2,320 |
-| `src/inkling2/draft.rs`         | New      | S2    |   810 | 1,390 |   185 |  2,385 |
-| `src/inkling2/importer.rs`      | Existing | S2    |   285 |   640 |    85 |  1,010 |
-| `src/inkling2/mod.rs`           | Existing | S2    |    80 |   120 |    45 |    245 |
-| `src/inkling2/scoring.rs`       | New      | S2    |   440 |   860 |    95 |  1,395 |
-| `src/inkling2/vision.rs`        | New      | S2    |   970 | 1,950 |   240 |  3,160 |
-| `src/renderers/inkling2.rs`     | Existing | S2    |   170 |   380 |    55 |    605 |
-| Total                           |          |       | 3,785 | 7,470 | 1,120 | 12,375 |
-
-</details>
-
-<details>
-<summary>Workspace root · 2 files · 23 lines</summary>
-
-| Path         | Status   | Items | Prod | Tests | Docs | Total |
-|--------------|----------|-------|-----:|------:|-----:|------:|
-| `Cargo.toml` | Existing | S1    |    3 |     0 |    0 |     3 |
-| `README.md`  | Existing | S1    |    0 |     0 |   20 |    20 |
-| Total        |          |       |    3 |     0 |   20 |    23 |
-
-</details>
-
 ## Implementation status
+
+### Kernel prerequisites for Phase 7
+
+The [kernel fixture](crates/experimental/src/kernels/service.rs) exercises partial grouped inputs,
+private replacement pages, a bounded result transfer and publication after cancellation. The
+[Mini experiment](crates/ryft-experiments/README.md) compares device feedback with serial execution
+using contiguous caches. These are correctness checks. The service comparison remains open.
 
 ### What changed
 
@@ -1303,8 +1128,7 @@ allow roughly 5,000–8,000 more nonblank lines for lifetimes across windows, na
 consumers, warp roles and their qualification. Reassess after selecting the hardware and instruction family.
 The original budgets for Phases 6, 8 and 9 total 34,722 lines. The conditional Phase 6 budgets include
 device protocols that the measurements did not justify. Re-estimate them if a workload opens those gates.
-Keep 2,510 lines for Phase 7 integration once a service exists. Shared service prerequisites remain a
-separate 114,679-line estimate.
+Keep 960 lines for the Phase 7 kernel comparison once the service is available.
 
 ## Historical baseline
 

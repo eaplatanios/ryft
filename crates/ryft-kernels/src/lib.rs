@@ -106,7 +106,7 @@
 //! When all buffers are busy it returns `Ok(None)`. Queue work such as asynchronous readback with
 //! [`KernelSubmission::then`] or [`KernelPageSubmission::then`]. The resulting submission keeps the program and any
 //! page reservations alive until every stage completes. Use [`KernelReadback`] to recover a reusable destination from
-//! a single-use transfer event.
+//! a single-use transfer event. [`KernelReadbackBuffers`] bounds the number of simultaneous destinations.
 //!
 //! To overlap work across independent requests, pass a [`KernelPipeline`] to `binder.try_submit` and give each request
 //! a key. The pipeline limits outstanding submissions and upload buffers. Collect results by key, since independent
@@ -549,7 +549,7 @@ pub use operations::{
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
-pub use readback::KernelReadback;
+pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
 pub use transforms::{KernelBatch, KernelTransformError};

@@ -4,6 +4,7 @@
 //! starts with the same resident parameters, token IDs, activity mask and cache. The host waits for all results
 //! before dispatching another invocation. The report separates submission and waiting, and retains paired timings.
 //! Transfers, compilation, prefix construction, warmup and comparison to a full sequence run outside that interval.
+//! A separate greedy validation mode feeds selected tokens back on device and checks against a serial decoder.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -12,17 +13,17 @@ use std::time::Instant;
 
 use ryft_checkpoints::{CheckpointError, Importer, LeafHandler, SafetensorsCheckpoint, XlaLeafHandler};
 use ryft_core::{
-    Array as HostArray, ArrayType, ConvertElementType, DataType, Execution, MeshAxis, MeshAxisType, ParameterPath,
-    Parameterized, Slice, Typed, bf16,
+    ArgMax, Array as HostArray, ArrayType, ConvertElementType, DataType, Execution, MeshAxis, MeshAxisType, Neg,
+    ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed, bf16,
 };
 use ryft_experiments::inkling2::Inkling2Batch;
 #[cfg(feature = "cutile")]
 use ryft_experiments::inkling2_decode::DirectExpertProjector;
-use ryft_models::FloatingExpertProjector;
 use ryft_models::inkling2::{
     INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, Inkling2Importer,
     Inkling2Inputs, inkling_2_mini_manifest,
 };
+use ryft_models::{FloatingExpertProjector, HuggingFaceTokenizer, SpecialTokenHandling, Tokenizer};
 use ryft_xla::{
     Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, ExecutableFunction, Platform, Session,
 };
@@ -42,6 +43,9 @@ usage: inkling2_decode [options]
   --shared-prefix <count>      leading tokens common to every row (default: 0)
   --seed <number>              seed for inputs and random weights (default: 0)
   --samples <count>            paired measurements after warmup (default: 16)
+  --greedy-steps <count>       validate this many greedy predictions per row instead of timing a step
+  --prompt <text>              literal Mini prompt per row for greedy validation (repeat for a batch)
+  --refresh-output             repeat greedy validation after negating the output projection on device
   --append-kernel              use the cuTile cache update (requires cutile and CUDA)
   --compare-projections        compare expert and vocabulary projections (requires cutile and CUDA)
   --compare-gate-up            require bitwise agreement on one row with direct gate and up (requires cutile and CUDA)
@@ -59,6 +63,18 @@ type StepOutputs<P> = (P, Inkling2Cache<P>);
 
 /// The executable accepts all weights and state at runtime.
 type Step = ExecutableFunction<StepInputs<ArrayType>, StepOutputs<ArrayType>>;
+
+/// Three arrays for choosing the next input on the device.
+type Selection<P> = (P, P, P);
+
+/// Keep the decoder executable identical to the serial control when testing ordinary feedback.
+struct GreedyStep {
+    /// Decodes the current tokens and advances the cache.
+    decoder: Step,
+
+    /// Maps logits, prompt tokens and a prompt mask to predictions, log probabilities and next inputs.
+    select: ExecutableFunction<Selection<ArrayType>, Selection<ArrayType>>,
+}
 
 /// A single static choice for the compiled step. The vocabulary control keeps ordinary routing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -236,6 +252,23 @@ fn parse<T: std::str::FromStr>(name: &str, value: Option<String>) -> Result<T, B
     value.parse().map_err(|_| format!("invalid value `{value}` for option `{name}`").into())
 }
 
+/// Encodes literal text without interpreting control strings or adding a conversation template.
+fn encode_prompt(
+    tokenizer: &impl Tokenizer,
+    text: &str,
+    vocabulary: usize,
+    capacity: usize,
+) -> Result<Vec<i32>, Box<dyn Error>> {
+    let tokens = tokenizer.encode(text, SpecialTokenHandling::Literal)?;
+    if tokens.is_empty() || tokens.len() > capacity || capacity > i32::MAX as usize {
+        return Err("a prompt must be nonempty and fit in an i32-sized cache".into());
+    }
+    if tokens.iter().any(|&id| id as usize >= vocabulary) || tokenizer.decode(&tokens, false)? != text {
+        return Err("the Mini tokenizer must recover the literal prompt using the decoder vocabulary".into());
+    }
+    Ok(tokens.into_iter().map(i32::try_from).collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Checks the schedule and broadcasts a single prefix length to every row.
 fn prefixes(batch: usize, capacity: usize, lengths: &str, shared: usize) -> Result<Vec<usize>, Box<dyn Error>> {
     let mut lengths = lengths.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()?;
@@ -397,6 +430,15 @@ fn timings(samples: &[u64]) -> Value {
     json!({"samples": samples, "p50": percentile(50), "p95": percentile(95), "p99": percentile(99)})
 }
 
+/// Locates the output projection by its checkpoint name, independent of the Rust parameter layout.
+fn unembedding_path(configuration: &Inkling2Configuration) -> Result<ParameterPath, Box<dyn Error>> {
+    Inkling2Decoder::specification(configuration)
+        .named_parameters()
+        .find(|(_, leaf)| leaf.name() == "model.llm.unembed.weight")
+        .map(|(path, _)| path)
+        .ok_or_else(|| "missing vocabulary projection".into())
+}
+
 /// Prepares exactly the usable vocabulary of one immutable decoder. Replacing the decoder requires another
 /// preparation, even if every weight has the same type and shape as in the previous generation.
 fn prepare_vocabulary(
@@ -406,11 +448,7 @@ fn prepare_vocabulary(
     options: CompilationOptions,
     report: &mut Value,
 ) -> Result<Inkling2Decoder<Array>, Box<dyn Error>> {
-    let specification = Inkling2Decoder::specification(configuration);
-    let (unembedding, _) = specification
-        .named_parameters()
-        .find(|(_, leaf)| leaf.name() == "model.llm.unembed.weight")
-        .ok_or("missing vocabulary projection")?;
+    let unembedding = unembedding_path(configuration)?;
     let rows = configuration.usable_vocabulary_size();
     decoder.clone().try_map_named_parameters(|path, array| {
         if *path != unembedding {
@@ -430,6 +468,31 @@ fn prepare_vocabulary(
         let prepared = function.execute_async(session, array).r#await()?;
         report["preparation_seconds"] = json!(start.elapsed().as_secs_f64());
         Ok(prepared)
+    })
+}
+
+/// Changes the output projection without changing its type. The next run reuses the compiled steps
+/// and starts from the original empty cache.
+fn negate_vocabulary(
+    session: &Session,
+    configuration: &Inkling2Configuration,
+    decoder: Inkling2Decoder<Array>,
+    options: CompilationOptions,
+) -> Result<Inkling2Decoder<Array>, Box<dyn Error>> {
+    let unembedding = unembedding_path(configuration)?;
+    decoder.try_map_named_parameters(|path, array| {
+        if *path != unembedding {
+            return Ok(array);
+        }
+        let negate = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, weight| Ok(Neg::neg(&weight)?),
+            vec![],
+            array.r#type().into_owned(),
+            session,
+            options.clone(),
+        )?
+        .into_executable();
+        Ok(negate.execute_async(session, array).r#await()?)
     })
 }
 
@@ -477,6 +540,216 @@ fn cancel<T, E>(pending: Execution<T, E>) -> Result<u64, E> {
     Ok(start.elapsed().as_nanos() as u64)
 }
 
+/// Selects the compiler for the cache or projection kernels used by this variant.
+fn step_options(
+    session: &Session,
+    options: CompilationOptions,
+    variant: Variant,
+) -> Result<CompilationOptions, Box<dyn Error>> {
+    #[cfg(feature = "cutile")]
+    if matches!(variant, Variant::Append | Variant::DirectShared | Variant::DirectGrouped) {
+        return Ok(options.with_kernel_compiler_binding(ryft_experiments::inkling2_decode::binding(session.client())?));
+    }
+    #[cfg(not(feature = "cutile"))]
+    let _ = (session, variant);
+    Ok(options)
+}
+
+/// Stages the same decoder body for the timing and feedback paths.
+fn stage_step(
+    configuration: &Inkling2Configuration,
+    (decoder, tokens, active, cache): StepInputs<ArrayCompilationTracer>,
+    variant: Variant,
+) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
+    let projector = FloatingExpertProjector::new(configuration.compute_type());
+    match variant {
+        Variant::Ordinary | Variant::PreparedVocabulary => {
+            decoder.decode_step(configuration, &projector, &tokens, &active, &cache)
+        }
+        #[cfg(feature = "cutile")]
+        Variant::Append => decoder.decode_step_with_append(
+            configuration,
+            &projector,
+            &tokens,
+            &active,
+            &cache,
+            ryft_experiments::inkling2_decode::append,
+        ),
+        #[cfg(feature = "cutile")]
+        Variant::DirectShared | Variant::DirectGrouped => {
+            let direct = DirectExpertProjector::new(variant == Variant::DirectGrouped);
+            decoder.decode_step(configuration, &direct, &tokens, &active, &cache)
+        }
+        #[cfg(not(feature = "cutile"))]
+        _ => unreachable!("checked the feature before initializing XLA"),
+    }
+}
+
+/// Compile selection separately so consuming logits on the device cannot change the decoder's BF16 lowering.
+/// For greedy decoding the maximum log probability is exactly the selected token's model log probability.
+fn compile_greedy(
+    session: &Session,
+    decoder: Step,
+    inputs: &StepInputs<Array>,
+    options: CompilationOptions,
+) -> Result<GreedyStep, Box<dyn Error>> {
+    let logits = decoder.output_types()[0].clone();
+    let select = CompiledFunction::<Selection<ArrayType>, Selection<ArrayType>>::compile(
+        |_, _, (logits, prompt, forced): Selection<ArrayCompilationTracer>| {
+            let next = logits.argmax(2)?;
+            let score = logits.log_softmax(2)?.reduce_max(&[2])?;
+            let feedback = forced.select(&prompt, &next)?;
+            Ok((next, score, feedback))
+        },
+        vec![],
+        (logits, inputs.1.r#type().into_owned(), inputs.2.r#type().into_owned()),
+        session,
+        options,
+    )?;
+    Ok(GreedyStep { decoder, select: select.into_executable() })
+}
+
+/// Chooses the first maximum independently on the host and normalizes in double precision.
+fn greedy_reference(logits: &[f32]) -> Result<(i32, f64), Box<dyn Error>> {
+    if logits.is_empty() || logits.iter().any(|value| !value.is_finite()) {
+        return Err("expected finite logits over a nonempty vocabulary".into());
+    }
+    let mut token = 0;
+    for index in 1..logits.len() {
+        if logits[index] > logits[token] {
+            token = index;
+        }
+    }
+    let maximum = f64::from(logits[token]);
+    let normalizer = logits.iter().map(|&value| (f64::from(value) - maximum).exp()).sum::<f64>();
+    Ok((token.try_into()?, -normalizer.ln()))
+}
+
+/// Prompt rows and prediction counts shared by the mixed batch and its serial control.
+struct GreedyBatch<'a> {
+    /// Each prompt ends at its row's prefix length, inclusive.
+    rows: &'a [Vec<i32>],
+
+    /// Number of prompt tokens before the one that yields the first prediction.
+    lengths: &'a [usize],
+
+    /// Number of predictions requested per row.
+    steps: usize,
+}
+
+impl GreedyBatch<'_> {
+    /// The last token of each prompt yields its first prediction. In later turns only the previous device
+    /// prediction feeds the model. Finished rows stay inactive while the longest row completes.
+    fn inputs(&self, turn: usize) -> Result<(HostArray, HostArray, HostArray), Box<dyn Error>> {
+        let Self { rows, lengths, steps } = *self;
+        let tokens = rows.iter().zip(lengths).map(|(row, &length)| if turn <= length { row[turn] } else { 0 });
+        let active = lengths.iter().map(|&length| turn < length + steps);
+        let forced = lengths.iter().map(|&length| turn <= length);
+        Ok((
+            HostArray::matrix(rows.len(), 1, tokens.collect())?,
+            HostArray::matrix(rows.len(), 1, active.collect())?,
+            HostArray::matrix(rows.len(), 1, forced.collect())?,
+        ))
+    }
+
+    /// Verifies a mixed batch against one active row at a time. Keeping the static width also keeps the expert
+    /// projection algorithm fixed. The serial path downloads full logits and uses only its own predictions.
+    fn validate(
+        &self,
+        session: &Session,
+        handler: &XlaLeafHandler<'_>,
+        candidate: &GreedyStep,
+        ordinary: &Step,
+        inputs: &StepInputs<Array>,
+    ) -> Result<Value, Box<dyn Error>> {
+        let Self { rows, lengths, steps } = *self;
+        let batch = rows.len();
+        let turns = lengths.iter().max().unwrap() + steps;
+        let mut tokens = vec![Vec::new(); batch];
+        let mut scores = vec![Vec::new(); batch];
+        let mut cache = inputs.3.clone();
+        let (mut current, mut active, _) =
+            self.inputs(0)?.try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+        let mut drain_nanos = 0;
+        let first_prediction = *lengths.iter().min().unwrap();
+        for turn in 0..turns {
+            let arguments = (inputs.0.clone(), current, active, cache);
+            if turn == first_prediction {
+                // Discard one submitted prediction before publishing it. The retry reads the very same inputs.
+                drain_nanos = cancel(candidate.decoder.execute_async(session, arguments.clone()))?;
+            }
+            let (logits, updated) = candidate.decoder.execute_async(session, arguments).r#await()?;
+            let (prompt, enabled, forced) =
+                self.inputs(turn + 1)?.try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+            let (next, score, feedback) =
+                candidate.select.execute_async(session, (logits, prompt, forced)).r#await()?;
+            if turn >= first_prediction {
+                let ids = next.copy_to_host()?.elements::<i32>()?;
+                let values = score.copy_to_host()?.elements::<f32>()?;
+                for (row, &length) in lengths.iter().enumerate() {
+                    if (length..length + steps).contains(&turn) {
+                        tokens[row].push(ids[row]);
+                        scores[row].push(values[row]);
+                    }
+                }
+            }
+            current = feedback;
+            active = enabled;
+            cache = updated;
+        }
+        let actual = snapshot(&cache)?;
+        drop(cache);
+        let computed = actual.lengths().elements::<i32>()?;
+        if !computed.iter().zip(lengths).all(|(&count, &length)| count as usize == length + steps) {
+            return Err("the greedy cache lengths do not match the committed inputs".into());
+        }
+        let mut reference = inputs.3.clone();
+        let mut max_error = 0.0f64;
+        for (row, &length) in lengths.iter().enumerate() {
+            let active = HostArray::matrix(batch, 1, (0..batch).map(|index| index == row).collect())?
+                .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+            let mut prompt = rows[row][..=length].iter().copied();
+            let mut token = 0;
+            for turn in 0..length + steps {
+                let mut ids = vec![0i32; batch];
+                ids[row] = prompt.next().unwrap_or(token);
+                let ids = HostArray::matrix(batch, 1, ids)?
+                    .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+                let arguments = (inputs.0.clone(), ids, active.clone(), reference);
+                let (result, updated) = ordinary.execute_async(session, arguments).r#await()?;
+                reference = updated;
+                if turn >= length {
+                    let logits = result.copy_to_host()?.elements::<f32>()?;
+                    let width = logits.len() / batch;
+                    let (id, score) = greedy_reference(&logits[row * width..(row + 1) * width])?;
+                    let index = turn - length;
+                    let error = (f64::from(scores[row][index]) - score).abs();
+                    if id != tokens[row][index] || !error.is_finite() || error > 2e-5 {
+                        return Err(format!(
+                            "greedy mismatch at row {row}, prediction {index}, expected {id} ({score}), \
+                             got {} ({})",
+                            tokens[row][index], scores[row][index]
+                        )
+                        .into());
+                    }
+                    max_error = max_error.max(error);
+                    token = id;
+                }
+            }
+        }
+        let differences = state_differences(&actual, &snapshot(&reference)?);
+        if !differences.is_empty() {
+            return Err(format!("greedy cache differs from serial execution at {}", differences[0]).into());
+        }
+        Ok(json!({
+            "tokens": tokens, "model_log_probabilities": scores, "max_log_probability_error": max_error,
+            "computed_lengths": computed, "cancel_drain_ns": drain_nanos, "turns": turns,
+            "serial_cache_exact": true, "serial_tokens_exact": true,
+            "prediction_download_bytes": (turns - first_prediction) * batch * (size_of::<i32>() + size_of::<f32>()),
+        }))
+    }
+}
+
 /// Compiles one shape. The implementation choice is static and the current lengths are resident arguments.
 fn compile_step(
     session: &Session,
@@ -485,38 +758,9 @@ fn compile_step(
     options: CompilationOptions,
     variant: Variant,
 ) -> Result<Step, Box<dyn Error>> {
-    #[cfg(feature = "cutile")]
-    let options = if matches!(variant, Variant::Append | Variant::DirectShared | Variant::DirectGrouped) {
-        options.with_kernel_compiler_binding(ryft_experiments::inkling2_decode::binding(session.client())?)
-    } else {
-        options
-    };
-    let projector = FloatingExpertProjector::new(configuration.compute_type());
+    let options = step_options(session, options, variant)?;
     let function = CompiledFunction::<StepInputs<ArrayType>, StepOutputs<ArrayType>>::compile(
-        |_, _, (decoder, tokens, active, cache): StepInputs<ArrayCompilationTracer>| {
-            let output = match variant {
-                Variant::Ordinary | Variant::PreparedVocabulary => {
-                    decoder.decode_step(configuration, &projector, &tokens, &active, &cache)?
-                }
-                #[cfg(feature = "cutile")]
-                Variant::Append => decoder.decode_step_with_append(
-                    configuration,
-                    &projector,
-                    &tokens,
-                    &active,
-                    &cache,
-                    ryft_experiments::inkling2_decode::append,
-                )?,
-                #[cfg(feature = "cutile")]
-                Variant::DirectShared | Variant::DirectGrouped => {
-                    let direct = DirectExpertProjector::new(variant == Variant::DirectGrouped);
-                    decoder.decode_step(configuration, &direct, &tokens, &active, &cache)?
-                }
-                #[cfg(not(feature = "cutile"))]
-                _ => unreachable!("checked the feature before initializing XLA"),
-            };
-            Ok(output)
-        },
+        |_, _, inputs| Ok(stage_step(configuration, inputs, variant)?),
         vec![],
         inputs.clone().map_parameters(|array| array.r#type().into_owned())?,
         session,
@@ -679,12 +923,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut checkpoint = None;
     let mut mini = None;
     let mut compute_type = DataType::BF16;
-    let mut batch = 1;
+    let mut batch = None;
     let mut capacity = 16;
-    let mut lengths = "3".to_string();
+    let mut lengths = None;
+    let mut prompts = Vec::new();
     let mut shared = 0;
     let mut seed = 0;
     let mut samples = 16;
+    let mut greedy_steps = None;
+    let mut refresh_output = false;
     let mut append_kernel = false;
     let mut projections = None;
     let mut reverse = false;
@@ -712,12 +959,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     value => return Err(format!("unknown compute data type `{value}`").into()),
                 };
             }
-            "--batch-size" => batch = parse(&argument, arguments.next())?,
+            "--batch-size" => batch = Some(parse::<usize>(&argument, arguments.next())?),
             "--capacity" => capacity = parse(&argument, arguments.next())?,
-            "--prefix-lengths" => lengths = parse(&argument, arguments.next())?,
+            "--prefix-lengths" => lengths = Some(parse::<String>(&argument, arguments.next())?),
+            "--prompt" => prompts.push(parse::<String>(&argument, arguments.next())?),
             "--shared-prefix" => shared = parse(&argument, arguments.next())?,
             "--seed" => seed = parse(&argument, arguments.next())?,
             "--samples" => samples = parse(&argument, arguments.next())?,
+            "--greedy-steps" => greedy_steps = Some(parse::<usize>(&argument, arguments.next())?),
+            "--refresh-output" => refresh_output = true,
             "--append-kernel" => append_kernel = true,
             "--compare-projections" | "--compare-gate-up" | "--compare-down" => {
                 let mode = match argument.as_str() {
@@ -744,6 +994,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    if refresh_output && greedy_steps.is_none() {
+        return Err("option `--refresh-output` requires `--greedy-steps`".into());
+    }
+    if greedy_steps.is_some() && (skip_reference || projections.is_some()) {
+        return Err("greedy validation requires its serial reference and a separate run from projections".into());
+    }
     if samples == 0 {
         return Err("expected at least one timed sample".into());
     }
@@ -789,6 +1045,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     .with_compute_type(compute_type);
     configuration.validate()?;
+    let batch = batch.unwrap_or_else(|| prompts.len().max(1));
+    let mut encoded = None;
+    let lengths = if prompts.is_empty() {
+        prefixes(batch, capacity, lengths.as_deref().unwrap_or("3"), shared)?
+    } else {
+        let directory = mini.as_ref().ok_or("literal prompts require the Mini tokenizer")?;
+        if batch != prompts.len() || greedy_steps.is_none() || lengths.is_some() || shared != 0 {
+            return Err("pass one prompt per row with --greedy-steps and omit synthetic prefix options".into());
+        }
+        let tokenizer = HuggingFaceTokenizer::from_file(directory.join("tokenizer.json"))?;
+        let rows = prompts
+            .iter()
+            .map(|text| encode_prompt(&tokenizer, text, configuration.usable_vocabulary_size(), capacity))
+            .collect::<Result<Vec<_>, _>>()?;
+        let lengths = rows.iter().map(|row| row.len() - 1).collect::<Vec<_>>();
+        encoded = Some(rows);
+        lengths
+    };
     let storage = Storage::new(&configuration, batch, capacity)?;
     let mut budget_bytes = storage.budget_bytes(append_kernel, checkpoint.is_none());
     #[cfg(feature = "cutile")]
@@ -805,10 +1079,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     if projections.is_some() {
         budget_bytes += storage.projection_bytes(variants.len(), prepared_bytes);
     }
+    if greedy_steps.is_some() {
+        // The initial cache stays live alongside two serial buffers and the host copy of the candidate.
+        budget_bytes += (if append_kernel { 1 } else { 2 }) * storage.cache_bytes as u128;
+        if refresh_output {
+            budget_bytes += (configuration.vocabulary_size() * configuration.hidden_size() * size_of::<f32>()) as u128;
+        }
+    }
     if !estimate_only && budget_bytes > (memory_budget_mib as u128) << 20 {
         return Err(format!("parameters and caches require {budget_bytes} bytes, exceeding the memory budget").into());
     }
-    let lengths = prefixes(batch, capacity, &lengths, shared)?;
+    if greedy_steps.is_some_and(|steps| steps == 0 || lengths.iter().any(|&length| steps > capacity - length)) {
+        return Err("greedy steps must be positive and fit after every prefix".into());
+    }
     let mut report = json!({
         "configuration": configuration_file,
         "configuration_values": format!("{configuration:?}"),
@@ -824,6 +1107,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "budgeted_bytes": budget_bytes,
         "bf16_expert_projections": storage.bf16_projections.len(),
     });
+    if let Some(steps) = greedy_steps {
+        report["greedy_steps"] = json!(steps);
+        report["refresh_output"] = json!(refresh_output);
+        report["samples"] = json!(0);
+    }
     if let Some(mode) = projections {
         report["projection_order"] = json!(variants.iter().map(|variant| variant.name()).collect::<Vec<_>>());
         report["direct_eligible"] = json!(direct);
@@ -878,7 +1166,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     report["load_seconds"] = json!(start.elapsed().as_secs_f64());
     eprintln!("loaded weights in {:.3} s", start.elapsed().as_secs_f64());
 
-    let rows = sequences(&configuration, &lengths, shared, seed)?;
+    let rows = match encoded {
+        Some(rows) => rows,
+        None => sequences(&configuration, &lengths, shared, seed)?,
+    };
     let cache = Inkling2Cache::zeros(&configuration, batch, capacity)?;
     let (tokens, active) = step_inputs(&rows, &lengths, None)?;
     report["step_tokens"] = json!(tokens.elements::<i32>()?);
@@ -886,6 +1177,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         (tokens, active, cache).try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
     let mut inputs = (decoder, tokens, active, cache);
     let options = CompilationOptions::new(mesh);
+    if let Some(steps) = greedy_steps {
+        // Preserve the exact inputs for independent full-sequence replay.
+        let prompts = rows.iter().zip(&lengths).map(|(row, &length)| &row[..=length]).collect::<Vec<_>>();
+        report["prompts"] = json!(prompts);
+        let ordinary = compile_step(&session, &configuration, &inputs, options.clone(), Variant::Ordinary)?;
+        let decoder = if append_kernel {
+            compile_step(&session, &configuration, &inputs, options.clone(), Variant::Append)?
+        } else {
+            ordinary.clone()
+        };
+        let candidate = compile_greedy(&session, decoder, &inputs, options.clone())?;
+        let batch = GreedyBatch { rows: &rows, lengths: &lengths, steps };
+        report["greedy"] = batch.validate(&session, &handler, &candidate, &ordinary, &inputs)?;
+        if refresh_output {
+            inputs.0 = negate_vocabulary(&session, &configuration, inputs.0, options)?;
+            report["refreshed_greedy"] = batch.validate(&session, &handler, &candidate, &ordinary, &inputs)?;
+            report["changed_predictions"] = json!(report["greedy"]["tokens"] != report["refreshed_greedy"]["tokens"]);
+        }
+        println!("{report}");
+        return Ok(());
+    }
     let empty_cache = || {
         Inkling2Cache::zeros(&configuration, batch, capacity)?
             .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))
@@ -1097,6 +1409,27 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_prompt() {
+        let definition = json!({
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"},
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+        });
+        let tokenizer = HuggingFaceTokenizer::from_json(&definition.to_string()).unwrap();
+        assert_eq!(encode_prompt(&tokenizer, "ab", 2, 2).unwrap(), [0, 1]);
+        for text in ["", "aba"] {
+            assert_eq!(
+                encode_prompt(&tokenizer, text, 2, 2).unwrap_err().to_string(),
+                "a prompt must be nonempty and fit in an i32-sized cache",
+            );
+        }
+        assert_eq!(
+            encode_prompt(&tokenizer, "b", 1, 2).unwrap_err().to_string(),
+            "the Mini tokenizer must recover the literal prompt using the decoder vocabulary",
+        );
+    }
+
+    #[test]
     fn test_prefixes() {
         assert_eq!(prefixes(2, 8, "0", 0).unwrap(), [0, 0]);
         assert_eq!(prefixes(2, 8, "2,7", 1).unwrap(), [2, 7]);
@@ -1254,6 +1587,73 @@ mod tests {
         let pending = Execution::pending(Ok(submitted.clone()), completion, |error| error.to_string());
         assert_eq!(cancel(pending), Err("failed while draining".to_string()));
         assert_eq!(Arc::strong_count(&submitted), 1);
+    }
+
+    #[test]
+    fn test_greedy_reference() {
+        assert_eq!(greedy_reference(&[-1000.0, 1000.0, 1000.0]).unwrap(), (1, -2.0f64.ln()));
+        assert_eq!(greedy_reference(&[0.0]).unwrap(), (0, 0.0));
+        for logits in [&[][..], &[1.0, f32::NAN], &[f32::INFINITY]] {
+            assert_eq!(
+                greedy_reference(logits).unwrap_err().to_string(),
+                "expected finite logits over a nonempty vocabulary",
+            );
+        }
+    }
+
+    #[test]
+    fn test_greedy_batch_inputs() {
+        let rows = [vec![7, 9], vec![7, 8, 4, 3]];
+        let batch = GreedyBatch { rows: &rows, lengths: &[1, 3], steps: 3 };
+        let (tokens, active, forced) = batch.inputs(1).unwrap();
+        assert_eq!(tokens.elements::<i32>().unwrap(), [9, 8]);
+        assert_eq!(active.elements::<bool>().unwrap(), [true, true]);
+        assert_eq!(forced.elements::<bool>().unwrap(), [true, true]);
+        let (tokens, active, forced) = batch.inputs(2).unwrap();
+        assert_eq!(tokens.elements::<i32>().unwrap(), [0, 4]);
+        assert_eq!(active.elements::<bool>().unwrap(), [true, true]);
+        assert_eq!(forced.elements::<bool>().unwrap(), [false, true]);
+        let (tokens, active, forced) = batch.inputs(4).unwrap();
+        assert_eq!(tokens.elements::<i32>().unwrap(), [0, 0]);
+        assert_eq!(active.elements::<bool>().unwrap(), [false, true]);
+        assert_eq!(forced.elements::<bool>().unwrap(), [false, false]);
+    }
+
+    #[test]
+    fn test_greedy_batch_validate() {
+        let json = r#"{"text_config": {
+            "hidden_size": 32, "num_hidden_layers": 2, "vocab_size": 64, "unpadded_vocab_size": 60,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "swa_num_attention_heads": 4,
+            "swa_num_key_value_heads": 2, "swa_head_dim": 8, "d_rel": 4, "rel_extent": 6, "sliding_window_size": 4,
+            "local_layer_ids": [0], "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
+            "rms_norm_eps": 1e-06, "qk_l2_clip_threshold": 2.5, "rel_l2_clip_threshold": 1.5,
+            "sconv_kernel_size": 4, "final_logit_softcapping": 30.0, "n_layers_per_attn_res_block": 2,
+            "n_routed_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 32, "mlp_gate_softcap": 4.0,
+            "mlp_up_softcap": 25.0, "route_scale": 8.0
+        }}"#;
+        let configuration = Inkling2Configuration::from_json(json).unwrap().with_compute_type(DataType::F32);
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let handler = XlaLeafHandler::new(&session, mesh.clone());
+        let options = CompilationOptions::new(mesh);
+        let rows = [vec![7, 9], vec![7, 8, 4, 3]];
+        let batch = GreedyBatch { rows: &rows, lengths: &[1, 3], steps: 3 };
+        let decoder = Inkling2Decoder::random(&configuration, 0).unwrap();
+        let cache = Inkling2Cache::zeros(&configuration, 2, 6).unwrap();
+        let (tokens, active) = step_inputs(&rows, batch.lengths, None).unwrap();
+        let mut inputs = (decoder, tokens, active, cache)
+            .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))
+            .unwrap();
+        let ordinary = compile_step(&session, &configuration, &inputs, options.clone(), Variant::Ordinary).unwrap();
+        let candidate = compile_greedy(&session, ordinary.clone(), &inputs, options.clone()).unwrap();
+        let initial = batch.validate(&session, &handler, &candidate, &ordinary, &inputs).unwrap();
+        assert_eq!(initial["computed_lengths"], json!([4, 6]));
+        assert_eq!(initial["prediction_download_bytes"], 80);
+        assert_eq!(initial["turns"], 6);
+        inputs.0 = negate_vocabulary(&session, &configuration, inputs.0, options).unwrap();
+        let refreshed = batch.validate(&session, &handler, &candidate, &ordinary, &inputs).unwrap();
+        assert_ne!(initial["tokens"], refreshed["tokens"]);
+        assert_eq!(inputs.3.lengths().copy_to_host().unwrap().elements::<i32>().unwrap(), [0, 0]);
     }
 
     #[test]

@@ -9,7 +9,12 @@
 //! inspect the results and commit all replacements together. Dropping the update rejects the speculative work. Neither
 //! rejection nor cancellation requires copying the old state back. For independent requests ready at the same time,
 //! [submit them together](KernelPagePool::submit_group) and decide whether to publish each request after one
-//! [shared wait](KernelPageSubmission::await_group).
+//! [shared wait](KernelPageSubmission::await_group). Use [`KernelPageUpdate::commit_group`] to publish every accepted
+//! request in one transaction. A failed check on any replacement then leaves all of the original pages intact.
+//!
+//! A synchronous executor can also [reserve pages](KernelPagePool::reserve) directly and use the
+//! [bindings](KernelPageUpdate::bindings) in request order. Keep every reservation until the last use of the page
+//! completes, even if its request has been canceled.
 //!
 //! The pool coordinates access to its own slots. As with [ordinary submissions](KernelSelection::submit), the backend
 //! and caller must ensure device compatibility and storage isolation. Never donate, mutate, or otherwise invalidate a
@@ -87,6 +92,9 @@ pub enum KernelPageError {
     #[error(transparent)]
     Contract(#[from] KernelContractError),
 
+    #[error("request {lane} reserves pages from a different pool")]
+    MixedPools { lane: usize },
+
     #[error("expected {expected} replacement pages but received {actual}")]
     ReplacementCount { expected: usize, actual: usize },
 
@@ -147,6 +155,18 @@ impl<V, const N: usize> KernelPagePool<V, N> {
         Ok(Self { slots: Mutex::new(slots) })
     }
 
+    /// Returns the fixed number of page slots, including those with outstanding reservations.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.lock().unwrap().len()
+    }
+
+    /// Returns whether this pool has no page slots.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Returns the last published generation and an immutable snapshot. The owner can keep reading this snapshot even
     /// after a later publication. Use the generation to bind that exact version.
     ///
@@ -159,9 +179,18 @@ impl<V, const N: usize> KernelPagePool<V, N> {
         Ok((slot.generation, Arc::clone(&slot.arrays)))
     }
 
-    /// Reserve every request under one lock. An early return drops the lock before the updates, so each destructor
-    /// can release exactly the reservations acquired for its request.
-    fn reserve<const LANES: usize>(
+    /// Reserves the exact page generations of all requests together. Each request gets its own update, with
+    /// [bindings](KernelPageUpdate::bindings) in access order. Requests can share read-only pages. Each page to be
+    /// replaced requires a single exclusive binding. An empty access list reserves nothing for that request.
+    ///
+    /// Use this when the caller controls completion. Finish every access before committing or dropping its update.
+    /// For asynchronous kernel calls, [`Self::submit_group`] keeps the reservations until the work has drained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelPageError::EmptyGroup`] for zero requests. An unknown page, generation mismatch, exhausted
+    /// writer generation or conflicting access rejects the entire group and releases all acquired reservations.
+    pub fn reserve<const LANES: usize>(
         &self,
         accesses: [&[KernelPageAccess]; LANES],
     ) -> Result<[KernelPageUpdate<'_, V, N>; LANES], KernelPageError> {
@@ -171,6 +200,7 @@ impl<V, const N: usize> KernelPagePool<V, N> {
 
         let mut updates =
             accesses.map(|lane| KernelPageUpdate { pool: self, bindings: Vec::with_capacity(lane.len()) });
+        // Drop this lock before the updates on early return so each can release its partial reservations.
         let mut slots = self.slots.lock().unwrap();
         let count = slots.len();
         for (update, lane) in updates.iter_mut().zip(accesses) {
@@ -315,7 +345,8 @@ impl<'o, V, const N: usize, P, T, E, const LANES: usize> KernelPageSubmission<'o
     }
 
     /// Waits for all work and returns one independent update per request, in the order supplied to
-    /// [`KernelPagePool::submit_group`]. Commit each accepted request and drop the remaining updates.
+    /// [`KernelPagePool::submit_group`]. Commit each accepted request independently or use
+    /// [`KernelPageUpdate::commit_group`] to publish all accepted requests together.
     ///
     /// # Errors
     ///
@@ -349,18 +380,36 @@ impl<'o, V, const N: usize, P, T, E> KernelPageSubmission<'o, V, N, P, T, E> {
     }
 }
 
-/// Exclusive right to publish the completed call's private replacements. Dropping this handle releases both readers
-/// and writers without publishing anything.
+/// One request's reservations and the exclusive right to publish its private replacements after completion.
+/// Dropping this handle releases both readers and writers without publishing anything.
 #[must_use = "commit the replacements or drop the update to reject them"]
 #[derive(Debug)]
 pub struct KernelPageUpdate<'o, V, const N: usize> {
-    /// Pool that owns the reserved slots. Commit publishes replacements here, and dropping the update releases
-    /// the reservations whether or not the caller committed.
+    /// Pool that owns the reserved slots.
     pool: &'o KernelPagePool<V, N>,
 
-    /// Reserved accesses and their original arrays in request order. Commit checks replacement types against
-    /// these arrays and keeps them alive until after releasing the pool lock.
+    /// Each binding holds one reservation on its page. Commit checks replacement types against these arrays
+    /// and keeps them alive until after releasing the pool lock.
     bindings: Vec<(KernelPageAccess, Arc<[V; N]>)>,
+}
+
+impl<V, const N: usize> KernelPageUpdate<'_, V, N> {
+    /// Returns the reserved accesses and their immutable arrays in request order. A cloned snapshot retains the
+    /// arrays after the update ends. Only the update holds the reservation against a conflicting access.
+    #[inline]
+    pub fn bindings(&self) -> &[(KernelPageAccess, Arc<[V; N]>)] {
+        &self.bindings
+    }
+
+    /// Releases each reservation once. The caller retains all snapshots until the lock has been dropped.
+    fn release(slots: &mut [Slot<V, N>], bindings: &[(KernelPageAccess, Arc<[V; N]>)]) {
+        for (access, _) in bindings {
+            match *access {
+                KernelPageAccess::Read { page, .. } => slots[page].readers -= 1,
+                KernelPageAccess::Replace { page, .. } => slots[page].writer = false,
+            }
+        }
+    }
 }
 
 impl<V: Typed<Type = ArrayType>, const N: usize> KernelPageUpdate<'_, V, N> {
@@ -371,39 +420,83 @@ impl<V: Typed<Type = ArrayType>, const N: usize> KernelPageUpdate<'_, V, N> {
     /// # Errors
     ///
     /// Rejects a wrong count or any change in array type, including placement or layout. No page changes on failure.
+    #[inline]
     pub fn commit(self, replacements: Vec<[V; N]>) -> Result<(), KernelPageError> {
-        let writes = self.bindings.iter().filter_map(|(access, arrays)| match access {
-            KernelPageAccess::Replace { page, .. } => Some((*page, arrays)),
-            KernelPageAccess::Read { .. } => None,
-        });
+        Self::commit_group([self], [Some(replacements)])
+    }
 
-        let expected = writes.clone().count();
-        if expected != replacements.len() {
-            return Err(KernelPageError::ReplacementCount { expected, actual: replacements.len() });
-        }
-
-        let mut ready = Vec::with_capacity(expected);
-        for ((page, previous), replacement) in writes.zip(replacements) {
-            for (index, (old, new)) in previous.iter().zip(&replacement).enumerate() {
-                let expected = old.r#type();
-                let actual = new.r#type();
-                if expected != actual {
-                    return Err(KernelPageError::ReplacementType {
-                        page,
-                        index,
-                        expected: expected.into_owned(),
-                        actual: actual.into_owned(),
-                    });
-                }
+    /// Publishes the accepted requests together and releases the entire group's reservations. For example, after
+    /// [`KernelPageSubmission::await_group`], pass `[Some(vec![[tail]]), None]` to replace the first request's single
+    /// page and discard the second request. No discarded page advances its generation.
+    ///
+    /// # Parameters
+    ///
+    ///   - `updates`: Completed requests with reservations in the same pool.
+    ///   - `replacements`: For each request, `None` to discard its work or `Some` with one private page per
+    ///     [`KernelPageAccess::Replace`] in access order. As with [`Self::commit`], the caller must ensure each
+    ///     page contains the correct result of the completed invocation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects zero requests, reservations from different pools, wrong replacement counts and changes to array
+    /// types. An error releases every reservation without publishing any replacement.
+    pub fn commit_group<const LANES: usize>(
+        mut updates: [Self; LANES],
+        replacements: [Option<Vec<[V; N]>>; LANES],
+    ) -> Result<(), KernelPageError> {
+        let pool = updates.first().ok_or(KernelPageError::EmptyGroup)?.pool;
+        for (lane, update) in updates.iter().enumerate().skip(1) {
+            if !std::ptr::eq(pool, update.pool) {
+                return Err(KernelPageError::MixedPools { lane });
             }
-            ready.push((page, Arc::new(replacement)));
         }
 
-        let mut slots = self.pool.slots.lock().unwrap();
+        let mut ready = Vec::new();
+        for (update, replacements) in updates.iter().zip(replacements) {
+            let Some(replacements) = replacements else { continue };
+            let writes = update.bindings.iter().filter_map(|(access, arrays)| match access {
+                KernelPageAccess::Replace { page, .. } => Some((*page, arrays)),
+                KernelPageAccess::Read { .. } => None,
+            });
+
+            let expected = writes.clone().count();
+            if expected != replacements.len() {
+                return Err(KernelPageError::ReplacementCount { expected, actual: replacements.len() });
+            }
+
+            ready.reserve(expected);
+
+            for ((page, previous), replacement) in writes.zip(replacements) {
+                for (index, (old, new)) in previous.iter().zip(&replacement).enumerate() {
+                    let expected = old.r#type();
+                    let actual = new.r#type();
+                    if expected != actual {
+                        return Err(KernelPageError::ReplacementType {
+                            page,
+                            index,
+                            expected: expected.into_owned(),
+                            actual: actual.into_owned(),
+                        });
+                    }
+                }
+
+                ready.push((page, Arc::new(replacement)));
+            }
+        }
+
+        // The exclusive reservations keep the generations checked at admission current until publication. Move the
+        // bindings out of the updates so Drop cannot release them twice. Declare the lock last so that destruction
+        // of the old arrays, including backend callbacks, always happens outside the lock.
+        let bindings = updates.each_mut().map(|update| std::mem::take(&mut update.bindings));
+
+        let mut slots = pool.slots.lock().unwrap();
         for (page, arrays) in ready {
-            // The binding retains the old arrays until after unlocking. Reservation checked overflow.
             slots[page].arrays = arrays;
             slots[page].generation += 1;
+        }
+
+        for lane in &bindings {
+            Self::release(&mut slots, lane);
         }
 
         Ok(())
@@ -412,19 +505,17 @@ impl<V: Typed<Type = ArrayType>, const N: usize> KernelPageUpdate<'_, V, N> {
 
 impl<V, const N: usize> Drop for KernelPageUpdate<'_, V, N> {
     fn drop(&mut self) {
-        let mut slots = self.pool.slots.lock().unwrap();
-        for (access, _) in &self.bindings {
-            match *access {
-                KernelPageAccess::Read { page, .. } => slots[page].readers -= 1,
-                KernelPageAccess::Replace { page, .. } => slots[page].writer = false,
-            }
+        if !self.bindings.is_empty() {
+            Self::release(&mut self.pool.slots.lock().unwrap(), &self.bindings);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::borrow::Cow;
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -516,11 +607,67 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_page_pool_len() {
+        let pool = pages();
+        assert_eq!(pool.len(), 3);
+        let _updates = pool.reserve([&[PREFIX, FIRST, SECOND]]).unwrap();
+        assert_eq!(pool.len(), 3);
+    }
+
+    #[test]
+    fn test_kernel_page_pool_is_empty() {
+        assert!(KernelPagePool::<Array>::new(vec![]).unwrap().is_empty());
+        assert!(!pages().is_empty());
+    }
+
+    #[test]
     fn test_kernel_page_pool_page() {
         let arrays = [1i32, 2].map(|value| Array::scalar(value).unwrap());
         let pool = KernelPagePool::new(vec![arrays.clone()]).unwrap();
         assert_eq!(pool.page(0), Ok((0, Arc::new(arrays))));
         assert_eq!(pool.page(1), Err(KernelPageError::Index { page: 1, count: 1 }));
+    }
+
+    #[test]
+    fn test_kernel_page_pool_reserve() {
+        let pool = pages();
+        assert_eq!(pool.reserve([]).unwrap_err(), KernelPageError::EmptyGroup);
+        let prefix = Replace { page: 0, generation: 0 };
+        let [first, second, empty] = pool.reserve([&[PREFIX, FIRST, PREFIX], &[PREFIX, SECOND], &[]]).unwrap();
+        assert!(empty.bindings().is_empty());
+        assert_eq!(pool.reserve([&[prefix]]).unwrap_err(), KernelPageError::Conflict { page: 0 });
+        assert_eq!(pool.reserve([&[FIRST]]).unwrap_err(), KernelPageError::Conflict { page: 1 });
+        drop(first);
+        drop(pool.reserve([&[FIRST]]).unwrap());
+        assert_eq!(pool.reserve([&[prefix]]).unwrap_err(), KernelPageError::Conflict { page: 0 });
+        drop(second);
+        drop(pool.reserve([&[prefix, FIRST, SECOND]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_reserve_partial_reservations() {
+        let pool = KernelPagePool::new(vec![[0], [1]]).unwrap();
+        let read = Read { page: 1, generation: 0 };
+        let conflict = KernelPageError::Conflict { page: 1 };
+        assert_eq!(pool.reserve([&[FIRST, FIRST]]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve([&[read, FIRST]]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve([&[FIRST, read]]).unwrap_err(), conflict);
+        assert_eq!(pool.reserve([&[PREFIX, FIRST, SECOND]]).unwrap_err(), KernelPageError::Index { page: 2, count: 2 });
+        drop(pool.reserve([&[Replace { page: 0, generation: 0 }, FIRST]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_pool_reserve_generation_exhaustion() {
+        let pool = pages();
+        pool.slots.lock().unwrap()[1].generation = u64::MAX - 1;
+        let [update] = pool.reserve([&[Replace { page: 1, generation: u64::MAX - 1 }]]).unwrap();
+        assert_eq!(update.commit(vec![[Array::scalar(3i32).unwrap()]]), Ok(()));
+        let last = Replace { page: 1, generation: u64::MAX };
+        assert_eq!(pool.reserve([&[PREFIX, last]]).unwrap_err(), KernelPageError::Exhausted { page: 1 });
+        drop(
+            pool.reserve([&[Replace { page: 0, generation: 0 }, Read { page: 1, generation: u64::MAX }]])
+                .unwrap(),
+        );
     }
 
     #[test]
@@ -542,18 +689,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_page_pool_submit_partial_reservations() {
-        let pool = KernelPagePool::new(vec![[0], [1]]).unwrap();
-        let read = Read { page: 1, generation: 0 };
-        let conflict = KernelPageError::Conflict { page: 1 };
-        assert_eq!(pool.reserve([&[FIRST, FIRST]]).unwrap_err(), conflict);
-        assert_eq!(pool.reserve([&[read, FIRST]]).unwrap_err(), conflict);
-        assert_eq!(pool.reserve([&[FIRST, read]]).unwrap_err(), conflict);
-        assert_eq!(pool.reserve([&[PREFIX, FIRST, SECOND]]).unwrap_err(), KernelPageError::Index { page: 2, count: 2 });
-        drop(pool.reserve([&[Replace { page: 0, generation: 0 }, FIRST]]).unwrap());
-    }
-
-    #[test]
     fn test_kernel_page_pool_submit_invalid_signature() {
         let pool = pages();
         let (catalog, contract) = catalog(2, 1);
@@ -569,20 +704,6 @@ mod tests {
         let error = KernelContractError::InputType { index: 1, expected, actual };
         assert_eq!(result.err(), Some(KernelPageError::Contract(error)));
         drop(pool.reserve([&[FIRST]]).unwrap());
-    }
-
-    #[test]
-    fn test_kernel_page_pool_submit_generation_exhaustion() {
-        let pool = pages();
-        pool.slots.lock().unwrap()[1].generation = u64::MAX - 1;
-        let [update] = pool.reserve([&[Replace { page: 1, generation: u64::MAX - 1 }]]).unwrap();
-        assert_eq!(update.commit(vec![[Array::scalar(3i32).unwrap()]]), Ok(()));
-        let last = Replace { page: 1, generation: u64::MAX };
-        assert_eq!(pool.reserve([&[PREFIX, last]]).unwrap_err(), KernelPageError::Exhausted { page: 1 });
-        drop(
-            pool.reserve([&[Replace { page: 0, generation: 0 }, Read { page: 1, generation: u64::MAX }]])
-                .unwrap(),
-        );
     }
 
     #[test]
@@ -893,6 +1014,21 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_page_update_bindings() {
+        let pool = pages();
+        let (_, original) = pool.page(2).unwrap();
+        let [update] = pool.reserve([&[SECOND, PREFIX, PREFIX]]).unwrap();
+        let [(access, tail), (first, prefix), (second, shared)] = update.bindings() else { panic!() };
+        assert_eq!((*access, *first, *second), (SECOND, PREFIX, PREFIX));
+        assert!(Arc::ptr_eq(&original, tail));
+        assert!(Arc::ptr_eq(prefix, shared));
+        let previous = Arc::clone(tail);
+        assert_eq!(update.commit(vec![[Array::scalar(7i32).unwrap()]]), Ok(()));
+        assert_eq!(previous[0], Array::scalar(3i32).unwrap());
+        assert!(!Arc::ptr_eq(&previous, &pool.page(2).unwrap().1));
+    }
+
+    #[test]
     fn test_kernel_page_update_commit() {
         let [prefix, first, second, other, left, right] =
             [0i32, 2, 4, 6, 8, 10].map(|value| [Array::scalar(value).unwrap(), Array::scalar(value + 1).unwrap()]);
@@ -938,5 +1074,148 @@ mod tests {
         assert_eq!(pool.page(0), Ok((0, Arc::new(first))));
         assert_eq!(pool.page(1), Ok((0, Arc::new(second))));
         drop(pool.reserve([&accesses]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group() {
+        let pool = pages();
+        let prefix = Replace { page: 0, generation: 0 };
+        let (catalog, contract) = catalog(4, 2);
+        let selection = catalog.select(&contract, KernelRequest::new(7, 1)).unwrap();
+        let pending = pool
+            .submit_group(selection, [&[PREFIX, SECOND], &[PREFIX, FIRST]], [], |_, _| {
+                Execution::ready(Ok::<_, ()>([7i32, 8].map(|value| Some(vec![[Array::scalar(value).unwrap()]]))))
+            })
+            .unwrap();
+        let (replacements, updates) = pending.await_group().unwrap();
+        assert_eq!(KernelPageUpdate::commit_group(updates, replacements), Ok(()));
+        assert_eq!(pool.page(1), Ok((1, Arc::new([Array::scalar(8i32).unwrap()]))));
+        assert_eq!(pool.page(2), Ok((1, Arc::new([Array::scalar(7i32).unwrap()]))));
+
+        let first = Replace { page: 1, generation: 1 };
+        assert_eq!(
+            pool.reserve([&[prefix, first], &[SECOND]]).unwrap_err(),
+            KernelPageError::Generation { page: 2, expected: 0, actual: 1 },
+        );
+        drop(pool.reserve([&[prefix, first, Replace { page: 2, generation: 1 }]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group_cancellation() {
+        let pool = pages();
+        let (_, tail) = pool.page(1).unwrap();
+        let updates = pool.reserve([&[PREFIX, FIRST], &[], &[PREFIX, SECOND]]).unwrap();
+        let replacements = [None, None, Some(vec![[Array::scalar(9i32).unwrap()]])];
+        assert_eq!(KernelPageUpdate::commit_group(updates, replacements), Ok(()));
+        let (generation, current) = pool.page(1).unwrap();
+        assert_eq!(generation, 0);
+        assert!(Arc::ptr_eq(&current, &tail));
+        assert_eq!(pool.page(2), Ok((1, Arc::new([Array::scalar(9i32).unwrap()]))));
+
+        let prefix = Replace { page: 0, generation: 0 };
+        let second = Replace { page: 2, generation: 1 };
+        let updates = pool.reserve([&[prefix, FIRST], &[second]]).unwrap();
+        assert_eq!(KernelPageUpdate::commit_group(updates, [None, None]), Ok(()));
+        drop(pool.reserve([&[prefix, FIRST, second]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group_mixed_pools() {
+        assert_eq!(KernelPageUpdate::<Array, 1>::commit_group([], []), Err(KernelPageError::EmptyGroup));
+        let left = pages();
+        let right = pages();
+        let [first] = left.reserve([&[FIRST]]).unwrap();
+        let [second] = right.reserve([&[FIRST]]).unwrap();
+        let replacements = [7i32, 8].map(|value| Some(vec![[Array::scalar(value).unwrap()]]));
+        let error = KernelPageUpdate::commit_group([first, second], replacements).unwrap_err();
+        assert_eq!(error, KernelPageError::MixedPools { lane: 1 });
+        assert_eq!(error.to_string(), "request 1 reserves pages from a different pool");
+        drop(left.reserve([&[FIRST]]).unwrap());
+        drop(right.reserve([&[FIRST]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group_atomicity() {
+        let pool = pages();
+        let first = pool.page(1).unwrap();
+        let second = pool.page(2).unwrap();
+        let valid = Some(vec![[Array::scalar(7i32).unwrap()]]);
+        let updates = pool.reserve([&[PREFIX, FIRST], &[PREFIX, SECOND]]).unwrap();
+        assert_eq!(
+            KernelPageUpdate::commit_group(updates, [valid.clone(), Some(vec![])]),
+            Err(KernelPageError::ReplacementCount { expected: 1, actual: 0 }),
+        );
+        let updates = pool.reserve([&[PREFIX, FIRST], &[PREFIX, SECOND]]).unwrap();
+        let invalid = Array::scalar(9u32).unwrap();
+        let expected = second.1[0].r#type().into_owned();
+        let actual = invalid.r#type().into_owned();
+        assert_eq!(
+            KernelPageUpdate::commit_group(updates, [valid, Some(vec![[invalid]])]),
+            Err(KernelPageError::ReplacementType { page: 2, index: 0, expected, actual }),
+        );
+        assert_eq!(pool.page(1), Ok(first));
+        assert_eq!(pool.page(2), Ok(second));
+        drop(pool.reserve([&[Replace { page: 0, generation: 0 }, FIRST, SECOND]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group_validation_panic() {
+        /// Simulates an executor failing during result validation.
+        struct Checked(bool);
+
+        impl Typed for Checked {
+            type Type = ArrayType;
+
+            fn r#type(&self) -> Cow<'_, ArrayType> {
+                assert!(self.0);
+                Cow::Owned(ArrayType::scalar(DataType::I32))
+            }
+        }
+
+        let pool = KernelPagePool::new(vec![[Checked(true)], [Checked(true)], [Checked(true)]]).unwrap();
+        let updates = pool.reserve([&[PREFIX, FIRST], &[PREFIX, SECOND]]).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            KernelPageUpdate::commit_group(updates, [Some(vec![[Checked(true)]]), Some(vec![[Checked(false)]])])
+        });
+        assert!(result.is_err());
+        drop(pool.reserve([&[Replace { page: 0, generation: 0 }, FIRST, SECOND]]).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_page_update_commit_group_drops_after_unlock() {
+        /// The last handle to each old page observes both new generations and no outstanding reservations.
+        struct Observed {
+            pool: Weak<KernelPagePool<Observed>>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Typed for Observed {
+            type Type = ArrayType;
+
+            fn r#type(&self) -> Cow<'_, ArrayType> {
+                Cow::Owned(ArrayType::scalar(DataType::I32))
+            }
+        }
+
+        impl Drop for Observed {
+            fn drop(&mut self) {
+                if let Some(pool) = self.pool.upgrade()
+                    && let Ok(slots) = pool.slots.try_lock()
+                    && slots.iter().all(|slot| !slot.writer && slot.readers == 0 && slot.generation == 1)
+                {
+                    self.drops.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new_cyclic(|pool| {
+            let pages = (0..2).map(|_| [Observed { pool: pool.clone(), drops: drops.clone() }]).collect();
+            KernelPagePool::new(pages).unwrap()
+        });
+        let updates = pool.reserve([&[Replace { page: 0, generation: 0 }], &[FIRST]]).unwrap();
+        let replacements = [(); 2].map(|()| Some(vec![[Observed { pool: Weak::new(), drops: drops.clone() }]]));
+        assert_eq!(KernelPageUpdate::commit_group(updates, replacements), Ok(()));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

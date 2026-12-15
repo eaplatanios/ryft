@@ -402,10 +402,9 @@ let group = binder.group::<2>(256)?;
 let mut buffers = KernelInputBuffers::new(group.batch(), 1)?;
 ```
 
-Use `group.batch().packed_type()` for the staged input. In the program, `let [a, b] = group.unpack(&packed)?;`
-recovers the two sets of arguments in the declared batch order. Stage a call for each, with separate outputs.
-On the host, keep the request keys in the same order. If only one request is ready, you can still use the
-single-request program immediately.
+Use `group.batch().packed_type()` for the staged input. In the program,
+`let [a, b] = binder.unpack_group(&group, &packed)?;` recovers two tuples in the declared batch order.
+Stage a call for each, with separate outputs. Keep the request keys in the same order on the host.
 
 ```rust
 let first = binder.prepare_inputs(&a.key, &a.value, &a.queries, &a.lengths)?;
@@ -425,6 +424,16 @@ If the buffer is busy, `try_pack` returns `None` and both requests remain with t
 page prevents the whole launch. Once submitted, wait for all work, including any dependent readback, before
 using either result. Drop the update of a cancelled request. A failed execution releases both reservations.
 
+With one ready request, you can use a single-request program or keep the grouped executable. For the latter, prepare
+inactive arguments with `binder.prepare_inputs`. Use zero lengths when the kernel ignores inactive rows. Then call
+`group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?`. This overwrites both lanes. The signature
+stays fixed and there is no implicit activity mask. Only use padding that the kernel can process safely.
+
+For a compact result, allocate `KernelReadbackBuffers::new(bytes, capacity)?` once. Before submitting, use
+`try_acquire()` to obtain one zeroed destination or handle a busy pool. Give the transfer ownership of the destination.
+After completion, recover it with `KernelReadback::into_buffer` and read its bytes with `as_ref()`. Dropping the
+destination returns its slot. The pool can be dropped independently.
+
 ### Publishing Independent Pages
 
 Use [`KernelPagePool`][pages] to own state in independently replaceable groups of arrays. Create `pool` with
@@ -442,6 +451,11 @@ let submission = pool.submit(selection, &accesses, [packet, weights], launch)?;
 ```
 
 While this `KernelPageSubmission` is pending, other calls can read the same prefix and reserve different tails.
+
+For grouped calls, `KernelPageUpdate::commit_group([update_a, update_b], [Some(vec![tail]), None])?` publishes the first
+request's one replacement and discards the second request. Every accepted replacement must match its original page
+before any update becomes visible. For custom execution, `pool.reserve` acquires the same guards and `update.bindings()`
+provides the ordered inputs. Keep the guards through the last access, including the drain of a canceled call.
 
 Treat all bound pages as immutable. Suppose your callback returns the complete new tail in two private output arrays.
 Then `let ((keys, values), update) = submission.r#await()?;` gives you the new tail and Ryft's `KernelPageUpdate`.
@@ -956,7 +970,7 @@ independent calculation after the launch completes.
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [contracts]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/src/contracts.rs
-[cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#optional-cutile-compiler
+[cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [helper]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper

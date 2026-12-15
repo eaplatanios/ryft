@@ -52,7 +52,7 @@ pub(super) fn readback_row(value: &Value, bytes: Vec<u8>) -> Execution<Readback,
 }
 
 /// A failed readiness query cannot establish completion. Retain the event for a subsequent wait.
-pub(super) fn transfer(event: Event<Vec<u8>>) -> Execution<Readback, Error> {
+pub(super) fn transfer<B: Send + 'static>(event: Event<B>) -> Execution<KernelReadback<B>, Error> {
     KernelReadback::pending(
         event,
         |event| matches!(event.ready(), Ok(true)),

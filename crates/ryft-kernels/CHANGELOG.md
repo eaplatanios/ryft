@@ -10,13 +10,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added `KernelDefinition::interpret_interleaving` to validate a single instruction order and replay it with the same
-  limits and diagnostics as sampled schedules. This also accepts orders from failed runs.
-- Added support for `#[kernel]` cyclic grids with checked task indices shared by block mappings and kernel bodies.
-- Added `BlockMapping::tiling_counts` to bound the block positions along each array axis for separable and mixed-radix
-  tilings.
-- Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
-  CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 - Added `KernelCompilerReport` and `KernelSetting` to inspect compiler decisions and require individual settings.
 - Added `KernelCompilerConfiguration::code_generation_key` to identify code generation choices from the target,
   options and compiler report. The query needs no kernel body or extension type.
@@ -41,6 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelInputGroup` for packing several prepared requests into one reusable packet with aligned field offsets.
   `KernelPagePool::submit_group` reserves their pages for one invocation and `KernelPageSubmission::await_group` returns
   independent updates after completion.
+- Added partial packing and typed field recovery to `KernelInputGroup`. Vacant lanes receive explicit padding.
+- Added `KernelPagePool::reserve`, `KernelPageUpdate::bindings` and `KernelPageUpdate::commit_group` to let
+  callers bind pages directly and publish accepted requests atomically after completion.
+- Added `KernelReadbackBuffers` and `KernelReadbackBuffer` to reuse a bounded number of transfer destinations.
+- Added `KernelDefinition::interpret_interleaving` to validate a single instruction order and replay it with the same
+  limits and diagnostics as sampled schedules. This also accepts orders from failed runs.
+- Added support for `#[kernel]` cyclic grids with checked task indices shared by block mappings and kernel bodies.
+- Added `BlockMapping::tiling_counts` to bound the block positions along each array axis for separable and mixed-radix
+  tilings.
+- Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
+  CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
 
 ### Changed
 

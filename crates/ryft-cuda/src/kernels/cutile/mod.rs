@@ -8,10 +8,10 @@
 //! The lowering can split a whole-array map across blocks even with no logical grid axes. The launcher and graph
 //! capture use the information in [`CompiledKernel::artifact`] to preserve overlapping inputs automatically.
 //!
-//! The `cutile` feature exposes [`Target`], [`Options`], [`CompiledKernel`] validation, [`lowering_sha256`], and
-//! physical argument mappings. Enable `cutile-compiler` to add `Compiler`, which invokes a CUDA toolkit `tileiras`
-//! meeting [`MINIMUM_CUDA_TOOLKIT_VERSION`]. Compilation owns no CUDA runtime resources, while [`CudaKernelArtifact`]
-//! and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain artifact loading and execution responsibilities.
+//! [`Compiler`] invokes `tileiras` from a CUDA toolkit meeting [`MINIMUM_CUDA_TOOLKIT_VERSION`] to produce a
+//! [`CompiledKernel`] for the selected [`Target`] and [`Options`]. Compilation owns no CUDA runtime resources.
+//! [`CudaKernelArtifact`] and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain responsibility for artifact
+//! loading and execution.
 //!
 //! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration
 //! via [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
@@ -19,11 +19,11 @@
 //! succeeds and emits bytecode with the recorded digest. An artifact therefore stays eligible only while the current
 //! lowering would produce it.
 //!
-//! Ahead-of-time bundles and persisted tuning measurements carry no kernel to lower again. Their compatibility rests
-//! on the relocatable compiler configuration key, which excludes host paths and records [`lowering_sha256`] together
-//! with the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files, the target, and the code
-//! generation options. Any edit to the non-test Rust sources of this compiler or the shared kernel analyses changes
-//! [`lowering_sha256`] and conservatively invalidates such records.
+//! Ahead-of-time loading and tuning lookup compare compiler configuration keys without lowering the kernel again.
+//! The key includes the lowering digest, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm`
+//! files, the target, and the code generation options. It excludes host paths. A reviewed change that preserves
+//! compiler behavior can retain the previous lowering digest for that exact revision of the sources. Every other
+//! revision uses its own [`lowering_sha256`].
 //!
 //! When a floating-point product feeds only an addition or subtraction, the lowering can contract the two operations
 //! into a [fused multiply-add](https://docs.nvidia.com/cuda/tile-ir/13.3/sections/operations.html#cuda-tile-fma).
@@ -47,17 +47,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::kernels::CUTILE_LOWERING_COMPATIBILITY;
 use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelParameterBinding,
 };
 
-#[cfg(feature = "cutile-compiler")]
 mod compiler;
 mod lowering;
 mod tiles;
 
-#[cfg(feature = "cutile-compiler")]
 pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
@@ -114,7 +113,6 @@ pub enum Error {
 
 impl Error {
     /// Extracts the original compiler error once its location has been recorded separately.
-    #[cfg(any(test, feature = "cutile-compiler"))]
     fn into_cause(self) -> Self {
         match self {
             Self::Instruction { source, .. } => *source,
@@ -141,7 +139,8 @@ pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
 /// Returns the hexadecimal SHA-256 digest of this compiler's non-test Rust sources, the Tile IR contract and the
-/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256), as recorded in compiler configurations.
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). This always identifies the current sources, even when the
+/// compiler configuration retains an earlier digest for compatibility.
 pub fn lowering_sha256() -> String {
     lowering_sha256_with_analysis(KERNEL_ANALYSIS_SHA256)
 }
@@ -483,7 +482,6 @@ impl CompiledKernel {
     }
 
     /// Serializes the manifest once while the compiler still owns the validated lowering and its digests.
-    #[cfg(feature = "cutile-compiler")]
     fn from_compilation(
         kernel: &VerifiedKernel<'_>,
         manifest: Manifest,
@@ -665,7 +663,7 @@ struct Configuration {
     /// Lowering and contract schema.
     schema: u32,
 
-    /// Digest of this compiler's non-test Rust sources, the Tile IR contract and the shared kernel analyses.
+    /// Lowering digest shared by compatible compiler revisions.
     lowering_sha256: String,
 
     /// SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files without host paths.
@@ -693,11 +691,10 @@ struct Configuration {
 impl Configuration {
     /// Creates the relocatable producer identity from the toolchain digests, target, code generation options, and
     /// canonical schedule.
-    #[cfg(any(test, feature = "cutile-compiler"))]
     fn new(toolchain: Toolchain, target: Target, options: &Options, schedule: &KernelSchedule) -> Self {
         Self {
             schema: COMPILER_SCHEMA_VERSION,
-            lowering_sha256: lowering_sha256(),
+            lowering_sha256: compatible_lowering_sha256(&lowering_sha256()).to_owned(),
             toolchain,
             target,
             optimization_level: options.optimization_level(),
@@ -710,7 +707,6 @@ impl Configuration {
 
     /// Returns whether this recorded configuration matches the requested `target`, `options`, and `schedule` without
     /// requiring a live `tileiras` installation.
-    #[cfg(any(test, feature = "cutile-compiler"))]
     fn matches(&self, target: Target, options: &Options, schedule: &KernelSchedule) -> bool {
         self.target == target
             && self.optimization_level == options.optimization_level()
@@ -731,7 +727,7 @@ impl Configuration {
                 ),
             });
         }
-        if self.lowering_sha256 != lowering_sha256() {
+        if self.lowering_sha256 != compatible_lowering_sha256(&lowering_sha256()) {
             return Err(Error::Invalid {
                 message: "recorded compiler configuration belongs to a different cuTile lowering".into(),
             });
@@ -937,6 +933,12 @@ fn lowering_sha256_with_analysis(analysis: &str) -> String {
         "cutile-ir=0.5.1;schema=1",
     );
     hex::encode(Sha256::new().chain_update(local).chain_update(analysis).finalize())
+}
+
+/// Selects the configuration digest from the current sources. Recorded digests must match the result exactly.
+fn compatible_lowering_sha256(source: &str) -> &str {
+    let (reviewed, compatible) = CUTILE_LOWERING_COMPATIBILITY;
+    if source == reviewed { compatible } else { source }
 }
 
 /// Checks whether all sharding placement is local to the manually partitioned program.
@@ -1857,7 +1859,9 @@ pub(crate) mod tests {
                 if message == "unsupported compiler configuration schema `99` (expected `1`)",
         ));
 
-        let wrong_digest = Configuration { lowering_sha256: "0".repeat(64), ..valid.clone() };
+        // Only the compiler's own source digest is mapped. The recorded digest must already match the key.
+        let (reviewed, _) = CUTILE_LOWERING_COMPATIBILITY;
+        let wrong_digest = Configuration { lowering_sha256: reviewed.to_owned(), ..valid.clone() };
         assert!(matches!(
             wrong_digest.validate(),
             Err(Error::Invalid { message })
@@ -1961,6 +1965,15 @@ pub(crate) mod tests {
             let versions = Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: digest.into() };
             assert!(!versions.is_compatible(), "{tileiras} / {ptxas} / {digest}");
         }
+    }
+
+    #[test]
+    fn test_compatible_lowering_sha256() {
+        let (reviewed, compatible) = CUTILE_LOWERING_COMPATIBILITY;
+        assert_eq!(compatible_lowering_sha256(reviewed), compatible);
+
+        let changed = lowering_sha256_with_analysis(&"0".repeat(64));
+        assert_eq!(compatible_lowering_sha256(&changed), changed);
     }
 
     #[test]

@@ -18,7 +18,7 @@ host without CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linu
 
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
-- [Compile a portable kernel](#optional-cutile-compiler) into a cubin and its argument bindings with `cutile-compiler`.
+- [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
 The default build needs no PJRT, XLA or CUDA toolkit dependencies.
@@ -172,7 +172,7 @@ staged GPU custom calls. Otherwise it validates them on each invocation. Each ex
 through completion. The session waits on its execution fences before teardown. Inspect `Error::take_cleanup_errors()`
 for destructor failures.
 
-## Optional cuTile Compiler
+## cuTile Compilation
 
 `ryft_cuda::kernels::cutile` lowers verified portable `ryft_kernels` definitions to Tile IR bytecode and compiles it
 with `tileiras`, the Tile IR assembler of the CUDA toolkit. The lowering is written in Rust on NVIDIA's
@@ -180,14 +180,13 @@ with `tileiras`, the Tile IR assembler of the CUDA toolkit. The lowering is writ
 module owns the lowering, compiler admission, tool isolation, and the Ryft manifest. It reuses this
 crate's producer-neutral artifacts and launcher without depending on XLA, PJRT, or MLIR.
 
-Enable `cutile` for the target, the lowering, compiled output, and manifest decoder. Enable `cutile-compiler` where
-ahead-of-time compilation runs. It includes `cutile` and adds the compiler and its process dependencies. Both
-features are disabled by default, preserving the existing lightweight CUDA APIs. No tool is needed for manifest
-validation, CUDA loading, invocation, or executable reload. With the `xla` feature,
+Enable `cutile` to compile new kernels and restore existing ones. Building the crate, validating manifests, and
+loading or launching precompiled kernels require no toolkit. To compile a new cubin, use a Unix host with a
+[compatible assembler installation](#installation-and-identity). With the `xla` feature,
 `ryft_cuda::xla::CuTileCustomCallAdapter` builds XLA custom calls for cuTile artifacts through the shared CUDA adapter.
 
 For example, compile a kernel that squares four samples. Use `ryft` with `default-features = false` for the kernel
-macro and `ryft-cuda` with `features = ["cutile-compiler"]` for the assembler. Set `RYFT_CUTILE_TILEIRAS` to the
+macro and `ryft-cuda` with `features = ["cutile"]` for the compiler. Set `RYFT_CUTILE_TILEIRAS` to the
 assembler's path. This example targets compute capability 12.1 and needs no GPU to compile.
 
 ```rust
@@ -249,13 +248,17 @@ directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras`, `nvidia-cuda-
 installed into one environment, or a CUDA 13.3+ toolkit). `tileiras` finds both companions from its own location.
 Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
 the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
-relocatable configuration key includes the schema, the digest of the Rust lowering sources and shared kernel
-analyses, the SHA-256 digests of the installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting
-compiler subprocesses, the target, the optimization and launch hint options, and the scratch bound. The key omits
-host file paths. Keep the installation stable while a `Compiler` or any clone is in use. Subsequent probes compare
-the installed files with the metadata recorded when hashing them. Compilation checks again before returning the
-artifact. These checks can detect replacements but cannot make updates atomic. Construct a new `Compiler` after an
-update.
+relocatable configuration key includes the schema, the lowering digest, the SHA-256 digests of the installed
+`tileiras`, `ptxas`, and `libnvvm` files computed without starting compiler subprocesses, the target, the optimization
+and launch hint options, and the scratch bound. The key omits host file paths. Keep the installation stable while
+a `Compiler` or any clone is in use. Subsequent probes compare the installed files with the metadata recorded when
+hashing them. Compilation checks again before returning the artifact. These checks can detect replacements but
+cannot make updates atomic. Construct a new `Compiler` after an update.
+
+`lowering_sha256()` hashes the current Rust lowering sources, Tile IR contract, and shared kernel analyses.
+The configuration key normally uses this digest. The feature merge preserves the previous key for the exact
+source digest reviewed for compatibility, so existing manifests, ahead-of-time bundles, and tuning measurements
+remain usable. Any further change to the hashed inputs automatically selects the new digest.
 
 `Compiler::from_configuration` restores a recorded configuration for ahead-of-time bundle and tuner checks without
 requiring an installed compiler. Ignored pipeline stage and buffering depth hints, process deadlines, and cancellation
@@ -428,10 +431,10 @@ validation, the layout of every scalar argument, and cache concurrency and clean
 
 ```sh
 cargo test -p ryft-cuda --lib
-cargo test -p ryft-cuda --features cutile-compiler --lib kernels::cutile
-cargo test -p ryft-cuda --features cutile-compiler,xla --lib xla::
-cargo test -p ryft-cuda --features cutile-compiler,xla --doc
-cargo clippy -p ryft-cuda --all-targets --features cutile-compiler,xla --no-deps -- -D warnings
+cargo test -p ryft-cuda --features cutile --lib kernels::cutile
+cargo test -p ryft-cuda --features cutile,xla --lib xla::
+cargo test -p ryft-cuda --features cutile,xla --doc
+cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings
 cargo +nightly fmt -p ryft-cuda --check
 ```
 
@@ -454,7 +457,7 @@ the selected rows, weights and device addresses, checks the state after each tim
 graph cleanup with work outstanding.
 
 ```sh
-timeout 600 cargo test --locked -p ryft-cuda --features cutile-compiler --lib \
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib \
   graphs::tests::test_cuda_kernel_graph_launch_gpu -- --exact --ignored --nocapture --test-threads=1
 ```
 
@@ -473,7 +476,7 @@ the pinned compiler for the real driver cubin test above.
 
 ```sh
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
-  cargo test -p ryft-cuda --features cutile-compiler,cuda-13 --lib xla::
+  cargo test -p ryft-cuda --features cutile,cuda-13 --lib xla::
 RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
   RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
   cargo test -p ryft-experimental --features cutile,cuda-13 --lib kernels::cutile:: -- --test-threads=1

@@ -1,7 +1,8 @@
-//! Matches ordinary gather and dot against direct expert projections on resident, sorted routes.
+//! Checks the cache append independently and compares ordinary and direct expert projections on resident routes.
 //!
 //! For a dedicated CUDA run, configure `RYFT_CUTILE_TILEIRAS`
 //! and disable command buffers with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`. Run
+//! `test_append_on_cuda` with `RYFT_INKLING2_COMPARE_APPEND=1` for the cache update or
 //! `test_projections_on_cuda` with `RYFT_INKLING2_COMPARE_PROJECTIONS=1` for the integer controls.
 //! For the rounding probes, run `test_gate_up_on_cuda` with `RYFT_INKLING2_COMPARE_GATE_UP=1` or
 //! `test_down_on_cuda` with `RYFT_INKLING2_COMPARE_DOWN=1`. Run each in isolation with `--nocapture`.
@@ -29,7 +30,7 @@ use ryft_xla::{
 };
 use serde_json::json;
 
-use super::{DirectExpertProjector, binding};
+use super::{DirectExpertProjector, append, binding};
 
 /// Shared and grouped integer controls followed by the corresponding rounding probes.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -534,7 +535,7 @@ fn cuda_session(cache: Option<DiskCache>) -> Result<Session, Box<dyn Error>> {
     if command_buffer != Some("--xla_gpu_enable_command_buffer=") {
         return Err("disable CUDA graph capture with `XLA_FLAGS=--xla_gpu_enable_command_buffer=`".into());
     }
-    // SAFETY: Only these verified projections use the private provider. All buffers stay live through
+    // SAFETY: Only these verified kernels use the private provider. All buffers stay live through
     // completion and the dedicated run owns its device context without graph capture through teardown.
     let provider = unsafe { ryft_cuda::xla::runtime_provider() };
     let mut builder = Session::builder()
@@ -575,6 +576,63 @@ fn test_projection_reference() -> Result<(), Box<dyn Error>> {
     let session = session.with_device_mesh(session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?);
     for fixture in [Fixture::Shared, Fixture::Grouped, Fixture::GateUp, Fixture::Down] {
         compare(&session, &Inkling2Configuration::reduced(), fixture, Trial::Reference)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_append_on_cuda() -> Result<(), Box<dyn Error>> {
+    if std::env::var("RYFT_INKLING2_COMPARE_APPEND").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let session = cuda_session(None)?;
+    let options = CompilationOptions::new(session.device_mesh()?.clone())
+        .with_kernel_compiler_binding(binding(session.client())?);
+    let cache = ArrayType::new_static(DataType::BF16, [2, 8, 2, 8]);
+    let token = ArrayType::new_static(DataType::BF16, [2, 1, 2, 8]);
+    let lengths = ArrayType::new_static(DataType::I32, [2, 1]);
+    let active = ArrayType::new_static(DataType::Boolean, [2, 1]);
+    let types = vec![cache.clone(), cache, token.clone(), token, lengths, active];
+    let executable = CompiledFunction::<Vec<ArrayType>, (ArrayType, ArrayType)>::compile(
+        |_, _, inputs| {
+            let [keys, values, key, value, lengths, active] = &inputs[..] else { unreachable!() };
+            Ok(append(keys, values, key, value, lengths, active)?)
+        },
+        vec![],
+        types.clone(),
+        &session,
+        options,
+    )?
+    .into_executable();
+    // Distinct raw patterns isolate the stores from upstream projections and BF16 rounding.
+    let pattern = |base: u16, count: u16| (0..count).flat_map(|i| (base + i).to_ne_bytes()).collect::<Vec<_>>();
+    for (positions, mask) in [([0i32, 7], [true, true]), ([3, 2], [false, true]), ([-1, 8], [true, true])] {
+        let sources = [
+            pattern(0x4000, 256),
+            pattern(0xc000, 256),
+            pattern(0x3800, 32),
+            pattern(0xb800, 32),
+            positions.into_iter().flat_map(i32::to_ne_bytes).collect(),
+            mask.map(u8::from).to_vec(),
+        ];
+        let inputs = types
+            .iter()
+            .zip(&sources)
+            .map(|(ty, bytes)| Array::from_host_buffer(&session, ty.clone(), None, None, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(executable.execute_async(&session, inputs.clone()).r#await()?);
+        let (keys, values) = executable.execute_async(&session, inputs.clone()).r#await()?;
+        for (index, result) in [keys, values].iter().enumerate() {
+            let mut expected = sources[index].clone();
+            for (row, position) in positions.into_iter().enumerate() {
+                if mask[row] && (0..8).contains(&position) {
+                    let offset = (row * 8 + position as usize) * 32;
+                    expected[offset..offset + 32].copy_from_slice(&sources[index + 2][row * 32..(row + 1) * 32]);
+                }
+            }
+            assert_eq!(result.copy_to_host_bytes()?, expected);
+            assert_eq!(inputs[index].copy_to_host_bytes()?, sources[index]);
+        }
     }
     Ok(())
 }

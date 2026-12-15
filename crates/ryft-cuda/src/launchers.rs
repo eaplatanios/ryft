@@ -1322,7 +1322,7 @@ pub(crate) mod tests {
         /// # Safety
         ///
         /// `T` must match the named CUDA function's signature. The pointer must only be used while the fixture lives.
-        #[cfg(feature = "cutile-compiler")]
+        #[cfg(feature = "cutile")]
         pub(crate) unsafe fn load<T: Copy>(&self, name: &CStr) -> T {
             // SAFETY: The caller preserves the signature and lifetime required by `load`.
             unsafe { load(&self.library, name) }

@@ -834,7 +834,7 @@ reviewed feature profile and check it against metadata on every run. Start with 
 |---|---|
 | `ryft` | `cutile` |
 | `ryft-checkpoints` | `xla`, `object-store`, `zarr` |
-| `ryft-cuda` | `xla`, `cutile`, `cutile-compiler` |
+| `ryft-cuda` | `xla`, `cutile` |
 | `ryft-mosaic`, `ryft-rocm`, `ryft-triton` | `xla` |
 | `ryft-xla-sys` | `triton` for the compiler interface. Exclude `generate-bindings` and its build dependencies. |
 

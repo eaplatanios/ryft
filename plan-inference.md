@@ -280,9 +280,11 @@ numerical tests. These sources motivate two implementation gates.
 ## 4. What Ryft can run today
 
 The repository holds the full-sequence Inkling 2 decoder, a bounded incremental text step, its release
-importer, tokenizer and renderer, and a resumable trainer. The [Spark experiment](plan-megakernels.md)
-ran a teacher-forced step on the pinned Mini checkpoint with floating expert projections. Full generation
-still needs the vision tower and image processor, a serving cache and the engine in `ryft-inference`.
+importer, tokenizer and renderer, and a resumable trainer.
+The [Spark experiment](plan-megakernels.md#kernel-prerequisites-for-phase-7) ran bounded greedy text decoding
+on the pinned Mini checkpoint with floating expert projections and contiguous caches. Serving still needs
+the vision tower and image processor, a paged model adapter and the
+[embedded engine](#single-worker-service-prerequisites).
 
 | Reusable today | Where it helps | Evidence |
 |---|---|---|
@@ -386,8 +388,8 @@ unused reservation and replan. A fallback must fit the new reservation and prese
 
 ## 6. Crate boundaries
 
-Two crates hold the engine. [`ryft-models`](crates/ryft-models/src/lib.rs) exists and owns model definitions. A new
-`ryft-inference` crate owns the embedded engine, with the XLA backend behind an `xla` feature. Scheduler, state and
+[`ryft-models`](crates/ryft-models/src/lib.rs) owns model definitions. The planned `ryft-inference` crate owns
+the embedded engine, with the XLA backend behind an `xla` feature. Scheduler, state and
 executor are modules of that one crate. Serving providers extend the existing
 [kernel crate](crates/ryft-kernels/src/lib.rs) and its [XLA integration](crates/ryft-xla/src/kernels). The optional
 network service is a separate `ryft-serving` crate. Version independently distributed provider ABIs and persisted
@@ -2011,6 +2013,231 @@ Production lands between about 120k and 225k lines. M1 lands between about 32k a
 - A MAX backend ([optional extension](#optional-future-extension--max-backend-evaluation)).
 
 Replace the ratios with measured counts at the Phase 0 exit and revise the later phases from them.
+
+### Single-worker service prerequisites
+
+This plan owns the embedded engine, including all future work in `ryft-inference`. Implement it under the
+[crate boundaries](#6-crate-boundaries) and [milestones](#17-first-milestone-and-execution-plan) above.
+The [kernel plan](plan-megakernels.md#phase-7--qualify-the-selected-region-in-service) supplies the kernel
+comparison once the engine and measurement harness are available. A benchmark invocation alone does not
+qualify a serving implementation.
+
+- [ ] **S1.** Implement the backend-neutral request lifecycle, virtual-clock executor, admission,
+      scheduling, page leases, prefix reuse, transactions, sampling and streaming. Demonstrate cancellation,
+      backpressure, generation changes, fairness and failure-safe reclamation in deterministic tests.
+- [ ] **S2.** Reuse the existing importer, decoder and tokenizer. Provide efficient prefill, paged execution,
+      mixed membership, selected logits, scoring, device feedback, a bounded draft/verify control and the
+      image path for the registered workloads. Keep model semantics in `ryft-models`, serving state in the
+      engine, and backend types in its `xla` module. Verify the full checkpoint against independent fixtures,
+      measure buffer reuse and compare against the serial model before enabling concurrent execution.
+- [ ] **S3.** Integrate real updates and the learner with bounded retention, credit accounting, action
+      provenance, replay and deduplication. Build a measured client transport, trace driver, grading and
+      retry fixtures, external baseline adapters and independent accounting. Require real acknowledgments,
+      timeout handling and a held-out cohort before using the results for Phase 7.
+
+These are projected paths and allowances for one measured deployment, including a benchmark client. They
+exclude a general public serving API, fleet routing, multi-node fault tolerance, additional models and
+platforms, and a replacement for an external engine. Reuse an existing service implementation if it meets
+the same contracts. Add only the missing portion of the shared estimate in that case.
+
+#### Execution and acceptance
+
+1. For S1, test a bounded group with a virtual clock. Separate accepted tokens from computed positions.
+   Bind the oldest eligible generation and rotate ready requests after successful submission. Block a
+   full output stream without blocking its peers. Distinguish a retryable submission failure from a
+   terminal execution failure. On cancellation or expiry retain leases through the last use. Check
+   all active results before publishing any page. Match only immutable, complete prefix pages in a
+   trusted namespace and generation. Recompute the final prediction site on a complete hit.
+2. For S2, adapt warmed programs through the executor boundary. Reuse the typed grouped inputs,
+   page reservations and bounded readback buffers in `ryft-kernels`. Read back only selected IDs and
+   model and behavior scores. Keep RNG streams stable across changes of lane and submission order.
+   Check private draft state, correction tokens and rollback against sequential evaluation. Verify
+   the text and image paths independently before measuring mixed requests.
+3. For S3, pin immutable weight exports through the final dependent operation. Retain replayable
+   contexts and sampling provenance, cap groups and bytes, and expire stale work. Exercise a real
+   transport with a separate learner. Grade and replay complete trajectories, apply optimizer updates,
+   and count distinct receipts independently at both endpoints. Test lost replies, duplicate attempts,
+   lag, withdrawal and timeout. Start with reduced weights, then repeat with the registered checkpoint.
+
+#### Service qualification for the kernel comparison
+
+- [ ] Bind a selected variant and the ordinary fallback to the same service profile. Start with direct
+      gate/up and ordinary down where the compiler and precision match. Revalidate exact outputs, routing,
+      cache state, aliases and cancellation across several contexts, mixed batches and weight generations.
+- [ ] Run the full pinned checkpoint on the same hardware as supported, tuned SGLang and vLLM configurations
+      and the strongest eligible rollout baseline. Freeze resources, quality, traces, lag and SLOs in advance.
+      Separate controlled numerical and optimized quality tracks. Report unsupported scenarios explicitly.
+- [ ] Measure first accepted token at the client, inter-token and inter-burst tails, session goodput,
+      cold start and load recovery. Test open-loop overload, closed-loop tool use, prefix changes, fixed
+      policies and churn. Count all allocated GPU time, discarded work, memory, network costs and drain.
+- [ ] From optimizer completion, measure time to acknowledge K distinct eligible groups at the learner and
+      distinct accepted actions per allocated GPU-second. Include policy publication, grading, retries,
+      retention, failures and stale work. Check synchronous and bounded-lag modes. No credit for duplicates,
+      unacknowledged outputs or groups already queued at the beginning.
+
+**Exit.** Apply the [registered service budgets](#quantitative-targets-and-cost-budgets).
+Report competitiveness at 95% of the best validated session goodput. Assess leadership separately at 20%
+higher session goodput or 20% less time to consume K groups. Enforce quality, memory, lag and the 5%
+control regression guardrail. Report host-induced steady-state gaps against 5% and extra dense rows against
+10%. Require no per-token compilation, implicit shape synchronization, full-logit readback or pool-sized
+copies in steady state. Keep the Stage 4 service gate open for any unmet required criterion.
+
+#### Scope and estimates
+
+These are overlapping slices of the roadmap estimate above. Do not add them to the whole-plan or M1
+totals. The per-file estimates use paths relative to the indicated crate. `Planned` identifies a future
+file in the embedded engine. Preserve module ownership and use `mod.rs` for modules with children.
+The single-worker estimates allow 55–180% for S1–S3 and 65–155% for the integration work. Reconcile
+the estimates with the checkout when work begins.
+
+| Item | Deliverable                        | Files | Production |  Tests |  Docs |   Total |
+|------|------------------------------------|------:|-----------:|-------:|------:|--------:|
+| S1   | Embedded engine and state          |    16 |     11,383 | 22,213 | 3,501 |  37,097 |
+| S2   | Model and single-worker backend    |    32 |     16,140 | 30,435 | 4,495 |  51,070 |
+| S3   | Updates, learner and baselines     |    24 |      5,808 | 18,699 | 2,005 |  26,512 |
+|      | Shared prerequisites               |    64 |     33,331 | 71,347 | 10,001 | 114,679 |
+| 7    | Engine integration for the profile |     8 |        345 |  1,050 |   155 |   1,550 |
+|      | Combined, counting each path once  |    65 |     33,676 | 72,397 | 10,156 | 116,229 |
+
+The engine integration allowance covers only the serving side of the kernel comparison. Its eight
+files overlap seven of the prerequisite paths. The kernel benchmark has its own separate allowance.
+
+<details>
+<summary>crates/ryft-inference · 8 files · 1,550 lines</summary>
+
+| Path                     | Status  | Items | Prod | Tests | Docs | Total |
+|--------------------------|---------|-------|-----:|------:|-----:|------:|
+| `README.md`              | Planned | 7     |    0 |     0 |   55 |    55 |
+| `src/conformance.rs`     | Planned | 7     |    0 |   295 |    0 |   295 |
+| `src/rollouts.rs`        | Planned | 7     |   30 |   135 |   10 |   175 |
+| `src/scheduling.rs`      | Planned | 7     |   40 |   110 |   10 |   160 |
+| `src/xla/execution.rs`   | Planned | 7     |   85 |   170 |   20 |   275 |
+| `src/xla/megakernels.rs` | Planned | 7     |  110 |   200 |   35 |   345 |
+| `src/xla/mod.rs`         | Planned | 7     |    5 |     0 |    5 |    10 |
+| `src/xla/profiles.rs`    | Planned | 7     |   75 |   140 |   20 |   235 |
+| Total                    |         |       |  345 | 1,050 |  155 | 1,550 |
+
+</details>
+
+#### Shared service work by file
+
+<details>
+<summary>crates/ryft-xla · 5 files · 2,381 lines</summary>
+
+| Path                          | Status   | Items | Prod | Tests | Docs | Total |
+|-------------------------------|----------|-------|-----:|------:|-----:|------:|
+| `CHANGELOG.md`                | Existing | S2    |    0 |     0 |    6 |     6 |
+| `src/arrays/retained.rs`      | Existing | S2    |  140 |   330 |   40 |   510 |
+| `src/arrays/transfers.rs`     | Existing | S2    |  175 |   380 |   45 |   600 |
+| `src/compilation/analysis.rs` | Existing | S2    |  145 |   310 |   40 |   495 |
+| `src/execution.rs`            | Existing | S2    |  225 |   480 |   65 |   770 |
+| Total                         |          |       |  685 | 1,500 |  196 | 2,381 |
+
+</details>
+
+<details>
+<summary>crates/ryft-pjrt · 2 files · 319 lines</summary>
+
+| Path              | Status   | Items | Prod | Tests | Docs | Total |
+|-------------------|----------|-------|-----:|------:|-----:|------:|
+| `CHANGELOG.md`    | Existing | S2    |    0 |     0 |    4 |     4 |
+| `src/programs.rs` | Existing | S2    |   95 |   195 |   25 |   315 |
+| Total             |          |       |   95 |   195 |   29 |   319 |
+
+</details>
+
+<details>
+<summary>crates/ryft-experiments · 15 files · 9,502 lines</summary>
+
+| Path                                    | Status   | Items | Prod | Tests | Docs | Total |
+|-----------------------------------------|----------|-------|-----:|------:|-----:|------:|
+| `Cargo.toml`                            | Existing | S3    |   18 |     6 |    0 |    24 |
+| `README.md`                             | Existing | S3    |    0 |     0 |  310 |   310 |
+| `src/bin/inkling2_training.rs`          | Existing | S3    |  145 |   235 |   40 |   420 |
+| `src/inkling2.rs`                       | Existing | S3    |  495 |   985 |  120 | 1,600 |
+| `src/inkling2_decode/client.rs`         | New      | S3    |    0 |   840 |    0 |   840 |
+| `src/inkling2_decode/cohorts.rs`        | New      | S3    |    0 | 1,220 |    0 | 1,220 |
+| `src/inkling2_decode/learner.rs`        | New      | S3    |    0 | 1,340 |    0 | 1,340 |
+| `src/inkling2_decode/metrics.rs`        | New      | S3    |    0 |   880 |    0 |   880 |
+| `src/inkling2_decode/mod.rs`            | Existing | S3    |    0 |    20 |    0 |    20 |
+| `src/inkling2_decode/traces.rs`         | New      | S3    |    0 |   845 |    0 |   845 |
+| `tools/inkling2_baselines.py`           | New      | S3    |    0 |   750 |    0 |   750 |
+| `tools/inkling2_baselines_test.py`      | New      | S3    |    0 |   465 |    0 |   465 |
+| `tools/inkling2_requirements.txt`       | New      | S3    |    0 |    18 |    0 |    18 |
+| `tools/inkling2_service_report.py`      | New      | S3    |    0 |   435 |    0 |   435 |
+| `tools/inkling2_service_report_test.py` | New      | S3    |    0 |   335 |    0 |   335 |
+| Total                                   |          |       |  658 | 8,374 |  470 | 9,502 |
+
+</details>
+
+<details>
+<summary>crates/ryft-inference · 29 files · 90,079 lines</summary>
+
+| Path                         | Status  | Items      |   Prod |  Tests |  Docs |  Total |
+|------------------------------|---------|------------|-------:|-------:|------:|-------:|
+| `CHANGELOG.md`               | Planned | S1         |      0 |      0 |    18 |     18 |
+| `Cargo.toml`                 | Planned | S1         |     70 |     18 |     8 |     96 |
+| `README.md`                  | Planned | S1, S2, S3 |      0 |      0 |   480 |    480 |
+| `src/conformance.rs`         | Planned | S1, S3     |    975 |  2,745 |   190 |  3,910 |
+| `src/engines.rs`             | Planned | S1, S3     |  1,980 |  3,540 |   555 |  6,075 |
+| `src/executors.rs`           | Planned | S1         |    930 |  1,670 |   280 |  2,880 |
+| `src/lib.rs`                 | Planned | S1         |     90 |     65 |   165 |    320 |
+| `src/publication.rs`         | Planned | S3         |  1,230 |  2,340 |   340 |  3,910 |
+| `src/requests.rs`            | Planned | S1         |  1,100 |  2,070 |   365 |  3,535 |
+| `src/rollouts.rs`            | Planned | S3         |  1,650 |  3,210 |   475 |  5,335 |
+| `src/sampling.rs`            | Planned | S1         |    820 |  1,650 |   215 |  2,685 |
+| `src/scheduling.rs`          | Planned | S1, S3     |  2,120 |  4,195 |   550 |  6,865 |
+| `src/speculation.rs`         | Planned | S2         |    830 |  1,660 |   235 |  2,725 |
+| `src/states/mod.rs`          | Planned | S1         |  1,220 |  2,440 |   335 |  3,995 |
+| `src/states/pages.rs`        | Planned | S1         |  1,270 |  2,680 |   350 |  4,300 |
+| `src/states/prefixes.rs`     | Planned | S1         |    960 |  1,830 |   225 |  3,015 |
+| `src/states/transactions.rs` | Planned | S1, S3     |  1,070 |  2,265 |   345 |  3,680 |
+| `src/xla/attention.rs`       | Planned | S2         |    980 |  1,870 |   250 |  3,100 |
+| `src/xla/decode.rs`          | Planned | S2         |    870 |  1,585 |   265 |  2,720 |
+| `src/xla/execution.rs`       | Planned | S2, S3     |  1,695 |  2,880 |   440 |  5,015 |
+| `src/xla/experts.rs`         | Planned | S2         |  1,120 |  2,150 |   265 |  3,535 |
+| `src/xla/mod.rs`             | Planned | S2         |    380 |    610 |   125 |  1,115 |
+| `src/xla/prefill.rs`         | Planned | S2         |    755 |  1,310 |   190 |  2,255 |
+| `src/xla/profiles.rs`        | Planned | S2         |    910 |  1,830 |   240 |  2,980 |
+| `src/xla/sampling.rs`        | Planned | S2         |    510 |    945 |   115 |  1,570 |
+| `src/xla/scoring.rs`         | Planned | S2         |    690 |  1,310 |   175 |  2,175 |
+| `src/xla/speculation.rs`     | Planned | S2         |    790 |  1,420 |   190 |  2,400 |
+| `src/xla/states.rs`          | Planned | S2         |  1,460 |  2,690 |   380 |  4,530 |
+| `src/xla/weights.rs`         | Planned | S2, S3     |  1,630 |  2,830 |   400 |  4,860 |
+| Total                        |         |            | 28,105 | 53,808 | 8,166 | 90,079 |
+
+</details>
+
+<details>
+<summary>crates/ryft-models · 11 files · 12,375 lines</summary>
+
+| Path                            | Status   | Items |  Prod | Tests |  Docs |  Total |
+|---------------------------------|----------|-------|------:|------:|------:|-------:|
+| `CHANGELOG.md`                  | Existing | S2    |     0 |     0 |    12 |     12 |
+| `README.md`                     | Existing | S2    |     0 |     0 |    95 |     95 |
+| `src/experts.rs`                | Existing | S2    |   250 |   525 |    65 |    840 |
+| `src/inkling2/configuration.rs` | Existing | S2    |    95 |   185 |    28 |    308 |
+| `src/inkling2/decoder.rs`       | Existing | S2    |   685 | 1,420 |   215 |  2,320 |
+| `src/inkling2/draft.rs`         | New      | S2    |   810 | 1,390 |   185 |  2,385 |
+| `src/inkling2/importer.rs`      | Existing | S2    |   285 |   640 |    85 |  1,010 |
+| `src/inkling2/mod.rs`           | Existing | S2    |    80 |   120 |    45 |    245 |
+| `src/inkling2/scoring.rs`       | New      | S2    |   440 |   860 |    95 |  1,395 |
+| `src/inkling2/vision.rs`        | New      | S2    |   970 | 1,950 |   240 |  3,160 |
+| `src/renderers/inkling2.rs`     | Existing | S2    |   170 |   380 |    55 |    605 |
+| Total                           |          |       | 3,785 | 7,470 | 1,120 | 12,375 |
+
+</details>
+
+<details>
+<summary>Workspace root · 2 files · 23 lines</summary>
+
+| Path         | Status   | Items | Prod | Tests | Docs | Total |
+|--------------|----------|-------|-----:|------:|-----:|------:|
+| `Cargo.toml` | Existing | S1    |    3 |     0 |    0 |     3 |
+| `README.md`  | Existing | S1    |    0 |     0 |   20 |    20 |
+| Total        |          |       |    3 |     0 |   20 |    23 |
+
+</details>
 
 ## 22. Decisions to validate early
 

@@ -28,6 +28,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added `CudaKernelGraph` for direct single-stream replay with private modules, fixed bindings, stream completion
   and explicit teardown. The ordinary launcher and XLA provider continue to reject capturing streams.
 
+### Changed
+
+- The `cutile` feature now includes both compilation and manifest validation. The feature merge preserves existing
+  cuTile manifests, ahead-of-time bundles, and tuning records.
+
 ### Fixed
 
 - Encode uniform cuTile constants with one element, including Boolean tiles. Preserve negative zero at the start

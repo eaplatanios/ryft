@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError, Weak};
 
-use ryft_core::{Execution, ReferenceCompletion, ReferenceCompletionBackend};
+use ryft_core::{Execution, ProgramError, ReferenceCompletion, ReferenceCompletionBackend};
 
 /// The destination of a queued transfer from a kernel output to host memory.
 ///
@@ -67,6 +67,101 @@ impl<B: 'static + Send> KernelReadback<B> {
     #[inline]
     pub fn into_buffer(self) -> Option<B> {
         self.buffer.lock().expect("readback buffer mutex poisoned").take()
+    }
+}
+
+/// Fixed-size destinations for asynchronous transfers. Acquire a [buffer](KernelReadbackBuffer) before submission and
+/// move it into the transfer event. A slot is reusable only after the transport and the consumer have both finished
+/// with it. Each acquisition returns zeroed storage.
+///
+/// # Example
+///
+/// ```rust
+/// # use ryft_kernels::{KernelReadback, KernelReadbackBuffers};
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let buffers = KernelReadbackBuffers::new(4, 1)?;
+/// let mut destination = buffers.try_acquire().unwrap();
+/// destination.as_mut().copy_from_slice(&42u32.to_ne_bytes());
+/// let transfer = KernelReadback::pending(destination, |_| true, Ok, |reason| reason);
+/// let result = transfer.r#await().unwrap().into_buffer().unwrap();
+/// assert_eq!(result.as_ref(), 42u32.to_ne_bytes());
+/// assert!(buffers.try_acquire().is_none());
+/// drop(result);
+/// assert!(buffers.try_acquire().is_some());
+/// # Ok(())
+/// # }
+/// ```
+pub struct KernelReadbackBuffers {
+    /// A returned slot uses the same capacity as the slot removed at acquisition.
+    available: Arc<Mutex<Vec<Box<[u8]>>>>,
+}
+
+impl KernelReadbackBuffers {
+    /// Allocates `capacity` destinations of `bytes` bytes each.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero capacity or a combined size beyond the host allocation limit.
+    pub fn new(bytes: usize, capacity: usize) -> Result<Self, ProgramError> {
+        if capacity == 0 {
+            return Err(ProgramError::InvalidArgument {
+                message: "kernel readback buffer capacity must be positive".to_string(),
+            });
+        }
+
+        if bytes
+            .checked_add(size_of::<Box<[u8]>>())
+            .and_then(|size| size.checked_mul(capacity))
+            .is_none_or(|size| size > isize::MAX as usize)
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: "kernel readback buffer capacity exceeds the host allocation limit".to_string(),
+            });
+        }
+
+        let slots = (0..capacity).map(|_| vec![0; bytes].into_boxed_slice()).collect();
+
+        Ok(Self { available: Arc::new(Mutex::new(slots)) })
+    }
+
+    /// Takes one exclusive destination, returning [`None`] when all slots are in use.
+    pub fn try_acquire(&self) -> Option<KernelReadbackBuffer> {
+        let mut bytes = self.available.lock().unwrap().pop()?;
+        bytes.fill(0);
+        Some(KernelReadbackBuffer { bytes, available: Arc::downgrade(&self.available) })
+    }
+}
+
+/// An exclusively owned readback destination. Its storage remains stable when moved, including across threads.
+/// Dropping the originating [pool](KernelReadbackBuffers) does not invalidate a pending transfer.
+pub struct KernelReadbackBuffer {
+    /// The transfer may write directly into this allocation.
+    bytes: Box<[u8]>,
+
+    /// Outstanding transfers need only retain their own destination.
+    available: Weak<Mutex<Vec<Box<[u8]>>>>,
+}
+
+impl AsRef<[u8]> for KernelReadbackBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsMut<[u8]> for KernelReadbackBuffer {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for KernelReadbackBuffer {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(available) = self.available.upgrade() {
+            available.lock().unwrap().push(std::mem::take(&mut self.bytes));
+        }
     }
 }
 
@@ -145,7 +240,9 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::KernelReadback;
+    use ryft_core::ProgramError;
+
+    use super::{KernelReadback, KernelReadbackBuffers};
 
     #[test]
     fn test_kernel_readback_pending() {
@@ -221,5 +318,51 @@ mod tests {
     fn test_kernel_readback_into_buffer_before_completion() {
         let copy = KernelReadback::pending(vec![5, 2], |_| false, Ok, |reason| reason);
         assert_eq!(copy.into_output().unwrap().into_buffer(), None);
+    }
+
+    #[test]
+    fn test_kernel_readback_buffers_new() {
+        assert!(matches!(KernelReadbackBuffers::new(1, 0), Err(ProgramError::InvalidArgument { .. })));
+        assert!(matches!(KernelReadbackBuffers::new(usize::MAX, 1), Err(ProgramError::InvalidArgument { .. })));
+        assert!(matches!(KernelReadbackBuffers::new(1, usize::MAX), Err(ProgramError::InvalidArgument { .. })));
+        let pool = KernelReadbackBuffers::new(0, 1).unwrap();
+        let empty = pool.try_acquire().unwrap();
+        assert!(empty.as_ref().is_empty());
+        assert!(pool.try_acquire().is_none());
+    }
+
+    #[test]
+    fn test_kernel_readback_buffers_try_acquire() {
+        let pool = KernelReadbackBuffers::new(3, 2).unwrap();
+        let mut first = pool.try_acquire().unwrap();
+        let mut second = pool.try_acquire().unwrap();
+        first.as_mut().copy_from_slice(&[1, 2, 3]);
+        second.as_mut().copy_from_slice(&[4, 5, 6]);
+        let destination = first.as_ref().as_ptr();
+        let pending = KernelReadback::pending(first, |_| true, Ok, |reason| reason);
+        assert!(pool.try_acquire().is_none());
+        let result = pending.r#await().unwrap().into_buffer().unwrap();
+        assert_eq!(result.as_ref(), [1, 2, 3]);
+        assert!(pool.try_acquire().is_none());
+        std::thread::spawn(move || drop(result)).join().unwrap();
+        let next = pool.try_acquire().unwrap();
+        assert_eq!(next.as_ref().as_ptr(), destination);
+        assert_eq!(next.as_ref(), [0; 3]);
+        drop(pool);
+        assert_eq!(second.as_ref(), [4, 5, 6]);
+    }
+
+    #[test]
+    fn test_kernel_readback_buffers_try_acquire_after_discard() {
+        let pool = KernelReadbackBuffers::new(4, 1).unwrap();
+        let first = pool.try_acquire().unwrap();
+        let pending = KernelReadback::pending(first, |_| true, Ok, |reason| reason).and_then(|_| Ok(()));
+        assert!(pool.try_acquire().is_none());
+        assert_eq!(pending.is_ready(), Ok(true));
+        let next = pool.try_acquire().unwrap();
+        let failed = KernelReadback::<()>::pending(next, |_| false, |_| Err(Arc::from("failure")), |reason| reason);
+        assert!(pool.try_acquire().is_none());
+        assert_eq!(failed.r#await().err().unwrap().as_ref(), "failure");
+        assert!(pool.try_acquire().is_some());
     }
 }

@@ -67,6 +67,8 @@ mod readback;
 mod replay;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod selection;
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+mod service;
 mod sweep;
 mod tiles;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]

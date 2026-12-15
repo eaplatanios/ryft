@@ -773,6 +773,21 @@ timings separate from the unprofiled results. The submission timer covers page b
 before the dependent copy. The per-request figure divides the median invocation time by the number of
 requests in it. Worker submissions can overlap. Compare whole-request latency and throughput independently.
 
+### Checking partial groups and cancellation
+
+The [fixed-width test](src/kernels/service.rs) stages two calls to the same binary recurrence. It packs
+one or two active lanes into the same input buffer. Each invocation sends two selected IDs and two scores
+back in a single 16-byte transfer. It reuses the destination after consumption. On one invocation the
+second lane's result is discarded and the same position is retried. Two weight generations use the same
+compiled program. The test checks every page version and compares separate validation snapshots with a
+scalar calculation.
+
+With the release test binary and CUDA environment from the preceding section, run the following command.
+
+```sh
+RYFT_PJRT_RUN_TRITON_KERNELS=1 timeout 600 "$test_binary" kernels::service:: --nocapture --test-threads=1
+```
+
 ### Checking graph replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,

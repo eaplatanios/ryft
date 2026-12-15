@@ -33,7 +33,7 @@ sha2.workspace = true
 
 [features]
 triton = ["dep:ryft-cuda", "dep:ryft-triton", "dep:ryft-rocm", "ryft-triton/xla"]
-cutile = ["dep:ryft-cuda", "ryft-cuda/cutile-compiler", "ryft-cuda/xla"]
+cutile = ["dep:ryft-cuda", "ryft-cuda/cutile", "ryft-cuda/xla"]
 default = []
 cuda-12 = ["dep:ryft-cuda", "ryft-pjrt/cuda-12", "ryft-cuda/cuda-12"]
 cuda-13 = ["dep:ryft-cuda", "ryft-pjrt/cuda-13", "ryft-cuda/cuda-13"]
