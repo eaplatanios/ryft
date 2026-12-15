@@ -16,10 +16,21 @@ python3 "$tools/test_analyze.py"
 python3 "$tools/run.py" --baseline HEAD --check
 ```
 
-For measurements, use an idle Linux DGX Spark with one GPU, `nvidia-smi` and a CUDA 13 installation compatible
-with Ryft's PJRT plugin. For CuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the
+For measurements, use an idle Linux host with CUDA 13 and a compatible PJRT plugin. The runner expects
+`nvidia-smi` to report exactly one NVIDIA GPU. Choose a GPU that supports the workloads and adapters you
+select. We've run these benchmarks on an NVIDIA DGX Spark.
+
+For CuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the
 [Tile IR assembler](../../../ryft-cuda/README.md#installation-and-identity). The runner records its version,
 sets the adapter switches and disables XLA command buffers for each invocation.
+
+The runner builds two versions of `crates/ryft-kernels/src` and `crates/ryft-macros/src` for comparison:
+
+- **A (baseline)** uses the Git revision selected by `--baseline`, which defaults to `HEAD`.
+- **B (working tree)** uses the files in your checkout, including staged and unstaged changes.
+
+With a clean working tree, `--baseline HEAD` measures the same sources twice. Use `--baseline HEAD^` to compare
+the previous commit with your current checkout.
 
 ```sh
 python3 "$tools/run.py" --baseline HEAD
@@ -27,9 +38,7 @@ python3 "$tools/run.py" --baseline HEAD --workloads pages transfers --adapters C
 python3 "$tools/run.py" --baseline HEAD^ --workloads matrix --profile
 ```
 
-A uses `crates/ryft-kernels/src` and `crates/ryft-macros/src` from the specified Git revision. B uses those
-directories from the working tree, including unstaged changes. With a clean tree, `HEAD` compares the same
-sources twice. Choose a trusted revision compatible with the working manifests, lockfile and other crates.
+Choose a trusted baseline compatible with the working manifests, lockfile and other crates.
 The runner copies the Ryft packages and adds the [target and development dependencies](benchmark.toml) only
 to the temporary `ryft-kernels` manifest. Cargo can drop unused packages and add local edges. New external
 versions or checksums fail the run. Both release binaries use the same resolved lockfile. The source checkout,

@@ -4,10 +4,12 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import analyze
 import run
@@ -260,6 +262,39 @@ class BenchmarkTest(unittest.TestCase):
         analyze.write(self.output / "report.json", report)
         with self.assertRaisesRegex(ValueError, "reconstructed report differs"):
             analyze.replay(self.output)
+
+    def test_snapshot(self):
+        # Only the two compared packages are present in this export. Neither tree has Git history.
+        root = self.output / "working"
+        baseline = self.output / "before"
+        for path in run.SOURCES:
+            for tree in (root, baseline):
+                (tree / path).mkdir(parents=True)
+                (tree / path / "lib.rs").write_text(f"// {tree.name}")
+        for name in ("Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
+            (root / name).touch()
+        members = ["crates/ryft-kernels", "crates/ryft-macros"]
+        (root / "Cargo.toml").write_text(f'[workspace]\nmembers = {json.dumps([*members, "crates/other"])}\n')
+        package = Path("crates/ryft-kernels")
+        (root / package / "Cargo.toml").write_text("[features]\n[dev-dependencies]\n")
+        tools = root / package / "tools/benchmarks"
+        (tools / "kernels").mkdir(parents=True)
+        (tools / "kernels/attention.rs").write_text("// local fixture")
+        (tools / "benchmark.toml").write_text(
+            '[[test]]\nname = "bench"\n[features]\ngpu = []\n[dev-dependencies]\nadapter.workspace = true\n'
+        )
+        original = analyze.tree_digest(root)
+        with patch.object(run, "ROOT", root):
+            inputs = run.snapshot(self.output, None, baseline)
+        self.assertEqual(analyze.tree_digest(root), original)
+        self.assertEqual(inputs["attention"], analyze.digest(tools / "kernels/attention.rs"))
+        self.assertEqual(inputs["sources"]["A"], analyze.tree_digest(baseline))
+        self.assertNotEqual(inputs["sources"]["A"], inputs["sources"]["B"])
+        workspace = self.output / "workspace"
+        self.assertEqual(tomllib.loads((workspace / "Cargo.toml").read_text())["workspace"]["members"], members)
+        manifest = tomllib.loads((workspace / package / "Cargo.toml").read_text())
+        self.assertEqual(manifest, {"test": [{"name": "bench"}], "features": {"gpu": []},
+                                    "dev-dependencies": {"adapter": {"workspace": True}}})
 
     def test_invoke(self):
         manifest = request()

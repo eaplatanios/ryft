@@ -83,7 +83,7 @@ def snapshot(directory, baseline, exported):
     return dict(baseline=reference, head=revision("HEAD") if (ROOT / ".git").exists() else None,
                 shared=analyze.tree_digest(workspace), lock=analyze.digest(workspace / "Cargo.lock"),
                 fixtures=analyze.tree_digest(fixtures),
-                attention=analyze.digest(workspace / "crates/ryft/examples/paged_decode/kernels.rs"),
+                attention=analyze.digest(fixtures / "kernels/attention.rs"),
                 sources={label: analyze.tree_digest(directory / label) for label in "AB"})
 
 

@@ -1,0 +1,120 @@
+//! Stage the traffic workload with one transfer for the changing inputs. The policy and the resident KV
+//! buffers remain separate. Neither executable donates inputs, so discarded results need no rollback copy.
+
+use pretty_assertions::assert_eq;
+
+use ryft_core::{
+    ArrayIrType, ArrayType, BroadcastLike, CompilationTracer, Concatenate, Mul, ProgramError, Typed, ValueProjection,
+    ZeroLike,
+};
+use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft_xla::Session;
+
+use super::cache;
+use super::execution::{DeviceRunner, Program};
+use super::page_kernel::{self, append_and_attend};
+use super::qualification::Sample;
+
+/// Keeps the whole-pool append and decode calls unchanged and replaces their seven host transfers with one.
+pub(super) fn batched(runner: &DeviceRunner, sample: &Sample) -> (Program, KernelInputBatch) {
+    let (append, decode) = cache::definitions();
+    let binding = runner.binding_for(&[&append, &decode], KernelSchedule::default()).unwrap();
+    let fields = sample.inputs()[2..9].iter().map(|input| input.r#type().into_owned()).collect();
+    let batch = KernelInputBatch::new(fields).unwrap();
+    let types = vec![
+        ArrayIrType::Array(sample.inputs()[0].r#type().into_owned()),
+        ArrayIrType::Array(sample.inputs()[1].r#type().into_owned()),
+        ArrayIrType::Array(batch.packed_type().clone()),
+        ArrayIrType::Array(sample.inputs()[9].r#type().into_owned()),
+    ];
+    let program = runner
+        .compile_inputs("traffic_batched", types, binding, |inputs| stage_pools(&append, &decode, &batch, inputs))
+        .unwrap();
+    (program, batch)
+}
+
+/// Specializes one program per active row mask. Each active row contributes its prefix and tail pairs
+/// in row order, followed by a single batch and the policy shared across all rows.
+pub(super) fn paged(runner: &DeviceRunner, mask: usize, sample: &Sample) -> (Program, append_and_attend::Binder) {
+    let (definitions, binder) = kernels(mask);
+    let mut types = Vec::new();
+    for definition in &definitions {
+        types.extend(definition.operation().input_types().into_iter().take(4));
+    }
+    types.push(ArrayIrType::Array(binder.batch().packed_type().clone()));
+    types.push(ArrayIrType::Array(sample.inputs()[9].r#type().into_owned()));
+    let calls = definitions.iter().collect::<Vec<_>>();
+    let binding = runner.binding_for(&calls, KernelSchedule::default()).unwrap();
+    let program = runner
+        .compile_inputs("traffic_paged", types, binding, |inputs| stage_pages(mask, &definitions, &binder, inputs))
+        .unwrap();
+    (program, binder)
+}
+
+/// Both updated pools feed the decoder and remain visible to the caller for publication.
+fn stage_pools(
+    append: &KernelDefinition,
+    decode: &KernelDefinition,
+    batch: &KernelInputBatch,
+    mut inputs: Vec<CompilationTracer<Session>>,
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    let weights = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
+    let packet = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
+    let [key, value, rows, offsets, queries, table, lengths] = batch.unpack(&packet)?.try_into().unwrap();
+    let queries = queries.mul(&weights.broadcast_like(&queries, &[1])?)?;
+    inputs.extend([key, value, rows, offsets].map(|field| field.into_value()));
+    let context = inputs[0].context();
+    let mut outputs = context.call_kernel(append, &inputs)?;
+    let decode_inputs =
+        [queries.into_value(), outputs[0].clone(), outputs[1].clone(), table.into_value(), lengths.into_value()];
+    outputs.extend(context.call_kernel(decode, &decode_inputs)?);
+    Ok(outputs)
+}
+
+/// The row specializations select different indices within the same four batched inputs.
+fn kernels(mask: usize) -> (Vec<KernelDefinition>, append_and_attend::Binder) {
+    let (first, binder) = match mask {
+        1 | 3 => page_kernel::define::<0>(),
+        2 => page_kernel::define::<1>(),
+        _ => panic!("expected a nonempty two-row mask"),
+    };
+    let mut definitions = vec![first];
+    if mask == 3 {
+        let (second, other) = page_kernel::define::<1>();
+        assert_eq!(binder.batch(), other.batch());
+        definitions.push(second);
+    }
+    (definitions, binder)
+}
+
+/// Returns replacement tails in row order and a dense attention result with exact zeros for inactive rows.
+fn stage_pages(
+    mask: usize,
+    definitions: &[KernelDefinition],
+    binder: &append_and_attend::Binder,
+    mut inputs: Vec<CompilationTracer<Session>>,
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    let weights = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
+    let packet = ValueProjection::<ArrayType>::into_projected(inputs.pop().unwrap())?;
+    let (key, value, queries, lengths) = binder.unpack(&packet)?;
+    let queries = queries.mul(&weights.broadcast_like(&queries, &[1])?)?;
+    let shared = [key, value, queries, lengths].map(|field| field.into_value());
+    let mut outputs = Vec::new();
+    let mut rows = Vec::new();
+    let (pages, remainder) = inputs.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(pages.len(), definitions.len());
+    for (definition, pages) in definitions.iter().zip(pages) {
+        let mut arguments = pages.to_vec();
+        arguments.extend_from_slice(&shared);
+        let mut results = pages[0].context().call_kernel(definition, &arguments)?;
+        rows.push(ValueProjection::<ArrayType>::into_projected(results.pop().unwrap())?);
+        outputs.extend(results);
+    }
+    if rows.len() == 1 {
+        let inactive = if mask == 1 { 1 } else { 0 };
+        rows.insert(inactive, rows[0].zero_like()?);
+    }
+    outputs.push(rows[0].concatenate_with([&rows[1]], 0)?.into_value());
+    Ok(outputs)
+}
