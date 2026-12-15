@@ -1347,8 +1347,47 @@ one product. JAX/XLA took 383.29 and 373.01 µs together or 479.41 and 469.18 µ
 The trace placed 70.57% of NCCL kernel time inside a concurrent product interval on another stream,
 including any waiting inside NCCL. The serial control had zero intersection. Native setup took 2.22–3.83 s,
 first use another 102 ms and teardown 180–233 ms, with 288 MiB of explicit resident buffers per rank.
-This supports investigating a provider for repeated calls. The standalone control leaves participant
-agreement, resource ownership, failure handling and coordinated teardown open in Phase 8.
+
+The standalone experiment established a scheduling opportunity. The
+[provider comparison](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+then used the same physical pair, operands and NumPy references across fresh processes. Both ranks
+checked every gathered value and product element for both generations before and after timing. The
+Rust path reuses one resident generation during timing. XLA and the C++ controls alternate generations.
+This difference can affect caching. Each process rotated the order of its schedules for 36 timed calls
+per schedule after six warmup pairs or rounds. Medians below are in µs, including host completion.
+
+| Path                                    | Forward | Reverse |
+|-----------------------------------------|--------:|--------:|
+| XLA, one compiled collective and product |  379.86 |  398.50 |
+| XLA, separate calls                     |  481.32 |  513.39 |
+| NCCL then one cuBLAS product            |  271.40 |  271.37 |
+| NCCL and cuBLAS, two serial products    |  293.78 |  293.72 |
+| NCCL and cuBLAS, local product overlaps |  253.90 |  254.40 |
+| Ryft, two serial products               |  291.25 |  291.22 |
+| Ryft, local product overlaps            |  250.91 |  250.57 |
+
+The provider retained 256 MiB of explicit buffers per rank plus library workspaces. Setup and the first
+upload took 1.81–1.83 s, first execution 102–209 ms and coordinated teardown 447–535 ms.
+XLA setup took 2.28–2.84 s and first execution 1.03–1.04 s. XLA teardown was outside the measurements.
+Use resident timings for repeated work, keeping startup and teardown separate for short runs.
+
+A separate Nsight Systems run of the same provider binary had one NCCL ring gather and two products per
+rank per submission. Every timed remote product followed its receive. The local product intersected
+72.85% of NCCL kernel time across the 72 overlapped rank calls and zero in the serial control.
+The intersection includes waiting inside NCCL. Each rank needs 32 MiB of peer data per call.
+
+The [hardware test](crates/ryft-cuda/tests/collectives.rs) also covered reversed rank order, cancellation,
+stale generations and replacement. [Host tests](crates/ryft-cuda/src/collectives/mod.rs) injected partial
+issue, failed upload, delayed progress, polling errors, forgotten submissions, timeout and teardown errors.
+Failure to establish completion quarantines both ranks until process exit. The 30-second polling limit
+does not interrupt a blocking vendor call. No live GPU or network fault was injected.
+
+The hardware test passed with NCCL 2.29.7, 2.30.7, 2.31.2 and 2.32.7. Selecting each rank's CUDA context
+before issue cleared the stream context reports. Compute Sanitizer on CUDA 13.2 reported zero memory
+errors with API reporting disabled. With API reporting enabled, NCCL 2.32.7 produced 42 diagnostics in
+both the provider and the standalone C++ control. These concerned queries for newer driver entry points
+and a DMA handle probe. With NCCL 2.30.7 both paths reported peer access already enabled 254 times.
+Keep these API diagnostics separate from the memory check.
 
 **Verification limits.** Compute Sanitizer found no races or synchronization errors in the tensor memory
 tests. Memory checks passed with the platform allocator. With the CUDA async allocator, memcheck flagged

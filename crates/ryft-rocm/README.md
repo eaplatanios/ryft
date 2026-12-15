@@ -237,7 +237,7 @@ This crate owns the contract between the code object, the launch arguments and t
    graph capture, retain every referenced module through the final replay, test changes of buffer addresses and verify
    cleanup after replay failures. Keep ordinary launches independent of graph support.
 
-[dot]: https://docs.rs/crate/ryft-rocm/latest/source/src/fixtures/dot-gfx942.hsaco
+[dot]: https://docs.rs/crate/ryft-rocm/latest/source/tests/fixtures/dot-gfx942.hsaco
 [driver]: https://docs.rs/crate/ryft-rocm/latest/source/src/drivers.rs
 [ffi]: https://docs.rs/crate/ryft-rocm/latest/source/src/ffi.rs
 [hip-archive]: https://repo.amd.com/rocm/tarball/therock-dist-linux-gfx908-7.13.0.tar.gz
@@ -249,7 +249,7 @@ This crate owns the contract between the code object, the launch arguments and t
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [session]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
-[vector]: https://docs.rs/crate/ryft-rocm/latest/source/src/fixtures/vector-gfx942.hsaco
+[vector]: https://docs.rs/crate/ryft-rocm/latest/source/tests/fixtures/vector-gfx942.hsaco
 
 #### License
 

@@ -107,6 +107,7 @@ if __name__ == "__main__":
     parser.add_argument("--provider", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(summarize(args.directory, args.profile, args.provider), indent=2, sort_keys=True, allow_nan=False))
+        report = summarize(args.directory, args.profile, args.provider)
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
         raise SystemExit(str(error)) from error

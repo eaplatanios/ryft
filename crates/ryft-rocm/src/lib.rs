@@ -97,7 +97,7 @@ mod tests {
     use super::*;
 
     /// Compiler output shared by the valid fixture and its intentionally modified variants.
-    pub(super) const VECTOR_IMAGE: &[u8] = include_bytes!("fixtures/vector-gfx942.hsaco");
+    pub(super) const VECTOR_IMAGE: &[u8] = include_bytes!("../tests/fixtures/vector-gfx942.hsaco");
 
     /// Returns the vector addition fixture with its original launch dimensions.
     pub(super) fn vector_artifact() -> RocmKernelArtifact {
@@ -106,7 +106,7 @@ mod tests {
 
     /// Returns the matrix multiplication fixture with the required dynamic shared memory.
     pub(super) fn dot_artifact() -> RocmKernelArtifact {
-        artifact(include_bytes!("fixtures/dot-gfx942.hsaco"), 4096)
+        artifact(include_bytes!("../tests/fixtures/dot-gfx942.hsaco"), 4096)
     }
 
     /// Both fixtures use the same entry, pointer count and block dimensions.
