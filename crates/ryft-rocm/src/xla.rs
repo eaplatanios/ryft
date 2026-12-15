@@ -89,8 +89,7 @@ impl From<Error> for XlaError {
 /// Parameters must be non-empty, static [`DataType::F32`] device arrays in dense row-major layouts. Each read-only
 /// parameter supplies an input and each write-only parameter an output, in declaration order. Specialize scalar
 /// prefetch before verifying the kernel. Read-write aliases and effects other than [`KernelEffects::Local`] are
-/// unsupported. In particular, the handler cannot carry an assertion token for a check in the body or a window
-/// mapping.
+/// unsupported. In particular, the handler cannot carry an assertion token for a check in the body or a window mapping.
 ///
 /// The grid must be static and parallel. The compiler must flatten it onto the first physical axis and mask the single
 /// physical program emitted for an empty grid. The image and the complete JSON payload each have a separate 64 MiB
@@ -113,8 +112,7 @@ impl RocmKernelCustomCallAdapter {
 
     /// Reconstructs an artifact and checks its payload and logical signature before loading native code. If compiler
     /// annotations are present, the semantic digest must match the verified kernel. To also compare the configuration
-    /// digest, call [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original
-    /// binding components.
+    /// digest, use [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding.
     ///
     /// # Errors
     ///
@@ -330,19 +328,18 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<RocmKernelArtifact, Ext
 /// [`RuntimeExtensions::new`](ryft_xla::RuntimeExtensions::new) to keep the built-in providers, and pass those to
 /// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the
 /// runtime only when a program requires it, at which point the provider rejects a client whose platform is not ROCm,
-/// loads HIP and registers the shared handler using the plugin's FFI and GPU custom call extensions. Registration
-/// fails if another handler already owns this target. The session retains loaded modules until teardown. A cache miss
-/// beyond the [launcher's limits](RocmKernelLauncher) fails before submission.
+/// loads HIP and registers the shared handler using the plugin's FFI and GPU custom call extensions. Registration fails
+/// if another handler already owns this target. The session retains loaded modules until teardown. A cache miss beyond
+/// the [launcher's limits](RocmKernelLauncher) fails before submission.
 ///
 /// # Safety
 ///
 /// The caller must control every program submitted by every session and session clone using this provider, including
 /// restored executables and handwritten custom calls. Sharing this provider or an initialized extension returned by
 /// [`RuntimeProvider::initialize`] grants its recipient the same capability and safety obligations. Each native image
-/// must implement its declared ABI and satisfy the allocation bounds, alignment, access, aliasing, and ordering
-/// requirements of [`RocmKernelLauncher::launch`]. Keep externally owned buffers and other native resources that the
-/// kernel references live through device completion. After a submission error, establish completion before reusing
-/// them, even if the invocation has already returned an error.
+/// must meet the [`RocmKernelLauncher::launch`] requirements, including the restrictions on automatic module work and
+/// managed globals. Keep externally owned buffers and other native resources that the kernel references live through
+/// device completion. Establish completion before reusing them even if the invocation returns an error.
 ///
 /// PJRT and the launcher must share one HIP runtime. Coordinate all HIP users to exclude graph capture during launch
 /// and cleanup, including final session teardown. This includes command buffer recording by other XLA programs. No
@@ -352,8 +349,8 @@ pub unsafe fn runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(RocmRuntimeProvider)
 }
 
-/// Version the pointee independently of the serialized target. Earlier handlers expect a pointer to the session
-/// runtime itself, so they must not find this launcher's address under their type ID.
+/// Version the pointee independently of the serialized target. Earlier handlers expect a pointer to the session runtime
+/// itself, so they must not find this launcher's address under their type ID.
 const ROCM_LAUNCHER_TYPE_NAME: &str = "ryft.kernel.rocm.launcher.v1";
 
 /// Explicit native type ID registered under [`ROCM_LAUNCHER_TYPE_NAME`] and used to look up the launcher.
@@ -498,6 +495,7 @@ impl RocmEnvelope<'_> {
                 message: "rocm pointer arguments require static `F32` device arrays".into(),
             });
         }
+
         if self.parameter_types.iter().any(|(_, dimensions)| dimensions.contains(&0)) {
             return Err(KernelCallError::Invalid { message: "rocm pointer arguments require non-empty arrays".into() });
         }
@@ -666,9 +664,10 @@ mod tests {
         ArrayType, CustomCall, CustomCallBatching, EffectClasses, Layout, ReferenceRead, ReferenceWrite,
         StagedFunction, StridedLayout, TiledLayout,
     };
-    use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameter, ParameterWindow};
+    use ryft_kernels::{Grid, GridAxis, KernelCallOperation, KernelDefinition, ParameterWindow};
     use ryft_macros::kernel;
     use ryft_pjrt::extensions::ffi::FfiHandlerTraits;
+    use ryft_pjrt::{ClientOptions, CpuClientOptions};
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, KernelCustomCall, Platform, RuntimeExtensions, Session, Type, Value,
     };
@@ -712,6 +711,25 @@ mod tests {
             .unwrap()
     }
 
+    /// Verifies the logical signature before testing adapter admission. Never execute the resulting call because the
+    /// vector fixture writes its third argument and these parameters are all read-only.
+    fn read_only_call(
+        axes: Vec<GridAxis>,
+        r#type: ArrayType,
+        parameter_count: usize,
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        let call = KernelCallOperation::from_windows(
+            Grid::new(axes).unwrap(),
+            vec![(r#type, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray); parameter_count],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let verified = definition.verify().unwrap();
+
+        RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET).custom_call(&verified, &vector_artifact())
+    }
+
     /// Keeps the payload and annotations intact while changing the call target or output declaration.
     fn with_attributes(operation: &CustomCallOperation, target: &str, output: ArrayType) -> CustomCallOperation {
         let mut call = CustomCallOperation::new(target, vec![output]);
@@ -721,8 +739,8 @@ mod tests {
         call
     }
 
-    /// Invokes a CPU handler with two independent scalar inputs and a separate output. No test borrows a CPU buffer
-    /// as a device pointer or requests a HIP stream.
+    /// Invokes a CPU handler with two independent scalar inputs and a separate output. No test borrows a CPU buffer as
+    /// a device pointer or requests a HIP stream.
     fn execute_on_cpu(
         call: CustomCallOperation,
         handler: XLA_FFI_Handler,
@@ -1008,57 +1026,61 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_custom_call_adapter_custom_call_empty_grid() {
-        // A zero axis after large extents must still flatten to one masked physical program without overflow. Only the
-        // launch metadata is under test. This fixture has no compiler-generated empty-grid mask and writes its third
-        // argument, so it must never execute with these read-only bindings.
-        let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let call = KernelCallOperation::from_windows(
-            Grid::new(vec![
-                GridAxis::parallel(32_768usize),
-                GridAxis::parallel(65_536usize),
-                GridAxis::parallel(0usize),
-            ])
-            .unwrap(),
-            vec![
-                (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
-                (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
-                (r#type, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
-            ],
-            vec![],
-        )
-        .unwrap();
-
-        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        let verified = definition.verify().unwrap();
-        let operation = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET)
-            .custom_call(&verified, &vector_artifact())
-            .unwrap();
-
+        // A trailing zero makes the grid empty even when the preceding extents exceed the native launch range.
+        let axes = vec![GridAxis::parallel(32_768usize), GridAxis::parallel(65_536usize), GridAxis::parallel(0usize)];
+        let operation = read_only_call(axes, ArrayType::new_static(DataType::F32, [256]), 3).unwrap();
         let envelope = RocmEnvelope::from_operation(&operation).unwrap();
         assert_eq!(envelope.grid, [1, 1, 1]);
     }
 
     #[test]
-    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_empty_arrays() {
-        let empty = ArrayType::new_static(DataType::F32, [0]);
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_invalid_grids() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::whole_array(empty, KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap(),
-            ],
-        )
-        .unwrap();
 
-        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
-        let verified = definition.verify().unwrap();
+        // A single sequential iteration would otherwise match the physical grid.
         assert!(matches!(
-            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET)
-                .custom_call(&verified, &vector_artifact()),
+            read_only_call(vec![GridAxis::sequential(1usize)], r#type.clone(), 3),
             Err(KernelCallError::Invalid { message })
-                if message == "rocm pointer arguments require non-empty arrays",
+                if message == "rocm custom call adapter requires a static parallel grid",
+        ));
+
+        let axes = vec![GridAxis::parallel(32_768usize), GridAxis::parallel(65_536usize)];
+        assert!(matches!(
+            read_only_call(axes, r#type, 3),
+            Err(KernelCallError::Invalid { message }) if message == "rocm grid exceeds the signed native launch range",
+        ));
+    }
+
+    #[test]
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_invalid_parameters() {
+        let r#type = ArrayType::new_static(DataType::F32, [256]);
+        assert!(matches!(
+            read_only_call(vec![], r#type.clone(), 2),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm artifact argument count differs from the logical signature",
+        ));
+
+        for parameter in
+            [ArrayType::new_static(DataType::F16, [256]), r#type.clone().with_memory(Memory::Host { pinned: false })]
+        {
+            assert!(matches!(
+                read_only_call(vec![], parameter, 3),
+                Err(KernelCallError::Invalid { message })
+                    if message == "rocm pointer arguments require static `F32` device arrays",
+            ));
+        }
+
+        let empty = ArrayType::new_static(DataType::F32, [0]);
+        assert!(matches!(
+            read_only_call(vec![], empty, 3),
+            Err(KernelCallError::Invalid { message }) if message == "rocm pointer arguments require non-empty arrays",
+        ));
+
+        let strided = r#type.with_layout(Some(Layout::Strided(StridedLayout::new(vec![8]))));
+        assert!(matches!(
+            read_only_call(vec![], strided, 3),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm kernel requires untiled dense row-major array layouts",
         ));
     }
 
@@ -1107,8 +1129,8 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_boundary_assertions() {
-        /// Both programs read the entire left input. Proving that its window starts at zero requires enumeration,
-        /// so the window mapping adds an assertion even though the body only reads and writes local references.
+        /// Both programs read the entire left input. Proving that its window starts at zero requires enumeration, so
+        /// the window mapping adds an assertion even though the body only reads and writes local references.
         #[kernel(crate = "ryft_kernels", grid(i = 2))]
         fn checked_vector(
             #[input(data_type = F32, rank = 1, block = [256], start = [i * (1 - i)])] left: &Array,
@@ -1251,8 +1273,8 @@ mod tests {
                         return complete_cpu_call(frame, &EXECUTIONS);
                     }
 
-                    // Interleave the output between the inputs. Iterating frame inputs followed by outputs would
-                    // now return the right number of pointers in the wrong order.
+                    // Interleave the output between the inputs. Iterating frame inputs followed by outputs would now
+                    // return the right number of pointers in the wrong order.
                     for (_, dimensions) in &mut envelope.parameter_types {
                         dimensions.clear();
                     }
@@ -1342,6 +1364,18 @@ mod tests {
             fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
                 let launcher = Arc::new(test_launcher());
                 LAUNCHER.set(Arc::downgrade(&launcher)).unwrap();
+
+                // A different client must leave the invocation free to accept its own launcher.
+                let options = ClientOptions::CPU(CpuClientOptions { device_count: Some(1), ..Default::default() });
+                let client = Platform::Cpu.client(Some(options))?;
+                assert!(!std::ptr::eq(client, resources.client()));
+                assert!(matches!(
+                    RocmKernelRuntime { client, launcher: Arc::clone(&launcher) }.prepare(resources),
+                    Err(XlaError::Runtime(RuntimeError::InvalidConfiguration { identifier, reason }))
+                        if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET
+                            && reason == "runtime was initialized for another PJRT client",
+                ));
+
                 RocmKernelRuntime { client: resources.client(), launcher }.prepare(resources)?;
                 assert_eq!(LAUNCHER.get().unwrap().strong_count(), 1);
                 Ok(())

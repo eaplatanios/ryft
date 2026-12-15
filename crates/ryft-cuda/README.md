@@ -21,15 +21,15 @@ CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linux or Windows.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
-The default build needs no PJRT, XLA or CUDA toolkit dependencies.
-
 ## Introduction
 
 The following example describes a small PTX kernel that adds one to an unsigned integer and writes it to a device
-pointer, packaging the kernel with its argument signature and launch dimensions ready for execution.
+pointer, packaging the kernel with its argument signature and launch dimensions ready for execution. Run
+`cargo add ryft --no-default-features --features cuda` to use the launcher through `ryft::cuda`.
+This configuration requires neither PJRT nor XLA, and you can build it without the CUDA toolkit.
 
 ```rust
-use ryft_cuda::{
+use ryft::cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelParameterType, CudaScalarType, Error,
 };
@@ -160,9 +160,9 @@ failures during drop.
 
 ### XLA Integration
 
-The `xla` feature adds `ryft_cuda::xla`. Use `CudaKernelCustomCallAdapter` to describe an artifact as an XLA custom
-call. Install the handler in a Ryft session through `RuntimeExtensions` using
-`unsafe { ryft_cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`. The `cuda-12` and `cuda-13`
+Enable `cuda` and `xla` on `ryft` to use `ryft::cuda::xla`. Use `CudaKernelCustomCallAdapter`
+to describe an artifact as an XLA custom call. Install the handler in a Ryft session through `RuntimeExtensions` using
+`unsafe { ryft::cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`. The `cuda-12` and `cuda-13`
 features include `xla` and select the corresponding PJRT plugin. The [cuTile example][example] shows how to compile and
 execute a kernel in a session.
 
@@ -182,26 +182,25 @@ destructor failures.
 
 ## cuTile Compilation
 
-`ryft_cuda::kernels::cutile` lowers verified portable `ryft_kernels` definitions to Tile IR bytecode and compiles it
+`ryft::cuda::kernels::cutile` lowers verified portable `ryft::kernels` definitions to Tile IR bytecode and compiles it
 with `tileiras`, the Tile IR assembler of the CUDA toolkit. The lowering is written in Rust on NVIDIA's
 [`cutile-ir`][cutile-ir] crate, so neither Python nor the cuTile Python distribution is involved. This optional module
 owns the lowering, compiler admission, tool isolation, and the Ryft manifest. It reuses this crate's producer-neutral
 artifacts and launcher without depending on XLA, PJRT, or MLIR.
 
-Enable `cutile` to compile new kernels and restore existing ones. Building the crate, validating manifests, and loading
-or launching precompiled kernels require no toolkit. To compile a new cubin, use a Unix host with a
-[compatible assembler installation](#installation-and-identity). With the `xla` feature,
-`ryft_cuda::xla::CuTileCustomCallAdapter` builds XLA custom calls for cuTile artifacts through the shared CUDA adapter.
+Run `cargo add ryft --features cutile` to compile new kernels and restore existing ones. This feature also enables
+`cuda` and `xla`, including `ryft::cuda::xla::CuTileCustomCallAdapter` for embedding cuTile artifacts in XLA programs.
+Building the crate, validating manifests, and loading or launching precompiled kernels require no toolkit. To compile a
+new cubin, use a Unix host with a [compatible assembler installation](#installation-and-identity).
 
-For example, compile a kernel that squares four samples. Use `ryft` with `default-features = false` for the kernel macro
-and `ryft-cuda` with `features = ["cutile"]` for the compiler. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
+For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.
 
 ```rust
+use ryft::cuda::CudaKernelParameterBinding;
+use ryft::cuda::kernels::cutile::{Compiler, Options, Target};
 use ryft::kernels::KernelSchedule;
 use ryft::{ArrayType, DataType, kernel};
-use ryft_cuda::CudaKernelParameterBinding;
-use ryft_cuda::kernels::cutile::{Compiler, Options, Target};
 
 #[kernel]
 fn square(

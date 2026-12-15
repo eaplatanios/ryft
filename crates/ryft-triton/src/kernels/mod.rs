@@ -157,7 +157,7 @@ pub enum Target {
         minor: u32,
     },
 
-    /// AMD GPU architecture with a qualified native code-object contract.
+    /// AMD GPU architecture accepted by the pinned Triton lowering (i.e., `gfx90a` or `gfx942`).
     Rocm {
         /// Exact processor name, without feature overrides.
         architecture: String,
@@ -169,12 +169,13 @@ impl Target {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Cuda { major, minor } if matches!((*major, *minor), (8, 0) | (10, 0) | (12, 1)) => Ok(()),
-            Self::Rocm { architecture } if matches!(architecture.as_str(), "gfx908" | "gfx90a" | "gfx942") => Ok(()),
-            Self::Rocm { architecture } => {
-                Err(Error::Invalid { message: format!("unqualified ROCm architecture `{architecture}`") })
-            }
             Self::Cuda { major, minor } => {
                 Err(Error::Invalid { message: format!("unqualified CUDA compute capability `{major}.{minor}`") })
+            }
+            // The HIP launcher can also load prebuilt `gfx908` images. Triton cannot lower to that processor.
+            Self::Rocm { architecture } if matches!(architecture.as_str(), "gfx90a" | "gfx942") => Ok(()),
+            Self::Rocm { architecture } => {
+                Err(Error::Invalid { message: format!("unqualified ROCm architecture `{architecture}`") })
             }
         }
     }
@@ -409,17 +410,26 @@ mod tests {
 
     #[test]
     fn test_target_validate() {
-        for architecture in ["gfx908", "gfx90a", "gfx942"] {
-            assert!(Target::Rocm { architecture: architecture.into() }.validate().is_ok());
-        }
-        assert!(matches!(Target::Rocm { architecture: "gfx942:xnack+".into() }.validate(),
-            Err(Error::Invalid { message }) if message == "unqualified ROCm architecture `gfx942:xnack+`"));
         for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
             Target::Cuda { major, minor }.validate().unwrap();
         }
         for (major, minor) in [(9, 0), (10, 1)] {
-            assert!(matches!(Target::Cuda { major, minor }.validate(), Err(Error::Invalid { message })
-                if message == format!("unqualified CUDA compute capability `{major}.{minor}`")));
+            assert!(matches!(
+                Target::Cuda { major, minor }.validate(),
+                Err(Error::Invalid { message })
+                    if message == format!("unqualified CUDA compute capability `{major}.{minor}`"),
+            ));
+        }
+
+        for architecture in ["gfx90a", "gfx942"] {
+            Target::Rocm { architecture: architecture.into() }.validate().unwrap();
+        }
+        for architecture in ["gfx908", "gfx942:xnack+"] {
+            assert!(matches!(
+                Target::Rocm { architecture: architecture.into() }.validate(),
+                Err(Error::Invalid { message })
+                    if message == format!("unqualified ROCm architecture `{architecture}`"),
+            ));
         }
     }
 

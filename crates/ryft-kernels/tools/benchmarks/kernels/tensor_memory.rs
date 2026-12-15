@@ -75,41 +75,44 @@ fn pipelined(
     output.store(tmem_matmul_sum([&left, &next_left], [&right, &next_right]));
 }
 
-/// Seven products exercise both alternating buffers with different contents on reuse and an odd tail.
-#[kernel(extension = GpuOperation)]
+/// A two-by-three grid checks nonzero row and column offsets. Seven products exercise both alternating
+/// buffers with different contents on reuse and an odd tail.
+#[kernel(extension = GpuOperation, grid(row = a.shape()[0].div_ceil(128), column = b.shape()[1].div_ceil(32)))]
 fn series<T: ArrayElement>(
-    #[input(data_type = T, rank = 2)] a: &Array,
-    #[input(data_type = T, rank = 2)] b: &Array,
-    #[input(data_type = T, rank = 2)] c: &Array,
-    #[input(data_type = T, rank = 2)] d: &Array,
-    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]])] output: &mut Array,
+    #[input(data_type = T, rank = 2, block = [128, 16], index = [row, 0])] a: &Array,
+    #[input(data_type = T, rank = 2, block = [16, 32], index = [0, column])] b: &Array,
+    #[input(data_type = T, rank = 2, block = [128, 16], index = [row, 0])] c: &Array,
+    #[input(data_type = T, rank = 2, block = [16, 32], index = [0, column])] d: &Array,
+    #[output(data_type = F32, shape = [a.shape()[0], b.shape()[1]], block = [128, 32], index = [row, column])]
+    output: &mut Array,
 ) {
     output.store(tmem_matmul_sum([&a, &c, &c, &a, &a, &c, &a], [&b, &d, &d, &b, &b, &d, &b]));
 }
 
-/// The prime period exceeds both dimensions. Every row and column is distinct, all inputs fit exactly
-/// in F16 and BF16, and every partial sum has magnitude at most 7 × 16 × 125², well inside the exact F32 integer range.
-fn sample<T: ArrayElement>(counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
+/// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most
+/// 7 × 16 × 125², well inside the exact F32 integer range.
+fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
+    let [rows, columns] = shape;
     let mut inputs = Vec::with_capacity(counts.len() * 2);
-    let mut expected = vec![0i32; ROWS * COLUMNS];
+    let mut expected = vec![0i32; rows * columns];
     for (pair, count) in counts.iter().enumerate() {
         let offset = seed * 2 + pair;
-        let left = (0..ROWS * CONTRACTION).map(|i| ((73 * i + 37 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
+        let left = (0..rows * CONTRACTION).map(|i| ((73 * i + 37 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
         let right =
-            (0..CONTRACTION * COLUMNS).map(|i| ((131 * i + 97 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
-        for row in 0..ROWS {
-            for column in 0..COLUMNS {
+            (0..CONTRACTION * columns).map(|i| ((131 * i + 97 * offset) % 251) as i32 - 125).collect::<Vec<_>>();
+        for row in 0..rows {
+            for column in 0..columns {
                 for k in 0..CONTRACTION {
-                    expected[row * COLUMNS + column] +=
-                        count * left[row * CONTRACTION + k] * right[k * COLUMNS + column];
+                    expected[row * columns + column] +=
+                        count * left[row * CONTRACTION + k] * right[k * columns + column];
                 }
             }
         }
         let encode = |values: Vec<i32>| values.into_iter().map(|v| convert(v as f32)).collect();
-        inputs.push(Array::matrix(ROWS, CONTRACTION, encode(left)).unwrap());
-        inputs.push(Array::matrix(CONTRACTION, COLUMNS, encode(right)).unwrap());
+        inputs.push(Array::matrix(rows, CONTRACTION, encode(left)).unwrap());
+        inputs.push(Array::matrix(CONTRACTION, columns, encode(right)).unwrap());
     }
-    let expected = Array::matrix(ROWS, COLUMNS, expected.into_iter().map(|v| v as f32).collect()).unwrap();
+    let expected = Array::matrix(rows, columns, expected.into_iter().map(|v| v as f32).collect()).unwrap();
     Sample::new(inputs, vec![expected])
 }
 
@@ -145,7 +148,7 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
         if reverse {
             variants.reverse();
         }
-        let samples = [0, 1].map(|seed| sample(&[1, 1][..products], seed, bf16::from_f32));
+        let samples = [0, 1].map(|seed| sample([ROWS, COLUMNS], &[1, 1][..products], seed, bf16::from_f32));
         let digest = sample_digest(&samples);
         let mut programs = Vec::new();
         for (variant, definition, schedule) in variants {
@@ -189,8 +192,10 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
 /// Exercise both half-precision encodings under the same bounded storage and warp schedules.
 fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
-    let left = ArrayType::new_static(T::data_type(), [ROWS, CONTRACTION]);
-    let right = ArrayType::new_static(T::data_type(), [CONTRACTION, COLUMNS]);
+    let rows = 2 * ROWS;
+    let columns = 3 * COLUMNS;
+    let left = ArrayType::new_static(T::data_type(), [rows, CONTRACTION]);
+    let right = ArrayType::new_static(T::data_type(), [CONTRACTION, columns]);
     let definition = series::definition::<T>(&left, &right, &left, &right).unwrap();
     for warps in 1..=3 {
         let schedule = KernelSchedule::new()
@@ -212,7 +217,7 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             })
             .unwrap();
         for seed in [0, 1, 0] {
-            let sample = sample(&[4, 3], seed, convert);
+            let sample = sample([rows, columns], &[4, 3], seed, convert);
             check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
         }
     }

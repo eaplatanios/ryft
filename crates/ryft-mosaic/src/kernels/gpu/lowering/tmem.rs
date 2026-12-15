@@ -12,7 +12,7 @@ use ryft_mlir::dialects::builtin::VectorTypeDimension;
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm, scf, vector};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type, TypeRef, UnknownLocationRef};
 
-use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, element_type, shape};
+use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Reference, append, element_type, shape};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
@@ -137,7 +137,7 @@ impl<'c, 't> Lowering<'c, 't> {
     pub(super) fn tmem_mma(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        inputs: &[Buffer<'c, 't>; 2],
+        operands: &[Reference<'c, 't>; 2],
         destination: &Tmem<'c, 't>,
         owner: ValueId,
         barrier_slot: KernelValue<'c, 't>,
@@ -145,18 +145,19 @@ impl<'c, 't> Lowering<'c, 't> {
         accumulate: bool,
         scales: Option<&[Tmem<'c, 't>; 2]>,
     ) -> Result<TmemToken<'c, 't>, Error> {
+        let inputs = [&operands[0].buffer, &operands[1].buffer];
         let packed = inputs[0].r#type.data_type() == DataType::U8;
         if packed && scales.is_none_or(|scales| scales.iter().any(|scale| scale.scale_signs.is_none())) {
             return Err(unsupported("nvfp4 multiplication requires allocation-owned signed scale storage"));
         }
         let element_bytes = if scales.is_some() { 1 } else { 2 };
-        let contraction = shape(&inputs[0].r#type)?[1];
+        let contraction = operands[0].shape[1];
         let columns = destination.columns;
         let collective = self.cluster_rank.is_some();
         for (operand, source) in inputs.iter().enumerate() {
             let contraction_minor = operand == 0 || packed;
             let local_major = if operand == 0 { 128 } else { columns / if collective { 2 } else { 1 } };
-            let source_columns = if contraction_minor { contraction } else { columns };
+            let window = &operands[operand];
             let local_columns = if contraction_minor { contraction } else { local_major };
             // The swizzle preserves each 16-byte sector. Move a full sector of the left matrix and transpose
             // four adjacent right elements per thread. Block-scaled formats retain their own packing.
@@ -190,9 +191,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else {
                     (row, column)
                 };
-                let width = lowering.index(body, source_columns)?;
+                let width = lowering.index(body, window.strides[0])?;
                 let source_index = append(body, arith::muli(source_row, width, lowering.location)?)?;
                 let source_index = append(body, arith::addi(source_index, source_column, lowering.location)?)?;
+                let source_index = append(body, arith::addi(window.offset, source_index, lowering.location)?)?;
                 if lanes > 1 {
                     let element = element_type(lowering.context, source.r#type.data_type())?;
                     let vector = lowering.context.vector_type(
@@ -703,7 +705,7 @@ impl<'c, 't> Lowering<'c, 't> {
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
         source: &Tmem<'c, 't>,
-        output: &Buffer<'c, 't>,
+        output: &Reference<'c, 't>,
     ) -> Result<(), Error> {
         for rank in 0..if self.cluster_rank.is_some() { 2 } else { 1 } {
             for thread in 0..128 {
@@ -728,7 +730,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let dimensions = [VectorTypeDimension::Fixed(WIDTH)];
         let vector = self.context.vector_type(integer, &dimensions, self.location)?;
         let floats = self.context.vector_type(self.context.float32_type(), &dimensions, self.location)?;
-        let width = self.index(block, source.columns)?;
+        let width = self.index(block, output.strides[0])?;
         let row = if let Some(rank) = self.cluster_rank {
             let rows = self.index(block, 128)?;
             let offset = append(block, arith::muli(rank, rows, self.location)?)?;
@@ -737,6 +739,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.thread
         };
         let row_start = append(block, arith::muli(row, width, self.location)?)?;
+        let row_start = append(block, arith::addi(output.offset, row_start, self.location)?)?;
         let warp_size = self.index(block, 32)?;
         let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
         let warp = append(block, arith::index_castui(warp, integer, self.location)?)?;
@@ -775,7 +778,7 @@ impl<'c, 't> Lowering<'c, 't> {
             block.append_operation(vector::store(
                 vector::StoreArguments {
                     value_to_store: values,
-                    base: output.memref(),
+                    base: output.buffer.memref(),
                     indices: vec![index],
                     non_temporal: None,
                     alignment: None,
@@ -783,7 +786,11 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?)?;
         }
-        if self.cluster_rank.is_some() { self.cluster_gather_rows(block, output, 128) } else { self.barrier(block) }
+        if self.cluster_rank.is_some() {
+            self.cluster_gather_rows(block, &output.buffer, 128)
+        } else {
+            self.barrier(block)
+        }
     }
 
     /// Releases the allocation collectively after every thread has completed its tensor-memory loads.
@@ -1232,6 +1239,43 @@ mod tests {
             assert_eq!(loads, 2);
             module::tests::assert_deserializes(&module::serialize(&module).unwrap());
         }
+    }
+
+    #[test]
+    fn test_tmem_mapped_product() {
+        // The last column of the result can be clipped independently of either operand.
+        #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 2, column = 3))]
+        fn mapped<const COLUMNS: usize>(
+            #[input(data_type = F16, rank = 2, block = [128, 16], index = [row, 0])] left: &Array,
+            #[input(data_type = F16, rank = 2, block = [16, 32], index = [0, column])] right: &Array,
+            #[output(
+                data_type = F32,
+                shape = [256, COLUMNS],
+                block = [128, 32],
+                index = [row, column],
+                boundary = masked,
+            )]
+            output: &mut Array,
+        ) {
+            output.store(tmem_matmul(left.load(), right.load()));
+        }
+
+        let left = ArrayType::new_static(DataType::F16, [256, 16]);
+        let right = ArrayType::new_static(DataType::F16, [16, 96]);
+        let context = Context::new();
+        let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let storage = |definition: KernelDefinition<GpuOperation>| {
+            let kernel = definition.verify().unwrap();
+            let plan = validate(&kernel, &target, &options, &schedule).unwrap();
+            let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
+            assert_eq!(module.verify(), Ok(true));
+            plan.shared_memory_bytes
+        };
+        let complete = storage(mapped::definition::<96>(&left, &right).unwrap());
+        let clipped = storage(mapped::definition::<95>(&left, &right).unwrap());
+        assert_eq!(clipped, complete + 128 * 32 * 4);
     }
 
     #[test]

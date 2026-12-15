@@ -197,16 +197,15 @@ RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --f
   test_lower_private_scratch_and_arithmetic_native test_lower_read_written_slice_native --nocapture
 ```
 
-A broader test requests the shared vector definition for all three AMD targets and a whole-array IEEE dot for
-`gfx942`, then validates each artifact through `ryft-rocm`.
+The pinned compiler supports `gfx90a` and `gfx942`. It rejects `gfx908` before native lowering. The direct
+`ryft-rocm` launcher still accepts prebuilt `gfx908` images. The following test compiles a masked vector addition for
+both compiler targets and a whole-array IEEE dot for `gfx942`. It checks each HSACO artifact through `ryft-rocm` and
+verifies the dynamic shared memory supplied by the compiler.
 
 ```sh
 RYFT_RUN_TRITON_COMPILER_TESTS=1 cargo test -p ryft-experimental --lib \
-  --features triton kernels::triton::test_compiler_on_rocm -- --nocapture
+  --features triton,cuda-13 kernels::triton::test_compiler_on_rocm -- --nocapture
 ```
-
-On the same archive this broader test stopped at `unsupported target: gfx908` before reaching `gfx90a` or `gfx942`.
-The same rejection occurred on revision `f6af43d73` with that archive. No AMD hardware was used.
 
 The separate `kernels::tuning::test_triton_on_cuda` test uses the existing tuner with schedules of one and two
 stages and completed numerical samples. Its timings include host readback and cannot rank different backends.

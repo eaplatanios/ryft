@@ -69,7 +69,7 @@ pub trait CallIntrinsicOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
 
 mlir_op!(CallIntrinsic);
 
-/// Constructs a detached `llvm.call_intrinsic` operation. Pass `None` for `result_type` when the intrinsic returns void.
+/// Constructs a detached `llvm.call_intrinsic` operation. Use `None` for `result_type` for a void intrinsic.
 #[allow(clippy::too_many_arguments)]
 pub fn call_intrinsic<'c, 't: 'c, L: Location<'c, 't>>(
     arguments: &[ValueRef<'c, 'c, 't>],

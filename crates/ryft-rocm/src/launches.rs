@@ -74,9 +74,9 @@ impl<'o> RocmStream<'o> {
     /// # Safety
     ///
     /// The caller chooses `'o` because a raw handle carries no lifetime. Use an explicit stream from the same HIP
-    /// runtime instance as the launcher. It must belong to its device's primary context and remain valid for the
-    /// borrow and through completion of all submitted work, including after a submission error. The caller owns
-    /// ordering and completion.
+    /// runtime instance as the launcher. It must belong to its device's primary context and remain valid for the borrow
+    /// and through completion of all submitted work, including after a submission error. The caller owns ordering and
+    /// completion.
     pub unsafe fn from_c_api(pointer: *mut c_void) -> Result<Self, Error> {
         if (pointer as usize) <= 2 {
             return Err(Error::invalid_argument("rocm stream must be an explicit non-default stream"));

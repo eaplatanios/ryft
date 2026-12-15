@@ -23,4 +23,6 @@
 - Retain the launcher through XLA execution and validate runtime requirements and equivalent dense layouts.
 - Keep the original HSACO allocation live until its module is released, including during failed cleanup.
 - Check agreement between ELF metadata views, explicit architecture features and per-axis grid limits.
+- Honor both spellings of the AMDGPU workgroup limits and reject conflicting values.
+- Reject initializer and finalizer kernels and managed globals before loading a HIP module.
 - Reject conflicting GPU handlers and separate the launcher's native type from earlier runtime registrations.

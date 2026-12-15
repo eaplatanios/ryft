@@ -112,6 +112,7 @@ impl HipDriver {
     /// Validates the explicit stream's device before HIP inspects the stream for graph capture.
     pub(super) fn stream_device(&self, stream: RocmStream<'_>) -> Result<i32, Error> {
         // The device query checks membership in this runtime. The capture query assumes membership.
+
         // SAFETY: The caller borrows an explicit stream from this HIP runtime throughout both queries.
         let device = unsafe { (self.stream_device)(stream.to_c_api()) };
         if device < 0 {
@@ -152,8 +153,8 @@ impl HipDriver {
             return operation(closed);
         }
 
-        // HIP can report an asynchronous error after changing the device. Restore the caller's selection even
-        // when the initial switch fails, and never run the operation after a failed switch.
+        // HIP can report an asynchronous error after changing the device. Restore the caller's selection even when the
+        // initial switch fails, and never run the operation after a failed switch.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: Both ordinals come from HIP. The caller excludes device reset while we hold modules.
             Self::validate_status(unsafe { (self.set_device)(device) }, "hipSetDevice")?;
@@ -209,8 +210,8 @@ impl HipDriver {
     ///
     /// # Safety
     ///
-    /// HIP reads an image without a length parameter. The caller must supply a trusted, complete code object and
-    /// keep the returned module alive until a successful unload.
+    /// HIP reads an image without a length parameter. Supply a complete, trusted code object that requires no automatic
+    /// work on load or unload. Keep the returned module alive until a successful unload.
     pub(super) unsafe fn load(&self, artifact: &RocmKernelArtifact, closed: &mut bool) -> Result<HipModule, Error> {
         let image = artifact.shared_image();
         let mut module = ptr::null_mut();
@@ -218,8 +219,8 @@ impl HipDriver {
         // SAFETY: The image is complete and remains at this address until HIP releases its reader.
         let status = unsafe { (self.module_load)(&mut module, image.as_ptr().cast()) };
         if let Err(error) = Self::validate_status(status, "hipModuleLoadData") {
-            // HIP can publish a module before reporting a GPU error. We cannot safely unload an unconfirmed
-            // handle or release storage it may reference. Stop admitting launches so this loss is bounded.
+            // HIP can publish a module before reporting a GPU error. We cannot safely unload an unconfirmed handle or
+            // release storage it may reference. Stop admitting launches so this loss is bounded.
             if !module.is_null() {
                 *closed = true;
                 std::mem::forget((image, self.library.clone()));
@@ -567,7 +568,7 @@ pub(crate) mod tests {
         STATE.lock().unwrap().capture = capture;
     }
 
-    /// Records a call and injects any matching failure before its side effects.
+    /// Records the call and returns an error if it matches the next scheduled failure.
     fn call(call: Call) -> i32 {
         let mut state = STATE.lock().unwrap();
         let fail = state.failures.front() == Some(&call);
@@ -580,11 +581,9 @@ pub(crate) mod tests {
         }
     }
 
-    // Each out parameter below points to live host storage supplied by the corresponding driver wrapper. The stream and
-    // allocation addresses are opaque. Only the host argument slots are read.
-
     /// Returns the configured runtime version.
     unsafe extern "C" fn runtime_version(output: *mut i32) -> i32 {
+        // SAFETY: The driver supplies a writable integer for the runtime version.
         unsafe { output.write(STATE.lock().unwrap().version) };
         call(Call::Version)
     }
@@ -604,12 +603,14 @@ pub(crate) mod tests {
 
     /// Reports the requested capture status.
     unsafe extern "C" fn stream_capture(_: *mut c_void, output: *mut i32) -> i32 {
+        // SAFETY: The driver supplies a writable integer for the capture status.
         unsafe { output.write(STATE.lock().unwrap().capture) };
         call(Call::Capture)
     }
 
     /// Reports the device selected by this thread.
     unsafe extern "C" fn get_device(output: *mut i32) -> i32 {
+        // SAFETY: The driver supplies a writable integer for the device ordinal.
         unsafe { output.write(DEVICE.get()) };
         call(Call::GetDevice)
     }
@@ -649,6 +650,8 @@ pub(crate) mod tests {
         let status = call(Call::Load(DEVICE.get()));
         if status == 0 {
             let mut state = STATE.lock().unwrap();
+
+            // SAFETY: The driver supplies a writable host slot for the opaque module handle.
             unsafe { output.write(ptr::without_provenance_mut(state.next_module)) };
             state.next_module += 16;
         }
@@ -657,6 +660,7 @@ pub(crate) mod tests {
 
     /// Uses the module identity for its single function.
     unsafe extern "C" fn module_function(output: *mut *mut c_void, module: *mut c_void, _: *const c_char) -> i32 {
+        // SAFETY: The driver supplies a writable host slot for the opaque function handle.
         unsafe { output.write(module) };
         call(Call::Function)
     }
@@ -668,6 +672,7 @@ pub(crate) mod tests {
 
     /// Models a 256 thread limit and 1 KiB of static LDS to exercise the combined memory check.
     unsafe extern "C" fn function_attribute(output: *mut i32, attribute: i32, _: *mut c_void) -> i32 {
+        // SAFETY: The driver supplies a writable integer for the requested attribute.
         unsafe { output.write(if attribute == 0 { 256 } else { 1024 }) };
         call(Call::Attribute(attribute))
     }
@@ -846,5 +851,22 @@ pub(crate) mod tests {
         ));
         assert_eq!(unsafe { driver.unload(&module) }, Ok(()));
         assert_eq!(take_calls(), [Call::Properties(0), Call::Load(0), Call::Function, Call::Unload(0, 16)]);
+    }
+
+    #[test]
+    fn test_hip_function_validate() {
+        let (_guard, driver) = driver();
+        let function = HipFunction {
+            handle: 16,
+            limits: driver.device_limits(0, &vector_artifact()).unwrap(),
+            maximum_threads: 128,
+            static_shared_memory_bytes: 0,
+        };
+
+        // Both blocks fit the device. Only the first fits this function's thread budget.
+        let exact = RocmKernelLaunchDimensions::new([1; 3], [64, 2, 1], 0).unwrap();
+        let larger = RocmKernelLaunchDimensions::new([1; 3], [43, 3, 1], 0).unwrap();
+        assert_eq!(function.validate(exact), Ok(()));
+        assert_eq!(function.validate(larger), Err(Error::invalid_argument("rocm thread block exceeds kernel limits")));
     }
 }

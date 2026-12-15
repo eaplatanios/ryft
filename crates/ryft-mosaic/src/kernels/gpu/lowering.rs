@@ -1391,11 +1391,13 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             let output_ids =
                 instruction.outputs().iter().map(|atom| ValueId::new(region.id(), *atom)).collect::<Vec<_>>();
+            let direct =
+                |id| plan.matrix.direct.get(&id).map(|input| values[input.index()].as_ref().unwrap().reference());
             let output_buffers = output_ids
                 .iter()
                 .map(|id| {
-                    if let Some(input) = plan.matrix.direct.get(id) {
-                        Some(values[input.index()].as_ref().unwrap().reference().buffer.clone())
+                    if let Some(window) = direct(*id) {
+                        Some(window.buffer.clone())
                     } else if let Some(input) = plan.accumulator(*id) {
                         Some(values[input.index()].as_ref().unwrap().array().clone())
                     } else {
@@ -1519,12 +1521,20 @@ impl<'c, 't> Lowering<'c, 't> {
                             } else {
                                 None
                             };
-                            let instruction = self.current_instruction.unwrap();
-                            let transport = plan.matrix.transports.get(&instruction).unwrap_or(&instruction);
+                            let id = self.current_instruction.unwrap();
+                            let transport = plan.matrix.transports.get(&id).unwrap_or(&id);
                             let scratch = self.instruction_scratch[transport].clone();
+                            let mut operand = |index: usize| {
+                                let id = ValueId::new(region.id(), instruction.inputs()[index]);
+                                match direct(id) {
+                                    Some(window) => Ok(window.clone()),
+                                    None => self.reference(block, inputs[index].array().clone()),
+                                }
+                            };
+                            let operands = [operand(0)?, operand(1)?];
                             vec![Lowered::TmemToken(self.tmem_mma(
                                 block,
-                                &[inputs[0].array().clone(), inputs[1].array().clone()],
+                                &operands,
                                 destination,
                                 output_ids[0],
                                 output().memref(),
@@ -1548,7 +1558,11 @@ impl<'c, 't> Lowering<'c, 't> {
                         }
                         TmemOperation::Load => {
                             let Lowered::Tmem(source) = &inputs[0] else { unreachable!() };
-                            self.tmem_load(block, source, output())?;
+                            let destination = match direct(output_ids[0]) {
+                                Some(window) => window.clone(),
+                                None => self.reference(block, output().clone())?,
+                            };
+                            self.tmem_load(block, source, &destination)?;
                             vec![Lowered::Array(output().clone())]
                         }
                         TmemOperation::Release => {

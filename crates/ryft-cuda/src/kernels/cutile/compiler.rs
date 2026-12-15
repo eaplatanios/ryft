@@ -8,9 +8,9 @@
 //! [`Options`], and [`KernelSchedule`] bounds without launching compiler subprocesses. [`Compiler::from_configuration`]
 //! restores that key for ahead-of-time and tuning compatibility checks without a compiler installation.
 //!
-//! `tileiras` loads `libnvvm` from the installation that contains it and runs the `ptxas` beside it. Every tool runs
-//! with an isolated environment containing only `PATH` set to the tool's directory and `TMPDIR` set to a private
-//! temporary directory, so caller environment variables (e.g., `CUDA_HOME`) cannot redirect companion selection during
+//! `tileiras` loads NVVM from its own installation and runs the `ptxas` beside it. Each tool runs with `PATH` set
+//! to its own directory and temporary files redirected to a private directory. On Windows the tool also inherits
+//! `SystemRoot`. The caller's toolkit overrides (e.g., `CUDA_HOME`) cannot redirect companion selection during
 //! execution.
 
 use std::ffi::OsString;
@@ -26,9 +26,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Child;
+#[cfg(any(unix, windows))]
+use std::process::{Command, ExitStatus, Stdio};
 
 use sha2::{Digest, Sha256};
+
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
 
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
@@ -83,14 +88,23 @@ impl Compiler {
 
     /// Discovers a `tileiras` executable from the current host environment without starting a process.
     ///
-    /// Discovery checks, in order, `RYFT_CUTILE_TILEIRAS`, `CUTILE_TILEIRAS_PATH`, active Python environments in
-    /// `VIRTUAL_ENV` and `CONDA_PREFIX` (i.e., `lib/python*/site-packages/nvidia/cu13/bin/tileiras` and
-    /// `bin/tileiras`), `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, `/usr/local/cuda/bin/tileiras`, and `PATH`. The first two
-    /// variables override discovery even if the specified path is missing. Otherwise, discovery falls back to
-    /// `/usr/local/cuda/bin/tileiras` when no candidate exists on disk. Subsequent admission or compilation reports
-    /// [`KernelCompilationError::Unavailable`] for a missing executable after lowering.
+    /// `RYFT_CUTILE_TILEIRAS` and then `CUTILE_TILEIRAS_PATH` override discovery even if the specified path is missing.
+    /// Otherwise, discovery checks the NVIDIA wheels and executables in `VIRTUAL_ENV` and `CONDA_PREFIX`, the toolkit
+    /// roots in `CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH`, the default toolkit installation and finally `PATH`.
+    /// If none contains the assembler, admission or compilation reports [`KernelCompilationError::Unavailable`] for
+    /// the default installation after lowering.
     pub fn from_env() -> Self {
-        Self::new(discover_tileiras(|name| std::env::var_os(name), Path::new("/usr/local/cuda/bin/tileiras")))
+        #[cfg(not(windows))]
+        let default = Path::new("/usr/local/cuda/bin/tileiras");
+
+        #[cfg(windows)]
+        let default = {
+            let (major, minor) = MINIMUM_CUDA_TOOLKIT_VERSION;
+            let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+            PathBuf::from(root).join(format!("NVIDIA GPU Computing Toolkit/CUDA/v{major}.{minor}/bin/tileiras.exe"))
+        };
+
+        Self::new(discover_tileiras(|name| std::env::var_os(name), default.as_ref()))
     }
 
     /// Restores a validated compiler configuration for ahead-of-time and tuning compatibility checks without invoking
@@ -227,9 +241,15 @@ impl Compiler {
         // `tileiras` locates its companions from its own canonicalized location, and so does this probe.
         let tileiras = fs::canonicalize(&self.tileiras)
             .map_err(|source| Error::Unavailable { path: self.tileiras.clone(), source })?;
-        let ptxas = tileiras.with_file_name("ptxas");
+        let ptxas = tileiras.with_file_name(if cfg!(windows) { "ptxas.exe" } else { "ptxas" });
         let installation = tileiras.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
-        let libraries = [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")];
+
+        // The toolkit and the NVIDIA Python wheels install NVVM in different locations, in this search order.
+        let libraries = if cfg!(windows) {
+            [installation.join("nvvm/bin/x64/nvvm64_40_0.dll"), installation.join("bin/x86_64/nvvm64_40_0.dll")]
+        } else {
+            [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")]
+        };
 
         let (tileiras_sha256, assembler) = self.digest_regular_file(&tileiras, deadline)?;
         let (nvvm_sha256, library) = self.digest_regular_file(nvvm_library(&libraries)?.0, deadline)?;
@@ -314,8 +334,8 @@ impl Compiler {
         Ok((pinned.versions.get_or_init(|| versions).clone(), pinned))
     }
 
-    /// Runs `tool` as one isolated process group with bounded diagnostic capture and no pipe-draining deadlock.
-    #[cfg(unix)]
+    /// Runs `tool` and its descendants in a Unix process group or Windows job with bounded diagnostic capture.
+    #[cfg(any(unix, windows))]
     fn run(
         &self,
         tool: &Path,
@@ -340,16 +360,28 @@ impl Compiler {
             .current_dir(directory)
             .env_clear()
             .env("PATH", tool.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("/")))
-            .env("TMPDIR", directory)
             .stdin(Stdio::null())
             .stdout(stdout_writer)
-            .stderr(stderr_writer)
-            .process_group(0);
+            .stderr(stderr_writer);
 
         self.validate_progress(deadline)?;
-        let child = command.spawn().map_err(|source| Error::Unavailable { path: tool.to_owned(), source })?;
+
+        #[cfg(unix)]
+        let child = command.env("TMPDIR", directory).process_group(0).spawn();
+
+        #[cfg(windows)]
+        let child = {
+            command.env("TEMP", directory).env("TMP", directory);
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+
+            // The wrapper starts the process suspended so it cannot spawn a child before joining the job.
+            CommandWrap::from(command).wrap(JobObject).spawn()
+        };
+
         let outcome = supervise(
-            child,
+            child.map_err(|source| Error::Unavailable { path: tool.to_owned(), source })?,
             || {
                 if self.cancellation.load(Ordering::Acquire) {
                     return Ok(Some("canceled"));
@@ -360,6 +392,7 @@ impl Compiler {
                     .then_some("exceeded the diagnostic capture limit"))
             },
             deadline,
+            #[cfg(unix)]
             terminate_group,
         );
 
@@ -399,8 +432,8 @@ impl Compiler {
         Ok((stdout, stderr))
     }
 
-    /// Reports that process group supervision is unavailable on non-Unix hosts.
-    #[cfg(not(unix))]
+    /// Reports that compiler process isolation is unavailable on this host.
+    #[cfg(not(any(unix, windows)))]
     fn run(
         &self,
         tool: &Path,
@@ -410,7 +443,7 @@ impl Compiler {
         options: &Options,
     ) -> Result<(String, String), Error> {
         let _ = (tool, directory, arguments, deadline, options);
-        Err(Error::Incompatible { message: "compiler process isolation requires a Unix host".into() })
+        Err(Error::Incompatible { message: "compiler process isolation requires Unix or Windows".into() })
     }
 }
 
@@ -624,6 +657,10 @@ struct FileIdentity {
     #[cfg(unix)]
     changed: (i64, i64),
 
+    /// Creation time helps distinguish Windows files replaced with the same size and modification time.
+    #[cfg(windows)]
+    created: SystemTime,
+
     /// Last modification time of the file contents.
     modified: SystemTime,
 
@@ -639,6 +676,8 @@ impl FileIdentity {
             file: (metadata.dev(), metadata.ino()),
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            created: metadata.created()?,
             modified: metadata.modified()?,
             bytes: metadata.len(),
         })
@@ -713,79 +752,59 @@ fn nvvm_library(candidates: &[PathBuf; 2]) -> Result<(&Path, fs::Metadata), Erro
 /// Resolves a candidate `tileiras` executable from environment variables, active Python/Conda environments, standard
 /// CUDA toolkit roots, and `PATH`, falling back to `default_cuda` when none exist on disk.
 fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &Path) -> PathBuf {
-    for explicit in ["RYFT_CUTILE_TILEIRAS", "CUTILE_TILEIRAS_PATH"] {
-        if let Some(value) = lookup(explicit)
-            && !value.is_empty()
-        {
-            return PathBuf::from(value);
+    let executable = if cfg!(windows) { "tileiras.exe" } else { "tileiras" };
+    let variable = |name| lookup(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(path) = variable("RYFT_CUTILE_TILEIRAS").or_else(|| variable("CUTILE_TILEIRAS_PATH")) {
+        return path;
+    }
+
+    for prefix in ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(variable) {
+        #[cfg(windows)]
+        let directories =
+            [prefix.join("Lib/site-packages/nvidia/cu13/bin"), prefix.join("Library/bin"), prefix.join("Scripts")];
+
+        #[cfg(not(windows))]
+        let directories = {
+            // Select the newest Python installation containing the wheel in one pass. Compare versions numerically
+            // so that python3.10 follows python3.9 and accept free-threaded builds such as python3.13t.
+            let wheel = fs::read_dir(prefix.join("lib"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let suffix = name.to_str()?.strip_prefix("python")?;
+                    let version = suffix.split_once('.').and_then(|(major, minor)| {
+                        let minor = minor.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+                    });
+                    let path = entry.path().join("site-packages/nvidia/cu13/bin").join(executable);
+                    path.is_file().then_some((version, path))
+                })
+                .max();
+            if let Some((_, path)) = wheel {
+                return path;
+            }
+            [prefix.join("bin")]
+        };
+
+        if let Some(path) = directories.into_iter().map(|dir| dir.join(executable)).find(|path| path.is_file()) {
+            return path;
         }
     }
 
-    for prefix_variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
-        if let Some(prefix) = lookup(prefix_variable)
-            && !prefix.is_empty()
-        {
-            let prefix = Path::new(&prefix);
-            if let Ok(entries) = fs::read_dir(prefix.join("lib")) {
-                let mut python_directories = entries
-                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                    .filter(|path| {
-                        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("python"))
-                    })
-                    .collect::<Vec<_>>();
-
-                python_directories.sort_by(|left, right| {
-                    /// Sorts Python directories by numeric major and minor version before breaking ties by name.
-                    fn python_version_key(path: &Path) -> (Option<(u32, u32)>, &str, &Path) {
-                        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-                        let version = name.strip_prefix("python").and_then(|version| {
-                            let (major, minor) = version.split_once('.')?;
-                            let minor = minor.trim_end_matches(|character: char| character.is_ascii_alphabetic());
-                            Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
-                        });
-                        (version, name, path)
-                    }
-
-                    python_version_key(right).cmp(&python_version_key(left))
-                });
-
-                for python_directory in python_directories {
-                    let candidate = python_directory.join("site-packages/nvidia/cu13/bin/tileiras");
-                    if candidate.is_file() {
-                        return candidate;
-                    }
-                }
-            }
-
-            let direct = prefix.join("bin/tileiras");
-            if direct.is_file() {
-                return direct;
-            }
+    for root in ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"].into_iter().filter_map(variable) {
+        let candidate = root.join("bin").join(executable);
+        if candidate.is_file() {
+            return candidate;
         }
     }
 
-    for root_variable in ["CUDA_TOOLKIT_PATH", "CUDA_HOME"] {
-        if let Some(root) = lookup(root_variable)
-            && !root.is_empty()
-        {
-            let candidate = Path::new(&root).join("bin/tileiras");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-
-    if default_cuda.is_file() {
-        return default_cuda.to_path_buf();
-    }
-
-    if let Some(paths) = lookup("PATH") {
-        for directory in std::env::split_paths(&paths) {
-            if directory.as_os_str().is_empty() {
-                continue;
-            }
-
-            let candidate = directory.join("tileiras");
+    if !default_cuda.is_file()
+        && let Some(paths) = lookup("PATH")
+    {
+        for directory in std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()) {
+            let candidate = directory.join(executable);
             if candidate.is_file() {
                 return candidate;
             }
@@ -847,20 +866,28 @@ fn has_exited(pid: u32) -> io::Result<bool> {
     if result == 0 { Ok(info.si_signo != 0) } else { Err(io::Error::last_os_error()) }
 }
 
-/// Supervises one isolated process group. A child still running after the reaping grace window keeps a background owner
-/// until its eventual exit.
-#[cfg(unix)]
+/// Supervises one Unix process group or Windows job. A child still running after the reaping grace window keeps a
+/// background owner until its eventual exit.
+#[cfg(any(unix, windows))]
 fn supervise(
-    mut child: Child,
+    #[cfg(unix)] mut child: Child,
+    #[cfg(windows)] mut child: Box<dyn ChildWrapper>,
     mut stop: impl FnMut() -> io::Result<Option<&'static str>>,
     deadline: Instant,
-    terminate: impl FnOnce(u32) -> io::Result<()>,
+    #[cfg(unix)] terminate: impl FnOnce(u32) -> io::Result<()>,
 ) -> Result<ExitStatus, String> {
     let reason = loop {
-        let exited = match has_exited(child.id()) {
+        // Observe only the leader here. Waiting for the entire job would let a stray descendant keep a completed
+        // invocation alive until its deadline.
+        #[cfg(unix)]
+        let exited = has_exited(child.id());
+        #[cfg(windows)]
+        let exited = child.inner_mut().try_wait().map(|status| status.is_some());
+        let exited = match exited {
             Ok(exited) => exited,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
             // Another process-wide reaper may have taken ownership, so never signal an unreserved numeric identifier.
+            #[cfg(unix)]
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
                 return Err(format!("lost child ownership: {error}"));
             }
@@ -883,9 +910,18 @@ fn supervise(
             }
         }
     };
+
+    // Terminate remaining descendants even after a normal exit, then wait for cleanup before reading the output.
     let mut reasons: Vec<_> = reason.into_iter().collect();
+
+    #[cfg(unix)]
     if let Err(error) = terminate(child.id()) {
         reasons.push(format!("failed to send `SIGKILL` to process group: {error}"));
+    }
+
+    #[cfg(windows)]
+    if let Err(error) = child.start_kill() {
+        reasons.push(format!("failed to terminate compiler job: {error}"));
     }
 
     let reap_deadline = Instant::now() + Duration::from_millis(100);
@@ -904,7 +940,7 @@ fn supervise(
             }
             Ok(None) | Err(_) => {
                 std::thread::spawn(move || {
-                    // The tool can outlive the grace window if the process group cannot be terminated.
+                    // The tool can outlive the grace window if termination fails.
                     while let Err(error) = child.wait() {
                         if error.kind() != io::ErrorKind::Interrupted {
                             break;
@@ -958,7 +994,6 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::num::NonZeroUsize;
 
     #[cfg(unix)]
@@ -971,7 +1006,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use indoc::indoc;
 
     use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
@@ -1089,112 +1124,62 @@ mod tests {
         assert!(!from_host.tileiras().as_os_str().is_empty());
 
         let (_guard, root) = directory();
-        let default_cuda = root.join("default-cuda/bin/tileiras");
-        let virtual_environment = root.join("venv");
-        let virtual_environment_python_3_9 =
-            virtual_environment.join("lib/python3.9/site-packages/nvidia/cu13/bin/tileiras");
-        let virtual_environment_python_3_11 =
-            virtual_environment.join("lib/python3.11/site-packages/nvidia/cu13/bin/tileiras");
-        let virtual_environment_python_3_12 =
-            virtual_environment.join("lib/python3.12/site-packages/nvidia/cu13/bin/tileiras");
-
-        let conda = root.join("conda");
-        let conda_binary = conda.join("bin/tileiras");
-        let toolkit = root.join("toolkit");
-        let toolkit_binary = toolkit.join("bin/tileiras");
-        let cuda_home = root.join("cuda-home");
-        let cuda_home_binary = cuda_home.join("bin/tileiras");
-
-        let path_directory = root.join("path-bin");
-        let path_binary = path_directory.join("tileiras");
-
-        for file in [
-            &virtual_environment_python_3_9,
-            &virtual_environment_python_3_11,
-            &virtual_environment_python_3_12,
-            &conda_binary,
-            &toolkit_binary,
-            &cuda_home_binary,
-            &path_binary,
-        ] {
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, b"").unwrap();
-        }
-
-        let lookup = |entries: &[(&str, OsString)], default: &Path| {
-            let map = entries.iter().map(|(key, value)| (*key, value.clone())).collect::<HashMap<_, _>>();
-            discover_tileiras(|name| map.get(name).cloned(), default)
+        let executable = if cfg!(windows) { "tileiras.exe" } else { "tileiras" };
+        let default = root.join("default-cuda/bin").join(executable);
+        let install = |directory: &Path| {
+            fs::create_dir_all(directory).unwrap();
+            let path = directory.join(executable);
+            fs::write(&path, b"").unwrap();
+            path
         };
 
-        // Explicit overrides take precedence even when their target does not yet exist on disk.
-        assert_eq!(
-            lookup(
-                &[
-                    ("RYFT_CUTILE_TILEIRAS", OsString::from("/override/ryft")),
-                    ("CUTILE_TILEIRAS_PATH", OsString::from("/override/cutile")),
-                    ("VIRTUAL_ENV", virtual_environment.clone().into_os_string()),
-                ],
-                &default_cuda,
-            ),
-            PathBuf::from("/override/ryft"),
-        );
-        assert_eq!(
-            lookup(
-                &[
-                    ("CUTILE_TILEIRAS_PATH", OsString::from("/override/cutile")),
-                    ("VIRTUAL_ENV", virtual_environment.clone().into_os_string()),
-                ],
-                &default_cuda,
-            ),
-            PathBuf::from("/override/cutile"),
-        );
+        let venv = root.join("venv");
+        let conda = root.join("conda");
+        let toolkit = root.join("toolkit");
+        let home = root.join("cuda-home");
+        let path = root.join("path-bin");
+        let override_path = root.join("missing").join(executable);
+        let discover = |entries: &[(&str, &Path)]| {
+            discover_tileiras(
+                |name| entries.iter().find(|(key, _)| *key == name).map(|(_, path)| path.as_os_str().to_owned()),
+                &default,
+            )
+        };
 
-        // Active Python and Conda environments come next, preferring the newest numeric `python*` version.
+        // An explicit override wins even if its target does not exist yet.
         assert_eq!(
-            lookup(
-                &[
-                    ("VIRTUAL_ENV", virtual_environment.clone().into_os_string()),
-                    ("CONDA_PREFIX", conda.clone().into_os_string()),
-                    ("CUDA_TOOLKIT_PATH", toolkit.clone().into_os_string()),
-                ],
-                &default_cuda,
-            ),
-            virtual_environment_python_3_12,
+            discover(&[("RYFT_CUTILE_TILEIRAS", &override_path), ("CUTILE_TILEIRAS_PATH", &default)]),
+            override_path,
         );
-        assert_eq!(
-            lookup(
-                &[
-                    ("CONDA_PREFIX", conda.clone().into_os_string()),
-                    ("CUDA_TOOLKIT_PATH", toolkit.clone().into_os_string()),
-                ],
-                &default_cuda,
-            ),
-            conda_binary,
-        );
+        assert_eq!(discover(&[("CUTILE_TILEIRAS_PATH", &override_path), ("VIRTUAL_ENV", &venv)]), override_path);
 
-        // Toolkit root variables come before default CUDA and `PATH`, while stale roots without `tileiras` are skipped.
-        assert_eq!(
-            lookup(
-                &[
-                    ("CUDA_TOOLKIT_PATH", root.join("cuda-12").into_os_string()),
-                    ("CUDA_HOME", cuda_home.clone().into_os_string()),
-                ],
-                &default_cuda,
-            ),
-            cuda_home_binary,
-        );
-        assert_eq!(lookup(&[("CUDA_TOOLKIT_PATH", toolkit.clone().into_os_string())], &default_cuda), toolkit_binary);
+        // Prefer the newest Python version with an installed wheel, skipping a newer empty environment.
+        #[cfg(not(windows))]
+        let wheel = {
+            install(&venv.join("lib/python3.9/site-packages/nvidia/cu13/bin"));
+            fs::create_dir_all(venv.join("lib/python3.14")).unwrap();
+            install(&venv.join("lib/python3.13t/site-packages/nvidia/cu13/bin"))
+        };
+        #[cfg(windows)]
+        let wheel = install(&venv.join("Lib/site-packages/nvidia/cu13/bin"));
+        let binary = install(&conda.join(if cfg!(windows) { "Library/bin" } else { "bin" }));
+        let toolkit_binary = install(&toolkit.join("bin"));
+        let home_binary = install(&home.join("bin"));
+        assert_eq!(discover(&[("VIRTUAL_ENV", &venv), ("CONDA_PREFIX", &conda)]), wheel);
+        assert_eq!(discover(&[("CONDA_PREFIX", &conda), ("CUDA_TOOLKIT_PATH", &toolkit)]), binary);
 
-        // Default `/usr/local/cuda/bin/tileiras` precedes `PATH` when present, and `PATH` skips empty segments.
-        let joined_path = std::env::join_paths([Path::new(""), path_directory.as_path()]).unwrap();
-        assert_eq!(lookup(&[("PATH", joined_path.clone())], &default_cuda), path_binary);
-        fs::create_dir_all(default_cuda.parent().unwrap()).unwrap();
-        fs::write(&default_cuda, b"").unwrap();
-        assert_eq!(lookup(&[("PATH", joined_path)], &default_cuda), default_cuda);
+        // Skip stale roots, then search the default installation before non-empty PATH entries.
+        assert_eq!(discover(&[("CUDA_TOOLKIT_PATH", &toolkit), ("CUDA_HOME", &home)]), toolkit_binary);
+        assert_eq!(discover(&[("CUDA_TOOLKIT_PATH", &root), ("CUDA_HOME", &home)]), home_binary);
+        assert_eq!(discover(&[("CUDA_PATH", &toolkit)]), toolkit_binary);
+        assert_eq!(discover(&[]), default);
 
-        // When nothing exists on disk, discovery falls back to `default_cuda` rather than a relative CWD path.
-        let missing_default = root.join("missing-cuda/bin/tileiras");
-        assert_eq!(lookup(&[], &missing_default), missing_default);
+        let path_binary = install(&path);
+        let joined = std::env::join_paths([Path::new(""), path.as_path()]).unwrap();
+        let entries = [("PATH", Path::new(&joined))];
+        assert_eq!(discover(&entries), path_binary);
+        install(default.parent().unwrap());
+        assert_eq!(discover(&entries), default);
     }
 
     #[cfg(unix)]
@@ -1326,6 +1311,34 @@ mod tests {
             result.unwrap(),
             Err(Error::Invalid { message }) if message == format!("`{}` is not a regular file", fifo.display()),
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_compiler_probe_installation() {
+        let (_guard, root) = directory();
+        let tileiras = root.join("bin/tileiras.exe");
+        let wheel = root.join("bin/x86_64/nvvm64_40_0.dll");
+        let toolkit = root.join("nvvm/bin/x64/nvvm64_40_0.dll");
+        fs::create_dir_all(wheel.parent().unwrap()).unwrap();
+        fs::write(&tileiras, "tileiras").unwrap();
+        fs::write(root.join("bin/ptxas.exe"), "ptxas").unwrap();
+        fs::write(&wheel, "wheel").unwrap();
+
+        let compiler = Compiler::new(tileiras);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pinned = compiler.probe_installation(deadline).unwrap();
+        assert_eq!(pinned.toolchain.nvvm_sha256, hex::encode(Sha256::digest(b"wheel")));
+
+        // Installing the toolkit DLL changes which library the same assembler will load.
+        fs::create_dir_all(toolkit.parent().unwrap()).unwrap();
+        fs::write(&toolkit, "toolkit").unwrap();
+        assert!(matches!(
+            pinned.validate_files(),
+            Err(Error::Incompatible { message }) if message == "cuTile compiler installation changed on disk after initial probe",
+        ));
+        let updated = compiler.probe_installation(deadline).unwrap();
+        assert_eq!(updated.toolchain.nvvm_sha256, hex::encode(Sha256::digest(b"toolkit")));
     }
 
     #[cfg(unix)]
@@ -1481,6 +1494,39 @@ mod tests {
             run(&compiler, &directory, "printf recovered", &options).unwrap(),
             ("recovered".into(), String::new()),
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_compiler_run() {
+        let (_guard, directory) = directory();
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let compiler = Compiler::new(&shell);
+        let run = |timeout| {
+            compiler.run(&shell, &directory, &["/d", "/c", "tool.cmd"], Instant::now() + timeout, &Options::default())
+        };
+
+        // The child holds its stdout file open until the job is terminated, even after the leader exits.
+        fs::write(directory.join("child.cmd"), "@echo off\r\n:wait\r\nif exist tool.cmd goto wait\r\n").unwrap();
+        fs::write(
+            directory.join("tool.cmd"),
+            indoc! {r#"
+                @echo off
+                if defined CUDA_PATH exit /b 1
+                if not "%TEMP%" == "%TMP%" exit /b 2
+                echo %TEMP%
+                start "" /b "%SystemRoot%\System32\cmd.exe" /d /c child.cmd >held.log
+            "#},
+        )
+        .unwrap();
+        let output = run(Duration::from_secs(5)).unwrap();
+        assert_eq!(output, (format!("{}\r\n", directory.display()), String::new()));
+        fs::remove_file(directory.join("held.log")).unwrap();
+
+        fs::write(directory.join("tool.cmd"), "@echo off\r\ncall child.cmd\r\n").unwrap();
+        let error = run(Duration::from_millis(200)).unwrap_err();
+        fs::remove_file(directory.join("tool.cmd")).unwrap();
+        assert!(matches!(error, Error::Tool { reason, .. } if reason == "timed out"));
     }
 
     #[cfg(unix)]
@@ -2022,6 +2068,19 @@ mod tests {
 
         let restored = CompiledKernel::from_manifest(&kernel, output.manifest(), cubin).unwrap();
         assert_eq!(restored, output);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[ignore = "requires a CUDA 13.3 or newer tileiras installation"]
+    fn test_compiler_compile_installed_toolchain() {
+        let compiler = Compiler::from_env();
+        let target = Target::new(12, 1).unwrap();
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let output = kernel.compile(&compiler, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        let restored = CompiledKernel::from_manifest(&kernel, output.manifest(), output.artifact().bytes().to_vec());
+        assert_eq!(restored.unwrap(), output);
     }
 
     #[cfg(unix)]

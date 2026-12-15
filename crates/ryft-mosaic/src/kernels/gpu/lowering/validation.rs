@@ -581,7 +581,7 @@ impl Plan {
 /// Single-block matrix transfers. All unrecognized inputs, effects and schedules retain separate storage.
 #[derive(Default)]
 pub(in crate::kernels::gpu) struct MatrixPlan {
-    /// Matrix operands and results that use a complete global parameter instead of a shared snapshot.
+    /// Matrix operands and results that use a complete global window directly.
     pub(super) direct: HashMap<ValueId, AtomId>,
 
     /// Shared snapshots of the next two matrix inputs taken between an earlier commit and its matching wait.
@@ -594,7 +594,7 @@ pub(in crate::kernels::gpu) struct MatrixPlan {
     pub(super) transports: HashMap<InstructionId, InstructionId>,
 }
 
-/// Forwards a complete, immutable matrix directly to operand packing and a final load directly to its sole store.
+/// Forwards a complete, immutable tile directly to operand packing and a final load directly to its sole store.
 /// A deferred read cannot change the observed value. The only instruction that can move past the write is the
 /// private release of the same accumulator. Keep separate snapshots for copies, views and all other consumers.
 fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
@@ -616,9 +616,12 @@ fn matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
     let complete = |input, access| {
         let Some(index) = entry.input_ids().iter().position(|id| *id == input) else { return false };
         let parameter = &call.parameters()[index];
+        // All admitted vectors divide a tile row. A physical row containing a whole number
+        // of tiles keeps every vector aligned, including at nonzero column offsets.
+        let columns = parameter.mapping().block_shape()[1];
         parameter.access() == access
-            && parameter.mapping().block_shape() == parameter.r#type().static_shape().unwrap().dimensions()
-            && parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
+            && parameter.r#type().static_shape().unwrap().dimensions()[1].is_multiple_of(columns)
+            && super::memory::validate_source_window(parameter, &[], call.grid()).is_ok()
     };
     let mut direct = HashMap::new();
     for instruction in entry.instructions() {

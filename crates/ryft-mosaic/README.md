@@ -172,9 +172,16 @@ The helper loads each pair after the previous product commits. On a single block
 issue asynchronous copies for complete, aligned F16 or BF16 windows of read-only parameters. A buffering depth of two
 keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
 producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero
-issues the matrix instructions. Check the compiler report before relying on a choice. A longer series increases the staged
-program size. Consecutive, equally shaped products using these reads alternate two pairs of input buffers and
-reuse the same operand storage and completion barrier after each wait. Changes of shape can require more storage.
+issues the matrix instructions. Check the compiler report before relying on a choice.
+
+A longer series increases the staged program size. Consecutive, equally shaped products using these reads
+alternate two pairs of input buffers and reuse the same operand storage and completion barrier after each wait.
+Changes of shape can require more storage.
+
+For a grid of products, map the row coordinate to the left operand and the column coordinate to the right.
+With complete tiles, the compiler can pack a single-use read directly from the input and write the final result
+directly to the output. The physical row length must be a multiple of the tile width. The compiler keeps a separate
+buffer for a clipped output so it can mask the final store.
 
 For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper.
 The following version accepts previously loaded values as `sum_products(a.load(), b.load(), c.load(), d.load())`.
