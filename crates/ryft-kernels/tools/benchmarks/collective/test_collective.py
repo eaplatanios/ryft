@@ -173,10 +173,13 @@ class CollectiveTest(unittest.TestCase):
 
             for tuned in (False, True):
                 for row in peer_rows + staged_rows + local_rows:
-                    row.update(unroll=2 if tuned else 1, occupancy=2 if tuned else 0,
-                               tma_stores=not tuned or "ryft_local" in row)
+                    is_local = "ryft_local" in row
+                    row.update(unroll=2 if tuned and is_local else 1, occupancy=2 if tuned else 0,
+                               tma_stores=not tuned or is_local)
                 report = replay(tuned=tuned, peer=peer, staged=staged, local=local)
                 self.assertIs(report["provider"]["tuned"], tuned)
+                self.assertEqual(report["local"]["unroll"], 2 if tuned else 1)
+                self.assertEqual(report["staged"]["unroll"], 1)
                 self.assertIs(report["staged"]["tma_stores"], not tuned)
                 self.assertIs(report["local"]["tma_stores"], True)
             self.assertEqual(report["calls"]["ryft_local"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))

@@ -100,7 +100,8 @@ def add_provider(directory, summary):
 def add_trials(summary, trials, label, names):
     """Keep compilation separate and require the requested cuTile schedule in both processes."""
     tuned = summary["provider"].get("tuned")
-    schedule = dict(unroll=2 if tuned else 1, occupancy=2 if tuned else 0, tma_stores=not tuned or label == "local")
+    local = label == "local"
+    schedule = dict(unroll=2 if tuned and local else 1, occupancy=2 if tuned else 0, tma_stores=not tuned or local)
     for reverse, trial in zip((False, True), trials, strict=True):
         process = label + ("-reverse" if reverse else "")
         costs = {key: trial[key] for key in ("setup_ns", "first_call_ns", "close_ns")}

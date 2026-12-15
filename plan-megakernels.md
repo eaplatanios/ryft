@@ -10,9 +10,11 @@ direct measurement of copy and compute overlap remain open.
 Mosaic copy path. The [B200 qualification](#b200-qualification) adds fixed series of tensor memory products,
 bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-persistent-workers) adds
 checked cyclic grids and exact schedule replay. Both machines favor static assignment.
-[Phase 8](#phase-8--one-native-device-communication-path) has a two-rank CUDA provider and
-[direct peer access in cuTile](#phase-8a--immutable-peer-inputs-in-cutile). The provider remains
-faster for the [B200 gather and product](#direct-peer-access-on-b200).
+[Phase 8](#phase-8--one-native-device-communication-path) has a two-rank CUDA provider,
+[direct peer access](#phase-8a--immutable-peer-inputs-in-cutile) and optional
+[bounded staging in cuTile](#checked-staging-and-matrix-lowering-on-b200). On B200, [tuning the matrix
+computation](#local-matrix-computation-on-b200) cuts the resident product to 411 µs and the staged
+gather and product to 548 µs. The overlapped provider still leads at about 253 µs.
 Hardware qualification still needs Hopper and AMD GPUs.
 The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
@@ -38,7 +40,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 5     | Rotating tile loop and warp roles          | Bounded warp roles tested on B200    |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
-| 8     | Native device communication                | Direct access, then synchronization  |
+| 8     | Native device communication                | Direct access and bounded staging    |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
@@ -350,8 +352,8 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
 - [x] Give a kernel a checked read-only view of an input on the other rank of a local pair. Bind the
       two ranks and their local inputs together. Keep normal local calls and dispatch independent.
       Reject aliases with writable parameters, stale bindings and unsupported targets before launch.
-- [x] Use [Tile IR 13.5 unicast views](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication)
-      for peer loads. Preserve 13.3 for ordinary kernels. Serialize the bindings beside the versioned
+- [x] Use [Tile IR 13.5](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication)
+      unicast views for peer loads. Preserve 13.3 for ordinary kernels. Serialize the bindings beside the versioned
       kernel source, validate them on decode and check them against the artifact on reload. Keep physical
       addresses and CUDA resources out of the definition and serialized artifacts.
 - [x] Map the inputs on two NVLink peers, complete both uploads before issue and retain storage through
@@ -366,13 +368,19 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
 - [x] Test a [bounded publication protocol](#bounded-publication-experiment) in isolation on B200.
       Publish a copy with system-scoped release, check it with system-scoped acquire and fall back to
       immutable inputs when the copy is unavailable. Exercise skew, cancellation and partial issue.
-- [ ] Generalize the proof of which slots cover a consumer's reads. Include scratch layout, producer
-      grid, signal lifetime and reset order in lowering, resource limits, artifact identity and replay.
-      Use alias fences for distinct virtual addresses when needed. Keep local completion tokens distinct
-      from cross-device signals. Check independent inputs and precision policies before adoption.
+- [x] Derive [copy and flag bounds](crates/ryft-kernels/src/peers.rs) from one immutable peer input
+      and its aligned, complete row windows. Accept `chunk_elements` on that input. Check the physical
+      grid, scratch layout, resource limits and binding on compilation and replay. Order both flag
+      resets before either launch. Use one virtual address for each shared allocation.
+- [x] Check [system release and acquire](crates/ryft-cuda/src/kernels/cutile/lowering/staging.rs)
+      separately from local instruction order. Exercise repeated readers, reversed device order,
+      a withheld launch, cancelled work, replacement inputs and failures during issue on B200.
+- [ ] For partial or strided windows and multiple staged inputs, prove the exact set of chunks read,
+      bound the total scratch and flag checks and measure the benefit. Qualify alias fences before
+      allowing multiple virtual addresses for the same physical storage.
 - [ ] Establish forward progress before admitting waits or exposing synchronization to authors. Reject
       divergent participants, stale signals, circular waits and schedules that can strand a producer.
-      The nonblocking experiment has no such wait.
+      The current kernel checks once and falls back to the original input without waiting.
 
 ### Phase 8C — Fused collective computation
 
@@ -381,11 +389,21 @@ and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
 - [x] Compare with the [qualified provider](#b200-qualification) and ordinary XLA using matched work,
       resident inputs, both execution orders, startup, completion, teardown and retained memory.
       Keep the explicit provider available when the fused path loses.
+- [x] Lower proven counted loops and complete matrix tiles directly. Measure the compiler change on
+      the original fixture, then compare direct and staged bindings of the same program. Preserve
+      separate dot and addition rounding. Check partial tiles, masks and fractional inputs.
+- [x] Isolate the [resident matrix product](#local-matrix-computation-on-b200) with the same tiles and
+      precision. Measure register pressure, stalls and tensor pipeline activity. Support bounded partial
+      unrolling in `#[kernel]` and qualify separate schedules for the local and fused kernels.
+- [ ] Close the remaining throughput gap. Start with reuse of input tiles across output blocks and
+      overlap of input loads with independent products. Check generated code, cold compilation, traffic
+      and numerical results on both workloads. Keep the existing dot and addition rounding contract.
 
-The [direct kernel](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) matches both generations
-exactly. [The measurements](#direct-peer-access-on-b200) show that it reads the same remote shard
-33 times. Keep the overlapped provider for this workload. Revisit the choice after a bounded reuse
-protocol beats the overlapped provider in both execution orders.
+The [two bindings](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) match both generations
+exactly. [Staging](#checked-staging-and-matrix-lowering-on-b200) removes almost all repeated peer
+traffic in the measured run. Even the tuned local product takes longer than the overlapped provider's
+entire collective. Keep the provider for this workload until the fused path beats it in both process
+orders, including reset and completion.
 
 ### Phase 8D — Broader communication support
 
@@ -1465,9 +1483,10 @@ host threads. Keep the PJRT path open until its complete dependency chain has be
 The [hardware test](crates/ryft-cuda/src/collectives/peers.rs) ran on two NVLink-connected B200s
 with CUDA driver 595.91.07 and `tileiras` 13.5.79. Each device read its peer's immutable input,
 subtracted it from the local input, and wrote the local input directly into a result owned by its peer.
-The results matched the host interpreter in both device orders, including after artifact restoration
-and replacement uploads. A failed validation preserved the previous generation. Cancellation discarded
-both results. Compute Sanitizer 13.2 memcheck reported zero errors with API checking enabled.
+Results matched the host interpreter in both device orders after reloading the serialized definition
+and compiled artifact and after replacing the inputs. A failed validation preserved the previous
+generation. Cancellation discarded both results. Compute Sanitizer 13.2 memcheck reported zero
+errors with API checking enabled.
 
 The [fused comparison](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
 used the same shapes, generation policy and independent NumPy references as the provider comparison
@@ -1505,7 +1524,8 @@ other GPU's storage. Each block wrote 16 KiB, then released one flag at system s
 checked all 64 flags for its 128 rows once with system-scoped acquire. It used the copy only when
 all flags were set. Otherwise it read the immutable peer input. Writers and readers used one virtual
 address per allocation. The host cleared both flag arrays before either launch, after both previous
-completions. The extra storage per rank was 32 MiB for the copy and 8 KiB for the flags.
+completions. The extra storage per rank included a 32 MiB copy and 8 KiB of active flags.
+The prototype requested a 32 KiB flag allocation before CUDA page rounding.
 
 The two process orders gave 2,246.19 and 2,249.99 µs with staging against 2,565.82 and 2,565.23 µs
 with direct reads. The staged timing included flag reset. NVLink counters fell from 1,056 to 32.06 MiB
@@ -1515,12 +1535,114 @@ The first GPU also completed with the second launch deliberately withheld. An in
 then prevented publication and reuse. Cancellation drained both ranks and discarded the results.
 Compute Sanitizer memcheck reported zero errors. No real hardware failure was induced.
 
-The prototype assumed this exact grid, tile coverage and scratch layout. A separate trial with regular
-partition views and a running matrix accumulator reached 2,018 µs on the integer-valued inputs. It
-does not establish that arbitrary windows can omit masks or that changing accumulation preserves
-rounding for general inputs. None of these variants beat the overlapped provider. Keep the direct
-kernel as the reproducible comparison. Leave the specialized communication protocol outside the
-production compiler until it has a general proof and a competitive workload.
+The prototype assumed this exact grid, tile coverage and scratch layout. A separate trial used
+regular partition views and allowed contraction into the matrix accumulator. It reached 2,018 µs
+on the integer-valued inputs. This does not establish that arbitrary windows can omit masks or that
+changing accumulation preserves rounding for general inputs. None of these variants beat the
+overlapped provider. The implementation below derives the publication bounds from the program and
+keeps the original arithmetic.
+
+#### Checked staging and matrix lowering on B200
+
+The [cuTile lowering](crates/ryft-cuda/src/kernels/cutile/lowering/mod.rs) uses the exact trip count
+and native index for verified counted loops. Other loops keep their predicate. Aligned matrix tiles
+use partition views when the mapping and offset ranges prove the entire tile fits. Uncertain accesses
+retain their masks. The compiler omits padding masks on full dot operands and preserves the separate
+F32 addition. With the **unchanged** direct gather and product fixture, median latency fell from
+2,564.86 to 1,820.00 µs on the same B200 pair. Traffic stayed at 1,056 MiB per GPU in each direction.
+
+The [staged comparison](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+uses one program with two peer bindings tested separately. Each GPU contributes a 4,096 × 4,096
+BF16 shard. Each of 2,048 consumers owns one 128 × 128 output tile and uses depth 128. Staging adds
+1,024 producer blocks in the same launch. Each copies 16,384 BF16 elements to the other rank and
+publishes one flag. A consumer checks all 32 flags covering its 128 rows once. A missing flag selects
+direct reads. The [Tile IR memory model](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/memory_model.html)
+requires ordering the copy before publication and the local read after acquisition. Both devices use
+the same virtual address for each allocation.
+
+The table gives median host times in µs for 36 resident calls after six warmups, including completion
+and any flag reset. The Rust processes ran in provider, direct, staged order and then in reverse.
+The repeat used the original executable, device pair, input and reference hashes and XLA controls.
+Each cuTile variant produced the same cubin across orders and runs. On both ranks every gathered
+element and F32 product matched the NumPy reference for two generations before and after timing.
+
+| Path                                | Forward | Reverse |
+|-------------------------------------|--------:|--------:|
+| XLA, one collective and product      |  385.56 |  378.12 |
+| Ryft, overlapped NCCL and cuBLAS     |  252.85 |  252.71 |
+| Ryft, cuTile with direct reads       | 1820.46 | 1821.22 |
+| Ryft, cuTile with staged reads       |  858.25 |  859.12 |
+
+The first run gave 856.11–858.64 µs with staging and 1,821.58–1,821.66 µs with direct reads.
+In the repeat, compilation took 713 ms for direct reads and 1.21–1.22 s with staging. Setup and
+upload took 647–661 ms, the first call 1.86–1.87 ms direct or 0.92–0.93 ms staged, and teardown
+272–290 ms. Staging adds a 32 MiB replica and 4 KiB of flags to the 256 MiB and four-byte rank
+on each GPU before allocation rounding.
+
+Separate Nsight Systems traces showed one kernel per GPU on each of 47 submissions. The timed
+intervals had no additional copies. Staging cleared 4 KiB per GPU per call. NVLink counters over
+18 links measured 32.03 MiB per GPU per direction and call with staging and 1,056 MiB direct.
+This depends on producer progress. Skew can still cause repeated remote reads.
+
+With the same matrix tiles, 4, 8, 16, 32 and 64 KiB copy chunks took 1,105, 991, 902, 857 and
+901 µs respectively in a separate sweep. The 128 KiB copy crashed `tileiras` 13.5.79 during assembly.
+The backend limits both copy and flag tiles to 64 KiB each. Some larger matrix geometries also
+failed assembly and have no timing. A running matrix accumulator gained about 2% in two exploratory
+grid orders. Keep it outside the default lowering until its rounding contract is explicit.
+
+The hardware tests also matched the host interpreter on fractional BF16 inputs with cancellation.
+The first rank completed with the second launch withheld. A separate fault injection after both
+resets and again after one launch prevented publication and reuse of either rank. No hardware fault
+was induced. Compute Sanitizer memcheck reported zero errors for both staged tests and the full
+staged workload. Offline analysis reproduced both reports byte for byte.
+
+#### Local matrix computation on B200
+
+The [resident control](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) starts both GPUs
+with all 8,192 × 4,096 BF16 values of the left matrix and a local 4,096 × 4,096 BF16 right shard.
+Each returns a full 8,192 × 4,096 F32 product. The 128 × 128 × 128 tiles, paired launcher and host
+timing boundaries match the gather cases. The control uses 224 MiB per rank and skips the gather
+output, resets and cross-device waits. Subtracting its latency from staged latency cannot isolate
+communication time.
+
+The [paired runs](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+used one release executable on the same two B200s. Each Rust case ran in a fresh process in forward
+and reverse case order. Each process checked both input generations on both devices before and after
+timing. The table reports median host time through completion in µs for 36 resident calls after
+six warmups. The provider is an unchanged control. The shared XLA control took 374.43 and 375.31 µs.
+
+| Work per GPU                  | Default forward | Default reverse | Tuned forward | Tuned reverse |
+|-------------------------------|----------------:|----------------:|--------------:|--------------:|
+| Resident product only         |          796.53 |          798.28 |        411.25 |        411.28 |
+| Gather and product, staged    |          859.79 |          858.30 |        547.40 |        547.72 |
+| Gather and product, direct    |         1820.14 |         1820.02 |       1805.75 |       1805.89 |
+| Overlapped NCCL and cuBLAS    |          252.26 |          252.60 |        252.82 |        253.02 |
+
+The resident product sustained about 668 TFLOP/s per rank, up from 344–345 TFLOP/s, counting two
+operations per multiply-add over the host interval. Local compilation went from 0.48–0.49 to 2.69–2.70 s.
+Staged compilation fell from 1.21–1.22 to 1.08 s. A shorter reuse horizon can favor the occupancy
+hint alone, which compiled in 0.47 s in a separate local run.
+
+A request for two resident blocks per multiprocessor reduced the local median from about 800 to
+453 µs. Adding `#[unroll(2)]` reduced it to 411 µs. The macro stages pairs of consecutive steps
+with an absolute I64 index and a separate short final group when needed. The cuTile proof checks
+both endpoints of `step * stride + offset`, including intermediate overflow before any upper clamp.
+Partial tiles retain their masks. Each dot rounds separately before addition. A 371 µs exploratory
+variant fed the running total into the next dot. That can change fractional results, so it remains
+outside the lowering.
+
+For a single profiled launch on GPU 0 with cold caches and unmodified clocks, Nsight Compute
+measured 801 and 414 µs. The tuned version used 128 registers per thread instead of 255. Static
+shared memory rose from 82,068 to 114,916 bytes per block. Active warps increased from 10.86% to
+21.26% of peak and tensor pipeline activity from 15.70% to 31.35%. Long scoreboard stalls remained
+near 90.5% per active warp. The tuned kernel hid more of the latency with concurrent work.
+
+The two gather cases use `Compiler::compile_peer_with_options` to request the same occupancy
+and disable TMA for partition stores. Input loads and system release/acquire flags keep their
+original lowering. Both cases retain the ordinary loop. Pairing the steps increased staged
+compilation to 20.2 s with no execution benefit. Some combinations with TMA stores enabled crashed
+`tileiras` 13.5.79 before launch. These options remain explicit and the default compiler policy
+is unchanged.
 
 ### Verification and remaining scope
 

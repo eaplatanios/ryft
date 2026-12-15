@@ -251,9 +251,10 @@ where
 ///
 /// Returns [`CheckpointError::InvalidArgument`] for an invalid name (see [`Checkpointables`]), a destination ending
 /// in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case, or [`Atomicity::Rename`] without atomic rename support.
-/// Returns [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten, the errors of the handlers,
-/// [`CheckpointError::Io`] for file system failures, and [`CheckpointError::Barrier`] for synchronization failures.
-/// [`CheckpointError::Recovery`] reports a failed cleanup together with the original error.
+/// Returns [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten or the temporary path
+/// collides with another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for file system
+/// failures, and [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`] reports
+/// a failed cleanup together with the original error.
 pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
     path: P,
     checkpointables: &Checkpointables<'_>,
@@ -290,14 +291,24 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
 
     multiprocessing.synchronize(&format!("save_start:{directory}"))?;
     if primary {
-        if directory.exists()? {
-            if !options.overwrite() {
-                return Err(CheckpointError::ExistingCheckpoint { path: directory.to_string() });
-            }
-            remove_checkpoint(&directory)?;
+        let exists = directory.exists()?;
+        if exists && !options.overwrite() {
+            return Err(CheckpointError::ExistingCheckpoint { path: directory.to_string() });
         }
+
+        // A case-insensitive lookup may find an older checkpoint with a differently capitalized suffix.
+        // Only remove a directory whose name matches exactly. The `.` also handles a bare relative destination.
         if atomicity == Atomicity::Rename && working.exists()? {
+            let siblings = working.parent().unwrap().join(".").list()?;
+            let name = working.file_name();
+            if !working.is_directory()? || !siblings.iter().any(|sibling| Some(sibling.as_str()) == name) {
+                return Err(CheckpointError::ExistingCheckpoint { path: working.to_string() });
+            }
             working.remove()?;
+        }
+
+        if exists {
+            remove_checkpoint(&directory)?;
         }
 
         working.create_directory()?;
@@ -604,7 +615,7 @@ mod tests {
         assert_eq!(
             save_checkpointables(&destination, &invalid, &options, &context),
             Err(CheckpointError::InvalidArgument {
-                message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable",),
+                message: format!("`{name}` is a reserved file name of checkpoints and cannot name a checkpointable"),
             }),
         );
         assert!(!destination.exists());
@@ -790,6 +801,18 @@ mod tests {
         assert_eq!(load_json(&directory), Ok(json!(1)));
         assert_eq!(save_json(&directory, &json!(2), &SaveOptions::new().with_overwrite(true), &context), Ok(()));
         assert_eq!(load_json(&directory), Ok(json!(2)));
+
+        // A previous writer could save a checkpoint with a case variant of the reserved suffix.
+        let previous = root.path().join("1.RYFT-CHECKPOINT-TMP");
+        fs::rename(&directory, &previous).unwrap();
+        let working = temporary(&directory);
+        let expected = if working.exists() {
+            Err(CheckpointError::ExistingCheckpoint { path: working.display().to_string() })
+        } else {
+            Ok(())
+        };
+        assert_eq!(save_json(&directory, &json!(3), &SaveOptions::new(), &context), expected);
+        assert_eq!(load_json(&previous), Ok(json!(2)));
 
         // A stale temporary directory of an interrupted save is replaced.
         let stale = root.path().join(format!("2{TEMPORARY_DIRECTORY_SUFFIX}"));

@@ -22,7 +22,7 @@ const ROW_TILES: usize = WIDTH / ROWS;
 /// alternate between local and remote reads. The peer window includes all columns of the current row tile. Both
 /// outputs can use this window without waiting for another program to populate the gather.
 #[kernel(crate = "ryft_kernels", grid(row = ROW_TILES, column = WIDTH / COLUMNS, source = 2))]
-fn gather_product<const UNROLL: usize>(
+fn gather_product(
     #[input(data_type = BF16, rank = 2)] left: &Array,
     #[input(peer = left, chunk_elements = 16384, block = [ROWS, WIDTH], index = [row, 0])] other: &Array,
     #[input(data_type = BF16, rank = 2)] right: &Array,
@@ -49,12 +49,10 @@ fn gather_product<const UNROLL: usize>(
     let weights = right.tiles([DEPTH, COLUMNS]).pad(0.0);
     let mut total = zeros::<f32>([ROWS, COLUMNS]);
     if local {
-        #[unroll(UNROLL)]
         for step in 0..WIDTH / DEPTH {
             total += local_tiles.load([row, step]).dot::<f32>(weights.load([step, column]));
         }
     } else {
-        #[unroll(UNROLL)]
         for step in 0..WIDTH / DEPTH {
             total += remote_tiles.load([0, step]).dot::<f32>(weights.load([step, column]));
         }
@@ -62,7 +60,7 @@ fn gather_product<const UNROLL: usize>(
     product.store(total);
 }
 
-/// Keep both ranks and the same submission cost. The complete left matrix is already resident on each device.
+/// Time both ranks through completion with the complete left matrix already resident on each device.
 /// The paired launcher requires a peer binding. The body never reads it, so the product has no remote loads.
 #[kernel(crate = "ryft_kernels", grid(row = 2 * ROW_TILES, column = WIDTH / COLUMNS))]
 fn local_product<const UNROLL: usize>(
@@ -97,59 +95,73 @@ fn shards(inputs: &Inputs, matrix: &ArrayType) -> [[[Array; 3]; 2]; 2] {
     })
 }
 
+/// Only the resident product omits the gather output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Direct,
+    Staged,
+    Local,
+}
+
 /// Compare every gathered row and product element on each rank with the same NumPy references as the library controls.
-fn validate<const N: usize>(kernel: &mut CudaPeerKernel, inputs: &Inputs, shards: &[[Array; N]; 2], i: usize) {
+fn validate<const N: usize>(
+    kernel: &mut CudaPeerKernel,
+    case: Case,
+    inputs: &Inputs,
+    shards: &[[Array; N]; 2],
+    i: usize,
+) {
     let generation = kernel.upload([&shards[0], &shards[1]]).unwrap();
     kernel.submit(generation).unwrap().r#await().unwrap();
     for rank in 0..2 {
         let outputs = kernel.download(generation, rank).unwrap();
-        let product = match outputs.as_slice() {
-            [product] if N == 2 => product,
-            [gathered, product] if N == 3 => {
+        let (product, rest) = outputs.split_last().unwrap();
+        assert_eq!(*product.r#type(), ArrayType::new_static(DataType::F32, [2 * WIDTH, WIDTH]));
+        let values = product.elements::<f32>().unwrap();
+        match (case, rest) {
+            (Case::Local, []) => inputs.check_product(i, rank, &values),
+            (Case::Direct | Case::Staged, [gathered]) => {
                 assert_eq!(*gathered.r#type(), ArrayType::new_static(DataType::BF16, [2 * WIDTH, WIDTH]));
-                assert!(gathered.elements::<bf16>().unwrap() == inputs.left[i], "invalid gather on rank {rank}");
-                product
+                inputs.check(i, rank, &gathered.elements::<bf16>().unwrap(), &values);
             }
             _ => panic!("unexpected outputs"),
-        };
-        assert_eq!(*product.r#type(), ArrayType::new_static(DataType::F32, [2 * WIDTH, WIDTH]));
-        inputs.check_product(i, rank, &product.elements::<f32>().unwrap());
+        }
     }
-}
-
-/// Both configurations keep the matrix shapes, precision, order of addition and reference checks identical.
-fn tuned() -> bool {
-    env::var("RYFT_COLLECTIVE_TUNED").as_deref() == Ok("1")
 }
 
 /// Keep the program and reference windows identical in both runs. Only the peer binding changes.
-fn measure_gather(staged: bool) {
+fn measure_gather(case: Case) {
     let inputs = Inputs::read();
     let matrix = ArrayType::new_static(DataType::BF16, [WIDTH, WIDTH]);
     let shards = shards(&inputs, &matrix);
-    let start = Instant::now();
-    let define = if tuned() { gather_product::definition::<2> } else { gather_product::definition::<1> };
-    let mut definition = define(&matrix, &matrix, &ArrayType::scalar(DataType::I32)).unwrap();
-    if !staged {
+    measure(case, &inputs, &shards, |_| {
+        let definition = gather_product::definition(&matrix, &matrix, &ArrayType::scalar(DataType::I32)).unwrap();
+        if case == Case::Staged {
+            return definition;
+        }
         let layout = definition.staging().unwrap();
         let binding = PeerBinding::Input { parameter: layout.parameter(), source: layout.source() };
-        definition = PeerKernel::new(definition.definition().clone(), vec![binding]).unwrap();
-    }
-    let case = if staged { "ryft_staged" } else { "ryft_peer" };
-    measure(case, &inputs, &shards, definition, start);
+        PeerKernel::new(definition.definition().clone(), vec![binding]).unwrap()
+    });
 }
 
 /// Include definition and compilation in the cold cost and validate every output before and after timing.
 fn measure<const N: usize>(
-    case: &str,
+    case: Case,
     inputs: &Inputs,
     shards: &[[[Array; N]; 2]; 2],
-    definition: PeerKernel,
-    start: Instant,
+    define: impl FnOnce(bool) -> PeerKernel,
 ) {
-    // The gather also stores a BF16 tile. Reserve shared memory for loads in that case.
-    let options =
-        if tuned() { Options::new().with_occupancy(Some(2)).unwrap().with_tma_stores(N == 2) } else { Options::new() };
+    // Grouping two products helped only the local case. The gather benefited from reserving shared memory for loads.
+    let tuned = env::var("RYFT_COLLECTIVE_TUNED").as_deref() == Ok("1");
+    let unroll = tuned && case == Case::Local;
+    let options = if tuned {
+        Options::new().with_occupancy(Some(2)).unwrap().with_tma_stores(case == Case::Local)
+    } else {
+        Options::new()
+    };
+    let start = Instant::now();
+    let definition = define(unroll);
     let compiled = Compiler::from_env()
         .compile_peer_with_options(&definition, Target::new(10, 0).unwrap(), &options, &KernelSchedule::default())
         .unwrap();
@@ -166,7 +178,7 @@ fn measure<const N: usize>(
     let first = start.elapsed();
 
     for i in [0, 1] {
-        validate(&mut kernel, inputs, &shards[i], i);
+        validate(&mut kernel, case, inputs, &shards[i], i);
     }
 
     let generation = kernel.upload([&shards[0][0], &shards[0][1]]).unwrap();
@@ -181,7 +193,7 @@ fn measure<const N: usize>(
     }
 
     for i in [1, 0] {
-        validate(&mut kernel, inputs, &shards[i], i);
+        validate(&mut kernel, case, inputs, &shards[i], i);
     }
 
     let start = Instant::now();
@@ -192,7 +204,12 @@ fn measure<const N: usize>(
         println!("peer chunk_elements {}", layout.chunk_elements());
         println!("peer staging_bytes {}", layout.data_bytes() + layout.flag_bytes());
     }
-    println!("peer unroll {}", if tuned() { 2 } else { 1 });
+    let name = match case {
+        Case::Direct => "ryft_peer",
+        Case::Staged => "ryft_staged",
+        Case::Local => "ryft_local",
+    };
+    println!("peer unroll {}", if unroll { 2 } else { 1 });
     println!("peer occupancy {}", options.occupancy().unwrap_or(0));
     println!("peer tma_stores {}", options.tma_stores());
     println!("peer cubin_sha256 {digest:?}");
@@ -200,17 +217,17 @@ fn measure<const N: usize>(
     println!("peer setup_ns {}", setup.as_nanos());
     println!("peer first_call_ns {}", first.as_nanos());
     println!("peer close_ns {}", close.as_nanos());
-    println!("peer {case} {samples:?}");
+    println!("peer {name} {samples:?}");
 }
 
 #[test]
 fn test_peer() {
-    measure_gather(false);
+    measure_gather(Case::Direct);
 }
 
 #[test]
 fn test_staged() {
-    measure_gather(true);
+    measure_gather(Case::Staged);
 }
 
 #[test]
@@ -224,8 +241,8 @@ fn test_local() {
         [0, 1].map(|rank| [left.clone(), right[rank].clone()])
     });
 
-    let start = Instant::now();
-    let define = if tuned() { local_product::definition::<2> } else { local_product::definition::<1> };
-    let definition = define(&full, &matrix).unwrap();
-    measure("ryft_local", &inputs, &shards, definition, start);
+    measure(Case::Local, &inputs, &shards, |unroll| {
+        let define = if unroll { local_product::definition::<2> } else { local_product::definition::<1> };
+        define(&full, &matrix).unwrap()
+    });
 }

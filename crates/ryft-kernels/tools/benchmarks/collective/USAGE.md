@@ -73,10 +73,11 @@ python3 -B "$tools/provider.py" "$out/tuned" --local --tuned > "$out/tuned/summa
 ```
 
 The default schedule uses an unroll factor of one, leaves occupancy unspecified (`0`) and allows TMA stores. The tuned
-schedule requests an unroll factor of two and occupancy of two for all three cuTile cases. It disables TMA stores for
-direct and staged reads and keeps them enabled for the local product. The runner overrides any inherited
-`RYFT_COLLECTIVE_TUNED` value. Offline analysis checks `unroll`, `occupancy` and `tma_stores` in both orders and reports
-them for each case.
+schedule requests two resident blocks per multiprocessor in all three cuTile cases. It groups two iterations with
+`#[unroll(2)]` only for the local product. Both gather kernels keep the original loop and disable TMA stores to
+reserve shared memory for loads. Grouping their products increased compilation time on B200 without improving
+execution. The runner overrides any inherited `RYFT_COLLECTIVE_TUNED` value. Offline analysis checks `unroll`,
+`occupancy` and `tma_stores` in both orders and reports them for each case.
 
 Each cuTile process makes one cold call, validates two generations, warms up six times, measures 36 resident calls and
 repeats validation. Compilation includes the kernel definition. Each variant must produce the same cubin in both orders
@@ -123,10 +124,10 @@ publish one flag. A consumer checks all 32 flags for its 128 rows once. If any f
 immutable peer input without waiting. Timings include the flag reset on every submission. Use fabric counters to measure
 actual traffic, which depends on how many consumers take the fallback.
 
-Use `ryft_local` to measure the matrix computation with the same paired submission and completion costs. Each rank holds
-all 64 MiB of A, 32 MiB of B and 128 MiB of output. The peer binding points to the other rank's existing B shard, but
-the kernel never reads it. This case omits the gather and its output, so its latency alone cannot establish an
-end-to-end improvement for the collective.
+Use `ryft_local` to time the matrix product through the same paired launcher. Each rank holds all 64 MiB of A, 32 MiB
+of B and 128 MiB of output. The peer binding points to the other rank's existing B shard, but the kernel never reads it.
+This case omits the gather, its output, the flag resets and the associated cross-device waits. Compare schedules
+within each case. Subtracting local latency from staged latency cannot isolate communication time.
 
 Compare `overlap` with `serial` to isolate the position of the stream wait. Both read the immutable local shard
 directly, use separate communication and compute streams and write disjoint output tiles. Compare with `whole` to
