@@ -2,12 +2,12 @@
 //!
 //! The cuTile compiler in [`crate::kernels::cutile`] owns compilation, its manifest, and physical argument expansion.
 //! [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the [`VerifiedKernel`]
-//! boundary and delegates custom call construction and payload persistence to [`CudaKernelCustomCallAdapter`]. A
-//! [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the [`Target`] against live
-//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. When embedding an artifact
-//! directly, use [`KernelTarget::admit_execution`] to check those facts before execution. The
-//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider) accepts
-//! ordinary cubins on the same major revision with an equal or newer minor revision.
+//! boundary and delegates custom call construction and payload persistence to [`CudaKernelCustomCallAdapter`].
+//! A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the [`Target`] against live
+//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. When embedding
+//! an artifact directly, use [`KernelTarget::admit_execution`] to check those facts before execution. The
+//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
+//! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
 //! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration and
 //! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source digest.
@@ -25,8 +25,6 @@ use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target, in
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 
-// TODO(eaplatanios): Review this module.
-
 /// Adapts a validated cuTile [`CompiledKernel`] into a [`CustomCallOperation`] via [`CudaKernelCustomCallAdapter`]
 /// targeting [`CUDA_KERNEL_CUSTOM_CALL_TARGET`], which launches through the session's
 /// [`CudaKernelLauncher`](crate::CudaKernelLauncher) when the CUDA kernel runtime of
@@ -38,8 +36,9 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
-            "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
+            "cuTile embedding 1; compiler schema {}; cutile_python_v2; \
              cuda envelope 1 with {}; static i32 shapes and strides",
+            COMPILER_SCHEMA_VERSION,
             CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
         )
         .into_bytes())
@@ -122,6 +121,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayIrOperation, ArrayType, Context, CustomCallInputOutputAlias, DataType, DimensionBounds,
         DimensionFromScalarOperation, DimensionToScalarOperation, DimensionVariable, EffectClass, ReferenceRead,

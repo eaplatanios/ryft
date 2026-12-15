@@ -35,10 +35,10 @@
 //!
 //! # Schedules
 //!
-//! A [`KernelSchedule`] carries optional hints (i.e., pipeline stages, buffering depth, and a scratch budget) that may
+//! A [`KernelSchedule`] can specify pipeline stages, buffering depth, producer warps and a scratch budget. These may
 //! influence performance and resource use but never kernel results. A compiler may ignore a performance hint or reject
 //! an unavailable resource budget. A schedule cannot change execution agent membership, synchronization, atomics, or
-//! numerical precision, which remain semantic operations of the body, and schedules take no part in the semantic key.
+//! numerical precision, which remain semantic operations of the body. Schedules take no part in the semantic key.
 //!
 //! Inspect [`KernelCompiler::report`] before selecting a candidate. For example, a kernel requiring native copy groups
 //! can check `report.require_applied("buffering_depth")?` after requesting a depth. The effective schedule records what
@@ -199,14 +199,17 @@ pub struct KernelSchedule {
     /// Requested number of reusable buffers within a pipeline.
     buffering_depth: Option<NonZeroUsize>,
 
+    /// Whole warps dedicated to issuing copies in a matrix pipeline.
+    producer_warps: Option<NonZeroUsize>,
+
     /// Maximum scratch bytes available to the compiler, with zero explicitly forbidding scratch.
     maximum_scratch_bytes: Option<usize>,
 }
 
 impl KernelSchedule {
-    /// Creates an empty schedule that leaves pipeline stages, buffering depth, and scratch budget to the compiler.
+    /// Creates an empty schedule that leaves all choices to the compiler.
     pub const fn new() -> Self {
-        Self { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: None }
+        Self { pipeline_stages: None, buffering_depth: None, producer_warps: None, maximum_scratch_bytes: None }
     }
 
     /// Requests a non-zero pipeline stage count without changing the semantic definition.
@@ -229,6 +232,18 @@ impl KernelSchedule {
         Self { buffering_depth: None, ..self }
     }
 
+    /// Requests a count of whole warps dedicated to issuing copies while a separate warp issues matrix operations in a
+    /// supported pipeline. The compiler assigns these roles within the existing thread block. To require the requested
+    /// count, call [`KernelCompilerReport::require_applied`] with `"producer_warps"`.
+    pub const fn with_producer_warps(self, warps: NonZeroUsize) -> Self {
+        Self { producer_warps: Some(warps), ..self }
+    }
+
+    /// Returns this schedule without an explicit producer warp count, leaving the choice to the compiler.
+    pub const fn without_producer_warps(self) -> Self {
+        Self { producer_warps: None, ..self }
+    }
+
     /// Limits compiler scratch allocation. A budget of zero is valid and forbids scratch allocation.
     pub const fn with_maximum_scratch_bytes(self, bytes: usize) -> Self {
         Self { maximum_scratch_bytes: Some(bytes), ..self }
@@ -247,6 +262,11 @@ impl KernelSchedule {
     /// Returns the optional buffering depth.
     pub const fn buffering_depth(&self) -> Option<NonZeroUsize> {
         self.buffering_depth
+    }
+
+    /// Returns the requested number of warps dedicated to issuing copies, or [`None`] for the compiler's choice.
+    pub const fn producer_warps(&self) -> Option<NonZeroUsize> {
+        self.producer_warps
     }
 
     /// Returns the optional scratch budget in bytes.
@@ -334,6 +354,11 @@ impl KernelCompilerReport {
                 "buffering_depth",
                 requested.buffering_depth().map(NonZeroUsize::get),
                 effective.buffering_depth().map(NonZeroUsize::get),
+            ),
+            (
+                "producer_warps",
+                requested.producer_warps().map(NonZeroUsize::get),
+                effective.producer_warps().map(NonZeroUsize::get),
             ),
             ("maximum_scratch_bytes", requested.maximum_scratch_bytes(), effective.maximum_scratch_bytes()),
         ] {
@@ -963,6 +988,7 @@ mod tests {
     const SCHEDULE: KernelSchedule = KernelSchedule::new()
         .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
         .with_buffering_depth(NonZeroUsize::new(3).unwrap())
+        .with_producer_warps(NonZeroUsize::MIN)
         .with_maximum_scratch_bytes(0);
 
     /// Failure after the compiler has already admitted a kernel.
@@ -1172,7 +1198,8 @@ mod tests {
     fn test_kernel_schedule_debug_equality_and_hash() {
         assert_eq!(
             format!("{SCHEDULE:?}"),
-            "KernelSchedule { pipeline_stages: Some(2), buffering_depth: Some(3), maximum_scratch_bytes: Some(0) }",
+            "KernelSchedule { pipeline_stages: Some(2), buffering_depth: Some(3), producer_warps: Some(1), \
+             maximum_scratch_bytes: Some(0) }",
         );
         let copied = SCHEDULE;
         assert_eq!(copied, SCHEDULE);
@@ -1185,11 +1212,15 @@ mod tests {
     #[test]
     fn test_kernel_schedule_serialization() {
         let empty = r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null}"#;
-        assert_eq!(serde_json::to_string(&KernelSchedule::new()).unwrap(), empty);
+        let complete = concat!(
+            r#"{"pipeline_stages":null,"buffering_depth":null,"producer_warps":null,"#,
+            r#""maximum_scratch_bytes":null}"#,
+        );
+        assert_eq!(serde_json::to_string(&KernelSchedule::new()).unwrap(), complete);
         assert_eq!(serde_json::from_str::<KernelSchedule>(empty).unwrap(), KernelSchedule::new());
         assert_eq!(serde_json::from_str::<KernelSchedule>("{}").unwrap(), KernelSchedule::new());
 
-        let configured = r#"{"pipeline_stages":2,"buffering_depth":3,"maximum_scratch_bytes":0}"#;
+        let configured = r#"{"pipeline_stages":2,"buffering_depth":3,"producer_warps":1,"maximum_scratch_bytes":0}"#;
         assert_eq!(serde_json::to_string(&SCHEDULE).unwrap(), configured);
         assert_eq!(serde_json::from_str::<KernelSchedule>(configured).unwrap(), SCHEDULE);
     }
@@ -1202,6 +1233,8 @@ mod tests {
         assert_eq!(stages.classify(), Category::Data);
         let depth = serde_json::from_str::<KernelSchedule>(r#"{"buffering_depth":0}"#).unwrap_err();
         assert_eq!(depth.classify(), Category::Data);
+        let warps = serde_json::from_str::<KernelSchedule>(r#"{"producer_warps":0}"#).unwrap_err();
+        assert_eq!(warps.classify(), Category::Data);
         let scratch = serde_json::from_str::<KernelSchedule>(r#"{"maximum_scratch_bytes":-1}"#).unwrap_err();
         assert_eq!(scratch.classify(), Category::Data);
     }
@@ -1236,6 +1269,18 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_schedule_with_producer_warps() {
+        let warps = NonZeroUsize::new(4).unwrap();
+        assert_eq!(SCHEDULE.with_producer_warps(warps), KernelSchedule { producer_warps: Some(warps), ..SCHEDULE });
+    }
+
+    #[test]
+    fn test_kernel_schedule_without_producer_warps() {
+        const CLEARED: KernelSchedule = SCHEDULE.without_producer_warps();
+        assert_eq!(CLEARED, KernelSchedule { producer_warps: None, ..SCHEDULE });
+    }
+
+    #[test]
     fn test_kernel_schedule_with_maximum_scratch_bytes() {
         assert_eq!(
             SCHEDULE.with_maximum_scratch_bytes(64),
@@ -1264,6 +1309,13 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_schedule_producer_warps() {
+        const WARPS: Option<NonZeroUsize> = SCHEDULE.producer_warps();
+        assert_eq!(KernelSchedule::new().producer_warps(), None);
+        assert_eq!(WARPS, Some(NonZeroUsize::MIN));
+    }
+
+    #[test]
     fn test_kernel_schedule_maximum_scratch_bytes() {
         const BUDGET: Option<usize> = SCHEDULE.maximum_scratch_bytes();
         assert_eq!(KernelSchedule::new().maximum_scratch_bytes(), None);
@@ -1281,6 +1333,7 @@ mod tests {
             &BTreeMap::from([
                 ("pipeline_stages".into(), KernelSetting::Applied("2".into())),
                 ("buffering_depth".into(), KernelSetting::Ignored("3".into())),
+                ("producer_warps".into(), KernelSetting::Applied("1".into())),
                 ("maximum_scratch_bytes".into(), KernelSetting::Applied("0".into())),
             ]),
         );
@@ -1300,6 +1353,9 @@ mod tests {
         assert_eq!(KernelCompilerReport::new(effective, effective).tuning_key(vec![1]).unwrap(), key);
         assert_ne!(KernelCompilerReport::new(SCHEDULE, SCHEDULE).tuning_key(vec![1]).unwrap(), key);
         assert_ne!(ignored.tuning_key(vec![2]).unwrap(), key);
+
+        let shared = KernelCompilerReport::new(effective, effective.without_producer_warps());
+        assert_ne!(shared.tuning_key(vec![1]).unwrap(), key);
 
         // Both requests produce the same code and effective schedule. The original scratch budgets still differ.
         let unlimited = effective.without_maximum_scratch_bytes();
@@ -1325,6 +1381,7 @@ mod tests {
             .with_setting("mma", KernelSetting::Rejected { requested: "native".into(), reason: "target".into() })
             .with_setting("warp_count", KernelSetting::Unreported("4".into()));
         assert_eq!(report.require_applied("pipeline_stages"), Ok(()));
+        assert_eq!(report.require_applied("producer_warps"), Ok(()));
         for name in ["buffering_depth", "copy", "mma", "warp_count", "missing"] {
             assert!(matches!(report.require_applied(name),
                 Err(ProgramError::UnsupportedOperation { message }) if message.contains(name)));
@@ -1834,6 +1891,7 @@ mod tests {
         assert_ne!(compiler.configuration_key(&true, &2, &SCHEDULE).unwrap(), key);
         assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_pipeline_stages()).unwrap(), key);
         assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_buffering_depth()).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_producer_warps()).unwrap(), key);
         assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_maximum_scratch_bytes()).unwrap(), key);
         assert!(compiler.events.into_inner().is_empty());
     }
@@ -1856,6 +1914,7 @@ mod tests {
         assert_eq!(report.requested_schedule(), SCHEDULE);
         assert_eq!(report.effective_schedule(), KernelSchedule::new());
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Unreported("2".into()));
+        assert_eq!(report.settings()["producer_warps"], KernelSetting::Unreported("1".into()));
         assert!(report.require_applied("pipeline_stages").is_err());
         assert!(compiler.events.borrow().is_empty());
     }

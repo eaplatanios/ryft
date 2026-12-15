@@ -288,6 +288,7 @@ mod tests {
     use std::{mem, ptr};
 
     use pretty_assertions::assert_eq;
+
     use ryft_pjrt::extensions::ffi::{
         FfiCallFrame, XLA_FFI_Api, XLA_FFI_CallFrame, XLA_FFI_DataType_INVALID, XLA_FFI_DataType_S32,
         XLA_FFI_DataType_TOKEN, XLA_FFI_Error, XLA_FFI_Stream_Get_Args,
@@ -296,9 +297,10 @@ mod tests {
 
     use crate::CudaScalarValue;
     use crate::launches::tests::{test_device_pointer, test_stream};
+    use crate::xla::tests::scalar_buffer;
+
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use crate::xla::tests::cuda_client;
-    use crate::xla::tests::scalar_buffer;
 
     use super::*;
 

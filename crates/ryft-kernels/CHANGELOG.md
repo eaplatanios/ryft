@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tilings.
 - Added `KernelPending::await_with_polling` and `KernelPipeline::complete_with_polling` for callers that can spend
   CPU time to reduce wakeup latency. An `Execution` can now be used directly as a pending kernel request.
+- Added `KernelSchedule::with_producer_warps` to request dedicated copy warps in a matrix pipeline. Call
+  `report.require_applied("producer_warps")` to require the requested count.
 
 ### Changed
 

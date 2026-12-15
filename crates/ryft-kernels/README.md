@@ -660,12 +660,16 @@ If the stage count is mandatory, call `report.require_applied("pipeline_stages")
 This check rejects both schedules for the addition. Call `KernelCompiler::admit` separately to check target support
 and resource limits before reusing a compiled artifact.
 
-Pipeline stages and buffering depth both take a `NonZeroUsize`. On Mosaic GPU, `with_buffering_depth` limits the number
-of outstanding `cp.async` groups per thread to a value from 1 to 8. The default is one. This limit has no effect on
-kernels without those copies, including kernels that use only the Tensor Memory Accelerator for transfers.
-[Triton][triton] rejects the buffering hint and accepts 1 through 8 pipeline stages, defaulting to two. [cuTile][cutile]
-ignores both hints and rejects explicit scratch budgets, including zero. A different configuration key alone does not
-establish that execution will be faster.
+Pipeline stages, buffering depth and producer warp count each take a `NonZeroUsize`. On Mosaic GPU,
+`with_buffering_depth` limits the number of outstanding `cp.async` groups per thread to a value from 1 to 8.
+The default is one. This limit has no effect on kernels without those copies, including kernels that use only
+the Tensor Memory Accelerator for transfers. In a supported matrix pipeline, `with_producer_warps` requests
+whole warps dedicated to issuing copies while a separate warp issues matrix operations. Omitting the hint
+leaves the choice to the compiler.
+
+[Triton][triton] ignores the producer warp count, rejects the buffering hint and accepts 1 through 8 pipeline
+stages, defaulting to two. [cuTile][cutile] ignores all three hints and rejects explicit scratch budgets, including
+zero. A different configuration key alone does not establish that execution will be faster.
 
 ### From Rust to a Running Kernel
 

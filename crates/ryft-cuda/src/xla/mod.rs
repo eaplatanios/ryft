@@ -10,8 +10,8 @@
 //! Calls with the [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require the CUDA kernel runtime, which loads the system
 //! CUDA driver, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
 //! stream. The handler validates and caches each call site's artifact at instantiation when the PJRT plugin supports
-//! staged GPU custom calls, falling back to stateless per-invocation verification otherwise. To enable the runtime, add
-//! [`runtime_provider`] or [`runtime_provider_with_cache_limits`] to the session's runtime extensions.
+//! staged GPU custom calls, falling back to stateless per-invocation verification otherwise. To enable the runtime,
+//! add [`runtime_provider`] or [`runtime_provider_with_cache_limits`] to the session's runtime extensions.
 //!
 //! ```no_run
 //! # use ryft_pjrt::Client;
@@ -33,6 +33,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::{mem, ptr};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use ryft_core::{
     CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory,
     Operation, Permutation, Typed,
@@ -50,8 +53,6 @@ use ryft_xla::{
     RuntimeError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, custom_call_layout,
     encode_bounded_metadata,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::artifacts::CudaInputSnapshots;
 use crate::{
@@ -59,15 +60,15 @@ use crate::{
     CudaKernelLaunchDimensions, CudaKernelLauncher, CudaKernelParameterBinding, Error,
 };
 
-#[cfg(feature = "cutile")]
-pub mod cutile;
 pub mod pjrt;
 
 #[cfg(feature = "cutile")]
-pub use cutile::CuTileCustomCallAdapter;
+pub mod cutile;
+
 pub use pjrt::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
 
-// TODO(eaplatanios): Review this module.
+#[cfg(feature = "cutile")]
+pub use cutile::CuTileCustomCallAdapter;
 
 /// Custom call target for the built-in CUDA artifact handler.
 pub const CUDA_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.cuda";
@@ -1341,16 +1342,17 @@ unsafe extern "C" fn cuda_kernel_handler<const STAGED: bool>(frame: *mut XLA_FFI
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::{OnceLock, Weak};
+
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use std::convert::Infallible;
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use std::env;
-    use std::sync::{OnceLock, Weak};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_core::{Add, CompilationCacheDomain, CompilationTracer, OneLike, ProjectedValue};
+    use serde_json::Value as JsonValue;
+
     use ryft_core::{
         Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, Context, CustomCall,
         CustomCallBatching, Device, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, EffectClasses,
@@ -1361,37 +1363,40 @@ mod tests {
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
         KernelParameterAccess, MappingExpression, ParameterWindow,
     };
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_kernels::{
-        KernelCallContext, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule,
-    };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_Api, XLA_FFI_ArgType_BUFFER, XLA_FFI_AttrType_STRING, XLA_FFI_Buffer, XLA_FFI_ByteSpan,
         XLA_FFI_DataType, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_Error_Code_INTERNAL,
         XLA_FFI_Error_Destroy_Args, XLA_FFI_Error_GetDetails_Args, XLA_FFI_RetType_BUFFER, XLA_FFI_State_Get_Args,
         XLA_FFI_State_Set_Args,
     };
-    #[cfg(feature = "cuda-12")]
-    use ryft_pjrt::load_cuda_12_plugin;
-    #[cfg(feature = "cuda-13")]
-    use ryft_pjrt::load_cuda_13_plugin;
     use ryft_pjrt::{ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput};
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, VERSION as PJRT_VERSION, Value as PjrtValue};
     use ryft_xla::{
         Array, CompilationOptions, Constant, FromPjrt, KernelCustomCall, LoweringOptions, Operation as XlaOperation,
         Platform, ProgramLoweringExtension, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeExtensions, Session, Type, Value,
     };
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget};
-    use serde_json::Value as JsonValue;
 
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use crate::CudaComputeCapability;
+    use ryft_core::{Add, CompilationCacheDomain, CompilationTracer, OneLike, ProjectedValue};
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_kernels::{
+        KernelCallContext, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule,
+    };
+    #[cfg(feature = "cuda-12")]
+    use ryft_pjrt::load_cuda_12_plugin;
+    #[cfg(feature = "cuda-13")]
+    use ryft_pjrt::load_cuda_13_plugin;
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, VERSION as PJRT_VERSION, Value as PjrtValue};
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_xla::{KernelCompilerBinding, KernelExecutionFacts, KernelTarget};
+
     use crate::launchers::tests::test_launcher_for_version;
     use crate::launches::tests::test_device_pointer;
     use crate::tests::{test_artifact, test_fatbin};
     use crate::{CudaKernelParameterType, CudaScalarType, CudaScalarValue, CudaVersion};
+
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use crate::CudaComputeCapability;
 
     use super::*;
 
