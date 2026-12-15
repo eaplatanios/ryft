@@ -57,14 +57,14 @@ the function called in `main`, so you pass only `samples` and get the completed 
 
 ### Compiling the Same Kernel
 
-The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU, add
-`ryft-mosaic` to your dependencies and insert the following code just before `Ok(())` in `main`. This step uses the
-[native MLIR libraries][xla-sys-example] and works on a host without a GPU.
+The call to `square_samples(&samples)` runs the reference interpreter. To compile the same kernel with Mosaic GPU,
+enable the `mosaic` feature of `ryft` and insert the following code just before `Ok(())` in `main`. This feature
+enables XLA and includes the [native MLIR libraries][xla-sys-example]. Compilation works on a host without a GPU.
 
 ```rust
 use ryft::Typed;
 use ryft::kernels::KernelSchedule;
-use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
+use ryft::mosaic::kernels::gpu::{Compiler, Options, Target};
 
 let definition = square_samples::definition(&samples.r#type())?;
 let verified = definition.verify()?;
@@ -87,14 +87,14 @@ Change the module in the last `use` statement and the values of `compiler` and `
 
 | Replace                                   | cuTile                        | Triton                                 |
 |-------------------------------------------|-------------------------------|----------------------------------------|
-| Import of `Compiler`, `Options`, `Target` | `ryft::cuda::kernels::cutile` | `ryft_triton::kernels`                 |
+| Import of `Compiler`, `Options`, `Target` | `ryft::cuda::kernels::cutile` | `ryft::triton::kernels`                |
 | `compiler`                                | `Compiler::from_env()`        | `Compiler::new()`                      |
 | `target`                                  | `Target::new(12, 1)?`         | `Target::Cuda { major: 12, minor: 1 }` |
 
 - **cuTile** requires the `cutile` feature of `ryft`. Set `RYFT_CUTILE_TILEIRAS` to the path of `tileiras` in a
   CUDA 13.3 or newer installation with `ptxas` and `libnvvm`.
-- **Triton** requires `ryft-triton` and a native archive with the CUDA compiler. On Linux, enable `cuda-13` on `ryft`
-  to select one for this target.
+- **Triton** requires the `triton` feature of `ryft` and a native archive with the CUDA compiler. On Linux, enable
+  `cuda-13` on `ryft` to select one for this target.
 
 Both compilers return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
 `assert_eq!(compiled.parameter_types().len(), 2);` to check that the kernel takes one input and one output buffer.
@@ -185,8 +185,8 @@ outputs, use `KernelNumerics::Custom` to identify a versioned application policy
 own validator before publication. The built-in comparison and XLA tuner reject custom policies.
 
 When comparing matrix products, match the precision of the operands as well as the accumulator. For example,
-`left.dot::<f32>(right)` chooses an F32 accumulator. A GPU can still round F32 inputs before multiplication.
-For a backend that supports full F32 products, import `ryft::DotInputPrecision` and write
+`left.dot::<f32>(right)` chooses an `F32` accumulator. A GPU can still round `F32` inputs before multiplication.
+For a backend that supports full `F32` products, import `ryft::DotInputPrecision` and write
 `left.dot(right, precision = DotInputPrecision::Highest)` inside `#[kernel]`. Compile the ordinary XLA reference
 with `options.with_default_f32_dot_precision(DotInputPrecision::Highest)`. This setting leaves separately compiled
 kernels and explicit dot algorithms alone. Reduction order can still differ. Check the outputs and change the
@@ -569,22 +569,20 @@ Specialize the grid and any prefetched scalars before verification. Array shapes
 
 A tile width changes how many programs run and which elements they own. A [`KernelSchedule`][compiler] gives the
 compiler hints about how to execute those programs. Here `schedule` is a helper you write to reuse the same hints
-across tile widths. This example compiles one vector addition twice with [Mosaic GPU][mosaic]. It needs `ryft-mosaic`
-and the native MLIR libraries described [above](#compiling-the-same-kernel).
+across tile widths. This example compiles one vector addition twice with [Mosaic GPU][mosaic]. It uses the `mosaic`
+feature of `ryft` and the native MLIR libraries described [above](#compiling-the-same-kernel).
 
 ```rust
 use std::num::NonZeroUsize;
 
 use ryft::kernels::{KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
+use ryft::mosaic::kernels::gpu::{Compiler, Options, Target};
 use ryft::{ArrayType, DataType, kernel};
-use ryft_mosaic::kernels::gpu::{Compiler, Options, Target};
 
 #[kernel(requires = left.shape()[0] == right.shape()[0])]
 fn tiled_add<const WIDTH: usize>(
-    #[input(data_type = F32, rank = 1)]
-    left: &Array,
-    #[input(data_type = F32, rank = 1)]
-    right: &Array,
+    #[input(data_type = F32, rank = 1)] left: &Array,
+    #[input(data_type = F32, rank = 1)] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0]], tile = [WIDTH], boundary = masked)]
     output: &mut Array,
 ) {
@@ -812,13 +810,13 @@ A copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
-order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type, and
-each reference must still identify the same allocation.
+order. Return a scalar `Boolean` from the predicate and the next state from the body. Each state slot keeps its type,
+and each reference must still identify the same allocation.
 
 ### Accumulating Matrix Products
 
 Start with a range loop when both inputs have a leading tile axis. For example, given `BF16` inputs with shapes
-`[tiles, 8, 16]` and `[tiles, 16, 16]`, each step contributes an F32 matrix to the result:
+`[tiles, 8, 16]` and `[tiles, 16, 16]`, each step contributes an `F32` matrix to the result:
 
 ```rust,ignore
 let mut total = zeros::<f32>([8, 16]);
@@ -849,10 +847,8 @@ use ryft::{Array, ProgramError, kernel};
 
 #[kernel]
 fn column_sums(
-    #[input(data_type = F32, rank = 2)]
-    matrix: &Array,
-    #[output(data_type = F32, shape = [matrix.shape()[1]])]
-    output: &mut Array,
+    #[input(data_type = F32, rank = 2)] matrix: &Array,
+    #[output(data_type = F32, shape = [matrix.shape()[1]])] output: &mut Array,
 ) {
     let mut sums = zeros::<f32>([matrix.shape()[1]]);
 
@@ -941,7 +937,7 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
   and cannot establish full initialization of a write-only output. Negative dynamic indices count once from the end of
   the view, then the index is clamped to the view's bounds. Tile coordinates must be non-negative.
 - To call an operation defined by a compiler, select its operation family with `#[kernel(extension = E)]`. Replace `E`
-  with a type that implements `KernelExtension`, such as `ryft_mosaic::kernels::gpu::GpuOperation`. If you name your
+  with a type that implements `KernelExtension`, such as `ryft::mosaic::kernels::gpu::GpuOperation`. If you name your
   kernel `matmul`, the macro generates only `matmul::definition`. Verify the resulting `KernelDefinition<E>` and compile
   it with a compatible compiler. For XLA, use `context.call_kernel` with
   [`KernelCompilerBinding::new_with_extensions`][xla-staging]. The [Mosaic GPU helpers][mosaic-helpers] `nvfp4_matmul`

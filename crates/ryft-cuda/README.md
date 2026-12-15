@@ -191,7 +191,8 @@ artifacts and launcher without depending on XLA, PJRT, or MLIR.
 Run `cargo add ryft --features cutile` to compile new kernels and restore existing ones. This feature also enables
 `cuda` and `xla`, including `ryft::cuda::xla::CuTileCustomCallAdapter` for embedding cuTile artifacts in XLA programs.
 Building the crate, validating manifests, and loading or launching precompiled kernels require no toolkit. To compile a
-new cubin, use a Unix host with a [compatible assembler installation](#installation-and-identity).
+new cubin, use a [compatible assembler installation](#installation-and-identity) on Linux or 64-bit Windows. For
+standalone compilation without XLA, use `cargo add ryft-cuda --features cutile` and import `ryft_cuda::kernels::cutile`.
 
 For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.
@@ -249,10 +250,16 @@ in each case. Both implementations passed the same device checks for all four re
 
 ### Installation and Identity
 
-Select a `tileiras` executable of CUDA 13.3 or newer through `Compiler::new` or discover it from the environment via
-`Compiler::from_env`, where the installation holds `ptxas` 13.3+ beside it and `libnvvm` in its `lib` or `nvvm/lib64`
-directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras`, `nvidia-cuda-nvcc`, and `nvidia-nvvm` wheels
-installed into one environment, or a CUDA 13.3+ toolkit). `tileiras` finds both companions from its own location.
+Install the CUDA toolkit 13.3 or newer, or install the matching `nvidia-cuda-tileiras`, `nvidia-cuda-nvcc` and
+`nvidia-nvvm` wheels in one Python environment. The assembler looks for `ptxas` beside it and NVVM in the same
+installation. On Windows, the toolkit provides `bin\tileiras.exe`, `bin\ptxas.exe` and `nvvm\bin\x64\nvvm64_40_0.dll`.
+The wheels place the DLL in `nvidia\cu13\bin\x86_64`. On Linux the library is in `nvvm/lib64` or `lib`.
+
+Pass the assembler path to `Compiler::new` or use `Compiler::from_env`. The latter honors `RYFT_CUTILE_TILEIRAS` and
+then `CUTILE_TILEIRAS_PATH` even if the file is missing. Otherwise, it searches active Python and Conda environments,
+then `CUDA_TOOLKIT_PATH`, `CUDA_HOME` and `CUDA_PATH` (set by the Windows installer), then the default toolkit directory
+and finally `PATH`.
+
 Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
 the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
 relocatable configuration key includes the schema, the lowering digest, the SHA-256 digests of the installed `tileiras`,
@@ -340,12 +347,11 @@ Ryft's cuTile compiler. Its integrity checks require a trusted producer for nati
 
 ### Compiler Process
 
-Compilation runs `tileiras` in a fresh temporary directory and Unix process group. Cancellation, timeout or excess
-diagnostic output triggers termination of the compiler group. Deadlines include installation probes and output
-validation in the total budget. Blocking system calls, lowering and cleanup can delay error reporting. Partial stdout
-and stderr remain in tool errors. A failed invocation publishes no artifact.
-
-Manifest validation is portable. The compiler process implementation requires Unix.
+Ryft runs `tileiras` in a fresh temporary directory inside a Unix process group or a Windows Job Object. Cancellation,
+timeout or excess diagnostic output terminates the compiler and its descendants. Ryft also stops any descendants left
+after the compiler exits. The total deadline includes installation probes and output validation. Blocking system calls,
+lowering and cleanup can delay error reporting. Tool errors retain partial stdout and stderr. A failed invocation
+publishes no artifact. Manifest validation is portable.
 
 ### Portable Subset
 
@@ -368,23 +374,24 @@ one row. The kernel still takes full arrays. An explicit grid gives the caller c
 
 | Area       | Operations and limits                                                                                   |
 |------------|---------------------------------------------------------------------------------------------------------|
-| Values     | Boolean, I8/U8, I16/U16, I32/U32, I64/U64, F8E4M3FN/F8E5M2 on `sm_90`+, F16/BF16, F32/F64.              |
+| Values     | `Boolean`, `I8`/`U8`, `I16`/`U16`, `I32`/`U32`, `I64`/`U64`.                                            |
+| Floats     | `F8E4M3FN`/`F8E5M2` on `sm_90`+, `F16`/`BF16`, `F32`/`F64`.                                             |
 | Arithmetic | Add, subtract, saturating subtract, multiply, total integer/float divide/remainder, negate, abs, sign.  |
 | Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
 | Logic      | Bitwise/logical not, and, or, xor, min/max, comparisons, and select.                                    |
 | Shape      | Power-of-two and unit axis reshape, ordered/permuted broadcast, transpose, numeric/saturating casts.    |
-| Reduction  | Sum, product, minimum, maximum, any, all, F32 `argmax` with I32 indices and inclusive cumulative scans. |
-| Dot        | 1D/2D/3D batched and transposed contractions with default F32 and FP8/F16/BF16/TF32/F64 algorithms.     |
+| Reduction  | Sum, product, minimum, maximum, any, all, `F32` `argmax` with `I32` indices and inclusive scans.        |
+| Dot        | Batched and transposed 1D/2D/3D dots with default `F32` and `FP8`/`F16`/`BF16`/`TF32`/`F64` algorithms. |
 | References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
 | Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
 
-`argmax` supports any non-empty axis whose indices fit in I32. It returns the index of the first NaN when one is
+`argmax` supports any non-empty axis whose indices fit in `I32`. It returns the index of the first NaN when one is
 present, otherwise the lowest index of a maximum. Positive and negative zero tie and padding never participates.
 Inclusive scans work in both directions. Floating-point sum scans use negative zero as the identity so a leading
 negative zero keeps its sign, including at the end of a reverse scan. Floating-point minimum and maximum scans and
 reductions over one or more axes propagate NaNs and return a canonical quiet NaN. An empty list of reduction axes
-preserves the input unchanged. The [paged attention example][decoder] uses BF16 operands and requests F32 accumulation
-explicitly for both matrix products.
+preserves the input unchanged. The [paged attention example][decoder] uses `BF16` operands and requests `F32`
+accumulation explicitly for both matrix products.
 
 Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice. A
 negative index adds the axis extent once, then the index is clamped to the view's bounds. For example, choosing row `-1`
@@ -410,10 +417,11 @@ Hardware `f32` global atomic additions follow NVIDIA GPU memory controller seman
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.
 
 On December 13, 2026, the DGX Spark (`sm_121`) ran the experimental cuTile suite with `tileiras` 13.3.36 and the CUDA 13
-PJRT plugin. Device readback matched the host oracles, including the FP8 overflow conversions, special values of `Pow`,
-`Logistic`, I32 to Boolean conversion and atomic F32 parallel sum. The three F32 dot probes retained the FP32 product at
-every position. The suite also covered partial tiles, read-write aliases, repeated inputs, a local manual shard map and
-execution after reloading a serialized program. Other admitted targets still need device qualification.
+PJRT plugin. Device readback matched the host oracles, including the `FP8` overflow conversions, special values of
+`Pow`, `Logistic`, `I32` to `Boolean` conversion and atomic `F32` parallel sum. The three `F32` dot probes retained the
+`FP32` product at every position. The suite also covered partial tiles, read-write aliases, repeated inputs, a local
+manual shard map and execution after reloading a serialized program. Other admitted targets still need device
+qualification.
 
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
@@ -430,6 +438,13 @@ cargo test -p ryft-cuda --features cutile,xla --lib xla::
 cargo test -p ryft-cuda --features cutile,xla --doc
 cargo clippy -p ryft-cuda --all-targets --features cutile,xla --no-deps -- -D warnings
 cargo +nightly fmt -p ryft-cuda --check
+```
+
+To test discovery, assembly and manifest restoration with an installed toolkit on Linux or Windows, run this test.
+It targets `sm_121` and requires no GPU.
+
+```sh
+cargo test -p ryft-cuda --features cutile --lib test_compiler_compile_installed_toolchain -- --ignored
 ```
 
 On Linux, the ordinary unit suite also exercises real CUDA execution when a CUDA 12.0 or newer driver and an Ampere or

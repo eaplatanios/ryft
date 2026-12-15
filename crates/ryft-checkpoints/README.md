@@ -42,21 +42,25 @@ in other storage. These features change what it includes:
 
 The following imports the arrays of a Hugging Face safetensors checkpoint, keeps the latest two step checkpoints of
 a training run that starts from them, and loads the latest one back. It works with the `model.safetensors` file of
-any model on the Hugging Face Hub, and it is the body of the [`hugging_face`][hugging-face] example:
+any model on the Hugging Face Hub. From a Ryft checkout, these commands download the GPT-2 weights and run the
+[`hugging_face`][hugging-face] example.
 
 ```sh
 hf download openai-community/gpt2 model.safetensors --local-dir gpt2
 cargo run --release -p ryft-checkpoints --example hugging_face -- gpt2/model.safetensors runs/gpt2
 ```
 
+In your own project, add `ryft-checkpoints` with its default `safetensors` feature and `ryft` with
+`default-features = false`. The example uses host arrays and needs no XLA runtime.
+
 ```rust
 use std::collections::BTreeMap;
 
+use ryft::{Array, ArrayType};
 use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
 use ryft_checkpoints::{
     ArraySpecification, Checkpoint, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
-use ryft_core::{Array, ArrayType};
 
 let (model_path, run_directory) = ("gpt2/model.safetensors", "runs/gpt2");
 

@@ -37,9 +37,9 @@ contract. TheRock 10.2 uses HIP 7.17 and the native compiler's embedded ROCm dev
 `53996464fa8d94b182ac4aaa7dc3a109ab524f45`; see `ryft-rocm` for its
 exact ABI contract. A full native build with CUDA configuration disabled has not been qualified.
 
-The portable subset uses static, unsharded, dense row-major F16, BF16, F32, I32 and U32 device parameters. Each logical
-parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit one
-through 64 physical parameters. Intermediate values can also use I64 and Boolean elements. The compiler supports
+The portable subset uses static, unsharded, dense row-major `F16`, `BF16`, `F32`, `I32` and `U32` device parameters.
+Each logical parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit
+one through 64 physical parameters. Intermediate values can also use `I64` and `Boolean` elements. The compiler supports
 static parallel and sequential grid axes, conditions and bounded loops, including [runtime predicates][loop].
 
 ### Array Operations
@@ -48,17 +48,17 @@ The compiler supports arithmetic, comparisons, selection, broadcasting, transpos
 A reshape can also insert or remove singleton axes when other axes need padding. Admission checks each
 operation's element types and precision before generating code.
 
-- F32 operations include division, exponential, reciprocal square root and maximum. The exponential uses default
-  F32 accuracy. A sum can explicitly widen F32 tiles to F64 and narrow the result back to F32. Reductions mask
+- `F32` operations include division, exponential, reciprocal square root and maximum. The exponential uses default
+  `F32` accuracy. A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask
   physical padding before combining values, even when an exponential has turned padded zeros into ones.
-- `argmax` on a non-empty F32 axis returns the first NaN's I32 index if there is a NaN. Otherwise it returns the
+- `argmax` on a non-empty `F32` axis returns the first NaN's `I32` index if there is a NaN. Otherwise it returns the
   lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
-- F16 tiles support masked loads and stores, comparisons, conversions to and from F32, sums and maxima. Reductions
-  widen to F32 and narrow once after reducing all requested axes. To keep an F32 sum, cast the tile to F32 first.
-- Rank-2 matrix products with matching F16, BF16 or F32 operands accumulate in F32. F32 products use IEEE precision.
-  For F16 and BF16 the physical inner dimension and output width must each be at least 16. The [paged decoder][decoder]
-  multiplies four query rows at a time. The compiler repeats those rows to make a 16-row tile, computes the product
-  and selects the four result rows. The extra rows introduce no additional terms in those sums.
+- `F16` tiles support masked loads and stores, comparisons, conversions to and from `F32`, sums and maxima. Reductions
+  widen to `F32` and narrow once after reducing all requested axes. To keep an `F32` sum, cast the tile to `F32` first.
+- Rank-2 matrix products with matching `F16`, `BF16` or `F32` operands accumulate in `F32`. `F32` products use IEEE
+  precision. For `F16` and `BF16` the physical inner dimension and output width must each be at least 16. The [paged
+  decoder][decoder] multiplies four query rows at a time. The compiler repeats those rows to make a 16-row tile,
+  computes the product and selects the four result rows. The extra rows introduce no additional terms in those sums.
 
 ### Windows and Copies
 
@@ -67,13 +67,13 @@ sequential step. Triton uses the shared mixed-radix tiling proof to check that e
 distinct window. Masked windows allow a partial last block and idle workers in the last step.
 
 Masked loads and stores intersect the explicit mask with the valid part of the window. A dynamic reference index
-of type I32, I64 or U32 selects a position relative to the current view. A negative index adds the axis extent
+of type `I32`, `I64` or `U32` selects a position relative to the current view. A negative index adds the axis extent
 once before clamping. Tile coordinates are checked separately. An `inout` row of six elements can receive two
 tile stores of width four. The second store writes only its first two lanes. Repeated direct stores require a
 fully parallel grid and provably disjoint intervals along a common axis of the same view. They must use identical
 dynamic bindings and be the only accesses to that mutable parameter.
 
-Private, unaliased dense F32 scratch windows can live in local values. Every access must use the whole window in
+Private, unaliased dense `F32` scratch windows can live in local values. Every access must use the whole window in
 the entry region. A copy from an in-bounds, read-only parameter captures its source at issue and makes the value
 available at its matching wait. A static index selecting the only element of a mapped batch axis preserves the
 source window's offsets and strides. Hardware overlap is not guaranteed. The maximum alignment is 16 bytes. The
@@ -93,10 +93,11 @@ admission; selecting Triton does not add a new transform policy or silently sele
 
 ## Native compiler and selection
 
-On Linux, combine this crate with the `cuda-12`, `cuda-13`, or `rocm-10` feature of `ryft-xla-sys` (e.g., through
-`ryft-xla`) to select the matching precompiled `ryft-xla-sys` archive. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply
-another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for
-selection and platform support. CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support.
+Enable the `triton` feature of `ryft` to use the compiler and its XLA integration. On Linux, also enable `cuda-12`,
+`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive. For the CUDA target below, run
+`cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply another compatible build.
+See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support. CPU-only archives report
+compilation unavailable. GPU archives retain CPU PJRT support.
 `Compiler::new()` requires no executable path and does not initialize a GPU runtime.
 
 Compilation borrows the typed MLIR module under its context's exclusive guard and lowers a native clone, preserving
@@ -108,8 +109,8 @@ compilation. [Compiler diagnostics][diagnostics] can identify the instruction an
 Native failures retain bounded diagnostics.
 
 ```rust,ignore
-use ryft_kernels::KernelSchedule;
-use ryft_triton::kernels::{Compiler, Options, Target};
+use ryft::kernels::KernelSchedule;
+use ryft::triton::kernels::{Compiler, Options, Target};
 
 let compiler = Compiler::new();
 let target = Target::Cuda { major: 12, minor: 1 };
@@ -119,13 +120,13 @@ let verified = definition.verify()?;
 let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 
-For XLA, enable this crate's `xla` feature and pass these choices with `ryft_triton::xla::TritonCustomCallAdapter` to
-`KernelCompilerBinding::new`, then select the binding through `CompilationOptions::with_kernel_compiler_binding`. CUDA artifacts execute
-through the CUDA kernel runtime of `ryft-cuda` and ROCm artifacts through the ROCm kernel runtime of `ryft-rocm`.
-Sessions install neither, so add `ryft_cuda::xla::runtime_provider()` or `ryft_rocm::xla::runtime_provider()` to the
-session's `RuntimeExtensions`. Creating the provider is unsafe. Its installer vouches for each submitted kernel and its
-buffer ABI, including restored executables, and coordinates graph capture across shared contexts until teardown.
-`ryft_kernels` has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
+For XLA, pass these choices with `ryft::triton::xla::TritonCustomCallAdapter` to `KernelCompilerBinding::new`, then
+select the binding through `CompilationOptions::with_kernel_compiler_binding`. To execute the artifact, also enable
+the `cuda` or `rocm` feature of `ryft` and add the corresponding provider to the session's `RuntimeExtensions` with
+`unsafe { ryft::cuda::xla::runtime_provider() }` or `unsafe { ryft::rocm::xla::runtime_provider() }`. The installer
+vouches for each submitted kernel and its buffer ABI, including restored executables, and coordinates graph capture
+across shared contexts until teardown. `ryft::kernels` has no Triton or AMD operation family, and the macro-authored
+portable definition is unchanged.
 
 ## Persistence and deployment
 
@@ -145,8 +146,8 @@ Concrete artifacts validate entry symbols, exact pointer arguments, target forma
 construction. XLA includes its runtime and device facts and the custom call adapter's ABI in compatibility checks for
 compiler bindings and AOT bundles.
 
-Import `ryft_kernels::KernelCompilerConfiguration` and save the bytes returned by
-`compiler.configuration_key(&target, &options, &schedule)?` alongside the serialized `ryft_xla::CompiledKernel`.
+Import `ryft::kernels::KernelCompilerConfiguration` and save the bytes returned by
+`compiler.configuration_key(&target, &options, &schedule)?` alongside the serialized `ryft::xla::CompiledKernel`.
 At deployment, `Compiler::from_configuration` validates those recorded bytes without querying the linked compiler.
 Use the restored compiler to reconstruct the same target, options, and schedule binding for `Session::load_kernel`.
 The restored compiler cannot compile new kernels. The deployment still requires the matching PJRT plugin and CUDA
@@ -165,8 +166,8 @@ RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
   --features triton,cuda-13 kernels::triton:: -- --nocapture --test-threads=1
 ```
 
-The CUDA test exercises a masked F16 matrix product and padded reductions. The [ROCm XLA adapter][rocm-adapter]
-currently accepts F32 buffers, so the AMD test runs a masked F32 vector addition. Both tests reject a bundle
+The CUDA test exercises a masked `F16` matrix product and padded reductions. The [ROCm XLA adapter][rocm-adapter]
+currently accepts `F32` buffers, so the AMD test runs a masked `F32` vector addition. Both tests reject a bundle
 binding for another architecture and compare the reloaded executable's output byte for byte. Run each command on
 its matching GPU.
 

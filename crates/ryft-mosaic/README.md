@@ -12,7 +12,7 @@
 
 ---
 
-Experimental Mosaic GPU compilation of portable `ryft_kernels` definitions. The compiler owns typed GPU target
+Experimental Mosaic GPU compilation of portable `ryft::kernels` definitions. The compiler owns typed GPU target
 contracts, lowering, compiler payloads and communication simulation. It emits binary Mosaic source for the existing
 native runtime; it does not own an executable cache, CUDA launcher or PJRT client. TPU support is not enabled.
 
@@ -22,15 +22,15 @@ Ordinary dot and sum use scalar accumulation loops. If a dot feeds only the next
 the same shape, each lane can add its result directly without storing the intermediate matrix in shared memory.
 The contraction starts from zero and the addition follows it, preserving the rounding of each step.
 
-For a dynamically indexed BF16 matrix in global memory, a lane can issue its loads together before writing
+For a dynamically indexed `BF16` matrix in global memory, a lane can issue its loads together before writing
 any results to shared memory. This applies when each lane reads the same number of elements, from two through
 eight. Other shapes keep the strided loop.
 
-Inputs require specialized shapes and dense row-major storage. The numerical subset supports Boolean, I32, U32,
-I64, U64, F32 and F64 values, with operation-specific admission. Arithmetic operand element types must agree.
-F16 and BF16 storage supports bit-preserving array operations and numeric conversions. The [paged attention
-kernel][decoder] uses BF16 matrix products with explicit F32 accumulation. The scalar lowering widens each input
-before multiplication. It handles four rows directly. F32 `argmax` returns an I32 index. It selects the first NaN
+Inputs require specialized shapes and dense row-major storage. The numerical subset supports `Boolean`, `I32`, `U32`,
+`I64`, `U64`, `F32` and `F64` values, with operation-specific admission. Arithmetic operand element types must agree.
+`F16` and `BF16` storage supports bit-preserving array operations and numeric conversions. The [paged attention
+kernel][decoder] uses `BF16` matrix products with explicit `F32` accumulation. The scalar lowering widens each input
+before multiplication. It handles four rows directly. `F32` `argmax` returns an `I32` index. It selects the first NaN
 when present and otherwise selects the first maximum, treating positive and negative zero as equal.
 
 Masked loads branch before touching memory. Stores publish only valid lanes. Negative dynamic indices count once
@@ -39,7 +39,7 @@ cache updates exactly that row. Admission checks the representable range of tile
 accesses to fit their views.
 
 Bounded loops honor their iteration limit and update their carried arrays simultaneously. When
-`VerifiedKernel::counted_loop` proves a unit-step range, the compiler emits `scf.for` and keeps the I64 index and
+`VerifiedKernel::counted_loop` proves a unit-step range, the compiler emits `scf.for` and keeps the `I64` index and
 uniform index arithmetic in registers. Other loops retain their predicate and bound checks in `scf.while`.
 
 An elementwise sum can update a counted loop's accumulator in place when the old value feeds only that sum and
@@ -53,8 +53,8 @@ and result tokens without interpreting them as arrays. Dimension arithmetic requ
 rejected before native construction.
 
 Asynchronous copies move complete static selections of read-only global windows into private shared scratch.
-For example, two programs can each select a different F32 row of an array of shape `[2, 67]`. The compiler accepts
-matching 4- or 8-byte elements and packs adjacent F16 or BF16 pairs into 4-byte transfers. Each pair must start
+For example, two programs can each select a different `F32` row of an array of shape `[2, 67]`. The compiler accepts
+matching 4- or 8-byte elements and packs adjacent `F16` or `BF16` pairs into 4-byte transfers. Each pair must start
 on a 4-byte boundary in every program. A single row of odd length ends with one scalar transfer.
 For multiple odd-length rows, pad the physical rows to an even width and mask or zero their padding explicitly.
 For a partially masked window, copy the in-bounds prefix and read the remaining elements with a padded load.
@@ -73,8 +73,8 @@ and reference lifetimes. The compiler simulates the emitted transfers, waits, sc
 TMA, warpgroup and cluster communication have separate type, geometry, architecture and lifetime requirements
 documented in the [GPU module][gpu].
 
-For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an F32 scalar to an
-in-bounds, naturally aligned global F32 scalar declared as `inout`. The accumulator must have exclusively atomic
+For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an `F32` scalar to an
+in-bounds, naturally aligned global `F32` scalar declared as `inout`. The accumulator must have exclusively atomic
 accesses. One thread per logical program issues each addition, even in a two-block cluster. Addition order across
 programs can vary, so choose comparisons that account for floating-point rounding.
 
@@ -91,9 +91,9 @@ To vary the launch itself, the comparison also tries `Target::with_threads_per_b
 enforces each operation's thread requirements.
 
 Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect
-verified MLIR, or compile it to obtain binary source and its exact hash. XLA execution is configured separately
-through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla` feature enables together with the
-`GpuOperation` conversions for `ryft_xla` staging. In a Ryft checkout, `crates/experimental/src/kernels/mod.rs`
+verified MLIR, or compile it to obtain binary source and its exact hash. The `mosaic` feature of `ryft` enables XLA,
+including `ryft::mosaic::xla::MosaicGpuCustomCallAdapter` for execution and the `GpuOperation` conversions for
+staging with `ryft::xla`. In a Ryft checkout, `crates/experimental/src/kernels/mod.rs`
 contains shared vector, reduction, matrix multiplication and copy examples. The earlier
 [examples][experimental-kernels] cover vectors, reductions and products. The [GPU checks][results] separate
 verified serialization from native compilation and device execution. An [unsupported operation][diagnostics] can
@@ -102,12 +102,12 @@ identify the instruction and the source locations of enclosing inline helper cal
 ## Staging GPU operations
 
 Select `GpuOperation` to call Mosaic helpers inside a kernel. This example wraps `tmem_matmul` in an inline helper
-that requires the Mosaic GPU operation family. It builds a definition for two BF16 matrices without needing a
-GPU. Use `ryft` with default features disabled and add `ryft-mosaic` with its native MLIR dependencies.
+that requires the Mosaic GPU operation family. It builds a definition for two `BF16` matrices without needing a
+GPU. Run `cargo add ryft --features mosaic` to include the compiler and its native MLIR dependencies.
 
 ```rust
+use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
 use ryft::{ArrayType, DataType, kernel};
-use ryft_mosaic::kernels::gpu::{GpuOperation, tmem_matmul};
 
 #[kernel(inline, extension = GpuOperation)]
 fn multiply(left: &Array, right: &Array) -> Array {
@@ -135,26 +135,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The result has shape `[128, 32]` and F32 elements. The helper commits and waits for the multiplication, loads the
+The result has shape `[128, 32]` and `F32` elements. The helper commits and waits for the multiplication, loads the
 result and releases the accumulator before returning. For packed E2M1 inputs and signed E4M3 block scales,
-`nvfp4_matmul` takes the two inputs, their two scale arrays, an F32 accumulator and an F32 tensor scale, in that
+`nvfp4_matmul` takes the two inputs, their two scale arrays, an `F32` accumulator and an `F32` tensor scale, in that
 order. Both helpers trace inside conditionals and loops. The [GPU target checks][gpu] admit tensor memory only in
 the entry region.
 
 The extension attribute generates only the definition. Call `verify()` and choose a compatible compiler explicitly.
-For XLA, import `ryft_kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
+For XLA, import `ryft::kernels::KernelCallContext` and use `context.call_kernel(&definition, &inputs)` or
 `context.call_projected_kernel(&definition, &inputs)` for projected arrays. Create a compiler binding with
 `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
 separately. Use the portable kernel form when a generated callable is needed.
 
 ### Reusing Tensor Memory
 
-Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one F32 accumulator. The two arrays
+Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one `F32` accumulator. The two arrays
 group the left and right inputs, respectively. The kernel below computes `a × b + c × d`.
 
 ```rust
-use ryft::{Array, kernel};
-use ryft_mosaic::kernels::gpu::{GpuOperation, tmem_matmul_sum};
+use ryft::kernel;
+use ryft::mosaic::kernels::gpu::{GpuOperation, tmem_matmul_sum};
 
 #[kernel(extension = GpuOperation)]
 fn sum_products(
@@ -169,10 +169,10 @@ fn sum_products(
 ```
 
 The helper loads each pair after the previous product commits. On a single block of four warps, the compiler can
-issue asynchronous copies for complete, aligned F16 or BF16 windows of read-only parameters. A buffering depth of two
-keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
-producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero
-issues the matrix instructions. Check the compiler report before relying on a choice.
+issue asynchronous copies for complete, aligned `F16` or `BF16` windows of read-only parameters. A buffering depth of
+two keeps both groups in flight until the matrix wait. All warps share the copies by default. Request one to three
+producer warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues
+the matrix instructions. Check the compiler report before relying on a choice.
 
 A longer series increases the staged program size. Consecutive, equally shaped products using these reads
 alternate two pairs of input buffers and reuse the same operand storage and completion barrier after each wait.
@@ -188,8 +188,8 @@ The following version accepts previously loaded values as `sum_products(a.load()
 
 ```rust
 use ryft::kernels::KernelOperation;
+use ryft::mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
 use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
-use ryft_mosaic::kernels::gpu::{GpuOperation, with_tmem_accumulator};
 
 type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
 
@@ -212,8 +212,8 @@ Actual overlap depends on hardware. The helper waits for the final product, load
 allocation. The handle and completion tokens stay local to the scope. Propagate errors to abort the trace. A failed
 accumulation still invalidates the result if the callback catches the error.
 
-Each product takes two F16 matrices or two BF16 matrices of shapes `[M, K]` and `[K, N]`. Products can use
-different element types and values of `K`, but must produce the same F32 shape `[M, N]`. The row count is 128
+Each product takes two `F16` matrices or two `BF16` matrices of shapes `[M, K]` and `[K, N]`. Products can use
+different element types and values of `K`, but must produce the same `F32` shape `[M, N]`. The row count is 128
 or 256, `K` is a positive multiple of 16 and `N` is a power of two from 32 through 256. Native lowering requires
 compute capability 10.0, 10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10
 at compute capability 12.1 rejects this protocol. Use explicit tracing for resource lifetimes outside this scope.

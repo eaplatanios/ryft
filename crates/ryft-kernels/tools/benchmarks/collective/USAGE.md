@@ -40,9 +40,9 @@ paths and process details before sharing them.
 
 ## Compare the schedules
 
-[Each process](compare.py) starts with a resident BF16 row shard of A and a distinct BF16 column shard of B
+[Each process](compare.py) starts with a resident `BF16` row shard of A and a distinct `BF16` column shard of B
 on each GPU. Both shards have shape `[4096, 4096]`. Each rank returns the complete `[8192, 4096]`
-rank-ordered A and its `[8192, 4096]` FP32 column shard of A × B. Each rank needs 32 MiB from the peer
+rank-ordered A and its `[8192, 4096]` `FP32` column shard of A × B. Each rank needs 32 MiB from the peer
 per call. This counts the logical payload only.
 
 | Case | Schedule |
@@ -59,7 +59,7 @@ shard directly, use separate communication and compute streams and write disjoin
 its own storage. Comparisons across runtimes include their different allocation and dispatch costs.
 
 Two generations change A on both ranks. Signed integers of magnitude at most three keep all partial sums
-exact in FP32. Each right shard repeats a distinct 251-column pattern to reduce host reference work.
+exact in `FP32`. Each right shard repeats a distinct 251-column pattern to reduce host reference work.
 Before and after timing, each variant checks both generations, both gathered arrays, every product element
 against independent NumPy results and all preserved inputs. Native validation first fills destinations with NaNs.
 

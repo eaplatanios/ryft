@@ -3,8 +3,9 @@
 [Sequence](#sequence-and-decisions) · [Estimates](#estimates) · [Files](#file-estimates) ·
 [Prior Spark measurements](#2-what-ran-on-the-spark) · [Contracts](#3-contracts-to-preserve)
 
-**[Phases 1–4 are implemented](#implementation-status).** A kernel author can now qualify several definitions
-against one ordinary implementation and deploy the measured choice.
+**[Phases 1–4 have working implementations](#implementation-status).** A kernel author can qualify several
+definitions against one ordinary implementation and deploy the measured choice. Hardware coverage and
+direct measurement of copy and compute overlap remain open.
 [Phase 5](#phase-5--rotating-buffers-and-warp-specialization) now has bounded tile loops and a verified
 Mosaic copy path. The [B200 qualification](#b200-qualification) adds fixed series of tensor memory products,
 bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-persistent-workers) adds
@@ -224,7 +225,7 @@ loops as the first comparison for explicit scheduling.
       A shorter final window handles the remainder. User tokens retain their lexical wait rule.
 - [x] Verify the active slots, wraparound, per-tile carry types and reference identity, uniform participation,
       read-only source mappings, scratch use and drains for a single cooperating block. Reject unsupported
-      storage, shapes and control flow before launch. Lower eligible F32 and BF16 copies to Mosaic `cp.async`.
+      storage, shapes and control flow before launch. Lower eligible F32, F16 and BF16 copies to Mosaic `cp.async`.
 - [x] Round-trip definitions, exercise batching and check rejection by the entry-only scratch paths in
       Triton and cuTile. The existing semantic key covers the operations and regions that actually run.
       Mosaic's configuration digest includes the modified lowering sources. No serialized operation changed.
@@ -242,8 +243,8 @@ loops as the first comparison for explicit scheduling.
       short loops. Compare a shared-work schedule against specialized warps on the same hardware. Use the
       [Pallas Mosaic GPU pipeline](https://docs.jax.dev/en/latest/pallas/gpu/pipelining.html) as a control.
 
-**Remaining gate.** The [B200 comparison](#b200-qualification) qualifies bounded accumulation on one
-block. Each product still waits for its predecessor before reusing the packed operands. No outstanding
+**Remaining gate.** The [B200 comparison](#b200-qualification) qualifies bounded accumulation within each
+block of a grid. Each product still waits for its predecessor before reusing the packed operands. No outstanding
 group survives a loop backedge. Require evidence that a boundary drain limits an otherwise competitive
 loop before adding generation tracking across windows. Keep dedicated producer warps opt-in.
 
@@ -306,8 +307,8 @@ Keep this work in the existing crates. Do not add a serving runtime to qualify a
 ## Phase 8 — One native device communication path
 
 **The [two-rank B200 control](#b200-qualification) passed.** A native CUDA provider still needs the
-lifetime and failure contracts below. Keep the ordinary
-XLA collective as the baseline. The existing [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
+lifetime and failure contracts below. Keep the ordinary XLA collective as the baseline.
+The existing [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
 coordinates host transfers and can supply a correctness control.
 
 - [x] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
@@ -1163,6 +1164,127 @@ The local files `.tasks/persistent_workers_spark.csv` and `.tasks/persistent_wor
 the comparisons and supporting evidence. The archive separates the excluded runs, early probes,
 compiler and sanitizer logs, source manifests and launch records. Static assignments remain explicit.
 No model default, accumulation operation or device publication contract changed.
+
+### B200 qualification
+
+On December 14 we used an exclusive eight-GPU host with B200s (SM100, 148 SMs), driver 595.91.07 and
+the CUDA 13 PJRT plugin. Rust 1.100.1 built the release binaries. The
+[kernel suite](crates/ryft-kernels/tools/benchmarks/USAGE.md) pins one visible physical device by index or
+UUID. Run `--workloads matrix tensor_memory --profile` on an idle B200 with command buffers disabled.
+Run the [Pallas controls](crates/ryft-kernels/tools/benchmarks/pallas/USAGE.md) on that same device.
+The [two-rank control](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md) needs two peer-accessible
+GPUs. All three reports support offline analysis.
+
+**Admission.** All 18 definitions in the CUDA matrix ran through Mosaic, Triton and cuTile after reload
+(54 combinations). SM100 admits tensor memory and rejects WGMMA. The native MMA uses a typed LLVM
+intrinsic with an explicit CTA group. This avoids losing the group in the pinned Mosaic serialization path.
+A separate failure in Triton’s maximum reduction came from selecting a target-specific instruction for generic
+SM100. The explicit combiner passed F16 and F32 tests with NaNs on either side and both signs of zero.
+Hopper WGMMA, ROCm and execution of block-scaled products remain separate qualifications.
+
+**Authoring and storage.** A helper can take fixed arrays of shared references in an ordinary Rust call.
+The macro checks each element against every other borrow in the call. For example, the
+[Mosaic helper](crates/ryft-mosaic/README.md) accepts
+`output.store(tmem_matmul_sum([&a, &c], [&b, &d]))`. It commits the first product before reading the
+next inputs. Eligible programs prefetch the pair, drain its copy groups and wait for the preceding matrix
+operation before repacking. Reuse the barrier only after invalidation. Two input pairs suffice for an
+arbitrary fixed series of equal shapes. The staged program still grows with the number of products.
+
+The suite checked seven products on a two-by-three grid under a 16 KiB shared memory budget per block.
+Each of the three producer warp counts passed with F16 and BF16 inputs, two distinct generations and a
+return to the first generation. These integer-valued samples fit exactly in F32. A separate sweep covered
+contractions of 16, 32 and 48, columns up to 256 and a 256-row product with two cooperating blocks.
+The copy probe preserved input bits at widths 1, 3, 126, 127, 128 and 129, including odd scalar tails.
+
+**Single-block controls.** One product uses BF16 matrices of shapes `[128, 16]` and `[16, 32]`.
+The pair adds two distinct products. Every variant matched the independent integer reference and preserved
+both input sets. The Pallas and Ryft sample digests matched. Each process ran four warmups and 32 timed
+calls per variant in rotating order. The table reports medians in microseconds. The host columns measure
+synchronized resident calls across 12 Ryft processes or two JAX processes. Device spans run from the first
+launch start to the last finish in two separate Ryft traces or one JAX trace, including inter-launch gaps.
+Both Ryft builds in each run used the same sources. Compare variants within a run. A/B measures noise here.
+
+| Implementation               | One GPU span | One host | Pair GPU span | Pair host |
+|------------------------------|-------------:|---------:|--------------:|----------:|
+| Ryft ordinary XLA            |        1.440 |    37.38 |         6.072 |     42.48 |
+| Ryft serial tensor memory    |        2.752 |    37.98 |         3.600 |     39.19 |
+| Ryft shared copies           |            — |        — |         3.440 |     39.06 |
+| Ryft three producer warps    |            — |        — |         3.440 |     38.94 |
+| JAX ordinary XLA             |        1.440 |    62.74 |         7.760 |     55.64 |
+| Pallas serial tensor memory  |        2.080 |    66.22 |         2.480 |     51.19 |
+| Pallas pipeline              |            — |        — |         2.416 |     51.73 |
+| Pallas warp specialization   |            — |        — |         2.320 |     51.82 |
+
+XLA wins the single product. The Ryft pair saves one launch over XLA, while Pallas has the shortest
+single-kernel pair span. Pallas uses TMA and a different warp assignment. The difference cannot be assigned
+to either change alone. The shared pair beat XLA’s host median in all 12 processes, but its median p95 was
+69.19 µs versus XLA’s 48.65 µs. Keep shared work as the default and qualify the complete caller before
+deploying a schedule.
+
+The initial Ryft trace took 4.368 µs for one product and 5.360 µs for the shared pair. Simply removing
+snapshots made both slower. Grouping adjacent operand reads, transposing four right-hand elements per lane
+and grouping tensor memory loads recovered the cost. Shared storage fell from 26,880 to 5,376 bytes for a
+single product and from 37,120 to 10,496 bytes for the pair. A separate comparison against ordinary
+Mosaic dots on another B200 measured 5.232 → 3.136 µs for one product and 9.136 → 3.840 µs for two.
+
+**Mapped products.** Complete tiles can use the global origin and physical row stride directly. The B200 also
+passed a 95-column output with the final tile clipped through a separate buffer. Compare the same two-product definition
+before and after forwarding across a two-dimensional grid. Every row and column offset contributed to the
+exact reference. Both encodings and both schedules passed on grids of 6, 128 and 1,024 programs.
+For 1,024 programs (`[8192, 16] × [16, 512]` twice) the BF16 shared-work median fell from 30.960 to
+21.536 µs on device and from 99.28 to 89.33 µs through host readiness. The latter uses four interleaved
+process pairs. F16 went from 30.960 to 21.569 µs and 99.01 to 87.91 µs. Per-block shared memory fell
+from 32,000 to 10,496 bytes and registers per thread from 43 to 40. These figures measure the compiler
+change on the same authored grid.
+
+A separate four-process comparison on that GPU put the BF16 shared pair at 21.568 µs on device and
+88.23 µs on the host. Ordinary XLA took 12.608 µs and 77.12 µs despite using two launches. The small
+product result does not generalize to the full grid.
+
+**Physical counters.** Nsight Compute replayed validation launches with cold caches and unmodified clocks.
+Use the separate unprofiled calls for timing. For page size 16 the two complete length cases gave the
+following ranges over two validations. DRAM writes count only writebacks during the profiled launch.
+
+| Lengths   | XLA DRAM read bytes | Fused DRAM read bytes | XLA host µs | Fused host µs |
+|-----------|--------------------:|----------------------:|------------:|--------------:|
+| 19, 0     |     584,448–584,960 |               175,104 |     112.536 |       128.454 |
+| 32, 21    |     585,216–588,800 |       240,384–240,640 |     114.173 |       157.709 |
+
+The fused launch had 1.56% achieved occupancy, 48.62–54.31% L2 hits and 34.66–34.91% long scoreboard
+stalls. Reducing reads alone did not improve latency. One autotuned XLA GEMM differed between the counter
+and Systems traces. Keep exact attribution open until the algorithm is fixed and warm caches are covered.
+
+The eight-tile copy test issued 33,554,432 F32 or 16,777,216 BF16 bytes through LDGSTS per launch.
+Increasing depth from one to two lowered long scoreboard stalls and raised short scoreboard stalls.
+The host ranking reversed with program order. For a pair of tensor memory products the serial path issued
+zero LDGSTS bytes and both pipelined schedules issued 5,120. These counters verify transfers. They cannot
+determine how many cycles overlapped arithmetic. Compact loops won the 2–32 tile sweep, with the direct
+loop ahead for two and four tiles. No result isolated a dominant drain at the loop backedge.
+
+**Workers and communication.** The best static schedule beat dynamic claims in both orders for all 19
+native queue cases and all 18 stateful Triton cases. Keep Phase 6 static. No case justified a new device
+claim or publication primitive. Phase 9 still lacks two independently qualified recurring regions with a
+measured reason to automate outlining.
+
+On a local NVLink pair, each rank contributed a `[4096, 4096]` BF16 shard. Both ranks returned the
+gathered matrix and its F32 product with a local column shard. Two generations matched the independent
+reference. With 36 rotated resident calls per order, NCCL and cuBLAS took 254.56 and 255.19 µs with
+overlap, 294.13 and 294.14 µs in tiled serial order and 271.52 and 271.69 µs as a whole gather followed by
+one product. JAX/XLA took 383.29 and 373.01 µs together or 479.41 and 469.18 µs separately.
+The trace placed 70.57% of NCCL kernel time inside a concurrent product interval on another stream,
+including any waiting inside NCCL. The serial control had zero intersection. Native setup took 2.22–3.83 s,
+first use another 102 ms and teardown 180–233 ms, with 288 MiB of explicit resident buffers per rank.
+This supports investigating a provider for repeated calls. The standalone control leaves participant
+agreement, resource ownership, failure handling and coordinated teardown open in Phase 8.
+
+**Verification limits.** Compute Sanitizer found no races or synchronization errors in the tensor memory
+tests. Memory checks passed with the platform allocator. With the CUDA async allocator, memcheck flagged
+358 allocation-order errors during host transfers. A PJRT-only transfer control reproduced five. A separate
+CUDA-only test used two streams and handed off each dependency through an event, a stream synchronization or
+a host callback publishing an atomic flag. All nine combinations returned the right bytes. Only the five
+using callbacks produced reports. A callback after allocation reproduced the early-access warning and one
+before release reproduced the late-access warning. This narrows the issue to ordering across streams and
+host threads. Keep the PJRT path open until its complete dependency chain has been verified.
 
 ### Verification and remaining scope
 

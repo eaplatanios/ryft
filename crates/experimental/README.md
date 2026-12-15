@@ -47,7 +47,7 @@ different source path and separate environment variables.
 The [additional cases](src/kernels/qualification.rs) cover a loop independent of private scratch, the same loop
 with a disabled branch or empty unroll, two 67-element copies in one batch, `argmax`, a dynamic cache update,
 [paged attention](../ryft/examples/paged_decode/kernels.rs) and a bounded `while` loop. The eight source cases
-have six distinct semantic keys. The attention tests compare the three F32 outputs and the final BF16 merge
+have six distinct semantic keys. The attention tests compare the three `F32` outputs and the final `BF16` merge
 with a scalar calculation. They exercise 16, 32 and 64 tokens per page, indirect and repeated pages, empty splits
 and NaNs outside the live tokens. For the remaining cases, every output bit must match.
 
@@ -94,8 +94,8 @@ RYFT_KERNEL_MATRIX=1 RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test --l
   kernels::precision::test_f16_compiler kernels::gpu::test_native_products_on_cuda
 ```
 
-The [precision fixtures](src/kernels/precision.rs) compile masked F16 products and reductions for CUDA and `gfx942`.
-The ROCm XLA adapter currently accepts F32 buffers. On an AMD host, set `XLA_FLAGS=--xla_gpu_enable_command_buffer=`
+The [precision fixtures](src/kernels/precision.rs) compile masked `F16` products and reductions for CUDA and `gfx942`.
+The ROCm XLA adapter currently accepts `F32` buffers. On an AMD host, set `XLA_FLAGS=--xla_gpu_enable_command_buffer=`
 and `RYFT_PJRT_RUN_ROCM_KERNELS=1` before running `kernels::precision::test_f32_on_rocm` with features `triton,rocm-10`
 to execute a masked vector addition after reloading the executable in a fresh session. Only a real launch counts
 as device qualification.
@@ -109,9 +109,9 @@ when their semantic keys and compiler configurations match. Each input in the ei
 buffers. The runner checks the original inputs after reading back all results, including the complete cache in
 the update test.
 
-The attention fixture uses BF16 queries of shape `[1, 32, 128]`, keys and values of shape `[8, 3, 16, 128]`, a U32
-page table of shape `[1, 2, 2]` and lengths of shape `[1, 2]`. The relative error limits are 0.00002 for F32 and
-0.0078125 for BF16. Zero and `f32::MIN` must match exactly. Additional runs vary the loop form and page size.
+The attention fixture uses `BF16` queries of shape `[1, 32, 128]`, keys and values of shape `[8, 3, 16, 128]`, a `U32`
+page table of shape `[1, 2, 2]` and lengths of shape `[1, 2]`. The relative error limits are 0.00002 for `F32` and
+0.0078125 for `BF16`. Zero and `f32::MIN` must match exactly. Additional runs vary the loop form and page size.
 Count a call to the executable separately from the individual kernels it launches. On the DGX Spark, the
 [attention check](src/kernels/qualification.rs) reported the largest absolute error for each output across
 37 attention calls per adapter.
@@ -142,7 +142,7 @@ done
 
 Check the selected implementation, exclusions, ordinary result, samples, executable cache statistics and
 measurement cache hit. The first workload compares a split and merge region with a fused worker. Both expose
-the normalized result. The second uses synthetic BF16 weights at reduced and Mini shapes. The down projection
+the normalized result. The second uses synthetic `BF16` weights at reduced and Mini shapes. The down projection
 stays on the ordinary path. A reload rechecks live eligibility and results. Once published, the same selection
 can serve repeated requests without going through preparation again.
 
@@ -187,8 +187,8 @@ previously allocated pools. It cannot be attributed exclusively to one kernel.
 - The [Pallas](tools/kernel_pallas.py) and [Triton](tools/kernel_triton.py) kernels both try four and eight
   warps at one stage. The Ryft variants use the same alternatives as the [schedule comparison](#comparing-schedules)
   for warp count, cuTile optimization level and Mosaic thread count. Ordinary XLA and PyTorch matrix multiplication
-  use their library defaults. F32 products use exact dyadic inputs. Attention uses F32 accumulation and rescales
-  every page, rounding the weights for the value product and the final answer to BF16.
+  use their library defaults. `F32` products use exact dyadic inputs. Attention uses `F32` accumulation and rescales
+  every page, rounding the weights for the value product and the final answer to `BF16`.
 - Each candidate must pass before three warmups. The first five synchronized resident samples select between
   variants. The remaining ten report median and tail latency. Each sample also measures a separate call from
   fresh host input copies to fully materialized host output. First-result time includes setup and validation
@@ -223,13 +223,13 @@ schedule was emitted. They do not measure the number of cycles during which a tr
 ### Scaling a matrix reduction
 
 The [matrix experiment](src/kernels/matrix.rs) holds the grid at 1,024 independent products of shape
-`[8, K] × [K, 16]`. The BF16 inputs have 2, 4, 8, 16, 24 or 32 contracting tiles of width 16. F32 accumulation
+`[8, K] × [K, 16]`. The `BF16` inputs have 2, 4, 8, 16, 24 or 32 contracting tiles of width 16. `F32` accumulation
 uses ordinary dot products. Only the left operand is prefetched. The scalar oracle uses small integers so that
 all sums are exact. A second sample changes both inputs and pads five contracting positions with zeros.
 
 Use the release test binary built with `cuda-13,cutile,mosaic-gpu,triton`. Run both orders without profiling
 for host latency and compilation, then with Nsight Systems for GPU timings. Start in the repository root and
-use fresh output paths. The separate tail test covers shorter final windows and an F32 weighted sum
+use fresh output paths. The separate tail test covers shorter final windows and an `F32` weighted sum
 with 7 and 1,025 rows.
 
 ```sh
@@ -310,9 +310,9 @@ RYFT_KERNEL_COMPARE_SCHEDULES=1 RYFT_PJRT_RUN_TRITON_KERNELS=1 \
 
 The [comparison](src/kernels/benchmarks.rs) measures the following five workloads.
 
-- Multiply F32 matrices of shapes `[33, 35]` and `[35, 34]`, including nonzero contributions from the partial tiles.
-- Copy two distinct F32 vectors of length 67 through private scratch.
-- Update row 1 in an I32 cache of shape `[3, 6]`.
+- Multiply `F32` matrices of shapes `[33, 35]` and `[35, 34]`, including nonzero contributions from the partial tiles.
+- Copy two distinct `F32` vectors of length 67 through private scratch.
+- Update row 1 in an `I32` cache of shape `[3, 6]`.
 - Run paged attention twice, once with guarded loads and once with a bounded predicate. Both use 16 tokens per
   page, lengths `[19, 0]` and the same final merge.
 
@@ -334,7 +334,7 @@ inputs on this device. The DGX Spark comparison reported the observed ranges for
 
 The [megakernel experiment](src/kernels/megakernel.rs) compares [ordinary XLA](src/kernels/attention_xla.rs)
 with three explicit implementations of paged attention for one decode token. Each takes the same five inputs
-and returns one BF16 array of shape `[1, 32, 128]`. Four queries share each of eight key/value heads. The
+and returns one `BF16` array of shape `[1, 32, 128]`. Four queries share each of eight key/value heads. The
 row has two splits with two page slots each.
 
 | Program      | Who processes each split                              | Where the splits are combined  |
@@ -382,7 +382,7 @@ can still reschedule independent instructions.
 The [attention sweep](src/kernels/sweep.rs) varies rows, KV groups, splits, slots per split and tokens per page.
 For example, `r4g8s4n4p32` has four rows, eight groups, four splits, four slots per split and 32 tokens per page.
 Each compiled program sees full, empty, skewed, physically permuted and numerically challenging inputs. The
-[scalar reference](src/kernels/workloads.rs) checks padded storage, rescaling and BF16 rounding. The `single`
+[scalar reference](src/kernels/workloads.rs) checks padded storage, rescaling and `BF16` rounding. The `single`
 control flattens the table and lengths. Its maximum resets only once, so it has its own rounding reference.
 Use the split programs for comparisons that must preserve all rounding points.
 
@@ -417,9 +417,9 @@ separate from ordinary host timings.
 
 The [projection comparison](src/kernels/projections.rs) adds the same resident
 `BF16[hidden, groups × 512]` weight to each attention workload. Ordinary XLA and three smaller attention
-programs use an XLA dot after rounding the context to BF16. The projected kernel repeats attention for
-each 16-column output tile, rounds the context at the same boundary and computes an F32 partial for
-each row and KV group. A second launch sums across groups and rounds to BF16. Each group has four query
+programs use an XLA dot after rounding the context to `BF16`. The projected kernel repeats attention for
+each 16-column output tile, rounds the context at the same boundary and computes an `F32` partial for
+each row and KV group. A second launch sums across groups and rounds to `BF16`. Each group has four query
 heads. At width 2,304 the six-group case matches Mini's context width and the eight-group case matches
 its KV head count. Mini uses three query heads per group and a different attention calculation.
 
@@ -441,13 +441,13 @@ For a separate Nsight Systems run, use the compiled binary as in the attention s
 `--trace trace.sqlite --resources resources.csv` to the [analyzer](tools/megakernel_projections.py).
 Four marker copies delimit validation, the resident calls and a second validation. The analyzer checks
 the repeated launch sequences before reporting intervals and per-launch resources. `partial_bytes` counts
-the F32 projection partials. `temporary_bytes` comes from the entire executable. The two can overlap.
+the `F32` projection partials. `temporary_bytes` comes from the entire executable. The two can overlap.
 
 ### Comparing independent task schedulers
 
 The [Rust model](src/kernels/queue.rs) enumerates finite claim and completion orders. The standalone
-[CUDA experiment](tools/megakernel_queue.cu) compares scheduling costs on a weighted BF16 value reduction
-with independent F32 outputs. Run it on a GB10 with CUDA 13. Select a matching architecture on other devices.
+[CUDA experiment](tools/megakernel_queue.cu) compares scheduling costs on a weighted `BF16` value reduction
+with independent `F32` outputs. Run it on a GB10 with CUDA 13. Select a matching architecture on other devices.
 
 ```sh
 directory=$(mktemp -d)
@@ -471,7 +471,7 @@ The ticket grants ownership only. Results become available after successful stre
 The [bounded worker tests](src/kernels/persistent.rs) use `#[kernel(grid(task = cyclic(...)))]`.
 One kernel stages a row in private scratch, waits for the copy, updates state in place and returns the
 squared input. The other consumes packed sequences of 0–64 rows and returns the new state and its
-difference from the previous state. Each row has 128 F32 channels. The oracle computes each channel
+difference from the previous state. Each row has 128 `F32` channels. The oracle computes each channel
 independently. The flat copy kernel also exercises serial and sampled host orders and replays a failure.
 
 ```sh
@@ -484,7 +484,7 @@ timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-1
 Run the [matching sequence experiment](tools/megakernel_workers.py) on an idle GPU with NumPy, PyTorch
 and Triton installed. It uses the grid-stride pattern from the
 [Triton persistent matrix tutorial](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html).
-Every policy runs the same arithmetic. The queue uses a private, aligned global U32 with a relaxed
+Every policy runs the same arithmetic. The queue uses a private, aligned global `U32` with a relaxed
 device-scope fetch-add and one terminal claim per worker. No participant spins on another block.
 
 ```sh
@@ -542,7 +542,7 @@ timeout 600 cargo test --locked --release -p ryft-experimental --features cuda-1
 Two requests share one read-only page. The host derives an exclusive append map, validates the physical
 indices and reserves the required generations before dispatch. The staged append has one worker per physical
 page and KV head. Each worker stores one token or masks its stores. The dependent attention reads the updated
-buffers. Each call checks the complete BF16 state and output against a separate scalar calculation. The test
+buffers. Each call checks the complete `BF16` state and output against a separate scalar calculation. The test
 compares input and result addresses, retains input handles on the second invocation to force a replacement,
 and reports compiled memory and cumulative allocator counters. Address reuse alone cannot rule out internal
 copies. The [page ledger](src/kernels/leases.rs) drains cancelled work and quarantines uncertain generations.
@@ -855,11 +855,12 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 cargo test -p ryft-experimental \
   --features mosaic-gpu,cuda-13 kernels::gpu::test_assertion_failure_on_cuda -- --exact --ignored
 ```
 
-Advanced adapter cases in the same module cover TMA copies, dense and pair-wise sparse NVFP4, attention, and explicit
-two-CTA cluster execution. The NVFP4 cases require compute capability 12.0 or 12.1 and use packed bytes with independent
-scalar decoding; sparse metadata covers all six ordered pair selections. Sparse scales span 32 logical contraction
-elements, while dense scales span 16. The cluster case compares one and two CTAs for successive read-write increments
-and checks partial-tile vector addition. Targets come from the actual device capability and explicit test settings.
+Advanced adapter cases in the same module cover TMA copies, dense and pair-wise sparse `NVFP4`, attention, and explicit
+two-CTA cluster execution. The `NVFP4` cases require compute capability 12.0 or 12.1 and use packed bytes with
+independent scalar decoding; sparse metadata covers all six ordered pair selections. Sparse scales span 32 logical
+contraction elements, while dense scales span 16. The cluster case compares one and two CTAs for successive read-write
+increments and checks partial-tile vector addition. Targets come from the actual device capability and explicit test
+settings.
 Unsupported requested features fail rather than selecting another instruction family.
 
 The copy benchmark is separately enabled with `RYFT_PJRT_RUN_MOSAIC_GPU_BENCHMARKS=1` and the native kernel gate. It
@@ -914,12 +915,12 @@ independent scalar/interpreter oracles as Mosaic. Additional cases exercise two 
 read-write parameter, repeated read-only arguments backed by the same device allocation, and canonical batching of
 the unchanged vector definition. A separate `shard_map` case builds a kernel from the actual local tracer type on a
 single-device manual mesh, retaining its varying-manual-axis metadata through native execution. A fractional matmul case
-uses non-TF32-representable operands under `DotPrecision::default()` (`Comparison::DefaultDot`, which accepts either the
-exact FP32 product or the TF32-rounded `1.0` product permitted by `ct.mma`), while explicit `DotInputPrecision::Highest`
-is rejected by `cuTile` admission rather than silently rounded and executes with exact IEEE FP32 bits under Triton. They
-select `ryft_cuda::kernels::cutile` through `CuTileCustomCallAdapter`, validate the adapter manifest against the verified
-body and cubin, and serialize/reload the enclosing XLA executable in a fresh session after setting the compiler's
-cancellation flag.
+uses non-`TF32`-representable operands under `DotPrecision::default()` (`Comparison::DefaultDot`, which accepts either
+the exact `FP32` product or the `TF32`-rounded `1.0` product permitted by `ct.mma`), while explicit
+`DotInputPrecision::Highest` is rejected by `cuTile` admission rather than silently rounded and executes with exact IEEE
+`FP32` bits under Triton. They select `ryft_cuda::kernels::cutile` through `CuTileCustomCallAdapter`, validate the
+adapter manifest against the verified body and cubin, and serialize/reload the enclosing XLA executable in a fresh
+session after setting the compiler's cancellation flag.
 The reload and execution path must not invoke the compiler. Existing handwritten cuTile ABI probes remain separate.
 
 Set `RYFT_CUTILE_TILEIRAS` to the pinned `tileiras` executable described in the `ryft-cuda` documentation, then run

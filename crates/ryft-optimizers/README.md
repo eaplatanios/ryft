@@ -26,10 +26,11 @@ arrays and inside compiled training steps on any backend.
 
 The following example minimizes the sum of `(x - 3)²` over the elements `x` of a vector with `AdamW`, without weight
 decay. Updates are added to the parameters with `apply_updates`, and the optimizer state is threaded explicitly from
-one step to the next, so the same loop body can also run inside a compiled training step.
+one step to the next, so the same loop body can also run inside a compiled training step. For this host example,
+add `ryft-optimizers` and set `default-features = false` on `ryft` to skip XLA.
 
 ```rust
-use ryft_core::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
+use ryft::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
 use ryft_optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
 
 let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;

@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Added the `cuda` feature to expose the launcher through `ryft::cuda` without requiring XLA or the cuTile compiler.
+- Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
+  XLA. Enabling `xla` also exposes the corresponding custom call adapters.
 - Added the optional `mosaic` and `triton` features to expose the kernel compilers and their XLA integrations
   through `ryft::mosaic` and `ryft::triton`.
 

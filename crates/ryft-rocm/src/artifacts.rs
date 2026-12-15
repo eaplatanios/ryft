@@ -1355,11 +1355,15 @@ mod tests {
 
     #[test]
     fn test_metadata_grid_limits() {
-        let kernel = Metadata::Map(vec![
-            (".max_num_workgroups_x", Metadata::Number(3)),
-            (".max_num_work_groups_x", Metadata::Number(4)),
-        ]);
-        assert_eq!(kernel.grid_limits(), Err(Error::invalid_argument("conflicting rocm native grid limits")));
+        let kernel = |limit| {
+            Metadata::Map(vec![
+                (".max_num_workgroups_x", Metadata::Number(3)),
+                (".max_num_work_groups_x", Metadata::Number(limit)),
+            ])
+        };
+
+        assert_eq!(kernel(3).grid_limits(), Ok([3, u32::MAX, u32::MAX]));
+        assert_eq!(kernel(4).grid_limits(), Err(Error::invalid_argument("conflicting rocm native grid limits")));
     }
 
     #[test]

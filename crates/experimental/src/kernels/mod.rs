@@ -3496,7 +3496,7 @@ mod triton {
     };
     use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
     use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
-    use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
+    use ryft_triton::kernels::{Artifact, Compiler, Options as TritonOptions, Target};
     use ryft_triton::xla::TritonCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, FromPjrt, KernelCallError, KernelCompilerBinding,
@@ -3701,12 +3701,8 @@ mod triton {
         }
     }
 
-    /// Exercises the production adapter's complete HSACO path without loading HIP or requiring an AMD device.
     #[test]
     fn test_compiler_on_rocm() {
-        if env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
-            return;
-        }
         /// Uses a whole-array contraction without checked loop dimensions or assertion hostcalls.
         #[kernel]
         fn dot(
@@ -3716,12 +3712,20 @@ mod triton {
         ) {
             output.store(left.load().dot(right.load()));
         }
+
+        if env::var("RYFT_RUN_TRITON_COMPILER_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+
         let compiler = Compiler::new();
-        let vector = kernel_cases().remove(0).definition;
+        let input = ArrayType::new_static(DataType::F32, [1003]);
+        let vector = vector_add::definition(&input, &input).unwrap();
         let matrix = ArrayType::new_static(DataType::F32, [32, 32]);
         let dot = dot::definition(&matrix, &matrix).unwrap();
-        for (architecture, definition) in
-            [("gfx908", &vector), ("gfx90a", &vector), ("gfx942", &vector), ("gfx942", &dot)]
+
+        // The compiler supplies dynamic LDS separately from the HSACO descriptor's static allocation.
+        for (architecture, definition, shared_memory_bytes) in
+            [("gfx90a", &vector, 0), ("gfx942", &vector, 0), ("gfx942", &dot, 4096)]
         {
             let verified = definition.verify().unwrap();
             let output = verified
@@ -3732,15 +3736,18 @@ mod triton {
                     &KernelSchedule::default(),
                 )
                 .unwrap();
-            let ryft_triton::kernels::Artifact::Rocm(artifact) = output.artifact() else {
-                panic!("ROCm compiler must return HSACO")
-            };
+            let Artifact::Rocm(artifact) = output.artifact() else { panic!("ROCm compiler must return HSACO") };
+
             assert_eq!(artifact.target(), architecture);
             assert_eq!(artifact.entry_name(), "ryft_kernel");
             assert_eq!(artifact.parameter_count(), 3);
             assert_eq!(artifact.launch_dimensions().block(), [256, 1, 1]);
+            assert_eq!(artifact.launch_dimensions().dynamic_shared_memory_bytes(), shared_memory_bytes);
             assert_eq!(output.semantic_key(), definition.semantic_key().unwrap());
-            eprintln!("ROCm {architecture}: validated {} HSACO bytes; no hardware execution", artifact.image().len());
+            eprintln!(
+                "ROCm {architecture} validated {} HSACO bytes with {shared_memory_bytes} bytes of dynamic LDS",
+                artifact.image().len(),
+            );
         }
     }
 

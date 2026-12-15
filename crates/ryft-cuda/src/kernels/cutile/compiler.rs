@@ -95,7 +95,7 @@ impl Compiler {
     /// the default installation after lowering.
     pub fn from_env() -> Self {
         #[cfg(not(windows))]
-        let default = Path::new("/usr/local/cuda/bin/tileiras");
+        let default = "/usr/local/cuda/bin/tileiras";
 
         #[cfg(windows)]
         let default = {
@@ -136,7 +136,7 @@ impl Compiler {
         })
     }
 
-    /// Uses a caller-owned signal to cancel admission and compilation, including the native compiler process group.
+    /// Uses a caller-owned signal to cancel admission and compilation, including the compiler and its descendants.
     /// Cancellation affects control flow only and never changes semantic or cache identity.
     pub fn with_cancellation(mut self, cancellation: Arc<AtomicBool>) -> Self {
         self.cancellation = cancellation;
@@ -759,19 +759,13 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
     }
 
     for prefix in ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(variable) {
-        #[cfg(windows)]
-        let directories =
-            [prefix.join("Lib/site-packages/nvidia/cu13/bin"), prefix.join("Library/bin"), prefix.join("Scripts")];
-
         #[cfg(not(windows))]
-        let directories = {
+        if let Ok(entries) = fs::read_dir(prefix.join("lib")) {
             // Select the newest Python installation containing the wheel in one pass. Compare versions numerically
-            // so that python3.10 follows python3.9 and accept free-threaded builds such as python3.13t.
-            let wheel = fs::read_dir(prefix.join("lib"))
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
+            // so that `python3.10` follows `python3.9` and accept free-threaded builds such as `python3.13t`.
+            let wheel = entries
                 .filter_map(|entry| {
+                    let entry = entry.ok()?;
                     let name = entry.file_name();
                     let suffix = name.to_str()?.strip_prefix("python")?;
                     let version = suffix.split_once('.').and_then(|(major, minor)| {
@@ -785,11 +779,17 @@ fn discover_tileiras(lookup: impl Fn(&str) -> Option<OsString>, default_cuda: &P
             if let Some((_, path)) = wheel {
                 return path;
             }
-            [prefix.join("bin")]
-        };
+        }
 
-        if let Some(path) = directories.into_iter().map(|dir| dir.join(executable)).find(|path| path.is_file()) {
-            return path;
+        #[cfg(not(windows))]
+        let directories = ["bin"];
+        #[cfg(windows)]
+        let directories = ["Lib/site-packages/nvidia/cu13/bin", "Library/bin", "Scripts"];
+        for directory in directories {
+            let path = prefix.join(directory).join(executable);
+            if path.is_file() {
+                return path;
+            }
         }
     }
 
@@ -1335,7 +1335,8 @@ mod tests {
         fs::write(&toolkit, "toolkit").unwrap();
         assert!(matches!(
             pinned.validate_files(),
-            Err(Error::Incompatible { message }) if message == "cuTile compiler installation changed on disk after initial probe",
+            Err(Error::Incompatible { message })
+                if message == "cuTile compiler installation changed on disk after initial probe",
         ));
         let updated = compiler.probe_installation(deadline).unwrap();
         assert_eq!(updated.toolchain.nvvm_sha256, hex::encode(Sha256::digest(b"toolkit")));
@@ -1499,11 +1500,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_compiler_run() {
-        let (_guard, directory) = directory();
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
         let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
         let compiler = Compiler::new(&shell);
         let run = |timeout| {
-            compiler.run(&shell, &directory, &["/d", "/c", "tool.cmd"], Instant::now() + timeout, &Options::default())
+            compiler.run(&shell, directory, &["/d", "/c", "tool.cmd"], Instant::now() + timeout, &Options::default())
         };
 
         // The child holds its stdout file open until the job is terminated, even after the leader exits.
@@ -1513,14 +1515,15 @@ mod tests {
             indoc! {r#"
                 @echo off
                 if defined CUDA_PATH exit /b 1
-                if not "%TEMP%" == "%TMP%" exit /b 2
-                echo %TEMP%
+                if not "%TEMP%"=="%TMP%" exit /b 2
+                if /i not "%TEMP%"=="%CD%" exit /b 3
+                echo ready
                 start "" /b "%SystemRoot%\System32\cmd.exe" /d /c child.cmd >held.log
             "#},
         )
         .unwrap();
         let output = run(Duration::from_secs(5)).unwrap();
-        assert_eq!(output, (format!("{}\r\n", directory.display()), String::new()));
+        assert_eq!(output, ("ready\r\n".into(), String::new()));
         fs::remove_file(directory.join("held.log")).unwrap();
 
         fs::write(directory.join("tool.cmd"), "@echo off\r\ncall child.cmd\r\n").unwrap();

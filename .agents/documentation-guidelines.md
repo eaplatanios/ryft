@@ -105,6 +105,7 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".
 - In prose, write array ranks with plain numerals (e.g., "rank-0" and "rank-3"), without backticks or spelled-out
   numbers.
+- In `README.md` and `USAGE.md` prose and tables, put each data type name in backticks (e.g., `F16` and `BF16`).
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).

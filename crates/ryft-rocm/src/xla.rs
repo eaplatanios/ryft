@@ -111,8 +111,8 @@ impl RocmKernelCustomCallAdapter {
     }
 
     /// Reconstructs an artifact and checks its payload and logical signature before loading native code. If compiler
-    /// annotations are present, the semantic digest must match the verified kernel. To also compare the configuration
-    /// digest, use [`CustomCallOperationKernelExtension::validate_kernel_identity`] with the original binding.
+    /// annotations are present, the semantic digest must match the verified kernel. To check the configuration digest,
+    /// pass the original producer and adapter keys to [`CustomCallOperationKernelExtension::validate_kernel_identity`].
     ///
     /// # Errors
     ///

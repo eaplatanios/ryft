@@ -7,10 +7,11 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
-//! The default `xla` feature exposes `ryft::xla`, `ryft::mlir`, and `ryft::pjrt`. To use the CUDA launcher through
-//! `ryft::cuda` without XLA, disable default features and enable `cuda`. The `cutile` feature enables both `cuda` and
-//! `xla` and adds the cuTile compiler and its XLA integration. The `mosaic` and `triton` features expose their
-//! compilers and XLA integrations through `ryft::mosaic` and `ryft::triton`, respectively.
+//! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
+//! features to use either launcher without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir` and
+//! `ryft::pjrt` and adds the XLA adapters for the enabled launchers. The `cutile` feature enables both `cuda` and
+//! `xla` and adds the cuTile compiler. The `mosaic` and `triton` features expose their compilers and XLA integrations
+//! through `ryft::mosaic` and `ryft::triton`, respectively.
 
 pub use ryft_core as core;
 pub use ryft_kernels as kernels;
@@ -30,6 +31,9 @@ pub use ryft_xla as xla;
 
 #[cfg(feature = "cuda")]
 pub use ryft_cuda as cuda;
+
+#[cfg(feature = "rocm")]
+pub use ryft_rocm as rocm;
 
 #[cfg(feature = "mosaic")]
 pub use ryft_mosaic as mosaic;

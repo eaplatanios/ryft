@@ -57,11 +57,11 @@ result downloads and validation. They measure one invocation at a time. GPU work
 use a device trace to measure kernel execution and launch gaps. The warmup and final logits downloads bracket
 the measured calls in the trace. Both downloads transfer `final_logits_bytes` bytes.
 
-F32 runs and `--append-kernel` comparisons request `DotInputPrecision::Highest` for ordinary F32 dots in both
-the candidate and reference. This includes F32 attention products in a BF16 step. Other BF16 runs keep the
+`F32` runs and `--append-kernel` comparisons request `DotInputPrecision::Highest` for ordinary `F32` dots in both
+the candidate and reference. This includes `F32` attention products in a `BF16` step. Other `BF16` runs keep the
 backend default. Override either choice with `--f32-dot-precision default`, `high` or `highest`. Check the
-reported `f32_dot_precision` before comparing results or timings. Changing F32 products can change expert
-routing and predictions even when the cache stores BF16.
+reported `f32_dot_precision` before comparing results or timings. Changing `F32` products can change expert
+routing and predictions even when the cache stores `BF16`.
 
 Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned
 [Inkling 2 Mini release][ryft-models], pass `--mini <directory>`. The binary verifies the release configuration
@@ -80,7 +80,7 @@ the ordinary compiled step and requires bitwise agreement on the final logits an
 The `ordinary_comparison` field records the number of differing logits and the first and largest mismatches.
 On a state mismatch, the report records the differing leaves, byte counts and first differing bytes before
 the process returns an error. The full-sequence comparison reports differences even when both incremental
-paths agree. Small changes in BF16 reduction order can affect expert selection and the greedy token.
+paths agree. Small changes in `BF16` reduction order can affect expert selection and the greedy token.
 The top-level samples time cuTile first. The `ordinary` field holds a second series from the ordinary step.
 Each series starts and ends with a logits download outside the timed interval. In a CUDA trace, use the copy
 size in `final_logits_bytes` to find these boundaries. The series share resident weights and have a fixed
@@ -125,7 +125,7 @@ This synthetic weight change exercises replacement without training. The memory 
 and any replacement projection. Use the CUDA setup above with `--append-kernel` to check the same feedback
 path with the cuTile cache update. Both profiles use contiguous per-row caches.
 
-To isolate the cuTile stores from the model's BF16 arithmetic, use the same CUDA environment and run
+To isolate the cuTile stores from the model's `BF16` arithmetic, use the same CUDA environment and run
 the following check. It compares both updated arrays against raw host bytes for the two-row, eight-slot
 test shape. Each case discards one completed call and retries from the original buffers, including paused
 and out-of-range positions.
@@ -162,7 +162,7 @@ For a single row, replace `--compare-projections` in both runs with one of the f
   the cost of direct down. The `timing_screen` compares each variant with `ordinary` and therefore
   measures the combined change for `direct_grouped`.
 
-Both comparisons skip vocabulary preparation. Every F32 logit must match the ordinary step bit for bit,
+Both comparisons skip vocabulary preparation. Every `F32` logit must match the ordinary step bit for bit,
 including the sign of zero. Inspect `ordinary_comparison.mismatched_logits`, `first_mismatch` and
 `largest_mismatch` in each variant. On Mini, `--skip-reference` skips the separate full-sequence
 diagnostic. The comparison to the ordinary step always runs.
@@ -170,22 +170,22 @@ diagnostic. The comparison to the ordinary step always runs.
 Each process imports the weights once. The `projection_order` field gives the order of the measured
 series in `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the
 model's usual contractions. For eligible single rows, [direct_shared](src/inkling2_decode/experts.rs)
-reads the resident BF16 gate and up matrices in the contraction. `direct_grouped` extends this through
+reads the resident `BF16` gate and up matrices in the contraction. `direct_grouped` extends this through
 the down projection, where each selected slot has a separate activation vector. Both projections
-accumulate in F32 and return BF16. For the measured down profiles the kernel returns its F32 sum
-to XLA. As in the ordinary grouped dot, conversion to BF16 precedes the transpose from expert-first
+accumulate in `F32` and return `BF16`. For the measured down profiles the kernel returns its `F32` sum
+to XLA. As in the ordinary grouped dot, conversion to `BF16` precedes the transpose from expert-first
 to token-first order. XLA can then retain the rounding for a standalone result and omit it when
-the decoder sums over experts in F32.
+the decoder sums over experts in `F32`.
 
 The direct kernels follow the product precision and addition order observed on the Spark. Mini gate
-and up uses 32 interleaved partial sums per row. Mini down rounds each product to BF16 and accumulates
+and up uses 32 interleaved partial sums per row. Mini down rounds each product to `BF16` and accumulates
 four adjacent products at a time in each of 96 partial sums. It reduces three groups of 32 separately,
 then adds the first and third totals before the second. The tiny and reduced profiles also round products
-to BF16, with a single group per row. Other shapes, devices or compiler and library choices can change
+to `BF16`, with a single group per row. Other shapes, devices or compiler and library choices can change
 the reduction order and affect later routing. Packed batches keep the original dense projector.
 
-The independent `prepared_vocabulary` control uses ordinary routing. It retains the F32 master and stores
-only the usable rows in a separate BF16 matrix. Refresh that matrix when replacing the decoder. Charge
+The independent `prepared_vocabulary` control uses ordinary routing. It retains the `F32` master and stores
+only the usable rows in a separate `BF16` matrix. Refresh that matrix when replacing the decoder. Charge
 `prepared_vocabulary_bytes`, `preparation_compile_seconds` and `preparation_seconds` separately from resident
 calls. The logical expert and route sizes describe the selected data. They cannot measure memory traffic.
 
@@ -200,8 +200,8 @@ timing orders and the control workloads separately before accepting a speedup.
 For isolated [projection tests](src/inkling2_decode/benchmark.rs), run the following with the same
 assembler and command buffer settings. Each case uses two runtime routes, four warmup pairs and 32
 measured pairs with alternating order. The first test checks both outputs against an exact integer
-contraction. The other two compare BF16 bits against the ordinary projector for cancellation triples
-and dense products on the reduced and Mini shapes. The down test also compares the F32 bits in
+contraction. The other two compare `BF16` bits against the ordinary projector for cancellation triples
+and dense products on the reduced and Mini shapes. The down test also compares the `F32` bits in
 two more cases, widening the results and summing the widened results over experts. All three tests
 check that weights, activations and indices remain unchanged.
 

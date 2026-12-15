@@ -6,7 +6,7 @@
 
 ---
 
-The [Pallas control](tensor_memory.py) uses the same BF16 operands and F32 results as the
+The [Pallas control](tensor_memory.py) uses the same `BF16` operands and `F32` results as the
 [Ryft tensor-memory benchmark](../kernels/tensor_memory.rs). It runs separately from the
 [main benchmark suite](../USAGE.md) and installs nothing.
 
@@ -47,7 +47,7 @@ python3 -B "$tools/test_tensor.py"
 
 Each case computes one `[128, 16] × [16, 32]` product or the sum of two products with distinct operands.
 The host computes an independent integer reference. Even the largest possible partial sum, bounded by
-32 × 125², fits exactly in F32. The sample digest covers both seeds, all operand bytes and both references.
+32 × 125², fits exactly in `F32`. The sample digest covers both seeds, all operand bytes and both references.
 Each executable is serialized and reloaded. Input and output bytes are checked before and after timing
 and again with replacement inputs.
 
