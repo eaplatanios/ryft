@@ -33,25 +33,29 @@ pre-release-replacements = [
 
 [dependencies]
 ryft-core.workspace = true
-ryft-cuda = { workspace = true, optional = true, features = ["xla", "cutile"] }
+ryft-cuda = { workspace = true, optional = true }
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
+ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-pjrt = { workspace = true, optional = true }
+ryft-triton = { workspace = true, optional = true, features = ["xla"] }
 ryft-xla = { workspace = true, optional = true }
 
 [features]
 default = ["xla"]
 xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla"]
-cuda-12 = ["xla", "ryft-xla/cuda-12"]
-cuda-13 = ["xla", "ryft-xla/cuda-13"]
+cuda = ["dep:ryft-cuda"]
+cuda-12 = ["xla", "ryft-xla/cuda-12", "dep:ryft-cuda"]
+cuda-13 = ["xla", "ryft-xla/cuda-13", "dep:ryft-cuda"]
 rocm-10 = ["xla", "ryft-xla/rocm-10"]
 tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
 metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
-# Enables the cuTile kernel compiler of `ryft-cuda` with its XLA integration, which the `cutile_kernel` example uses.
-cutile = ["xla", "dep:ryft-cuda"]
+cutile = ["cuda", "xla", "ryft-cuda/cutile", "ryft-cuda/xla"]
+mosaic = ["xla", "dep:ryft-mosaic"]
+triton = ["xla", "dep:ryft-triton"]
 
 [[example]]
 name = "stable_hlo_matmul"

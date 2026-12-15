@@ -8,8 +8,7 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::ptr;
 use std::time::Instant;
 
-use ryft_cuda as candidate;
-use ryft_cuda_before as baseline;
+use ryft::{cuda as candidate, cuda_before as baseline};
 
 use super::{ELEMENTS, Result};
 

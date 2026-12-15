@@ -6,11 +6,10 @@ use std::num::NonZeroUsize;
 
 use serde_json::json;
 
-use ryft::kernel;
-use ryft_core::{Array, ArrayType, DataType, Typed, bf16};
-use ryft_kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule};
-use ryft_mosaic::kernels::gpu::{Compiler, Error, Options};
-use ryft_xla::Array as DeviceArray;
+use ryft::kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft::mosaic::kernels::gpu::{Compiler, Error, Options};
+use ryft::xla::Array as DeviceArray;
+use ryft::{Array, ArrayType, DataType, Typed, bf16, kernel};
 
 use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
 use super::qualification::Sample;
@@ -55,10 +54,8 @@ impl Variant {
     requires = left.shape()[1] == right.shape()[1] && left.shape()[1] % WINDOW == 0,
 )]
 fn product<const WINDOW: usize, const STAGES: usize>(
-    #[input(data_type = BF16, rank = 4, block = [1, WINDOW, 8, 16], index = [batch, step, 0, 0])]
-    left: &Array,
-    #[input(data_type = BF16, rank = 4, block = [1, WINDOW, 16, 16], index = [batch, step, 0, 0])]
-    right: &Array,
+    #[input(data_type = BF16, rank = 4, block = [1, WINDOW, 8, 16], index = [batch, step, 0, 0])] left: &Array,
+    #[input(data_type = BF16, rank = 4, block = [1, WINDOW, 16, 16], index = [batch, step, 0, 0])] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0], 8, 16], block = [1, 8, 16], index = [batch, 0, 0])]
     output: &mut Array,
 ) {
@@ -86,10 +83,8 @@ fn product<const WINDOW: usize, const STAGES: usize>(
 /// contracting tile index and a final window can contain fewer than `WINDOW` complete tiles.
 #[kernel(grid(batch = left.shape()[0]), requires = left.shape()[1] == right.shape()[1])]
 fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
-    #[input(data_type = BF16, rank = 4, block = [1, TILES, 8, 16], index = [batch, 0, 0, 0])]
-    left: &Array,
-    #[input(data_type = BF16, rank = 4, block = [1, TILES, 16, 16], index = [batch, 0, 0, 0])]
-    right: &Array,
+    #[input(data_type = BF16, rank = 4, block = [1, TILES, 8, 16], index = [batch, 0, 0, 0])] left: &Array,
+    #[input(data_type = BF16, rank = 4, block = [1, TILES, 16, 16], index = [batch, 0, 0, 0])] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0], 8, 16], block = [1, 8, 16], index = [batch, 0, 0])]
     output: &mut Array,
 ) {
@@ -206,6 +201,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
     if reverse {
         variants.reverse();
     }
+
     let target = runner.mosaic_target();
     let programs = variants
         .into_iter()
@@ -226,6 +222,7 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                 }
                 result => result.unwrap(),
             };
+
             let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
             let depth = report.effective_schedule().buffering_depth().map_or(0, NonZeroUsize::get);
             let binding = runner.binding_for(&[&definition], schedule).unwrap();
@@ -235,9 +232,11 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                 })
                 .unwrap();
             let inputs = program.upload_inputs(samples[0].inputs());
+
             // Count the predicate and body of each loop once regardless of its trip count.
             let instructions: usize =
                 definition.body().regions().iter().map(|region| region.instructions().len()).sum();
+
             let record = json!({
                 "tiles": TILES, "batches": batches, "variant": name, "window": window, "stages": stages,
                 "requested_depth": requested_depth, "depth": depth, "instructions": instructions,
@@ -247,13 +246,16 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
                 "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
                 "reverse": reverse, "poll_ns": null,
             });
+
             Some((program, inputs, record))
         })
         .collect::<Vec<_>>();
+
     assert!(!programs.is_empty());
     for (program, inputs, _) in &programs {
         check_product(program, inputs, &samples[0]);
     }
+
     let mut times = vec![Vec::with_capacity(32); programs.len()];
     for round in 0..36 {
         for offset in 0..programs.len() {
@@ -265,9 +267,11 @@ fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
             }
         }
     }
+
     for (program, inputs, _) in &programs {
         check_product(program, inputs, &samples[0]);
     }
+
     for ((program, _, mut record), times) in programs.into_iter().zip(times) {
         let tail = program.upload_inputs(samples[1].inputs());
         check_product(&program, &tail, &samples[1]);

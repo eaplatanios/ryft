@@ -13,12 +13,13 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
 
-use ryft_core::{ArrayOperation, ArrayType, Context, DataType, NotOperation, ReferenceRead, ReferenceWrite};
-use ryft_cuda as candidate;
-use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
-use ryft_cuda_before as baseline;
-use ryft_kernels::KernelParameterAccess::{ReadOnly, WriteOnly};
-use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelSchedule, ParameterWindow};
+use ryft::cuda::kernels::cutile::{CompiledKernel, Compiler, Options, Target};
+use ryft::kernels::KernelParameterAccess::{ReadOnly, WriteOnly};
+use ryft::kernels::{Grid, KernelCallOperation, KernelDefinition, KernelSchedule, ParameterWindow};
+use ryft::{
+    ArrayOperation, ArrayType, Context, DataType, NotOperation, ReferenceRead, ReferenceWrite, cuda as candidate,
+    cuda_before as baseline,
+};
 use sha2::{Digest, Sha256};
 
 use crate::device::Device;

@@ -482,10 +482,6 @@ across several processes. Vary replay order independently, warm up each graph an
 equal weight. Use pairs from the same build to gauge placement effects. Measure ordinary launches with and
 without live graphs separately, since a graph can keep the application's memory pool warm across stream waits.
 
-From the repository root, run `python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD` on a DGX Spark
-to compare the working launcher with a Git revision. For host-only changes, add `--crossover` to submit each live
-executable through both builds. See `crates/ryft-cuda/tools/benchmarks/USAGE.md` for prerequisites and reports.
-
 On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to
 the pinned compiler for the real driver cubin test above.
 

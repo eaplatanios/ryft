@@ -3,12 +3,12 @@
 
 use pretty_assertions::assert_eq;
 
-use ryft_core::{
+use ryft::kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
+use ryft::xla::Session;
+use ryft::{
     ArrayIrType, ArrayType, BroadcastLike, CompilationTracer, Concatenate, Mul, ProgramError, Typed, ValueProjection,
     ZeroLike,
 };
-use ryft_kernels::{KernelCallContext, KernelDefinition, KernelInputBatch, KernelSchedule};
-use ryft_xla::Session;
 
 use super::cache;
 use super::execution::{DeviceRunner, Program};

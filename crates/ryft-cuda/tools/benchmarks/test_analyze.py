@@ -1,8 +1,10 @@
 """CPU-only checks of the comparisons most sensitive to capture and submission order."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from analyze import compare, contrasts, validate_generation
+from analyze import compare, contrasts, crossover_summary, ordinary_reports, validate_generation
 
 
 class ComparisonTests(unittest.TestCase):
@@ -78,7 +80,34 @@ class ComparisonTests(unittest.TestCase):
         result = compare(rows)
         self.assertEqual(result["event_before_us"], 62.5)
         self.assertEqual(result["event_after_us"], 75)
-        self.assertEqual(result["event_delta_pct"], 20)
+        self.assertAlmostEqual(result["event_delta_pct"], 20)
+
+    def test_ordinary_reports(self):
+        # The slowest process contributes to the pooled change and range. Each process contributes
+        # just one percentage to the median, regardless of its baseline time.
+        rows = []
+        for run, (before, after) in enumerate(((10, 9), (20, 20), (50, 51), (100, 120))):
+            for generation, pair in enumerate(("AB", "BA") * 4 + ("AA", "BB")):
+                if run % 2:
+                    pair = pair[::-1]
+                left, right = (before, after) if pair == "AB" else (after, before)
+                if generation >= 8:
+                    right = 1000
+                row = dict(workload="fixed", run=run, generation=generation, pair=pair, case="shifted",
+                           offset=generation // 4 % 2, host0=1, host1=1, event0=left, event1=right,
+                           total0=left + 1, total1=right + 1)
+                if generation < 8:
+                    rows.append(dict(row, phase="first", mode="direct", burst=1))
+                rows.append(dict(row, phase="mixed", mode="replay", burst=64))
+
+        with tempfile.TemporaryDirectory() as directory:
+            result, = ordinary_reports(Path(directory), rows, 4)
+        self.assertEqual(result["event_delta_pct"], 11.1111)
+        self.assertEqual(result["event_run_median_pct"], 1)
+        self.assertEqual(result["event_run_min_pct"], -10)
+        self.assertEqual(result["event_run_max_pct"], 20)
+        self.assertEqual(result["host_run_median_pct"], 0)
+        self.assertEqual(result["total_run_median_pct"], 0.9804)
 
     def test_contrasts(self):
         # Only the captured executable changes the time. Swapping submitters reverses the apparent gain.
@@ -91,6 +120,21 @@ class ComparisonTests(unittest.TestCase):
         change = contrasts([dict(eventAA=120, eventAB=100, eventBA=120, eventBB=100)], "event")
         self.assertEqual(change["capture_pct"], 0)
         self.assertAlmostEqual(change["host_pct"], -100 / 6)
+
+    def test_crossover_summary(self):
+        # Each host submits both graphs. Only the last process has a large submission penalty.
+        rows = []
+        for run, after in enumerate((99, 100, 102, 119)):
+            for pair in ("AB", "BA") * 4 + ("AA", "BB"):
+                times = (100, after, 200, 2 * after) if pair in ("AB", "BA") else (100, 500, 100, 500)
+                cells = {metric + cell: value for metric in ("host", "event", "total")
+                         for cell, value in zip(("AA", "AB", "BA", "BB"), times)}
+                rows.append(dict(phase="mixed", case="shifted", run=run, pair=pair, **cells))
+
+        event = next(row for row in crossover_summary(rows, 4) if row["metric"] == "event")
+        self.assertAlmostEqual(event["median_host_pct"], 1)
+        self.assertAlmostEqual(event["mean_host_pct"], 5)
+        self.assertAlmostEqual((event["low_pct"] + event["high_pct"]) / 2, 5)
 
 
 if __name__ == "__main__":

@@ -161,7 +161,7 @@ def compare(rows):
         before, after = [mean(r[metric + str(r["pair"].index(version))] for r in rows) for version in "AB"]
         result[f"{metric}_before_us"] = round(before, 6)
         result[f"{metric}_after_us"] = round(after, 6)
-        result[f"{metric}_delta_pct"] = round(100 * (after / before - 1), 4)
+        result[f"{metric}_delta_pct"] = 100 * (after / before - 1)
     return result
 
 
@@ -188,12 +188,24 @@ def ordinary_reports(directory, rows, runs):
                                       n=len(samples), **values))
             continue
 
+        # Each process balances capture order and offset. Summarize its relative change before rounding
+        # so a slow process has no extra weight in the median. Keep every pair in the pooled comparison.
+        per_run = [compare([r for r in pairs if r["run"] == run]) for run in range(runs)]
         stats = compare(pairs)
+        for metric in METRICS:
+            changes = [sample[f"{metric}_delta_pct"] for sample in per_run]
+            stats[f"{metric}_run_median_pct"] = median(changes)
+            stats[f"{metric}_run_min_pct"] = min(changes)
+            stats[f"{metric}_run_max_pct"] = max(changes)
         results.append({**label, **stats})
-        for axis in ("run", "pair", "offset"):
+
+        for run, sample in enumerate(per_run):
+            breakdown.append({**label, "axis": "run", "value": run, **sample})
+        for axis in ("pair", "offset"):
             for value in sorted({r[axis] for r in pairs}):
                 subset = [r for r in pairs if r[axis] == value]
                 breakdown.append({**label, "axis": axis, "value": value, **compare(subset)})
+
         if label["mode"] == "replay":
             for family in ("same", "different"):
                 sample = [r for r in group if (r["pair"][0] == r["pair"][1]) == (family == "same")]
@@ -201,6 +213,11 @@ def ordinary_reports(directory, rows, runs):
                 gaps = [100 * abs(r["event1"] - r["event0"]) / mean([r["event0"], r["event1"]]) for r in sample]
                 controls.append(dict(**label, family=family, pairs=len(gaps), median_abs_pct=round(median(gaps), 4),
                                      max_abs_pct=round(max(gaps), 4), at_least_5_pct=sum(g >= 5 for g in gaps)))
+
+    for row in results + breakdown:
+        for name, value in row.items():
+            if name.endswith("_pct"):
+                row[name] = round(value, 4)
     write(directory / "summary.csv", results)
     write(directory / "breakdown.csv", breakdown)
     write(directory / "controls.csv", controls)
@@ -242,6 +259,7 @@ def crossover_summary(rows, runs):
                 result[name + "_median_abs_host_pct"] = median(abs(x["host_pct"]) for x in gaps)
                 result[name + "_median_abs_capture_pct"] = median(abs(x["capture_pct"]) for x in gaps)
                 result[name + "_same_winner"] = sum(x["original_pct"] * x["exchanged_pct"] < 0 for x in gaps)
+            result["median_host_pct"] = median(changes)
             yield result
 
 
@@ -278,7 +296,9 @@ def report(directory):
         if row["phase"] == "mixed" and row["case"] in ("shifted", "reverse"):
             print(f"{row['workload']:8} {row['case']:8} {row['mode']:6}  "
                   f"CPU {row['host_before_us']:.3f} -> {row['host_after_us']:.3f}  "
-                  f"GPU {row['event_before_us']:.3f} -> {row['event_after_us']:.3f} ({row['event_delta_pct']:+.3f}%)")
+                  f"GPU {row['event_before_us']:.3f} -> {row['event_after_us']:.3f} "
+                  f"({row['event_delta_pct']:+.3f}% pooled)  run median {row['event_run_median_pct']:+.3f}%  "
+                  f"range {row['event_run_min_pct']:+.3f}% to {row['event_run_max_pct']:+.3f}%")
     if crossed:
         summary = list(crossover_summary(crossed, runs))
         write(directory / "crossed.csv", crossed)
@@ -286,8 +306,9 @@ def report(directory):
         print("Same-graph event time by submitting host, with 95% intervals across processes")
         for row in summary:
             if row["metric"] == "event":
-                print(f"{row['phase']:6} {row['case']:8} {row['mean_host_pct']:+.4f}% "
+                print(f"{row['phase']:6} {row['case']:8} mean {row['mean_host_pct']:+.4f}% "
                       f"[{row['low_pct']:+.4f}%, {row['high_pct']:+.4f}%]  "
+                      f"run median {row['median_host_pct']:+.4f}%  "
                       f"same faster capture {row['paired_same_winner']}/{runs * 8}")
 
 

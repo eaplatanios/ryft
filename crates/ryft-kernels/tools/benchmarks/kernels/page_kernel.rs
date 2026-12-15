@@ -2,9 +2,8 @@
 //! and submits only active rows, each with a post-append length in `17..=32`. No page table crosses the
 //! device boundary. Rejection can discard the explicit outputs while readers retain both original pages.
 
-use ryft::kernel;
-use ryft_core::{Array, ArrayType, DataType, Reshape, Slice};
-use ryft_kernels::KernelDefinition;
+use ryft::kernels::KernelDefinition;
+use ryft::{Array, ArrayType, DataType, Reshape, Slice, kernel};
 
 use super::attention::attend_page;
 
@@ -12,28 +11,17 @@ use super::attention::attend_page;
 /// both row specializations can read the same token, weighted query and length arrays.
 #[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2)]
 pub(super) fn append_and_attend<const ROW: usize>(
-    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])]
-    prefix_keys: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])]
-    prefix_values: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])]
-    tail_keys: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])]
-    tail_values: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 1, 128], index = [ROW, head, 0])]
-    key: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 1, 128], index = [ROW, head, 0])]
-    value: &Array,
-    #[input(data_type = BF16, rank = 3, block = [1, 4, 128], index = [ROW, head, 0])]
-    queries: &Array,
-    #[input(data_type = U32, rank = 2, block = [1, 1], index = [ROW, 0])]
-    lengths: &Array,
-    #[output(data_type = BF16, shape = [8, 16, 128], block = [1, 16, 128], index = [head, 0, 0])]
-    keys: &mut Array,
-    #[output(data_type = BF16, shape = [8, 16, 128], block = [1, 16, 128], index = [head, 0, 0])]
-    values: &mut Array,
-    #[output(data_type = BF16, shape = [1, 32, 128], block = [1, 4, 128], index = [0, head, 0])]
-    output: &mut Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_keys: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_values: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] tail_keys: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] tail_values: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 1, 128], index = [ROW, head, 0])] key: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 1, 128], index = [ROW, head, 0])] value: &Array,
+    #[input(data_type = BF16, rank = 3, block = [1, 4, 128], index = [ROW, head, 0])] queries: &Array,
+    #[input(data_type = U32, rank = 2, block = [1, 1], index = [ROW, 0])] lengths: &Array,
+    #[output(data_type = BF16, shape = [8, 16, 128], block = [1, 16, 128], index = [head, 0, 0])] keys: &mut Array,
+    #[output(data_type = BF16, shape = [8, 16, 128], block = [1, 16, 128], index = [head, 0, 0])] values: &mut Array,
+    #[output(data_type = BF16, shape = [1, 32, 128], block = [1, 4, 128], index = [0, head, 0])] output: &mut Array,
 ) {
     let query = queries.index(0, 0).load();
     let length = lengths.load().reshape([]);

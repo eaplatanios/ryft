@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added the `cuda` feature to expose the launcher through `ryft::cuda` without requiring XLA or the cuTile compiler.
+- Added the optional `mosaic` and `triton` features to expose the kernel compilers and their XLA integrations
+  through `ryft::mosaic` and `ryft::triton`.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

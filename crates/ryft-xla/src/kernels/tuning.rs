@@ -492,7 +492,7 @@ impl KernelTuningRequest {
             return Ok(None);
         }
 
-        let end = self.identity.iter().position(|&byte| byte == 0).unwrap_or(self.identity.len());
+        let end = memchr::memchr(0, &self.identity).unwrap_or(self.identity.len());
         let (base, seeds) = self.identity.split_at(end);
         let keys = serde_json::to_vec(&Self::candidate_keys(&self.candidates, &self.compiler_configurations))?;
         let Some(prefix) = base.strip_suffix(b"]").and_then(|bytes| bytes.strip_suffix(keys.as_slice())) else {

@@ -261,8 +261,6 @@ If the transport returns the destination by consuming an event, [`KernelReadback
 event to an execution. You supply the event and functions to check readiness, wait for completion and convert
 errors. If `enqueue_readback` returns that execution, `let readback = pending.r#await()?;` gives you the completed
 `KernelReadback`. Call `readback.into_buffer()` to recover the original allocation as `Some(buffer)`.
-In a Ryft checkout, see `crates/experimental/src/kernels/readback.rs` for the PJRT adapter and
-`crates/experimental/src/kernels/pages.rs` for the transfer comparison.
 
 ### Waiting for a Short Kernel
 

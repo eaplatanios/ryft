@@ -46,6 +46,8 @@ def prepare(workspace, baseline):
     root, count = re.subn(r"(?ms)^members\s*=\s*\[.*?\]", 'members = ["crates/ryft*"]', root)
     if count != 1:
         raise ValueError("unexpected workspace membership declaration")
+
+    # The benchmark inherits ryft, whose optional compiler features need the full dependency table.
     (workspace / "Cargo.toml").write_text(root)
 
     # Compare launchers with one compiler. Both copies validate the manifest against its source digest.
@@ -61,8 +63,19 @@ def prepare(workspace, baseline):
     shutil.copy2(HERE.parents[1] / "Cargo.toml", current)
     shutil.copytree(current / "src/kernels", earlier / "src/kernels")
     shutil.copy2(current / "Cargo.toml", earlier)
+
+    # Only this private copy of ryft exposes the second launcher. Never write through a checkout symlink.
+    facade = crates / "ryft"
+    shutil.copytree(ROOT / "crates/ryft/src", facade / "src")
+    shutil.copy2(ROOT / "crates/ryft/Cargo.toml", facade)
+    (facade / "examples").symlink_to(ROOT / "crates/ryft/examples", target_is_directory=True)
+    with (facade / "Cargo.toml").open("a") as manifest:
+        manifest.write('\n[dependencies.ryft-cuda-before]\n'
+                       'path = "../ryft-cuda-before"\nfeatures = ["cutile"]\n')
+    with (facade / "src/lib.rs").open("a") as library:
+        library.write("\npub use ryft_cuda_before as cuda_before;\n")
     for crate in (ROOT / "crates").glob("ryft*"):
-        if crate.name not in (current.name, earlier.name) and (crate / "Cargo.toml").is_file():
+        if crate.name not in (current.name, earlier.name, facade.name) and (crate / "Cargo.toml").is_file():
             (crates / crate.name).symlink_to(crate, target_is_directory=True)
 
     # Cargo checks timestamps in the shared build directory. An older baseline or working tree can
@@ -70,8 +83,8 @@ def prepare(workspace, baseline):
     for crate in (earlier, current):
         (crate / "src/lib.rs").touch()
 
-    # Hash the original inputs before renaming the baseline or enabling any instrumentation.
-    sources = {str(path.relative_to(workspace)): digest(path) for crate in (earlier, current)
+    # Hash the private facade and the original CUDA inputs before renaming or instrumenting either launcher.
+    sources = {str(path.relative_to(workspace)): digest(path) for crate in (earlier, current, facade)
                for path in [crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs"))]}
     manifest = earlier / "Cargo.toml"
     manifest.write_text(manifest.read_text().replace('name = "ryft-cuda"', 'name = "ryft-cuda-before"', 1))

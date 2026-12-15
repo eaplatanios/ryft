@@ -1869,7 +1869,9 @@ dependencies = [
  "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
+ "ryft-mosaic",
  "ryft-pjrt",
+ "ryft-triton",
  "ryft-xla",
 ]
 

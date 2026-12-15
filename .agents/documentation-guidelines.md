@@ -125,6 +125,8 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Write README examples for a Cargo project using crates.io. Prefer the `ryft` crate and name the features the example
   uses, including when to disable defaults. Use a published subcrate directly when it better fits the example. Match
   imports to the stated dependencies. Reserve local checkout paths for contributor instructions and test fixtures.
+- Keep references to code under `tools/` out of published READMEs. Document contributor commands and prerequisites in
+  `USAGE.md` alongside the relevant tools.
 - In published READMEs, use absolute links for destinations outside the page. Across the workspace, link to other
   crates' READMEs at `https://github.com/eaplatanios/ryft/blob/main/crates/<directory>/README.md`. For `ryft`, use
   `https://github.com/eaplatanios/ryft/blob/main/README.md`. Keep section anchors when linking to specific examples.

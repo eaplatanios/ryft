@@ -6,7 +6,7 @@ readme = "README.md"
 include = [
     "src/**/*",
     "tools/*.py",
-    "tools/README.md",
+    "tools/USAGE.md",
     "Cargo.toml",
     "CHANGELOG.md",
     "README.md",

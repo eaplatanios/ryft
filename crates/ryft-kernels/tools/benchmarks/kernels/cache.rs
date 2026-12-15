@@ -6,10 +6,9 @@
 
 use pretty_assertions::assert_eq;
 
-use ryft::kernel;
-use ryft_core::{Array, ArrayType, DataType, bf16};
-use ryft_kernels::KernelDefinition;
-use ryft_xla::Array as DeviceArray;
+use ryft::kernels::KernelDefinition;
+use ryft::xla::Array as DeviceArray;
+use ryft::{Array, ArrayType, DataType, bf16, kernel};
 
 use super::attention::fused_paged_decode;
 use super::qualification::Sample;
@@ -186,18 +185,12 @@ pub(super) fn initial_state() -> [Array; 2] {
         && rows.shape()[0] == 4 && offsets.shape()[0] == 4,
 )]
 fn append(
-    #[inout(data_type = BF16, rank = 4, block = [1, 1, 16, 128], index = [head, page, 0, 0])]
-    keys: &mut Array,
-    #[inout(data_type = BF16, rank = 4, block = [1, 1, 16, 128], index = [head, page, 0, 0])]
-    values: &mut Array,
-    #[input(data_type = BF16, rank = 3)]
-    key: &Array,
-    #[input(data_type = BF16, rank = 3)]
-    value: &Array,
-    #[input(data_type = U32, rank = 1, block = [1], index = [page])]
-    rows: &Array,
-    #[input(data_type = U32, rank = 1, block = [1], index = [page])]
-    offsets: &Array,
+    #[inout(data_type = BF16, rank = 4, block = [1, 1, 16, 128], index = [head, page, 0, 0])] keys: &mut Array,
+    #[inout(data_type = BF16, rank = 4, block = [1, 1, 16, 128], index = [head, page, 0, 0])] values: &mut Array,
+    #[input(data_type = BF16, rank = 3)] key: &Array,
+    #[input(data_type = BF16, rank = 3)] value: &Array,
+    #[input(data_type = U32, rank = 1, block = [1], index = [page])] rows: &Array,
+    #[input(data_type = U32, rank = 1, block = [1], index = [page])] offsets: &Array,
 ) {
     let row = rows.load().reshape([]);
     let offset = offsets.load().reshape([]);

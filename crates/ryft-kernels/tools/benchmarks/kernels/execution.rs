@@ -8,22 +8,25 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use ryft_core::{
+use ryft::cuda::kernels::cutile;
+use ryft::cuda::xla::{CuTileCustomCallAdapter, runtime_provider};
+use ryft::kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
+use ryft::mosaic::kernels::gpu;
+use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
+use ryft::pjrt::{Client, Value as PjrtValue};
+use ryft::triton::kernels as triton;
+use ryft::triton::xla::TritonCustomCallAdapter;
+use ryft::xla::{
+    Array as XlaArray, CompilationOptions, Error, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter,
+    KernelTarget, RuntimeExtensions, Session, Value,
+};
+use ryft::{
     Array, ArrayIrType, ArrayType, CompilationCacheDomain, CompilationTracer, Device, DeviceMesh, ExecutableFunction,
     Execution, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, StagedFunction, Typed,
 };
-use ryft_cuda::kernels::cutile;
-use ryft_kernels::{KernelCompiler, KernelDefinition, KernelSchedule};
-use ryft_mosaic::kernels::gpu;
-use ryft_pjrt::{Client, Value as PjrtValue};
-use ryft_triton::kernels as triton;
-use ryft_xla::{
-    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter, KernelTarget,
-    RuntimeExtensions, Session, Value,
-};
 
 #[cfg(feature = "benchmark-cuda")]
-use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator};
+use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, load_cuda_13_plugin};
 
 use super::qualification::Sample;
 
@@ -69,7 +72,7 @@ impl DeviceRunner {
                 triton::Target::Cuda { major, minor },
                 triton::Options::default(),
                 schedule,
-                ryft_triton::xla::TritonCustomCallAdapter,
+                TritonCustomCallAdapter,
             ),
             Backend::CuTile => {
                 let assembler = env::var_os("RYFT_CUTILE_TILEIRAS")
@@ -81,7 +84,7 @@ impl DeviceRunner {
                     cutile::Target::new(major, minor).unwrap(),
                     cutile::Options::default(),
                     schedule,
-                    ryft_cuda::xla::CuTileCustomCallAdapter,
+                    CuTileCustomCallAdapter,
                 )
             }
             Backend::Mosaic => binding(
@@ -90,7 +93,7 @@ impl DeviceRunner {
                 self.mosaic_target(),
                 gpu::Options::default(),
                 schedule,
-                ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
+                MosaicGpuCustomCallAdapter,
             ),
         }
     }
@@ -102,7 +105,7 @@ impl DeviceRunner {
         input_types: Vec<ArrayIrType>,
         binding: KernelCompilerBinding,
         function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
-    ) -> Result<Program, ryft_xla::Error> {
+    ) -> Result<Program, Error> {
         let producer = self.session()?;
         let options = CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding);
         let start = Instant::now();
@@ -145,13 +148,13 @@ impl DeviceRunner {
     }
 
     /// Triton and cuTile execute through the Ryft CUDA launcher. Mosaic uses the native XLA provider.
-    fn session(&self) -> Result<Session, ryft_xla::Error> {
+    fn session(&self) -> Result<Session, Error> {
         let mut builder = Session::builder().client(self.client);
         if matches!(self.backend, Backend::Triton | Backend::CuTile) {
             // SAFETY: Only verified local images and their matching buffer ABIs run on this client. The fixtures
             // keep inputs live through completion, disable graph capture and reload only their own executables.
             // The shared client and its device context outlive every session.
-            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+            let provider = unsafe { runtime_provider() };
             builder = builder.runtime_extensions(RuntimeExtensions::new().with_provider(provider)?);
         }
         builder.build()
@@ -220,7 +223,7 @@ impl Program {
     }
 
     /// Keep the inputs alive through asynchronous completion.
-    pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, ryft_xla::Error> {
+    pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, Error> {
         self.executable.execute_async(&self.session, inputs.into_iter().map(Value::Array).collect())
     }
 
@@ -273,7 +276,7 @@ pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
 #[cfg(feature = "benchmark-cuda")]
 fn cuda_client() -> &'static Client<'static> {
     Session::builder()
-        .plugin(ryft_pjrt::load_cuda_13_plugin().expect("failed to load the PJRT CUDA 13 plugin"))
+        .plugin(load_cuda_13_plugin().expect("failed to load the PJRT CUDA 13 plugin"))
         .client_options(ClientOptions::GPU(GpuClientOptions {
             allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
             ..Default::default()

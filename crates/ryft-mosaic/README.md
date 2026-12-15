@@ -188,9 +188,8 @@ at compute capability 12.1 rejects this protocol. Use explicit tracing for resou
 ## Further reading
 
 The [`ryft-kernels`][ryft-kernels] crate and its rustdoc describe how to write, verify and interpret portable
-kernels for the Mosaic GPU compiler. [Pinned surface review tooling][tools]
-detects upstream GPU source changes without accepting them automatically. The [Mosaic GPU contract][xla-sys-mosaic]
-describes the native runtime requirements. The upstream ABI remains experimental.
+kernels for the Mosaic GPU compiler. The [Mosaic GPU contract][xla-sys-mosaic] describes the native runtime
+requirements. The upstream ABI remains experimental.
 
 [authoring]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring.rs
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
@@ -201,5 +200,4 @@ describes the native runtime requirements. The upstream ABI remains experimental
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
-[tools]: https://docs.rs/crate/ryft-mosaic/latest/source/tools/README.md
 [xla-sys-mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#mosaic-gpu-contract
