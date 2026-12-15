@@ -83,6 +83,11 @@
 //! function takes the logical types of the inputs, checks them against the input annotations and the `requires`
 //! constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
+//! A kernel with [peer bindings](peers) generates only a definition module. Its `definition` function takes the types
+//! of the local inputs and returns a [`PeerKernel`]. Both devices run the same body. An `#[input(peer = local)]`
+//! reference reads the other device's `local` array. An `#[output(peer, ...)]` reference writes a complete result
+//! for the other device. Neither body may read that result during the call.
+//!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
@@ -502,6 +507,7 @@ pub mod mappings;
 pub mod memory;
 pub mod operations;
 pub mod pages;
+pub mod peers;
 pub mod pipeline;
 pub mod readback;
 pub mod scheduling;
@@ -550,6 +556,7 @@ pub use operations::{
     KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
+pub use peers::{PeerBinding, PeerKernel};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};

@@ -10,7 +10,9 @@ direct measurement of copy and compute overlap remain open.
 Mosaic copy path. The [B200 qualification](#b200-qualification) adds fixed series of tensor memory products,
 bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-persistent-workers) adds
 checked cyclic grids and exact schedule replay. Both machines favor static assignment.
-[Phase 8](#phase-8--one-native-device-communication-path) now has an explicit two-rank CUDA provider.
+[Phase 8](#phase-8--one-native-device-communication-path) has a two-rank CUDA provider and
+[direct peer access in cuTile](#phase-8a--immutable-peer-inputs-in-cutile). The provider remains
+faster for the [B200 gather and product](#direct-peer-access-on-b200).
 Hardware qualification still needs Hopper and AMD GPUs.
 The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
@@ -36,7 +38,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 5     | Rotating tile loop and warp roles          | Bounded warp roles tested on B200    |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
-| 8     | Native device communication                | Two-rank provider, then Phases 8A–D |
+| 8     | Native device communication                | Direct access, then synchronization  |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
@@ -317,8 +319,8 @@ exclusive access until both completion events succeed or both ranks are quaranti
 [Pipeline cancellation](crates/ryft-kernels/src/pipeline.rs) drains work without publishing either result.
 
 Keep ordinary XLA as the baseline. The [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
-still coordinates host transfers. This qualification covers a fixed library composition. It does not
-add a device-side collective to `#[kernel]`, extend local-mesh admission, or cover independent processes.
+still coordinates host transfers. Direct device access uses a separate paired definition and launcher.
+Ordinary local-mesh admission is unchanged. Both GPU paths require a single process.
 
 - [x] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
       explicit XLA communication, separate communication and compute, and overlapped execution. Include a
@@ -337,32 +339,53 @@ close this phase.
 
 ### Phase 8A — Immutable peer inputs in cuTile
 
-- [ ] Give a kernel a checked read-only view of an input on the other rank of a local pair. Bind the
+**Verified on two B200s.** The [macro](crates/ryft-macros/src/kernels/mod.rs) accepts
+`#[input(peer = local)]` on an immutable reference. Supply only local input types to `definition`.
+The resulting [PeerKernel](crates/ryft-kernels/src/peers.rs) retains the physical body and a binding
+for every peer parameter. Run it with `interpret` on the host or compile it with
+[`Compiler::compile_peer`](crates/ryft-cuda/src/kernels/cutile/compiler.rs). The
+[paired launcher](crates/ryft-cuda/src/collectives/peers.rs) requires 64-bit Linux, CUDA 13, an NVLink pair
+and matching SM 100 or 103 targets. SM 103 has no hardware qualification yet.
+
+- [x] Give a kernel a checked read-only view of an input on the other rank of a local pair. Bind the
       two ranks and their local inputs together. Keep normal local calls and dispatch independent.
       Reject aliases with writable parameters, stale bindings and unsupported targets before launch.
-- [ ] Use [Tile IR 13.5 unicast views](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication)
-      for peer loads. Preserve 13.3 for ordinary kernels. Validate peer placement on artifact reload.
-      Keep physical addresses and CUDA resources out of the definition and serialized artifacts.
-- [ ] Map the inputs on two NVLink peers, complete both uploads before issue and retain storage through
+- [x] Use [Tile IR 13.5 unicast views](https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication)
+      for peer loads. Preserve 13.3 for ordinary kernels. Serialize the bindings beside the versioned
+      kernel source, validate them on decode and check them against the artifact on reload. Keep physical
+      addresses and CUDA resources out of the definition and serialized artifacts.
+- [x] Map the inputs on two NVLink peers, complete both uploads before issue and retain storage through
       both completions. Check reversed device order, distinct shards, reuse, host interpretation and
       failure paths. Verify direct reads on B200 without a host gather or a separate communication kernel.
 
 ### Phase 8B — Remote writes and synchronization
 
-- [ ] Prove disjoint destinations and model publication, visibility, consumption and slot reuse across
-      ranks. Start with one writer per slot and no concurrent readers. Require an explicit protocol for
-      consumption within a launch. Keep local completion tokens distinct from cross-device signals.
-- [ ] Add system-scoped release and acquire operations with alias fences where needed. Establish forward
-      progress before admitting waits. Reject divergent participants, stale signals, circular waits and
-      schedules that can strand a producer. Test skew, cancellation and partial issue on a bounded protocol.
+- [x] Support `#[output(peer, ...)]` for a complete result written into a separate buffer on the receiving
+      device. Check initialization and disjoint writes. Reject reads, swaps and accumulation. Use one writer
+      per result. Publish only after both completion events and drain cancellation before reusing storage.
+- [x] Test a [bounded publication protocol](#bounded-publication-experiment) in isolation on B200.
+      Publish a copy with system-scoped release, check it with system-scoped acquire and fall back to
+      immutable inputs when the copy is unavailable. Exercise skew, cancellation and partial issue.
+- [ ] Generalize the proof of which slots cover a consumer's reads. Include scratch layout, producer
+      grid, signal lifetime and reset order in lowering, resource limits, artifact identity and replay.
+      Use alias fences for distinct virtual addresses when needed. Keep local completion tokens distinct
+      from cross-device signals. Check independent inputs and precision policies before adoption.
+- [ ] Establish forward progress before admitting waits or exposing synchronization to authors. Reject
+      divergent participants, stale signals, circular waits and schedules that can strand a producer.
+      The nonblocking experiment has no such wait.
 
 ### Phase 8C — Fused collective computation
 
-- [ ] Express a two-rank gather and matrix product inside `#[kernel]`. Check gathered values and F32
+- [x] Express a two-rank gather and matrix product inside `#[kernel]`. Check gathered values and F32
       products independently for both ranks and generations. Measure remote traffic and repeated loads.
-- [ ] Compare with the [qualified provider](#b200-qualification) and ordinary XLA using matched work,
+- [x] Compare with the [qualified provider](#b200-qualification) and ordinary XLA using matched work,
       resident inputs, both execution orders, startup, completion, teardown and retained memory.
       Keep the explicit provider available when the fused path loses.
+
+The [direct kernel](crates/ryft-kernels/tools/benchmarks/collective/peer.rs) matches both generations
+exactly. [The measurements](#direct-peer-access-on-b200) show that it reads the same remote shard
+33 times. Keep the overlapped provider for this workload. Revisit the choice after a bounded reuse
+protocol beats the overlapped provider in both execution orders.
 
 ### Phase 8D — Broader communication support
 
@@ -1415,9 +1438,9 @@ rank per submission. Every timed remote product followed its receive. The local 
 72.85% of NCCL kernel time across the 72 overlapped rank calls and zero in the serial control.
 The intersection includes waiting inside NCCL. Each rank needs 32 MiB of peer data per call.
 
-The [hardware test](crates/ryft-cuda/tests/collectives.rs) also covered reversed rank order, cancellation,
-stale generations and replacement. [Host tests](crates/ryft-cuda/src/collectives/mod.rs) injected partial
-issue, failed upload, delayed progress, polling errors, forgotten submissions, timeout and teardown errors.
+The [two-GPU test](crates/ryft-cuda/src/collectives/mod.rs) also covered reversed rank order, cancellation,
+stale generations and replacement. The host tests in the same module covered partial submission, failed uploads,
+delayed progress, polling errors, forgotten submissions, timeouts and teardown errors.
 Failure to establish completion quarantines both ranks until process exit. The 30-second polling limit
 does not interrupt a blocking vendor call. No live GPU or network fault was injected.
 
@@ -1436,6 +1459,68 @@ a host callback publishing an atomic flag. All nine combinations returned the ri
 using callbacks produced reports. A callback after allocation reproduced the early-access warning and one
 before release reproduced the late-access warning. This narrows the issue to ordering across streams and
 host threads. Keep the PJRT path open until its complete dependency chain has been verified.
+
+#### Direct peer access on B200
+
+The [hardware test](crates/ryft-cuda/src/collectives/peers.rs) ran on two NVLink-connected B200s
+with CUDA driver 595.91.07 and `tileiras` 13.5.79. Each device read its peer's immutable input,
+subtracted it from the local input, and wrote the local input directly into a result owned by its peer.
+The results matched the host interpreter in both device orders, including after artifact restoration
+and replacement uploads. A failed validation preserved the previous generation. Cancellation discarded
+both results. Compute Sanitizer 13.2 memcheck reported zero errors with API checking enabled.
+
+The [fused comparison](crates/ryft-kernels/tools/benchmarks/collective/USAGE.md#run-the-ryft-provider)
+used the same shapes, generation policy and independent NumPy references as the provider comparison
+above. All gathered values and every product element matched on both devices before and after timing.
+The Rust processes ran in provider then peer order and then peer then provider order. Both peer processes
+produced the same cubin. Each column reports median host time in µs over 36 resident calls after warmup.
+
+| Path                                    | Forward | Reverse |
+|-----------------------------------------|--------:|--------:|
+| XLA, one compiled collective and product |  378.83 |  376.83 |
+| XLA, separate calls                     |  477.73 |  472.15 |
+| NCCL then one cuBLAS product            |  272.79 |  272.54 |
+| NCCL and cuBLAS, two serial products    |  295.81 |  295.33 |
+| NCCL and cuBLAS, local product overlaps |  255.72 |  254.50 |
+| Ryft, two serial products               |  293.88 |  293.65 |
+| Ryft, local product overlaps            |  251.66 |  252.90 |
+| Ryft, one cuTile kernel per device      | 2565.92 | 2565.23 |
+
+The cuTile path took 1.79–1.80 s to define and compile, 646–657 ms to initialize and upload,
+2.61 ms for its first call and 272–278 ms to release. It used 256 MiB plus a four-byte rank per GPU
+before allocation rounding. The paired launcher checks 16-byte base alignment before launch. This
+enabled vector loads and stores. The initial 128 × 64 × 32 schedule took 7.77 ms. The best of the
+tested schedules used 128 × 128 × 128 tiles.
+
+A separate Nsight Systems trace of the same binary and cubin showed one kernel per GPU for all 47
+submissions, with no additional transfers or fills in the resident interval. NVLink data counters
+across all 18 links increased by 1,056 MiB per rank per call in each direction. The fused kernel reads
+the 32 MiB peer shard once for the gather and again for each of 32 product column tiles. The overlapped
+provider transfers it once and remains about ten times faster.
+
+#### Bounded publication experiment
+
+A separate cuTile prototype assigned 2,048 extra blocks per device to copy the local input into the
+other GPU's storage. Each block wrote 16 KiB, then released one flag at system scope. The consumer
+checked all 64 flags for its 128 rows once with system-scoped acquire. It used the copy only when
+all flags were set. Otherwise it read the immutable peer input. Writers and readers used one virtual
+address per allocation. The host cleared both flag arrays before either launch, after both previous
+completions. The extra storage per rank was 32 MiB for the copy and 8 KiB for the flags.
+
+The two process orders gave 2,246.19 and 2,249.99 µs with staging against 2,565.82 and 2,565.23 µs
+with direct reads. The staged timing included flag reset. NVLink counters fell from 1,056 to 32.06 MiB
+per rank per call in each direction. Delaying the second launch by 10 ms raised the first GPU's incoming
+traffic to 1,088.06 MiB as it used the fallback. Both generations still matched on both devices.
+The first GPU also completed with the second launch deliberately withheld. An injected submission error
+then prevented publication and reuse. Cancellation drained both ranks and discarded the results.
+Compute Sanitizer memcheck reported zero errors. No real hardware failure was induced.
+
+The prototype assumed this exact grid, tile coverage and scratch layout. A separate trial with regular
+partition views and a running matrix accumulator reached 2,018 µs on the integer-valued inputs. It
+does not establish that arbitrary windows can omit masks or that changing accumulation preserves
+rounding for general inputs. None of these variants beat the overlapped provider. Keep the direct
+kernel as the reproducible comparison. Leave the specialized communication protocol outside the
+production compiler until it has a general proof and a competitive workload.
 
 ### Verification and remaining scope
 

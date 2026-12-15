@@ -8,6 +8,9 @@ use ryft_core::bf16;
 use ryft_cuda::collectives::{CudaAllGatherMatmul, CudaCollectiveGeneration, CudaCollectiveSchedule};
 use ryft_kernels::KernelPending;
 
+#[cfg(feature = "cutile")]
+mod peer;
+
 const WIDTH: usize = 4096;
 const PERIOD: usize = 251;
 
@@ -58,13 +61,18 @@ impl Inputs {
         provider.submit(generation, schedule).unwrap().r#await().unwrap();
         for rank in 0..2 {
             let (gathered, product) = provider.download(generation, rank).unwrap();
-            assert!(gathered == self.left[i], "invalid gather on rank {rank}");
-            assert_eq!(product.len(), gathered.len());
-            let reference = self.references[i][rank].chunks_exact(PERIOD);
-            for (row, (values, expected)) in product.chunks_exact(WIDTH).zip(reference).enumerate() {
-                for chunk in values.chunks(PERIOD) {
-                    assert_eq!(chunk, &expected[..chunk.len()], "rank {rank} row {row}");
-                }
+            self.check(i, rank, &gathered, &product);
+        }
+    }
+
+    /// Check each full matrix on the host using the common independent reference.
+    fn check(&self, i: usize, rank: usize, gathered: &[bf16], product: &[f32]) {
+        assert!(gathered == self.left[i], "invalid gather on rank {rank}");
+        assert_eq!(product.len(), gathered.len());
+        let reference = self.references[i][rank].chunks_exact(PERIOD);
+        for (row, (values, expected)) in product.chunks_exact(WIDTH).zip(reference).enumerate() {
+            for chunk in values.chunks(PERIOD) {
+                assert_eq!(chunk, &expected[..chunk.len()], "rank {rank} row {row}");
             }
         }
     }

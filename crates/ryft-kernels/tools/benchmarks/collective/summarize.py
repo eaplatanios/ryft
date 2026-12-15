@@ -53,13 +53,28 @@ def add_provider(directory, summary):
     if result["resident_bytes_per_rank"] != 16 * summary["settings"]["size"] ** 2:
         raise ValueError("unexpected provider resident storage")
     summary["provider"] = {k: result[k] for k in ("binary_sha256", "resident_bytes_per_rank")}
-    names = ["ryft_serial", "ryft_overlap"]
-    for reverse, trial in zip((False, True), result["trials"], strict=True):
-        process = "provider-reverse" if reverse else "provider"
+    add_trials(summary, result["trials"], "provider", ["ryft_serial", "ryft_overlap"])
+    if "peer" in result:
+        peer = result["peer"]
+        if peer["resident_bytes_per_rank"] != result["resident_bytes_per_rank"] + 4:
+            raise ValueError("unexpected peer resident storage")
+        summary["peer"] = dict(resident_bytes_per_rank=peer["resident_bytes_per_rank"])
+        add_trials(summary, peer["trials"], "peer", ["ryft_peer"])
+
+
+def add_trials(summary, trials, label, names):
+    """Keep compilation separate and require the same peer kernel in both processes."""
+    for reverse, trial in zip((False, True), trials, strict=True):
+        process = label + ("-reverse" if reverse else "")
         costs = {key: trial[key] for key in ("setup_ns", "first_call_ns", "close_ns")}
+        if label == "peer":
+            costs["compile_ns"] = trial["compile_ns"]
+            digest = trial["cubin_sha256"]
+            if not re.fullmatch("[0-9a-f]{64}", digest) or summary["peer"].setdefault("cubin_sha256", digest) != digest:
+                raise ValueError("invalid or inconsistent peer cubin")
         if trial["reverse"] is not reverse or any(type(t) is not int or t <= 0 for t in costs.values()):
             raise ValueError("invalid provider order or setup measurements")
-        summary["processes"][process] = dict(costs, first=names[int(reverse)])
+        summary["processes"][process] = dict(costs, first=names[-1 if reverse else 0])
         for name in names:
             times = trial[name]
             if len(times) != 36 or any(type(t) is not int or t <= 0 for t in times):

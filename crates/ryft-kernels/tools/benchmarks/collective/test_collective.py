@@ -7,8 +7,10 @@ import unittest
 
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import inspect_trace
+import provider
 import summarize
 
 
@@ -89,6 +91,17 @@ class CollectiveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incompatible"):
                 summarize.summarize(root, False)
 
+    def test_check_fabric(self):
+        # The CUDA order differs from the physical order, and the topology header includes terminal formatting.
+        devices = "0, GPU-a\n2, GPU-b\n3, GPU-c\n"
+        topology = "\t\x1b[4mGPU0 GPU2 GPU3\x1b[0m\nGPU0 X SYS SYS\nGPU2 SYS X NV18\nGPU3 SYS NV18 X\n"
+        with patch("provider.subprocess.check_output", side_effect=[devices, topology]):
+            provider.check_fabric(["c", "b"])
+        for order, matrix in [(["a", "b"], topology), (["c", "b"], topology.replace("NV18", "SYS", 1))]:
+            with self.subTest(order=order), patch("provider.subprocess.check_output", side_effect=[devices, matrix]):
+                with self.assertRaisesRegex(ValueError, "NVLink"):
+                    provider.check_fabric(order)
+
     def test_provider(self):
         base = trial("xla")
         settings = summarize.validate(base, "xla", False, False)
@@ -108,7 +121,17 @@ class CollectiveTest(unittest.TestCase):
             report = replay()
             self.assertEqual(report["calls"]["ryft_serial"][0], dict(reverse=False, median_ns=18.5, p95_ns=35))
             self.assertEqual(report["processes"]["provider-reverse"]["first"], "ryft_overlap")
+            peer_rows = [dict(reverse=reverse, compile_ns=12, setup_ns=100, first_call_ns=25, close_ns=30,
+                              cubin_sha256="b" * 64, ryft_peer=times) for reverse in (False, True)]
+            peer = dict(resident_bytes_per_rank=16 * 4096**2 + 4, trials=peer_rows)
+            report = replay(peer=peer)
+            self.assertEqual(report["calls"]["ryft_peer"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
+            self.assertEqual(report["processes"]["peer"]["compile_ns"], 12)
             for change in [
+                dict(peer=dict(peer, resident_bytes_per_rank=0)), dict(peer=dict(peer, trials=peer_rows[:1])),
+                dict(peer=dict(peer, trials=[peer_rows[0], dict(peer_rows[1], cubin_sha256="c" * 64)])),
+                dict(peer=dict(peer, trials=[peer_rows[0], dict(peer_rows[1], compile_ns=0)])),
+                dict(peer=dict(peer, trials=[peer_rows[0], dict(peer_rows[1], ryft_peer=times[:-1])])),
                 dict(settings=dict(settings, devices=["right", "left"])), dict(binary_sha256=""),
                 dict(resident_bytes_per_rank=0), dict(trials=rows[:1]), dict(trials=rows[::-1]),
                 dict(trials=[dict(rows[0], ryft_overlap=times[1:]), rows[1]]),

@@ -8,7 +8,8 @@
 
 These optional controls compare JAX/XLA with NCCL and cuBLAS. They run independently of the
 [single-GPU suite](../USAGE.md). The [Rust comparison](#run-the-ryft-provider) exercises the
-two-device provider in `ryft-cuda`. All three paths use library operations.
+two-device provider in `ryft-cuda`. An optional [cuTile kernel](peer.rs) performs the gather and product
+in one launch per GPU.
 
 ## Run
 
@@ -43,12 +44,22 @@ paths and process details before sharing them.
 With the same two devices visible in the same order, run the Rust provider against those saved controls.
 Keep the Python environment active, make `libnccl.so.2` and `libcublas.so.13` visible to the dynamic loader
 and use the repository's Rust toolchain. The runner uses a private workspace containing the Ryft crates.
-It registers [the measurement](provider.rs) as a temporary `ryft-cuda` test and enables only `collectives`.
+It registers [the measurement](provider.rs) as a temporary `ryft-cuda` test. By default it enables only
+`collectives`.
 
 ```sh
 python3 -B "$tools/provider.py" "$out" > "$out/with-provider.json"
 python3 -B "$tools/summarize.py" "$out" --provider
 ```
+
+To include the cuTile case on two NVLink-connected B200s, add `--peer` to the first command. Use
+`RYFT_CUTILE_TILEIRAS` to select a CUDA 13.5 or newer assembler with matching `ptxas` and NVVM.
+This enables `cutile` for the temporary target. The runner checks the physical UUIDs against
+`nvidia-smi topo -m`. It runs the library provider followed by the peer kernel, then reverses that
+process order. Each peer process makes one cold call, validates two generations, warms up six times,
+measures 36 resident calls and repeats validation. Both processes must compile the same cubin.
+Compilation includes the kernel definition. The rank scalar adds four bytes to each device's 256 MiB
+of logical storage. These counts exclude allocation rounding and runtime workspaces.
 
 [The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference
 hashes, NumPy version and XLA flags against both control runs. Two fresh processes validate both input
@@ -76,6 +87,11 @@ per call. This counts the logical payload only.
 | `whole` | One cuBLAS product after the NCCL receive event. |
 | `serial` | Two rank-sized products, local then remote, both after the receive event. |
 | `overlap` | The local product can run during the gather. The remote product waits on the receive event. |
+| `ryft_peer` | One cuTile kernel reads the immutable peer shard directly for the gather and the product. |
+
+The peer kernel uses 128-row, 128-column tiles and a reduction depth of 128. Each of the 32 product
+column tiles needs the complete peer shard. Counting the gather, each rank requests 1,056 MiB of
+remote loads per call. The logical payload remains 32 MiB. Use fabric counters to measure actual traffic.
 
 Compare `overlap` with `serial` to isolate the position of the stream wait. Both read the immutable local
 shard directly, use separate communication and compute streams and write disjoint output tiles. Compare with
