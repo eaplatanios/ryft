@@ -8,7 +8,7 @@ pub struct Attribute<V> {
     /// Name of this [`syn::Attribute`] value that corresponds to the keys in attributes like `#[ryft(crate = ...)]`.
     name: Symbol,
 
-    /// [`TokenStream`] that corresponds to the tokens from which this attribute value was parsed.
+    /// Tokens of the attribute key, preserving its source span for diagnostics.
     tokens: TokenStream,
 
     /// Parsed value for this [`Attribute`]. Note that this always set to [`None`] when the attribute is constructed and
@@ -26,6 +26,11 @@ impl<V> Attribute<V> {
     /// Returns the name of this [`Attribute`].
     pub fn name(&self) -> Symbol {
         self.name
+    }
+
+    /// Returns the key as written by the caller, or an empty token stream before parsing the attribute.
+    pub fn tokens(&self) -> &TokenStream {
+        &self.tokens
     }
 
     /// Returns whether the parser has already seen this attribute, without consuming its value.
@@ -172,12 +177,14 @@ mod tests {
     fn test_attribute() {
         let attribute = Attribute::<syn::LitStr>::new(Symbol::new("crate"));
         assert_eq!(attribute.name().to_string(), "crate");
+        assert!(attribute.tokens().is_empty());
         assert!(!attribute.is_set());
         assert!(attribute.get().is_none());
 
         let mut attribute = Attribute::<syn::LitStr>::new(Symbol::new("crate"));
         syn::meta::parser(|meta| attribute.set(&meta)).parse2(quote!(crate = "ryft")).unwrap();
         assert!(attribute.is_set());
+        assert_eq!(attribute.tokens().to_string(), "crate");
         assert_eq!(attribute.get().expect("expected attribute value to be set").value(), "ryft");
 
         let mut attribute = Attribute::<syn::LitStr>::new(Symbol::new("crate"));

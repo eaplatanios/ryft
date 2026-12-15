@@ -428,8 +428,6 @@ Static expressions respect local bindings. A view called `WIDTH` hides a constan
 `zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
 inside an inactive static branch, but a binding used only there adds no input to an enclosing staged loop.
 
-<a name="combining-a-generic-helper-with-a-runtime-loop"></a>
-
 ### Using a Generic Helper in a Runtime Loop
 
 Suppose the signal buffer holds up to three samples and the number of live samples arrives at runtime. The kernel below

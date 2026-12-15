@@ -5,7 +5,20 @@ use quote::{ToTokens, format_ident, quote};
 
 use crate::helpers::idents::same_name;
 
-use super::{GridExtent, KernelCodeGenerator, Scope, ShapeAnnotation, identifier, is_reserved, unparen};
+use super::{GridExtent, KernelCodeGenerator, Peer, Scope, ShapeAnnotation, identifier, is_reserved, unparen};
+
+/// Determines which operations and input shapes are available in a static expression.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Metadata {
+    /// A branch condition or launch requirement that permits comparisons and short-circuit Boolean operators.
+    Predicate,
+
+    /// An integer expression for a size, axis, index, or bound.
+    Size,
+
+    /// The number of participating devices. This count must be known before computing the shape of a gathered input.
+    PeerRanks,
+}
 
 impl KernelCodeGenerator {
     /// Generates the `MappingExpression` of one block index or element start of a parameter window, which consists of
@@ -26,7 +39,7 @@ impl KernelCodeGenerator {
             {
                 let binding = self.axis_binding(axis);
                 match self.axes()[axis].extent {
-                    GridExtent::Cyclic(_) => Ok(quote!(#binding.mapping())),
+                    GridExtent::Cyclic(_) | GridExtent::Grouped(_) => Ok(quote!(#binding.mapping())),
                     _ => Ok(quote!(#kernels::MappingExpression::GridCoordinate(#binding))),
                 }
             }
@@ -90,12 +103,17 @@ impl KernelCodeGenerator {
 
     /// Generates a static branch condition or a launch requirement, allowing comparisons and short-circuit logic.
     pub(super) fn generate_predicate(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<TokenStream> {
-        self.generate_metadata(expression, scope, true)
+        self.generate_metadata(expression, scope, Metadata::Predicate)
     }
 
     /// Generates a single static size, axis, index, or bound, excluding arrays and predicates.
     pub(super) fn generate_size(&self, expression: &syn::Expr, scope: Option<&Scope>) -> syn::Result<TokenStream> {
-        self.generate_metadata(expression, scope, false)
+        self.generate_metadata(expression, scope, Metadata::Size)
+    }
+
+    /// Generates the number of participating devices before the gathered input has a shape.
+    pub(super) fn generate_peer_ranks(&self, expression: &syn::Expr) -> syn::Result<TokenStream> {
+        self.generate_metadata(expression, None, Metadata::PeerRanks)
     }
 
     /// Generates checked arithmetic over integer literals, path constants and static argument extents. The scope
@@ -105,16 +123,18 @@ impl KernelCodeGenerator {
         &self,
         expression: &syn::Expr,
         scope: Option<&Scope>,
-        predicates: bool,
+        metadata: Metadata,
     ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
-        let generate = |input| self.generate_metadata(input, scope, predicates);
+        let generate = |input| self.generate_metadata(input, scope, metadata);
         match expression {
             syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) => {
                 validate_integer(literal)?;
                 Ok(quote!(#literal))
             }
-            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(literal), .. }) if predicates => Ok(quote!(#literal)),
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(literal), .. }) if metadata == Metadata::Predicate => {
+                Ok(quote!(#literal))
+            }
             syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) => {
                 if let Some(name) = path.get_ident() {
                     if is_reserved(name) {
@@ -171,8 +191,8 @@ impl KernelCodeGenerator {
                 let right = generate(&binary.right)?;
                 let operator = &binary.op;
 
-                // Unsigned division and remainder can only fail on a zero divisor. Select the checked operation and
-                // its diagnostic here, leaving comparisons and short-circuiting Boolean operators intact.
+                // Unsigned division and remainder can only fail on a zero divisor. Select the checked operation and its
+                // diagnostic here, leaving comparisons and short-circuiting Boolean operators intact.
                 let (method, failure) = match operator {
                     syn::BinOp::Add(_) => (quote!(checked_add), "overflows"),
                     syn::BinOp::Sub(_) => (quote!(checked_sub), "overflows"),
@@ -187,7 +207,7 @@ impl KernelCodeGenerator {
                     | syn::BinOp::Ge(_)
                     | syn::BinOp::And(_)
                     | syn::BinOp::Or(_)
-                        if predicates =>
+                        if metadata == Metadata::Predicate =>
                     {
                         return Ok(quote!(#left #operator #right));
                     }
@@ -209,7 +229,7 @@ impl KernelCodeGenerator {
 
                 Ok(self.generate_shape_result(result, scope.is_some()))
             }
-            syn::Expr::Index(index) => self.generate_shape_extent(index, scope),
+            syn::Expr::Index(index) => self.generate_shape_extent(index, scope, metadata),
             syn::Expr::MethodCall(call)
                 if call.method == "div_ceil" && call.args.len() == 1 && call.turbofish.is_none() =>
             {
@@ -250,9 +270,14 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Generates the evaluation of an argument extent written as `argument.shape()[axis]` in shape metadata.
-    /// Refer to [`KernelCodeGenerator::generate_shape`] for more information.
-    fn generate_shape_extent(&self, index: &syn::ExprIndex, scope: Option<&Scope>) -> syn::Result<TokenStream> {
+    /// Generates the evaluation of an argument extent written as `argument.shape()[axis]` in shape metadata. Refer to
+    /// [`KernelCodeGenerator::generate_shape`] for more information.
+    fn generate_shape_extent(
+        &self,
+        index: &syn::ExprIndex,
+        scope: Option<&Scope>,
+        metadata: Metadata,
+    ) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let syn::Expr::MethodCall(call) = unparen(&index.expr) else {
             return Err(syn::Error::new_spanned(index, "shape metadata requires `input.shape()[axis]`"));
@@ -267,6 +292,9 @@ impl KernelCodeGenerator {
         };
 
         let rank = if let Some(argument) = self.arguments().find(|parameter| same_name(&parameter.name, &name)) {
+            if metadata == Metadata::PeerRanks && matches!(argument.peer, Some(Peer::GatheredInput { .. })) {
+                return Err(syn::Error::new_spanned(&call.receiver, "`ranks` cannot depend on the gathered shape"));
+            }
             let ShapeAnnotation::Rank(rank) = argument.shape else { unreachable!() };
             Some(rank)
         } else if self.inline.iter().flatten().any(|input| same_name(input, &name)) {
@@ -428,8 +456,8 @@ pub(super) fn integer_literal(expression: &syn::Expr) -> Option<&syn::LitInt> {
     }
 }
 
-/// `syn` permits arbitrary suffixes in macro input and `base10_parse` discards them. Validate the spelling
-/// before extracting the value, preserving the original source span in diagnostics.
+/// `syn` permits arbitrary suffixes in macro input and `base10_parse` discards them. Validate the spelling before
+/// extracting the value, preserving the original source span in diagnostics.
 fn validate_integer(literal: &syn::LitInt) -> syn::Result<()> {
     match literal.suffix() {
         "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => {
