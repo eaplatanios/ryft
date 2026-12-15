@@ -569,13 +569,17 @@ impl<'r> ScalarFacts<'r> {
         } else {
             (input, i128::MAX)
         };
-        let valid = |value: i128| usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
         if let Some(value) = self.integer(index) {
-            return valid(value);
+            return usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
         }
         let Some(induction) = induction else { return false };
-        self.region.input_ids().first() == Some(&index)
-            && (induction.is_empty() || (valid(induction.start.into()) && valid((induction.end - 1).into())))
+        if self.region.input_ids().first() != Some(&index) {
+            return false;
+        }
+        induction.is_empty()
+            || [induction.start, induction.end - 1].into_iter().all(|value| {
+                usize::try_from(i128::from(value).min(maximum)).is_ok_and(|extent| range.contains(&extent))
+            })
     }
 }
 
@@ -1430,15 +1434,11 @@ impl Lowering {
         target: DataType,
         to: ScalarType,
     ) -> Result<TileValue, Error> {
-        let (integer_type, sign_bit) = match from {
-            ScalarType::F16 | ScalarType::BF16 => (ScalarType::I16, 1u64 << 15),
-            ScalarType::F32 => (ScalarType::I32, 1u64 << 31),
-            _ => unreachable!(),
-        };
-        let encode = |number: f32| match from {
-            ScalarType::F16 => f16::from_f32(number).to_bits() as u64,
-            ScalarType::BF16 => bf16::from_f32(number).to_bits() as u64,
-            ScalarType::F32 => number.to_bits() as u64,
+        let limit = if target == DataType::F8E4M3FN { 464.0f32 } else { 61440.0 };
+        let (integer_type, sign_bit, limit_bits) = match from {
+            ScalarType::F16 => (ScalarType::I16, 1u64 << 15, f16::from_f32(limit).to_bits() as u64),
+            ScalarType::BF16 => (ScalarType::I16, 1u64 << 15, bf16::from_f32(limit).to_bits() as u64),
+            ScalarType::F32 => (ScalarType::I32, 1u64 << 31, limit.to_bits() as u64),
             _ => unreachable!(),
         };
         let narrowed = self.function.float_to_float(value, to)?;
@@ -1452,7 +1452,7 @@ impl Lowering {
         let result_bits = match target {
             DataType::F8E4M3FN => {
                 let abs_value = self.function.abs(value)?;
-                let limit = self.function.scalar(from, encode(464.0))?;
+                let limit = self.function.scalar(from, limit_bits)?;
                 let overflow =
                     self.function.compare(ComparisonDirection::GreaterThan, abs_value, limit, Signedness::Signed)?;
                 let special = self.function.or(overflow, is_nan)?;
@@ -1462,8 +1462,8 @@ impl Lowering {
                 self.function.select(special, signed_nan, narrowed_bits)?
             }
             DataType::F8E5M2 => {
-                let positive_limit = self.function.scalar(from, encode(61440.0))?;
-                let negative_limit = self.function.scalar(from, encode(-61440.0))?;
+                let positive_limit = self.function.scalar(from, limit_bits)?;
+                let negative_limit = self.function.scalar(from, limit_bits | sign_bit)?;
                 let positive_overflow = self.function.compare(
                     ComparisonDirection::GreaterThanOrEqual,
                     value,
@@ -1506,15 +1506,15 @@ impl Lowering {
         } else {
             (value, if source == DataType::F64 { ScalarType::F64 } else { ScalarType::F32 })
         };
-        let encode_float = |number: f64| {
-            if work_float == ScalarType::F64 { number.to_bits() } else { (number as f32).to_bits() as u64 }
-        };
         let bits = target.bit_width() as i32;
         let signed = target.is_signed();
         let lower_bound = if signed { -2.0f64.powi(bits - 1) } else { 0.0 };
         let upper_bound = if signed { 2.0f64.powi(bits - 1) } else { 2.0f64.powi(bits) };
-        let lower_float = self.function.scalar(work_float, encode_float(lower_bound))?;
-        let upper_float = self.function.scalar(work_float, encode_float(upper_bound))?;
+        let [lower_bits, upper_bits] = [lower_bound, upper_bound].map(|number| {
+            if work_float == ScalarType::F64 { number.to_bits() } else { (number as f32).to_bits() as u64 }
+        });
+        let lower_float = self.function.scalar(work_float, lower_bits)?;
+        let upper_float = self.function.scalar(work_float, upper_bits)?;
         let zero_float = self.function.scalar(work_float, 0)?;
         let too_low =
             self.function
@@ -1588,9 +1588,13 @@ impl Lowering {
                 }
             }
         }
-        let input = |lowering: &mut Self, index: usize| {
-            lowering.converted(operation.name(), inputs[index], sources[index], targets[index])
-        };
+
+        // The verifier checks arity. Convert operands in order only when an operation consumes them, after
+        // checking its attributes. Reductions and contractions apply their own conversions.
+        let mut operands = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| self.converted(operation.name(), input, sources[index], targets[index]));
         let result = match operation {
             ArrayOperation::Zero(_) | ArrayOperation::ZeroLike(_) => self.function.full(&physical, target, 0)?,
             ArrayOperation::One(_) | ArrayOperation::OneLike(_) => {
@@ -1610,144 +1614,145 @@ impl Lowering {
             }
             ArrayOperation::IotaLike(iota) => self.iota(operation.name(), &physical, iota.dimension(), data_type)?,
             ArrayOperation::Min(_) | ArrayOperation::Max(_) if !is_fp8(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.extremum_value(matches!(operation, ArrayOperation::Max(_)), left, right, targets[0])?
             }
             ArrayOperation::Clamp(_) if !is_fp8(data_type) => {
-                let (lower, value, upper) = (input(self, 0)?, input(self, 1)?, input(self, 2)?);
+                let (lower, value, upper) =
+                    (operands.next().unwrap()?, operands.next().unwrap()?, operands.next().unwrap()?);
                 let above_lower = self.extremum_value(true, value, lower, data_type)?;
                 self.extremum_value(false, above_lower, upper, data_type)?
             }
             ArrayOperation::Sign(_) if !is_fp8(data_type) => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.sign_value(value, data_type, target)?
             }
             ArrayOperation::Neg(_) if !is_fp8(data_type) => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.negate(value)?
             }
             ArrayOperation::Abs(_) if !is_fp8(data_type) => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.abs(value)?
             }
             ArrayOperation::Add(_) if !is_fp8(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.add(left, right)?
             }
             ArrayOperation::Sub(_) if !is_fp8(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.subtract(left, right)?
             }
             ArrayOperation::SaturatingSub(_) if data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.saturating_sub_value(left, right, data_type, target)?
             }
             ArrayOperation::Mul(_) if !is_fp8(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.multiply(left, right)?
             }
             ArrayOperation::Div(_) if is_arithmetic_float(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.divide(left, right)?
             }
             ArrayOperation::Div(_) if data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.integer_div_or_rem(left, right, data_type, target, false)?
             }
             ArrayOperation::Rem(_) if is_arithmetic_float(data_type) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.float_remainder(left, right)?
             }
             ArrayOperation::Rem(_) if data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.integer_div_or_rem(left, right, data_type, target, true)?
             }
             ArrayOperation::Pow(_) if is_arithmetic_float(data_type) => {
-                let (base, exponent) = (input(self, 0)?, input(self, 1)?);
+                let (base, exponent) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.pow(base, exponent)?
             }
             ArrayOperation::Sqrt(sqrt) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), sqrt.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.sqrt(value)?
             }
             ArrayOperation::Rsqrt(rsqrt) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), rsqrt.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.rsqrt(value)?
             }
             ArrayOperation::Sin(sin) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), sin.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.sin(value)?
             }
             ArrayOperation::Cos(cos) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), cos.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.cos(value)?
             }
             ArrayOperation::Tan(tan) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), tan.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.tan(value)?
             }
             ArrayOperation::Tanh(tanh) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), tanh.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.tanh(value)?
             }
             ArrayOperation::Atan2(_) if is_arithmetic_float(data_type) => {
-                let (y, x) = (input(self, 0)?, input(self, 1)?);
+                let (y, x) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.atan2(y, x)?
             }
             ArrayOperation::Exp(exp) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), exp.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.exp(value)?
             }
             ArrayOperation::ExpM1(exp_m1) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), exp_m1.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.exp_m1_value(value, target)?
             }
             ArrayOperation::Log(log) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), log.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.log(value)?
             }
             ArrayOperation::Ln1p(ln_1p) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), ln_1p.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.ln_1p_value(value, target)?
             }
             ArrayOperation::Logistic(logistic) if is_arithmetic_float(data_type) => {
                 validate_accuracy(operation.name(), logistic.accuracy())?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.logistic_value(value, target)?
             }
             ArrayOperation::Floor(_) if is_arithmetic_float(data_type) => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.floor(value)?
             }
             ArrayOperation::Ceil(_) if is_arithmetic_float(data_type) => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.ceil(value)?
             }
             ArrayOperation::Not(_) if data_type == DataType::Boolean || data_type.is_integer() => {
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 let ones = self.function.scalar(target, if target == ScalarType::I1 { 1 } else { u64::MAX })?;
                 self.function.xor(value, ones)?
             }
             ArrayOperation::And(_) if data_type == DataType::Boolean || data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.and(left, right)?
             }
             ArrayOperation::Or(_) if data_type == DataType::Boolean || data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.or(left, right)?
             }
             ArrayOperation::Xor(_) if data_type == DataType::Boolean || data_type.is_integer() => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.xor(left, right)?
             }
             ArrayOperation::Reduce(reduce) => self.reduce_array(reduce, inputs[0], &types[0])?,
@@ -1764,16 +1769,17 @@ impl Lowering {
                 ));
             }
             ArrayOperation::Compare(operation) if !is_fp8(targets[0]) => {
-                let (left, right) = (input(self, 0)?, input(self, 1)?);
+                let (left, right) = (operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.compare(operation.direction(), left, right, signedness(targets[0]))?
             }
             ArrayOperation::Select(_) => {
-                let (condition, on_true, on_false) = (input(self, 0)?, input(self, 1)?, input(self, 2)?);
+                let (condition, on_true, on_false) =
+                    (operands.next().unwrap()?, operands.next().unwrap()?, operands.next().unwrap()?);
                 self.function.select(condition, on_true, on_false)?
             }
             ArrayOperation::Transpose(operation) => {
                 let permutation = operation.permutation().normalize(shape.len()).map_err(ProgramError::from)?;
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.permute(value, &permutation)?
             }
             ArrayOperation::Reshape(reshape) => {
@@ -1791,7 +1797,7 @@ impl Lowering {
                 if !power_of_two && !unit_axes_only {
                     return Err(unsupported(operation.name(), "array operation or shape is outside the cuTile subset"));
                 }
-                let value = input(self, 0)?;
+                let value = operands.next().unwrap()?;
                 self.function.reshape(value, &physical)?
             }
             ArrayOperation::Broadcast(broadcast) => {
@@ -1816,10 +1822,10 @@ impl Lowering {
                             "bitcasts require equal-width non-Boolean element types",
                         ));
                     }
-                    let value = input(self, 0)?;
+                    let value = operands.next().unwrap()?;
                     self.function.bitcast(value, target)?
                 } else {
-                    let value = input(self, 0)?;
+                    let value = operands.next().unwrap()?;
                     self.convert(operation.name(), value, sources[0], data_type)?
                 }
             }
@@ -1967,12 +1973,11 @@ impl Lowering {
     fn exp_m1_value(&mut self, value: TileValue, target: ScalarType) -> Result<TileValue, Error> {
         let work = if matches!(target, ScalarType::F16 | ScalarType::BF16) { ScalarType::F32 } else { target };
         let x = self.function.float_to_float(value, work)?;
-        let encode_float = |number: f64| {
-            if work == ScalarType::F64 { number.to_bits() } else { (number as f32).to_bits() as u64 }
-        };
+        let [half_bits, two_bits] = [0.5f64, 2.0]
+            .map(|number| if work == ScalarType::F64 { number.to_bits() } else { (number as f32).to_bits() as u64 });
         let one = self.function.scalar(work, one_bits(work))?;
-        let half = self.function.scalar(work, encode_float(0.5))?;
-        let two = self.function.scalar(work, encode_float(2.0))?;
+        let half = self.function.scalar(work, half_bits)?;
+        let two = self.function.scalar(work, two_bits)?;
         let u = self.function.exp(x)?;
         let u_minus_one = self.function.subtract(u, one)?;
         let is_unit = self.function.compare(ComparisonDirection::Equal, u, one, Signedness::Signed)?;
@@ -2049,13 +2054,16 @@ impl Lowering {
         let right_contracting_axes = dimensions.rhs_contracting_dimensions();
         let left_result_axes = dimensions.lhs_result_dimensions(left_shape.len());
         let right_result_axes = dimensions.rhs_result_dimensions(right_shape.len());
-        let group_admissible =
-            |axes: &[usize], shape: &[usize]| axes.len() <= 1 || axes.iter().all(|&axis| shape[axis].is_power_of_two());
+        let groups = [
+            (left_batching_axes, &left_shape),
+            (left_result_axes.as_slice(), &left_shape),
+            (left_contracting_axes, &left_shape),
+            (right_result_axes.as_slice(), &right_shape),
+        ];
         if left_contracting_axes.is_empty()
-            || !group_admissible(left_batching_axes, &left_shape)
-            || !group_admissible(&left_result_axes, &left_shape)
-            || !group_admissible(&right_result_axes, &right_shape)
-            || !group_admissible(left_contracting_axes, &left_shape)
+            || groups
+                .iter()
+                .any(|(axes, shape)| axes.len() > 1 && axes.iter().any(|&axis| !shape[axis].is_power_of_two()))
         {
             return Err(unsupported(operation, "array operation or shape is outside the cuTile subset"));
         }
@@ -2080,13 +2088,9 @@ impl Lowering {
         let left = operand(0, &left_mask)?;
         let right = operand(1, &right_mask)?;
 
-        let group_extent = |axes: &[usize], shape: &[usize]| -> i64 {
-            axes.iter().map(|&axis| shape[axis].max(1).next_power_of_two() as i64).product()
-        };
-        let batch_extent = group_extent(left_batching_axes, &left_shape);
-        let rows = group_extent(&left_result_axes, &left_shape);
-        let contracting_extent = group_extent(left_contracting_axes, &left_shape);
-        let columns = group_extent(&right_result_axes, &right_shape);
+        let [batch_extent, rows, contracting_extent, columns] = groups.map(|(axes, shape)| {
+            axes.iter().map(|&axis| shape[axis].max(1).next_power_of_two() as i64).product::<i64>()
+        });
         let (left_mma_shape, right_mma_shape, accumulator_mma_shape) = if left_batching_axes.is_empty() {
             (vec![rows, contracting_extent], vec![contracting_extent, columns], vec![rows, columns])
         } else {
@@ -3644,16 +3648,16 @@ mod tests {
         // Every block multiplies 2×2 tiles of two 2×4 and 4×2 matrices over the sequential axis. The first
         // iteration clears the output tile in a branch that stores, and every iteration adds one tile product to
         // it. The loop carries both memory tokens, and so does the condition, although only one branch stores.
-        let window = |axes: [usize; 2]| ParameterWindow::BlockIndices {
+        let [lhs, rhs, output] = [[0, 2], [2, 1], [0, 1]].map(|axes| ParameterWindow::BlockIndices {
             block_shape: vec![2, 2],
             boundary: BoundaryPolicy::InBounds,
             indices: axes.map(MappingExpression::GridCoordinate).to_vec(),
-        };
+        });
         let axes = vec![GridAxis::parallel(1usize), GridAxis::parallel(1usize), GridAxis::sequential(2usize)];
         let parameters = vec![
-            (ArrayType::new_static(DataType::F32, [2, 4]), KernelParameterAccess::ReadOnly, window([0, 2])),
-            (ArrayType::new_static(DataType::F32, [4, 2]), KernelParameterAccess::ReadOnly, window([2, 1])),
-            (ArrayType::new_static(DataType::F32, [2, 2]), KernelParameterAccess::WriteOnly, window([0, 1])),
+            (ArrayType::new_static(DataType::F32, [2, 4]), KernelParameterAccess::ReadOnly, lhs),
+            (ArrayType::new_static(DataType::F32, [4, 2]), KernelParameterAccess::ReadOnly, rhs),
+            (ArrayType::new_static(DataType::F32, [2, 2]), KernelParameterAccess::WriteOnly, output),
         ];
         let operation = KernelCallOperation::from_windows(Grid::new(axes).unwrap(), parameters, vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
@@ -5764,14 +5768,13 @@ mod tests {
             assert_eq!(module.text(), lowered(&direct.batched(2, &axes, 10).unwrap()).text());
         }
 
-        let nested = |definition: &KernelDefinition| {
+        let [twice, direct_twice] = [&copy, &direct].map(|definition| {
             definition.batched(2, &[Some(0), Some(0)], 10).unwrap().batched(3, &[Some(1), Some(1)], 10).unwrap()
-        };
-        let twice = nested(&copy);
+        });
         let matrix = ArrayType::new_static(DataType::F32, [2, 3, 67]);
         let input = Array::from_elements(matrix, &(0..402).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
         assert_eq!(twice.interpret(vec![input.clone()], 10), Ok(vec![input]));
-        assert_eq!(lowered(&twice).text(), lowered(&nested(&direct)).text());
+        assert_eq!(lowered(&twice).text(), lowered(&direct_twice).text());
 
         let empty = copy.batched(0, &[Some(0), Some(0)], 10).unwrap();
         assert_eq!(
@@ -5953,13 +5956,13 @@ mod tests {
         );
 
         // At offset 1 in the slice `1..3`, the load covers `2..4`. It fits the source but crosses the slice boundary.
-        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
+        let slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
         assert_eq!(
-            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 0, slice())).text(),
-            lowered(&tile_load_definition(BoundaryPolicy::Masked, 0, slice())).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::InBounds, 0, slice.clone())).text(),
+            lowered(&tile_load_definition(BoundaryPolicy::Masked, 0, slice.clone())).text(),
         );
         assert_eq!(
-            rejection(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice())),
+            rejection(&tile_load_definition(BoundaryPolicy::InBounds, 1, slice)),
             (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()),
         );
 
@@ -6207,17 +6210,17 @@ mod tests {
             lowered(&tile_store_definition(BoundaryPolicy::Masked, 2, vec![])).text(),
         );
         // A store covering `2..4` fits the destination but crosses the boundary of the slice `1..3`.
-        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
+        let slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] }];
         assert_eq!(
-            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 0, slice())).text(),
-            lowered(&tile_store_definition(BoundaryPolicy::Masked, 0, slice())).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::InBounds, 0, slice.clone())).text(),
+            lowered(&tile_store_definition(BoundaryPolicy::Masked, 0, slice.clone())).text(),
         );
         assert_eq!(
             rejection(&tile_store_definition(BoundaryPolicy::InBounds, 3, vec![])),
             (TILE_STORE_OPERATION_NAME, in_bounds_reason.to_owned()),
         );
         assert_eq!(
-            rejection(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice())),
+            rejection(&tile_store_definition(BoundaryPolicy::InBounds, 1, slice)),
             (TILE_STORE_OPERATION_NAME, in_bounds_reason.to_owned()),
         );
         assert_eq!(

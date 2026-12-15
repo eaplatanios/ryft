@@ -714,9 +714,8 @@ impl CudaKernelArtifact {
 
         // PTX ISA 9.0 renamed Thor from 10.1 to 11.0. Either the producer or the driver can use the older number.
         // Keep both original values for diagnostics and leave cubin and fatbin comparisons unchanged.
-        let revision = |value| if self.format() == CudaArtifactFormat::Ptx && value == 101 { 110 } else { value };
-        let target = revision(u64::from(number));
-        let actual = revision(capability.number());
+        let [target, actual] = [u64::from(number), capability.number()]
+            .map(|value| if self.format() == CudaArtifactFormat::Ptx && value == 101 { 110 } else { value });
 
         let compatible = match parsed.map_or(CudaTargetRestriction::None, |target| target.restriction) {
             CudaTargetRestriction::None if self.format() != CudaArtifactFormat::Cubin => actual >= target,
@@ -996,34 +995,31 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
         return Err(Error::invalid_argument(format!("unsupported CUDA cubin ELF identifier version `{}`", bytes[6])));
     }
 
-    let u16_at = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
-    let u32_at = |record: &[u8], offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
-    let u64_at = |record: &[u8], offset| u64::from_le_bytes(record[offset..offset + 8].try_into().unwrap());
-
-    let elf_type = u16_at(16);
+    let elf_type = u16::from_le_bytes(bytes[16..18].try_into().unwrap());
     if elf_type != ELF_TYPE_EXECUTABLE {
         return Err(Error::invalid_argument(format!(
             "CUDA cubin ELF header has `e_type` {elf_type}, expected {ELF_TYPE_EXECUTABLE} (executable)",
         )));
     }
 
-    let machine = u16_at(18);
+    let machine = u16::from_le_bytes(bytes[18..20].try_into().unwrap());
     if machine != ELF_MACHINE_CUDA {
         return Err(Error::invalid_argument(format!(
             "CUDA cubin ELF header has `e_machine` {machine}, expected {ELF_MACHINE_CUDA} (NVIDIA CUDA)",
         )));
     }
 
-    let elf_version = u32_at(bytes, 20);
+    let elf_version = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
     if elf_version != 1 {
         return Err(Error::invalid_argument(format!("unsupported CUDA cubin ELF object version `{elf_version}`")));
     }
 
-    if usize::from(u16_at(52)) != ELF64_HEADER_SIZE {
+    let header_size = u16::from_le_bytes(bytes[52..54].try_into().unwrap());
+    if usize::from(header_size) != ELF64_HEADER_SIZE {
         return Err(Error::invalid_argument("invalid CUDA cubin ELF64 header size"));
     }
 
-    let flags = u32_at(bytes, 48);
+    let flags = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
     let abi_version = bytes[8];
     let architecture = match abi_version {
         7 => flags & 0xff,
@@ -1074,54 +1070,61 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
         range(offset, length, name)
     };
 
-    let program_offset = u64_at(bytes, 32);
-    let section_offset = u64_at(bytes, 40);
-    let mut program_count = u64::from(u16_at(56));
-    let mut section_count = u64::from(u16_at(60));
+    let program_offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let section_offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+    let program_entry_size = u16::from_le_bytes(bytes[54..56].try_into().unwrap());
+    let mut program_count = u64::from(u16::from_le_bytes(bytes[56..58].try_into().unwrap()));
+    let section_entry_size = u16::from_le_bytes(bytes[58..60].try_into().unwrap());
+    let mut section_count = u64::from(u16::from_le_bytes(bytes[60..62].try_into().unwrap()));
 
     // ELF extended numbering stores large section and program counts in section zero's `sh_size` and `sh_info`.
     if (section_count == 0 && section_offset != 0) || program_count == 0xffff {
-        let section_zero = table(section_offset, 1, u16_at(58), SECTION_HEADER_SIZE, "section header table")?;
-        if u32_at(section_zero, 4) != 0 {
+        let section_zero = table(section_offset, 1, section_entry_size, SECTION_HEADER_SIZE, "section header table")?;
+        if u32::from_le_bytes(section_zero[4..8].try_into().unwrap()) != 0 {
             return Err(Error::invalid_argument(
                 "CUDA cubin ELF extended header numbering requires an `SHT_NULL` section zero",
             ));
         }
 
         if section_count == 0 {
-            section_count = u64_at(section_zero, 32);
+            section_count = u64::from_le_bytes(section_zero[32..40].try_into().unwrap());
             if section_offset != 0 && section_count == 0 {
                 return Err(Error::invalid_argument("CUDA cubin ELF extended section count must be positive"));
             }
         }
 
         if program_count == 0xffff {
-            program_count = u64::from(u32_at(section_zero, 44));
+            program_count = u64::from(u32::from_le_bytes(section_zero[44..48].try_into().unwrap()));
         }
     }
 
-    let programs = table(program_offset, program_count, u16_at(54), PROGRAM_HEADER_SIZE, "program header table")?;
+    let programs =
+        table(program_offset, program_count, program_entry_size, PROGRAM_HEADER_SIZE, "program header table")?;
     for program in programs.as_chunks::<PROGRAM_HEADER_SIZE>().0 {
         // A `PT_NULL` record is unused, while other segments must satisfy `p_memsz >= p_filesz` and stay in bounds.
-        if u32_at(program, 0) != 0 {
-            let size = u64_at(program, 32);
-            if u64_at(program, 40) < size {
+        if u32::from_le_bytes(program[0..4].try_into().unwrap()) != 0 {
+            let size = u64::from_le_bytes(program[32..40].try_into().unwrap());
+            if u64::from_le_bytes(program[40..48].try_into().unwrap()) < size {
                 return Err(Error::invalid_argument(
                     "CUDA cubin ELF segment memory size is smaller than its file size",
                 ));
             }
 
             if size != 0 {
-                range(u64_at(program, 8), size, "segment")?;
+                range(u64::from_le_bytes(program[8..16].try_into().unwrap()), size, "segment")?;
             }
         }
     }
 
-    let sections = table(section_offset, section_count, u16_at(58), SECTION_HEADER_SIZE, "section header table")?;
+    let sections =
+        table(section_offset, section_count, section_entry_size, SECTION_HEADER_SIZE, "section header table")?;
     for section in sections.as_chunks::<SECTION_HEADER_SIZE>().0 {
         // Neither `SHT_NULL` nor `SHT_NOBITS` names file data.
-        if !matches!(u32_at(section, 4), 0 | 8) {
-            range(u64_at(section, 24), u64_at(section, 32), "section")?;
+        let section_type = u32::from_le_bytes(section[4..8].try_into().unwrap());
+        if !matches!(section_type, 0 | 8) {
+            let offset = u64::from_le_bytes(section[24..32].try_into().unwrap());
+            let size = u64::from_le_bytes(section[32..40].try_into().unwrap());
+            range(offset, size, "section")?;
         }
     }
 

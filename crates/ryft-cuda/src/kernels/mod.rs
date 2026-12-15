@@ -20,4 +20,4 @@ pub(crate) const CUTILE_BLOCK_ELEMENTS: usize = 1024;
 /// The historical digests and their use are part of the reviewed sources.
 /// Replace it only after verifying that admission, code generation, the launch ABI and tuning behavior are unchanged.
 #[cfg(feature = "cutile")]
-const REVIEWED_CUTILE_LOWERING_SHA256: &str = "0df113555aacaa79f49175e217c3b271cb0d06d91165d30528ecc641f1c2343b";
+const REVIEWED_CUTILE_LOWERING_SHA256: &str = "e114d2b86778c30175fd90a2e58322e978753eeb8411661a5f11c1703aed3412";

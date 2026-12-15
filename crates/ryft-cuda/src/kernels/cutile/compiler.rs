@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, Typed};
+use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
     KernelSchedule, KernelSetting, NoKernelExtension, VerifiedKernel,
@@ -434,12 +434,12 @@ impl KernelCompiler for Compiler {
                     let body = kernel.definition().body();
                     let instruction = body.instruction(id).unwrap();
                     let region = body.region(id.region()).unwrap();
-                    let element = |atom: AtomId| {
-                        <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().data_type()
-                    };
-                    let inputs = [element(instruction.inputs()[0]), element(instruction.inputs()[1])];
-                    let output = element(instruction.outputs()[0]);
-                    Some(match lowering::dot_precision(dot, inputs, output) {
+                    let [lhs, rhs, output] =
+                        [instruction.inputs()[0], instruction.inputs()[1], instruction.outputs()[0]].map(|atom| {
+                            let r#type = region.atoms()[atom.index()].r#type();
+                            <&ArrayType>::try_from(r#type.as_ref()).unwrap().data_type()
+                        });
+                    Some(match lowering::dot_precision(dot, [lhs, rhs], output) {
                         Ok((_, operand, accumulator, _)) => KernelSetting::Applied(format!(
                             "Tile IR MMA, {operand:?} operands, {accumulator:?} accumulation",
                         )),
@@ -646,9 +646,11 @@ impl PinnedInstallation {
     /// Resolves the library again because a new higher-priority library can change the toolchain even if the
     /// previously selected file has not changed.
     fn validate_files(&self) -> Result<(), Error> {
-        let tool =
-            |path: &Path| fs::metadata(path).map_err(|source| Error::Unavailable { path: path.to_owned(), source });
-        let files = [tool(&self.tileiras)?, tool(&self.ptxas)?, nvvm_library(&self.libraries)?.1];
+        let tileiras = fs::metadata(&self.tileiras)
+            .map_err(|source| Error::Unavailable { path: self.tileiras.clone(), source })?;
+        let ptxas =
+            fs::metadata(&self.ptxas).map_err(|source| Error::Unavailable { path: self.ptxas.clone(), source })?;
+        let files = [tileiras, ptxas, nvvm_library(&self.libraries)?.1];
         for (metadata, expected) in files.into_iter().zip(self.identities) {
             if !metadata.is_file() || FileIdentity::from_metadata(&metadata)? != expected {
                 return Err(Self::changed());
@@ -1267,29 +1269,29 @@ mod tests {
         let (_guard, directory) = directory();
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
         let options = Options::default();
-        let deadline = || Instant::now() + options.process_timeout();
+        let timeout = options.process_timeout();
         let compiler = Compiler::new(tileiras.clone());
-        let (probed_versions, pinned) = compiler.versions(&options, deadline()).unwrap();
+        let (probed_versions, pinned) = compiler.versions(&options, Instant::now() + timeout).unwrap();
         assert_eq!((probed_versions, pinned.tileiras.clone()), (versions(), tileiras.clone()));
 
         // A newer minor release of `tileiras` can be paired with the same `ptxas`.
         let newer_directory = directory.join("newer");
         let newer_tileiras = toolchain(&newer_directory, "13.4.0", "exit 9");
         let newer_compiler = Compiler::new(&newer_tileiras);
-        let (probed_newer, probed_pinned) = newer_compiler.versions(&options, deadline()).unwrap();
+        let (probed_newer, probed_pinned) = newer_compiler.versions(&options, Instant::now() + timeout).unwrap();
         assert_eq!(probed_newer.tileiras, "13.4.0");
         assert_eq!(probed_pinned.tileiras, newer_tileiras);
 
         // `tileiras` prefers the toolkit location of `libnvvm`, skips non-file entries, and caches the canonicalized
         // installation paths so repointing a symlink cannot mix old versions with a new executable path.
         fs::create_dir_all(directory.join("nvvm/lib64/libnvvm.so")).unwrap();
-        assert_eq!(Compiler::new(&tileiras).versions(&options, deadline()).unwrap().0, versions());
+        assert_eq!(Compiler::new(&tileiras).versions(&options, Instant::now() + timeout).unwrap().0, versions());
         fs::remove_dir_all(directory.join("nvvm")).unwrap();
 
         fs::create_dir_all(directory.join("nvvm/lib64")).unwrap();
         fs::write(directory.join("nvvm/lib64/libnvvm.so"), "toolkit").unwrap();
         assert!(matches!(
-            compiler.versions(&options, deadline()),
+            compiler.versions(&options, Instant::now() + timeout),
             Err(Error::Incompatible { message })
                 if message == "cuTile compiler installation changed on disk after initial probe",
         ));
@@ -1297,11 +1299,12 @@ mod tests {
         std::os::unix::fs::symlink(&tileiras, &link).unwrap();
         let toolkit = Versions { nvvm_sha256: hex::encode(Sha256::digest("toolkit")), ..versions() };
         let linked_compiler = Compiler::new(&link);
-        let (probed_linked, linked_pinned) = linked_compiler.versions(&options, deadline()).unwrap();
+        let (probed_linked, linked_pinned) = linked_compiler.versions(&options, Instant::now() + timeout).unwrap();
         assert_eq!((probed_linked, linked_pinned.tileiras.clone()), (toolkit.clone(), tileiras.clone()));
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&newer_tileiras, &link).unwrap();
-        let (rechecked_linked, rechecked_pinned) = linked_compiler.versions(&options, deadline()).unwrap();
+        let (rechecked_linked, rechecked_pinned) =
+            linked_compiler.versions(&options, Instant::now() + timeout).unwrap();
         assert_eq!((rechecked_linked, rechecked_pinned.tileiras.clone()), (toolkit, tileiras.clone()));
         fs::remove_dir_all(directory.join("nvvm")).unwrap();
 
@@ -1320,7 +1323,7 @@ mod tests {
         let cancellation = Arc::new(AtomicBool::new(true));
         let canceled = linked_compiler.with_cancellation(cancellation);
         assert!(matches!(
-            canceled.versions(&options, deadline()),
+            canceled.versions(&options, Instant::now() + timeout),
             Err(Error::Tool { reason, stdout, stderr })
                 if (reason.as_str(), stdout.as_str(), stderr.as_str()) == ("canceled before launch", "", ""),
         ));
@@ -1328,7 +1331,7 @@ mod tests {
         // A fresh compiler reports the outdated toolkit diagnostic.
         toolchain(&directory, "13.2.99", "exit 9");
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::Incompatible { message })
                 if message
                     == "requires CUDA toolkit `13.3` or newer, found `tileiras` `13.2.99` and `ptxas` `13.3.73`",
@@ -1337,7 +1340,7 @@ mod tests {
         toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
         script(&directory.join("bin/ptxas"), "echo 'Cuda compilation tools, release 13.2, V13.2.99'");
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::Incompatible { message })
                 if message
                     == "requires CUDA toolkit `13.3` or newer, found `tileiras` `13.3.36` and `ptxas` `13.2.99`",
@@ -1345,7 +1348,7 @@ mod tests {
 
         script(&tileiras, "echo 'tileiras'");
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::Tool { reason, stdout, stderr })
                 if (reason.as_str(), stdout.as_str(), stderr.as_str())
                     == ("reported no recognizable version", "tileiras\n", ""),
@@ -1354,7 +1357,7 @@ mod tests {
         toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
         fs::remove_file(directory.join("bin/ptxas")).unwrap();
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::Unavailable { path, source })
                 if path == directory.join("bin/ptxas") && source.kind() == io::ErrorKind::NotFound,
         ));
@@ -1366,13 +1369,13 @@ mod tests {
             directory.join("lib/libnvvm.so.4").display(),
         );
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::MissingDependency { message }) if message == expected,
         ));
 
         fs::remove_file(&tileiras).unwrap();
         assert!(matches!(
-            Compiler::new(&tileiras).versions(&options, deadline()),
+            Compiler::new(&tileiras).versions(&options, Instant::now() + timeout),
             Err(Error::Unavailable { path, source })
                 if path == tileiras && source.kind() == io::ErrorKind::NotFound,
         ));

@@ -84,8 +84,9 @@ struct Batch {
 /// Compiles the whole-array complement once and independently restores both artifacts from the same cubin.
 fn complement() -> Result<(baseline::kernels::cutile::CompiledKernel, CompiledKernel)> {
     let matrix = ArrayType::new_static(DataType::I64, [1024, 1024]);
-    let whole = |access| (matrix.clone(), access, ParameterWindow::WholeArray);
-    let call = KernelCallOperation::from_windows(Grid::empty(), vec![whole(ReadOnly), whole(WriteOnly)], vec![])?;
+    let parameters =
+        vec![(matrix.clone(), ReadOnly, ParameterWindow::WholeArray), (matrix, WriteOnly, ParameterWindow::WholeArray)];
+    let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![])?;
     let definition = KernelDefinition::trace(call, |(references, _)| {
         let result = references[0]
             .context()

@@ -1332,15 +1332,16 @@ impl Function {
         let mut removed = HashSet::new();
         let mut fused = HashMap::new();
         for (sum, subtraction, left, right) in candidates {
-            let eligible = |candidate: Value, accumulator: Value, product_on_right: bool| {
-                let &(product_id, product_value, factors) = products.get(&candidate)?;
-                (!removed.contains(&product_id)
-                    && accumulator != product_value
-                    && users[&product_value].iter().all(|&user| user == sum))
-                .then_some((product_id, factors, accumulator, product_on_right))
-            };
             let Some((product_id, factors, accumulator, product_on_right)) =
-                eligible(left, right, false).or_else(|| eligible(right, left, true))
+                [(left, right, false), (right, left, true)].into_iter().find_map(
+                    |(candidate, accumulator, product_on_right)| {
+                        let &(product_id, product_value, factors) = products.get(&candidate)?;
+                        (!removed.contains(&product_id)
+                            && accumulator != product_value
+                            && users[&product_value].iter().all(|&user| user == sum))
+                        .then_some((product_id, factors, accumulator, product_on_right))
+                    },
+                )
             else {
                 continue;
             };
@@ -1829,12 +1830,16 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
 
 /// Returns the memory access of the operations of `block`, including the nested ones.
 fn access(block: &Block) -> Access {
-    let access = |operation: &Operation| match operation.opcode {
-        Opcode::LoadViewTko | Opcode::LoadPtrTko => Access::Load,
-        Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => Access::Store,
-        _ => operation.blocks.iter().map(self::access).max().unwrap_or(Access::None),
-    };
-    block.operations.iter().map(access).max().unwrap_or(Access::None)
+    block
+        .operations
+        .iter()
+        .map(|operation| match operation.opcode {
+            Opcode::LoadViewTko | Opcode::LoadPtrTko => Access::Load,
+            Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => Access::Store,
+            _ => operation.blocks.iter().map(access).max().unwrap_or(Access::None),
+        })
+        .max()
+        .unwrap_or(Access::None)
 }
 
 /// Collects what multiply-add fusion needs from `block`. `products` receives the identifier, the result, and the

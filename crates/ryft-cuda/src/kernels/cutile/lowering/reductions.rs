@@ -252,9 +252,9 @@ mod tests {
         assert_eq!(lowered(&negative).text(), lowered(&positive).text());
 
         // Exclude padding from both reductions, and let a valid NaN suppress every ordinary maximum.
-        let argmax = |axis, index| ArrayOperation::ArgMax(ArgMaxOperation::new(axis, index));
         assert_eq!(
-            array_body(argmax(1, DataType::I32), std::slice::from_ref(&matrix)).unwrap(),
+            array_body(ArrayOperation::ArgMax(ArgMaxOperation::new(1, DataType::I32)), std::slice::from_ref(&matrix))
+                .unwrap(),
             indoc! {"
                 %1 = iota : tile<2xi32>
                 %2 = reshape %1 : tile<2xi32> -> tile<2x1xi32>
@@ -319,7 +319,7 @@ mod tests {
 
         for shape in [[3, 2], [1, 2]] {
             let input = ArrayType::new_static(DataType::F32, shape);
-            let body = array_body(argmax(0, DataType::I32), &[input]).unwrap();
+            let body = array_body(ArrayOperation::ArgMax(ArgMaxOperation::new(0, DataType::I32)), &[input]).unwrap();
             assert_eq!(body.matches(" dim=0 ").count(), 2);
         }
 
@@ -328,7 +328,7 @@ mod tests {
             rejection(&empty),
             ("parameter", "zero-sized external arrays have no admitted CUDA pointer contract".to_owned()),
         );
-        let operation = argmax(1, DataType::I64);
+        let operation = ArrayOperation::ArgMax(ArgMaxOperation::new(1, DataType::I64));
         let output = ArrayType::new_static(DataType::I64, [2]);
         let definition = fragment_definition(&operation, &[matrix], &output);
         assert_eq!(

@@ -663,9 +663,9 @@ struct Toolchain {
 impl Toolchain {
     /// Returns whether all three component digests are lowercase 64-character hexadecimal SHA-256 strings.
     fn is_valid(&self) -> bool {
-        let is_sha256 =
-            |digest: &str| digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        is_sha256(&self.tileiras_sha256) && is_sha256(&self.ptxas_sha256) && is_sha256(&self.nvvm_sha256)
+        [&self.tileiras_sha256, &self.ptxas_sha256, &self.nvvm_sha256]
+            .into_iter()
+            .all(|digest| digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
     }
 }
 
@@ -860,7 +860,7 @@ struct Versions {
 impl Versions {
     /// Checks whether the recorded `tileiras`, `ptxas`, and `libnvvm` satisfy [`MINIMUM_CUDA_TOOLKIT_VERSION`].
     fn is_compatible(&self) -> bool {
-        let compatible_tool = |version: &str| {
+        for version in [&self.tileiras, &self.ptxas] {
             let mut components = version.split('.');
             let (Some(major), Some(minor), Some(patch), None) =
                 (components.next(), components.next(), components.next(), components.next())
@@ -877,12 +877,11 @@ impl Versions {
             else {
                 return false;
             };
-            (major, minor) >= MINIMUM_CUDA_TOOLKIT_VERSION
-        };
-        compatible_tool(&self.tileiras)
-            && compatible_tool(&self.ptxas)
-            && self.nvvm_sha256.len() == 64
-            && self.nvvm_sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            if (major, minor) < MINIMUM_CUDA_TOOLKIT_VERSION {
+                return false;
+            }
+        }
+        self.nvvm_sha256.len() == 64 && self.nvvm_sha256.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     }
 }
 
@@ -982,17 +981,21 @@ pub(crate) fn intermediate_tuning_key(key: &[u8]) -> Option<Vec<u8>> {
 /// Checks whether all sharding placement is local to the manually partitioned program.
 fn validate_local_sharding(array_type: &ArrayType) -> Result<(), Error> {
     if let Some(sharding) = array_type.sharding() {
-        let manual = |name: &String| sharding.mesh().axis_type(name) == Some(MeshAxisType::Manual);
+        let mesh = sharding.mesh();
         let dimensions_local = sharding.dimensions().iter().all(|dimension| match dimension {
             ShardingDimension::Replicated => true,
-            ShardingDimension::Sharded(names) => names.iter().all(manual),
+            ShardingDimension::Sharded(names) => {
+                names.iter().all(|name| mesh.axis_type(name) == Some(MeshAxisType::Manual))
+            }
             ShardingDimension::Unconstrained => false,
         });
-        if !dimensions_local
-            || !sharding.varying_manual_axes().iter().all(manual)
-            || !sharding.unreduced_axes().iter().all(manual)
-            || !sharding.reduced_axes().iter().all(manual)
-        {
+        let axes_local = sharding
+            .varying_manual_axes()
+            .iter()
+            .chain(sharding.unreduced_axes())
+            .chain(sharding.reduced_axes())
+            .all(|name| mesh.axis_type(name) == Some(MeshAxisType::Manual));
+        if !dimensions_local || !axes_local {
             return Err(Error::Unsupported {
                 operation: "parameter",
                 reason: "requires local manual-only sharding".into(),
@@ -2077,9 +2080,8 @@ pub(crate) mod tests {
     #[test]
     fn test_validate_local_sharding() {
         let base = ArrayType::new_static(DataType::F32, [4]);
-        let mesh = |axis_type: MeshAxisType| LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
-        let manual_mesh = mesh(MeshAxisType::Manual);
-        let explicit_mesh = mesh(MeshAxisType::Explicit);
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         for local_sharding in [
             Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
             Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"]).unwrap(),

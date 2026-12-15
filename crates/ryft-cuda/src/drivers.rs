@@ -3,11 +3,9 @@
 //! The driver validates a borrowed [`CudaStream`](crate::CudaStream) against the current context and loads a kernel
 //! for a [launcher](crate::CudaKernelLauncher) or [graph](crate::CudaKernelGraph). The launcher records one completion
 //! event per kernel and stream. A cache entry can retire once its host borrows end and all recorded events complete.
-//! A stream that repeatedly snapshots ordered sections can reuse a private graph until its event retires.
-//! If recording fails, explicit cleanup synchronizes the context before unloading. Explicitly captured graphs
-//! retain their own modules and wait on their capture stream.
-
-// TODO(eaplatanios): Review this.
+//! A stream that repeatedly snapshots ordered sections can reuse a private graph until its event retires. If recording
+//! fails, explicit cleanup synchronizes the context before unloading. Explicitly captured graphs retain their own
+//! modules and wait on their capture stream.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_void};
@@ -19,8 +17,6 @@ use crate::launches::CudaLaunchParameters;
 use crate::{
     CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Failure classification when retiring an idle module and its stream resources in the owning context.
 #[derive(Debug)]
@@ -311,8 +307,8 @@ impl CudaDriver {
         Ok(stream_id)
     }
 
-    /// Returns the allocation identity for ordinary device memory owned by this context. CUDA can
-    /// report zeroed attributes for an unrecognized address. Such bindings cannot use graph updates.
+    /// Returns the allocation identity for ordinary device memory owned by this context. CUDA can report zeroed
+    /// attributes for an unrecognized address. Such bindings cannot use graph updates.
     pub(super) fn allocation_id(
         &self,
         graph: &ffi::GraphApi,
@@ -324,6 +320,7 @@ impl CudaDriver {
         let mut managed = 0u32;
         let mut device = -1i32;
         let mut id = 0u64;
+
         let mut attributes = [
             ffi::POINTER_ATTRIBUTE_CONTEXT,
             ffi::POINTER_ATTRIBUTE_MEMORY_TYPE,
@@ -331,6 +328,7 @@ impl CudaDriver {
             ffi::POINTER_ATTRIBUTE_BUFFER_ID,
             ffi::POINTER_ATTRIBUTE_IS_MANAGED,
         ];
+
         let mut outputs = [
             ptr::from_mut(&mut context).cast::<c_void>(),
             ptr::from_mut(&mut memory_type).cast(),
@@ -338,6 +336,7 @@ impl CudaDriver {
             ptr::from_mut(&mut id).cast(),
             ptr::from_mut(&mut managed).cast(),
         ];
+
         // SAFETY: The caller retains the address and context. Each attribute has an output slot with the
         // matching CUDA type and both arrays outlive the driver call.
         let result = unsafe {
@@ -348,7 +347,9 @@ impl CudaDriver {
                 address,
             )
         };
+
         self.api.validate_status(result, "cuPointerGetAttributes")?;
+
         if context != owner.handle()
             || device != owner.device()
             || memory_type != ffi::MEMORY_TYPE_DEVICE
@@ -356,6 +357,7 @@ impl CudaDriver {
         {
             return Ok(None);
         }
+
         Ok(Some(id))
     }
 
@@ -366,12 +368,16 @@ impl CudaDriver {
     /// Use a live, non-capturing stream in the current context. Release the allocation after its last use.
     pub(super) unsafe fn allocate_scratch(&self, stream: *mut ffi::CUstream_st, bytes: usize) -> Result<u64, Error> {
         let mut pointer = 0;
+
         // SAFETY: The caller retains the stream and the output slot is a CUDA device pointer.
         let status = unsafe { (self.api.memory_allocate_async())(&mut pointer, bytes, stream) };
+
         self.api.validate_status(status, "cuMemAllocAsync")?;
+
         if pointer == 0 {
             return Err(Error::internal("CUDA driver returned a null allocation for input snapshots"));
         }
+
         Ok(pointer)
     }
 
@@ -410,8 +416,8 @@ impl CudaDriver {
         kernel.state.lock().unwrap_or_else(PoisonError::into_inner).event(&self.api, stream_id)
     }
 
-    /// Builds or updates a private graph. Unsupported frames return `None` with the parameters still
-    /// available for ordinary submission. Only an actual launch may take that fallback.
+    /// Builds or updates a private graph. Unsupported frames return `None` with the parameters still available
+    /// for ordinary submission. Only an actual launch may take that fallback.
     ///
     /// # Safety
     ///
@@ -453,8 +459,10 @@ impl CudaDriver {
                     });
                 }
             }
+
             return Ok(result?.map(|executable| (graph, executable)));
         }
+
         Ok(None)
     }
 
@@ -531,41 +539,51 @@ impl CudaDriver {
                     std::ptr::null_mut(),
                 )
             };
+
             if status != ffi::SUCCESS {
                 return Err(SubmissionError { operation: "cuLaunchKernel", status, submitted: true });
             }
         }
+
         Ok(nodes)
     }
 
     /// Queries the process-unique identity and device ordinal of a validated current context handle.
     fn current_context_identity(&self, current_context: *mut ffi::CUctx_st) -> Result<CudaContext, Error> {
         let mut id = 0;
-        // SAFETY: `current_context` is the non-null context currently bound to the calling thread, and `&mut id` is a
-        // valid output pointer.
+
+        // SAFETY: `current_context` is the non-null context currently bound to the calling thread, and `&mut id`
+        // is a valid output pointer.
         self.api
             .validate_status(unsafe { (self.api.context_get_id())(current_context, &mut id) }, "cuCtxGetId")?;
+
         let mut device = -1;
+
         // SAFETY: A non-null CUDA context is bound to the calling thread, and `&mut device` is a valid output pointer.
         self.api
             .validate_status(unsafe { (self.api.context_get_device())(&mut device) }, "cuCtxGetDevice")?;
+
         if device < 0 {
             return Err(Error::internal("CUDA driver returned a negative current device ordinal"));
         }
+
         Ok(CudaContext::new(current_context, id, device))
     }
 
     /// Selects a context while retaining the previous context for restoration.
     fn make_context_current(&self, context: *mut ffi::CUctx_st) -> Result<CudaCurrentContextGuard<'_>, Error> {
         let mut previous = std::ptr::null_mut();
+
         // SAFETY: `&mut previous` is a valid output pointer for `cuCtxGetCurrent`.
         self.api
             .validate_status(unsafe { (self.api.context_get_current())(&mut previous) }, "cuCtxGetCurrent")?;
+
         let restore = previous != context;
         if restore {
             // SAFETY: The caller keeps `context` alive throughout the returned guard's scope.
             self.api.validate_status(unsafe { (self.api.context_set_current())(context) }, "cuCtxSetCurrent")?;
         }
+
         Ok(CudaCurrentContextGuard { driver: self, previous, restore })
     }
 }
@@ -573,59 +591,75 @@ impl CudaDriver {
 impl CudaDriverApi for CudaDriver {
     fn current_context(&self) -> Result<CudaContext, Error> {
         let mut current_context = std::ptr::null_mut();
+
         // SAFETY: `&mut current_context` is a valid output pointer for `cuCtxGetCurrent`.
         self.api
             .validate_status(unsafe { (self.api.context_get_current())(&mut current_context) }, "cuCtxGetCurrent")?;
+
         if current_context.is_null() {
             return Err(Error::invalid_argument("the current CUDA context is a null pointer"));
         }
+
         self.current_context_identity(current_context)
     }
 
     unsafe fn context_for_stream(&self, stream: *mut ffi::CUstream_st) -> Result<CudaContext, Error> {
         let mut current_context = std::ptr::null_mut();
+
         // SAFETY: `&mut current_context` is a valid output pointer for `cuCtxGetCurrent`.
         self.api
             .validate_status(unsafe { (self.api.context_get_current())(&mut current_context) }, "cuCtxGetCurrent")?;
+
         if current_context.is_null() {
             return Err(Error::invalid_argument("the current CUDA context is a null pointer"));
         }
+
         let mut stream_context = std::ptr::null_mut();
+
         // SAFETY: The caller guarantees `stream` is a live non-default CUDA stream, and `&mut stream_context` is valid.
         self.api.validate_status(
             unsafe { (self.api.stream_get_context())(stream, &mut stream_context) },
             "cuStreamGetCtx",
         )?;
+
         if stream_context.is_null() {
             return Err(Error::internal("CUDA driver returned a null context for the CUDA stream"));
         }
+
         if current_context != stream_context {
             return Err(Error::invalid_argument("the CUDA stream does not belong to the current CUDA context"));
         }
+
         let mut capture_status = ffi::STREAM_CAPTURE_STATUS_NONE;
+
         // SAFETY: `stream` is live and belongs to `current_context`, and `&mut capture_status` is a valid output slot.
         self.api.validate_status(
             unsafe { (self.api.stream_is_capturing())(stream, &mut capture_status) },
             "cuStreamIsCapturing",
         )?;
+
         if capture_status != ffi::STREAM_CAPTURE_STATUS_NONE {
             return Err(Error::unavailable("CUDA kernel launches on capturing streams are unsupported"));
         }
+
         self.current_context_identity(current_context)
     }
 
     fn device_compute_capability(&self, device: i32) -> Result<CudaComputeCapability, Error> {
         let attribute = |name: i32| -> Result<u32, Error> {
             let mut value = 0;
+
             // SAFETY: `&mut value` is a valid output pointer and the driver validates `device` and `name`.
             self.api.validate_status(
                 unsafe { (self.api.device_get_attribute())(&mut value, name, device) },
                 "cuDeviceGetAttribute",
             )?;
+
             u32::try_from(value).map_err(|_| {
                 Error::internal(format!("CUDA driver returned negative compute capability component {value}"))
             })
         };
+
         let major = attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let minor = attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         CudaComputeCapability::new(major, minor)
@@ -646,12 +680,14 @@ impl CudaDriverApi for CudaDriver {
         } else {
             bytes
         };
+
         let mut module = std::ptr::null_mut();
+
         // SAFETY: The caller guarantees a complete image and a current context. The artifact or local copy keeps
         // the binary image or NUL-terminated PTX alive throughout the call. Both option arrays may be null because
         // the option count is zero.
         let status = unsafe {
-            (self.api.module_load_data_ex())(
+            self.api.module_load_data_ex()(
                 &mut module,
                 image.as_ptr().cast(),
                 0,
@@ -659,7 +695,9 @@ impl CudaDriverApi for CudaDriver {
                 std::ptr::null_mut(),
             )
         };
+
         self.api.validate_status(status, "cuModuleLoadDataEx").map_err(CudaKernelLoadError::NoModule)?;
+
         if module.is_null() {
             return Err(CudaKernelLoadError::NoModule(Error::internal(
                 "CUDA driver returned a null module after loading an artifact",
@@ -668,6 +706,7 @@ impl CudaDriverApi for CudaDriver {
 
         let symbol = CString::new(artifact.symbol()).unwrap();
         let mut function = std::ptr::null_mut();
+
         // SAFETY: `module` was just loaded in the current context and `symbol` is a valid NUL-terminated C string.
         let function_result = self
             .api
@@ -682,13 +721,15 @@ impl CudaDriverApi for CudaDriver {
                     Ok(())
                 }
             });
+
         let function_result = function_result.and_then(|()| {
             let mut static_shared_memory_bytes = 0;
-            // SAFETY: `function` is a non-null function handle from `module` and `&mut static_shared_memory_bytes` is
-            // a valid output pointer.
+
+            // SAFETY: `function` is a non-null function handle from `module` and `&mut static_shared_memory_bytes`
+            // is a valid output pointer.
             self.api.validate_status(
                 unsafe {
-                    (self.api.function_get_attribute())(
+                    self.api.function_get_attribute()(
                         &mut static_shared_memory_bytes,
                         ffi::FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES,
                         function,
@@ -696,7 +737,9 @@ impl CudaDriverApi for CudaDriver {
                 },
                 "cuFuncGetAttribute",
             )?;
+
             let mut default_shared_memory_limit = 0;
+
             // SAFETY: `&mut default_shared_memory_limit` is a valid output pointer for `context.device`.
             self.api.validate_status(
                 unsafe {
@@ -708,11 +751,13 @@ impl CudaDriverApi for CudaDriver {
                 },
                 "cuDeviceGetAttribute",
             )?;
+
             let mut opt_in_shared_memory_limit = 0;
+
             // SAFETY: `&mut opt_in_shared_memory_limit` is a valid output pointer for `context.device`.
             self.api.validate_status(
                 unsafe {
-                    (self.api.device_get_attribute())(
+                    self.api.device_get_attribute()(
                         &mut opt_in_shared_memory_limit,
                         ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
                         context.device,
@@ -720,33 +765,41 @@ impl CudaDriverApi for CudaDriver {
                 },
                 "cuDeviceGetAttribute",
             )?;
+
             if static_shared_memory_bytes < 0
                 || default_shared_memory_limit < 0
                 || opt_in_shared_memory_limit < default_shared_memory_limit
             {
                 return Err(Error::internal("CUDA driver returned inconsistent kernel shared memory limits"));
             }
+
             if static_shared_memory_bytes > opt_in_shared_memory_limit {
                 return Err(Error::invalid_argument(format!(
-                    "CUDA kernel `{}` requires {static_shared_memory_bytes} bytes of static shared memory, exceeding \
-                     the {opt_in_shared_memory_limit}-byte limit on CUDA device {}",
+                    "CUDA kernel `{}` requires {} bytes of static shared memory, \
+                     exceeding the {}-byte limit on CUDA device {}",
                     artifact.symbol(),
+                    static_shared_memory_bytes,
+                    opt_in_shared_memory_limit,
                     context.device,
                 )));
             }
+
             let requested = artifact.launch_dimensions().dynamic_shared_memory_bytes();
             let maximum_dynamic_shared_memory_bytes = (opt_in_shared_memory_limit - static_shared_memory_bytes) as u32;
             if requested > maximum_dynamic_shared_memory_bytes {
                 return Err(Error::invalid_argument(format!(
-                    "CUDA kernel `{}` requests {requested} bytes of dynamic shared memory, exceeding the \
-                     {maximum_dynamic_shared_memory_bytes}-byte limit on CUDA device {}",
+                    "CUDA kernel `{}` requests {} bytes of dynamic shared memory, \
+                     exceeding the {}-byte limit on CUDA device {}",
                     artifact.symbol(),
+                    requested,
+                    maximum_dynamic_shared_memory_bytes,
                     context.device,
                 )));
             }
-            // Opt into larger per-block shared memory only when the combined static and dynamic allocation exceeds
-            // the device's default per-block limit. Leaving ordinary functions unconfigured preserves default SM
-            // L1 and shared memory partitioning and avoids breaking cluster-configured cubins.
+
+            // Opt into larger per-block shared memory only when the combined static and dynamic allocation exceeds the
+            // device's default per-block limit. Leaving ordinary functions unconfigured preserves default SM L1 and
+            // shared memory partitioning and avoids breaking cluster-configured cubins.
             if requested > 0
                 && i64::from(static_shared_memory_bytes) + i64::from(requested) > i64::from(default_shared_memory_limit)
             {
@@ -754,7 +807,7 @@ impl CudaDriverApi for CudaDriver {
                 // opt-in dynamic shared memory ceiling, which fits in `i32`.
                 self.api.validate_status(
                     unsafe {
-                        (self.api.function_set_attribute())(
+                        self.api.function_set_attribute()(
                             function,
                             ffi::FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                             requested as i32,
@@ -763,20 +816,23 @@ impl CudaDriverApi for CudaDriver {
                     "cuFuncSetAttribute",
                 )?;
             }
+
             Ok(requested)
         });
+
         let configured_dynamic_shared_memory_bytes = match function_result {
             Ok(bytes) => bytes,
             Err(error) => {
                 // SAFETY: `module` has never been published or launched and its load context is still current.
                 return Err(
-                    match self.api.validate_status(unsafe { (self.api.module_unload())(module) }, "cuModuleUnload") {
+                    match self.api.validate_status(unsafe { self.api.module_unload()(module) }, "cuModuleUnload") {
                         Ok(()) => CudaKernelLoadError::NoModule(error),
                         Err(cleanup) => CudaKernelLoadError::Uncertain(Error::combine(vec![error, cleanup]).unwrap()),
                     },
                 );
             }
         };
+
         Ok(CudaLoadedKernel::new(
             context,
             module,
@@ -812,6 +868,7 @@ impl CudaDriverApi for CudaDriver {
             let upload = self.api.validate_status(status, "cuGraphUpload");
             return unsafe { self.record_completion(stream, &mut event, upload) };
         }
+
         Ok(())
     }
 
@@ -854,10 +911,12 @@ impl CudaDriverApi for CudaDriver {
             Err(error) if !error.submitted => Err(error.into_error(&self.api)),
             result => {
                 let launch = result.map(|_| ()).map_err(|error| error.into_error(&self.api));
+
                 // SAFETY: The stream lock still covers this submission and its completion event.
                 unsafe { self.record_completion(stream, &mut event, launch) }.map_err(Error::submission)
             }
         };
+
         if scratch == 0 {
             return result;
         }
@@ -885,21 +944,26 @@ impl CudaDriverApi for CudaDriver {
         let mut failures = Vec::new();
         let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.streams.clear();
+
         for (_, event) in std::mem::take(&mut state.events) {
             state.destroy_event(&self.api, event, &mut failures);
         }
+
         if state.graph_destroy_failed {
             failures.push(Error::unavailable("a CUDA section graph may still reference the module"));
             return Err(CudaUnloadError::Uncertain(Error::combine(failures).unwrap()));
         }
-        // SAFETY: The caller ensures `kernel`'s owning context is current, all launches have completed, and `module` is
-        // unloaded at most once.
+
+        // SAFETY: The caller ensures `kernel`'s owning context is current, all launches have completed, and `module`
+        // is unloaded at most once.
         let unload_error = self
             .api
             .validate_status(unsafe { (self.api.module_unload())(kernel.module) }, "cuModuleUnload")
             .err();
         let uncertain = unload_error.is_some();
+
         failures.extend(unload_error);
+
         match Error::combine(failures) {
             Some(error) if uncertain => Err(CudaUnloadError::Uncertain(error)),
             Some(error) => Err(CudaUnloadError::Unloaded(error)),
@@ -911,10 +975,12 @@ impl CudaDriverApi for CudaDriver {
         if kernels.is_empty() {
             return CudaBatchUnloadOutcome::new(false, 0, None);
         }
+
         let guard = match self.make_context_current(context.handle()) {
             Ok(guard) => guard,
             Err(error) => return CudaBatchUnloadOutcome::new(true, 0, Some(error)),
         };
+
         let mut failures = Vec::new();
         let mut needs_synchronize = false;
         for kernel in kernels {
@@ -931,6 +997,7 @@ impl CudaDriverApi for CudaDriver {
                 }
             }
         }
+
         // SAFETY: `guard` bound `context` as current and the caller excludes stream capture across `context`.
         if needs_synchronize
             && let Err(error) =
@@ -940,6 +1007,7 @@ impl CudaDriverApi for CudaDriver {
             failures.extend(guard.finish().err());
             return CudaBatchUnloadOutcome::new(true, 0, Error::combine(failures));
         }
+
         let mut uncertain_unloads = 0;
         for kernel in kernels {
             // SAFETY: The caller excludes use of these modules and capture in the current context. Every kernel
@@ -955,7 +1023,9 @@ impl CudaDriverApi for CudaDriver {
                 }
             }
         }
+
         failures.extend(guard.finish().err());
+
         CudaBatchUnloadOutcome::new(false, uncertain_unloads, Error::combine(failures))
     }
 }
@@ -980,18 +1050,23 @@ impl CudaLoadedKernelState {
             return Ok(event.clone());
         }
 
-        // Keep both prepared graphs when callers alternate two synchronized streams. Beyond that pair, poll
-        // two streams per new one so the backlog shrinks. Module eviction still polls every stream.
+        // Keep both prepared graphs when callers alternate two synchronized streams. Beyond that pair, poll two streams
+        // per new one so the backlog shrinks. Module eviction still polls every stream.
         if self.events.len() >= 2 {
             self.reclaim_completed(api, 2)?;
         }
+
         let mut handle = std::ptr::null_mut();
+
         // SAFETY: The owning context is current and `&mut handle` is a valid output pointer.
         let status = unsafe { (api.event_create())(&mut handle, ffi::EVENT_DISABLE_TIMING) };
+
         api.validate_status(status, "cuEventCreate")?;
+
         if handle.is_null() {
             return Err(Error::internal("CUDA driver returned a null completion event"));
         }
+
         let event = Arc::new(Mutex::new(CudaCompletionEvent { handle, completion_unknown: false, graph: None }));
         self.events.insert(stream_id, event.clone());
         self.streams.push_back(stream_id);
@@ -1003,6 +1078,7 @@ impl CudaLoadedKernelState {
         let mut errors = Vec::new();
         for _ in 0..count.min(self.streams.len()) {
             let stream_id = self.streams.pop_front().unwrap();
+
             // The map lock prevents new borrows. An existing borrow spans the owning stream's enqueue and record,
             // so its event could still describe the previous launch or have no record yet.
             if let Some(event) = Arc::get_mut(self.events.get_mut(&stream_id).unwrap()) {
@@ -1011,6 +1087,7 @@ impl CudaLoadedKernelState {
                     self.streams.push_back(stream_id);
                     continue;
                 }
+
                 // SAFETY: The event is live in the current context and no submission can change its record.
                 let status = unsafe { (api.event_query())(event.handle) };
                 if status == ffi::SUCCESS {
@@ -1018,12 +1095,15 @@ impl CudaLoadedKernelState {
                     self.destroy_event(api, event, &mut errors);
                     continue;
                 }
+
                 if status != ffi::NOT_READY {
                     errors.extend(api.validate_status(status, "cuEventQuery").err());
                 }
             }
+
             self.streams.push_back(stream_id);
         }
+
         Error::combine(errors).map_or(Ok(()), Err)
     }
 
@@ -1033,6 +1113,7 @@ impl CudaLoadedKernelState {
         if let Some(graph) = event.graph {
             errors.extend(self.destroy_graph(api, *graph).err());
         }
+
         // SAFETY: The event has completed or the owning context has synchronized. No borrower remains.
         let status = unsafe { (api.event_destroy())(event.handle) };
         errors.extend(api.validate_status(status, "cuEventDestroy").err());
@@ -1043,14 +1124,15 @@ impl CudaLoadedKernelState {
         let (functions, _) = api.section_graph_api()?.unwrap();
         if let Some(executable) = graph.executable {
             // SAFETY: The event has retired and the executable is exclusively owned.
-            let status = unsafe { (functions.graph_exec_destroy())(executable.as_ptr()) };
+            let status = unsafe { functions.graph_exec_destroy()(executable.as_ptr()) };
             if status != ffi::SUCCESS {
                 self.graph_destroy_failed = true;
                 return api.validate_status(status, "cuGraphExecDestroy");
             }
         }
+
         // SAFETY: The source graph owns the nodes and no executable still needs them.
-        let status = unsafe { (functions.graph_destroy())(graph.source.as_ptr()) };
+        let status = unsafe { functions.graph_destroy()(graph.source.as_ptr()) };
         self.graph_destroy_failed |= status != ffi::SUCCESS;
         api.validate_status(status, "cuGraphDestroy")
     }
@@ -1097,11 +1179,15 @@ impl CudaSectionGraph {
     /// Creates an empty graph for a single loaded kernel and stream.
     fn new(api: &ffi::Api, nodes: &ffi::GraphNodeApi, scratch_bytes: usize) -> Result<Self, Error> {
         let mut source = ptr::null_mut();
+
         // SAFETY: The output slot is writable and CUDA requires zero flags.
         let status = unsafe { (nodes.graph_create())(&mut source, 0) };
+
         api.validate_status(status, "cuGraphCreate")?;
+
         let source =
             NonNull::new(source).ok_or_else(|| Error::internal("CUDA driver returned a null section graph"))?;
+
         Ok(Self { source, executable: None, scratch: 0, scratch_bytes, nodes: Default::default() })
     }
 
@@ -1139,17 +1225,22 @@ impl CudaSectionGraph {
                 bytes: self.scratch_bytes,
                 pointer: 0,
             };
+
             // SAFETY: The allocation starts the chain in this empty graph. Both outputs are writable.
             let status = unsafe {
-                (nodes.graph_add_allocation())(&mut previous, self.source.as_ptr(), ptr::null(), 0, &mut allocation)
+                nodes.graph_add_allocation()(&mut previous, self.source.as_ptr(), ptr::null(), 0, &mut allocation)
             };
+
             if status == ffi::NOT_SUPPORTED {
                 return Ok(None);
             }
+
             api.validate_status(status, "cuGraphAddMemAllocNode")?;
+
             if previous.is_null() || allocation.pointer == 0 {
                 return Err(Error::internal("CUDA driver returned a null graph allocation node or address"));
             }
+
             self.scratch = allocation.pointer;
         }
 
@@ -1168,6 +1259,7 @@ impl CudaSectionGraph {
                 depth: 1,
                 ..Default::default()
             };
+
             let launch = ffi::CudaKernelNodeParameters {
                 function: kernel.function,
                 grid,
@@ -1181,50 +1273,54 @@ impl CudaSectionGraph {
                 // SAFETY: These nodes belong to the retained source graph. Both addresses are in the original
                 // context and the copy remains one-dimensional. CUDA copies the argument values during update.
                 unsafe {
-                    let status = (nodes.graph_update_copy())(executable.as_ptr(), *copy_node, &copy, context);
+                    let status = nodes.graph_update_copy()(executable.as_ptr(), *copy_node, &copy, context);
                     api.validate_status(status, "cuGraphExecMemcpyNodeSetParams")?;
-                    let status = (nodes.graph_update_kernel())(executable.as_ptr(), *kernel_node, &launch);
+                    let status = nodes.graph_update_kernel()(executable.as_ptr(), *kernel_node, &launch);
                     api.validate_status(status, "cuGraphExecKernelNodeSetParams")?;
                 }
             } else {
                 // SAFETY: All dependencies precede their consumers in this graph. Both output slots and
                 // the native argument values are live until CUDA has copied them.
                 unsafe {
-                    let status =
-                        (nodes.graph_add_copy())(copy_node, self.source.as_ptr(), &previous, 1, &copy, context);
+                    let status = nodes.graph_add_copy()(copy_node, self.source.as_ptr(), &previous, 1, &copy, context);
                     api.validate_status(status, "cuGraphAddMemcpyNode")?;
                     if copy_node.is_null() {
                         return Err(Error::internal("CUDA driver returned a null copy node"));
                     }
-                    let status = (nodes.graph_add_kernel())(kernel_node, self.source.as_ptr(), copy_node, 1, &launch);
+
+                    let status = nodes.graph_add_kernel()(kernel_node, self.source.as_ptr(), copy_node, 1, &launch);
                     api.validate_status(status, "cuGraphAddKernelNode")?;
                     if kernel_node.is_null() {
                         return Err(Error::internal("CUDA driver returned a null kernel node"));
                     }
                 }
+
                 previous = *kernel_node;
             }
         }
 
         if self.executable.is_none() {
             let mut free = ptr::null_mut();
+
             // SAFETY: The last kernel depends on every use of this graph's only allocation.
-            let status =
-                unsafe { (nodes.graph_add_free())(&mut free, self.source.as_ptr(), &previous, 1, self.scratch) };
+            let status = unsafe { nodes.graph_add_free()(&mut free, self.source.as_ptr(), &previous, 1, self.scratch) };
             api.validate_status(status, "cuGraphAddMemFreeNode")?;
             if free.is_null() {
                 return Err(Error::internal("CUDA driver returned a null free node"));
             }
 
             let mut executable = ptr::null_mut();
+
             // SAFETY: The chain is complete. The source graph remains live for future updates.
-            let status = unsafe { (graph.graph_instantiate())(&mut executable, self.source.as_ptr(), 0) };
+            let status = unsafe { graph.graph_instantiate()(&mut executable, self.source.as_ptr(), 0) };
             api.validate_status(status, "cuGraphInstantiateWithFlags")?;
+
             self.executable = Some(
                 NonNull::new(executable)
                     .ok_or_else(|| Error::internal("CUDA driver returned a null executable graph"))?,
             );
         }
+
         Ok(self.executable)
     }
 }
@@ -1294,13 +1390,14 @@ pub(super) mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
+    use crate::launches::tests::test_stream;
+    use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
+    use crate::{CudaKernelAbi, CudaKernelLaunch};
+
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     #[cfg(feature = "cutile")]
     use crate::launches::tests::shifted_copy;
-    use crate::launches::tests::test_stream;
-    use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
-    use crate::{CudaKernelAbi, CudaKernelLaunch};
 
     use super::*;
 
@@ -2564,19 +2661,24 @@ pub(super) mod tests {
         let kernel = test_kernel();
         let driver = test_driver();
         let launch = shifted_copy(1 << 20, 0x1000000, 0x1000008);
-        let prepare = || prepare_copy(&driver, &kernel, artifact, &launch);
 
         // A failed upload can leave pending work, but retrying preparation cannot repeat kernel writes.
         fail("cuGraphUpload", [701]);
-        assert!(matches!(prepare(), Err(Error::Driver { operation, code: 701, .. }) if operation == "cuGraphUpload"));
+        assert!(matches!(
+            prepare_copy(&driver, &kernel, artifact, &launch),
+            Err(Error::Driver { operation, code: 701, .. }) if operation == "cuGraphUpload",
+        ));
         assert!(calls().ends_with(&["cuGraphUpload", "cuEventRecord"]));
         assert_eq!(driver.is_idle(&kernel), Ok(false));
-        assert_eq!(prepare(), Ok(()));
+        assert_eq!(prepare_copy(&driver, &kernel, artifact, &launch), Ok(()));
         assert_eq!(calls().iter().filter(|&&call| call == "cuGraphInstantiateWithFlags").count(), 1);
 
         // Even a completed earlier record cannot prove this last upload idle after recording fails.
         fail("cuEventRecord", [702]);
-        assert!(matches!(prepare(), Err(Error::Driver { operation, code: 702, .. }) if operation == "cuEventRecord"));
+        assert!(matches!(
+            prepare_copy(&driver, &kernel, artifact, &launch),
+            Err(Error::Driver { operation, code: 702, .. }) if operation == "cuEventRecord",
+        ));
         STATE.with_borrow_mut(|state| state.completed.push(1));
         assert_eq!(driver.is_idle(&kernel), Ok(false));
         assert!(!calls().contains(&"cuGraphLaunch"));
@@ -2738,14 +2840,13 @@ pub(super) mod tests {
         let artifact = output.artifact();
         let kernel = test_kernel();
         let driver = test_driver();
-        let launch = |artifact| launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000);
         let mut commands = vec!["cuMemAllocAsync"];
         commands.extend(["cuMemcpyDtoDAsync", "cuLaunchKernel"].repeat(4));
         commands.extend(["cuEventRecord", "cuMemFreeAsync"]);
 
         // Unsupported graph memory must leave the arguments untouched for ordinary stream submission.
         fail("cuGraphAddMemAllocNode", [ffi::NOT_SUPPORTED]);
-        assert_eq!(launch(artifact), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
         assert!(calls().ends_with(&commands));
         assert_eq!(calls().iter().filter(|&&call| call == "cuGraphDestroy").count(), 1);
 
@@ -2754,11 +2855,11 @@ pub(super) mod tests {
             .with_launch_dimensions(artifact.launch_dimensions().with_grid([2048, 1, 1]).unwrap())
             .with_input_snapshots(&split_copy(1 << 21).verify().unwrap(), output.arguments())
             .unwrap();
-        assert_eq!(launch(artifact), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
         assert!(calls().ends_with(&["cuGraphLaunch", "cuEventRecord"]));
-        assert_eq!(launch(&larger), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, &larger, 0x1000008, 0x1000000), Ok(()));
         assert!(calls().ends_with(&commands));
-        assert_eq!(launch(artifact), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000), Ok(()));
         assert!(calls().ends_with(&["cuGraphExecKernelNodeSetParams", "cuGraphLaunch", "cuEventRecord"]));
     }
 
@@ -2766,34 +2867,42 @@ pub(super) mod tests {
     #[test]
     fn test_cuda_driver_launch_section_graph_failures() {
         let output = fixture_output_for(&split_copy(1 << 20).verify().unwrap());
+        let artifact = output.artifact();
         let kernel = test_kernel();
         let driver = test_driver();
-        let launch = || launch_copy(&driver, &kernel, output.artifact(), 0x1000000, 0x1000008);
 
         // A failed attribute query can report an earlier asynchronous error. Never mask it by launching directly.
         fail("cuPointerGetAttributes", [700]);
-        assert!(matches!(launch(), Err(Error::Driver { operation, code: 700, .. })
-            if operation == "cuPointerGetAttributes"));
+        assert!(matches!(
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            Err(Error::Driver { operation, code: 700, .. }) if operation == "cuPointerGetAttributes",
+        ));
         assert_eq!(calls().last(), Some(&"cuPointerGetAttributes"));
 
         // Failed construction leaves no executable. The next call builds the graph again.
         fail("cuGraphAddMemAllocNode", [2]);
-        assert!(matches!(launch(), Err(Error::Driver { operation, code: 2, .. })
-            if operation == "cuGraphAddMemAllocNode"));
+        assert!(matches!(
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            Err(Error::Driver { operation, code: 2, .. }) if operation == "cuGraphAddMemAllocNode",
+        ));
         assert!(calls().ends_with(&["cuGraphAddMemAllocNode", "cuGraphDestroy"]));
         fail("cuGraphAddMemFreeNode", [701]);
-        assert!(matches!(launch(), Err(Error::Driver { operation, code: 701, .. })
-            if operation == "cuGraphAddMemFreeNode"));
+        assert!(matches!(
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            Err(Error::Driver { operation, code: 701, .. }) if operation == "cuGraphAddMemFreeNode",
+        ));
         assert!(calls().ends_with(&["cuGraphAddMemFreeNode", "cuGraphDestroy"]));
-        assert_eq!(launch(), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008), Ok(()));
 
         // Do not launch a partially updated graph or retry a launch that may have modified device memory.
         fail("cuGraphExecMemcpyNodeSetParams", [ffi::SUCCESS, 702]);
-        assert!(matches!(launch(), Err(Error::Driver { operation, code: 702, .. })
-            if operation == "cuGraphExecMemcpyNodeSetParams"));
+        assert!(matches!(
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            Err(Error::Driver { operation, code: 702, .. }) if operation == "cuGraphExecMemcpyNodeSetParams",
+        ));
         assert_eq!(calls().last(), Some(&"cuGraphExecMemcpyNodeSetParams"));
         fail("cuGraphExecKernelNodeSetParams", [ffi::SUCCESS, 704]);
-        let failed = launch_copy(&driver, &kernel, output.artifact(), 0x1000008, 0x1000000);
+        let failed = launch_copy(&driver, &kernel, artifact, 0x1000008, 0x1000000);
         assert!(matches!(
             failed,
             Err(Error::Driver { operation, code: 704, .. }) if operation == "cuGraphExecKernelNodeSetParams",
@@ -2804,7 +2913,7 @@ pub(super) mod tests {
         // Retry with new addresses. Replace both the first section's successful update and the untouched
         // final sections from the original right shift.
         STATE.with_borrow_mut(|state| state.node_addresses.clear());
-        assert_eq!(launch_copy(&driver, &kernel, output.artifact(), 0x1600008, 0x1600000), Ok(()));
+        assert_eq!(launch_copy(&driver, &kernel, artifact, 0x1600008, 0x1600000), Ok(()));
         assert_eq!(
             STATE.with_borrow(|state| state.node_addresses.clone()),
             [
@@ -2822,8 +2931,11 @@ pub(super) mod tests {
 
         // A launch error can indicate that the kernel already wrote to device memory.
         fail("cuGraphLaunch", [703]);
-        assert!(matches!(launch(), Err(Error::Submission { cause })
-            if matches!(*cause, Error::Driver { ref operation, code: 703, .. } if operation == "cuGraphLaunch")));
+        assert!(matches!(
+            launch_copy(&driver, &kernel, artifact, 0x1000000, 0x1000008),
+            Err(Error::Submission { cause })
+                if matches!(*cause, Error::Driver { ref operation, code: 703, .. } if operation == "cuGraphLaunch"),
+        ));
         let mut expected = ["cuGraphExecMemcpyNodeSetParams", "cuGraphExecKernelNodeSetParams"].repeat(4);
         expected.extend(["cuGraphLaunch", "cuEventRecord"]);
         assert!(calls().ends_with(&expected));

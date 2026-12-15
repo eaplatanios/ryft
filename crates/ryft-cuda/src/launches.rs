@@ -567,17 +567,19 @@ pub(crate) struct CudaLaunchParameters<'o> {
 impl<'o> CudaLaunchParameters<'o> {
     /// Packs a validated frame and reserves space only for inputs at risk of being overwritten by another block.
     pub(crate) fn new(artifact: &CudaKernelArtifact, launch: &'o CudaKernelLaunch<'_>) -> Result<Self, Error> {
-        let pointers = launch.arguments().iter().map(CudaKernelArgument::parameter_pointer).collect();
+        let arguments = launch.arguments();
+        let pointers = arguments.iter().map(CudaKernelArgument::parameter_pointer).collect();
         let mut bindings = Vec::new();
         let mut scratch_bytes = 0usize;
         if let Some(snapshots) = artifact.input_snapshots() {
-            let address = |slot: usize| {
-                let CudaKernelArgument::DevicePointer(pointer) = launch.arguments()[slot] else { unreachable!() };
+            let conflicts = snapshots.conflicts(|slot| {
+                let CudaKernelArgument::DevicePointer(pointer) = arguments[slot] else { unreachable!() };
                 pointer.pointer.addr().get()
-            };
-            for (slot, source, bytes) in snapshots.conflicts(address) {
+            });
+            for (slot, source, bytes) in conflicts {
                 if let Some(output) = snapshots.section_output(artifact.launch_dimensions()) {
-                    let destination = address(output);
+                    let CudaKernelArgument::DevicePointer(pointer) = arguments[output] else { unreachable!() };
+                    let destination = pointer.pointer.addr().get();
                     let count = CudaInputSnapshots::SECTIONS as usize;
                     let size = bytes / count;
                     if source.abs_diff(destination) < size {

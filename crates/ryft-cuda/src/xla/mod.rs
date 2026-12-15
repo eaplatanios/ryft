@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::{mem, ptr};
 
 use ryft_core::{
-    ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass,
-    Memory, Operation, Permutation, Typed,
+    CustomCallAttribute, CustomCallInputOutputAlias, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory,
+    Operation, Permutation, Typed,
 };
 use ryft_kernels::{KernelEffects, KernelExtension, VerifiedKernel};
 use ryft_pjrt::extensions::ffi::{
@@ -389,11 +389,16 @@ impl CudaKernelCustomCallAdapter {
         if self.row_major_layouts {
             logical.validate_dense_row_major_buffers("CUDA kernel")?;
         }
-        let layout = |array: &ArrayType| {
-            custom_call_layout(array).map_err(|error| KernelCallError::Invalid { message: error.to_string() })
-        };
-        let input_layouts = logical.parameter_input_types().map(layout).collect::<Result<Vec<_>, _>>()?;
-        let output_layouts = outputs.iter().map(layout).collect::<Result<Vec<_>, _>>()?;
+        let input_layouts = logical
+            .parameter_input_types()
+            .map(custom_call_layout)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
+        let output_layouts = outputs
+            .iter()
+            .map(custom_call_layout)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
         let parameter_types = logical
             .parameters()
             .iter()
@@ -1293,10 +1298,10 @@ mod tests {
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     use ryft_core::{Add, CompilationCacheDomain, CompilationTracer, OneLike, ProjectedValue};
     use ryft_core::{
-        Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayOperation, Context, CustomCall, CustomCallBatching,
-        Device, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, EffectClasses, Layout, LogicalMesh,
-        MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite, StagedFunction,
-        TiledLayout,
+        Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, Context, CustomCall,
+        CustomCallBatching, Device, DimensionBounds, DimensionFromScalarOperation, DimensionVariable, EffectClasses,
+        Layout, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite,
+        StagedFunction, TiledLayout,
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter,
@@ -1541,11 +1546,12 @@ mod tests {
 
         let mut input_types = vec![XLA_FFI_ArgType_BUFFER; inputs.len()];
         let mut output_types = vec![XLA_FFI_RetType_BUFFER; outputs.len()];
-        let address = |buffer: &mut Option<XLA_FFI_Buffer>| {
-            buffer.as_mut().map_or(ptr::null_mut(), |buffer| ptr::from_mut(buffer).cast())
-        };
-        let mut inputs = inputs.iter_mut().map(address).collect::<Vec<_>>();
-        let mut outputs = outputs.iter_mut().map(address).collect::<Vec<_>>();
+        let [mut inputs, mut outputs] = [inputs, outputs].map(|buffers| {
+            buffers
+                .iter_mut()
+                .map(|buffer| buffer.as_mut().map_or(ptr::null_mut(), |buffer| ptr::from_mut(buffer).cast()))
+                .collect::<Vec<_>>()
+        });
         let mut name_spans = fields.iter().map(|(name, _)| XLA_FFI_ByteSpan::from(name)).collect::<Vec<_>>();
         let mut value_spans = fields
             .iter()
@@ -2363,11 +2369,9 @@ mod tests {
     #[test]
     fn test_cuda_kernel_custom_call_adapter_configuration_key() {
         let base = CudaKernelCustomCallAdapter::new("ryft.test.ready", [0]);
-        let key = |adapter: &CudaKernelCustomCallAdapter| {
-            KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(adapter).unwrap()
-        };
+        let base_key = KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&base).unwrap();
         assert_eq!(
-            key(&base),
+            base_key,
             serde_json::to_vec(&(
                 2u32,
                 "binary image and effective input and output layouts",
@@ -2378,9 +2382,13 @@ mod tests {
             ))
             .unwrap(),
         );
-        assert_ne!(key(&base), key(&CudaKernelCustomCallAdapter::new("ryft.test.other", [0])));
-        assert_ne!(key(&base), key(&base.clone().with_row_major_layouts(true)));
-        assert_ne!(key(&base), key(&base.clone().with_assertions(true)));
+        let other = CudaKernelCustomCallAdapter::new("ryft.test.other", [0]);
+        let row_major = base.clone().with_row_major_layouts(true);
+        let assertions = base.with_assertions(true);
+        assert_ne!(base_key, KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&other).unwrap());
+        assert_ne!(base_key, KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&row_major).unwrap());
+        assert_ne!(base_key, KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&assertions).unwrap());
+
         let nan_a = CudaKernelCustomCallAdapter::from_parameters(
             "ryft.test.ready",
             [
@@ -2395,7 +2403,10 @@ mod tests {
                 CudaKernelParameterBinding::Scalar(CudaScalarValue::F32(f32::from_bits(0x7fc0_0002))),
             ],
         );
-        assert_ne!(key(&nan_a), key(&nan_b));
+        assert_ne!(
+            KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&nan_a).unwrap(),
+            KernelCustomCallAdapter::<CudaKernelArtifact>::configuration_key(&nan_b).unwrap(),
+        );
     }
 
     #[test]

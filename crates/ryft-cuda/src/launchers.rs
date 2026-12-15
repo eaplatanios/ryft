@@ -1895,7 +1895,7 @@ pub(crate) mod tests {
 
         // PTX for a newer virtual architecture than the device is rejected before the driver sees it, while PTX for an
         // older one passes the pre-launch check and surfaces the driver diagnostic when the driver rejects it.
-        let ptx = |target: &str| {
+        let [newer, older] = ["compute_120", "compute_90"].map(|target| {
             CudaKernelArtifact::new(
                 CudaArtifactFormat::Ptx,
                 indoc!(".version 8.0").as_bytes().to_vec(),
@@ -1905,14 +1905,14 @@ pub(crate) mod tests {
                 CudaKernelAbi::new("test", 1, Vec::new()).unwrap(),
             )
             .unwrap()
-        };
+        });
         assert!(matches!(
-            unsafe { launcher.launch(&ptx("compute_120"), &launch) },
+            unsafe { launcher.launch(&newer, &launch) },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA PTX targets `compute_120`, but CUDA device 0 has compute capability 10.0",
         ));
         assert!(matches!(
-            unsafe { launcher.launch(&ptx("compute_90"), &launch) },
+            unsafe { launcher.launch(&older, &launch) },
             Err(Error::Driver { code: 209, name, .. }) if name == "CUDA_ERROR_NO_BINARY_FOR_GPU",
         ));
         assert_eq!(driver.load_count.load(Ordering::SeqCst), 0);
@@ -1994,7 +1994,7 @@ pub(crate) mod tests {
         *driver.compute_capability.lock().unwrap() = CudaComputeCapability::new(8, 0).unwrap();
         *driver.supported_architecture.lock().unwrap() = "compute_80".into();
         let launcher = test_launcher(driver.clone(), 2);
-        let artifact = |target| {
+        let [unsupported, supported] = ["compute_90", "compute_80"].map(|target| {
             CudaKernelArtifact::new(
                 CudaArtifactFormat::Ptx,
                 b".version 8.0".to_vec(),
@@ -2004,9 +2004,7 @@ pub(crate) mod tests {
                 CudaKernelAbi::new("example", 1, Vec::new()).unwrap(),
             )
             .unwrap()
-        };
-        let unsupported = artifact("compute_90");
-        let supported = artifact("compute_80");
+        });
         let launch = test_launch();
         let cold = unsafe { launcher.launch(&unsupported, &launch) };
         let message = "CUDA PTX targets `compute_90`, but CUDA device 0 has compute capability 8.0";
