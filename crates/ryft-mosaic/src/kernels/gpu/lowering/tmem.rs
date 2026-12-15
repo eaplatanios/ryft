@@ -116,9 +116,9 @@ impl<'c, 't> Lowering<'c, 't> {
         for thread in 0..32 {
             self.tmem_event(thread, SynchronizationEvent::AllocateTensorMemory { value: owner })?;
         }
-        let pointer = self.tmem_shared_pointer(block, address_slot)?;
+        let pointer = self.shared_pointer(block, address_slot)?;
         self.with_participants(block, true, false, |lowering, body| {
-            let columns = lowering.tmem_integer(body, 32, columns as u64)?;
+            let columns = lowering.integer(body, 32, columns as u64)?;
             body.append_operation(nvvm::tcgen05_alloc(
                 &[pointer, columns],
                 &[],
@@ -159,6 +159,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let element_bytes = if scales.is_some() { 1 } else { 2 };
         let contraction = operands[0].shape[1];
         let columns = destination.columns;
+
         let collective = self.cluster_rank.is_some();
         for (operand, source) in inputs.iter().enumerate() {
             let contraction_minor = operand == 0 || packed;
@@ -183,10 +184,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     append(body, arith::muli(index, stride, lowering.location)?)?
                 };
                 let width = lowering.index(body, local_columns)?;
+
                 let row = append(body, arith::divui(index, width, lowering.location)?)?;
                 let column = append(body, arith::remui(index, width, lowering.location)?)?;
                 let (major, reduction) = if contraction_minor { (row, column) } else { (column, row) };
                 let swizzled = lowering.mma_swizzled_index(body, major, reduction, contraction, element_bytes)?;
+
                 let (source_row, source_column) = if let Some(rank) = lowering.cluster_rank {
                     let extent = lowering.index(body, local_major)?;
                     let offset = append(body, arith::muli(rank, extent, lowering.location)?)?;
@@ -199,6 +202,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     (row, column)
                 };
                 let width = lowering.index(body, window.strides[0])?;
+
                 let source_index = append(body, arith::muli(source_row, width, lowering.location)?)?;
                 let source_index = append(body, arith::addi(source_index, source_column, lowering.location)?)?;
                 let source_index = append(body, arith::addi(window.offset, source_index, lowering.location)?)?;
@@ -222,15 +226,19 @@ impl<'c, 't> Lowering<'c, 't> {
                             lowering.location,
                         )?,
                     )?;
+
                     if !contraction_minor {
                         for lane in 0..lanes {
-                            let offset = lowering.tmem_integer(body, 32, lane as u64)?;
+                            let offset = lowering.integer(body, 32, lane as u64)?;
                             let value =
                                 append(body, llvm::extract_element(values, offset, element, lowering.location)?)?;
-                            let offset = lowering.index(body, lane)?;
-                            let major = append(body, arith::addi(major, offset, lowering.location)?)?;
-                            let index =
-                                lowering.mma_swizzled_index(body, major, reduction, contraction, element_bytes)?;
+                            let index = if lane == 0 {
+                                swizzled
+                            } else {
+                                let offset = lowering.index(body, lane)?;
+                                let major = append(body, arith::addi(major, offset, lowering.location)?)?;
+                                lowering.mma_swizzled_index(body, major, reduction, contraction, element_bytes)?
+                            };
                             body.append_operation(memref::store(
                                 value,
                                 transport[operand],
@@ -263,7 +271,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let scale_index = append(body, arith::muli(source_row, scale_columns, lowering.location)?)?;
                     let scale_index = append(body, arith::addi(scale_index, scale_column, lowering.location)?)?;
                     let sign = lowering.load(body, signs, scale_index)?;
-                    let shift = lowering.tmem_integer(body, 8, 4)?;
+                    let shift = lowering.integer(body, 8, 4)?;
                     let low_sign = append(body, arith::shrui(sign, shift, lowering.location)?)?;
                     let both_signs = append(body, arith::ori(sign, low_sign, lowering.location)?)?;
                     append(body, arith::xori(value, both_signs, lowering.location)?)?
@@ -281,7 +289,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 Ok(())
             })?;
         }
-        let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
+
+        let barrier = self.shared_pointer(block, barrier_slot)?;
         self.initialize_barrier(block, barrier)?;
         block.append_operation(nvvm::tcgen05_fence(
             &[],
@@ -290,6 +299,7 @@ impl<'c, 't> Lowering<'c, 't> {
             false,
             self.location,
         )?)?;
+
         let descriptors = [
             self.tmem_descriptor(block, transport[0], contraction * element_bytes)?,
             self.tmem_descriptor(block, transport[1], contraction * element_bytes)?,
@@ -306,9 +316,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ((columns as u64 / 8) << 17)
                 | (if collective { 16 } else { 8 } << 24)
         };
+
         self.with_participants(block, false, true, |lowering, body| {
             for group in 0..contraction / (32 / element_bytes) {
-                let descriptor = lowering.tmem_integer(
+                let descriptor = lowering.integer(
                     body,
                     32,
                     descriptor
@@ -318,10 +329,10 @@ impl<'c, 't> Lowering<'c, 't> {
                             0
                         },
                 )?;
-                let offset = lowering.tmem_integer(body, 64, (group * 16) as u64)?;
+                let offset = lowering.integer(body, 64, (group * 16) as u64)?;
                 let left = append(body, arith::addi(descriptors[0], offset, lowering.location)?)?;
                 let right = append(body, arith::addi(descriptors[1], offset, lowering.location)?)?;
-                let enabled = lowering.tmem_integer(body, 1, u64::from(accumulate || group != 0))?;
+                let enabled = lowering.integer(body, 1, u64::from(accumulate || group != 0))?;
 
                 // The pinned Mosaic deserializer cannot reconstruct the NVVM MMA enum attributes. Use the
                 // corresponding LLVM intrinsics with explicit CTA count and discard both operand collectors.
@@ -343,11 +354,11 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                 } else {
                     // The F16 instruction kind also handles BF16, selected by the instruction descriptor.
-                    arguments.push(lowering.tmem_integer(body, 32, 0)?);
+                    arguments.push(lowering.integer(body, 32, 0)?);
                     "llvm.nvvm.tcgen05.mma.shared"
                 };
-                arguments.push(lowering.tmem_integer(body, 32, if collective { 2 } else { 1 })?);
-                let discard = lowering.tmem_integer(body, 32, 0)?;
+                arguments.push(lowering.integer(body, 32, if collective { 2 } else { 1 })?);
+                let discard = lowering.integer(body, 32, 0)?;
                 arguments.extend([discard, discard]);
                 body.append_operation(llvm::call_intrinsic(
                     &arguments,
@@ -364,6 +375,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             Ok(())
         })?;
+
         if collective {
             let left = [0, 1].map(|rank| {
                 (
@@ -464,12 +476,14 @@ impl<'c, 't> Lowering<'c, 't> {
             let thirty_two = lowering.index(body, 32)?;
             let tile_rows = lowering.index(body, 128)?;
             let block_tiles = lowering.index(body, block_tiles)?;
+
             let tile = append(body, arith::divui(index, tile_bytes, lowering.location)?)?;
             let within = append(body, arith::remui(index, tile_bytes, lowering.location)?)?;
             let lane = append(body, arith::divui(within, sixteen, lowering.location)?)?;
             let packed_column = append(body, arith::remui(within, sixteen, lowering.location)?)?;
             let quarter = append(body, arith::divui(packed_column, four, lowering.location)?)?;
             let block_lane = append(body, arith::remui(packed_column, four, lowering.location)?)?;
+
             let row_tile = if partition_rows {
                 lowering.cluster_rank.unwrap()
             } else {
@@ -482,6 +496,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let row = append(body, arith::addi(row, lane, lowering.location)?)?;
             let column_base = append(body, arith::muli(block_tile, four, lowering.location)?)?;
             let column = append(body, arith::addi(column_base, block_lane, lowering.location)?)?;
+
             let row_bound = lowering.index(body, rows)?;
             let column_bound = lowering.index(body, blocks)?;
             let valid_row = append(
@@ -498,23 +513,25 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?,
             )?;
             let valid = append(body, arith::andi(valid_row, valid_column, lowering.location)?)?;
+
             let integer = lowering.context.signless_integer_type(8);
             let mut present = lowering.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let row_start = append(&mut present, arith::muli(row, column_bound, lowering.location)?)?;
             let source_index = append(&mut present, arith::addi(row_start, column, lowering.location)?)?;
             let value = lowering.load(&mut present, source, source_index)?;
             let value = if let Some(signs) = &destination.scale_signs {
-                let sign_mask = lowering.tmem_integer(&mut present, 8, 0x80)?;
+                let sign_mask = lowering.integer(&mut present, 8, 0x80)?;
                 let sign = append(&mut present, arith::andi(value, sign_mask, lowering.location)?)?;
                 lowering.store(&mut present, signs, source_index, sign)?;
-                let magnitude_mask = lowering.tmem_integer(&mut present, 8, 0x7f)?;
+                let magnitude_mask = lowering.integer(&mut present, 8, 0x7f)?;
                 append(&mut present, arith::andi(value, magnitude_mask, lowering.location)?)?
             } else {
                 value
             };
             present.append_operation(scf::r#yield(&[value], lowering.location)?)?;
+
             let mut absent = lowering.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-            let zero = lowering.tmem_integer(&mut absent, 8, 0)?;
+            let zero = lowering.integer(&mut absent, 8, 0)?;
             absent.append_operation(scf::r#yield(&[zero], lowering.location)?)?;
             let value = append(
                 body,
@@ -530,18 +547,17 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
 
-        let barrier = self.tmem_shared_pointer(block, barrier_slot)?;
+        let barrier = self.shared_pointer(block, barrier_slot)?;
         self.initialize_barrier(block, barrier)?;
         let address = self.mma_descriptor_address(block, transport)?;
-        let fields = self.tmem_integer(block, 64, (1 << 46) | (8 << 32))?;
+        let fields = self.integer(block, 64, (1 << 46) | (8 << 32))?;
         let descriptor = append(block, arith::ori(address, fields, self.location)?)?;
         self.with_participants(block, false, true, |lowering, body| {
             // Keep the allocation's full group stride used by the MMA descriptors. A partitioned copy populates
             // the first four columns of each group in both CTAs from their respective shared tiles.
             for row_tile in 0..local_row_tiles {
                 for block_tile in 0..block_tiles {
-                    let offset =
-                        lowering.tmem_integer(body, 64, ((row_tile * block_tiles + block_tile) * 32) as u64)?;
+                    let offset = lowering.integer(body, 64, ((row_tile * block_tiles + block_tile) * 32) as u64)?;
                     let source = append(body, arith::addi(descriptor, offset, lowering.location)?)?;
                     let destination =
                         lowering.tmem_offset(body, destination.address, 4 * row_tiles * block_tile + 4 * row_tile)?;
@@ -602,7 +618,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.with_participants(block, false, true, |lowering, body| {
             let mut operands = vec![token.barrier];
             if lowering.cluster_rank.is_some() {
-                operands.push(lowering.tmem_integer(body, 16, 3)?);
+                operands.push(lowering.integer(body, 16, 3)?);
             }
             body.append_operation(nvvm::tcgen05_commit(
                 &operands,
@@ -637,8 +653,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
         self.tmem_event(0, SynchronizationEvent::WaitTensorMemory { token: token.owner })?;
         self.with_participants(block, false, false, |lowering, body| {
-            let phase = lowering.tmem_integer(body, 32, 0)?;
-            let ticks = lowering.tmem_integer(body, 32, 10_000_000)?;
+            let phase = lowering.integer(body, 32, 0)?;
+            let ticks = lowering.integer(body, 32, 10_000_000)?;
             body.append_operation(nvvm::mbarrier_try_wait_parity(
                 &[token.barrier, phase, ticks],
                 &[],
@@ -659,6 +675,7 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
         self.barrier(block)?;
+
         block.append_operation(nvvm::tcgen05_fence(
             &[],
             &[],
@@ -714,15 +731,17 @@ impl<'c, 't> Lowering<'c, 't> {
         };
         let row_start = append(block, arith::muli(row, width, self.location)?)?;
         let row_start = append(block, arith::addi(output.offset, row_start, self.location)?)?;
+
         let warp_size = self.index(block, 32)?;
         let warp = append(block, arith::divui(self.thread, warp_size, self.location)?)?;
         let warp = append(block, arith::index_castui(warp, integer, self.location)?)?;
-        let row_stride = self.tmem_integer(block, 32, 32 << 16)?;
+        let row_stride = self.integer(block, 32, 32 << 16)?;
         let warp_offset = append(block, arith::muli(warp, row_stride, self.location)?)?;
         let base = append(block, llvm::ptrtoint(source.address, integer, self.location)?)?;
         let base = append(block, arith::addi(base, warp_offset, self.location)?)?;
+
         for column in (0..source.columns).step_by(WIDTH) {
-            let column_offset = self.tmem_integer(block, 32, column as u64)?;
+            let column_offset = self.integer(block, 32, column as u64)?;
             let address = append(block, arith::addi(base, column_offset, self.location)?)?;
             let address = append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(6)?, self.location)?)?;
             let values = append(
@@ -775,7 +794,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.tmem_event(thread, SynchronizationEvent::ReleaseTensorMemory { value: value.owner })?;
         }
         self.with_participants(block, true, false, |lowering, body| {
-            let columns = lowering.tmem_integer(body, 32, value.columns as u64)?;
+            let columns = lowering.integer(body, 32, value.columns as u64)?;
             body.append_operation(nvvm::tcgen05_dealloc(
                 &[value.address, columns],
                 &[],
@@ -821,7 +840,7 @@ impl<'c, 't> Lowering<'c, 't> {
         row_bytes: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let address = self.mma_descriptor_address(block, value)?;
-        let fields = self.tmem_integer(block, 64, ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61))?;
+        let fields = self.integer(block, 64, ((row_bytes as u64 / 2) << 32) | (1 << 46) | (6 << 61))?;
         append(block, arith::ori(address, fields, self.location)?)
     }
 
@@ -834,37 +853,9 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<KernelValue<'c, 't>, Error> {
         let integer = self.context.signless_integer_type(32);
         let address = append(block, llvm::ptrtoint(address, integer, self.location)?)?;
-        let columns = self.tmem_integer(block, 32, columns as u64)?;
+        let columns = self.integer(block, 32, columns as u64)?;
         let address = append(block, arith::addi(address, columns, self.location)?)?;
         append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(6)?, self.location)?)
-    }
-
-    /// Converts a shared memref into the explicit pointer type required by allocation and barrier instructions.
-    fn tmem_shared_pointer(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        value: KernelValue<'c, 't>,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let address = append(block, memref::extract_aligned_pointer_as_index(value, self.location)?)?;
-        let address =
-            append(block, arith::index_castui(address, self.context.signless_integer_type(64), self.location)?)?;
-        append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(3)?, self.location)?)
-    }
-
-    /// Constructs exact instruction descriptor and control operands at their native integer widths.
-    fn tmem_integer(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        width: usize,
-        value: u64,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        append(
-            block,
-            arith::constant(
-                self.context.integer_attribute(self.context.signless_integer_type(width), value as i64),
-                self.location,
-            )?,
-        )
     }
 }
 
@@ -892,8 +883,8 @@ mod tests {
     use ryft_xla::{Constant, Operation as XlaOperation, Tracer};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
-    use crate::kernels::gpu::lowering::tests::producer;
-    use crate::kernels::gpu::lowering::{module, validate};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, producer};
+    use crate::kernels::gpu::lowering::validate;
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, Options};
@@ -996,8 +987,11 @@ mod tests {
             requirements(&collective).unwrap(),
             [ArrayType::new_static(DataType::F16, [2048]), ArrayType::new_static(DataType::F16, [256])]
         );
-        assert!(matches!(requirements(&inputs[..1]),
-            Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason }) if reason == "tcgen05 requires two multiplicand arrays"));
+        assert!(matches!(
+            requirements(&inputs[..1]),
+            Err(Error::Unsupported { operation: "mosaic_gpu.tmem", reason })
+                if reason == "tcgen05 requires two multiplicand arrays",
+        ));
     }
 
     #[test]
@@ -1028,7 +1022,7 @@ mod tests {
             [(DataType::F16, 128), (DataType::BF16, 128), (DataType::F16, 256), (DataType::BF16, 256)]
         {
             let call = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![
                     KernelParameter::whole_array(
                         ArrayType::new_static(data_type, [rows, 16]),
@@ -1048,6 +1042,7 @@ mod tests {
                 ],
             )
             .unwrap();
+
             let explicit = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let left = references[0].read()?;
@@ -1090,6 +1085,7 @@ mod tests {
                 references[2].write(&result)
             })
             .unwrap();
+
             let left = ArrayType::new_static(data_type, [rows, 16]);
             let right = ArrayType::new_static(data_type, [16, 32]);
             let definition = match data_type {
@@ -1104,6 +1100,7 @@ mod tests {
             assert_eq!(definition.operation().output_types(), explicit.operation().output_types());
             assert_eq!(definition.effects(), explicit.effects());
             assert_eq!(definition.references(), explicit.references());
+
             let verified = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
@@ -1148,7 +1145,7 @@ mod tests {
                 &operations[operations.len() - 2..],
                 &["nvvm.tcgen05.dealloc", "nvvm.tcgen05.relinquish_alloc_permit"]
             );
-            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_serializes(&module);
         }
     }
 
@@ -1219,7 +1216,7 @@ mod tests {
             let destination = products[0].0;
             assert_eq!(products, [(destination, false), (destination, true)]);
             assert_eq!(loads, 2);
-            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_serializes(&module);
         }
     }
 
@@ -1268,6 +1265,7 @@ mod tests {
                 (plan.shared_memory_bytes, gathered)
             };
             let (complete, gathered) = lower(mapped::definition::<ROWS, 96>(&left, &right).unwrap());
+
             assert!(!gathered);
             let clipped = lower(mapped::definition::<ROWS, 95>(&left, &right).unwrap());
             assert_eq!(clipped, (complete + ROWS * 32 * 4, ROWS == 256));
@@ -1322,7 +1320,7 @@ mod tests {
             let mut expected = ["issue", "commit", "copy", "copy", "drain", "wait"].repeat(4);
             expected.extend(["issue", "commit", "wait", "release"]);
             assert_eq!(operations, expected);
-            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_serializes(&module);
         }
     }
 
@@ -1480,7 +1478,7 @@ mod tests {
                 WalkResult::Advance
             });
             assert!(operations.windows(4).any(|window| window == ["commit", "store", "wait", "barrier"]));
-            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_serializes(&module);
         }
     }
 
@@ -1587,7 +1585,7 @@ mod tests {
                 ArrayType::new_static(DataType::F32, [rows, 32]),
             ];
             let call = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 types
                     .into_iter()
                     .enumerate()
@@ -1601,10 +1599,12 @@ mod tests {
                     .collect(),
             )
             .unwrap();
+
             let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let left = references[0].read()?;
                 let right = references[1].read()?;
+
                 let mut scales = Vec::new();
                 for (index, rows) in [(2, rows as u16), (3, 32)] {
                     let source = references[index].read()?;
@@ -1638,6 +1638,7 @@ mod tests {
                     )?;
                     scales.push(destination);
                 }
+
                 let destination = context
                     .bind(
                         KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Allocate {
@@ -1665,6 +1666,7 @@ mod tests {
                     std::slice::from_ref(&token),
                 )?;
                 context.bind(KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)), vec![], &[token])?;
+
                 let result = context
                     .bind(
                         KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load)),
@@ -1693,6 +1695,7 @@ mod tests {
                     result
                 };
                 references[4].write(&result)?;
+
                 for reference in scales.into_iter().chain([destination]) {
                     context.bind(
                         KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
@@ -1703,6 +1706,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+
             let verified = definition.verify().unwrap();
             let context = Context::new();
             let target = Target::new(10, 0)
@@ -1778,7 +1782,7 @@ mod tests {
                 WalkResult::Advance
             });
 
-            module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+            assert_serializes(&module);
             assert_eq!(scale_tiles, [if rows == 256 { "arith.remui" } else { "arith.divui" }, "arith.divui"]);
             assert_eq!(post_operations, if post_scale { vec!["arith.mulf", "arith.addf"] } else { vec![] });
             assert_eq!(

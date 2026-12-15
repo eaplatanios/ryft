@@ -1,6 +1,6 @@
 //! Typed host-buffer ABI and versioned source serialization for Mosaic GPU kernels.
 
-use ryft_core::{ArrayAddressing, ArrayType, DataType};
+use ryft_core::{ArrayType, DataType};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};
 use ryft_mlir::dialects::llvm::Linkage;
 use ryft_mlir::dialects::mosaic::gpu::{mosaic_gpu_serde_pass_manager, mosaic_gpu_serde_version};
@@ -11,7 +11,7 @@ use ryft_mlir::{
 };
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
-use crate::kernels::gpu::lowering::validation::checked_array;
+use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{KernelValue, append};
 use crate::kernels::gpu::{Error, Target};
 
@@ -23,6 +23,9 @@ const KERNEL_ARGUMENT_INDEX_ATTRIBUTE: &str = "mosaic_gpu.from_kernel_arg_idx";
 /// Attribute identifying the original host memref cast before native lowering.
 const ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE: &str = "mosaic_gpu.original_kernel_arg";
 
+/// Size in bytes of one CUDA tensor map passed by value to the outlined kernel.
+pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
+
 /// Loads the pointer at `buffers[index]` and wraps it in a rank-1 memref descriptor for the array's elements in
 /// row-major order. The native lowering uses the original argument index to identify the buffer.
 fn kernel_argument<'c, 't>(
@@ -33,7 +36,7 @@ fn kernel_argument<'c, 't>(
     r#type: &ArrayType,
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<KernelValue<'c, 't>, Error> {
-    let shape = checked_shape(r#type)?;
+    let (memref, count) = memref_type(context, r#type, false)?;
     let pointer_type = context.llvm_pointer_type(0)?.as_ref();
     let i32_type = context.signless_integer_type(32);
     let i64_type = context.signless_integer_type(64);
@@ -51,8 +54,8 @@ fn kernel_argument<'c, 't>(
     )?;
     let pointer = append(block, llvm::load(slot, pointer_type, None, false, location)?)?;
 
-    // The strided memref descriptor is `(allocated, aligned, offset, sizes, strides)` with a zero offset.
-    let array_type = context.llvm_array_type(i64_type, shape.len() as u64)?.as_ref();
+    // The flat memref has one size and a unit stride. Both pointers refer to the start of the allocation.
+    let array_type = context.llvm_array_type(i64_type, 1)?.as_ref();
     let descriptor_type = context
         .llvm_literal_struct_type(&[pointer_type, pointer_type, i64_type.as_ref(), array_type, array_type], false)?
         .as_ref();
@@ -68,17 +71,12 @@ fn kernel_argument<'c, 't>(
     descriptor = insert(block, descriptor, pointer, &[1])?;
     let offset = i64_constant(block, 0)?;
     descriptor = insert(block, descriptor, offset, &[2])?;
-    for (dimension, size) in shape.iter().enumerate() {
-        let size = i64_constant(block, *size)?;
-        descriptor = insert(block, descriptor, size, &[3, dimension as i64])?;
-    }
-    for dimension in 0..shape.len() {
-        let stride = i64_constant(block, shape[dimension + 1..].iter().product())?;
-        descriptor = insert(block, descriptor, stride, &[4, dimension as i64])?;
-    }
+    let size = i64_constant(block, count)?;
+    descriptor = insert(block, descriptor, size, &[3, 0])?;
+    let stride = i64_constant(block, 1)?;
+    descriptor = insert(block, descriptor, stride, &[4, 0])?;
 
-    let memref_type = memref_type(context, r#type, false)?;
-    let mut cast = builtin::unrealized_conversion_cast(&[descriptor], &[memref_type.as_ref()], location)?;
+    let mut cast = builtin::unrealized_conversion_cast(&[descriptor], &[memref], location)?;
     cast.set_attribute(KERNEL_ARGUMENT_INDEX_ATTRIBUTE, context.integer_attribute(i32_type, index as i64));
     cast.set_attribute(ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE, context.unit_attribute());
     append(block, cast)
@@ -201,6 +199,7 @@ where
     for (index, r#type) in arguments {
         memrefs.push(kernel_argument(context, &mut function_block, buffers, *index, r#type, location)?);
     }
+
     let mut dimensions = Vec::with_capacity(6);
     for size in grid.into_iter().chain(block) {
         let size = context.integer_attribute(index_type, size as i64);
@@ -221,10 +220,12 @@ where
     } else {
         None
     };
+
     let configuration_count = if clustered { 18 } else { 12 };
     let mut launch_types = vec![(index_type.as_ref(), location); configuration_count];
     for r#type in shared_storage_types {
-        launch_types.push((memref_type(context, r#type, true)?, location));
+        let (memref, _) = memref_type(context, r#type, true)?;
+        launch_types.push((memref, location));
     }
     let mut launch_block = context.block(&launch_types);
     let shared = (configuration_count..launch_types.len())
@@ -234,6 +235,7 @@ where
         tma_descriptors(context, &mut function_block, &mut launch_block, buffers, arguments, tma_sources, location)?;
     body(&mut launch_block, &memrefs, &shared, &descriptors)?;
     launch_block.append_operation(gpu::terminator(location)?)?;
+
     let mut launch = function_block.append_operation(gpu::launch(
         LaunchProperties {
             async_dependencies: vec![token],
@@ -251,6 +253,7 @@ where
         launch_block.try_into()?,
         location,
     )?)?;
+
     let alignments = (0..shared_storage_types.len())
         .map(|index| {
             context.dictionary_attribute(&[context.named_attribute(
@@ -295,7 +298,7 @@ fn tma_descriptors<'c, 't>(
     let pointer_type = context.llvm_pointer_type(0)?.as_ref();
     let integer_type = context.signless_integer_type(64);
     let byte = context.signless_integer_type(8).as_ref();
-    let storage_type = context.llvm_array_type(byte, (128 * sources.len()) as u64)?.as_ref();
+    let storage_type = context.llvm_array_type(byte, (TMA_DESCRIPTOR_BYTES * sources.len()) as u64)?.as_ref();
     let constant = |block: &mut DetachedBlock<'c, 't>, value: usize| {
         append(block, llvm::constant(context.integer_attribute(integer_type, value as i64), integer_type, location)?)
     };
@@ -313,6 +316,7 @@ fn tma_descriptors<'c, 't>(
             )?,
         )
     };
+
     let one = constant(block, 1)?;
     let storage = append(block, llvm::alloca(one, storage_type, pointer_type, Some(64), false, location)?)?;
     for (index, &source) in sources.iter().enumerate() {
@@ -322,7 +326,8 @@ fn tma_descriptors<'c, 't>(
         super::memory::validate_tma_type(r#type)?;
         let shape = r#type.static_shape().unwrap();
         let shape = shape.dimensions();
-        let descriptor = address(block, storage, byte, 128 * index)?;
+        let descriptor = address(block, storage, byte, TMA_DESCRIPTOR_BYTES * index)?;
+
         let source_slot = address(block, buffers, pointer_type, *slot)?;
         let source_pointer = append(block, llvm::load(source_slot, pointer_type, None, false, location)?)?;
         let count = constant(block, shape.len())?;
@@ -365,7 +370,7 @@ fn tma_descriptors<'c, 't>(
 
     let maps = append(block, llvm::load(storage, storage_type, Some(64), false, location)?)?;
     let base = append(launch, builtin::unrealized_conversion_cast(&[maps], &[pointer_type], location)?)?;
-    (0..sources.len()).map(|index| address(launch, base, byte, 128 * index)).collect()
+    (0..sources.len()).map(|index| address(launch, base, byte, TMA_DESCRIPTOR_BYTES * index)).collect()
 }
 
 /// Converts an admitted scalar data type to its native storage element type. Integer signedness is an operation
@@ -389,23 +394,22 @@ pub(super) fn element_type<'c, 't>(context: &'c Context<'t>, data_type: DataType
     })
 }
 
-/// Creates a checked dense memref with either default global addressing or CUDA shared-memory address space `3`.
-pub(super) fn memref_type<'c, 't>(
+/// Returns the flat memref type and its element count. Shared storage uses CUDA address space `3`.
+fn memref_type<'c, 't>(
     context: &'c Context<'t>,
     r#type: &ArrayType,
     shared: bool,
-) -> Result<TypeRef<'c, 't>, Error> {
-    let shape = checked_shape(r#type)?.into_iter().map(Size::Static).collect::<Vec<_>>();
+) -> Result<(TypeRef<'c, 't>, usize), Error> {
+    let count = validate_array(r#type)?;
     let memory_space = shared.then(|| context.integer_attribute(context.signless_integer_type(64), 3).as_ref());
-    Ok(context
-        .mem_ref_type(
-            element_type(context, r#type.data_type())?,
-            &shape,
-            None,
-            memory_space,
-            context.unknown_location(),
-        )?
-        .as_ref())
+    let memref = context.mem_ref_type(
+        element_type(context, r#type.data_type())?,
+        &[Size::Static(count)],
+        None,
+        memory_space,
+        context.unknown_location(),
+    )?;
+    Ok((memref.as_ref(), count))
 }
 
 /// Serializes verified IR with the pinned Mosaic source version. This replaces the module's operations with their
@@ -472,19 +476,13 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
     if !module.verify()? {
         return Err(ryft_mlir::Error::internal("serialized Mosaic GPU module failed verification").into());
     }
-    if mosaic_gpu_serde_version(module)? != Some(MOSAIC_GPU_SERDE_VERSION as i64) {
+    if mosaic_gpu_serde_version(module)? != Some(i64::from(MOSAIC_GPU_SERDE_VERSION)) {
         return Err(ryft_mlir::Error::internal("serialized Mosaic GPU module has an unexpected serde version").into());
     }
     module
         .as_operation()?
         .bytecode_for_version(0)
         .ok_or_else(|| ryft_mlir::Error::internal("failed to write Mosaic GPU bytecode").into())
-}
-
-/// Validates static dense storage and returns its flat element count within the native signed integer range.
-fn checked_shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
-    checked_array(r#type)?;
-    Ok(vec![ArrayAddressing::new(r#type.clone())?.element_count()])
 }
 
 #[cfg(test)]
@@ -515,6 +513,7 @@ pub(super) mod tests {
         }
 
         let restored = restored_context.parse_module_from_bytes(bytes).unwrap();
+        assert_eq!(mosaic_gpu_serde_version(&restored), Ok(Some(i64::from(MOSAIC_GPU_SERDE_VERSION))));
         restored_context.load_dialect(DialectHandle::nvgpu().unwrap()).unwrap();
         restored_context.load_dialect(DialectHandle::nvvm().unwrap()).unwrap();
 
@@ -661,11 +660,15 @@ pub(super) mod tests {
     fn test_memref_type() {
         let context = Context::new();
         let r#type = ArrayType::new_static(DataType::F32, [0, 3]);
-        assert_eq!(memref_type(&context, &r#type, false).unwrap().to_string(), "memref<0xf32>");
-        assert_eq!(memref_type(&context, &r#type, true).unwrap().to_string(), "memref<0xf32, 3>");
+        assert_eq!(memref_type(&context, &r#type, false).unwrap().0.to_string(), "memref<0xf32>");
+        assert_eq!(memref_type(&context, &r#type, true).unwrap().0.to_string(), "memref<0xf32, 3>");
+
         let row_major = ArrayType::new_static(DataType::F32, [2, 3])
             .with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
-        assert_eq!(memref_type(&context, &row_major, false).unwrap().to_string(), "memref<6xf32>");
+        let (memref, count) = memref_type(&context, &row_major, false).unwrap();
+        assert_eq!(memref.to_string(), "memref<6xf32>");
+        assert_eq!(count, 6);
+
         let strided =
             ArrayType::new_static(DataType::F32, [3]).with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         assert!(matches!(
@@ -692,7 +695,6 @@ pub(super) mod tests {
         .unwrap();
         let bytes = serialize(&module).unwrap();
         assert!(bytes.starts_with(b"ML\xefR"));
-        assert_eq!(mosaic_gpu_serde_version(&module), Ok(Some(MOSAIC_GPU_SERDE_VERSION as i64)));
         let parsed = context.parse_module_from_bytes(&bytes).unwrap();
         assert!(parsed.verify().unwrap());
         assert_eq!(parsed.as_operation().unwrap().bytecode_for_version(0).unwrap(), bytes);

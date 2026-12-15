@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare clean pinned Mosaic GPU sources; every byte change needs an exact reviewed decision."""
+"""Compare clean pinned Mosaic GPU sources and require a review decision for every byte change."""
 
 import argparse
 import hashlib
@@ -48,7 +48,7 @@ def scoped(path):
 
 
 def snapshot(roots, expected_pins):
-    """Hash all tracked scope files in clean checkouts at the declared commits; never follow symlinks."""
+    """Hash the tracked files in each clean, pinned checkout without following symlinks."""
     files = {}
     for owner, scopes in SCOPES.items():
         root = roots[owner].resolve(strict=True)
@@ -132,6 +132,7 @@ def check(before, after, decisions):
 
 def load(path):
     """Read JSON while rejecting duplicate keys that could conceal contradictory decisions."""
+
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -139,11 +140,12 @@ def load(path):
                 raise ValueError(f"duplicate JSON key {key}")
             result[key] = value
         return result
+
     return json.loads(path.read_text(), object_pairs_hook=unique)
 
 
 def main():
-    """Print a snapshot/diff or validate explicit review decisions; never modify upstream checkouts."""
+    """Print a snapshot or diff, or validate review decisions without modifying upstream checkouts."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("snapshot")
@@ -156,14 +158,18 @@ def main():
         compare.add_argument("after", type=Path)
         if name == "check":
             compare.add_argument("decisions", type=Path)
+
     arguments = parser.parse_args()
     try:
         if arguments.command == "snapshot":
             result = snapshot({owner: getattr(arguments, owner) for owner in SCOPES}, pins(arguments.workspace))
-        elif arguments.command == "diff":
-            result = changes(load(arguments.before), load(arguments.after))
         else:
-            result = {"reviewed_changes": check(load(arguments.before), load(arguments.after), load(arguments.decisions))}
+            before = load(arguments.before)
+            after = load(arguments.after)
+            if arguments.command == "diff":
+                result = changes(before, after)
+            else:
+                result = {"reviewed_changes": check(before, after, load(arguments.decisions))}
         print(json.dumps(result, indent=2, sort_keys=True))
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"surface check failed: {error}\n")

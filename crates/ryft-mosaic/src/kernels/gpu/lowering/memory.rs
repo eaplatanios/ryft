@@ -13,9 +13,11 @@ use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, Grid, KernelExtension, KernelOperation, KernelParameter,
     KernelParameterAccess, VerifiedKernel,
 };
-use ryft_mlir::dialects::{arith, llvm, memref, nvgpu, nvvm};
+use ryft_mlir::dialects::{arith, llvm, nvgpu, nvvm};
 use ryft_mlir::{Attribute, Block, DetachedBlock};
 
+use crate::kernels::gpu::lowering::module::TMA_DESCRIPTOR_BYTES;
+use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{
     KernelValue, Lowered, Lowering, Reference, Storage, append, element_count, is_whole_slice, shape,
 };
@@ -68,6 +70,7 @@ pub(super) enum CopyToken<'c, 't> {
 pub(super) fn plan<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
+    argument_count: usize,
 ) -> Result<Vec<TmaCopyPlan>, Error> {
     if target.compute_capability().0 < 9 {
         return Err(copy_error("TMA requires compute capability 9.0 or newer"));
@@ -106,18 +109,30 @@ pub(super) fn plan<Extension: KernelExtension>(
             destination: ValueId::new(entry.id(), instruction.inputs()[1]),
         })
     };
+
+    // A flat memref carries two pointers, an offset, a size and a stride. Both the parameter limit and each
+    // descriptor are multiples of 64 bytes, so counting whole descriptors also leaves room for alignment.
+    let capacity = 4096usize.saturating_sub(argument_count.saturating_mul(40)) / TMA_DESCRIPTOR_BYTES;
     let mut copies = Vec::new();
     for (id, instruction) in entry.instructions_in_closure() {
-        if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
-            copies.push(plan(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?);
+        if !matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
+            continue;
         }
+        let copy = plan(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+        if copies.len() == capacity {
+            return Err(Error::Invalid {
+                message: "tma kernel arguments exceed the conservative 4096-byte parameter limit".to_owned(),
+            }
+            .at_instruction(id, instruction.provenance()));
+        }
+        copies.push(copy);
     }
     Ok(copies)
 }
 
 /// Validates the exact whole-window, unswizzled native descriptor contract. Host initialization must not abort.
 pub(super) fn validate_tma_type(r#type: &ArrayType) -> Result<(), Error> {
-    super::validation::checked_array(r#type)?;
+    validate_array(r#type)?;
     let shape = r#type.static_shape().unwrap();
     if !(1..=5).contains(&shape.dimensions().len())
         || shape.dimensions().iter().any(|extent| !(1..=256).contains(extent))
@@ -601,7 +616,7 @@ impl<'c, 't> Lowering<'c, 't> {
         barrier: KernelValue<'c, 't>,
     ) -> Result<(), Error> {
         self.with_participants(block, false, false, |lowering, body| {
-            let one = lowering.tma_i32(body, 1)?;
+            let one = lowering.integer(body, 32, 1)?;
             body.append_operation(nvvm::mbarrier_init(&[barrier, one], &[], &[], false, lowering.location)?)?;
             body.append_operation(nvvm::fence_mbarrier_init(&[], &[], &[], false, lowering.location)?)?;
             Ok(())
@@ -647,7 +662,7 @@ impl<'c, 't> Lowering<'c, 't> {
         )?;
         self.with_participants(block, false, false, |lowering, body| {
             // The barrier address and transaction count are present. This arrival has no multicast mask or predicate.
-            let bytes = lowering.tma_i32(body, bytes as i32)?;
+            let bytes = lowering.integer(body, 32, bytes as u64)?;
             let segments = lowering.context.dense_i32_array_attribute(&[1, 1, 0, 0])?;
             body.append_operation(nvvm::mbarrier_arrive_expect_tx(
                 &[barrier, bytes],
@@ -657,7 +672,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 lowering.location,
             )?)?;
 
-            let zero = lowering.tma_i32(body, 0)?;
+            let zero = lowering.integer(body, 32, 0)?;
             let mut operands = vec![destination_pointer, descriptor];
             operands.extend(std::iter::repeat_n(zero, source.shape.len()));
             operands.push(barrier);
@@ -684,8 +699,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         self.record_synchronization(None, 0, SynchronizationEvent::WaitBarrier { barrier: owner, generation: 0 })?;
         self.with_participants(block, false, false, |lowering, body| {
-            let phase = lowering.tma_i32(body, 0)?;
-            let ticks = lowering.tma_i32(body, 10_000_000)?;
+            let phase = lowering.integer(body, 32, 0)?;
+            let ticks = lowering.integer(body, 32, 10_000_000)?;
             body.append_operation(nvvm::mbarrier_try_wait_parity(
                 &[barrier, phase, ticks],
                 &[],
@@ -703,29 +718,6 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
         self.barrier(block)
-    }
-
-    /// Converts a dense shared allocation's aligned base to an explicit address-space-three pointer.
-    fn shared_pointer(
-        &self,
-        block: &mut DetachedBlock<'c, 't>,
-        value: KernelValue<'c, 't>,
-    ) -> Result<KernelValue<'c, 't>, Error> {
-        let address = append(block, memref::extract_aligned_pointer_as_index(value, self.location)?)?;
-        let address =
-            append(block, arith::index_cast(address, self.context.signless_integer_type(64), self.location)?)?;
-        append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(3)?, self.location)?)
-    }
-
-    /// Creates an integer operand for the native tensor/barrier ABI.
-    fn tma_i32(&self, block: &mut DetachedBlock<'c, 't>, value: i32) -> Result<KernelValue<'c, 't>, Error> {
-        append(
-            block,
-            arith::constant(
-                self.context.integer_attribute(self.context.signless_integer_type(32), value as i64),
-                self.location,
-            )?,
-        )
     }
 
     /// Completes one TMA transaction or the smallest FIFO prefix containing an ordinary copy. A CTA barrier
@@ -771,7 +763,7 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Block, Context, Module, Operation, Type, Value, WalkOrder, WalkResult};
 
-    use crate::kernels::gpu::lowering::tests::lowering;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, lowering};
     use crate::kernels::gpu::lowering::{Buffer, module};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
 
@@ -900,19 +892,23 @@ mod tests {
             Err(Error::Unsupported { reason, .. }) if reason == "native async copies require static source selections"
         ));
 
-        // Program zero starts on a pair boundary. The next program advances by an odd number of BF16s.
-        let unaligned = source(3, 127);
-        assert!(matches!(
-            validate_group(&unaligned.parameters()[0], &row(0), &grid),
-            Err(Error::Unsupported { reason, .. })
-                if reason == "16-bit copy rows must start at four-byte boundaries in every program"
-        ));
-
         // An even stride between programs permits a selected odd row length and scalar cleanup.
         let padded = source(2, 127);
         assert!(validate_group(&padded.parameters()[0], &row(0), &grid).is_ok());
-        assert!(validate_group(&padded.parameters()[0], &row(1), &grid).is_err());
-        assert!(validate_group(&padded.parameters()[0], &[], &grid).is_err());
+
+        // Both the selected rows and the stride between programs must preserve pair alignment.
+        let unaligned = source(3, 127);
+        for result in [
+            validate_group(&unaligned.parameters()[0], &row(0), &grid),
+            validate_group(&padded.parameters()[0], &row(1), &grid),
+            validate_group(&padded.parameters()[0], &[], &grid),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
+                    if reason == "16-bit copy rows must start at four-byte boundaries in every program"
+            ));
+        }
     }
 
     #[test]
@@ -953,7 +949,7 @@ mod tests {
     fn test_validate_loop_copy() {
         let definition = |axis, access, alignment| {
             let parameter = KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [4, 4]), access).unwrap();
-            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
             KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 context.for_loop(0..4, references.clone(), |index, state| {
@@ -1182,7 +1178,7 @@ mod tests {
             ],
         );
 
-        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+        assert_serializes(&module);
     }
 
     #[test]
@@ -1235,6 +1231,6 @@ mod tests {
         assert_eq!(barriers.len(), 2);
         assert_ne!(barriers[0], barriers[1]);
         assert_eq!(waits, [barriers[1], barriers[0]]);
-        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+        assert_serializes(&module);
     }
 }

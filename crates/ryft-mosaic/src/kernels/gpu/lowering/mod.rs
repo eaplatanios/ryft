@@ -176,7 +176,7 @@ enum ScalarView<'c, 't> {
     Array { operation: ArrayOperation<Array>, inputs: Vec<Buffer<'c, 't>> },
 }
 
-/// An allocation-preserving logical view; validity is checked before every physical reference access.
+/// A logical view of an allocation. Each physical reference access checks the validity of the selected elements.
 #[derive(Clone)]
 struct Reference<'c, 't> {
     /// Root-relative selection for synchronization. Read-only dynamic copies use a representative
@@ -258,7 +258,7 @@ struct Lowering<'c, 't> {
     /// Declared participant count, represented as an index value.
     threads: KernelValue<'c, 't>,
 
-    /// Local CTA rank in a two-block cluster; absent for ordinary single-CTA programs.
+    /// Local CTA rank in a two-block cluster, or `None` for a single block.
     cluster_rank: Option<KernelValue<'c, 't>>,
 
     /// Preallocated transport storage, keyed by the canonical source value identity.
@@ -299,6 +299,29 @@ impl<'c, 't> Lowering<'c, 't> {
             block,
             arith::constant(self.context.integer_attribute(self.context.index_type(), value as i64), self.location)?,
         )
+    }
+
+    /// Emits an integer constant with the exact bit pattern required by the native instruction.
+    fn integer(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        width: usize,
+        bits: u64,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let value = self.context.integer_attribute(self.context.signless_integer_type(width), bits as i64);
+        append(block, arith::constant(value, self.location)?)
+    }
+
+    /// Converts a shared allocation's aligned base to the address space used by native copies and barriers.
+    fn shared_pointer(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        value: KernelValue<'c, 't>,
+    ) -> Result<KernelValue<'c, 't>, Error> {
+        let address = append(block, memref::extract_aligned_pointer_as_index(value, self.location)?)?;
+        let address =
+            append(block, arith::index_castui(address, self.context.signless_integer_type(64), self.location)?)?;
+        append(block, llvm::inttoptr(address, self.context.llvm_pointer_type(3)?, self.location)?)
     }
 
     /// Loads one logical element. Callers must establish bounds on the logical index. A tile view separately
@@ -578,7 +601,7 @@ fn append<'c, 't, O: DetachedOp<'c, 'c, 't>>(
 
 /// Returns a fully specialized logical shape without inventing dynamic extents.
 fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
-    r#type.static_shape().map(|shape| shape.dimensions().to_vec()).ok_or_else(|| Error::Unsupported {
+    r#type.static_dimensions().ok_or_else(|| Error::Unsupported {
         operation: "array type",
         reason: "dynamic shapes must be specialized before GPU compilation".to_owned(),
     })
@@ -656,8 +679,37 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             reason: "runtime checks in grid or block mappings require native failure propagation".to_owned(),
         });
     }
+
     let validate = |instruction_id: InstructionId, instruction: &Instruction<KernelOperation<Extension>>| {
-        let supported = match instruction.operation() {
+        let atoms = kernel.definition().body().region(instruction_id.region())?.atoms();
+        let operation = instruction.operation();
+
+        // A dynamic index clamps to an element of the logical view, even in a padded window. An empty axis has
+        // no such element. Window masks resolve the same view without declaring a memory access.
+        let transforms = match operation {
+            KernelOperation::WindowMask(mask) => mask.transforms(),
+            _ => operation.reference_access_descriptor(0).map(|access| access.transforms()).unwrap_or_default(),
+        };
+        if transforms.iter().any(|transform| transform.binding_count() != 0) {
+            let input = atoms[instruction.inputs()[0].index()].r#type();
+            let ArrayIrType::Reference(reference) = input.as_ref() else { unreachable!() };
+            let mut shape = shape(reference.referent())?;
+            for transform in transforms {
+                match transform {
+                    ArrayReferenceTransform::Slice { axes } => shape = axes.iter().map(|axis| axis.size()).collect(),
+                    ArrayReferenceTransform::Index { axis, .. } => {
+                        if shape.remove(*axis) == 0 {
+                            return Err(Error::Unsupported {
+                                operation: operation.name(),
+                                reason: "cannot dynamically index an empty reference axis".to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let supported = match operation {
             KernelOperation::Portable(ArrayIrOperation::Guard(_))
             | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Guard(_))) => {
                 return Err(Error::Unsupported {
@@ -692,7 +744,6 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 // The update is added in its own element type, which must be the referent element type because
                 // reference views keep that type. Its shape may broadcast to the view, and admission otherwise follows
                 // the baseline addition.
-                let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 let reference = atoms[instruction.inputs()[0].index()].r#type();
                 let update = atoms[instruction.inputs()[1].index()].r#type();
                 let (ArrayIrType::Reference(reference), ArrayIrType::Array(update)) =
@@ -754,7 +805,6 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 true
             }
             KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
-                let atoms = kernel.definition().body().region(instruction_id.region())?.atoms();
                 let input = atoms[instruction.inputs()[0].index()].r#type();
                 let ArrayIrType::Array(input) = input.as_ref() else { unreachable!() };
                 if operation.input_extent_range(input.data_type()).is_none() {
@@ -773,14 +823,10 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 | ArrayIrOperation::ReferenceWrite(_)
                 | ArrayIrOperation::ReferenceSwap(_),
             ) => true,
-            KernelOperation::Portable(ArrayIrOperation::Condition(_)) => instruction.outputs().iter().all(|id| {
-                matches!(
-                    kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms()[id.index()]
-                        .r#type()
-                        .as_ref(),
-                    ryft_core::ArrayIrType::Array(_)
-                )
-            }),
+            KernelOperation::Portable(ArrayIrOperation::Condition(_)) => instruction
+                .outputs()
+                .iter()
+                .all(|id| matches!(atoms[id.index()].r#type().as_ref(), ArrayIrType::Array(_))),
             KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
                 operation.input_dimension().value().is_some()
             }
@@ -803,7 +849,6 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                     && preserved_carries
             }
             operation @ (KernelOperation::TileLoad(_) | KernelOperation::TileStore(_)) => {
-                let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 let input_types = instruction
                     .inputs()
                     .iter()
@@ -834,7 +879,6 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
 
                 // Copy directly into an entire scratch allocation. Preserve singleton axes when a
                 // batched view drops them so a TMA descriptor and the physical buffer retain the same rank.
-                let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 let whole = |input: AtomId, transforms: &[ArrayReferenceTransform]| {
                     matches!(atoms[input.index()].r#type().as_ref(), ArrayIrType::Reference(reference)
                         if reference.referent().static_shape().is_some_and(|shape|
@@ -849,6 +893,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                             .to_owned(),
                     });
                 }
+
                 let source = entry.input_ids().iter().position(|id| id == &instruction.inputs()[0]);
                 let scratch = entry.instructions().iter().any(|candidate| {
                     candidate.outputs().contains(&instruction.inputs()[1])
@@ -894,6 +939,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     for (id, instruction) in entry.instructions_in_closure() {
         validate(id, instruction).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
     }
+
     Plan::new(kernel, target, options, schedule)
 }
 
@@ -920,6 +966,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         .map(|(owner, _)| if plan.tma_copies.iter().any(|copy| copy.destination() == *owner) { 128 } else { 16 })
         .chain(std::iter::repeat_n(256, plan.instruction_scratch.iter().map(|(_, types)| types.len()).sum()))
         .collect::<Vec<_>>();
+
     let has_assertions =
         kernel.definition().body().effects().classes().contains(ryft_core::EffectClass::OrderedAssertion);
     let input_count = call.parameter_input_types().count();
@@ -929,6 +976,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         .enumerate()
         .map(|(index, r#type)| (index + usize::from(has_assertions && index >= input_count), r#type.clone()))
         .collect::<Vec<_>>();
+
     let module = module::build(
         context,
         target,
@@ -942,6 +990,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             if parallel_count == 0 {
                 return Ok(());
             }
+
             let location = context.unknown_location();
             let mut synchronization_storage = plan.storage.iter().cloned().collect::<HashMap<_, _>>();
             let region = kernel.definition().body().entry_region_ref();
@@ -950,10 +999,10 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .insert(ValueId::new(region.id(), region.input_ids()[index]), parameter.r#type().into_owned());
             }
             for instruction in region.instructions() {
-                if matches!(instruction.operation(), KernelOperation::Extension(extension)
-                if matches!(extension.clone().into(), GpuOperation::Tmem(
-                    TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }
-                ))) {
+                if let KernelOperation::Extension(extension) = instruction.operation()
+                    && let GpuOperation::Tmem(TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }) =
+                        extension.clone().into()
+                {
                     let owner = instruction.outputs()[0];
                     let r#type = region.atoms()[owner.index()].r#type();
                     let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
@@ -962,6 +1011,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     synchronization_storage.insert(ValueId::new(region.id(), owner), reference.referent().clone());
                 }
             }
+
             let synchronization =
                 CtaSynchronization::new(NonZeroU32::new(target.threads_per_block()).unwrap(), synchronization_storage)
                     .map_err(|error| Error::Synchronization { message: error.to_string() })?;
@@ -1015,6 +1065,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     })
                     .collect(),
             };
+
             let mut remaining = block.argument(if target.blocks_per_cluster() == 2 { 12 } else { 0 })?.as_ref();
             let mut coordinates = vec![lowering.index(block, 0)?; plan.grid_extents.len()];
             for axis in (0..coordinates.len()).rev() {
@@ -1028,6 +1079,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             if plan.uses_tmem {
                 lowering.tmem_relinquish(block)?;
             }
+
             let synchronization = lowering.synchronization.as_ref().unwrap();
             if target.blocks_per_cluster() == 2 {
                 synchronization[0]
@@ -1071,6 +1123,7 @@ impl<'c, 't> Lowering<'c, 't> {
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
             return Ok(());
         }
+
         let mut inputs = Vec::new();
         for (parameter_index, (parameter, slot)) in call.parameters().iter().zip(&plan.parameter_slots).enumerate() {
             let starts = self.mapping(block, parameter.mapping(), coordinates)?;
@@ -1485,6 +1538,7 @@ impl<'c, 't> Lowering<'c, 't> {
             if has_reference_access && !matches!(operation, KernelOperation::AsyncCopy(_)) {
                 inputs.truncate(operation.base_input_count());
             }
+
             let output_ids =
                 instruction.outputs().iter().map(|atom| ValueId::new(region.id(), *atom)).collect::<Vec<_>>();
             let direct =
@@ -1511,6 +1565,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     r#type: r#type.clone(),
                 })
             };
+
             let results = match instruction.operation() {
                 KernelOperation::Portable(ArrayIrOperation::Assert(_))
                 | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(_))) => {
@@ -1642,7 +1697,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             )?)]
                         }
                         TmemOperation::Commit => {
-                            // Commit observes the same token again at Wait; update its canonical value slot.
+                            // Update the canonical token so the matching wait observes this commit.
                             let Some(Lowered::TmemToken(token)) = &mut values[instruction.inputs()[0].index()] else {
                                 unreachable!()
                             };
@@ -1966,6 +2021,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let counted = plan.counted_loop(InstructionId::new(region.id(), instruction_index));
         let source_body = region.with_id(instruction.regions()[1])?;
         let induction = counted.as_ref().map(|&(position, _)| position);
+
         for (position, (carry, destination)) in carries.iter_mut().zip(output_buffers).enumerate() {
             if Some(position) != induction
                 && let Lowered::Array(source) = carry
@@ -1975,6 +2031,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 *source = destination.clone();
             }
         }
+
         if let Some((position, range)) = counted {
             // An empty or truncated range still returns its final induction value. Every lane sees the
             // same I64 argument. Neither the source predicate nor the unit increment needs a CTA barrier.
@@ -2034,6 +2091,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?,
             )?;
             condition.append_operation(scf::condition(predicate, &[counter], self.location)?)?;
+
             let mut body = self.context.block(&[(index_type, self.location)]);
             let counter = body.argument(0)?.as_ref();
             self.loop_body(&mut body, plan, source_body, &carries, None)?;
@@ -2160,7 +2218,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         } else {
                             value
                         };
-                        let maximum = self.literal(block, DataType::I64, extent.saturating_sub(1))?;
+                        let maximum = self.literal(block, DataType::I64, extent - 1)?;
                         let clamped = append(block, arith::minui(nonnegative, maximum, self.location)?)?;
                         append(block, arith::index_castui(clamped, self.context.index_type(), self.location)?)?
                     }
@@ -2209,13 +2267,11 @@ mod tests {
         TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation, WaitOperation,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
     use ryft_mlir::dialects::nvgpu;
     use ryft_mlir::{
         Attribute, BlockArgumentRef, IntegerAttributeRef, OperationRef, OperationResultRef, Region, WalkOrder,
         WalkResult,
     };
-    use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use super::*;
 
@@ -2381,13 +2437,9 @@ mod tests {
         names
     }
 
-    /// Verifies and decodes the actual binary source consumed by the native runtime.
-    fn assert_serializes(module: &Module<'_, '_>) {
-        assert_eq!(module.verify(), Ok(true));
-        let bytes = serialize(module).unwrap();
-        let decoded = module.context().parse_module_from_bytes(&bytes).unwrap();
-        assert_eq!(decoded.verify(), Ok(true));
-        assert_eq!(mosaic_gpu_serde_version(&decoded), Ok(Some(i64::from(MOSAIC_GPU_SERDE_VERSION))));
+    /// Serializes the source in place and verifies it in a fresh context with the runtime's dialect loading order.
+    pub(super) fn assert_serializes(module: &Module<'_, '_>) {
+        module::tests::assert_deserializes(&serialize(module).unwrap());
     }
 
     /// Reason for which admission rejects an in-bounds tile load whose window it cannot prove valid.
@@ -2425,7 +2477,7 @@ mod tests {
         transforms: Vec<ArrayReferenceTransform>,
     ) -> KernelDefinition {
         let call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(
                     ArrayType::new_static(DataType::F32, [4]),
@@ -2475,7 +2527,7 @@ mod tests {
         )
         .unwrap();
         let untaken_branch = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(source.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 KernelParameter::whole_array(
@@ -2584,7 +2636,7 @@ mod tests {
     #[test]
     fn test_module_scalar_reference_copy() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
                     .unwrap(),
@@ -2873,7 +2925,7 @@ mod tests {
         // copy without transforms.
         let r#type = ArrayType::new_static(DataType::F32, [3]);
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
@@ -2910,7 +2962,7 @@ mod tests {
         let indexed_source_type = ArrayType::new_static(DataType::F32, [1, 4]);
         let flat_scratch_type = ArrayType::new_static(DataType::F32, [4]);
         let indexed_operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![KernelParameter::whole_array(indexed_source_type, KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
@@ -2953,7 +3005,7 @@ mod tests {
         // Batching an async-copy kernel over a single-element batch prepends `Index { axis: 0, index: Static(0) }` onto
         // the `[1, 4]` parameter window while keeping the `[4]` scratch allocation unbatched.
         let unbatched_call = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(flat_scratch_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 KernelParameter::whole_array(flat_scratch_type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
@@ -3367,7 +3419,7 @@ mod tests {
                 KernelParameterAccess::ReadWrite,
             )
             .unwrap();
-            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![destination]).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![destination]).unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
                 let context = references[0].context();
                 let start = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()))?;
@@ -3385,7 +3437,7 @@ mod tests {
     fn test_module_masked_vector_load() {
         let r#type = ArrayType::new_static(DataType::I32, [4]);
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                 KernelParameter::whole_array(r#type, KernelParameterAccess::WriteOnly).unwrap(),
@@ -3470,7 +3522,33 @@ mod tests {
         let target = Target::new(9, 0).unwrap();
         let (module, _, _, _) =
             super::module(&context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        module::tests::assert_deserializes(&serialize(&module).unwrap());
+        assert_serializes(&module);
+    }
+
+    #[test]
+    fn test_validate_dynamic_index_empty_axis() {
+        #[kernel(crate = "ryft_kernels")]
+        fn read(
+            #[input(data_type = I32, rank = 1)] input: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            output.store(input.dynamic_index(0, 0i32).load());
+        }
+
+        // A mask resolves the same selection without reading storage. The slice makes the second axis empty.
+        #[kernel(crate = "ryft_kernels")]
+        fn mask(
+            #[input(data_type = I32, rank = 2)] input: &Array,
+            #[output(data_type = Boolean, shape = [])] output: &mut Array,
+        ) {
+            output.store(input.slice([.., 1..1]).index(0, 0).dynamic_index(0, 0i32).window_mask());
+        }
+
+        let empty = read::definition(&ArrayType::new_static(DataType::I32, [0])).unwrap();
+        let sliced = mask::definition(&ArrayType::new_static(DataType::I32, [2, 3])).unwrap();
+        let reason = "cannot dynamically index an empty reference axis";
+        assert_eq!(rejection(&empty), ("reference_read", reason.to_owned()));
+        assert_eq!(rejection(&sliced), ("window_mask", reason.to_owned()));
     }
 
     #[test]
@@ -3605,7 +3683,7 @@ mod tests {
         let definition = |update: Array, mixed: bool| {
             let parameter =
                 KernelParameter::whole_array(update.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
-            let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap();
+            let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
             KernelDefinition::trace(operation, |(references, _)| {
                 let input = if mixed {
                     references[0].read()?
@@ -3698,7 +3776,7 @@ mod tests {
         for (masked, live) in [(false, false), (true, false), (false, true), (true, true)] {
             let access = if live { KernelParameterAccess::ReadWrite } else { KernelParameterAccess::WriteOnly };
             let operation = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![
                     KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap(),
                     KernelParameter::whole_array(array.clone(), access).unwrap(),
@@ -3709,7 +3787,9 @@ mod tests {
                 let context = references[0].context();
                 let value = references[0].read()?;
                 let previous = if masked {
-                    let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true, !live, true, !live])?))?;
+                    // A write-only destination must be initialized in every lane.
+                    let lanes = if live { vec![true, false, true, false] } else { vec![true; 4] };
+                    let mask = context.lift(ArrayIrValue::Array(Array::vector(lanes)?))?;
                     context.masked_swap(&references[1], &value, &mask, -1f32)?
                 } else {
                     references[1].swap(&value)?
@@ -3745,7 +3825,7 @@ mod tests {
     fn test_module_reference_add_update() {
         // A rank-0 update broadcasts to every element of the view.
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(
                     ArrayType::new_static(DataType::I32, [3]),
@@ -3796,7 +3876,7 @@ mod tests {
     #[test]
     fn test_module_while_semantic_bound() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite)
                     .unwrap(),
@@ -3837,7 +3917,7 @@ mod tests {
         })
         .unwrap();
 
-        // The always-true condition is deliberately unable to terminate this loop; only the semantic bound does.
+        // The condition is always true, so only the iteration bound terminates the loop.
         assert_eq!(
             definition.interpret(vec![Array::scalar(7i64).unwrap()], 1),
             Ok(vec![Array::scalar(10i64).unwrap()])
@@ -3866,7 +3946,7 @@ mod tests {
     #[test]
     fn test_module_while_parallel_carries() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite)
                     .unwrap(),
@@ -3932,7 +4012,7 @@ mod tests {
     fn test_module_while_repeated_results() {
         let parameter =
             KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite).unwrap();
-        let operation = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter; 5]).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter; 5]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let inputs = references.iter().map(|reference| reference.read()).collect::<Result<Vec<_>, _>>()?;
             let outputs = references[0].context().while_loop(
@@ -3969,7 +4049,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_unsupported_array_operation() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
                     .unwrap(),
@@ -3998,7 +4078,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_assertions() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly)
                     .unwrap(),
@@ -4030,7 +4110,7 @@ mod tests {
             [(Some(true), false), (Some(false), false), (Some(true), true), (Some(false), true), (None, false)]
         {
             let operation = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![
                     KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
                         .unwrap(),
@@ -4178,7 +4258,7 @@ mod tests {
         // Static source selections are allowed. Each destination must still cover a full scratch allocation.
         for (source_extent, destination_extent) in [(3, 2), (2, 3)] {
             let operation = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![
                     KernelParameter::whole_array(
                         ArrayType::new_static(DataType::F32, [source_extent]),
@@ -4217,7 +4297,7 @@ mod tests {
 
         // Selecting one row preserves native element alignment. TMA still requires a whole descriptor.
         let multi_row_operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(
                     ArrayType::new_static(DataType::F32, [2, 3]),
@@ -4263,7 +4343,7 @@ mod tests {
         // Single-byte elements have no grouped transport.
         let r#type = ArrayType::new_static(DataType::U8, [4]);
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
@@ -4366,7 +4446,7 @@ mod tests {
     fn test_validate_rejects_promoted_reference_add_updates() {
         // Canonical inference promotes a U8 update to the F32 referent, but updates add in their own element type.
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(
                     ArrayType::new_static(DataType::F32, [2]),
@@ -4550,7 +4630,7 @@ mod tests {
     #[test]
     fn test_module_condition_preserves_branches() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly)
                     .unwrap(),
@@ -4654,7 +4734,7 @@ mod tests {
             ),
         ] {
             let call = KernelCallOperation::new(
-                Grid::new(vec![]).unwrap(),
+                Grid::empty(),
                 vec![
                     KernelParameter::whole_array(ArrayType::scalar(data_type), KernelParameterAccess::ReadOnly)
                         .unwrap(),
@@ -4682,6 +4762,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+
             let verified = definition.verify().unwrap();
             let context = Context::new();
             let (module, _, _, _) = module(
@@ -4822,7 +4903,7 @@ mod tests {
     #[test]
     fn test_module_while_preserves_reference_captures() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
                     .unwrap(),

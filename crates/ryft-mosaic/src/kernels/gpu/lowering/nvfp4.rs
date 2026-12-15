@@ -97,6 +97,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let contraction = packed[1] * 2;
         let zero = self.index(block, 0)?;
         let one = self.index(block, 1)?;
+        let two = self.index(block, 2)?;
         let four = self.index(block, 4)?;
         let eight = self.index(block, 8)?;
         let sixteen = self.index(block, 16)?;
@@ -106,6 +107,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let tiles = self.index(block, rows / 16 * (columns / 8))?;
         let chunks = self.index(block, contraction / instruction_width)?;
         let group = append(block, arith::divui(self.thread, four, self.location)?)?;
+
         let within = append(block, arith::remui(self.thread, four, self.location)?)?;
         let float_type = self.context.float32_type().as_ref();
         let mut tile_body = self.context.block(&[(self.context.index_type().as_ref(), self.location)]);
@@ -117,6 +119,7 @@ impl<'c, 't> Lowering<'c, 't> {
         let row = append(&mut tile_body, arith::addi(tile_row, group, self.location)?)?;
         let column = append(&mut tile_body, arith::addi(tile_column, group, self.location)?)?;
         let float_zero = self.literal(&mut tile_body, DataType::F32, 0)?;
+
         let mut contraction_body = self.context.block(&[
             (self.context.index_type().as_ref(), self.location),
             (float_type, self.location),
@@ -145,6 +148,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 16,
             )?);
         }
+
         let base = if sparse {
             let instruction_width = self.index(&mut contraction_body, instruction_width)?;
             let logical_base = append(&mut contraction_body, arith::muli(chunk, instruction_width, self.location)?)?;
@@ -165,18 +169,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 if sparse { 32 } else { 16 },
             )?);
         }
+
         for index in 1..=4 {
             operands.push(contraction_body.argument(index)?.as_ref());
         }
-        let two = self.index(&mut contraction_body, 2)?;
+
         let scale_row_offset = append(&mut contraction_body, arith::remui(within, two, self.location)?)?;
         let scale_row_offset = append(&mut contraction_body, arith::muli(scale_row_offset, eight, self.location)?)?;
         let scale_row = append(&mut contraction_body, arith::addi(row, scale_row_offset, self.location)?)?;
         if sparse {
             let half = append(&mut contraction_body, arith::divui(within, two, self.location)?)?;
-            let eight = self.index(&mut contraction_body, 8)?;
             let half = append(&mut contraction_body, arith::muli(half, eight, self.location)?)?;
-            let sixteen = self.index(&mut contraction_body, 16)?;
             let metadata_base = append(&mut contraction_body, arith::muli(chunk, sixteen, self.location)?)?;
             let metadata_base = append(&mut contraction_body, arith::addi(metadata_base, half, self.location)?)?;
             let mut metadata = self.literal(&mut contraction_body, DataType::U32, 0)?;
@@ -212,12 +215,10 @@ impl<'c, 't> Lowering<'c, 't> {
             scale_base,
             contraction / if sparse { 32 } else { 16 },
         )?;
-        let selector = append(
-            &mut contraction_body,
-            arith::constant(self.context.integer_attribute(self.context.signless_integer_type(16), 0), self.location)?,
-        )?;
+        let selector = self.integer(&mut contraction_body, 16, 0)?;
         operands.extend([scale_a, selector, selector, scale_b, selector, selector]);
         let result_type = self.context.llvm_literal_struct_type(&[float_type; 4], false)?.as_ref();
+
         let result = append(
             &mut contraction_body,
             llvm::call_intrinsic(
@@ -266,14 +267,15 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             None
         };
+
+        // A lane owns two adjacent columns in each of two rows separated by eight.
+        let second_row = append(&mut tile_body, arith::addi(row, eight, self.location)?)?;
+        let offset = append(&mut tile_body, arith::muli(within, two, self.location)?)?;
+        let first_column = append(&mut tile_body, arith::addi(tile_column, offset, self.location)?)?;
+        let second_column = append(&mut tile_body, arith::addi(first_column, one, self.location)?)?;
         for (index, mut value) in results.into_iter().enumerate() {
-            let row_offset = self.index(&mut tile_body, index / 2 * 8)?;
-            let result_row = append(&mut tile_body, arith::addi(row, row_offset, self.location)?)?;
-            let two = self.index(&mut tile_body, 2)?;
-            let column_offset = append(&mut tile_body, arith::muli(within, two, self.location)?)?;
-            let column_offset = append(&mut tile_body, arith::addi(tile_column, column_offset, self.location)?)?;
-            let odd = self.index(&mut tile_body, index % 2)?;
-            let result_column = append(&mut tile_body, arith::addi(column_offset, odd, self.location)?)?;
+            let result_row = [row, second_row][index / 2];
+            let result_column = [first_column, second_column][index % 2];
             let address = self.nvfp4_address(&mut tile_body, result_row, columns, result_column)?;
             if let Some(scale) = scale {
                 value = append(&mut tile_body, arith::mulf(value, scale, self.location)?)?;
@@ -383,6 +385,7 @@ mod tests {
 
     use crate::kernels::gpu::authoring::nvfp4_matmul;
     use crate::kernels::gpu::lowering::module;
+    use crate::kernels::gpu::lowering::tests::assert_serializes;
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::{Compiler, Options, Target};
     #[cfg(feature = "xla")]
@@ -477,7 +480,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             let values = references[..references.len() - 1]
                 .iter()
@@ -610,7 +613,7 @@ mod tests {
             WalkResult::Advance
         });
         assert_eq!(products, vec![format!("\"{NVFP4_INTRINSIC}\"")]);
-        module::tests::assert_deserializes(&module::serialize(&module).unwrap());
+        assert_serializes(&module);
     }
 
     #[cfg(feature = "xla")]

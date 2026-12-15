@@ -12,9 +12,9 @@ use ryft_core::{
 use ryft_mlir::dialects::{arith, llvm, memref, nvvm};
 use ryft_mlir::{Attribute, Block, DetachedBlock, Type};
 
-use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape};
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
+use crate::kernels::gpu::{Error, WGMMA_GROUP_WIDTH};
 
 // TODO(eaplatanios): Review this module.
 
@@ -46,7 +46,7 @@ pub(super) fn requirements(
         || left[0] != 64
         || right[0] != left[1]
         || left[1] == 0
-        || left[1] % 16 != 0
+        || left[1] % WGMMA_GROUP_WIDTH != 0
         || right[1] == 0
         || right[1] > 256
         || right[1] % 8 != 0
@@ -183,10 +183,11 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::BF16 => nvvm::WgmmaType::Bf16,
             _ => unreachable!(),
         };
-        let groups = contraction / 16;
+
+        let groups = contraction / WGMMA_GROUP_WIDTH;
         for group in 0..groups {
             // Consecutive K atoms are 256 bytes apart. The descriptor encodes addresses in units of 16 bytes.
-            let offset = self.wgmma_integer(block, (group * 16) as u64)?;
+            let offset = self.integer(block, 64, (group * 16) as u64)?;
             let left = append(block, arith::addi(descriptors[0], offset, self.location)?)?;
             let right = append(block, arith::addi(descriptors[1], offset, self.location)?)?;
             accumulator = append(
@@ -214,6 +215,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.location,
                 )?,
             )?;
+
             self.wgmma_event(SynchronizationEvent::WgmmaIssue {
                 accumulator: output.owner,
                 left: (
@@ -278,7 +280,7 @@ impl<'c, 't> Lowering<'c, 't> {
         contraction: usize,
     ) -> Result<KernelValue<'c, 't>, Error> {
         let address = self.mma_descriptor_address(block, buffer)?;
-        let fields = self.wgmma_integer(block, ((contraction as u64) << 32) | (3 << 62))?;
+        let fields = self.integer(block, 64, ((contraction as u64) << 32) | (3 << 62))?;
         append(block, arith::ori(address, fields, self.location)?)
     }
 
@@ -325,21 +327,10 @@ impl<'c, 't> Lowering<'c, 't> {
         let pointer = append(block, memref::extract_aligned_pointer_as_index(buffer, self.location)?)?;
         let pointer =
             append(block, arith::index_castui(pointer, self.context.signless_integer_type(64), self.location)?)?;
-        let mask = self.wgmma_integer(block, 0x3ffff)?;
-        let shift = self.wgmma_integer(block, 4)?;
+        let mask = self.integer(block, 64, 0x3ffff)?;
+        let shift = self.integer(block, 64, 4)?;
         let address = append(block, arith::andi(pointer, mask, self.location)?)?;
         append(block, arith::shrui(address, shift, self.location)?)
-    }
-
-    /// Emits the exact 64-bit descriptor encoding, including its high swizzle bits.
-    fn wgmma_integer(&self, block: &mut DetachedBlock<'c, 't>, value: u64) -> Result<KernelValue<'c, 't>, Error> {
-        append(
-            block,
-            arith::constant(
-                self.context.integer_attribute(self.context.signless_integer_type(64), value as i64),
-                self.location,
-            )?,
-        )
     }
 
     /// Waits until at most `remaining` previously committed WGMMA groups remain outstanding.
@@ -375,8 +366,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
-        KernelSchedule,
+        Grid, KernelCallOperation, KernelCompiler, KernelDefinition, KernelOperation, KernelParameter,
+        KernelParameterAccess, KernelSchedule,
     };
     use ryft_mlir::{Context, Operation, Value, WalkOrder, WalkResult};
 
@@ -488,7 +479,7 @@ mod tests {
                 )
                 .unwrap(),
             ];
-            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters.to_vec()).unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), parameters.to_vec()).unwrap();
             let definition = KernelDefinition::trace(call, |(references, _)| {
                 let left = references[0].read()?;
                 let right = references[1].read()?;
@@ -520,6 +511,9 @@ mod tests {
             } else {
                 Options::default().with_mma(Mma::Wgmma)
             };
+            let report = Compiler.report(&kernel, &target, &options, &schedule);
+            assert_eq!(report.effective_schedule().pipeline_stages(), NonZeroUsize::new(stages.min(waits.len())));
+
             let module = Compiler.module(&context, &kernel, &target, &options, &schedule).unwrap();
             assert!(module.verify().unwrap());
 
@@ -587,7 +581,7 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let inputs = references[..4].iter().map(|reference| reference.read()).collect::<Result<Vec<_>, _>>()?;
             let result = inputs[0]

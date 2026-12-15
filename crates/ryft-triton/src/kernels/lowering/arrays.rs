@@ -231,6 +231,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 | ArrayOperation::Sub(_)
                 | ArrayOperation::Mul(_)
                 | ArrayOperation::Div(_)
+                | ArrayOperation::Min(_)
                 | ArrayOperation::Max(_)
                 | ArrayOperation::Compare(_)
                 | ArrayOperation::Select(_)
@@ -297,6 +298,18 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Max(_) if output.data_type() == DataType::F32 => {
                 append(block, arith::maximumf(values[0], values[1], location)?)?
             }
+            ArrayOperation::Min(_) if output.data_type() == DataType::I32 => {
+                append(block, arith::minsi(values[0], values[1], location)?)?
+            }
+            ArrayOperation::Max(_) if output.data_type() == DataType::I32 => {
+                append(block, arith::maxsi(values[0], values[1], location)?)?
+            }
+            ArrayOperation::Min(_) if output.data_type() == DataType::U32 => {
+                append(block, arith::minui(values[0], values[1], location)?)?
+            }
+            ArrayOperation::Max(_) if output.data_type() == DataType::U32 => {
+                append(block, arith::maxui(values[0], values[1], location)?)?
+            }
             ArrayOperation::Rsqrt(rsqrt)
                 if output.data_type() == DataType::F32 && rsqrt.accuracy() == Accuracy::Default =>
             {
@@ -318,6 +331,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::truncf(inputs[0], output_type, location)?)?
                     }
                     (DataType::I64, DataType::U32) => append(block, arith::trunci(inputs[0], output_type, location)?)?,
+                    // Both use signless i32 in TTIR. The consuming operation supplies the signedness.
+                    (DataType::I32, DataType::U32) | (DataType::U32, DataType::I32) => inputs[0],
                     _ => return Err(unsupported(operation.name(), "unsupported tile element conversion")),
                 }
             }
@@ -638,8 +653,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayElement, BroadcastLikeOperation, BroadcastOperation, CompareOperation, ConvertElementTypeOperation,
-        ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, Layout, Reduce, SelectOperation,
-        StridedLayout, TransposeOperation, Typed, f16,
+        ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, Layout, MaxOperation, MinOperation, Reduce,
+        SelectOperation, StridedLayout, TransposeOperation, Typed, f16,
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_macros::kernel;
@@ -833,6 +848,25 @@ mod tests {
             lowered_array(select, vec![ArrayType::scalar(DataType::Boolean), scalar, tile]).unwrap(),
             (vec!["tt.splat".to_owned(), "tt.splat".to_owned(), "arith.select".to_owned()], vec![]),
         );
+    }
+
+    #[test]
+    fn test_lowering_array_integer_extrema() {
+        for (data_type, converted, min, max) in [
+            (DataType::I32, DataType::U32, "arith.minsi", "arith.maxsi"),
+            (DataType::U32, DataType::I32, "arith.minui", "arith.maxui"),
+        ] {
+            let tile = ArrayType::new_static(data_type, [4]);
+            for (operation, instruction) in
+                [(ArrayOperation::Min(MinOperation::new()), min), (ArrayOperation::Max(MaxOperation::new()), max)]
+            {
+                let types = vec![tile.clone(), ArrayType::scalar(data_type)];
+                assert_eq!(lowered_array(operation, types).unwrap().0, ["tt.splat", instruction]);
+            }
+
+            let cast = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(converted, false));
+            assert!(lowered_array(cast, vec![tile]).unwrap().0.is_empty());
+        }
     }
 
     #[test]

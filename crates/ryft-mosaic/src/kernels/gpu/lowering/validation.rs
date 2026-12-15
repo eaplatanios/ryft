@@ -67,7 +67,7 @@ impl Plan {
             });
         }
         for r#type in &argument_types {
-            checked_array(r#type)?;
+            validate_array(r#type)?;
         }
         let parameter_slots = logical
             .parameter_slots()
@@ -76,6 +76,7 @@ impl Plan {
                 None => input.unwrap(),
             })
             .collect();
+
         let body = kernel.definition().body();
         let mut work = 0usize;
         let mut storage = Vec::new();
@@ -176,7 +177,7 @@ impl Plan {
                     work = checked_work(work, count, options.maximum_instructions())?;
                 }
                 if let ArrayIrType::Array(r#type) = atom_type.as_ref() {
-                    checked_array(r#type)?;
+                    validate_array(r#type)?;
                     let id = ValueId::new(region.id(), AtomId::new(atom_index));
                     if !predicate
                         && !skip_storage[atom_index]
@@ -199,6 +200,7 @@ impl Plan {
                 ) {
                     work = checked_work(work, 1, options.maximum_instructions())?;
                 }
+
                 if let KernelOperation::Portable(ArrayIrOperation::Array(operation)) = instruction.operation() {
                     if let ArrayOperation::Constant(operation) = operation {
                         work = checked_work(
@@ -304,10 +306,13 @@ impl Plan {
                                 return Err(Error::Unsupported {
                                     operation: native.name(),
                                     reason: if matches!(native, GpuOperation::Nvfp4Sparse { .. }) {
-                                        "native sparse NVFP4 requires positive M, N, and K divisible by 16, 8, and 128 respectively"
+                                        "native sparse NVFP4 requires positive M, N, and K divisible by 16, 8, and \
+                                         128 respectively"
                                     } else {
-                                        "native NVFP4 requires positive M, N, and K divisible by 16, 8, and 64 respectively"
-                                    }.to_owned(),
+                                        "native NVFP4 requires positive M, N, and K divisible by 16, 8, and 64 \
+                                         respectively"
+                                    }
+                                    .to_owned(),
                                 });
                             }
                         }
@@ -320,7 +325,7 @@ impl Plan {
                             reason: "scratch alignment above 16 bytes is not supported".to_owned(),
                         });
                     }
-                    checked_array(scratch.referent())?;
+                    validate_array(scratch.referent())?;
                     storage.push((
                         ValueId::new(RegionId::new(region_index), instruction.outputs()[0]),
                         scratch.referent().clone(),
@@ -333,25 +338,10 @@ impl Plan {
                 validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
         }
-        let tma_copies = if options.tma() { plan_tma_copies(kernel, target)? } else { Vec::new() };
-        if !tma_copies.is_empty() {
-            // A flat memref carries two pointers, an offset, a size, and a stride. Reserve descriptor alignment
-            // as well as its by-value payload before native outlining can construct the actual parameter layout.
-            let argument_bytes = argument_types
-                .len()
-                .checked_mul(40)
-                .and_then(|bytes| bytes.checked_add(63))
-                .map(|bytes| bytes & !63)
-                .and_then(|bytes| {
-                    tma_copies.len().checked_mul(128).and_then(|descriptors| bytes.checked_add(descriptors))
-                });
-            if argument_bytes.is_none_or(|bytes| bytes > 4096) {
-                return Err(Error::Invalid {
-                    message: "tma kernel arguments exceed the conservative 4096-byte parameter limit".to_owned(),
-                });
-            }
-            storage.extend(tma_copies.iter().map(|copy| (copy.token(), ArrayType::scalar(DataType::U64))));
-        }
+
+        let tma_copies =
+            if options.tma() { plan_tma_copies(kernel, target, argument_types.len())? } else { Vec::new() };
+        storage.extend(tma_copies.iter().map(|copy| (copy.token(), ArrayType::scalar(DataType::U64))));
         storage.sort_by_key(|(value, _)| *value);
 
         // Reused barriers and packed operands have a single physical owner.
@@ -375,11 +365,12 @@ impl Plan {
                 return Err(Error::SharedMemory { required: shared_memory_bytes, maximum });
             }
         }
+
         for (_, types) in &instruction_scratch {
             for r#type in types {
                 let bytes = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
 
-                // Outlining may reorder shared globals; reserve the worst gap from a 16-byte-aligned predecessor.
+                // Outlining may reorder shared globals. Reserve the worst gap from a 16-byte-aligned predecessor.
                 let aligned = bytes
                     .checked_add(255)
                     .map(|bytes| bytes & !255)
@@ -602,7 +593,9 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "tensor-memory allocation widths must not increase, including across sequential grid iterations".to_owned(),
+                        reason: "tensor-memory allocation widths must not increase, including across sequential grid \
+                                 iterations"
+                            .to_owned(),
                     });
                 }
                 previous_columns = Some(columns);
@@ -638,6 +631,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                                 .to_owned(),
                     });
                 }
+
                 let inputs = instruction.inputs()[..2]
                     .iter()
                     .map(|input| {
@@ -976,6 +970,7 @@ fn scalar_views<Extension: KernelExtension>(
     {
         return depth;
     }
+
     let mut uses = vec![0u8; depth.len()];
     for instruction in region.instructions() {
         let scalar = match instruction.operation() {
@@ -1000,6 +995,7 @@ fn scalar_views<Extension: KernelExtension>(
     for output in region.output_ids() {
         uses[output.index()] = 2;
     }
+
     for (index, instruction) in region.instructions().iter().enumerate() {
         let [output] = instruction.outputs() else { continue };
         if uses[output.index()] != 1 {
@@ -1047,12 +1043,12 @@ fn checked_work(work: usize, additional: usize, maximum: usize) -> Result<usize,
     })
 }
 
-/// Checks native layouts and representability without constructing MLIR.
+/// Returns the flat element count after checking the native layout and index limits without constructing MLIR.
 ///
 /// Returns [`Error::Unsupported`] for well-formed arrays with a dynamic shape, host memory, a sharding, an
 /// unsupported element type, or a layout other than untiled dense row-major. The caller can then try another
 /// compiler. An array beyond the native index limits is [`Error::Invalid`].
-pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
+pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     let unsupported = |reason: &str| Error::Unsupported { operation: "array", reason: reason.to_owned() };
     let Some(shape) = r#type.static_shape() else {
         return Err(unsupported("requires static array shapes"));
@@ -1093,7 +1089,7 @@ pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
     if addressing.element_count() > i32::MAX as usize || addressing.storage_byte_len() > i64::MAX as usize {
         return Err(Error::Invalid { message: "array storage exceeds native index limits".to_owned() });
     }
-    Ok(())
+    Ok(addressing.element_count())
 }
 
 #[cfg(test)]
@@ -1106,11 +1102,12 @@ mod tests {
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
-        KernelDefinition, KernelParameter, KernelParameterAccess, ParameterWindow, ScratchOperation,
-        TileStoreOperation, WaitOperation,
+        KernelCompiler, KernelDefinition, KernelParameter, KernelParameterAccess, KernelSetting, ParameterWindow,
+        ScratchOperation, TileStoreOperation, WaitOperation,
     };
 
     use super::*;
+    use crate::kernels::gpu::Compiler;
 
     /// Scalar read/write source with one private array result and an aliased functional boundary.
     fn definition() -> KernelDefinition {
@@ -1123,7 +1120,7 @@ mod tests {
         )
         .unwrap();
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, mapping)
                     .unwrap(),
@@ -1141,7 +1138,7 @@ mod tests {
     fn tma_definition(copies: usize) -> KernelDefinition {
         let r#type = ArrayType::new_static(DataType::F32, [64]);
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
         )
         .unwrap();
@@ -1208,7 +1205,7 @@ mod tests {
     /// scales are released at the end only with `release`.
     fn scale_definition(data_type: DataType, release: bool) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(
                     ArrayType::new_static(data_type, [128, 1]),
@@ -1277,9 +1274,12 @@ mod tests {
             ),
             Err(Error::SharedMemory { required: 16, maximum: 15 })
         ));
-        assert!(matches!(Plan::new(&kernel, &Target::new(9, 0).unwrap(),
-            &Options::default().with_maximum_instructions(1), &KernelSchedule::default()),
-            Err(Error::Invalid { message }) if message == "kernel instruction and literal count exceeds the source compilation limit"));
+        let options = Options::default().with_maximum_instructions(1);
+        assert!(matches!(
+            Plan::new(&kernel, &Target::new(9, 0).unwrap(), &options, &KernelSchedule::default()),
+            Err(Error::Invalid { message })
+                if message == "kernel instruction and literal count exceeds the source compilation limit",
+        ));
     }
 
     #[test]
@@ -1310,12 +1310,27 @@ mod tests {
     fn test_plan_new_tma_parameter_limit() {
         let definition = tma_definition(32);
         let kernel = definition.verify().unwrap();
-        assert!(matches!(
-            Plan::new(&kernel, &Target::new(12, 1).unwrap(), &Options::default().with_tma(true),
-                &KernelSchedule::default()),
-            Err(Error::Invalid { message })
-                if message == "tma kernel arguments exceed the conservative 4096-byte parameter limit",
-        ));
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default().with_tma(true);
+        let schedule = KernelSchedule::default();
+
+        // One flat memref leaves room for 31 descriptors. The last copy exceeds the parameter budget.
+        let Err(Error::Instruction { location, source }) = Plan::new(&kernel, &target, &options, &schedule) else {
+            panic!("expected a rejection at the last copy");
+        };
+        let entry = definition.body().entry_region_ref();
+        let last_copy = entry
+            .instructions()
+            .iter()
+            .rposition(|instruction| matches!(instruction.operation(), KernelOperation::AsyncCopy(_)))
+            .unwrap();
+        assert_eq!(location.instruction(), InstructionId::new(entry.id(), last_copy));
+        let reason = "tma kernel arguments exceed the conservative 4096-byte parameter limit";
+        assert!(matches!(*source, Error::Invalid { message } if message == reason));
+
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+        assert!(matches!(report.settings()["tma"], KernelSetting::Rejected { .. }));
+        assert_eq!(report.tuning_key(vec![1]), None);
     }
 
     #[test]
@@ -1364,9 +1379,12 @@ mod tests {
             if supported {
                 result.unwrap();
             } else {
-                assert!(matches!(result.map_err(Error::into_cause),
+                assert!(matches!(
+                    result.map_err(Error::into_cause),
                     Err(Error::Unsupported { operation: "mosaic_gpu.tmem.allocate", reason })
-                        if reason.contains("allocation widths must not increase")));
+                        if reason == "tensor-memory allocation widths must not increase, including across sequential \
+                                      grid iterations",
+                ));
             }
         }
     }
@@ -1404,11 +1422,15 @@ mod tests {
         let kernel = definition.verify().unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+
+        let signs = ArrayType::new_static(DataType::U8, [128, 1]);
+        let transport = ArrayType::new_static(DataType::U8, [512]);
         assert_eq!(plan.shared_memory_bytes, 1408);
         assert_eq!(
             plan.instruction_scratch.iter().map(|(_, types)| types.clone()).collect::<Vec<_>>(),
-            vec![vec![ArrayType::new_static(DataType::U8, [128, 1])], vec![ArrayType::new_static(DataType::U8, [512])],],
+            vec![vec![signs], vec![transport]],
         );
+
         assert!(matches!(
             Plan::new(
                 &kernel,
@@ -1459,7 +1481,7 @@ mod tests {
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(
-                KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![parameter]).unwrap(),
+                KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap(),
                 |(references, _)| {
                     let context = references[0].context();
                     let constant = Array::vector(vec![1i32, 2, 3, 4])?;
@@ -1531,6 +1553,7 @@ mod tests {
             plan_accumulators(program.entry_region_ref(), 0, &mut accumulators);
             accumulators.into_values().collect::<Vec<_>>()
         };
+
         assert_eq!(planned(Update::Exclusive), [AtomId::new(1)]);
         assert!(planned(Update::RepeatedInput).is_empty());
         assert!(planned(Update::RepeatedOutput).is_empty());
@@ -1590,19 +1613,20 @@ mod tests {
     }
 
     #[test]
-    fn test_checked_array() {
+    fn test_validate_array() {
         let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
-        checked_array(&matrix).unwrap();
+        assert_eq!(validate_array(&matrix).unwrap(), 6);
+
         let column_major = matrix.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
-        assert!(matches!(checked_array(&column_major), Err(Error::Unsupported { operation: "array", reason })
+        assert!(matches!(validate_array(&column_major), Err(Error::Unsupported { operation: "array", reason })
             if reason == "requires untiled dense row-major arrays"));
-        assert!(matches!(checked_array(&matrix.with_memory(Memory::Host { pinned: false })),
+        assert!(matches!(validate_array(&matrix.with_memory(Memory::Host { pinned: false })),
             Err(Error::Unsupported { operation: "array", reason }) if reason == "requires device-resident arrays"));
-        assert!(matches!(checked_array(&ArrayType::scalar(DataType::I16)),
+        assert!(matches!(validate_array(&ArrayType::scalar(DataType::I16)),
             Err(Error::Unsupported { operation: "array", reason })
                 if reason == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, f32, \
                               and f64 array elements"));
-        assert!(matches!(checked_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, 2])),
+        assert!(matches!(validate_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, 2])),
             Err(Error::Invalid { message }) if message == "array storage exceeds native index limits"));
     }
 }

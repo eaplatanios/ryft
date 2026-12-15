@@ -18,23 +18,23 @@ use crate::kernels::gpu::tmem::TmemOperation;
 ///
 /// These operations use canonical array values and Ryft's ordinary staging machinery. They require a
 /// compiler that implements the exact instruction family. A scalar fallback is invalid. Target admission
-/// checks architecture, participating threads, input geometry, and storage before constructing native code.
+/// checks architecture, participating threads, input shapes and storage before constructing native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GpuOperation {
     /// Explicit datacenter Blackwell tensor-memory allocation, asynchronous arithmetic, and lifetime operations.
     Tmem(TmemOperation),
 
     /// Hopper warpgroup matrix multiplication of two rank-2 F16 or BF16 arrays, with F32 accumulation and result.
-    /// The left and right inputs have shapes `[64, K]` and `[K, N]`. Target admission additionally requires
-    /// positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one 128-thread warpgroup.
-    /// The accumulator starts at zero. Numerical accumulation follows the native WGMMA instruction contract.
+    /// The left-hand side input has shape `[64, K]` and the right-hand side input has shape `[K, N]`. Target admission
+    /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one 128-thread
+    /// warpgroup. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
     Wgmma,
 
     /// Dense Blackwell NVFP4 multiplication with F32 accumulation, tensor scaling, and an F32 addend.
     ///
     /// Inputs are packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, signed `F8E4M3FN` block scales
     /// `[M, K / 16]` and `[N, K / 16]`, and an `F32` addend `[M, N]`. Each byte holds two E2M1 values,
-    /// with the earlier contraction element in the low nibble. The right input and its scales are stored
+    /// with the earlier contraction element in the low nibble. The right-hand side input and its scales are stored
     /// transposed. Every bit pattern in the packed arrays denotes an E2M1 value, including signed zero.
     ///
     /// A scale applies to 16 consecutive contraction elements. Its sign is folded into those E2M1 values before
@@ -49,11 +49,11 @@ pub enum GpuOperation {
         tensor_scale: bool,
     },
 
-    /// Pair-wise sparse Blackwell NVFP4 multiplication with explicit ordered pair metadata.
+    /// Pairwise sparse Blackwell NVFP4 multiplication with explicit ordered pair metadata.
     ///
     /// Inputs are compressed packed `U8` A `[M, K / 4]`, transposed packed `U8` B `[N, K / 2]`, signed
     /// `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`, an `F32` addend `[M, N]`, and `U8` metadata
-    /// `[M, K / 8]`. Each logical eight-element A chunk retains two ordered adjacent pairs (pair-wise 4:8
+    /// `[M, K / 8]`. Each logical eight-element A chunk retains two ordered adjacent pairs (pairwise 4:8
     /// sparsity). Its metadata byte is exactly one of `0x4`, `0x8`, `0x9`, `0xc`, `0xd`, or `0xe`. The low
     /// two bits select the first pair and the next two bits select the second pair. Compressed values retain
     /// their original order, with earlier elements in the low nibble. Omitted pairs denote zero.
@@ -149,6 +149,7 @@ impl Operation for GpuOperation {
                         })
                     })
                     .collect::<Result<Vec<_>, TypeError>>()?;
+
                 let left = shapes[0].dimensions();
                 let right = shapes[1].dimensions();
                 if inputs[0].data_type() != DataType::U8
@@ -165,6 +166,7 @@ impl Operation for GpuOperation {
                 if sparse && inputs[5].data_type() != DataType::U8 {
                     return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must be a U8 array"));
                 }
+
                 if left[1] == 0
                     || left[1] % 8 != 0
                     || left[1].checked_mul(if sparse { 2 } else { 1 }) != Some(right[1])

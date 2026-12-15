@@ -494,20 +494,9 @@ impl<'c, 't> Lowering<'c, 't> {
         data_type: DataType,
         bits: u64,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        let width = match data_type {
-            DataType::Boolean => 1,
-            DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => 8,
-            DataType::F16 | DataType::BF16 => 16,
-            DataType::F32 | DataType::I32 | DataType::U32 => 32,
-            _ => 64,
-        };
-        let integer = append(
-            block,
-            arith::constant(
-                self.context.integer_attribute(self.context.signless_integer_type(width), bits as i64),
-                self.location,
-            )?,
-        )?;
+        // Predicates occupy a byte in a host array but use i1 in the kernel.
+        let width = if data_type == DataType::Boolean { 1 } else { data_type.bit_width() };
+        let integer = self.integer(block, width, bits)?;
         if is_float(data_type) {
             append(block, arith::bitcast(integer, element_type(self.context, data_type)?, self.location)?)
         } else {
@@ -982,7 +971,7 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Module, WalkOrder, WalkResult};
 
-    use crate::kernels::gpu::lowering::tests::producer;
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, producer};
     use crate::kernels::gpu::{Compiler, Options, Target};
 
     use super::*;
@@ -1054,6 +1043,7 @@ mod tests {
             names.push(name);
             WalkResult::Advance
         });
+        assert_serializes(&module);
         (names, bitcasts, bytes)
     }
 

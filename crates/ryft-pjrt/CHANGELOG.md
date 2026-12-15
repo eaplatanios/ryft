@@ -17,8 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Kept FFI type information alive through registration so XLA can reliably call the registered deleter when releasing
   a compiled kernel's state.
-- `ExecutionFence::ready` now returns the completed result if a callback takes the previous task's waker while a
-  new task is polling the fence.
+- `ExecutionFence::ready` now returns the completed result if a callback takes the previous task's waker while a new
+  task is polling the fence.
+- `Buffer::copy_to_host` and `Buffer::copy_raw_to_host` now initialize the destination bytes before borrowing them as
+  a mutable slice for PJRT.
 
 ## [0.0.3] - 2026-12-14
 

@@ -115,6 +115,9 @@ and precision before generating code.
 - Division, exponential and reciprocal square root use the target's default `F32` accuracy. Division does not guarantee
   correctly rounded results. Floating-point maximum propagates NaNs and orders negative zero below positive zero. The
   target may canonicalize NaN payloads.
+- Elementwise minimum and maximum compare `I32` inputs as signed and `U32` inputs as unsigned. Use matching element
+  types for both operands. For example, `route.max(0i32).min(2i32) as u32` clips a signed route to one of three
+  tiles. Converting between `I32` and `U32` preserves the bits.
 - A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask physical padding
   before combining values, even when an exponential has turned padded zeros into ones. A sum over one or more axes
   includes positive zero in its accumulator, including when the tile needs no padding.

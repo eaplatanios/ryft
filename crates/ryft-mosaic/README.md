@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The result has shape `[128, 32]` and `F32` elements. The helper commits and waits for the multiplication, loads the
-result and releases the accumulator before returning. For packed E2M1 inputs and signed E4M3 block scales,
+result and releases the accumulator before returning. For packed `E2M1` inputs and signed `E4M3` block scales,
 `nvfp4_matmul` takes the two inputs, their two scale arrays, an `F32` accumulator and an `F32` tensor scale, in that
 order. Both helpers trace inside conditionals and loops. The [GPU target checks][gpu] admit tensor memory only in
 the entry region.
@@ -194,8 +194,9 @@ Bitcasts require equal element widths.
 A window mask follows slices, dynamic indices and batch axes without reading the underlying storage. Selecting
 a padded row makes every element of that row invalid, even after the row axis disappears from the view.
 Masked loads branch before touching memory. Stores publish only valid lanes. Negative dynamic indices count once
-from the end of the current view before clamping. A pair of width-four stores to a six-element row of an `inout`
-cache updates exactly that row. Admission checks the representable range of tile limits and requires unmasked
+from the end of the current view before clamping. The compiler rejects dynamic indexing into an empty axis,
+including an axis emptied by a slice. A pair of width-four stores to a six-element row of an `inout` cache
+updates exactly that row. Admission checks the representable range of tile limits and requires unmasked
 accesses to fit their views.
 
 Bounded loops honor their iteration limit and update their carried arrays simultaneously. When
@@ -256,6 +257,8 @@ whitespace between Rust tokens. Changes to literal contents, including spaces in
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count
 for warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups.
+A warpgroup product with a contraction of 32 elements issues two groups of 16. Requesting more than two
+stages for that product leaves the generated waits unchanged, so the compiler reports two effective stages.
 To vary the launch itself, the comparison also tries `Target::with_threads_per_block(64)`. The compiler still
 enforces each operation's thread requirements.
 
@@ -280,7 +283,8 @@ requirements. The upstream ABI remains experimental.
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
-[experimental-kernels]: https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
+[experimental-kernels]:
+  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
 [ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md

@@ -3,9 +3,10 @@
 //! A logical program executes within one CUDA thread block or a two-block cluster. Tile values use cooperative,
 //! thread-strided work and CTA-local storage. Clusters replicate local arrays and synchronize with cluster barriers.
 //! One block performs ordinary global writes. For a direct tensor memory store, each block writes its own rows.
-//! Ordinary dot uses scalar accumulation by default.
-//! Explicit options or GPU extensions select checked native tensor-core instructions. Exponential accepts
-//! the default or highest accuracy. Admission rejects explicit tolerances that the compiler cannot guarantee.
+//! Ordinary dot uses scalar accumulation by default. Explicit options or GPU extensions select checked native
+//! tensor-core instructions. Exponential accepts the default or highest accuracy. Admission rejects explicit
+//! tolerances that the compiler cannot guarantee.
+//!
 //! Uniform control flow preserves barrier participation. Admission rejects unsupported operations and memory layouts
 //! before source compilation. The native Mosaic runtime owns subsequent PTX/cubin compilation and execution.
 //!
@@ -26,7 +27,7 @@
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
 //! In particular, packed NVFP4 operands are not an alternative interpretation of portable scaled-dot operands.
 //!
-//! The current instruction families have separate admission rules:
+//! Each instruction family has its own admission rules.
 //!
 //!   | Family            | Compute capability | Threads per block | Main operand contract       |
 //!   | ----------------- | ------------------ | ----------------- | --------------------------- |
@@ -36,7 +37,7 @@
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits
-//! compute capability 10.1; CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
+//! compute capability 10.1. CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
 //! distinction before execution. [`Options::with_tma`] selects whole-box global-to-shared transfers with checked
 //! descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on their tokens in
 //! either order. Each wait publishes only its own transfer.
@@ -55,8 +56,10 @@
 //! nested regions or extensions, and ordinary copies and scalar dot lowering.
 //!
 //! Shared operand packing, barrier slots, and alignment gaps contribute to the conservative shared-memory bound.
-//! WGMMA uses [`KernelSchedule::pipeline_stages`] for its bounded commit/wait schedule. Tensor-memory references
-//! must be released after committing and waiting for their completion tokens. Physical allocation widths, including
+//! WGMMA uses [`KernelSchedule::pipeline_stages`] to bound the number of outstanding groups. Each group contracts
+//! 16 elements, so the compiler reports at most as many stages as the longest product can use.
+//!
+//! Release tensor memory references after committing and waiting for their tokens. Physical widths, including
 //! rounded scale storage, cannot increase within a block, even across releases. A repeated sequential grid therefore
 //! requires equal widths. For two-block scaled products, each block packs its own 128 rows of left scales and all
 //! right scales. Use separate allocations for the two operands. The compiler checks the communication events
@@ -65,8 +68,8 @@
 use std::num::NonZeroUsize;
 
 use ryft_core::{
-    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, InstructionId, Operation as CoreOperation,
-    ProgramError, Provenance, TypeError, Typed, ValueId,
+    ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, Dimension, InstructionId,
+    Operation as CoreOperation, ProgramError, Provenance, TypeError, Typed, ValueId,
 };
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelExtension,
@@ -161,7 +164,7 @@ impl Error {
         }
     }
 
-    /// Preserve the innermost failing instruction when an enclosing control-flow operation propagates its error.
+    /// Preserves the innermost failing instruction when an enclosing control-flow operation propagates its error.
     fn at_instruction(self, instruction: InstructionId, provenance: &Provenance) -> Self {
         match self {
             Self::Instruction { .. } => self,
@@ -189,7 +192,7 @@ pub struct Target {
     /// Cooperative thread blocks assigned to one logical kernel program.
     blocks_per_cluster: u32,
 
-    /// Admitted CTA-local memory capacity; execution facts must support this bound.
+    /// Per-block shared memory capacity that every selected device must support.
     maximum_shared_memory_bytes: usize,
 }
 
@@ -272,7 +275,7 @@ pub enum Mma {
 /// Source-compilation limits independent of numerical semantics and target agent membership.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
-    /// Maximum source work admitted before native IR construction: instructions plus individual literal elements.
+    /// Maximum number of instructions and individual literal elements admitted before native IR construction.
     maximum_instructions: usize,
 
     /// Whether eligible global-to-shared copies use the tensor memory accelerator.
@@ -332,7 +335,7 @@ impl Options {
 /// Native buffer order is every logical input followed by every logical result, retaining aliased duplicates.
 /// A body with ordered assertions reserves a token slot after the inputs and another after the results. Tokens carry
 /// no array storage and are omitted from [`Self::argument_types`], but are counted in [`Self::parameter_slots`].
-/// Read-only parameters use their input slot; mutable parameters use their result slot. No runtime pointer, client,
+/// Read-only parameters use their input slot and mutable parameters use their result slot. No runtime pointer, client,
 /// executable, or XLA-owned envelope is stored here. The binary module is hashed exactly as consumed by Mosaic.
 /// With the `xla` feature, the compiler also records the identity of the verified definition so that the adapter
 /// can distinguish kernels with the same buffer layout.
@@ -406,10 +409,10 @@ impl CompiledKernel {
 /// [`KernelCompilationError::Compiler`]. The compiler starts no external tool and checks no installed version, so it
 /// never reports an unavailable or incompatible compiler.
 ///
-/// The configuration key identifies the pinned native sources, the target, the options and the effective schedule
-/// parameters (i.e., pipeline stages, copy depth and scratch budget). It includes separate SHA-256 digests for this
-/// compiler and the [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Both digests ignore comments and
-/// whitespace between Rust tokens. A change to either digest invalidates ahead-of-time bundles and tuning records.
+/// The configuration key identifies the pinned native sources, target, options, requested pipeline stages, copy depth,
+/// producer warp count and scratch budget. It includes separate SHA-256 digests for this compiler and the
+/// [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Both digests ignore comments and whitespace
+/// between Rust tokens. A change to either digest invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
 
@@ -494,8 +497,14 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let prefetch = prefetches.is_some_and(|reads| !reads.is_empty());
         let failure = plan.as_ref().err();
         let wgmma_target = target.compute_capability() == (9, 0) && target.threads_per_block() == 128;
-        let mut wgmma = false;
-        let mut dot = false;
+        let uses_wgmma = |operation: &KernelOperation<Extension>| match operation {
+            KernelOperation::Extension(extension) => matches!(extension.clone().into(), GpuOperation::Wgmma),
+            KernelOperation::Portable(ArrayIrOperation::Array(
+                ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
+            )) => options.mma().is_some(),
+            _ => false,
+        };
+        let mut maximum_stages = 0;
         let mut copy = false;
 
         // Matrix prefetches issue in pairs between native operations, which drain all earlier groups.
@@ -514,6 +523,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 data_type => count != 0 && matches!(data_type.bit_width(), 32 | 64),
             }
         };
+
         for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
             if !pending_groups.is_empty()
                 && plan.as_ref().is_ok_and(|plan| plan.drains_copy_groups(target, id, instruction))
@@ -521,13 +531,15 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 pending_groups.clear();
             }
             match instruction.operation() {
-                KernelOperation::Extension(extension) => {
-                    wgmma |= matches!(extension.clone().into(), GpuOperation::Wgmma);
-                }
-                KernelOperation::Portable(ArrayIrOperation::Array(
-                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
-                )) => {
-                    dot = true;
+                operation if uses_wgmma(operation) => {
+                    // Each product drains its groups before the next one starts. A deeper pipeline cannot change
+                    // the waits once it can hold the longest contraction in the kernel.
+                    let left = body.region(id.region()).unwrap().atoms()[instruction.inputs()[0].index()].r#type();
+                    if let ArrayIrType::Array(left) = left.as_ref()
+                        && let [_, Dimension::Static(contraction)] = left.shape().dimensions()
+                    {
+                        maximum_stages = maximum_stages.max(contraction / WGMMA_GROUP_WIDTH);
+                    }
                 }
                 KernelOperation::AsyncCopy(_) => {
                     copy = true;
@@ -549,16 +561,26 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::MIN);
         let depth = schedule.buffering_depth().unwrap_or(NonZeroUsize::MIN);
-        let mma_requested = wgmma || options.mma().is_some();
-        let mma_failure = failure.filter(|_| mma_requested && (!wgmma_target || stages.get() > 8));
-        let mut effective = schedule.without_pipeline_stages().without_buffering_depth();
+        let rejected = match failure {
+            Some(Error::Instruction { location, .. }) => {
+                Some(body.instruction(location.instruction()).unwrap().operation())
+            }
+            _ => None,
+        };
+        let mma_failure = failure.filter(|_| match rejected {
+            Some(operation) => uses_wgmma(operation),
+            None => options.mma().is_some() && (!wgmma_target || stages.get() > 8),
+        });
+
+        let mut effective = schedule.without_pipeline_stages().without_buffering_depth().without_persistent_workers();
         if !prefetch {
             effective = effective.without_producer_warps();
         }
-        if (wgmma || (dot && options.mma().is_some())) && wgmma_target && stages.get() <= 8 {
-            effective = effective.with_pipeline_stages(stages);
+        if mma_failure.is_none()
+            && let Some(maximum) = NonZeroUsize::new(maximum_stages)
+        {
+            effective = effective.with_pipeline_stages(stages.min(maximum));
         }
-
         if depth.get() <= 8
             && let Some(maximum) = NonZeroUsize::new(maximum_groups)
         {
@@ -567,6 +589,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         if matches!(failure, Some(Error::SharedMemory { .. })) {
             effective = effective.without_maximum_scratch_bytes();
         }
+
         let mut report = KernelCompilerReport::new(*schedule, effective).with_dense_body(kernel, |id, operation| {
             if let Some(Error::Instruction { location, source }) = &failure
                 && location.instruction() == id
@@ -576,14 +599,10 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     reason: source.to_string(),
                 });
             }
-            let uses_wgmma = match operation {
-                KernelOperation::Extension(extension) => matches!(extension.clone().into(), GpuOperation::Wgmma),
-                KernelOperation::Portable(ArrayIrOperation::Array(
-                    ArrayOperation::Dot(_) | ArrayOperation::ScaledDot(_),
-                )) => options.mma().is_some(),
-                _ => false,
-            };
-            if uses_wgmma && let Some(error) = mma_failure {
+            if let Some(error) = mma_failure
+                && rejected.is_none()
+                && uses_wgmma(operation)
+            {
                 return Some(KernelSetting::Rejected { requested: "WGMMA".into(), reason: error.to_string() });
             }
             match operation {
@@ -608,6 +627,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 _ => None,
             }
         });
+
         if let Some(error @ Error::ProducerWarps { requested }) = &failure {
             report = report.with_setting(
                 "producer_warps",
@@ -630,14 +650,12 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 report = report
                     .with_setting("pipeline_stages", KernelSetting::Rejected { requested: stages.to_string(), reason });
             }
-        } else if mma_requested {
-            let choice = if wgmma || dot {
-                KernelSetting::Applied("WGMMA".into())
-            } else {
-                KernelSetting::Ignored("WGMMA".into())
-            };
-            report = report.with_setting("mma", choice);
+        } else if maximum_stages != 0 {
+            report = report.with_setting("mma", KernelSetting::Applied("WGMMA".into()));
+        } else if options.mma().is_some() {
+            report = report.with_setting("mma", KernelSetting::Ignored("WGMMA".into()));
         }
+
         if matches!(failure, Some(Error::CopyDepth)) {
             report = report.with_setting(
                 "buffering_depth",
@@ -647,8 +665,15 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 },
             );
         }
+
         if options.tma() {
-            let choice = if copy { KernelSetting::Applied("TMA".into()) } else { KernelSetting::Ignored("TMA".into()) };
+            let choice = match (failure, rejected) {
+                (Some(error), Some(KernelOperation::AsyncCopy(_))) => {
+                    KernelSetting::Rejected { requested: "TMA".into(), reason: error.to_string() }
+                }
+                _ if copy => KernelSetting::Applied("TMA".into()),
+                _ => KernelSetting::Ignored("TMA".into()),
+            };
             report = report.with_setting("tma", choice);
         }
         report
@@ -711,6 +736,9 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
+/// Number of contraction elements in each committed WGMMA group.
+const WGMMA_GROUP_WIDTH: usize = 16;
+
 /// Version of the Mosaic GPU compiler configuration key. It stays at 1 until the first release of this crate.
 /// The lowering and analysis digests distinguish development builds that use the same schema.
 const COMPILER_SCHEMA_VERSION: u32 = 1;
@@ -757,7 +785,7 @@ mod tests {
     /// Read/write source of `r#type` exercising the actual functional alias and native duplicate-buffer contract.
     fn copy_definition(r#type: ArrayType) -> KernelDefinition {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
@@ -776,7 +804,7 @@ mod tests {
     /// Valid kernel that takes the square root of a scalar, which has no baseline scalar lowering.
     fn sqrt_definition() -> KernelDefinition {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
                     .unwrap(),
@@ -869,8 +897,10 @@ mod tests {
                 .maximum_shared_memory_bytes(),
             0
         );
-        assert!(matches!(Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(i32::MAX as usize + 1),
-            Err(Error::Invalid { message }) if message == "shared-memory capacity exceeds the native byte-count range"));
+        assert!(matches!(
+            Target::new(9, 0).unwrap().with_maximum_shared_memory_bytes(i32::MAX as usize + 1),
+            Err(Error::Invalid { message }) if message == "shared-memory capacity exceeds the native byte-count range",
+        ));
     }
 
     #[test]
@@ -1089,12 +1119,14 @@ mod tests {
         let schedule = KernelSchedule::new()
             .with_pipeline_stages(NonZeroUsize::new(3).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
+            .with_persistent_workers(NonZeroUsize::new(4).unwrap())
             .with_maximum_scratch_bytes(16);
         let options = Options::default();
         let report = Compiler.report(&kernel, &target, &options, &schedule);
         assert_eq!(report.effective_schedule(), KernelSchedule::new().with_maximum_scratch_bytes(16));
         assert_eq!(report.settings()["pipeline_stages"], KernelSetting::Ignored("3".into()));
         assert_eq!(report.settings()["buffering_depth"], KernelSetting::Ignored("2".into()));
+        assert_eq!(report.settings()["persistent_workers"], KernelSetting::Ignored("4".into()));
         assert_eq!(report.require_applied("maximum_scratch_bytes"), Ok(()));
 
         let too_small = schedule.with_maximum_scratch_bytes(15);
@@ -1107,6 +1139,32 @@ mod tests {
         assert!(matches!(report.settings()["mma"], KernelSetting::Rejected { .. }));
         assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
         assert_invalid_wgmma(Compiler.admit(&kernel, &target, &wgmma, &schedule));
+    }
+
+    #[test]
+    fn test_compiler_report_incompatible_dot() {
+        /// The shape fits one WGMMA instruction but the input precision is unsupported.
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [64, 8])] output: &mut Array,
+        ) {
+            output.store(left.load().dot(right.load()));
+        }
+
+        let left = ArrayType::new_static(DataType::F32, [64, 16]);
+        let right = ArrayType::new_static(DataType::F32, [16, 8]);
+        let definition = product::definition(&left, &right).unwrap();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
+        let options = Options::default().with_mma(Mma::Wgmma);
+        let schedule = KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN);
+        let report = Compiler.report(&kernel, &target, &options, &schedule);
+
+        assert!(matches!(report.settings()["mma"], KernelSetting::Rejected { .. }));
+        assert!(matches!(report.settings()["pipeline_stages"], KernelSetting::Rejected { .. }));
+        assert_eq!(report.effective_schedule().pipeline_stages(), None);
     }
 
     #[test]
@@ -1192,6 +1250,10 @@ mod tests {
         let compiled = kernel.compile(&Compiler, &cluster, &options, &schedule).unwrap();
         let serial = kernel.compile(&Compiler, &cluster, &options, &KernelSchedule::new()).unwrap();
         assert_eq!(compiled.hash(), serial.hash());
+
+        // TMA counts all three pending tokens, including the scalar transfer.
+        let report = Compiler.report(&kernel, &cluster, &options.with_tma(true), &schedule);
+        assert!(matches!(report.settings()["tma"], KernelSetting::Rejected { .. }));
     }
 
     #[test]
@@ -1344,7 +1406,7 @@ mod tests {
     #[test]
     fn test_compiler_compile_assertion_slots() {
         let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
+            Grid::empty(),
             vec![
                 KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
                     .unwrap(),

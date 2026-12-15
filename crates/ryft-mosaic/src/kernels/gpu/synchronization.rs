@@ -25,8 +25,9 @@
 //! matches. Lowering checks address spaces, descriptors, swizzles and alignment.
 //!
 //! WGMMA requires all 128 threads of one warpgroup to reach the same fence, issue, commit and wait instructions.
-//! Register fences and asynchronous proxy fences establish separate dependencies. A partial wait releases the oldest
-//! completed matrix groups. The remaining operands stay reserved across unrelated copy waits and CTA barriers.
+//! An ordinary read or write of the accumulator requires a new register fence before the next issue. The asynchronous
+//! proxy fence orders shared writes to the packed operands. A partial wait releases the oldest completed matrix groups.
+//! The remaining operands stay reserved across unrelated copy waits. All matrix work must finish before a CTA barrier.
 //! Canonical operand owners identify the packed storage. Lowering handles descriptor encoding and accumulation.
 //!
 //! The first warp allocates and releases tensor memory. The elected thread issues, commits and waits for matrix
@@ -146,7 +147,7 @@ pub enum SynchronizationEvent {
     /// Publishes preceding generic shared writes to the asynchronous proxy in every warpgroup thread.
     AsyncProxyFence,
 
-    /// Orders the actual initialized accumulator registers before asynchronous WGMMA accesses.
+    /// Orders prior accesses to the accumulator registers before asynchronous WGMMA accesses.
     WgmmaFence { accumulator: ValueId },
 
     /// Issues one collective matrix operation using the canonical operands and accumulator owner.
@@ -895,15 +896,16 @@ impl CtaSynchronization {
                     if source_access.ranges.len() != 1 || destination_access.ranges.len() != 1 {
                         return Err(error("requires nonempty contiguous source and destination selections"));
                     }
-                    if source_access.ranges.iter().map(Range::len).sum::<usize>()
-                        != destination_access.ranges.iter().map(Range::len).sum::<usize>()
-                    {
+                    if source_access.ranges[0].len() != destination_access.ranges[0].len() {
                         return Err(error("requires matching source and destination byte counts"));
                     }
+
                     for (storage_block, access) in [(*source_block, source_access), (*block as u32, destination_access)]
                     {
+                        let owner = &mut states[storage_block as usize];
+                        owner.record_ordinary_access(&access, instruction)?;
+
                         // The preceding local barrier published only the transactions that the storage owner waited on.
-                        let owner = &states[storage_block as usize];
                         if owner.transactions.iter().any(|(barrier, state)| {
                             !state.invalidated
                                 && !owner.acquired.contains_key(&(*barrier, state.generation))
@@ -1424,6 +1426,7 @@ impl CtaState {
                         return Err(error("operand aliases the matrix accumulator"));
                     }
                     for access in sources.iter().chain(std::iter::once(&destination)) {
+                        access.validate_storage(tensor_memory, *instruction)?;
                         for copy in uncommitted.iter().flatten().chain(groups.iter().flatten().flatten()) {
                             if access.conflicts_with(copy) {
                                 return Err(error("matrix issue accesses an unfinished asynchronous copy"));
@@ -1487,6 +1490,7 @@ impl CtaState {
             }
             progressed = true;
         }
+
         let tensor_collective = plan.events[0].get(positions[0]).filter(|(_, event)| {
             matches!(
                 event,
@@ -1523,6 +1527,7 @@ impl CtaState {
                 progressed = true;
             }
         }
+
         let waiting = (0..count)
             .filter_map(|thread| {
                 let (
@@ -1535,6 +1540,7 @@ impl CtaState {
                 Some((thread as u32, *site, *instruction))
             })
             .collect::<Vec<_>>();
+
         if waiting.len() == count && waiting.iter().all(|(_, site, _)| *site == waiting[0].1) {
             if !mma_uncommitted.is_empty() || mma_groups.iter().any(|(_, operations)| !operations.is_empty()) {
                 return Err(SynchronizationError::Wgmma {
@@ -1542,6 +1548,7 @@ impl CtaState {
                     reason: "reaches a cta barrier before matrix groups are waited",
                 });
             }
+
             let barrier = &plan.events[0][positions[0]].1;
             for (thread, site, instruction) in &waiting {
                 let position = *thread as usize;
@@ -1677,6 +1684,21 @@ impl CtaState {
         Ok(progressed)
     }
 
+    /// An ordinary access to accumulator registers requires a new register fence. Shared writes also require
+    /// a new proxy fence, including writes from another block through distributed shared memory.
+    fn record_ordinary_access(
+        &mut self,
+        access: &Access,
+        instruction: InstructionId,
+    ) -> Result<(), SynchronizationError> {
+        access.validate_storage(&self.tensor_memory, instruction)?;
+        self.mma_fenced.remove(&access.value);
+        if access.writes {
+            self.proxy_fenced = false;
+        }
+        Ok(())
+    }
+
     /// Checks a single instruction's physical accesses against live reservations and all accesses since publication.
     /// Keep the accesses in the issuing CTA's history until a barrier publishes their completion.
     fn record_accesses(
@@ -1687,13 +1709,7 @@ impl CtaState {
         transaction: Option<Completion>,
     ) -> Result<(), SynchronizationError> {
         for access in &accesses {
-            if self.tensor_memory.contains_key(&access.value) {
-                return Err(SynchronizationError::TensorMemory {
-                    value: access.value,
-                    instruction,
-                    reason: "requires a tensor-memory load or matrix operation",
-                });
-            }
+            self.record_ordinary_access(access, instruction)?;
             if self.tensor_operations.values().any(|operation| {
                 !(operation.published || operation.waited && thread == 0)
                     && access.writes
@@ -1706,10 +1722,6 @@ impl CtaState {
                 });
             }
 
-            if access.writes {
-                self.proxy_fenced = false;
-                self.mma_fenced.remove(&access.value);
-            }
             for pending in
                 self.mma_uncommitted.iter().chain(self.mma_groups.iter().flat_map(|(_, operations)| operations))
             {
@@ -1872,6 +1884,22 @@ impl CtaState {
 }
 
 impl Access {
+    /// Ordinary accesses cannot use a tensor memory allocation, even after its release.
+    fn validate_storage(
+        &self,
+        tensor_memory: &BTreeMap<ValueId, TensorMemory>,
+        instruction: InstructionId,
+    ) -> Result<(), SynchronizationError> {
+        if tensor_memory.contains_key(&self.value) {
+            return Err(SynchronizationError::TensorMemory {
+                value: self.value,
+                instruction,
+                reason: "requires a tensor-memory operation",
+            });
+        }
+        Ok(())
+    }
+
     /// A pending copy permits concurrent reads of its source and reserves its entire destination.
     fn conflicts_with(&self, copy: &PendingCopy) -> bool {
         self.overlaps(&copy.destination) || self.writes && self.overlaps(&copy.source)
@@ -1954,21 +1982,22 @@ mod tests {
         }
     }
 
-    /// Creates the consumed matrix protocol through one committed group with a distinct accumulator owner.
+    /// Uses both byte buffers as shared operands and a separate accumulator.
+    fn matrix_issue() -> SynchronizationEvent {
+        SynchronizationEvent::WgmmaIssue {
+            accumulator: value(2),
+            left: (value(0), transform(0, 16)),
+            right: (value(1), transform(0, 16)),
+        }
+    }
+
+    /// Records one committed matrix group with its required fences.
     fn matrix_plan() -> CtaSynchronization {
         let mut plan = plan(128);
         plan.storage.insert(value(2), ArrayType::new_static(DataType::U8, [16]));
         collective(&mut plan, 0, SynchronizationEvent::AsyncProxyFence);
         collective(&mut plan, 1, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
-        collective(
-            &mut plan,
-            2,
-            SynchronizationEvent::WgmmaIssue {
-                accumulator: value(2),
-                left: (value(0), transform(0, 16)),
-                right: (value(1), transform(0, 16)),
-            },
-        );
+        collective(&mut plan, 2, matrix_issue());
         collective(&mut plan, 3, SynchronizationEvent::WgmmaCommit);
         plan
     }
@@ -2029,7 +2058,6 @@ mod tests {
 
     #[test]
     fn test_cta_synchronization_new() {
-        assert_eq!(plan(2).participants().get(), 2);
         assert_eq!(plan(1).simulate(), Ok(vec![]));
         assert_eq!(
             CtaSynchronization::new(NonZeroU32::new(1025).unwrap(), HashMap::new()).unwrap_err(),
@@ -2740,20 +2768,40 @@ mod tests {
             .collect::<Vec<_>>();
         expected.push((1, instruction(5)));
         assert_eq!(plan.simulate(), Ok(expected));
+
+        // A CTA barrier after the read cannot replace the accumulator register fence for a new issue.
+        collective(&mut plan, 6, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut plan, 7, matrix_issue());
+        assert_eq!(
+            plan.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(7),
+                reason: "requires an accumulator register fence before issue"
+            })
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_tensor_memory_accumulator() {
+        let mut plan = tensor_plan();
+        collective(&mut plan, 2, SynchronizationEvent::AsyncProxyFence);
+        collective(&mut plan, 3, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+        collective(&mut plan, 4, matrix_issue());
+
+        assert_eq!(
+            plan.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(4),
+                reason: "requires a tensor-memory operation"
+            })
+        );
     }
 
     #[test]
     fn test_cta_synchronization_simulate_wgmma_partial_wait_retains_reservations() {
         let mut plan = matrix_plan();
-        collective(
-            &mut plan,
-            4,
-            SynchronizationEvent::WgmmaIssue {
-                accumulator: value(2),
-                left: (value(0), transform(0, 16)),
-                right: (value(1), transform(0, 16)),
-            },
-        );
+        collective(&mut plan, 4, matrix_issue());
         collective(&mut plan, 5, SynchronizationEvent::WgmmaCommit);
         collective(&mut plan, 6, SynchronizationEvent::WgmmaWait { remaining: 1 });
 
@@ -3350,6 +3398,87 @@ mod tests {
             Err(SynchronizationError::ClusterCopy {
                 instruction: instruction(2),
                 reason: "requires uniform participation between cluster publication barriers",
+            })
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_distributed_copy_before_wgmma() {
+        let mut plans = [plan(128), plan(128)];
+        for (block, plan) in plans.iter_mut().enumerate() {
+            plan.storage.insert(value(0), ArrayType::new_static(DataType::U8, [128]));
+            plan.storage.insert(value(2), ArrayType::new_static(DataType::U8, [16]));
+            plan.storage.insert(value(3), ArrayType::new_static(DataType::U8, [128]));
+            collective(plan, 0, SynchronizationEvent::AsyncProxyFence);
+            collective(plan, 1, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+            collective(plan, 2, SynchronizationEvent::Barrier { site: 2 });
+            collective(plan, 3, SynchronizationEvent::ClusterBarrier { site: 3 });
+
+            // The copy replaces an operand after the proxy fence. Neither publication barrier renews the fence.
+            for thread in 0..128 {
+                let byte = transform(thread as usize, 1);
+                plan.record(
+                    thread,
+                    instruction(4),
+                    SynchronizationEvent::DistributedCopy {
+                        source_block: (1 - block) as u32,
+                        source: (value(3), byte.clone()),
+                        destination: (value(0), byte),
+                    },
+                )
+                .unwrap();
+            }
+
+            collective(plan, 5, SynchronizationEvent::Barrier { site: 5 });
+            collective(plan, 6, SynchronizationEvent::ClusterBarrier { site: 6 });
+            collective(plan, 7, matrix_issue());
+            collective(plan, 8, SynchronizationEvent::WgmmaCommit);
+            collective(plan, 9, SynchronizationEvent::WgmmaWait { remaining: 0 });
+        }
+
+        assert_eq!(
+            plans[0].simulate_cluster(&plans[1]),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(7),
+                reason: "requires a shared asynchronous-proxy fence before issue"
+            })
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_distributed_copy_from_tensor_memory() {
+        let mut plans = [tensor_plan(), tensor_plan()];
+        for (block, plan) in plans.iter_mut().enumerate() {
+            plan.storage.insert(value(3), ArrayType::new_static(DataType::F32, [128, 8]));
+            collective(plan, 2, SynchronizationEvent::ClusterBarrier { site: 2 });
+
+            for thread in 0..128 {
+                let row = ArrayReferenceTransform::Slice {
+                    axes: vec![ArraySliceAxis::new(thread as usize, 1, 1), ArraySliceAxis::new(0, 8, 1)],
+                };
+                plan.record(
+                    thread,
+                    instruction(3),
+                    SynchronizationEvent::DistributedCopy {
+                        source_block: (1 - block) as u32,
+                        source: (value(2), row.clone()),
+                        destination: (value(3), row),
+                    },
+                )
+                .unwrap();
+            }
+
+            collective(plan, 4, SynchronizationEvent::Barrier { site: 4 });
+            collective(plan, 5, SynchronizationEvent::ClusterBarrier { site: 5 });
+            tensor_release(plan, 6);
+        }
+
+        assert_eq!(
+            plans[0].simulate_cluster(&plans[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(3),
+                reason: "requires a tensor-memory operation"
             })
         );
     }

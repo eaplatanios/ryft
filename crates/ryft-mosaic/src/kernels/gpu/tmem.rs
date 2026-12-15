@@ -35,19 +35,22 @@ pub enum TmemOperation {
     /// zero padding outside the logical scale array. Both become initialized after [`Self::Commit`] and [`Self::Wait`].
     CopyScales,
 
-    /// Issues MXFP8 matrix multiplication using F8E4M3FN inputs, unsigned exponent-only block32 scale references,
-    /// and the fifth input's F32 destination. Scale references have shapes `[M, K / 32]` and `[N, K / 32]`, with
-    /// `M` equal to 128 or 256. Native multiplication and F32 accumulation define rounding. This operation does
-    /// not prescale to BF16 or fall back to scalar arithmetic.
+    /// Issues MXFP8 matrix multiplication using `F8E4M3FN` inputs of shapes `[M, K]` and `[K, N]`, `F8E8M0FNU` scales
+    /// of shapes `[M, K / 32]` and `[N, K / 32]`, and an `F32` destination of shape `[M, N]`. Each scale covers 32
+    /// consecutive contraction elements. `M` is 128 or 256, `N` is a power of two from 32 through 256, and `K` is
+    /// positive and divisible by 32. Native multiplication and `F32` accumulation define rounding, without prescaling
+    /// to `BF16` or falling back to scalar arithmetic. With `accumulate`, the destination must already be initialized.
     MmaBlockScaled { accumulate: bool },
 
-    /// Issues packed E2M1 matrix multiplication using signed E4M3FN block16 scale references. Inputs are packed U8
-    /// arrays `[M, K / 2]` and `[N, K / 2]`, scale references `[M, K / 16]` and `[N, K / 16]`, and an F32 destination
-    /// reference `[M, N]`. Negative scale signs move into the packed multiplicands without changing their magnitude.
-    /// Within each byte, the low nibble stores the earlier contraction element. `M` is 128 or 256, `N` is a power of
-    /// two from 32 through 256, and `K` is positive and divisible by 64. Native multiplication and F32 accumulation
-    /// define rounding. `accumulate` requires an initialized destination. Tensor-wide scales and addends use ordinary
-    /// array operations after load.
+    /// Multiplies packed E2M1 matrices using signed `F8E4M3FN` scales. The `U8` arrays have shapes `[M, K / 2]` and
+    /// `[N, K / 2]`, the scale references have shapes `[M, K / 16]` and `[N, K / 16]`, and the `F32` destination has
+    /// shape `[M, N]`. Each scale covers 16 contraction elements. `M` is 128 or 256, `N` is a power of two from 32
+    /// through 256, and `K` is positive and divisible by 64.
+    ///
+    /// The low nibble stores the earlier contraction element. Negative scale signs move into the packed inputs without
+    /// changing their magnitude. Native multiplication and `F32` accumulation define rounding. With `accumulate`, the
+    /// destination must already be initialized. Apply tensor scales and addends with ordinary array operations after
+    /// loading the result.
     MmaNvfp4 { accumulate: bool },
 
     /// Allocates an uninitialized F32 tensor-memory matrix with 128 or 256 rows and a power-of-two column count in
@@ -103,6 +106,12 @@ impl Operation for TmemOperation {
         inputs: &[ArrayIrType],
         regions: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
+        /// Extracts the two static extents without allocating a temporary shape for each input.
+        fn matrix_shape(array: &ArrayType) -> Option<[usize; 2]> {
+            let [rows, columns] = array.shape().dimensions() else { return None };
+            Some([rows.value()?, columns.value()?])
+        }
+
         if !regions.is_empty() {
             return Err(TypeError::invalid(format!("`{}` does not accept regions", self.name())));
         }
@@ -147,35 +156,29 @@ impl Operation for TmemOperation {
                 let scale_left = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
                 let scale_right = <&ReferenceType<ArrayType>>::try_from(&inputs[3])?.referent();
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[4])?.referent();
-                let shapes = [left, right, scale_left, scale_right, destination]
-                    .map(|array| array.static_shape().map(|shape| shape.dimensions().to_vec()));
+
+                // Each instruction consumes 32 bytes per row. NVFP4 packs two values per byte and stores the
+                // right-hand side input transposed. Its scales cover eight bytes instead of 32.
                 let packed = matches!(self, Self::MmaNvfp4 { .. });
-                let geometry = match &shapes {
-                    [Some(left), Some(right), ..] if left.len() == 2 && right.len() == 2 => {
-                        left[1].checked_mul(if packed { 2 } else { 1 }).map(|contraction| {
-                            (
-                                left[0],
-                                contraction,
-                                right[if packed { 0 } else { 1 }],
-                                right[if packed { 1 } else { 0 }] == left[1],
-                            )
-                        })
-                    }
-                    _ => None,
-                };
                 let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };
                 let scale_type = if packed { DataType::F8E4M3FN } else { DataType::F8E8M0FNU };
-                let valid = geometry.is_some_and(|(rows, contraction, columns, compatible)| {
-                    compatible
-                        && matches!(rows, 128 | 256)
-                        && contraction > 0
-                        && contraction % if packed { 64 } else { 32 } == 0
-                        && (32..=256).contains(&columns)
-                        && columns.is_power_of_two()
-                        && shapes[2].as_deref() == Some(&[rows, contraction / if packed { 16 } else { 32 }])
-                        && shapes[3].as_deref() == Some(&[columns, contraction / if packed { 16 } else { 32 }])
-                        && shapes[4].as_deref() == Some(&[rows, columns])
-                });
+                let valid = match (matrix_shape(left), matrix_shape(right)) {
+                    (Some([rows, bytes]), Some(right)) => {
+                        let [width, columns] = if packed { [right[1], right[0]] } else { right };
+                        let blocks = bytes / if packed { 8 } else { 32 };
+                        matches!(rows, 128 | 256)
+                            && bytes > 0
+                            && bytes.is_multiple_of(32)
+                            && (!packed || bytes.checked_mul(2).is_some())
+                            && width == bytes
+                            && (32..=256).contains(&columns)
+                            && columns.is_power_of_two()
+                            && matrix_shape(scale_left) == Some([rows, blocks])
+                            && matrix_shape(scale_right) == Some([columns, blocks])
+                            && matrix_shape(destination) == Some([rows, columns])
+                    }
+                    _ => false,
+                };
                 if left.data_type() != data_type
                     || right.data_type() != data_type
                     || scale_left.data_type() != scale_type
@@ -219,18 +222,21 @@ impl Operation for TmemOperation {
                     return Err(TypeError::invalid("tensor-memory multiplication requires immutable array inputs"));
                 };
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
-                let left_shape = left.static_shape().map(|shape| shape.dimensions().to_vec());
-                let right_shape = right.static_shape().map(|shape| shape.dimensions().to_vec());
-                let destination_shape = destination.static_shape().map(|shape| shape.dimensions().to_vec());
+                let valid = matches!(
+                    (matrix_shape(left), matrix_shape(right)),
+                    (Some([rows, contraction]), Some([width, columns]))
+                        if matches!(rows, 128 | 256)
+                            && contraction > 0
+                            && contraction.is_multiple_of(16)
+                            && width == contraction
+                            && (32..=256).contains(&columns)
+                            && columns.is_power_of_two()
+                            && matrix_shape(destination) == Some([rows, columns])
+                );
                 if !matches!(left.data_type(), DataType::F16 | DataType::BF16)
                     || left.data_type() != right.data_type()
                     || destination.data_type() != DataType::F32
-                    || !matches!((&left_shape, &right_shape, &destination_shape),
-                        (Some(left), Some(right), Some(destination))
-                        if left.len() == 2 && right.len() == 2 && destination.len() == 2
-                            && matches!(left[0], 128 | 256) && left[1] > 0 && left[1] % 16 == 0
-                            && right[0] == left[1] && right[1] >= 32 && right[1] <= 256
-                            && right[1].is_power_of_two() && destination == &[left[0], right[1]])
+                    || !valid
                 {
                     return Err(TypeError::invalid(concat!(
                         "tensor-memory multiplication requires F16 or BF16 [M, K] and [K, N] arrays ",
@@ -255,12 +261,8 @@ impl Operation for TmemOperation {
                     return Ok(vec![]);
                 }
                 if array.data_type() != DataType::F32
-                    || !array.static_shape().is_some_and(|shape| {
-                        let dimensions = shape.dimensions();
-                        dimensions.len() == 2
-                            && matches!(dimensions[0], 128 | 256)
-                            && (32..=512).contains(&dimensions[1])
-                            && dimensions[1].is_power_of_two()
+                    || !matrix_shape(array).is_some_and(|[rows, columns]| {
+                        matches!(rows, 128 | 256) && (32..=512).contains(&columns) && columns.is_power_of_two()
                     })
                 {
                     return Err(TypeError::invalid(

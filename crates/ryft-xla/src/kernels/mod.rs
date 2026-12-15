@@ -159,6 +159,7 @@ use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
+pub mod outlining;
 pub mod selection;
 pub mod staging;
 pub mod tuning;

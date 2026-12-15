@@ -44,7 +44,8 @@
   digests now ignore comments and whitespace between Rust tokens. Regenerate ahead-of-time bundles and tuning records
   once for the new key.
 - Avoided reading discarded swap results and repeated searches through array literals. Limited the effective
-  buffering depth to the number of copy groups that can overlap.
+  buffering depth to the number of copy groups that can overlap. WGMMA reports at most as many pipeline stages
+  as the longest contraction can use.
 - Forwarded single-use tensor memory operands and final results directly between complete, aligned global
   windows and the native matrix operations, including across two-dimensional grids. Two-block MXFP8 and
   NVFP4 products can pack both operands directly and store each block's own rows.
@@ -59,6 +60,11 @@
 
 ### Fixed
 
+- Rejected dynamic indexing into empty reference axes, including sliced views and window masks.
+- Reported rejected WGMMA and TMA settings at the responsible instruction, including copies that exceed the
+  kernel argument budget.
+- Checked tensor memory ownership during distributed copies and WGMMA issues. The synchronization simulator
+  now requires fresh fences after intervening accumulator accesses or distributed writes to shared memory.
 - Preserved WGMMA layouts across serialization and checked the source kernel identity at the XLA boundary.
 - Ordered shared predicate reuse and clustered updates. Partitioned left scales by block in cooperative products.
 - Checked tensor memory allocation order, unsupported transfer overlap, transformed masks and explicit exponential

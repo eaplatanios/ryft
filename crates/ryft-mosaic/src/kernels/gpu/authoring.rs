@@ -12,11 +12,12 @@ use ryft_kernels::{KernelOperation, KernelRead};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 
-/// Stages the dense [`GpuOperation::Nvfp4`] product with a tensor scale and an F32 accumulator. The packed E2M1
-/// inputs are U8 arrays of shapes `[M, K / 2]` and `[N, K / 2]`. Their F8E4M3FN scales have shapes `[M, K / 16]` and
-/// `[N, K / 16]`. Store the right input and its scales transposed. The product is multiplied by the scalar F32
-/// `tensor_scale` before adding `accumulator` of shape `[M, N]`. The native instruction requires complete
-/// 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
+/// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` accumulator. Pack the E2M1 inputs
+/// into `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Their `F8E4M3FN` scales have shapes `[M, K / 16]` and
+/// `[N, K / 16]`. Store the right-hand side input and its scales transposed.
+///
+/// The operation scales the product by the `F32` scalar `tensor_scale`, then adds `accumulator` of shape `[M, N]`.
+/// Native execution requires complete 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
 ///
 /// # Errors
 ///
@@ -493,6 +494,7 @@ mod tests {
                 Ok(())
             })
         };
+
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
         assert_eq!(
             product(ArrayType::new_static(DataType::F16, [128]), right.clone()).unwrap_err(),

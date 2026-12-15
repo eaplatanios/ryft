@@ -16,6 +16,8 @@
 - Order a masked swap with a workgroup barrier when its old value goes directly to a separate output window.
 - Lower F32 exponentials and explicit F64 accumulation for sum reductions, masking physical padding before the sum.
 - Support BF16, I32 and U32 device parameters and typed loads and stores alongside F32.
+- Support elementwise minimum and maximum on I32 and U32 values and conversions between them. Kernels can
+  clamp a signed index before using it as an unsigned tile coordinate.
 - Support dense F16 parameters, masked loads and stores, F32 conversions, comparisons, sum and maximum reductions,
   and F16 matrix products with F32 accumulation.
 - Lower F32 `argmax` with I32 results, selecting the first NaN or first maximum.

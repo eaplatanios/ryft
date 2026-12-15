@@ -38,7 +38,7 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 
     /// Lowers the canonical flat mapping program to start indices, preserving instruction order and constant values.
-    /// The caller supplies one dimension binding per declared mapping input; scalar prefetch must be specialized first.
+    /// Specialize scalar prefetch first, then supply one dimension binding per declared mapping input.
     pub(super) fn mapping(
         &self,
         block: &mut DetachedBlock<'c, 't>,
