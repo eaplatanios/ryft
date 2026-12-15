@@ -14,6 +14,15 @@
 //! [`CudaKernelArtifact`] and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain responsibility for artifact
 //! loading and execution.
 //!
+//! [Paired kernels](PeerKernel) use [unicast pointers] for immutable inputs and exclusive outputs on the other GPU.
+//! Compile them separately with [`Compiler::compile_peer`] on CUDA 13.5 or newer. Parameter positions count all inputs
+//! and outputs in declaration order. Restoring a [`CompiledPeerKernel`] checks every [`PeerBinding`], including the
+//! source of each peer input and the destination of each output. The binary and manifest contain no device addresses.
+//!
+//! The launcher makes inputs available before either rank starts and waits for both ranks before publishing outputs.
+//! Each output has only one writer rank. Ordinary loads and stores use [weak ordering] without an explicit scope
+//! because no other rank can observe a write during execution.
+//!
 //! Every manifest records the SHA-256 digest of the Tile IR bytecode from which its cubin was compiled. Restoration via
 //! [`CompiledKernel::from_manifest`] lowers the [`VerifiedKernel`] again with the [`Target`], code generation
 //! [`Options`], and [`KernelSchedule`] recorded in the manifest and accepts the artifact only when that lowering
@@ -34,10 +43,14 @@
 //! rounds once. For example, `f32::MAX * 2.0 - f32::MAX` then yields `f32::MAX`. If another live instruction needs the
 //! product, its separate rounding can overflow to infinity. Hardware `f32` global atomic additions follow NVIDIA GPU
 //! memory controller semantics and may flush subnormal inputs and results to zero.
+//!
+//! [unicast pointers]: https://docs.nvidia.com/cuda/tile-ir/13.5/sections/prog_model.html#multi-gpu-communication
+//! [weak ordering]: https://docs.nvidia.com/cuda/tile-ir/13.5/sections/memory_model.html#scopes
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use cutile_ir::bytecode::BytecodeVersion;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -47,8 +60,8 @@ use ryft_core::{
     Typed,
 };
 use ryft_kernels::{
-    KERNEL_ANALYSIS_SHA256, KERNEL_CALL_OPERATION_NAME, KernelInstructionLocation, KernelSchedule, NoKernelExtension,
-    VerifiedKernel,
+    KERNEL_ANALYSIS_SHA256, KERNEL_CALL_OPERATION_NAME, KernelInitializationError, KernelInstructionLocation,
+    KernelSchedule, NoKernelExtension, PeerBinding, PeerKernel, VerifiedKernel,
 };
 use ryft_macros::sources_sha256;
 
@@ -106,6 +119,9 @@ pub enum Error {
     Program(#[from] ProgramError),
 
     #[error(transparent)]
+    Initialization(#[from] KernelInitializationError),
+
+    #[error(transparent)]
     Type(#[from] TypeError),
 
     #[error(transparent)]
@@ -134,7 +150,10 @@ impl Error {
 }
 
 /// Minimum CUDA toolkit `(major, minor)` release whose `tileiras` and `ptxas` tools are compatible with this lowering.
-pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = (13, 3);
+pub const MINIMUM_CUDA_TOOLKIT_VERSION: (u32, u32) = {
+    let version = bytecode_version(&[]);
+    (version.major as u32, version.minor as u32)
+};
 
 /// Version of the lowering, manifest, and validated output contract.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
@@ -452,8 +471,19 @@ impl CompiledKernel {
     /// Returns [`Error::Json`] for a malformed manifest (e.g., one without a source digest) and [`Error::Artifact`]
     /// when the current lowering emits different bytecode or the manifest or cubin fails validation. Propagates
     /// lowering errors, including [`Error::Instruction`] with the location and cause of a rejected instruction.
+    #[inline]
     pub fn from_manifest(
         kernel: &VerifiedKernel<'_, NoKernelExtension>,
+        manifest: &[u8],
+        cubin: Vec<u8>,
+    ) -> Result<Self, Error> {
+        Self::restore(kernel, &[], manifest, cubin)
+    }
+
+    /// Repeats lowering with the supplied bindings, including when an ordinary kernel has the same physical ABI.
+    fn restore(
+        kernel: &VerifiedKernel<'_>,
+        peers: &[PeerBinding],
         manifest: &[u8],
         cubin: Vec<u8>,
     ) -> Result<Self, Error> {
@@ -463,7 +493,7 @@ impl CompiledKernel {
         let expected_configuration_key = serde_json::to_vec(&configuration)?;
 
         if parsed.schema != COMPILER_SCHEMA_VERSION
-            || !parsed.versions.is_compatible()
+            || !parsed.versions.is_compatible(bytecode_version(peers))
             || parsed.versions.nvvm_sha256 != configuration.toolchain.nvvm_sha256
             || parsed.symbol != "ryft_cutile_kernel"
             || parsed.calling_convention != "cutile_python_v2"
@@ -480,13 +510,14 @@ impl CompiledKernel {
             });
         }
 
-        let semantic_key = kernel.definition().semantic_key()?;
+        let semantic_key = semantic_key(kernel, peers)?;
         if parsed.semantic_digest != hex::encode(Sha256::digest(&semantic_key)) {
             return Err(Error::Artifact { message: "manifest does not match the canonical kernel identity".into() });
         }
 
-        let source = lowering::lower(
+        let source = lowering::lower_with_peers(
             kernel,
+            peers,
             configuration.target,
             &configuration.lowering_options(),
             &configuration.schedule(),
@@ -619,6 +650,57 @@ impl CompiledKernel {
             return Err(Error::Artifact { message: "manifest or cubin exceeds the artifact size limit".into() });
         }
         Ok(())
+    }
+}
+
+/// A cubin paired with the checked two-rank signature used by [`Compiler::compile_peer`].
+///
+/// The owner of a launch must keep inputs immutable and reserve each output for its writer until both kernels
+/// complete. Use the original peer bindings to supply the corresponding device addresses at launch time.
+#[derive(Clone, Debug)]
+pub struct CompiledPeerKernel {
+    /// Physical program and peer bindings shared by both ranks.
+    definition: PeerKernel,
+
+    /// The binary and physical ABI shared by both ranks.
+    compiled: CompiledKernel,
+}
+
+impl CompiledPeerKernel {
+    /// Restores a peer kernel without running the assembler. The caller supplies the original paired definition
+    /// and remains responsible for the provenance of the native code.
+    ///
+    /// # Errors
+    ///
+    /// Propagates verification and [manifest validation](CompiledKernel::from_manifest) errors. Rejects a manifest
+    /// with a different binding even if both source inputs share the same type.
+    pub fn from_manifest(kernel: &PeerKernel, manifest: &[u8], cubin: Vec<u8>) -> Result<Self, Error> {
+        let verified = kernel.definition().verify()?;
+        let compiled = CompiledKernel::restore(&verified, kernel.peers(), manifest, cubin)?;
+        Ok(Self { definition: kernel.clone(), compiled })
+    }
+
+    /// Returns the checked bindings and the physical program that runs on both devices.
+    #[inline]
+    pub fn definition(&self) -> &PeerKernel {
+        &self.definition
+    }
+
+    /// Returns the CUDA image and launch dimensions. The caller must bind the peer buffers on an NVLink fabric.
+    #[inline]
+    pub fn artifact(&self) -> &CudaKernelArtifact {
+        self.compiled().artifact()
+    }
+
+    /// Returns the address-independent manifest for [`Self::from_manifest`].
+    #[inline]
+    pub fn manifest(&self) -> &[u8] {
+        self.compiled().manifest()
+    }
+
+    /// Shares the validated ABI with the paired launcher without admitting a peer kernel to local execution.
+    pub(crate) fn compiled(&self) -> &CompiledKernel {
+        &self.compiled
     }
 }
 
@@ -880,8 +962,22 @@ struct Versions {
 }
 
 impl Versions {
-    /// Checks whether the recorded `tileiras`, `ptxas`, and `libnvvm` satisfy [`MINIMUM_CUDA_TOOLKIT_VERSION`].
-    fn is_compatible(&self) -> bool {
+    /// Reports both companion versions when either cannot assemble the required bytecode.
+    fn validate(&self, minimum: BytecodeVersion) -> Result<(), Error> {
+        if !self.is_compatible(minimum) {
+            return Err(Error::Incompatible {
+                message: format!(
+                    "requires CUDA toolkit `{}` or newer, found `tileiras` `{}` and `ptxas` `{}`",
+                    minimum, self.tileiras, self.ptxas,
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Checks the recorded compiler versions and NVVM digest against the bytecode being assembled.
+    fn is_compatible(&self, minimum: BytecodeVersion) -> bool {
         for version in [&self.tileiras, &self.ptxas] {
             let mut components = version.split('.');
             let (Some(major), Some(minor), Some(patch), None) =
@@ -901,7 +997,7 @@ impl Versions {
             else {
                 return false;
             };
-            if (major, minor) < MINIMUM_CUDA_TOOLKIT_VERSION {
+            if (major, minor) < (u32::from(minimum.major), u32::from(minimum.minor)) {
                 return false;
             }
         }
@@ -920,7 +1016,7 @@ struct Manifest {
     /// Installed toolchain that compiled the cubin.
     versions: Versions,
 
-    /// SHA-256 digest of the canonical body identity.
+    /// SHA-256 digest of the canonical body identity and any peer bindings.
     semantic_digest: String,
 
     /// Relocatable producer and target identity.
@@ -955,6 +1051,17 @@ struct Manifest {
 
     /// Digest of the Tile IR bytecode from which the cubin was compiled.
     source_sha256: String,
+}
+
+/// Ordinary kernels retain the original bytecode contract. Peer access requires the unicast classification.
+const fn bytecode_version(peers: &[PeerBinding]) -> BytecodeVersion {
+    if peers.is_empty() { BytecodeVersion::V13_3 } else { BytecodeVersion::V13_5 }
+}
+
+/// Two parameter bindings may read different inputs even when they produce identical Tile IR and ABI.
+fn semantic_key(kernel: &VerifiedKernel<'_>, peers: &[PeerBinding]) -> Result<String, Error> {
+    let key = kernel.definition().semantic_key()?;
+    if peers.is_empty() { Ok(key) } else { Ok(serde_json::to_string(&(key, peers))?) }
 }
 
 /// Checks whether all sharding placement is local to the manually partitioned program.
@@ -1217,6 +1324,18 @@ pub(crate) mod tests {
             references[1].write(&slot.read()?)
         })
         .unwrap()
+    }
+
+    /// Copies one scalar from a peer. Either local scalar has the right shape to supply the peer input.
+    pub(super) fn peer_copy(source: usize) -> PeerKernel {
+        let input =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap();
+        let output =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input.clone(), output, input.clone(), input]).unwrap();
+        let definition =
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[3].read()?)).unwrap();
+        PeerKernel::new(definition, vec![PeerBinding::Input { parameter: 3, source }]).unwrap()
     }
 
     /// Creates an unsharded product of two 32×32 F32 inputs that applies `operation`.
@@ -1885,6 +2004,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_compiled_peer_kernel_from_manifest() {
+        let peer = peer_copy(0);
+        let kernel = peer.definition().verify().unwrap();
+        let cubin = crate::tests::test_cubin(100, &[]);
+        let mut metadata = manifest(&kernel, &cubin);
+        let target = Target::new(10, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new();
+        let configuration = Configuration::new(test_toolchain(), target, &options, &schedule);
+        let source = lowering::lower_with_peers(&kernel, peer.peers(), target, &options, &schedule).unwrap();
+        metadata.versions.tileiras = "13.5.0".into();
+        metadata.versions.ptxas = "13.5.1".into();
+        metadata.target = target.architecture();
+        metadata.configuration_key = serde_json::to_vec(&configuration).unwrap();
+        metadata.source_sha256 = hex::encode(Sha256::digest(source.bytecode()));
+        metadata.semantic_digest = hex::encode(Sha256::digest(semantic_key(&kernel, peer.peers()).unwrap()));
+        let manifest = serde_json::to_vec(&metadata).unwrap();
+        let restored = CompiledPeerKernel::from_manifest(&peer, &manifest, cubin.clone()).unwrap();
+        assert_eq!(restored.manifest(), manifest);
+        assert_eq!(restored.definition().peers(), &[PeerBinding::Input { parameter: 3, source: 0 }]);
+
+        // Rebinding to another input of the same type preserves the bytecode. Moving the output to the other
+        // rank preserves the ABI. Both changes invalidate the manifest.
+        let remote = PeerKernel::new(
+            peer.definition().clone(),
+            vec![PeerBinding::Input { parameter: 3, source: 0 }, PeerBinding::Output { parameter: 1 }],
+        )
+        .unwrap();
+        for error in [
+            CompiledPeerKernel::from_manifest(&peer_copy(2), &manifest, cubin.clone()).unwrap_err(),
+            CompiledPeerKernel::from_manifest(&remote, &manifest, cubin.clone()).unwrap_err(),
+            CompiledKernel::from_manifest(&kernel, &manifest, cubin.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Artifact { message }
+                if message == "manifest does not match the canonical kernel identity"));
+        }
+        metadata.versions.tileiras = "13.4.0".into();
+        assert!(matches!(
+            CompiledPeerKernel::from_manifest(&peer, &serde_json::to_vec(&metadata).unwrap(), cubin),
+            Err(Error::Artifact { message })
+                if message == "manifest does not match the kernel, ABI, toolchain, or bytes",
+        ));
+    }
+
+    #[test]
     fn test_configuration_matches() {
         let target = Target::new(12, 1).unwrap();
         let options = Options::default()
@@ -2023,7 +2187,7 @@ pub(crate) mod tests {
         {
             let versions =
                 Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: nvvm_sha256.clone() };
-            assert!(versions.is_compatible(), "{tileiras} / {ptxas}");
+            assert!(versions.is_compatible(BytecodeVersion::V13_3), "{tileiras} / {ptxas}");
         }
 
         for (tileiras, ptxas, digest) in [
@@ -2036,7 +2200,7 @@ pub(crate) mod tests {
             ("13.3.36", "13.3.73", &"A".repeat(64)),
         ] {
             let versions = Versions { tileiras: tileiras.into(), ptxas: ptxas.into(), nvvm_sha256: digest.into() };
-            assert!(!versions.is_compatible(), "{tileiras} / {ptxas} / {digest}");
+            assert!(!versions.is_compatible(BytecodeVersion::V13_3), "{tileiras} / {ptxas} / {digest}");
         }
     }
 

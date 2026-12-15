@@ -1591,7 +1591,7 @@ pub(super) mod tests {
     }
 
     /// Provides the function table stubs for the native adapter, while launcher tests mock the driver trait directly.
-    fn test_driver() -> CudaDriver {
+    pub(crate) fn test_driver() -> CudaDriver {
         STATE.with_borrow_mut(|state| *state = TestDriverState::default());
         CudaDriver { api: ffi::tests::stub_api(get_error_name, get_error_string) }
     }
@@ -1676,10 +1676,13 @@ pub(super) mod tests {
             b"cuGraphExecKernelNodeSetParams" => {
                 graph_update_kernel as ffi::CuGraphExecKernelNodeSetParams as *mut c_void
             }
-            name => match crate::graphs::tests::resolve(name) {
-                Some(pointer) => pointer,
-                None => return 1,
-            },
+            name => {
+                let pointer = crate::graphs::tests::resolve(name);
+                #[cfg(feature = "cutile")]
+                let pointer = pointer.or_else(|| crate::collectives::storage::tests::resolve(name));
+                let Some(pointer) = pointer else { return 1 };
+                pointer
+            }
         };
 
         // SAFETY: The bootstrap resolver supplies both output slots and the signatures above match the symbols.
@@ -1766,6 +1769,8 @@ pub(super) mod tests {
                     ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => state.capability[0],
                     ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => state.capability[1],
                     ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => state.shared_memory[1],
+                    #[cfg(feature = "cutile")]
+                    ffi::DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED => 1,
                     _ => -1,
                 };
             }

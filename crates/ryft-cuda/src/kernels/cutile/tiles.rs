@@ -118,10 +118,11 @@ impl Function {
     /// Appends the assumption that the integer or pointer tile `value` is a multiple of `divisor` and returns the
     /// constrained value.
     pub(super) fn assume_divisible_by(&mut self, value: Value, divisor: u64) -> Result<Value, Error> {
+        let r#type = self.r#type(value).without_pointer_attribute();
         if !matches!(
-            self.r#type(value),
+            r#type,
             Type::Tile(TileType { element_type: TileElementType::Scalar(element), .. }) if element.is_integer(),
-        ) && !matches!(self.r#type(value), Type::Tile(TileType { element_type: TileElementType::Pointer(_), .. }))
+        ) && !matches!(r#type, Type::Tile(TileType { element_type: TileElementType::Pointer(_), .. }))
         {
             return Err(invalid("divisibility assumptions require an integer or pointer tile"));
         }
@@ -162,7 +163,8 @@ impl Function {
             TensorViewType { element_type: element, shape: vec![DYNAMIC; extents.len()], strides: strides.to_vec() };
         let operands = [&[pointer], extents].concat();
         let attributes = vec![("operandSegmentSizes", operand_segments(&[1, extents.len(), 0]))];
-        Ok(self.append(Opcode::MakeTensorView, operands, vec![Type::TensorView(r#type)], attributes)[0])
+        let result = self.preserve_pointer_attribute(pointer, Type::TensorView(r#type));
+        Ok(self.append(Opcode::MakeTensorView, operands, vec![result], attributes)[0])
     }
 
     /// Appends a view of the tensor view `view` as a grid of tiles with shape `tile_shape`. Elements of a tile that lie
@@ -173,7 +175,7 @@ impl Function {
         tile_shape: &[i32],
         padding: Option<PaddingValue>,
     ) -> Result<Value, Error> {
-        let Type::TensorView(tensor_view) = self.r#type(view) else {
+        let Type::TensorView(tensor_view) = self.r#type(view).without_pointer_attribute() else {
             return Err(invalid("partition views require a tensor view"));
         };
         if tile_shape.is_empty() || tile_shape.len() != tensor_view.shape.len() {
@@ -193,7 +195,8 @@ impl Function {
             dim_map: (0..rank).collect(),
             padding_value: padding,
         };
-        Ok(self.append(Opcode::MakePartitionView, vec![view], vec![Type::PartitionView(r#type)], vec![])[0])
+        let result = self.preserve_pointer_attribute(view, Type::PartitionView(r#type));
+        Ok(self.append(Opcode::MakePartitionView, vec![view], vec![result], vec![])[0])
     }
 
     /// Appends a weakly ordered load of the tile at grid position `indices` of the partition view `view`.
@@ -278,7 +281,8 @@ impl Function {
         }
 
         let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type.clone() });
-        Ok(self.append(Opcode::Reshape, vec![value], vec![r#type], vec![])[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Reshape, vec![value], vec![result], vec![])[0])
     }
 
     /// Appends the broadcast of `value` to `shape`, which repeats it along the leading axes that it lacks and along its
@@ -309,7 +313,8 @@ impl Function {
             }
         }
         let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type });
-        Ok(self.append(Opcode::Broadcast, vec![value], vec![r#type], vec![])[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Broadcast, vec![value], vec![result], vec![])[0])
     }
 
     /// Appends the tile whose axis `axis` is axis `permutation[axis]` of `value`, or returns `value` when `permutation`
@@ -334,7 +339,8 @@ impl Function {
         let r#type = Type::Tile(TileType { shape, element_type: source.element_type.clone() });
         let permutation = permutation.iter().map(|&axis| axis as i32).collect();
         let attributes = vec![("permutation", Attribute::DenseI32Array(permutation))];
-        Ok(self.append(Opcode::Permute, vec![value], vec![r#type], attributes)[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Permute, vec![value], vec![result], attributes)[0])
     }
 
     /// Appends the reinterpretation of the bits of `value` as elements of type `element`, which must have the width of
@@ -1024,9 +1030,18 @@ impl Function {
         })
     }
 
+    /// A pointer or view retains the classification of its base through changes of shape. Loaded data has no
+    /// pointer classification, even when it came from the other rank.
+    fn preserve_pointer_attribute(&self, base: Value, result: Type) -> Type {
+        match self.r#type(base).pointer_attribute() {
+            Some(attribute) => result.with_pointer_attribute(attribute),
+            None => result,
+        }
+    }
+
     /// Returns the tile type of `value`.
     fn tile_type(&self, value: Value) -> Result<&TileType, Error> {
-        match self.r#type(value) {
+        match self.r#type(value).without_pointer_attribute() {
             Type::Tile(tile) => Ok(tile),
             _ => Err(invalid("expected a tile")),
         }
@@ -1042,7 +1057,7 @@ impl Function {
 
     /// Returns the shape of `pointers` and the element type that they point to.
     fn pointee(&self, pointers: Value) -> Result<(Vec<i64>, ScalarType), Error> {
-        match self.r#type(pointers) {
+        match self.r#type(pointers).without_pointer_attribute() {
             Type::Tile(TileType { shape, element_type: TileElementType::Pointer(pointer) }) => {
                 Ok((shape.clone(), pointer.pointee))
             }
@@ -1068,7 +1083,7 @@ impl Function {
 
     /// Returns the type of the tiles of the partition view `view`, which must take `indices` as its grid indices.
     fn partition_tile(&self, view: Value, indices: &[Value]) -> Result<Type, Error> {
-        let Type::PartitionView(partition) = self.r#type(view) else {
+        let Type::PartitionView(partition) = self.r#type(view).without_pointer_attribute() else {
             return Err(invalid("loads and stores require a partition view"));
         };
         if partition.tile_shape.len() != indices.len() {
@@ -1546,16 +1561,16 @@ pub(super) fn pointer(element: ScalarType) -> Type {
     Type::Tile(TileType { shape: vec![], element_type: TileElementType::Pointer(Box::new(pointer)) })
 }
 
-/// Validates `module` against the Tile IR `13.3` specification and `architecture` capabilities.
-pub(super) fn validate_module(module: &Module, architecture: &str) -> Result<(), Error> {
-    TargetCapabilities::new(BytecodeVersion::V13_3, architecture)
+/// Validates `module` against the selected Tile IR version and `architecture` capabilities.
+pub(super) fn validate_module(module: &Module, architecture: &str, version: BytecodeVersion) -> Result<(), Error> {
+    TargetCapabilities::new(version, architecture)
         .validate_module(module)
         .map_err(|error| Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason: error.to_string() })
 }
 
-/// Encodes `module` as Tile IR bytecode of version `13.3`.
-pub(super) fn bytecode(module: &Module) -> Result<Vec<u8>, Error> {
-    write_bytecode_version(module, BytecodeVersion::V13_3).map_err(|error| invalid(&error.to_string()))
+/// Encodes `module` for the Tile IR version used during validation.
+pub(super) fn bytecode(module: &Module, version: BytecodeVersion) -> Result<Vec<u8>, Error> {
+    write_bytecode_version(module, version).map_err(|error| invalid(&error.to_string()))
 }
 
 /// Returns the shape that two tiles of the shapes `left` and `right` broadcast to, which aligns their trailing axes and
@@ -2101,7 +2116,7 @@ mod tests {
     fn appended(mut function: Function) -> String {
         let entry = function.blocks.pop().unwrap();
         let module = function.module(&entry, "kernel", None, None).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         body(&module)
     }
 
@@ -2113,7 +2128,7 @@ mod tests {
     /// Returns the operations of `function` after its passes and target capability validation.
     fn finished(function: Function) -> String {
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         body(&module)
     }
 
@@ -2150,7 +2165,7 @@ mod tests {
         assert_eq!(arguments, vec![Value(0), Value(1)]);
         assert_eq!(function.r#type(arguments[1]), &tile(&[], ScalarType::I32));
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -3202,8 +3217,8 @@ mod tests {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3267,8 +3282,8 @@ mod tests {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3424,8 +3439,8 @@ mod tests {
         );
 
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3567,7 +3582,7 @@ mod tests {
         let loaded = function.load(source, &[index]).unwrap();
         function.store(target, &[index], loaded).unwrap();
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -3592,8 +3607,8 @@ mod tests {
 
         let (function, _) = Function::new(vec![]);
         let module = function.finish_with_hints("kernel", Some(8), Some(2)).unwrap();
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -4269,9 +4284,9 @@ mod tests {
         function.float_to_float(Value(0), ScalarType::F16).unwrap();
         let entry = function.blocks.pop().unwrap();
         let module = function.module(&entry, "kernel", None, None).unwrap();
-        validate_module(&module, "sm_90").unwrap();
+        validate_module(&module, "sm_90", BytecodeVersion::V13_3).unwrap();
         assert!(matches!(
-            validate_module(&module, "sm_80"),
+            validate_module(&module, "sm_80", BytecodeVersion::V13_3),
             Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason }) if reason.contains("sm_90"),
         ));
     }
@@ -4284,10 +4299,10 @@ mod tests {
             function.store(target, &[index], loaded).unwrap();
             finish(function).unwrap()
         };
-        let encoded = bytecode(&module()).unwrap();
+        let encoded = bytecode(&module(), BytecodeVersion::V13_3).unwrap();
         assert_eq!(&encoded[..8], b"\x7fTileIR\0");
         assert_eq!(&encoded[8..12], &[13, 3, 0, 0]);
-        assert_eq!(encoded, bytecode(&module()).unwrap());
+        assert_eq!(encoded, bytecode(&module(), BytecodeVersion::V13_3).unwrap());
     }
 
     #[test]

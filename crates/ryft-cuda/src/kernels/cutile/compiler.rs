@@ -38,12 +38,12 @@ use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, Typed};
 use ryft_kernels::{
     KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelCompilerReport, KernelOperation,
-    KernelSchedule, KernelSetting, NoKernelExtension, VerifiedKernel,
+    KernelSchedule, KernelSetting, NoKernelExtension, PeerBinding, PeerKernel, VerifiedKernel,
 };
 
 use crate::kernels::cutile::{
-    COMPILER_SCHEMA_VERSION, CompiledKernel, Configuration, Error, MAXIMUM_MANIFEST_BYTES,
-    MINIMUM_CUDA_TOOLKIT_VERSION, Manifest, Options, Target, Toolchain, Versions, lowering,
+    COMPILER_SCHEMA_VERSION, CompiledKernel, CompiledPeerKernel, Configuration, Error, MAXIMUM_MANIFEST_BYTES,
+    Manifest, Options, Target, Toolchain, Versions, bytecode_version, lowering, semantic_key,
 };
 
 /// Compiles verified kernels using `tileiras` or checks compatibility with a recorded configuration. The compiler owns
@@ -99,7 +99,7 @@ impl Compiler {
 
         #[cfg(windows)]
         let default = {
-            let (major, minor) = MINIMUM_CUDA_TOOLKIT_VERSION;
+            let (major, minor) = crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION;
             let root = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
             PathBuf::from(root).join(format!("NVIDIA GPU Computing Toolkit/CUDA/v{major}.{minor}/bin/tileiras.exe"))
         };
@@ -147,6 +147,105 @@ impl Compiler {
     /// [`Self::from_configuration`].
     pub fn tileiras(&self) -> &Path {
         &self.tileiras
+    }
+
+    /// Compiles the same physical program for both ranks of a [`PeerKernel`] with default [`Options`]. Only the
+    /// declared peer parameters receive Tile IR unicast pointers. Before launching either rank the caller must provide
+    /// NVLink access to immutable inputs and exclusively owned outputs on the other GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Initialization`] if the body fails verification, [`Error::Unsupported`] for unsupported
+    /// targets or operations, and [`Error::Incompatible`] for compiler versions older than CUDA 13.5. Propagates
+    /// errors from lowering, assembling or validating the resulting cubin.
+    pub fn compile_peer(
+        &self,
+        kernel: &PeerKernel,
+        target: Target,
+        schedule: &KernelSchedule,
+    ) -> Result<CompiledPeerKernel, Error> {
+        let verified = kernel.definition().verify()?;
+        let compiled = self.compile_with_peers(&verified, kernel.peers(), target, &Options::default(), schedule)?;
+        Ok(CompiledPeerKernel { definition: kernel.clone(), compiled })
+    }
+
+    /// Assembles the verified program with the peer bindings from its definition, if any.
+    fn compile_with_peers(
+        &self,
+        kernel: &VerifiedKernel<'_>,
+        peers: &[PeerBinding],
+        target: Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<CompiledKernel, Error> {
+        let deadline = self.validate_invocation(options)?;
+        let lowered = lowering::lower_with_peers(kernel, peers, target, options, schedule)?;
+        let semantic_key = semantic_key(kernel, peers)?;
+
+        let (versions, pinned) = self.versions(options, deadline)?;
+        if !peers.is_empty() {
+            // The same compiler may have cached these versions when compiling a local kernel.
+            versions.validate(bytecode_version(peers))?;
+        }
+
+        let configuration = Configuration::new(pinned.toolchain.clone(), target, options, schedule);
+        configuration.validate()?;
+
+        let configuration_key = serde_json::to_vec(&configuration)?;
+
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("kernel.tilebc"), lowered.bytecode())?;
+        let architecture = target.architecture();
+        let optimization = format!("-O{}", options.optimization_level());
+        let mut arguments = vec!["--gpu-name", &architecture, &optimization];
+        if options.line_info() {
+            arguments.push("--lineinfo");
+        }
+        arguments.extend(["-o", "kernel.cubin", "kernel.tilebc"]);
+
+        let compiler_deadline = deadline.min(Instant::now() + options.compiler_timeout());
+        let (stdout, stderr) = self.run(&pinned.tileiras, directory.path(), &arguments, compiler_deadline, options)?;
+
+        let read_output = || -> Result<CompiledKernel, Error> {
+            let cubin = read_output_file(directory.path(), "kernel.cubin", options.maximum_artifact_bytes())?;
+            let manifest = Manifest {
+                schema: COMPILER_SCHEMA_VERSION,
+                versions,
+                semantic_digest: hex::encode(Sha256::digest(&semantic_key)),
+                configuration_key,
+                target: architecture,
+                symbol: "ryft_cutile_kernel".into(),
+                calling_convention: "cutile_python_v2".into(),
+                source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
+                grid: lowered.grid(),
+                parameters: lowered.into_parameters(),
+                block: [1, 1, 1],
+                shared_memory_bytes: 0,
+                size_bytes: cubin.len(),
+                sha256: hex::encode(Sha256::digest(&cubin)),
+            };
+
+            CompiledKernel::from_compilation(kernel, manifest, cubin, semantic_key)
+        };
+
+        let output = match read_output() {
+            Ok(output) => output,
+            Err(error) => {
+                return Err(Error::Tool { reason: format!("returned invalid output: {error}"), stdout, stderr });
+            }
+        };
+        drop(directory);
+
+        // The tools can change between the probe and assembly. Never publish the new image under an old key.
+        pinned.validate_files()?;
+        if self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Tool { reason: "canceled".into(), stdout, stderr });
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Tool { reason: "timed out".into(), stdout, stderr });
+        }
+
+        Ok(output)
     }
 
     /// Encodes relocatable compiler identity, including the lowering digest used for compatibility, installed
@@ -286,7 +385,7 @@ impl Compiler {
     }
 
     /// Returns the installed toolchain versions and the [`PinnedInstallation`] of the first probe after checking
-    /// compatibility with [`MINIMUM_CUDA_TOOLKIT_VERSION`].
+    /// compatibility with [`MINIMUM_CUDA_TOOLKIT_VERSION`](crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION).
     fn versions(&self, options: &Options, deadline: Instant) -> Result<(Versions, &PinnedInstallation), Error> {
         let pinned = self.installation(deadline)?;
         if let Some(cached) = pinned.versions.get() {
@@ -318,15 +417,7 @@ impl Compiler {
             ptxas: version(&pinned.ptxas)?,
             nvvm_sha256: pinned.toolchain.nvvm_sha256.clone(),
         };
-        if !versions.is_compatible() {
-            let (major, minor) = MINIMUM_CUDA_TOOLKIT_VERSION;
-            return Err(Error::Incompatible {
-                message: format!(
-                    "requires CUDA toolkit `{major}.{minor}` or newer, found `tileiras` `{}` and `ptxas` `{}`",
-                    versions.tileiras, versions.ptxas,
-                ),
-            });
-        }
+        versions.validate(bytecode_version(&[]))?;
 
         drop(directory);
         pinned.validate_files()?;
@@ -542,6 +633,7 @@ impl KernelCompiler for Compiler {
         Ok(())
     }
 
+    #[inline]
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, NoKernelExtension>,
@@ -549,72 +641,8 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-        let deadline = self.validate_invocation(options)?;
-        let lowered = lowering::lower(kernel, *target, options, schedule)?;
-        let semantic_key = kernel.definition().semantic_key().map_err(Error::from)?;
-
-        let execute = || -> Result<CompiledKernel, Error> {
-            let (versions, pinned) = self.versions(options, deadline)?;
-            let configuration = Configuration::new(pinned.toolchain.clone(), *target, options, schedule);
-            configuration.validate()?;
-            let configuration_key = serde_json::to_vec(&configuration)?;
-
-            let directory = tempfile::tempdir()?;
-            fs::write(directory.path().join("kernel.tilebc"), lowered.bytecode())?;
-            let architecture = target.architecture();
-            let optimization = format!("-O{}", options.optimization_level());
-            let mut arguments = vec!["--gpu-name", &architecture, &optimization];
-            if options.line_info() {
-                arguments.push("--lineinfo");
-            }
-            arguments.extend(["-o", "kernel.cubin", "kernel.tilebc"]);
-
-            let compiler_deadline = deadline.min(Instant::now() + options.compiler_timeout());
-            let (stdout, stderr) =
-                self.run(&pinned.tileiras, directory.path(), &arguments, compiler_deadline, options)?;
-
-            let read_output = || -> Result<CompiledKernel, Error> {
-                let cubin = read_output_file(directory.path(), "kernel.cubin", options.maximum_artifact_bytes())?;
-                let manifest = Manifest {
-                    schema: COMPILER_SCHEMA_VERSION,
-                    versions,
-                    semantic_digest: hex::encode(Sha256::digest(&semantic_key)),
-                    configuration_key,
-                    target: architecture,
-                    symbol: "ryft_cutile_kernel".into(),
-                    calling_convention: "cutile_python_v2".into(),
-                    source_sha256: hex::encode(Sha256::digest(lowered.bytecode())),
-                    grid: lowered.grid(),
-                    parameters: lowered.into_parameters(),
-                    block: [1, 1, 1],
-                    shared_memory_bytes: 0,
-                    size_bytes: cubin.len(),
-                    sha256: hex::encode(Sha256::digest(&cubin)),
-                };
-
-                CompiledKernel::from_compilation(kernel, manifest, cubin, semantic_key)
-            };
-
-            let output = match read_output() {
-                Ok(output) => output,
-                Err(error) => {
-                    return Err(Error::Tool { reason: format!("returned invalid output: {error}"), stdout, stderr });
-                }
-            };
-            drop(directory);
-
-            // The tools can change between the probe and assembly. Never publish the new image under an old key.
-            pinned.validate_files()?;
-            if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Tool { reason: "canceled".into(), stdout, stderr });
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Tool { reason: "timed out".into(), stdout, stderr });
-            }
-            Ok(output)
-        };
-
-        execute().map_err(KernelCompilationError::from)
+        self.compile_with_peers(kernel, &[], *target, options, schedule)
+            .map_err(KernelCompilationError::from)
     }
 }
 
@@ -1005,12 +1033,14 @@ mod tests {
     use std::sync::mpsc;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
 
     #[cfg(any(unix, windows))]
     use indoc::indoc;
 
-    use crate::kernels::cutile::tests::{definition, dot_definition, private_copy};
+    use ryft_core::{DotInputPrecision, DotOperation, ProgramError};
+    use ryft_kernels::KERNEL_CALL_OPERATION_NAME;
+
+    use crate::kernels::cutile::tests::{definition, dot_definition, peer_copy, private_copy};
 
     #[cfg(unix)]
     use crate::CudaKernelParameterBinding;
@@ -1285,6 +1315,61 @@ mod tests {
     #[test]
     fn test_compiler_tileiras() {
         assert_eq!(Compiler::new("/explicit/tileiras").tileiras(), Path::new("/explicit/tileiras"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_compile_peer() {
+        let (_guard, root) = directory();
+        let fixture = root.to_str().unwrap().replace('\'', "'\"'\"'");
+        let tileiras = toolchain(
+            &root,
+            "13.5.0",
+            &format!(
+                "/bin/cp kernel.tilebc '{fixture}/received.tilebc'\n/bin/cp '{fixture}/fixture.cubin' kernel.cubin",
+            ),
+        );
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let peers = [PeerBinding::Input { parameter: 1, source: 0 }, PeerBinding::Output { parameter: 2 }];
+        let peer = PeerKernel::new(dot_definition(DotOperation::matmul()), peers.to_vec()).unwrap();
+        let verified = peer.definition().verify().unwrap();
+
+        // Local admission populates the version cache. The same toolchain is still too old for peer access.
+        let compiler = Compiler::new(&tileiras);
+        compiler.admit(&verified, &target, &Options::default(), &schedule).unwrap();
+        assert!(matches!(
+            compiler.compile_peer(&peer, target, &schedule),
+            Err(Error::Incompatible { message }) if message ==
+                "requires CUDA toolkit `13.5` or newer, found `tileiras` `13.5.0` and `ptxas` `13.3.73`",
+        ));
+        assert!(!root.join("received.tilebc").exists());
+
+        // Both matrix loads and stores reshape, broadcast and offset the base pointer.
+        script(&root.join("bin/ptxas"), "echo 'Cuda compilation tools, release 13.5, V13.5.1'");
+        let compiler = Compiler::new(tileiras);
+        let cubin = crate::tests::test_cubin(100, &[]);
+        fs::write(root.join("fixture.cubin"), &cubin).unwrap();
+        let result = compiler.compile_peer(&peer, target, &schedule).unwrap();
+        let bytecode = fs::read(root.join("received.tilebc")).unwrap();
+        assert_eq!(&bytecode[8..12], &[13, 5, 0, 0]);
+        assert_eq!(result.artifact().bytes(), cubin);
+        assert_eq!(result.definition().peers(), &peers);
+        let restored = CompiledPeerKernel::from_manifest(&peer, result.manifest(), cubin).unwrap();
+        assert_eq!(restored.compiled(), result.compiled());
+    }
+
+    #[test]
+    fn test_compiler_compile_peer_unsupported_target() {
+        let peer = peer_copy(0);
+        let target = Target::new(12, 1).unwrap();
+        let error = Compiler::new("missing").compile_peer(&peer, target, &KernelSchedule::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason }
+                if reason == "unicast/multicast pointer requires sm_100 or sm_103 or sm_107; \
+                              selected Tile IR 13.5, target sm_121",
+        ));
     }
 
     #[cfg(unix)]

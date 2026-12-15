@@ -91,7 +91,7 @@ use std::cmp::Ordering;
 use std::iter::repeat_n;
 use std::ops::{Range, RangeInclusive};
 
-use cutile_ir::ir::{ScalarType, Signedness};
+use cutile_ir::ir::{PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
@@ -102,14 +102,16 @@ use ryft_core::{
 };
 use ryft_kernels::{
     BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelOperation, KernelSchedule,
-    KernelSwapLowering, NoKernelExtension, TileLoadWindowError, VerifiedKernel,
+    KernelSwapLowering, NoKernelExtension, PeerBinding, TileLoadWindowError, VerifiedKernel,
 };
 
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
 use crate::kernels::cutile::tiles::{
     Function, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
-use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
+use crate::kernels::cutile::{
+    Error, Options, Parameter, Target, bytecode_version, launch_grid, validate_local_sharding,
+};
 
 pub mod memory;
 pub mod reductions;
@@ -173,6 +175,19 @@ pub(super) fn lower(
     options: &Options,
     schedule: &KernelSchedule,
 ) -> Result<TileIr, Error> {
+    lower_with_peers(kernel, &[], target, options, schedule)
+}
+
+/// Classifies the inputs and outputs selected by a [peer definition](ryft_kernels::PeerKernel) for unicast
+/// access. Peer outputs have already been checked for exclusive stores, excluding device-scoped atomics and
+/// reads after initialization. The launcher resolves the addresses on the other rank before either rank starts.
+pub(super) fn lower_with_peers(
+    kernel: &VerifiedKernel<'_>,
+    peers: &[PeerBinding],
+    target: Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> Result<TileIr, Error> {
     if schedule.maximum_scratch_bytes().is_some() {
         return Err(unsupported(
             KERNEL_CALL_OPERATION_NAME,
@@ -195,14 +210,19 @@ pub(super) fn lower(
     let mut data_types = Vec::new();
     let mut inputs = Vec::new();
 
-    for parameter in call.parameters() {
+    for (index, parameter) in call.parameters().iter().enumerate() {
         let r#type = parameter.r#type();
         charge(&mut remaining, r#type.rank())?;
         data_types.push(r#type.data_type());
         let parameter = Parameter::from_type(&r#type)?;
 
         // Every data type that a parameter admits has an element type.
-        inputs.push(pointer(element_type(r#type.data_type()).unwrap()));
+        let mut base = pointer(element_type(r#type.data_type()).unwrap());
+        if peers.binary_search_by_key(&index, PeerBinding::parameter).is_ok() {
+            base = base.with_pointer_attribute(PointerAttribute::Unicast);
+        }
+
+        inputs.push(base);
         inputs.extend(repeat_n(tile(&[], ScalarType::I32), 2 * parameter.shape.len()));
         parameters.push(parameter);
     }
@@ -358,8 +378,10 @@ pub(super) fn lower(
             .function
             .finish_with_hints("ryft_cutile_kernel", options.worker_warps(), options.occupancy())?;
 
-    validate_module(&module, &target.architecture())?;
-    let bytecode = bytecode(&module)?;
+    let version = bytecode_version(peers);
+    validate_module(&module, &target.architecture(), version)?;
+    let bytecode = bytecode(&module, version)?;
+
     Ok(TileIr {
         #[cfg(test)]
         text: module.to_mlir_text(),
@@ -2520,12 +2542,12 @@ mod tests {
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelContextExtension, KernelDefinition,
         KernelParameter, KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
-        TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
+        PeerKernel, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
         WindowMaskOperation,
     };
     use ryft_macros::kernel;
 
-    use crate::kernels::cutile::tests::{cache_update, partial_matmul, private_copy};
+    use crate::kernels::cutile::tests::{cache_update, partial_matmul, peer_copy, private_copy};
 
     use super::*;
 
@@ -3234,6 +3256,89 @@ mod tests {
                   }
                 }
             "},
+        );
+    }
+
+    #[test]
+    fn test_lower_with_peers() {
+        let definition = PeerKernel::new(
+            peer_copy(0).definition().clone(),
+            vec![PeerBinding::Input { parameter: 3, source: 0 }, PeerBinding::Output { parameter: 1 }],
+        )
+        .unwrap();
+        let kernel = definition.definition().verify().unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new();
+        let target = Target::new(10, 0).unwrap();
+        let lowered = lower_with_peers(&kernel, definition.peers(), target, &options, &schedule).unwrap();
+        assert_eq!(&lowered.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(
+            lowered.text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, \
+                      %3: tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>, \
+                      %4: tile<i32>, %5: tile<i32>, %6: tile<ptr<f32>>, %7: tile<i32>, %8: tile<i32>, \
+                      %9: tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>, %10: tile<i32>, %11: tile<i32>) {
+                    %12 = make_token : token
+                    %13 = assume bounded<0, ?>, %4 : tile<i32>
+                    %14 = make_tensor_view %3, shape = [%13], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                        strides=[1], #cuda_tile.ptr_attr<unicast>>
+                    %15 = assume bounded<0, ?>, %10 : tile<i32>
+                    %16 = make_tensor_view %9, shape = [%15], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                        strides=[1], #cuda_tile.ptr_attr<unicast>>
+                    %17 = constant <i32: 0> : tile<i32>
+                    %18 = make_partition_view %16 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                        #cuda_tile.ptr_attr<unicast>>>
+                    %19, %20 = load_view_tko weak %18[%17] token = %12 : partition_view<tile=(1), \
+                        tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, tile<i32> -> tile<1xf32>, token
+                    %21 = join_tokens %12, %20 : token
+                    %22 = reshape %19 : tile<1xf32> -> tile<f32>
+                    %23 = constant <i32: 0> : tile<i32>
+                    %24 = reshape %22 : tile<f32> -> tile<1xf32>
+                    %25 = make_partition_view %14 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                        #cuda_tile.ptr_attr<unicast>>>
+                    %26 = store_view_tko weak %24, %25[%23] token = %21 : tile<1xf32>, \
+                        partition_view<tile=(1), tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, \
+                        tile<i32> -> token
+                    return
+                  }
+                }
+            "},
+        );
+
+        // The same physical program remains a valid local kernel when all arguments are supplied directly.
+        let local = lower(&kernel, target, &options, &schedule).unwrap();
+        assert_eq!(&local.bytecode()[8..12], &[13, 3, 0, 0]);
+    }
+
+    #[test]
+    fn test_lower_with_peers_masked_output() {
+        // Only the destination of this tiled product is remote. Its partial edge tiles use masked pointer
+        // stores, which must retain the classification through the address calculation.
+        let definition = PeerKernel::new(partial_matmul(), vec![PeerBinding::Output { parameter: 2 }]).unwrap();
+        let kernel = definition.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let lowered =
+            lower_with_peers(&kernel, definition.peers(), target, &Options::default(), &KernelSchedule::new()).unwrap();
+        assert_eq!(&lowered.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(lowered.grid(), [4, 1, 1]);
+        let signatures = lowered
+            .text()
+            .lines()
+            .filter_map(|line| line.split_once(" : "))
+            .filter_map(|(_, signature)| signature.contains("ptr_attr<unicast>").then_some(signature))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            signatures,
+            [
+                "tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>> -> tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>> -> \
+                 tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>, tile<32x32xi64> -> \
+                 tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>, tile<32x32xf32>, tile<32x32xi1> -> token",
+            ],
         );
     }
 
