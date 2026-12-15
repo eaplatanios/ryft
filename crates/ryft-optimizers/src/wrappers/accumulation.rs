@@ -18,21 +18,16 @@ use super::select_structure;
 
 // TODO(eaplatanios): Review this module.
 
-/// Criterion under which [`MultiSteps`] rejects the gradients of a mini-step, as if that mini-step never happened,
-/// which is the analogue of the `should_skip_update_fn` of
-/// [`optax.MultiSteps`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.MultiSteps) with the
-/// functions that Optax provides for it.
+/// Criterion for rejecting a mini-step in [`MultiSteps`]. Rejected gradients do not contribute to the accumulated
+/// gradients or advance either step count.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdateSkipCriterion {
-    /// Rejects gradients that contain a NaN or an infinity, which is [`optax.skip_not_finite`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.skip_not_finite). The state of
-    /// [`MultiSteps`] records the number of elements of the gradients that were not finite.
+    /// Rejects gradients that contain a NaN or an infinity. [`MultiStepsState::not_finite_count`] records the number of
+    /// elements that were not finite.
     NotFinite,
 
-    /// Rejects gradients whose squared global norm is not less than `maximum_squared_norm`, which is
-    /// [`optax.skip_large_updates`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.skip_large_updates).
-    /// The state of [`MultiSteps`] records the squared global norm of the gradients.
+    /// Rejects gradients whose squared global norm is greater than or equal to `maximum_squared_norm` or is NaN.
+    /// [`MultiStepsState::squared_norm`] records the norm squared.
     LargeUpdates {
         /// Squared global norm from which gradients are rejected.
         maximum_squared_norm: f64,
@@ -40,11 +35,10 @@ pub enum UpdateSkipCriterion {
 }
 
 parameterized_state! {
-    /// State of [`MultiSteps`], which is the analogue of [`optax.MultiStepsState`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.MultiStepsState). It holds the step
-    /// counters, the state `I` of the wrapped optimizer (whose leaf paths start with `$.inner_state`), the accumulated
-    /// gradients with the structure `S` of the parameters, and the record of the last decision of the
-    /// [`UpdateSkipCriterion`], whose fields hold one element when the criterion records them and none otherwise.
+    /// State of [`MultiSteps`]. It holds the mini-step and gradient step counts, the state `I` of the wrapped
+    /// optimizer, the accumulated gradients with the structure `S` of the parameters, and the last decision of the
+    /// [`UpdateSkipCriterion`]. The paths of the wrapped optimizer's state start with `$.inner_state`. Each field that
+    /// records the decision has one element when the criterion supplies that statistic and none otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MultiStepsState<P, S, I> with family MultiStepsStateFamily {
         /// Rank-0 `i32` array that holds the number of mini-steps accumulated since the last gradient step.
@@ -120,8 +114,9 @@ impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
 }
 
 impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
-    /// Returns a rank-0 boolean array that holds whether the last update of [`MultiSteps`] was a gradient step (i.e.,
-    /// whether it applied the wrapped optimizer), which is `optax.MultiSteps.has_updated`.
+    /// Returns a rank-0 boolean array that is true when at least one gradient step has completed and no mini-steps are
+    /// pending. A rejected mini-step leaves both counts unchanged, so this can remain true immediately after a
+    /// rejection. Use [`Self::should_skip`] to distinguish a rejection from a new gradient step.
     ///
     /// # Errors
     ///
@@ -133,21 +128,19 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
     }
 }
 
-/// Optimizer that accumulates gradients over several mini-steps and applies another optimizer once per gradient step,
-/// which is the analogue of
-/// [`optax.MultiSteps`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.MultiSteps). The
-/// number `k` of mini-steps per gradient step is the value of a [`Schedule`] at the current gradient step, which is
-/// converted to `i32` by rounding toward zero, so that the effective batch size can vary over training. At each
-/// mini-step, the gradients `g` are accumulated as `a = a + (g - a) / (n + 1)` (i.e., their running mean, where `n`
-/// is the number of mini-steps accumulated so far) or, when the gradient mean is disabled, as `a = a + g`. When the
-/// mini-step is the `k`-th one, the wrapped optimizer is applied to `a`, its updates are returned, and the accumulated
-/// gradients are reset to zero. All other mini-steps return zero updates and keep the state of the wrapped optimizer.
+/// Optimizer that accumulates gradients over `k` mini-steps and applies the wrapped optimizer to their mean or sum once
+/// per gradient step. The [`Schedule`] for `k` is evaluated at the current gradient step and its result is rounded
+/// toward zero to an `i32`, so the effective batch size can change during training.
 ///
-/// With an [`UpdateSkipCriterion`], a mini-step whose gradients the criterion flags returns zero updates and leaves the
-/// counters, the accumulated gradients, and the state of the wrapped optimizer unchanged. The decisions are made with
-/// array operations (i.e., the inner update is always computed and its results are selected), so they are staged
-/// inside compiled training steps. The accumulated gradients are stored in the statistic data type of each leaf by
-/// default, where Optax stores them in `f32`.
+/// Given the gradients `g` of the current mini-step and `n` mini-steps already accumulated, the running mean `a`
+/// becomes `a + (g - a) / (n + 1)`. With averaging disabled, the running sum becomes `a + g`. On the `k`-th accepted
+/// mini-step the wrapper returns the updates computed from `a` and resets the accumulated gradients. On earlier
+/// mini-steps it returns zero updates and keeps the state of the wrapped optimizer.
+///
+/// When an [`UpdateSkipCriterion`] rejects a mini-step, the wrapper returns zero updates and keeps both counts, the
+/// accumulated gradients, and the state of the wrapped optimizer. The inner update is computed on every mini-step.
+/// Array operations select which results to keep, so the decisions can be staged inside compiled training steps. By
+/// default each accumulator uses the [statistic data type](crate#numerics) of its parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiSteps<O, Sc: Schedule = f64> {
     /// Optimizer that is applied to the accumulated gradients once per gradient step.
@@ -226,8 +219,7 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the accumulated gradients stored in `data_type` (i.e., the `accumulator_dtype` of
-    /// Optax).
+    /// Returns this optimizer with the accumulated gradients stored in `data_type`.
     ///
     /// # Errors
     ///
@@ -450,16 +442,15 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
 }
 
 parameterized_state! {
-    /// State of [`ApplyEvery`], which is the analogue of the `ApplyEvery` state of
-    /// [`optax.apply_every`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.apply_every). It
-    /// holds the step count modulo the number of steps per emission and the accumulated updates, with the structure `S`
-    /// of the parameters.
+    /// State of [`ApplyEvery`]. It holds the step count modulo the number of steps per emission and the running sum of
+    /// the updates with the structure `S` of the parameters. The sum includes the most recent update and starts over on
+    /// the step after an emission.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ApplyEveryState<P, S> with family ApplyEveryStateFamily {
         /// Rank-0 `i32` array that holds the number of updates since the last emission.
         count: P,
 
-        /// Updates accumulated since the last emission, with the structure of the parameters.
+        /// Running sum of updates in the current group, with the structure of the parameters.
         accumulated_updates: S,
     }
 }
@@ -471,18 +462,17 @@ impl<P: Parameter, S> ApplyEveryState<P, S> {
         &self.count
     }
 
-    /// Returns the updates accumulated since the last emission, with the structure of the parameters.
+    /// Returns the running sum of updates in the current group, including the sum just emitted when the count has
+    /// returned to zero.
     #[inline]
     pub fn accumulated_updates(&self) -> &S {
         &self.accumulated_updates
     }
 }
 
-/// Transformation that accumulates the updates and emits their sum every `k` steps, returning zero updates at all
-/// other steps, which is the analogue of
-/// [`optax.apply_every`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.apply_every). Unlike
-/// [`MultiSteps`], it does not hold back the transformations that precede it in a chain, which still update their
-/// states at every step.
+/// Transformation that accumulates updates and emits their sum every `k` steps, returning zero updates at all other
+/// steps. Earlier transformations in a chain still advance their states on every step. Use [`MultiSteps`] to advance an
+/// optimizer only once per group of gradients.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplyEvery {
     /// Number of steps per emission.

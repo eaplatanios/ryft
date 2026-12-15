@@ -3,61 +3,54 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
 )]
 
-//! Composable gradient-based optimizers over [`Parameterized`] structures, in the style of
-//! [Optax](https://optax.readthedocs.io/).
+//! Composable gradient-based optimizers for [`Parameterized`] structures.
 //!
-//! An optimizer is a pure gradient transformation. [`Optimizer::initialize`] creates a state for a parameter structure,
-//! and [`Optimizer::update`] maps gradients and that state to updates and a new state, without mutating anything. The
-//! caller applies the updates with [`apply_updates`] and threads the new state into the next step. Because both the
-//! state and the updates are ordinary [`Parameterized`] structures whose leaves are array values, the same optimizer
-//! runs eagerly on host [`Array`](ryft_core::Array)s, on the tracers of differentiation and staging, and inside
-//! compiled training steps, where its state crosses the compiled function boundary like any other input or output.
+//! [`Optimizer::initialize`] creates the state for a set of parameters. [`Optimizer::update`] takes gradients, the
+//! current state, and the parameters and returns updates and the next state. The caller adds the updates to the
+//! parameters with [`apply_updates`] and passes the new state to the next step.
+//!
+//! Both the updates and the state are parameter structures with array leaves. The same optimizer can work with host
+//! [`Array`](ryft_core::Array)s, differentiation and staging tracers, or values inside a compiled training step. The
+//! state crosses the compiled function boundary like any other input or output.
 //!
 //! # State
 //!
-//! The state of an optimizer is generic over the parameter structure that it was initialized for. Per-leaf statistics
-//! (e.g., the moment estimates of [`ScaleByAdam`]) are stored as structures of the same type as the parameters, so the
-//! leaves of a state are named by the paths of the parameters (e.g., `$.first_moments.weights` for the parameter at
-//! `$.weights`), and checkpoints of the state stay readable when the parameters change order. A gradient structure
-//! that does not match the structure of the state is rejected with [`OptimizerError::StructureMismatch`].
+//! Each optimizer defines a state type for the structure of its parameters. Per-leaf statistics such as the moments of
+//! [`ScaleByAdam`] mirror that structure. For example, the first moment of `$.weights` has the path
+//! `$.first_moments.weights`. These names keep checkpoints readable even when fields change order. A mismatch between
+//! the leaf paths of gradients and stored statistics gives [`OptimizerError::StructureMismatch`].
 //!
-//! Stateful optimizers that keep a step count (which most of them do) create it from the first leaf of the parameters,
-//! so they need at least one leaf, and their [`Optimizer::initialize`] rejects a parameter structure without leaves
-//! with [`OptimizerError::StructureMismatch`]. This also applies to an empty subset of the leaves that [`Masked`] or
-//! [`Partition`] select for such an optimizer.
+//! Optimizers that create a step count use the first parameter leaf to determine its domain and placement. Initializing
+//! such an optimizer without any leaves returns [`OptimizerError::StructureMismatch`]. The same requirement applies to
+//! each subset selected by [`Masked`] or [`Partition`].
 //!
 //! # Building Optimizers
 //!
-//! Larger optimizers are chains of small transformations. The [`transformations`] module provides the rescalings of
-//! the Adam family (e.g., [`ScaleByAdam`]), of root mean squares (e.g., [`ScaleByRms`]), and of factored statistics
-//! (e.g., [`ScaleByFactoredRms`]), together with momentum ([`Trace`] and [`Ema`]), sign-based rescalings, norm-based
-//! rescalings, clipping (e.g., [`ClipByGlobalNorm`]), constraints, step sizes, line searches (e.g.,
-//! [`ScaleByZoomLinesearch`]), L-BFGS preconditioning ([`ScaleByLbfgs`]), scaling ([`Scale`] and [`ScaleBySchedule`]),
-//! weight decay ([`AddDecayedWeights`]), and gradient noise ([`AddNoise`]). The [`combinators`] module composes
-//! optimizers in order ([`Chain`]) and applies them to subsets of the leaves that are selected by their paths
-//! ([`Masked`] and [`Partition`]). The [`wrappers`] module changes when or how another optimizer is applied (e.g.,
-//! [`ApplyIfFinite`] skips steps whose gradients are not finite, [`MultiSteps`] accumulates gradients, and
-//! [`InjectLearningRate`] keeps the learning rate in the state). The [`schedules`] module provides learning rate
-//! [`Schedule`]s that are evaluated from the step count with array operations, and that can be joined with
-//! [`JoinedSchedule`]. The [`optimizers`] module provides ready to use chains with named states, such as [`Sgd`],
-//! [`Adam`], [`AdamW`], [`RmsProp`], [`Adafactor`], [`Lion`], [`Lbfgs`], [`Muon`], and [`Prodigy`], together with
-//! [`Dimuon`], an unofficial reconstruction of the LoRA optimizer of Thinking Machines, whose formulation is
-//! unpublished.
+//! Start with a named optimizer such as [`Sgd`], [`AdamW`], or [`Lbfgs`] in [`optimizers`]. To define a new update
+//! rule, combine the building blocks in [`transformations`] with [`Chain`]. For example, clip the gradients with
+//! [`ClipByGlobalNorm`], rescale them with [`ScaleByAdam`], and apply a learning rate with
+//! [`ScaleBySchedule::learning_rate`]. The [`schedules`] module provides functions of the step count that implement
+//! [`Schedule`]. Use [`JoinedSchedule`] to switch schedules at a given step.
 //!
-//! Some transformations need more than the gradients, the state, and the parameters (e.g., line searches need the value
-//! of the objective). [`UpdateArguments`] carries these optional arguments, which every combinator forwards unchanged
-//! (or restricted to the leaves that it selects).
+//! The [`combinators`] module also lets you choose which parameters an optimizer updates by path. The [`wrappers`]
+//! module changes when or how an optimizer runs. For example, [`MultiSteps`] accumulates gradients across several
+//! calls, [`ApplyIfFinite`] can skip updates with non-finite gradients, and [`InjectLearningRate`] stores the learning
+//! rate in the state.
+//!
+//! Some transformations need additional inputs. For example, [`ScaleByZoomLinesearch`] needs the objective value and
+//! gradients at the current parameters and a function to evaluate both at trial parameters. [`UpdateArguments`] carries
+//! these inputs through the chain. Combinators that select a subset of the leaves adapt the arguments to that subset.
 //!
 //! # Numerics
 //!
-//! Statistics (i.e., moments and norms) are computed in `f32`, or in `f64` when the corresponding gradient leaf is
-//! `f64`. [`Optimizer::initialize`] sees only the parameters, so it creates the statistics of `f64` parameters in
-//! `f64`, and every update stores each statistic in the data type of the one that it replaces, so that states keep
-//! their data types across updates (e.g., of compiled training steps). The global norm of [`ClipByGlobalNorm`] is
-//! accumulated in `f64` when any leaf is `f64`. Gradients of narrower floating-point data types (e.g., `bf16`) are
-//! converted up before they are accumulated, and every update is returned in the data type of its gradient leaf. Step
-//! counts are rank-0 `i32` arrays, which stop increasing at `i32::MAX` instead of overflowing, as
-//! [`optax.safe_increment`](https://optax.readthedocs.io/en/latest/api/utilities.html#optax.safe_increment) does.
+//! Use real floating-point parameters and gradients with matching leaf shapes. Per-leaf moments and norms use `f32`
+//! arithmetic for gradients of type `f32` or narrower (e.g., `bf16`) and `f64` for `f64` gradients.
+//! [`ClipByGlobalNorm`] accumulates its global norm in `f64` if any gradient leaf is `f64`. Transformations return
+//! updates in the data types of their gradient leaves.
+//!
+//! Initialization determines the storage type of each statistic from the parameters and any explicit storage settings.
+//! Each update preserves those types so that a compiled step can take the previous state as input. Step counts are
+//! rank-0 `i32` arrays that saturate at `i32::MAX`.
 //!
 //! # Example
 //!
@@ -72,15 +65,18 @@
 //! let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
 //! let mut parameters = Array::vector(vec![0.0f32, 1.0])?;
 //! let mut state = optimizer.initialize(&parameters)?;
+//!
 //! for _ in 0..200 {
 //!     let (_, gradients) = differentiate_at(parameters.clone()).value_and_gradient(|parameters| {
 //!         let residuals = Sub::sub(&parameters, &parameters.fill_like(3.0f32)?)?;
 //!         Mul::mul(&residuals, &residuals)?.reduce(&[0], ReductionKind::Sum)
 //!     })?;
+//!
 //!     let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
 //!     parameters = apply_updates(parameters, updates)?;
 //!     state = next_state;
 //! }
+//!
 //! assert!(parameters.elements::<f32>()?.iter().all(|parameter| (parameter - 3.0).abs() < 0.1));
 //! # Ok(())
 //! # }
@@ -159,52 +155,46 @@ pub enum OptimizerError {
     MissingArgument { message: String },
 }
 
-/// Leaf value bound that every optimizer in this crate requires, so that generic code can state one bound instead of
-/// the list of capabilities that optimizers use. It groups the array capabilities of [`ArrayOperations`] over
-/// [`ArrayType`] with the ability of the value's [`Domain`](ryft_core::Value::Domain) to [`Fill`] rank-0 `i32`
-/// arrays, which optimizers use to create step counts without an exemplar of the same shape. It is implemented
-/// automatically for every value that satisfies these bounds (e.g., host [`Array`](ryft_core::Array)s, the tracers of
-/// staging and differentiation over them, and the values that compiled functions of backend crates are traced with),
-/// and so it must never be implemented manually.
+/// Array operations used by the built-in optimizers. In addition to [`ArrayOperations`] over [`ArrayType`], the
+/// [`Domain`](ryft_core::Value::Domain) must be able to [`Fill`] a rank-0 `i32` array. This lets an optimizer create a
+/// step count even when none of the parameters has that shape or data type.
+///
+/// The blanket implementation covers all values with those capabilities, including host [`Array`](ryft_core::Array)s
+/// and tracers for staging and differentiation. Generic callers can use this bound directly.
 pub trait OptimizerValue: ArrayOperations<Type = ArrayType, Domain: Fill<i32, Self>> {}
 
 impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain: Fill<i32, P> {}
 
-/// Pure gradient transformation, which is the analogue of the Optax
-/// [`GradientTransformationExtraArgs`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.GradientTransformationExtraArgs).
-/// [`Self::initialize`] creates the state of the transformation for a parameter structure, and [`Self::update`] maps
-/// gradients, the current state, the current parameters, and optional [`UpdateArguments`] to updates and the next
-/// state. Neither function mutates the optimizer or its inputs, so an optimizer is a description of an update rule
-/// that can be shared, cloned, and reused for several parameter structures. Updates are not applied to the parameters
-/// by the optimizer itself. The caller adds them with [`apply_updates`], which keeps the convention of Optax that
-/// updates are added (i.e., a gradient descent step produces negative updates).
+/// A pure gradient transformation. [`Self::initialize`] creates the initial state for a parameter structure.
+/// [`Self::update`] maps gradients, the current state, the parameters, and optional [`UpdateArguments`] to updates and
+/// the next state. The optimizer stores the update rule, so callers can reuse it with independent states for different
+/// parameter structures.
+///
+/// The caller adds the updates to the parameters with [`apply_updates`]. For example, gradient descent returns the
+/// gradient multiplied by the negative learning rate.
 ///
 /// # State Threading
 ///
-/// The state is threaded explicitly by the caller, which passes the state returned by one update to the next one. The
-/// state is itself a [`Parameterized`] structure over the same leaf type as the parameters, so that it can cross the
-/// boundary of a compiled training step as an input and an output, be differentiated around, and be checkpointed
-/// leaf by leaf through [`Parameterized::named_parameters`]. Inside a compiled step, the whole update is traced into
-/// array operations. In particular, optimizers never read values back to the host and express data dependent behavior
-/// (e.g., skipping a step whose gradients are not finite) with staged operations such as selections.
+/// The caller passes the state returned by each update to the next one. This [`Parameterized`] structure has the same
+/// leaf type as the parameters. It can cross a compiled function boundary, participate in differentiation, and be
+/// checkpointed by path through [`Parameterized::named_parameters`]. Optimizers express decisions that depend on array
+/// values with operations such as selection so that a compiled step need not read values back to the host.
 ///
 /// # State Structure
 ///
-/// The state type [`Self::State`] is generic over the parameter structure `S`, and per-leaf statistics are stored as
-/// values of type `S` that have the structure of the parameters. The leaves of a state are therefore named by the
-/// paths of the parameters, and a gradient structure that has a different structure than the state (e.g., a vector
-/// with another length or a map with other keys) is rejected by [`Self::update`] with
-/// [`OptimizerError::StructureMismatch`]. Gradients and parameters must have the same structure as each other, which
-/// [`Self::update`] validates in the same way.
+/// [`Self::State`] is generic over the parameter structure `S`. Per-leaf statistics stored as values of type `S`
+/// inherit the paths of the parameters. Gradients, parameters, and corresponding per-leaf statistics must have the same
+/// leaf paths in the same order. [`Self::update`] reports [`OptimizerError::StructureMismatch`] for mismatches such as
+/// different vector lengths or different map keys.
 pub trait Optimizer<P: Parameter> {
     /// State threaded between updates for the parameter structure `S`. It is a [`Parameterized`] structure so that it
     /// can cross compiled function boundaries and be checkpointed by path. Stateless optimizers use the unit type
     /// `()`, which has no leaves, and stateful ones store their per-leaf statistics as values of type `S`.
     type State<S: Parameterized<P>>: Parameterized<P>;
 
-    /// Creates the initial state of this optimizer for `parameters`. Only the types of the leaves (i.e., their shapes
-    /// and data types) and the structure affect the state, and the leaf values are never read.
+    /// Creates the initial state for `parameters`. Most statistics start at a constant with the shape of each
+    /// parameter. Some optimizers retain the parameter values themselves. For example, [`Prodigy`] measures changes
+    /// from the initial parameters, and [`ScheduleFree`] initializes its iterates with them.
     ///
     /// # Errors
     ///
@@ -237,17 +227,15 @@ pub trait Optimizer<P: Parameter> {
     ) -> Result<(S, Self::State<S>), OptimizerError>;
 }
 
-/// Optional arguments of [`Optimizer::update`] beyond the gradients, the state, and the parameters, which are the
-/// analogue of the keyword arguments that Optax passes to a
-/// [`GradientTransformationExtraArgs`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.GradientTransformationExtraArgs)
-/// (i.e., `value`, `grad`, and `value_fn`). Optax differentiates `value_fn` itself where it needs gradients at other
-/// parameters (e.g., in its zoom line search), which this crate cannot do for an arbitrary leaf type, so a caller
-/// provides the value and the gradients of the objective at other parameters as one more function. Every argument is
-/// borrowed and may be absent. Transformations that need an argument read it with [`Self::validate_value`],
-/// [`Self::validate_gradients`], [`Self::validate_objective`], or [`Self::validate_objective_with_gradients`], which
-/// return [`OptimizerError::MissingArgument`] when it is absent, and transformations that do not need it ignore it.
-/// Combinators pass the same arguments to every optimizer that they apply.
+/// Optional inputs to [`Optimizer::update`]. All inputs are borrowed. A transformation can request the current
+/// objective value, the original gradients, or a function that evaluates the objective at trial parameters. Since the
+/// optimizer cannot differentiate a function for an arbitrary leaf type, callers can also supply a function that
+/// returns both the value and the gradients at a trial point.
+///
+/// Transformations check for required inputs with [`Self::validate_value`], [`Self::validate_gradients`],
+/// [`Self::validate_objective`], and [`Self::validate_objective_with_gradients`]. These functions return
+/// [`OptimizerError::MissingArgument`] for absent inputs. [`Chain`] forwards the arguments to both optimizers, while
+/// [`Masked`] adapts them to the selected leaves.
 pub struct UpdateArguments<'o, P, S> {
     /// Value of the objective at the current parameters, which is a rank-0 array.
     value: Option<&'o P>,
@@ -380,12 +368,10 @@ impl<P, S> Default for UpdateArguments<'_, P, S> {
     }
 }
 
-/// Adds `updates` to `parameters` leaf by leaf and returns the updated parameters, which is the analogue of
-/// [`optax.apply_updates`](https://optax.readthedocs.io/en/latest/api/apply_updates.html#optax.apply_updates). Each
-/// parameter and its update are added in the wider of their two data types (i.e., the data type of the update when the
-/// data type of the parameter can be promoted to it, and the data type of the parameter otherwise), and the sum is
-/// converted to the data type of the parameter, so that the result is rounded once. Updates computed in a wider data
-/// type (e.g., `f32` updates of `bf16` parameters) therefore produce parameters of the original data type.
+/// Adds `updates` to `parameters` leaf by leaf and returns the result in the original parameter data types. When a
+/// parameter can be promoted to the data type of its update, the addition uses the update type. Otherwise it uses the
+/// parameter type. For example, adding an `f32` update to a `bf16` parameter rounds the sum to `bf16` without first
+/// rounding the update.
 ///
 /// # Errors
 ///
@@ -408,13 +394,10 @@ pub fn apply_updates<P: OptimizerValue, S: Parameterized<P>>(parameters: S, upda
     Ok(S::from_parameters(structure, parameters)?)
 }
 
-/// Returns the moving average `α · new + (1 - α) · old` of the parameters `new_parameters` and their previous average
-/// `old_parameters` with the step size `α`, leaf by leaf, which is the analogue of
-/// [`optax.incremental_update`](
-/// https://optax.readthedocs.io/en/latest/api/apply_updates.html#optax.incremental_update). It tracks an exponential
-/// moving average of the parameters (i.e., Polyak averaging), for evaluation or for the target network of temporal
-/// difference learning. The average is computed in the statistic data type of every leaf of `old_parameters` (refer
-/// to the [crate documentation](crate#numerics)) and returned in its data type.
+/// Returns the moving average `α · new + (1 − α) · old` of `new_parameters` and `old_parameters` with step size `α`
+/// given by `step_size`. Each leaf uses the [statistic data type](crate#numerics) of the corresponding old parameter
+/// for the computation and its original data type for the result. This supports Polyak averaging for evaluation or for
+/// a target network in temporal difference learning.
 ///
 /// # Errors
 ///
@@ -448,11 +431,8 @@ pub fn incremental_update<P: OptimizerValue, S: Parameterized<P>>(
 }
 
 /// Returns `new_parameters` when the rank-0 integer step count `steps` is a multiple of `update_period` and
-/// `old_parameters` otherwise, which is the analogue of
-/// [`optax.periodic_update`](https://optax.readthedocs.io/en/latest/api/apply_updates.html#optax.periodic_update). It
-/// keeps a slow copy of the parameters that is refreshed every `update_period` steps (e.g., the target network of
-/// temporal difference learning). The choice is made with array operations, so it is staged inside compiled training
-/// steps.
+/// `old_parameters` otherwise. This can refresh a target network every `update_period` steps. The comparison uses array
+/// operations so it can run inside a compiled training step. The count is converted to `i32` before the comparison.
 ///
 /// # Errors
 ///
@@ -512,10 +492,8 @@ pub(crate) fn initial_count<P: OptimizerValue, S: Parameterized<P>>(
     zero_count_like(exemplar)
 }
 
-/// Returns the step count `count` incremented by one, or `count` itself when it is already `i32::MAX`, which is the
-/// analogue of [`optax.safe_increment`](
-/// https://optax.readthedocs.io/en/latest/api/utilities.html#optax.safe_increment) for rank-0 `i32` counts. The
-/// increment is selected with array operations, so it is staged inside compiled training steps.
+/// Increments the rank-0 `i32` step count `count`, saturating at `i32::MAX`. The selection uses array operations so
+/// that the increment can run inside compiled training steps.
 pub(crate) fn increment_count<P: OptimizerValue>(count: &P) -> Result<P, OptimizerError> {
     // Signed integer additions wrap, so the wrapped sum at the maximum is computed but never selected.
     let maximum = count.fill_like(i32::MAX)?;
@@ -621,29 +599,27 @@ pub(crate) fn filled_statistics<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(parameters.parameter_structure(), statistics)?)
 }
 
-/// Returns the exponential moving average update `(1 - decay) · value + decay · moment`, which is the operation order
-/// of `optax.tree.update_moment` (whose `value` is a gradient for first moments and a squared gradient for second
-/// moments). Both arrays must have the same data type.
+/// Returns the exponential moving average `(1 − decay) · value + decay · moment`. For a first moment, `value` is a
+/// gradient. For a second moment, it is the squared gradient. Both inputs must have the same data type.
 pub(crate) fn update_moment<P: OptimizerValue>(value: &P, moment: &P, decay: f64) -> Result<P, OptimizerError> {
     Ok(Add::add(&Mul::mul(&value.fill_like(1.0 - decay)?, value)?, &Mul::mul(&value.fill_like(decay)?, moment)?)?)
 }
 
-/// Returns the rank-0 bias correction `1 - decayᵗ` of exponential moving averages with `decay` after `t` updates,
-/// where `step` is the rank-0 `f32` step count `t`, which is the denominator of `optax.tree.bias_correction`.
+/// Returns the bias correction factor `1 − decayᵗ` for an exponential moving average after `t` updates. The step count
+/// `step` is a rank-0 `f32` array.
 pub(crate) fn bias_correction<P: OptimizerValue>(step: &P, decay: f64) -> Result<P, OptimizerError> {
     Ok(Sub::sub(&step.fill_like(1f64)?, &step.fill_like(decay)?.pow(step)?)?)
 }
 
-/// Returns `moment` divided by the rank-0 bias `correction` (refer to [`bias_correction`]), which is converted to the
-/// data type of `moment` first, as `optax.tree.bias_correction` does.
+/// Returns `moment` divided by the rank-0 factor from [`bias_correction`], converting `correction` to the data type of
+/// `moment` before division.
 pub(crate) fn bias_corrected<P: OptimizerValue>(moment: &P, correction: &P) -> Result<P, OptimizerError> {
     Ok(Div::div(moment, &convert_to(correction, moment.r#type().data_type())?)?)
 }
 
-/// Returns the rank-0 inner product `Σᵢ ⟨leftᵢ, rightᵢ⟩` of the leaves `left` and `right` (which have the same
-/// shapes in the same order), accumulated in `f32`, or in `f64` when any leaf is `f64`, which is
-/// `optax.tree.real(optax.tree.vdot(left, right))` for real leaves. `name` names the inner product in the error that
-/// is returned when there are no leaves.
+/// Returns the rank-0 inner product `Σᵢ ⟨leftᵢ, rightᵢ⟩` of corresponding real leaves of `left` and `right`. The leaves
+/// must have matching shapes in the same order. Accumulation uses `f64` if any leaf is `f64` and `f32` otherwise. The
+/// error for an empty input identifies the product by `name`.
 pub(crate) fn inner_product<P: OptimizerValue>(name: &str, left: &[P], right: &[P]) -> Result<P, OptimizerError> {
     validate_leaf_count(name, left.len(), right.len())?;
     let statistic_type = if left.iter().chain(right).any(|leaf| leaf.r#type().data_type() == DataType::F64) {
@@ -738,10 +714,9 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Stateless test transformation that reads every [`UpdateArguments`] field, which tests use to check that
-    /// combinators and wrappers forward their arguments. The update of every leaf is the sum of the leaf of the
-    /// argument gradients at the same position, the argument value, and the objective at the parameters, so every field
-    /// affects the result. Leaves must be rank-0.
+    /// Stateless transformation for testing how combinators and wrappers forward [`UpdateArguments`]. Each rank-0
+    /// update adds the corresponding original gradient, the supplied objective value, and the objective evaluated at
+    /// the parameters.
     pub(crate) struct ArgumentProbe;
 
     impl<P: OptimizerValue> Optimizer<P> for ArgumentProbe {
@@ -772,12 +747,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// Initial leaves of the parameters of the Optax parity tests (refer to [`parity_parameters`]), which are the
-    /// vector `bias` with three elements followed by the row-major 2 × 3 matrix `weights`.
+    /// Initial values for [`parity_parameters`], with the three elements of `bias` followed by the six elements of the
+    /// 2 × 3 matrix `weights` in row-major order.
     pub(crate) const PARITY_PARAMETERS: [f32; 9] = [0.5, -1.0, 2.0, 1.0, -0.5, 0.25, -2.0, 1.5, 0.75];
 
-    /// Gradients of the four steps of the Optax parity tests, in the leaf order of [`PARITY_PARAMETERS`]. They differ
-    /// between steps, include negative values, and most elements change sign between some pair of steps.
+    /// Gradients for four successive steps in the leaf order of [`PARITY_PARAMETERS`]. Most elements change sign
+    /// between steps.
     pub(crate) const PARITY_GRADIENTS: [[f32; 9]; 4] = [
         [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
         [-0.05, 0.25, 0.1, 0.2, 0.3, -0.4, 0.1, -0.2, 0.35],
@@ -785,12 +760,12 @@ pub(crate) mod tests {
         [0.2, 0.15, -0.35, 0.1, -0.3, 0.05, -0.45, 0.2, 0.3],
     ];
 
-    /// Curvatures `c` of the quadratic objective `f(x) = Σᵢ ½ · cᵢ · (xᵢ - 1)²` of the Optax parity tests (refer to
-    /// [`parity_quadratic`]), in the leaf order of [`PARITY_PARAMETERS`].
+    /// Curvatures `c` of the objective `f(x) = Σᵢ ½ · cᵢ · (xᵢ − 1)²` used by [`parity_quadratic`], in the leaf order
+    /// of [`PARITY_PARAMETERS`].
     pub(crate) const PARITY_CURVATURES: [f32; 9] = [1.0, 2.0, 3.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-    /// Parameter structure of the Optax parity tests, whose leaves are `bias` (a vector) and `weights` (a matrix), in
-    /// this order, which is also the order in which `jax.tree.leaves` visits the keys of the same Python `dict`.
+    /// Parameter structure shared by the reference tests. The map visits the vector `bias` before the matrix `weights`,
+    /// matching the order of the reference values.
     pub(crate) type ParityParameters = BTreeMap<&'static str, Array>;
 
     /// Returns the parity parameter structure whose nine leaf elements are `elements`, in the order of
@@ -809,10 +784,8 @@ pub(crate) mod tests {
         parameters.values().flat_map(|leaf| leaf.elements::<f32>().unwrap()).collect()
     }
 
-    /// Returns the updates that `optimizer` computes for the [`PARITY_GRADIENTS`] in order, starting from its initial
-    /// state for the [`PARITY_PARAMETERS`], where each update is applied with [`apply_updates`] before the next step
-    /// (so that weight decay and other rules that read the parameters see them change). This is the loop of the Optax
-    /// generator scripts, which call `optax.apply_updates` in the same way.
+    /// Returns the updates for [`PARITY_GRADIENTS`] starting from [`PARITY_PARAMETERS`]. Each step applies its updates
+    /// with [`apply_updates`] so that weight decay and other rules that depend on parameter values see the changes.
     pub(crate) fn parity_updates<O: Optimizer<Array>>(optimizer: &O) -> Vec<Vec<f32>> {
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -827,8 +800,8 @@ pub(crate) mod tests {
         updates
     }
 
-    /// Returns the value and the gradients of the quadratic objective `f(x) = Σᵢ ½ · cᵢ · (xᵢ - 1)²` of the Optax
-    /// parity tests at `parameters`, where `c` is [`PARITY_CURVATURES`].
+    /// Returns the value and gradients of the quadratic objective `f(x) = Σᵢ ½ · cᵢ · (xᵢ − 1)²` at `parameters`, with
+    /// curvatures `c` from [`PARITY_CURVATURES`].
     pub(crate) fn parity_quadratic(parameters: &ParityParameters) -> Result<(Array, ParityParameters), OptimizerError> {
         let curvatures = parity_parameters(&PARITY_CURVATURES);
         let mut value = Array::scalar(0.0f32)?;
@@ -869,23 +842,23 @@ pub(crate) mod tests {
         updates
     }
 
-    /// Default relative tolerance of the Optax parity tests, which allows for the different association of `f32`
-    /// operations in XLA and in this crate over a few steps.
+    /// Relative tolerance for differences in the association of `f32` operations between the reference computation and
+    /// the eager implementation over several steps.
     pub(crate) const PARITY_RELATIVE_TOLERANCE: f32 = 1e-5;
 
-    /// Absolute tolerance floor of the Optax parity tests, which applies to values near zero.
+    /// Absolute tolerance for reference values near zero.
     pub(crate) const PARITY_ABSOLUTE_TOLERANCE: f32 = 1e-6;
 
-    /// Asserts that every element of `actual` matches the element of `expected` (values returned by Optax) at the same
-    /// position within [`PARITY_RELATIVE_TOLERANCE`] (refer to [`assert_parity_with_tolerance`]).
+    /// Compares the rows of `actual` and `expected` with [`assert_parity_with_tolerance`] using
+    /// [`PARITY_RELATIVE_TOLERANCE`].
     #[track_caller]
     pub(crate) fn assert_parity<A: AsRef<[f32]>, E: AsRef<[f32]>>(actual: &[A], expected: &[E]) {
         assert_parity_with_tolerance(actual, expected, PARITY_RELATIVE_TOLERANCE);
     }
 
-    /// Asserts that `actual` and `expected` (values returned by Optax) have the same shape and that every element of
-    /// `actual` is within `relative_tolerance · |expected| + PARITY_ABSOLUTE_TOLERANCE` of the corresponding element
-    /// of `expected`. Non-finite values must match exactly (with every `NaN` matching every other `NaN`).
+    /// Checks that `actual` and `expected` have the same shape and corresponding elements differ by at most
+    /// `relative_tolerance · |expected| + PARITY_ABSOLUTE_TOLERANCE`. Infinities must match in sign, and NaNs match
+    /// only other NaNs.
     #[track_caller]
     pub(crate) fn assert_parity_with_tolerance<A: AsRef<[f32]>, E: AsRef<[f32]>>(
         actual: &[A],

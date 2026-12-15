@@ -48,10 +48,9 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
     }
 }
 
-/// L-BFGS optimizer of [Liu and Nocedal (1989)](https://doi.org/10.1007/BF01589116), which preconditions the gradients
-/// with a limited memory approximation of the inverse Hessian and chooses its step sizes with a line search, and which
-/// is the analogue of [`optax.lbfgs`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.lbfgs). Its
-/// update is
+/// L-BFGS optimizer of [Liu and Nocedal (1989)](https://doi.org/10.1007/BF01589116). It preconditions the gradients
+/// with a limited memory approximation of the inverse Hessian and optionally chooses its step sizes with a line search.
+/// Its update is
 ///
 /// ```text
 /// sₜ = θₜ₋₁ − θₜ₋₂
@@ -79,13 +78,10 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// `false` uses `γₜ = 1`, and [`Self::with_linesearch`] replaces the line search (e.g., with
 /// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch)) or removes it.
 ///
-/// The line search needs the [`UpdateArguments`] that it documents (e.g., the value and the gradients of the objective
-/// at the current parameters and the objective with its gradients for the zoom line search). Optax applies
-/// `optax.scale(-1)` without a learning rate, where this optimizer applies the constant learning rate `1` with a
-/// [`ScaleBySchedule`], which adds a step count to the state and gives the same updates.
-///
-/// It is the chain of [`ScaleByLbfgs`], [`ScaleBySchedule::learning_rate`], and the optional line search (e.g.,
-/// [`ScaleByZoomLinesearch`]).
+/// The optimizer chains [`ScaleByLbfgs`], [`ScaleBySchedule::learning_rate`], and the optional line search. The
+/// schedule keeps a step count in the state even at the default constant learning rate of `1`, which simply negates the
+/// direction. The required [`UpdateArguments`] depend on the line search. For example, [`ScaleByZoomLinesearch`] needs
+/// the value and gradients at the current parameters and a function that evaluates both at trial parameters.
 ///
 /// # References
 ///

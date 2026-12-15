@@ -1,6 +1,6 @@
 //! Wrappers that apply another optimizer only when a condition holds.
 //!
-//! [`ApplyIfFinite`] skips the updates of another optimizer whose gradients are not finite, and
+//! [`ApplyIfFinite`] skips consecutive updates with non-finite gradients up to a configurable limit.
 //! [`ConditionallyTransform`] and [`ConditionallyMask`] apply another optimizer only at the steps that a
 //! [`StepCondition`] selects, passing the updates through unchanged or replacing them with zeros at all other steps.
 
@@ -17,23 +17,20 @@ use super::select_structure;
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ApplyIfFinite`], which is the analogue of
-    /// [`optax.ApplyIfFiniteState`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.ApplyIfFiniteState).
-    /// It holds counts of the updates whose gradients were not finite, whether the gradients of the last update were
-    /// finite, and the state `S` of the wrapped optimizer, whose leaf paths start with `$.inner_state`.
+    /// State of [`ApplyIfFinite`]. It records whether the last gradients were finite, counts consecutive and total
+    /// updates with non-finite gradients, and holds the state `S` of the wrapped optimizer. The paths of the leaves of
+    /// `S` start with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ApplyIfFiniteState<P, S> with family ApplyIfFiniteStateFamily {
-        /// Rank-0 `i32` array that holds the number of consecutive updates whose gradients were not finite, up to and
-        /// including the last one, which is the `notfinite_count` of Optax.
+        /// Rank-0 `i32` array that counts consecutive updates with non-finite gradients up to and including the last
+        /// update.
         not_finite_count: P,
 
         /// Rank-0 boolean array that holds whether the gradients of the last update were finite, which is `true`
         /// before the first update.
         last_finite: P,
 
-        /// Rank-0 `i32` array that holds the total number of updates whose gradients were not finite, which is the
-        /// `total_notfinite` of Optax.
+        /// Rank-0 `i32` array that counts all updates with non-finite gradients.
         total_not_finite_count: P,
 
         /// State of the wrapped optimizer.
@@ -68,19 +65,15 @@ impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
     }
 }
 
-/// Optimizer that applies another optimizer only when all gradients are finite, which is the analogue of
-/// [`optax.apply_if_finite`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.apply_if_finite).
-/// When any element of any gradient leaf is NaN or infinite, the updates are all zero and the state of the inner
-/// optimizer is returned unchanged, unless more than the maximum number of consecutive updates (i.e., the
-/// `max_consecutive_errors` of Optax) had gradients that were not finite, in which case the inner optimizer is applied
-/// regardless. Otherwise, the updates and the state of the inner optimizer are returned. The state counts the
-/// consecutive and the total number of updates whose gradients were not finite, as described in
-/// [`ApplyIfFiniteState`].
+/// Optimizer that skips up to [`Self::maximum_consecutive_errors()`] consecutive updates whose gradients contain a NaN
+/// or an infinity. A skipped step returns zero updates and preserves the state of the wrapped optimizer. Once the limit
+/// is exceeded, the wrapper applies the inner optimizer even to non-finite gradients. A step with finite gradients
+/// always applies the inner optimizer and resets the consecutive count. [`ApplyIfFiniteState`] also tracks the total
+/// number of steps with non-finite gradients.
 ///
-/// The decision is made with array operations (i.e., the inner update is always computed and its results are
-/// selected), so it is staged rather than taken on the host inside compiled training steps. This is useful with mixed
-/// precision training, where an occasional overflowing gradient should skip a step instead of corrupting the optimizer
-/// state.
+/// The inner update is computed on every step. Array operations select which results to keep, so this decision can be
+/// staged inside compiled training steps. In mixed precision training this lets the optimizer skip an occasional
+/// overflowing gradient without corrupting its state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplyIfFinite<O> {
     /// Optimizer that is applied when all gradients are finite.
@@ -192,12 +185,10 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     }
 }
 
-/// Condition on the step count under which [`ConditionallyTransform`] and [`ConditionallyMask`] apply the optimizer
-/// that they wrap, which is the analogue of the
-/// [`optax.ConditionFn`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.ConditionFn)
-/// protocol. Conditions are evaluated with array operations, so that they are staged inside compiled training steps
-/// rather than read back to the host, and so they are implemented for types (e.g., a unit struct per condition) rather
-/// than for closures, whose argument types could not vary with the leaf type `P`.
+/// Condition on the step count that determines when [`ConditionallyTransform`] and [`ConditionallyMask`] apply the
+/// wrapped optimizer. A condition computes a boolean with array operations so it can run inside a compiled step without
+/// reading the count back to the host. Implement this trait on a type (e.g., a unit struct) so the same condition can
+/// accept any leaf type `P` in [`Self::evaluate`].
 pub trait StepCondition {
     /// Returns whether the wrapped optimizer is applied at `step`, as a rank-0 boolean array.
     ///
@@ -219,11 +210,8 @@ impl<C: StepCondition> StepCondition for &C {
 }
 
 parameterized_state! {
-    /// State of [`ConditionallyTransform`], which is the analogue of
-    /// [`optax.ConditionallyTransformState`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.ConditionallyTransformState).
-    /// It holds the state `S` of the wrapped optimizer, whose leaf paths start with `$.inner_state`, and the step
-    /// count.
+    /// State of [`ConditionallyTransform`]. It holds the state `S` of the wrapped optimizer, whose leaf paths start
+    /// with `$.inner_state`, and the step count.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ConditionallyTransformState<P, S> with family ConditionallyTransformStateFamily {
         /// State of the wrapped optimizer, which is updated only at the steps at which the condition holds.
@@ -248,15 +236,12 @@ impl<P: Parameter, S> ConditionallyTransformState<P, S> {
     }
 }
 
-/// Optimizer that applies another optimizer only at the steps at which a [`StepCondition`] holds and passes the
-/// updates through unchanged at all other steps, which is the analogue of
-/// [`optax.conditionally_transform`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.conditionally_transform).
-/// The state of the wrapped optimizer is updated only at the steps at which the condition holds, and the step count
-/// increases at every step. The condition sees the step count only (i.e., `forward_extra_args=False` in Optax).
+/// Optimizer that applies the wrapped optimizer when a [`StepCondition`] holds. On other steps it passes the incoming
+/// updates through unchanged and keeps the previous state of the wrapped optimizer. The condition receives only the
+/// step count, which advances on every step.
 ///
-/// The inner update is always computed and its results are selected, rather than skipped with `lax.cond`, so that the
-/// condition is staged inside compiled training steps.
+/// The inner update is computed on every step. Array operations select which results to keep, so the condition can be
+/// staged inside compiled training steps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionallyTransform<O, C> {
     /// Optimizer that is applied at the steps at which the condition holds.
@@ -314,10 +299,8 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
 }
 
 parameterized_state! {
-    /// State of [`ConditionallyMask`], which is the analogue of
-    /// [`optax.ConditionallyMaskState`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.ConditionallyMaskState).
-    /// It holds the step count and the state `S` of the wrapped optimizer, whose leaf paths start with `$.inner_state`.
+    /// State of [`ConditionallyMask`]. It holds the step count and the state `S` of the wrapped optimizer, whose leaf
+    /// paths start with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ConditionallyMaskState<P, S> with family ConditionallyMaskStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far, whether or not the condition held.
@@ -342,10 +325,9 @@ impl<P: Parameter, S> ConditionallyMaskState<P, S> {
     }
 }
 
-/// Optimizer that applies another optimizer only at the steps at which a [`StepCondition`] holds and returns zero
-/// updates at all other steps, which is the analogue of [`optax.conditionally_mask`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.conditionally_mask). It differs from
-/// [`ConditionallyTransform`] only in the updates that it returns when the condition does not hold.
+/// Optimizer that applies the wrapped optimizer when a [`StepCondition`] holds. On other steps it returns zero updates
+/// and keeps the previous state of the wrapped optimizer. [`ConditionallyTransform`] passes the incoming updates
+/// through unchanged on those steps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionallyMask<O, C> {
     /// Optimizer that is applied at the steps at which the condition holds.

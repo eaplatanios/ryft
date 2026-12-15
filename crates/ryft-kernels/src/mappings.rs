@@ -452,8 +452,9 @@ impl BlockMapping {
     /// Use the owning call's grid after specialization. Both [separable](Self::tiling_axes) and
     /// [mixed-radix](Self::has_mixed_radix_tiling) starts are supported. Returns [`None`] for other expressions,
     /// unbound mapping inputs or dynamic grid sizes. Constant zero starts count as one position. A separable axis
-    /// indexed by an empty grid axis has zero positions. The counts bound each axis independently, so they do not prove
-    /// coverage or disjointness. The caller must check the final block against the array shape.
+    /// indexed by an empty grid axis has zero positions. Unused grid axes repeat the same blocks. The counts bound
+    /// each axis independently, so they do not prove coverage or disjointness. The caller must check the final block
+    /// against the array shape.
     pub fn tiling_counts(&self, grid: &Grid) -> Option<Vec<usize>> {
         if grid.axes().len() != self.program.input_ids().len() {
             return None;
@@ -465,7 +466,7 @@ impl BlockMapping {
         }
 
         let mut counts = Vec::with_capacity(self.block_shape.len());
-        self.visit_mixed_radix_tiling(grid, |count| counts.push(count)).then_some(counts)
+        self.visit_mixed_radix_tiling(grid, false, |count| counts.push(count)).then_some(counts)
     }
 
     /// Returns whether every access through this mapping selects a complete aligned block of an array of `shape`.
@@ -497,11 +498,12 @@ impl BlockMapping {
     /// can use this proof to rule out overlapping windows across iterations. Qualification must still check the array
     /// bounds, masking policy and coverage of the actual array.
     pub fn has_mixed_radix_tiling(&self, grid: &Grid) -> bool {
-        self.visit_mixed_radix_tiling(grid, |_| {})
+        self.visit_mixed_radix_tiling(grid, true, |_| {})
     }
 
-    /// Reports each axis as its digits are checked. Discard every count if a later check fails.
-    fn visit_mixed_radix_tiling(&self, grid: &Grid, mut visit: impl FnMut(usize)) -> bool {
+    /// Reports each axis as its digits are checked. Discard every count if a later check fails. Only the disjointness
+    /// proof needs every varying grid coordinate to contribute to a start.
+    fn visit_mixed_radix_tiling(&self, grid: &Grid, disjoint: bool, mut visit: impl FnMut(usize)) -> bool {
         let Some(extents) = grid.static_extents() else { return false };
         if extents.len() < 2 || extents.len() != self.program.input_ids().len() || extents.contains(&0) {
             return false;
@@ -597,12 +599,13 @@ impl BlockMapping {
         }
 
         mixed
-            && self
-                .program
-                .input_ids()
-                .iter()
-                .zip(extents)
-                .all(|(input, extent)| extent == 1 || used[input.index()])
+            && (!disjoint
+                || self
+                    .program
+                    .input_ids()
+                    .iter()
+                    .zip(extents)
+                    .all(|(input, extent)| extent == 1 || used[input.index()]))
             && self.program.instructions().iter().all(|instruction| used[instruction.outputs()[0].index()])
     }
 
@@ -2109,6 +2112,15 @@ mod tests {
         assert!(repeated.has_complete_tiles(&grid, &[3, 2]));
         let empty = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(0)]).unwrap();
         assert!(!repeated.has_complete_tiles(&empty, &[3, 2]));
+
+        // Columns share a row window. Its last row is in bounds, but the windows are not disjoint.
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::parallel(5), GridAxis::parallel(3)]).unwrap();
+        let row = GridCoordinate(0) * Constant(3) + GridCoordinate(2);
+        let shared = indexed_mapping(&grid, vec![4, 8], vec![row, Constant(0)]);
+        assert_eq!(shared.tiling_counts(&grid), Some(vec![6, 1]));
+        assert!(shared.has_complete_tiles(&grid, &[24, 8]));
+        assert!(!shared.has_complete_tiles(&grid, &[23, 8]));
+        assert!(!shared.has_mixed_radix_tiling(&grid));
     }
 
     #[test]

@@ -34,9 +34,8 @@ impl<P: Parameter, S> ZeroNansState<P, S> {
     }
 }
 
-/// Transformation that replaces the NaN elements of the updates with zeros, which is the analogue of
-/// [`optax.zero_nans`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.zero_nans). Its state
-/// records for every leaf whether its last updates had any NaN elements, which starts at `false`.
+/// Transformation that replaces each NaN in the updates with zero. Its [`ZeroNansState`] records whether the last
+/// update of each leaf contained any NaNs. All flags start at `false`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ZeroNans;
 
@@ -95,13 +94,12 @@ impl<P: OptimizerValue> Optimizer<P> for ZeroNans {
     }
 }
 
-/// Transformation that changes every update that would make a parameter negative into the update that makes it zero,
-/// which is the analogue of
-/// [`optax.keep_params_nonnegative`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.keep_params_nonnegative).
-/// For an update `u` of a parameter `θ`, it returns `-θ` where `θ + u < 0` and `u` elsewhere. It does not make
-/// negative parameters non-negative unless their updates do, so the parameters should start non-negative. This
-/// transformation is stateless.
+/// Stateless transformation that clips each update to keep the corresponding parameter non-negative. For a parameter
+/// `θ` and an update `u`, it returns `−θ` when `θ + u < 0` and `u` otherwise. This also corrects an initially negative
+/// parameter if the original update would leave it negative.
+///
+/// The correction is returned in the data type of the update. If that data type cannot represent `−θ` exactly, rounding
+/// can leave a residual of either sign after [`apply_updates`](crate::apply_updates).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeepParamsNonnegative;
 

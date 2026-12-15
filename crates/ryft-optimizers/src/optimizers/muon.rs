@@ -1,8 +1,7 @@
 //! Optimizers that orthogonalize the momentum of matrix parameters.
 //!
-//!   - **Muon:** [`Muon`] orthogonalizes the momentum of the matrix leaves with Newton–Schulz iterations (refer to
-//!     [`ScaleByMuon`]) and updates all other leaves with AdamW, in the style of
-//!     [`optax.contrib.muon`](https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.muon).
+//!   - **Muon:** [`Muon`] uses Newton–Schulz iterations to orthogonalize the momentum of matrix leaves (refer to
+//!     [`ScaleByMuon`]) and updates all other leaves with [`AdamW`].
 //!   - **Dimuon:** [`Dimuon`] orthogonalizes the row and column conditioned momentum of LoRA factors (refer to
 //!     [`ScaleByDimuon`]) and adds global gradient clipping and a learning rate. It is an unofficial reconstruction of
 //!     the optimizer of Thinking Machines, whose formulation is unpublished.
@@ -63,10 +62,8 @@ impl<P: Parameter, S> MuonState<P, S> {
     }
 }
 
-/// Muon optimizer of [Jordan et al. (2024)](https://kellerjordan.github.io/posts/muon/), which updates every matrix
-/// leaf with its orthogonalized momentum and all other leaves with AdamW, and which is the analogue of
-/// [`optax.contrib.muon`](https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.muon). For a matrix
-/// leaf, its update is
+/// Muon optimizer of [Jordan et al. (2024)](https://kellerjordan.github.io/posts/muon/). It updates matrix leaves with
+/// their orthogonalized momentum and all other leaves with [`AdamW`]. For each matrix leaf it computes
 ///
 /// ```text
 /// μₜ = β · μₜ₋₁ + (1 − β) · gₜ
@@ -99,11 +96,11 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// the shape scaling with `s = ϱ · √max(fan in, fan out)` for the target root mean square `ϱ` of Liu et al. (2025), and
 /// [`Self::with_weight_decay`] and [`Self::with_weight_decay_mask`] set `λ` and the matrix leaves that decay.
 ///
-/// [`Self::with_epsilon`], [`Self::with_nesterov`], and [`Self::with_first_moment_data_type`] set the hyperparameters
-/// that Optax shares between Muon and AdamW for both, and [`Self::with_adam`] replaces the AdamW optimizer (e.g., to
-/// change its decay rates, its weight decay, or its learning rate). Optax applies the two parts with `optax.partition`,
-/// which this optimizer replaces with its own selection, because the partition depends on the ranks of the leaves
-/// rather than only on their paths. It needs no [`UpdateArguments`] and passes none to its parts.
+/// [`Self::with_epsilon`], [`Self::with_nesterov`], and [`Self::with_first_moment_data_type`] configure both Muon and
+/// AdamW. [`Self::with_adam`] replaces the AdamW optimizer (e.g., to change its decay rates, weight decay, or learning
+/// rate). Muon selects leaves itself because the default selection depends on their ranks, while
+/// [`Partition`](crate::Partition) selects leaves by path. Neither part requires [`UpdateArguments`], so Muon passes
+/// empty arguments to both.
 ///
 /// The matrix leaves are updated with the chain of [`ScaleByMuon`], the shape scaling, [`AddDecayedWeights`], and
 /// [`ScaleBySchedule::learning_rate`].
@@ -309,7 +306,7 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok(AddDecayedWeights::new(self.weight_decay.rate())?.with_mask(move |path| decaying.contains(path)))
     }
 
-    /// Returns `updates` scaled by the shapes of their leaves (i.e., `scale_by_shape` of Optax).
+    /// Returns `updates` scaled by the fan in and fan out of each matrix as specified by `dimension_numbers`.
     fn scale_by_shape<P: OptimizerValue>(
         &self,
         updates: SelectedLeaves<P>,

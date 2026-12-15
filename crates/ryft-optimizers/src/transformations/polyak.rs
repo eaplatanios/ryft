@@ -22,16 +22,14 @@ pub enum PolyakVariant {
     SpsPlus,
 }
 
-/// Transformation that scales the updates by the Polyak step size, which is the analogue of
-/// [`optax.scale_by_polyak`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_polyak).
-/// It requires the value `f` of the objective at the current parameters, which it reads with
-/// [`UpdateArguments::validate_value`]. For the updates `g` with the squared global norm `‖g‖²`, the minimum `f*` of
-/// the objective, and `ε`, the step size is `min((f - f*) / (‖g‖² + ε), η_max)` with the maximum learning rate `η_max`,
-/// or `0` when `‖g‖² + ε` is at most the machine epsilon of `f64`, and the updates are scaled by it. With
-/// [`PolyakVariant::SpsPlus`], negative gaps `f - f*` are clamped to zero. The defaults are `f* = 0`, `η_max = 1`, and
-/// `ε = 0` with [`PolyakVariant::Sps`]. Note that the step size is positive, so the updates descend only when the
-/// gradients were negated before (e.g., by a negative learning rate, as in [`PolyakSgd`](crate::PolyakSgd)). This
-/// transformation is stateless.
+/// Stateless transformation that scales the updates `g` by the Polyak step size. It reads the objective value `f` at
+/// the current parameters with [`UpdateArguments::validate_value`]. Given the minimum `f*` of the objective, the
+/// squared global norm `‖g‖²`, a regularization term `ε`, and the maximum learning rate `η_max`, the step size is
+/// `min((f - f*) / (‖g‖² + ε), η_max)`. It is zero when `‖g‖² + ε` is at most the machine epsilon of `f64`.
+///
+/// The defaults are `f* = 0`, `η_max = 1`, and `ε = 0` with [`PolyakVariant::Sps`]. A negative gap `f - f*` can give a
+/// negative step size. [`PolyakVariant::SpsPlus`] clamps the gap to zero from below. For a positive step size, pass a
+/// descent direction such as the negated gradients used by [`PolyakSgd`](crate::PolyakSgd).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByPolyak {
     /// Minimum `f*` of the objective.
@@ -54,7 +52,7 @@ impl ScaleByPolyak {
         Self { minimum_value: 0.0, maximum_learning_rate: 1.0, epsilon: 0.0, variant: PolyakVariant::Sps }
     }
 
-    /// Returns this transformation with `minimum_value` as the minimum of the objective (i.e., the `f_min` of Optax).
+    /// Returns this transformation with `minimum_value` as the minimum of the objective.
     ///
     /// # Errors
     ///

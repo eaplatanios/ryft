@@ -16,12 +16,10 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByLbfgs`], which is the analogue of [`optax.ScaleByLBFGSState`](
-    /// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.ScaleByLBFGSState). It holds the
-    /// parameters and the updates of the last update and the memory of their differences, with the structure `S` of the
-    /// parameters. Every leaf of a memory has the shape of its parameter with a leading history dimension whose extent
-    /// is the memory size, ordered from the oldest difference to the newest one. The leaves are stored in the statistic
-    /// data type of each parameter, and the weights in `f32`, or in `f64` when any parameter is `f64`.
+    /// State of [`ScaleByLbfgs`]. It stores the previous parameters and updates and a history of their differences,
+    /// each with the structure `S` of the parameters. Each history leaf has the shape of its parameter with a leading
+    /// dimension whose extent is the memory size. Differences are ordered from oldest to newest. The leaves use the
+    /// statistic data type of each parameter. The weights use `f64` when any parameter is `f64` and `f32` otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByLbfgsState<P, S> with family ScaleByLbfgsStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -83,20 +81,17 @@ impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
     }
 }
 
-/// Transformation that multiplies the updates by the limited memory BFGS approximation of the inverse Hessian, which is
-/// the analogue of
-/// [`optax.scale_by_lbfgs`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_lbfgs).
-/// With the parameters `wₖ` and the updates (i.e., gradients) `uₖ` of update `k`, it records the differences
-/// `δwₖ = wₖ - wₖ₋₁` and `δuₖ = uₖ - uₖ₋₁` and the weights `ρₖ = 1 / ⟨δuₖ, δwₖ⟩` of the last `m` updates (i.e., the
-/// memory size), and returns the product `Pₖ uₖ` of the approximation `Pₖ` and the updates, which it computes with the
-/// two loop recursion of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5) (Algorithm 7.4)
-/// starting from the scaled identity `γₖ I`. With the scaled initial preconditioner, `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²`, and
-/// at the first update, `γ₀ = min(1, 1 / ‖u₀‖)`. Without it, `γₖ = 1`.
+/// Transformation that multiplies the updates by a limited memory BFGS approximation `Pₖ` of the inverse Hessian. Given
+/// parameters `wₖ` and updates (i.e., gradients) `uₖ` at step `k`, it records the differences `δwₖ = wₖ - wₖ₋₁` and
+/// `δuₖ = uₖ - uₖ₋₁` and their weight `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`, with zero weight when the inner product is zero. It
+/// computes `Pₖ uₖ` from the last `m` pairs of differences using the two-loop recursion in Algorithm 7.4 of
+/// [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The recursion starts from the scaled
+/// identity `γₖ I`, where `γ₀ = min(1, 1 / ‖u₀‖)` at the first update and `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²` thereafter. After
+/// the first update, a zero `δuₖ` gives `γₖ = 1`. Disabling scaling sets `γₖ = 1` at every step.
 ///
-/// The result is a descent direction only once it is negated, so this transformation is followed by a negative
-/// scaling and usually by a line search (refer to [`Lbfgs`](crate::Lbfgs)). The memory is a shift register (i.e., the
-/// newest difference is appended and the oldest one is dropped), where Optax writes into a circular buffer, which
-/// gives the same products. The default memory size is `10`, with the scaled initial preconditioner.
+/// To minimize the objective, follow this transformation with a negative scaling and usually a line search (refer to
+/// [`Lbfgs`](crate::Lbfgs)). Each update drops the oldest pair of differences and appends the newest pair. The default
+/// memory size is `m = 10`, with the scaled initial preconditioner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLbfgs {
     /// Number `m` of past differences that are kept in memory.
@@ -129,7 +124,7 @@ impl ScaleByLbfgs {
     }
 
     /// Returns this transformation with the scaled identity as its initial preconditioner when
-    /// `scale_initial_preconditioner` is `true` (i.e., the `scale_init_precond` of Optax) and the identity otherwise.
+    /// `scale_initial_preconditioner` is `true` and the identity otherwise.
     #[inline]
     pub fn with_scale_initial_preconditioner(mut self, scale_initial_preconditioner: bool) -> Self {
         self.scale_initial_preconditioner = scale_initial_preconditioner;

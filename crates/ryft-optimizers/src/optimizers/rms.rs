@@ -59,9 +59,8 @@ impl<P: Parameter, S> RmsPropState<P, S> {
     }
 }
 
-/// RMSProp optimizer of Hinton (2012), which divides the gradients by the root mean square of their recent values, and
-/// which is the analogue of
-/// [`optax.rmsprop`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.rmsprop). Its update is
+/// RMSProp optimizer of Hinton (2012). It divides each gradient by the root mean square of its recent values. With
+/// bias correction and momentum, the update is
 ///
 /// ```text
 /// vₜ = β · vₜ₋₁ + (1 − β) · gₜ²
@@ -315,9 +314,8 @@ impl<P: Parameter, S> AdagradState<P, S> {
     }
 }
 
-/// Adagrad optimizer of [Duchi et al. (2011)](https://jmlr.org/papers/v12/duchi11a.html), which divides the gradients
-/// by the root of the sum of all their past squares, and which is the analogue of
-/// [`optax.adagrad`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adagrad). Its update is
+/// Adagrad optimizer of [Duchi et al. (2011)](https://jmlr.org/papers/v12/duchi11a.html). It divides each gradient by
+/// the square root of the sum of its squares up to and including the current step. Its update is
 ///
 /// ```text
 /// sₜ = sₜ₋₁ + gₜ²
@@ -438,10 +436,8 @@ impl<P: Parameter, S> NovoGradState<P, S> {
     }
 }
 
-/// NovoGrad optimizer of [Ginsburg et al. (2019)](https://arxiv.org/abs/1905.11286), which normalizes every leaf of the
-/// gradients by a moving average of its squared norm before accumulating it with momentum, and which is the analogue of
-/// [`optax.novograd`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.novograd). For every leaf, its
-/// update is
+/// NovoGrad optimizer of [Ginsburg et al. (2019)](https://arxiv.org/abs/1905.11286). It normalizes each gradient leaf
+/// using a moving average of its squared norm before accumulating it with momentum. For each leaf, the update is
 ///
 /// ```text
 /// vₜ = ‖gₜ‖²                          if t = 1
@@ -603,9 +599,8 @@ impl<P: Parameter, S> AdadeltaState<P, S> {
     }
 }
 
-/// Adadelta optimizer of [Zeiler (2012)](https://arxiv.org/abs/1212.5701), which scales the gradients by the ratio of
-/// the root mean squares of the recent updates and the recent gradients, and which is the analogue of
-/// [`optax.adadelta`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adadelta). Its update is
+/// Adadelta optimizer of [Zeiler (2012)](https://arxiv.org/abs/1212.5701). It scales gradients by the ratio of the root
+/// mean squares of recent updates and gradients. Its update is
 ///
 /// ```text
 /// dₜ = gₜ + λ · θₜ₋₁
@@ -619,12 +614,10 @@ impl<P: Parameter, S> AdadeltaState<P, S> {
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
 /// the `t − 1` updates applied before the current one. The averages `Gₜ` of the squared gradients and `Dₜ` of the
 /// squared rescaled updates start at zero and decay with the rate `ρ`, `ε` is added inside both square roots, `aₜ` is
-/// the rescaled update, and `λ` is the rate of a weight decay that is added to the gradients before they are rescaled
-/// (i.e., L2 regularization rather than decoupled weight decay). All operations are element-wise. The defaults are
-/// `ρ = 0.9`, `ε = 1e-6`, and `λ = 0`, and [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves
-/// that the mask selects. Optax also accepts no learning rate, in which case it applies neither a learning rate nor a
-/// sign flip, while this optimizer always applies its learning rate. The original Adadelta of Zeiler (2012) has no
-/// learning rate, which corresponds to `ηₜ = 1`.
+/// the rescaled update, and `λ` is the rate of L2 regularization applied to the gradients before rescaling. All
+/// operations are element-wise. The defaults are `ρ = 0.9`, `ε = 1e-6`, and `λ = 0`, and
+/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. This optimizer
+/// always multiplies the rescaled update by `−ηₜ`. Use `ηₜ = 1` for the original Adadelta update of Zeiler (2012).
 ///
 /// It is the chain of [`AddDecayedWeights`], [`ScaleByAdadelta`], and [`ScaleBySchedule::learning_rate`].
 ///

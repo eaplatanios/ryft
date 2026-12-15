@@ -6,13 +6,12 @@ use crate::{Optimizer, OptimizerError, UpdateArguments};
 
 // TODO(eaplatanios): Review this module.
 
-/// Optimizer that applies two optimizers in order, passing the updates of the first one to the second one as its
-/// gradients, which is the analogue of
-/// [`optax.chain`](https://optax.readthedocs.io/en/latest/api/combining_optimizers.html#optax.chain) for two
-/// transformations. Its state is the pair of the states of the two optimizers, so the leaves of the state of the first
-/// optimizer have paths that start with `$.0` and those of the second one have paths that start with `$.1`. Both
-/// optimizers receive the same [`UpdateArguments`]. Longer chains nest pairs, which [`Self::then`] builds (e.g.,
-/// `Chain::new(a, b).then(c)` applies `a`, `b`, and then `c`).
+/// Optimizer that applies two optimizers in sequence. The first optimizer's updates become the second optimizer's
+/// gradients. Both receive the same parameters and [`UpdateArguments`]. The chain stores their states as a pair, so the
+/// paths of the first optimizer's state leaves start with `$.0` and those of the second start with `$.1`.
+///
+/// [`Self::then`] builds longer chains by nesting pairs. For example, `Chain::new(a, b).then(c)` applies `a`, `b`, and
+/// `c` in that order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chain<A, B> {
     /// Optimizer that is applied first.

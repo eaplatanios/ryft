@@ -18,11 +18,9 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Transformation that replaces every element of the updates with its sign (i.e., `-1`, `0`, or `1`), which is the
-/// analogue of
-/// [`optax.scale_by_sign`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_sign) and
-/// the rescaling of sign SGD of [Bernstein et al. (2018)](https://arxiv.org/abs/1802.04434). This transformation is
-/// stateless.
+/// Stateless transformation that replaces each element of the updates with its sign. For real inputs, it returns `-1`,
+/// `0`, or `1` and preserves NaNs. This is the rescaling used in sign SGD by
+/// [Bernstein et al. (2018)](https://arxiv.org/abs/1802.04434).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleBySign;
 
@@ -68,7 +66,7 @@ pub enum LionMode {
 
     /// `tanh(β · x)` of the interpolation `x` for a sharpness `β`, which is a smooth approximation of the sign.
     Smooth {
-        /// Sharpness `β` of the approximation, which is the `smooth_beta` of Optax.
+        /// Sharpness `β` of the approximation.
         beta: f64,
     },
 
@@ -103,12 +101,11 @@ impl<P: Parameter, S> ScaleByLionState<P, S> {
     }
 }
 
-/// Transformation that takes the sign of an interpolation between the gradient and its momentum, which is the
-/// rescaling of Lion of [Chen et al. (2023)](https://arxiv.org/abs/2302.06675) and the analogue of
-/// [`optax.scale_by_lion`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_lion). For a
-/// gradient `g` and the momentum `m`, it returns `sign((1 - β₁) · g + β₁ · m)` (or the function of the [`LionMode`]
-/// instead of the sign) and then updates the momentum as `m = (1 - β₂) · g + β₂ · m`. The defaults are `β₁ = 0.9` and
-/// `β₂ = 0.99` with [`LionMode::Hard`].
+/// Transformation that computes the update direction for the Lion optimizer of
+/// [Chen et al. (2023)](https://arxiv.org/abs/2302.06675). Given the gradient `g` and momentum `m`, it applies the
+/// function selected by [`LionMode`] to the interpolation `(1 - β₁) · g + β₁ · m`, then updates the momentum as
+/// `m = (1 - β₂) · g + β₂ · m`. The defaults are `β₁ = 0.9` and `β₂ = 0.99` with [`LionMode::Hard`], which returns the
+/// sign of the interpolation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLion {
     /// Interpolation rate `β₁` between the gradient and its momentum.
@@ -293,17 +290,16 @@ impl<P: Parameter, S> ScaleByRpropState<P, S> {
     }
 }
 
-/// Transformation that adapts a step size per element from the signs of consecutive gradients, which is the resilient
-/// backpropagation (Rprop) of [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623) and the
-/// analogue of
-/// [`optax.scale_by_rprop`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_rprop). For
-/// a gradient `g`, the previous update `u` (which is zero at the first step), and the step size `s` (which starts at
-/// the learning rate), it computes the product `p = g · u`. Where `p` is zero, `s` is kept, and elsewhere it is
-/// multiplied by `η₊` where `p > 0` and by `η₋` where `p < 0` and clipped to the interval of the step sizes. The step
-/// `0` where `p < 0` and `s · sign(g)` elsewhere is kept as the previous update of the next step, and, as in Optax, the
-/// returned update is the previous update `u` that this step replaces, which is `0` where `p < 0`. The updates
-/// therefore lag the steps by one, and the first update is zero. Note that the update ascends the gradient, so
-/// optimizers negate it. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, and step sizes in `[1e-6, 50]`.
+/// Transformation that adapts a step size per element from the signs of consecutive gradients, based on resilient
+/// backpropagation (Rprop) by [Riedmiller and Braun (1993)](https://ieeexplore.ieee.org/document/298623). Each step
+/// size `s` starts at the learning rate. Given the gradient `g` and the previously stored step `u`, the product
+/// `p = g · u` determines how `s` changes. A positive product multiplies `s` by `η₊` and a negative product multiplies
+/// it by `η₋`. Both cases clip the result to the configured interval. A zero product keeps `s` unchanged.
+///
+/// Where `p < 0`, the transformation returns and stores zero. Elsewhere it returns `u` and stores `s · sign(g)` for the
+/// next update. The returned updates therefore lag the computed steps by one, and the first update is zero.
+/// [`Rprop`](crate::Rprop) negates these updates for descent. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, and step size
+/// bounds `[1e-6, 50]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRprop {
     /// Initial step size of every element.
@@ -355,7 +351,8 @@ impl ScaleByRprop {
         Ok(self)
     }
 
-    /// Returns this transformation with its step sizes clipped to `[minimum_step_size, maximum_step_size]`.
+    /// Returns this transformation with step sizes clipped to `[minimum_step_size, maximum_step_size]` whenever they
+    /// grow or shrink. The initial step size is unchanged.
     ///
     /// # Errors
     ///

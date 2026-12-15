@@ -1620,13 +1620,15 @@ six warmups. The provider is an unchanged control. The shared XLA control took 3
 
 The resident product sustained about 668 TFLOP/s per rank, up from 344–345 TFLOP/s, counting two
 operations per multiply-add over the host interval. Local compilation went from 0.48–0.49 to 2.69–2.70 s.
-Staged compilation fell from 1.21–1.22 to 1.08 s. A shorter reuse horizon can favor the occupancy
-hint alone, which compiled in 0.47 s in a separate local run.
+Staged compilation fell from 1.21–1.22 to 1.08 s.
 
-A request for two resident blocks per multiprocessor reduced the local median from about 800 to
-453 µs. Adding `#[unroll(2)]` reduced it to 411 µs. The macro stages pairs of consecutive steps
-with an absolute I64 index and a separate short final group when needed. The cuTile proof checks
-both endpoints of `step * stride + offset`, including intermediate overflow before any upper clamp.
+Requesting two resident blocks per multiprocessor alone took 0.47 s to compile and 453 µs per call
+in a separate local run. Adding `#[unroll(2)]` reduced this to 411 µs. At 42 µs saved per call, it
+takes about 53,000 calls to recover the extra 2.22 s of compilation if the binary is not cached.
+
+The macro stages pairs of consecutive steps with an absolute `I64` index and a separate short
+final group when needed. The cuTile proof checks both endpoints of `step * stride + offset`,
+including intermediate overflow before any upper clamp.
 Partial tiles retain their masks. Each dot rounds separately before addition. A 371 µs exploratory
 variant fed the running total into the next dot. That can change fractional results, so it remains
 outside the lowering.
@@ -1643,6 +1645,14 @@ original lowering. Both cases retain the ordinary loop. Pairing the steps increa
 compilation to 20.2 s with no execution benefit. Some combinations with TMA stores enabled crashed
 `tileiras` 13.5.79 before launch. These options remain explicit and the default compiler policy
 is unchanged.
+
+The repeat ran the default schedule first, then the tuned schedule. Both case orders gave 411.28 µs
+for the tuned local product and 547.50–548.27 µs for the tuned staged case. The same six cubins
+recurred across both runs. In separate measurements over 47 calls, NVLink traffic per rank in each
+direction was zero for the local product, 32.03 MiB per call for staging and 1,056 MiB for direct
+reads. Compute Sanitizer memcheck found no errors in the tuned local and staged workloads or the
+fractional cancellation test. The latter matched the host interpreter across both schedules and both
+bindings with an odd number of contraction tiles. Offline analysis reproduced all four reports.
 
 ### Verification and remaining scope
 

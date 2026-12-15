@@ -12,9 +12,10 @@
 
 ---
 
-`ryft-mosaic` compiles verified [Ryft kernels][ryft-kernels] into binary Mosaic GPU source for the native
-runtime. The compiler handles GPU targets, lowering, compiler payloads and communication simulation. The caller
-manages the executable cache, CUDA launcher and PJRT client. TPU support is disabled.
+`ryft-mosaic` compiles verified [Ryft kernels][ryft-kernels] into binary Mosaic GPU source for the native runtime.
+Its kernel programming model draws inspiration from [JAX Pallas](https://docs.jax.dev/en/latest/pallas/index.html).
+The compiler checks the GPU target, lowers the kernel and simulates communication between threads and blocks.
+The caller manages the executable cache, CUDA launcher and PJRT client. TPU support is disabled.
 
 Start by [staging a matrix product](#staging-gpu-operations), then [reuse tensor memory](#reusing-tensor-memory)
 to sum several products. The [compilation guide](#compiling-for-mosaic-gpu) describes how the compiler maps

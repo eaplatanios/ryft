@@ -13,29 +13,27 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Prodigy`], which is the analogue of [`optax.contrib.ProdigyState`](
-    /// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.ProdigyState). It holds the moment
-    /// estimates, the decaying sum of the scaled gradients, and the initial parameters with the structure `S` of the
-    /// parameters, and the learning rate estimate, the weighted numerator of the estimate, and the step count. Its
-    /// rank-0 floating-point arrays have the statistic data type of the first parameter.
+    /// State of [`Prodigy`]. The moment estimates, decaying gradient sums, and initial parameters share the parameter
+    /// structure `S`. The learning rate estimate and its weighted numerator are rank-0 arrays in the statistic data
+    /// type of the first parameter. The step count tracks the number of updates.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ProdigyState<P, S> with family ProdigyStateFamily {
-        /// Exponential moving averages of the scaled gradients, which are the `exp_avg` of Optax.
+        /// Exponential moving averages of the scaled gradients.
         first_moments: S,
 
-        /// Exponential moving averages of the squared scaled gradients, which are the `exp_avg_sq` of Optax.
+        /// Exponential moving averages of the squared scaled gradients.
         second_moments: S,
 
-        /// Decaying sums of the scaled gradients, which are the `grad_sum` of Optax.
+        /// Decaying sums of the scaled gradients.
         gradient_sum: S,
 
-        /// Parameters at initialization, which are the `params0` of Optax.
+        /// Parameter values at initialization.
         initial_parameters: S,
 
-        /// Rank-0 array that holds the estimate of the learning rate, which is the `estim_lr` of Optax.
+        /// Rank-0 array that holds the learning rate estimate.
         learning_rate_estimate: P,
 
-        /// Rank-0 array that holds the weighted numerator of the estimate, which is the `numerator_weighted` of Optax.
+        /// Rank-0 array that holds the weighted numerator of the learning rate estimate.
         weighted_numerator: P,
 
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -87,11 +85,8 @@ impl<P: Parameter, S> ProdigyState<P, S> {
     }
 }
 
-/// Prodigy optimizer of [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101), which is Adam with a step
-/// size that is scaled by an estimate of the distance from the initial parameters to the solution, and which is the
-/// analogue of
-/// [`optax.contrib.prodigy`](https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.prodigy). Its update
-/// is
+/// Prodigy optimizer of [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101). It scales the step size of
+/// Adam by an estimate of the distance from the initial parameters to the solution. Its update is
 ///
 /// ```text
 /// γₜ = dₜ₋₁ · ηₜ · √(1 − β₂ᵗ) / (1 − β₁ᵗ)
@@ -140,10 +135,10 @@ pub struct Prodigy<Sc: Schedule = f64> {
     /// Term `ε` that is added to the root of the second moments, scaled by the estimate.
     epsilon: f64,
 
-    /// Initial estimate `d₀` of the learning rate, which is the `estim_lr0` of Optax.
+    /// Initial learning rate estimate `d₀`.
     initial_learning_rate_estimate: f64,
 
-    /// Coefficient `c` of the estimate, which is the `estim_lr_coef` of Optax.
+    /// Coefficient `κ` of the learning rate estimate.
     learning_rate_estimate_coefficient: f64,
 
     /// Weight decay that is added to the rescaled gradients.
@@ -155,8 +150,8 @@ pub struct Prodigy<Sc: Schedule = f64> {
 }
 
 impl<Sc: Schedule> Prodigy<Sc> {
-    /// Creates a new [`Prodigy`] with the learning rate schedule `learning_rate` (e.g., `1.0`, which is the default of
-    /// Optax) and default values for all other hyperparameters.
+    /// Creates a new [`Prodigy`] with the learning rate schedule `learning_rate` (e.g., `1.0` for a constant multiplier
+    /// of one) and default values for all other hyperparameters.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             learning_rate,

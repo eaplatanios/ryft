@@ -9,10 +9,8 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// State of [`ReduceOnPlateau`], which is the analogue of
-/// [`optax.contrib.ReduceLROnPlateauState`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.ReduceLROnPlateauState).
-/// Its rank-0 floating-point arrays have the statistic data type of the first parameter.
+/// State of [`ReduceOnPlateau`]. It tracks the scale, objective values, and counters for the current accumulation,
+/// plateau, and cooldown. Its rank-0 floating-point arrays use the statistic data type of the first parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ReduceOnPlateauState<P: Parameter> {
@@ -31,8 +29,7 @@ pub struct ReduceOnPlateauState<P: Parameter> {
     /// Rank-0 `i32` array that holds the number of values accumulated since the last accumulation was complete.
     count: P,
 
-    /// Rank-0 array that holds the average of the values accumulated since the last accumulation was complete, which
-    /// is the `avg_value` of Optax.
+    /// Rank-0 array that holds the mean of the objective values in the current accumulation.
     average_value: P,
 }
 
@@ -75,9 +72,7 @@ impl<P: Parameter> ReduceOnPlateauState<P> {
     }
 }
 
-/// Transformation that scales the updates and reduces the scale by a factor when the objective stops improving, which
-/// is the analogue of [`optax.contrib.reduce_on_plateau`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.reduce_on_plateau). At the end of every
+/// Transformation that reduces the scale of the updates when the objective stops improving. At the end of each
 /// accumulation `k` of `A` updates, it computes
 ///
 /// ```text

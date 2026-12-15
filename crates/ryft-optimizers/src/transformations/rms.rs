@@ -47,14 +47,13 @@ impl<P: Parameter, S> ScaleByRmsState<P, S> {
     }
 }
 
-/// Transformation that divides the gradients by the root mean square of their recent values, which is the rescaling
-/// of RMSProp of [Hinton (2012)](https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf) and the
-/// analogue of
-/// [`optax.scale_by_rms`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_rms). For a
-/// gradient `g`, it updates `v = (1 - β) · g² + β · v` (from the initial scale `v₀`) and returns `g / √(v̂ + ε)`, or
-/// `g / (√v̂ + ε)` when `ε` is added outside the square root, where `v̂` is `v` or, with bias correction at the step
-/// count `t`, `v / (1 - βᵗ)`. The defaults are `β = 0.9`, `ε = 1e-8`, and `v₀ = 0`, with `ε` inside the square root
-/// and without bias correction. Note that the state always holds a step count, even without bias correction.
+/// Transformation that divides gradients by the root mean square of their recent values. It implements the RMSProp
+/// rescaling of [Hinton (2012)](https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf).
+///
+/// For a gradient `g`, it updates `v = (1 - β) · g² + β · v` (from the initial scale `v₀`) and returns `g / √(v̂ + ε)`,
+/// or `g / (√v̂ + ε)` when `ε` is added outside the square root, where `v̂` is `v` or, with bias correction at the step
+/// count `t`, `v / (1 - βᵗ)`. The defaults are `β = 0.9`, `ε = 1e-8`, and `v₀ = 0`, with `ε` inside the square root and
+/// without bias correction. Note that the state always holds a step count, even without bias correction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRms {
     /// Decay rate `β` of the moving averages.
@@ -250,9 +249,9 @@ impl<P: Parameter, S> ScaleByStddevState<P, S> {
     }
 }
 
-/// Transformation that divides the gradients by their recent standard deviation, which is the rescaling of centered
-/// RMSProp of [Graves (2013)](https://arxiv.org/abs/1308.0850) and the analogue of
-/// [`optax.scale_by_stddev`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_stddev).
+/// Transformation that divides gradients by their recent standard deviation. It implements the centered RMSProp
+/// rescaling of [Graves (2013)](https://arxiv.org/abs/1308.0850).
+///
 /// For a gradient `g`, it updates `m = (1 - β) · g + β · m` and `v = (1 - β) · g² + β · v` and returns
 /// `g / √(v̂ - m̂² + ε)`, or `g / (√(v̂ - m̂²) + ε)` when `ε` is added outside the square root, where the estimates are
 /// the moving averages themselves or, with bias correction, the moving averages divided by `1 - βᵗ`. The defaults are
@@ -450,11 +449,11 @@ impl<P: Parameter, S> ScaleByRssState<P, S> {
     }
 }
 
-/// Transformation that divides the gradients by the root of the sum of all their squares, which is the rescaling of
-/// Adagrad of [Duchi et al. (2011)](https://jmlr.org/papers/v12/duchi11a.html) and the analogue of
-/// [`optax.scale_by_rss`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_rss). For a
-/// gradient `g`, it updates `s = g² + s` (from the initial accumulator value) and returns `g / √(s + ε)` where `s` is
-/// positive and `0` elsewhere. The defaults are an initial accumulator value of `0.1` and `ε = 1e-7`.
+/// Transformation that divides gradients by the square root of the sum of their squares. It implements the Adagrad
+/// rescaling of [Duchi et al. (2011)](https://jmlr.org/papers/v12/duchi11a.html).
+///
+/// For a gradient `g`, it updates `s = g² + s` (from the initial accumulator value) and returns `g / √(s + ε)` where
+/// `s` is positive and `0` elsewhere. The defaults are an initial accumulator value of `0.1` and `ε = 1e-7`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByRss {
     /// Initial value of the sums of squares.
@@ -587,10 +586,9 @@ impl<P: Parameter, S> ScaleByAdadeltaState<P, S> {
     }
 }
 
-/// Transformation that scales the gradients by the ratio of the root mean squares of the recent updates and gradients,
-/// which is the rescaling of Adadelta of [Zeiler (2012)](https://arxiv.org/abs/1212.5701) and the analogue of
-/// [`optax.scale_by_adadelta`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_adadelta).
+/// Transformation that scales gradients by the ratio of the root mean squares of recent updates and gradients. It
+/// implements the Adadelta rescaling of [Zeiler (2012)](https://arxiv.org/abs/1212.5701).
+///
 /// For a gradient `g`, it updates `E[g²] = (1 - ρ) · g² + ρ · E[g²]`, returns the update
 /// `u = (√(E[Δ²] + ε) / √(E[g²] + ε)) · g` with the average `E[Δ²]` of the previous squared updates, and then updates
 /// `E[Δ²] = (1 - ρ) · u² + ρ · E[Δ²]`. The defaults are `ρ = 0.9` and `ε = 1e-6`.
@@ -753,11 +751,10 @@ impl<P: Parameter, S> ScaleByNovogradState<P, S> {
     }
 }
 
-/// Transformation that normalizes each gradient leaf by a running average of its squared norm and accumulates the
-/// normalized gradients with momentum, which is the rescaling of NovoGrad of
-/// [Ginsburg et al. (2019)](https://arxiv.org/abs/1905.11286) and the analogue of
-/// [`optax.scale_by_novograd`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_novograd).
+/// Transformation that normalizes each gradient leaf using a moving average of its squared norm and accumulates the
+/// normalized gradients with momentum. It implements the NovoGrad rescaling of
+/// [Ginsburg et al. (2019)](https://arxiv.org/abs/1905.11286).
+///
 /// For a gradient leaf `g` with the norm `‖g‖` and the parameter `θ`, it updates the rank-0 second moment as `v = ‖g‖²`
 /// at the first update and `v = (1 - β₂) · ‖g‖² + β₂ · v` afterwards, and the first moment as
 /// `m = g / (√(v + ε̄) + ε) + λ · θ` at the first update and `m = β₁ · m + g / (√(v + ε̄) + ε) + λ · θ` afterwards, and
@@ -993,8 +990,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByNovograd {
     }
 }
 
-/// Returns `1 / √(value + ε)` when `epsilon_in_sqrt` is `true` and `1 / (√value + ε)` otherwise, which are the two
-/// scalings of `optax.scale_by_rms` and `optax.scale_by_stddev`.
+/// Returns the scaling factor for [`ScaleByRms`] and [`ScaleByStddev`]. It is `1 / √(value + ε)` when `epsilon_in_sqrt`
+/// is `true` and `1 / (√value + ε)` otherwise.
 fn inverse_root<P: OptimizerValue>(value: &P, epsilon: f64, epsilon_in_sqrt: bool) -> Result<P, OptimizerError> {
     let epsilon = value.fill_like(epsilon)?;
     if epsilon_in_sqrt {

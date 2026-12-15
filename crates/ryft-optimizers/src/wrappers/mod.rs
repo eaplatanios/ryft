@@ -1,8 +1,7 @@
-//! Wrappers that change when or how another optimizer is applied, in the style of the
-//! [Optax optimizer wrappers](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html).
+//! Wrappers that change when or how another optimizer is applied.
 //!
-//!   - **Conditions:** [`ApplyIfFinite`] in [`conditionality`] skips the updates of another optimizer whose gradients
-//!     are not finite, and [`ConditionallyTransform`] and [`ConditionallyMask`] apply another optimizer only at the
+//!   - **Conditions:** [`ApplyIfFinite`] in [`conditionality`] skips a bounded number of consecutive updates with
+//!     non-finite gradients. [`ConditionallyTransform`] and [`ConditionallyMask`] apply another optimizer only at the
 //!     steps that a [`StepCondition`] selects.
 //!   - **Accumulation:** [`MultiSteps`] in [`accumulation`] accumulates gradients over several mini-steps before it
 //!     applies another optimizer to their average, and [`ApplyEvery`] accumulates the updates and emits their sum

@@ -42,9 +42,8 @@ impl<P: Parameter, S> LambState<P, S> {
     }
 }
 
-/// LAMB optimizer of [You et al. (2020)](https://arxiv.org/abs/1904.00962), which scales the Adam update of every leaf
-/// by the ratio of the norms of the leaf and of its update, and which is the analogue of
-/// [`optax.lamb`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.lamb). For every leaf, its update is
+/// LAMB optimizer of [You et al. (2020)](https://arxiv.org/abs/1904.00962). It rescales the Adam update of each leaf by
+/// the ratio of the parameter norm to the update norm. The resulting update is given by
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -200,9 +199,8 @@ impl<P: Parameter, S> LarsState<P, S> {
     }
 }
 
-/// LARS optimizer of [You et al. (2017)](https://arxiv.org/abs/1708.03888), which scales the gradient of every leaf by
-/// a trust ratio of the norms of the leaf and of its gradient before applying momentum, and which is the analogue of
-/// [`optax.lars`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.lars). For every leaf, its update is
+/// LARS optimizer of [You et al. (2017)](https://arxiv.org/abs/1708.03888). It scales the gradient of each leaf by a
+/// trust ratio before applying momentum. The resulting update is given by
 ///
 /// ```text
 /// dₜ = gₜ + λ · θₜ₋₁
@@ -212,17 +210,17 @@ impl<P: Parameter, S> LarsState<P, S> {
 /// uₜ = mₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The weight decay `λ` is added to the gradients before the trust
-/// ratio `rₜ` of the leaf, whose norms `‖·‖` are taken over that leaf, `c` is the trust coefficient, `ε` keeps the
-/// denominator positive, and the momentum `mₜ` starts at zero and decays with the rate `μ`. The other operations are
-/// element-wise. The defaults are `λ = 0`, `c = 1e-3`, `ε = 0`, and `μ = 0.9`, without Nesterov momentum.
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects,
-/// [`Self::with_trust_ratio_mask`] restricts the trust ratio to the leaves that its mask selects (i.e., `rₜ = 1` for
-/// all other leaves), and [`Self::with_nesterov`] replaces the update with `uₜ = −ηₜ · rₜ · dₜ + μ · mₜ`. Optax applies
-/// the trust ratio through `optax.masked`, which this optimizer replaces with a predicate on the [`ParameterPath`]s of
-/// the leaves, because the trust ratio is stateless.
+/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
+/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
+/// step `t − 1`. Weight decay with rate `λ` applies before computing the trust ratio `rₜ`. The norms `‖·‖` are taken
+/// over the leaf, `c` is the trust coefficient, and `ε` is added to the denominator. The momentum `mₜ` starts at zero
+/// and decays with rate `μ`. The other operations are element-wise. The defaults are `λ = 0`, `c = 1e-3`, `ε = 0`, and
+/// `μ = 0.9`, without Nesterov momentum.
+///
+/// [`Self::with_weight_decay_mask`] restricts weight decay to the leaves that its mask selects.
+/// [`Self::with_trust_ratio_mask`] selects the leaves that use the trust ratio (i.e., `rₜ = 1` for all other leaves).
+/// Because the trust ratio is stateless, the optimizer can decide whether to apply it directly from each leaf's
+/// [`ParameterPath`]. [`Self::with_nesterov`] replaces the update with `uₜ = −ηₜ · rₜ · dₜ + μ · mₜ`.
 ///
 /// It is the chain of [`AddDecayedWeights`], [`ScaleByTrustRatio`] on the leaves that the trust ratio mask selects,
 /// [`ScaleBySchedule::learning_rate`], and [`Trace`], so the learning rate is applied before the momentum.
@@ -420,10 +418,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
     }
 }
 
-/// Fromage optimizer of [Bernstein et al. (2020)](https://arxiv.org/abs/2002.03432), which takes steps of a size
-/// relative to the norm of every leaf and shrinks the leaf to keep its norm from growing, and which is the analogue of
-/// [`optax.fromage`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.fromage) for a constant learning
-/// rate. For every leaf, its update is
+/// Fromage optimizer of [Bernstein et al. (2020)](https://arxiv.org/abs/2002.03432). It takes steps relative to the
+/// norm of each leaf and shrinks the leaf to limit growth in its norm. The resulting update is given by
 ///
 /// ```text
 /// rₜ = max(‖θₜ₋₁‖, δ) / max(‖gₜ‖, δ)
@@ -431,12 +427,13 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
 /// ```
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them, and `η` is the constant learning rate. The norms `‖·‖` are taken over the leaf and
-/// are clamped from below at the minimum norm `δ` (and `rₜ = 1` when a clamped norm is zero, which only happens for
-/// `δ = 0`). The other operations are element-wise. The update gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`. The
-/// default is `δ = 1e-6`, which [`Self::with_minimum_norm`] changes. Learning rate schedules, which Optax also accepts,
-/// are not supported, because the factor `1 / √(1 + η²)` and the weight decay would have to be schedules as well. This
-/// optimizer is stateless.
+/// the update added to them, and `η` is the constant learning rate. The norms `‖·‖` are taken over the leaf and clamped
+/// from below at the minimum norm `δ`. If either clamped norm is zero, which can happen only when `δ = 0`, the trust
+/// ratio `rₜ` is `1`. The other operations are element-wise. The update gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`.
+/// The default is `δ = 1e-6`, which [`Self::with_minimum_norm`] changes.
+///
+/// This optimizer is stateless and accepts only a constant learning rate. A schedule would also require varying the
+/// factor `1 / √(1 + η²)` and the weight decay at each step.
 ///
 /// It is the chain of [`ScaleByTrustRatio`] (with the minimum norm `δ`), [`Scale`] by `−η / √(1 + η²)`, and
 /// [`AddDecayedWeights`] with the rate `1 / √(1 + η²) − 1`.

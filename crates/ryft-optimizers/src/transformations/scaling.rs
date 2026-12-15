@@ -10,10 +10,8 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Transformation that multiplies the updates by a constant factor, which is the analogue of
-/// [`optax.scale`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale). A constant learning
-/// rate `η` is applied as the factor `-η`, because updates are added to the parameters. This transformation is
-/// stateless.
+/// Stateless transformation that multiplies the updates by a constant factor. Use `-η` to apply a constant learning
+/// rate `η`, because the caller adds updates to the parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scale {
     /// Factor by which the updates are multiplied.
@@ -68,10 +66,9 @@ impl<P: OptimizerValue> Optimizer<P> for Scale {
     }
 }
 
-/// Transformation that replaces the updates with zeros of the same shapes and data types, which is the analogue of
-/// [`optax.set_to_zero`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.set_to_zero). Applied to
-/// a subset of the leaves with [`Masked`](crate::Masked), it freezes the parameters of that subset (refer to
-/// [`Freeze`](crate::Freeze)). This transformation is stateless.
+/// Stateless transformation that replaces the updates with zeros of the same shapes and data types. Applying it to a
+/// subset of the leaves with [`Masked`](crate::Masked) freezes the parameters of that subset (refer to
+/// [`Freeze`](crate::Freeze)).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetToZero;
 
@@ -117,14 +114,9 @@ impl<P: Parameter> ScaleByScheduleState<P> {
     }
 }
 
-/// Transformation that multiplies the updates by the value of a [`Schedule`] at the number of updates applied before
-/// the current one (i.e., at step `0` for the first update), which is the analogue of
-/// [`optax.scale_by_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_schedule).
-/// [`Self::learning_rate`] creates the variant that multiplies by the negated value, which is the analogue of
-/// [`optax.scale_by_learning_rate`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_learning_rate)
-/// and turns rescaled gradients into descent updates.
+/// Transformation that multiplies the updates by the value of a [`Schedule`]. It evaluates the schedule at the number
+/// of updates already applied (i.e., at step `0` for the first update). [`Self::learning_rate`] negates that value to
+/// turn rescaled gradients into descent updates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySchedule<Sc: Schedule> {
     /// [`Schedule`] whose values multiply the updates.

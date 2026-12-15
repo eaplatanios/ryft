@@ -1,13 +1,12 @@
-//! Ready to use optimizers, which are chains of the transformations of the [`transformations`](crate::transformations)
-//! module with named states, in the style of the
-//! [Optax optimizers](https://optax.readthedocs.io/en/latest/api/optimizers.html).
+//! Gradient-based optimizers grouped by family. Each implements [`Optimizer`], so callers can use the same training
+//! loop with different update rules.
 //!
-//! The optimizers are grouped in one submodule per family, and each one merges the Optax aliases that differ only by a
-//! flag (e.g., [`Adam`] covers `adam`, `nadam`, `adamw`, and `nadamw`). Every optimizer documents the chain of
-//! transformations that it applies, and its state is a named struct with one field per stateful transformation, so that
-//! checkpoints refer to the state by stable paths that follow the parameter structure. Learning rates are
-//! [`Schedule`](crate::Schedule)s (e.g., an `f64` for a constant learning rate), which are applied with
-//! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) and so add a step count to the state.
+//! Most optimizers combine the building blocks in [`transformations`](crate::transformations). Their named states
+//! hold the statistics of each transformation under stable paths that follow the parameter structure. For example,
+//! [`AdamWState`] stores the moments of [`AdamW`] separately from the step count of its learning rate schedule.
+//! Optimizers that accept a [`Schedule`](crate::Schedule) also accept an `f64` for a constant learning rate.
+//! [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate) negates the rate to produce a descent
+//! step. Builder functions select variants within a family, such as Nesterov momentum for [`Adam`].
 //!
 //!   - **Adam family:** [`Adam`], [`AdamW`], [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`], [`AdaBelief`], [`Adan`],
 //!     and [`OptimisticAdam`] in [`adam`].

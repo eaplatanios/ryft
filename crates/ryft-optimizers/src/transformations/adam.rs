@@ -1,13 +1,13 @@
 //! Adaptive rescaling by moment estimates of the gradients, which is the core of the Adam family of optimizers.
 //!
-//! [`ScaleByAdam`] is the rescaling of Adam (and, with Nesterov momentum, of NAdam), and the other transformations of
-//! this module are its variants: [`ScaleByAmsgrad`] divides by the running maximum of the second moments,
-//! [`ScaleByAdamax`] by an exponentially weighted infinity norm, [`ScaleByRadam`] rectifies the variance of the
-//! adaptive learning rate, [`ScaleByYogi`] updates the second moments additively, [`ScaleByBelief`] tracks the variance
-//! of the gradients around their first moments, and [`ScaleByAdan`] adds a moment of the gradient differences. They
-//! all compute their moments with the exponential moving average `m = (1 - β) · g + β · m` and correct its
-//! initialization bias at the step count `t` (i.e., the number of updates including the current one) by dividing by
-//! `1 - βᵗ`, following the operation order of Optax.
+//! [`ScaleByAdam`] implements the rescaling of Adam and, with Nesterov momentum, NAdam. [`ScaleByAmsgrad`] uses a
+//! running maximum of the second moment estimates, and [`ScaleByAdamax`] uses an exponentially weighted infinity norm.
+//! [`ScaleByRadam`] rectifies the variance of the adaptive learning rate. [`ScaleByYogi`] updates the second moments
+//! additively, [`ScaleByBelief`] tracks the deviation of the gradients from their first moments, and [`ScaleByAdan`]
+//! adds a moment of the gradient differences.
+//!
+//! For a gradient `g`, the exponential moving average is `m = (1 - β) · g + β · m` with decay rate `β`. Bias correction
+//! divides the average by `1 - βᵗ`, where `t` counts the updates including the current one.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Mul, Parameter, Parameterized, Sub};
 
@@ -23,11 +23,11 @@ use crate::{
 parameterized_state! {
     /// State of [`ScaleByAdam`], which holds the number of updates applied so far and exponential moving averages of
     /// the gradients and of their squares. The moments have the structure `S` of the parameters that the state was
-    /// initialized for, so their leaves are named by the paths of the parameters (e.g., `$.first_moments.weights`),
-    /// and they are stored in `f32`, or in `f64` for `f64` leaves (unless [`ScaleByAdam::with_first_moment_data_type`]
-    /// selects another data type for the first moments). [`ScaleByAdamax`], [`ScaleByRadam`], and [`ScaleByYogi`] use
-    /// this state as well, as Optax does, and [`ScaleByAdamax`] stores exponentially weighted infinity norms of the
-    /// gradients as its second moments.
+    /// initialized for, so their leaves are named by the paths of the parameters (e.g., `$.first_moments.weights`), and
+    /// they are stored in `f32`, or in `f64` for `f64` leaves (unless [`ScaleByAdam::with_first_moment_data_type`]
+    /// selects another data type for the first moments). [`ScaleByAdamax`], [`ScaleByRadam`], and [`ScaleByYogi`] also
+    /// use this state. For [`ScaleByAdamax`], the second moments store exponentially weighted infinity norms of the
+    /// gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByAdamState<P, S> with family ScaleByAdamStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -61,15 +61,15 @@ impl<P: Parameter, S> ScaleByAdamState<P, S> {
     }
 }
 
-/// Transformation that rescales gradients by bias corrected estimates of their first and second moments, which is the
-/// core of the Adam optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980) and the analogue of
-/// [`optax.scale_by_adam`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_adam). For a
-/// gradient `g` at the step count `t` (i.e., the number of updates including the current one), it updates the moments
-/// as `m = β₁ · m + (1 - β₁) · g` and `v = β₂ · v + (1 - β₂) · g²`, corrects their initialization bias as
+/// Transformation that rescales gradients by bias corrected estimates of their first and second moments. It implements
+/// the adaptive rescaling of Adam by [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980).
+///
+/// For a gradient `g` at the step count `t` (i.e., the number of updates including the current one), it updates the
+/// moments as `m = β₁ · m + (1 - β₁) · g` and `v = β₂ · v + (1 - β₂) · g²`, corrects their initialization bias as
 /// `m̂ = m / (1 - β₁ᵗ)` and `v̂ = v / (1 - β₂ᵗ)`, and returns the update `m̂ / (√(v̂ + ε̄) + ε)`. With Nesterov
 /// momentum, which is the NAdam rescaling of Dozat (2016), the first moment estimate is
-/// `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)` instead. The update does not include
-/// the learning rate or its sign, which a following transformation applies (e.g.,
+/// `m̂ = β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)` instead. The update does not include the learning rate or its
+/// sign, which a following transformation applies (e.g.,
 /// [`ScaleBySchedule::learning_rate`](crate::ScaleBySchedule::learning_rate)).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdam {
@@ -141,9 +141,9 @@ impl ScaleByAdam {
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon_root` as the term that is added to the second moment estimates inside
-    /// the square root (i.e., the `eps_root` of Optax), which keeps the derivative of the update finite when the
-    /// update is differentiated (e.g., in meta-learning).
+    /// Returns this transformation with `epsilon_root` added to the second moment estimates inside the square root. A
+    /// positive value keeps the derivative of the square root finite at zero when differentiating through an update
+    /// (e.g., in meta-learning).
     ///
     /// # Errors
     ///
@@ -162,9 +162,8 @@ impl ScaleByAdam {
         self
     }
 
-    /// Returns this transformation with its first moments stored in `data_type` (i.e., the `mu_dtype` of Optax). The
-    /// moments are still computed in the statistic data type of each leaf and converted to `data_type` when they are
-    /// stored.
+    /// Returns this transformation with its first moments stored in `data_type`. It computes the moments in the
+    /// statistic data type of each leaf and converts them to `data_type` for storage.
     ///
     /// # Errors
     ///
@@ -337,10 +336,10 @@ impl<P: Parameter, S> ScaleByAmsgradState<P, S> {
     }
 }
 
-/// Transformation that rescales gradients like [`ScaleByAdam`] but divides by the running maximum of the second moment
-/// estimates, which is the AMSGrad rescaling of [Reddi et al. (2018)](https://openreview.net/forum?id=ryQu7f-RZ) and
-/// the analogue of
-/// [`optax.scale_by_amsgrad`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_amsgrad).
+/// Transformation that implements the AMSGrad rescaling of
+/// [Reddi et al. (2018)](https://openreview.net/forum?id=ryQu7f-RZ). It modifies [`ScaleByAdam`] by keeping the running
+/// maximum of the second moment estimates.
+///
 /// With the moments `m` and `v` of [`ScaleByAdam`] and the step count `t`, it computes `m̂ = m / (1 - β₁ᵗ)` and
 /// `v̂ = v / (1 - β₂ᵗ)` (where either bias correction can be disabled), updates the running maximum as
 /// `v̂ₘₐₓ = max(v̂ₘₐₓ, v̂)`, and returns the update `m̂ / (√(v̂ₘₐₓ + ε̄) + ε)`. The defaults are `β₁ = 0.9`,
@@ -589,10 +588,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAmsgrad {
     }
 }
 
-/// Transformation that rescales gradients by a bias corrected first moment estimate divided by an exponentially
-/// weighted infinity norm of the gradients, which is the Adamax rescaling of
-/// [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980) and the analogue of
-/// [`optax.scale_by_adamax`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_adamax).
+/// Transformation that implements the Adamax rescaling of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). It
+/// divides the bias corrected first moment estimate by an exponentially weighted infinity norm of the gradients.
+///
 /// For a gradient `g` at the step count `t`, it updates `m = β₁ · m + (1 - β₁) · g` and `u = max(|g| + ε, β₂ · u)` and
 /// returns the update `(m / (1 - β₁ᵗ)) / u`. Its state is a [`ScaleByAdamState`] whose second moments are the norms
 /// `u`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = 1e-8`.
@@ -727,9 +725,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdamax {
     }
 }
 
-/// Transformation that rescales gradients like [`ScaleByAdam`] with a rectified adaptive learning rate, which is the
-/// RAdam rescaling of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265) and the analogue of
-/// [`optax.scale_by_radam`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_radam).
+/// Transformation that implements the RAdam rescaling of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265). It
+/// rectifies the adaptive learning rate of [`ScaleByAdam`].
+///
 /// With the moments `m` and `v` and the estimates `m̂` and `v̂` of [`ScaleByAdam`] (including its optional Nesterov
 /// momentum) at the step count `t`, it computes the length of the approximated simple moving average
 /// `ρ = ρ∞ - 2 · t · β₂ᵗ / (1 - β₂ᵗ)` with `ρ∞ = 2 / (1 - β₂) - 1`. When `ρ` is at least the threshold, the update is
@@ -966,14 +964,12 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByRadam {
     }
 }
 
-/// Transformation that rescales gradients like [`ScaleByAdam`] but updates the second moments additively, which is the
-/// Yogi rescaling of
-/// [Zaheer et al. (2018)](
-/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html)
-/// and the analogue of
-/// [`optax.scale_by_yogi`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_yogi). For a
-/// gradient `g`, it updates the second moments as `v = v - (1 - β₂) · sign(v - g²) · g²`, so that they change by at
-/// most `(1 - β₂) · g²` per step, and otherwise computes the update `m̂ / (√(v̂ + ε̄) + ε)` of [`ScaleByAdam`]. The
+/// Transformation that implements the Yogi rescaling of [Zaheer et al. (2018)](
+/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html). It updates the
+/// second moments additively.
+///
+/// For a gradient `g`, it updates the second moments as `v = v - (1 - β₂) · sign(v - g²) · g²`, so that they change by
+/// at most `(1 - β₂) · g²` per step, and otherwise computes the update `m̂ / (√(v̂ + ε̄) + ε)` of [`ScaleByAdam`]. The
 /// second moments start at an initial accumulator value. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-3`,
 /// `ε̄ = 0`, and an initial accumulator value of `1e-6`. Its state is a [`ScaleByAdamState`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1195,10 +1191,9 @@ impl<P: Parameter, S> ScaleByBeliefState<P, S> {
     }
 }
 
-/// Transformation that rescales gradients by their first moment estimates divided by the deviation of the gradients
-/// from those estimates, which is the AdaBelief rescaling of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468)
-/// and the analogue of
-/// [`optax.scale_by_belief`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_belief).
+/// Transformation that implements the AdaBelief rescaling of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468).
+/// It divides the first moment estimates by a measure of how far the gradients deviate from their moving averages.
+///
 /// For a gradient `g`, it updates `m = β₁ · m + (1 - β₁) · g` and `s = β₂ · s + (1 - β₂) · (g - m)² + ε̄`, computes the
 /// estimates `m̂` (including the optional Nesterov momentum of [`ScaleByAdam`]) and `ŝ = s / (1 - β₂ᵗ)`, and returns
 /// the update `m̂ / (√ŝ + ε)`. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without
@@ -1447,14 +1442,14 @@ impl<P: Parameter, S> ScaleByAdanState<P, S> {
     }
 }
 
-/// Transformation that rescales gradients by Nesterov-corrected moment estimates, which is the Adan rescaling of
-/// [Xie et al. (2022)](https://arxiv.org/abs/2208.06677) and the analogue of
-/// [`optax.scale_by_adan`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_adan).
+/// Transformation that implements the Adan rescaling of [Xie et al. (2022)](https://arxiv.org/abs/2208.06677) using
+/// Nesterov-corrected moment estimates.
+///
 /// For a gradient `g`, the gradient difference `d = g - g₋₁` (which is zero at the first update), and the step count
 /// `t`, it updates `m = β₁ · m + (1 - β₁) · g`, `v = β₂ · v + (1 - β₂) · d`, and
-/// `n = β₃ · n + (1 - β₃) · (g + (1 - β₂) · d)²`, and returns the update
-/// `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)` with the bias corrected estimates `m̂`, `v̂`, and `n̂`. The defaults are
-/// `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8`, and `ε̄ = 0`.
+/// `n = β₃ · n + (1 - β₃) · (g + (1 - β₂) · d)²`, and returns the update `(m̂ + (1 - β₂) · v̂) / (√(n̂ + ε̄) + ε)` with
+/// the bias corrected estimates `m̂`, `v̂`, and `n̂`. The defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`,
+/// `ε = 1e-8`, and `ε̄ = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByAdan {
     /// Decay rate `β₁` of the first moment estimates.
@@ -1667,8 +1662,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByAdan {
 /// Returns the bias corrected first moment estimate of the Adam family for the first moment `first_moment` and the
 /// gradient `gradient`, given the rank-0 bias `correction` at the current step count `t`. With the correction
 /// `next_correction` at step `t + 1`, it uses Nesterov momentum and returns
-/// `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)`, which is the operation order of Optax, and otherwise it returns
-/// `m / (1 - β₁ᵗ)`.
+/// `β₁ · m / (1 - β₁ᵗ⁺¹) + (1 - β₁) · g / (1 - β₁ᵗ)`. Otherwise, it returns `m / (1 - β₁ᵗ)`.
 fn first_moment_estimate<P: OptimizerValue>(
     first_moment: &P,
     gradient: &P,

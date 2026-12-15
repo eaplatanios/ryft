@@ -51,11 +51,9 @@ impl<P: Parameter, S> AdafactorState<P, S> {
     }
 }
 
-/// Adafactor optimizer of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235), which saves memory by
-/// estimating the second moments of the gradients of every matrix from the moving averages of their row and column
-/// means, and which is the analogue of
-/// [`optax.adafactor`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adafactor). For a factored
-/// leaf, written as a matrix `g` with rows `i` and columns `j`, its statistics are
+/// Adafactor optimizer of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235). It saves memory by estimating
+/// the second moments of the gradients from moving averages of row and column means. For a factored leaf, written as a
+/// matrix `g` with rows `i` and columns `j`, its statistics are
 ///
 /// ```text
 /// β̂ₜ  = 1 − (t − o)^(−d)
@@ -75,24 +73,28 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
 /// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. A leaf is factored when its second largest extent is at least
-/// the minimum extent to factor, in which case `j` indexes its largest axis, `i` indexes its second largest axis, any
-/// other axes keep separate statistics, and the row statistics `r` and the column statistics `c` start at zero and are
-/// updated in place. Every other leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at
-/// zero, and is rescaled as `aₜ = gₜ / √vₜ`. The decay `β̂ₜ` grows towards one with the decay rate `d` and the step
-/// offset `o`, `ε` is added to the squared gradients, `rms` is the root mean square of a leaf, `τ` is the clipping
-/// threshold, `mₜ` is the optional momentum with the decay rate `β₁`, which starts at zero, and `λ` is the weight decay
-/// rate. The defaults are `d = 0.8`, `o = 0`, a minimum extent to factor of `128`, `ε = 1e-30`, and `τ = 1`, with the
+/// the `t − 1` updates applied before the current one.
+///
+/// With factoring enabled, a leaf of rank 2 or higher is factored when its second largest extent is at least the
+/// minimum extent to factor, in which case `j` indexes its largest axis, `i` indexes its second largest axis, any other
+/// axes keep separate statistics, and the row statistics `r` and the column statistics `c` start at zero. Every other
+/// leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at zero, and is rescaled as
+/// `aₜ = gₜ / √vₜ`. The decay `β̂ₜ` grows towards one with the decay rate `d` and the step offset `o`, `ε` is added to
+/// the squared gradients, `rms` is the root mean square of a leaf, `τ` is the clipping threshold, `mₜ` is the optional
+/// momentum that starts at zero and decays at rate `β₁`, and `λ` is the weight decay rate.
+///
+/// The defaults are `d = 0.8`, `o = 0`, a minimum extent to factor of `128`, `ε = 1e-30`, and `τ = 1`, with the
 /// parameter scale `max(rms(θₜ₋₁), 10⁻³)`, without a learning rate (i.e., `ηₜ = 1`), without momentum (i.e.,
 /// `mₜ = bₜ`), and without weight decay (i.e., `λ = 0`). [`Self::with_factored_rms`] changes the statistics,
 /// [`Self::with_clipping_threshold`] with [`None`] disables the clipping (i.e., `âₜ = aₜ`),
 /// [`Self::with_learning_rate`] sets the learning rate schedule, which is not negated,
 /// [`Self::with_multiply_by_parameter_scale`] with `false` removes the parameter scale, [`Self::with_momentum`] sets
-/// `β₁` (with the momentum stored in [`Self::with_momentum_data_type`], `f32` by default), and
-/// [`Self::with_weight_decay`] and [`Self::with_weight_decay_mask`] set `λ` and the leaves that decay. Note that the
-/// weight decay is not scaled by the learning rate. Note also that, as in Optax, the step size is the learning rate
-/// schedule rather than the relative step size schedule of Shazeer and Stern (2018), whose parameter scale this
-/// optimizer applies.
+/// `β₁`, and [`Self::with_momentum_data_type`] selects the storage data type for the momentum (`f32` by default).
+/// [`Self::with_weight_decay`] and [`Self::with_weight_decay_mask`] set `λ` and the leaves that decay.
+///
+/// The learning rate scales the update before weight decay, so it does not scale the decay term. The optimizer uses the
+/// parameter scale of Shazeer and Stern (2018) and lets the learning rate schedule specify the step size in place of
+/// their relative step size schedule.
 ///
 /// It is the chain of [`ScaleByFactoredRms`], [`ClipByBlockRms`] (unless the clipping is disabled),
 /// [`ScaleBySchedule::new`] with the learning rate (only when one is set), [`ScaleByParamBlockRms`] (unless the
@@ -352,10 +354,8 @@ impl<P: Parameter, S> Sm3State<P, S> {
     }
 }
 
-/// SM3 optimizer of [Anil et al. (2019)](https://arxiv.org/abs/1901.11150), which saves memory by keeping one second
-/// moment accumulator per index of every axis of a leaf rather than one per element, and which is the analogue of
-/// [`optax.sm3`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.sm3). For a matrix leaf `g` with rows
-/// `i` and columns `j`, its update is
+/// SM3 optimizer of [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). It saves memory by keeping one second
+/// moment accumulator per index of each axis of a leaf. For a matrix `g` with rows `i` and columns `j`, its update is
 ///
 /// ```text
 /// νᵢⱼ = κ · gᵢⱼ² + β₂ · min(rᵢ, cⱼ)
@@ -371,11 +371,13 @@ impl<P: Parameter, S> Sm3State<P, S> {
 /// `θₜ₋₁`, `uₜ` is the update that is added to them, and `η` is the constant learning rate. The row accumulators `rᵢ`
 /// and the column accumulators `cⱼ` start at zero, `νᵢⱼ` is the second moment estimate, `β₂` is its decay with
 /// `κ = 1 − β₂` (or `κ = 1` when `β₂ = 1`), `ε` is added for numerical stability, and the momentum `mₜ` starts at zero
-/// and decays with the rate `β₁`. A leaf of another rank keeps one accumulator per axis, takes the minimum over all of
-/// them, and updates each one with the maximum over the other axes (or with `ν` itself for vectors). Rank-0 leaves are
-/// rejected, as Optax rejects them. The defaults are `β₁ = 0.9` (i.e., the momentum), `β₂ = 1`, and `ε = 1e-8`.
+/// and decays with the rate `β₁`.
 ///
-/// It is the chain of [`ScaleBySm3`] and [`Scale`] by the negated constant learning rate, as in Optax.
+/// For higher ranks, the estimate uses the minimum over all axes, and each axis tracks the maximum of `ν` over the
+/// other axes. A vector stores `ν` directly. Rank-0 leaves are rejected. The defaults are `β₁ = 0.9`, `β₂ = 1`, and
+/// `ε = 1e-8`.
+///
+/// This optimizer chains [`ScaleBySm3`] and [`Scale`] with the negated constant learning rate.
 ///
 /// # References
 ///

@@ -1,15 +1,9 @@
-//! Learning rates that are stored in the optimizer state, which is the statically typed counterpart of
-//! [`optax.inject_hyperparams`](
-//! https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.inject_hyperparams) for learning rates.
+//! Learning rates stored in the optimizer state.
 //!
-//! Optax rebuilds the wrapped transformation from the hyperparameters that it stores in the state at every step, which
-//! needs transformations whose hyperparameters may be traced arrays. The transformations of this crate take their
-//! hyperparameters as host values when they are built, so [`InjectLearningRate`] injects the one hyperparameter that
-//! every optimizer applies in the same way, the learning rate, by applying it after an unscaled optimizer (e.g.,
-//! [`ScaleByAdam`](crate::ScaleByAdam) rather than [`Adam`](crate::Adam)). The learning rate is recorded in the state
-//! at every step and, unless it follows a schedule, read from the state, so a caller can change it between steps with
-//! [`InjectLearningRateState::with_learning_rate`]. Other hyperparameters (e.g., the decay rates of Adam) cannot be
-//! injected.
+//! [`InjectLearningRate`] applies a learning rate to the updates of an unscaled transformation (e.g.,
+//! [`ScaleByAdam`](crate::ScaleByAdam)). The transformation takes its other hyperparameters as host values at
+//! construction, so only the learning rate can be changed in the state without rebuilding it. Unless a schedule
+//! supplies the rate, callers can change it between steps with [`InjectLearningRateState::with_learning_rate`].
 
 use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
@@ -22,11 +16,8 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`InjectLearningRate`], which is the analogue of
-    /// [`optax.InjectHyperparamsState`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.InjectHyperparamsState)
-    /// with the learning rate as its only hyperparameter. It holds the step count, the learning rate, and the state
-    /// `S` of the wrapped optimizer, whose leaf paths start with `$.inner_state`.
+    /// State of [`InjectLearningRate`]. It holds the step count, the learning rate, and the state `S` of the wrapped
+    /// optimizer, whose leaf paths start with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct InjectLearningRateState<P, S> with family InjectLearningRateStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -70,20 +61,14 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
     }
 }
 
-/// Optimizer that applies another optimizer and scales its updates by the negated learning rate `-η`, where `η` is
-/// stored in the state, which is the analogue of
-/// [`optax.inject_hyperparams`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.inject_hyperparams)
-/// applied to the learning rate of an optimizer (e.g., `optax.inject_hyperparams(optax.adam)(learning_rate=0.1)` is
-/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)`).
+/// Optimizer that multiplies the updates of its wrapped optimizer by the negated learning rate `-η`. For example,
+/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)` applies the scaling step of [`Adam`](crate::Adam) to the updates
+/// of [`ScaleByAdam`](crate::ScaleByAdam).
 ///
-/// [`Self::new`] creates an injected learning rate, which is initialized to a constant and read from the state at
-/// every update, so a caller can change it between updates with [`InjectLearningRateState::with_learning_rate`], as
-/// Optax lets callers change the numeric hyperparameters in `state.hyperparams`. [`Self::scheduled`] creates a
-/// learning rate that follows a [`Schedule`], which is evaluated at the step count before every update and recorded
-/// in the state, where changes are ignored, as Optax ignores changes to scheduled hyperparameters. The learning rate
-/// is stored as a rank-0 `f32` array (i.e., the value type of schedules), where Optax stores it in the data type of
-/// the parameters.
+/// [`Self::new`] initializes the learning rate to a constant and reads it from the state at every update. Callers can
+/// change it between updates with [`InjectLearningRateState::with_learning_rate`]. [`Self::scheduled`] instead
+/// evaluates a [`Schedule`] at the step count before every update and records the result in the state, overwriting any
+/// changes made between updates. Both constructors initialize the rate as a rank-0 `f32` array.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InjectLearningRate<O, Sc: Schedule = f64> {
     /// Optimizer whose updates are scaled by the negated learning rate.

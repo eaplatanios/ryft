@@ -55,11 +55,9 @@ impl Display for LeafPath {
 pub type SelectedLeaves<P> = BTreeMap<LeafPath, P>;
 
 parameterized_state! {
-    /// State of [`Masked`], which is the analogue of
-    /// [`optax.MaskedState`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.MaskedState).
-    /// It holds the state `S` of the wrapped optimizer, which was initialized for the [`SelectedLeaves`] of the
-    /// parameters, so its leaf paths start with `$.inner_state` and name the selected parameters by their paths (e.g.,
-    /// `$.inner_state.trace[$.weights]`).
+    /// State of [`Masked`]. The wrapped optimizer initializes its state `S` from the [`SelectedLeaves`] of the
+    /// parameters. State paths start with `$.inner_state` and identify the selected parameters by their original paths
+    /// (e.g., `$.inner_state.trace[$.weights]`).
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MaskedState<P, S> with family MaskedStateFamily and marker leaf {
         /// State of the wrapped optimizer for the selected leaves.
@@ -75,21 +73,18 @@ impl<P: Parameter, S> MaskedState<P, S> {
     }
 }
 
-/// Optimizer that applies another optimizer to the leaves that a predicate on their [`ParameterPath`]s selects and
-/// passes the updates of all other leaves through unchanged, which is the analogue of
-/// [`optax.masked`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.masked) with a callable
-/// mask. The predicate sees the paths of the structure that this optimizer receives (e.g., `$.weights` for a field
-/// `weights` of the parameters), as returned by [`Parameterized::named_parameters`], so a [`Masked`] optimizer nested
-/// inside another one sees the paths of the [`SelectedLeaves`] of the outer one (e.g., `$[$.weights]`).
+/// Optimizer that applies a wrapped optimizer to selected leaves and passes all other updates through unchanged. The
+/// mask is a predicate on the [`ParameterPath`]s returned by [`Parameterized::named_parameters`]. It can run several
+/// times per update and must give the same answer for a given path throughout initialization and subsequent updates.
 ///
-/// The wrapped optimizer is initialized for, and updated with, the [`SelectedLeaves`] map of the selected leaves of the
-/// parameters and the gradients, so its state holds statistics for those leaves only (refer to [`MaskedState`]). Its
-/// [`UpdateArguments`] are restricted in the same way: the argument gradients become the selected argument gradients,
-/// and the objective (with or without gradients) becomes a function of the selected leaves that evaluates the objective
-/// at the current parameters with those leaves replaced (and returns the selected gradients). This is what
-/// `optax.masked` does with `mask_compatible_extra_args=True`, extended to the objective, whose arguments must match
-/// the structure that the wrapped optimizer sees. Optimizers that need at least one leaf (e.g., to create a step count)
-/// fail when the predicate selects none.
+/// The inner optimizer receives the selected parameters and gradients as [`SelectedLeaves`] maps. [`MaskedState`] holds
+/// statistics only for those leaves. A nested [`Masked`] optimizer sees paths in the outer map (e.g., `$[$.weights]`
+/// for the original field `$.weights`). Initialization fails if the mask selects no leaves and the wrapped optimizer
+/// needs at least one (e.g., to create a step count).
+///
+/// [`Masked`] restricts any gradients in [`UpdateArguments`] to the selected leaves and adapts each supplied objective
+/// function to accept candidate values for those leaves. The objective runs on the full parameters with the remaining
+/// leaves held fixed. If it also computes gradients, the wrapped optimizer receives only the selected gradients.
 #[derive(Clone)]
 pub struct Masked<O> {
     /// Optimizer that is applied to the selected leaves.
@@ -151,9 +146,8 @@ impl<O> Masked<O> {
 }
 
 impl Masked<SetToZero> {
-    /// Creates a new [`Freeze`], which replaces the updates of the leaves whose paths satisfy `mask` with zeros and
-    /// passes all other updates through unchanged, which is the analogue of
-    /// [`optax.freeze`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.freeze).
+    /// Creates a new [`Freeze`] that replaces updates with zeros wherever `mask` selects a path and passes all other
+    /// updates through unchanged.
     #[inline]
     pub fn freeze<Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync>(mask: Mask) -> Self {
         Self::new(SetToZero, mask)
@@ -230,9 +224,8 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for Masked<O> {
     }
 }
 
-/// [`Masked`] [`SetToZero`] transformation, which replaces the updates of the selected leaves with zeros and so freezes
-/// the corresponding parameters, and which [`Masked::freeze`] creates. It is the analogue of
-/// [`optax.freeze`](https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.freeze).
+/// A [`Masked`] transformation that uses [`SetToZero`] to freeze the selected parameters. Use [`Masked::freeze`] to
+/// supply the mask.
 pub type Freeze = Masked<SetToZero>;
 
 #[cfg(test)]

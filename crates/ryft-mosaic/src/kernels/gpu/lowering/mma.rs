@@ -1,12 +1,9 @@
 //! Hopper WGMMA lowering with explicit FP32 accumulation and 32-byte-swizzled shared-memory operands.
 //!
-//! Operand packing, descriptor fields, and swizzles follow JAX commit `a7606f995e1a92707cbeb257e487fa53e7abe84b`,
-//! `jax/experimental/mosaic/gpu/{mma_utils,fragmented_array}.py`. Register ownership follows LLVM commit
-//! `979b722373384babff6ea2befe17c5c1c93b64bd`, `mlir/lib/Conversion/NVGPUToNVVM/NVGPUToNVVM.cpp`.
 //! The [PTX instruction reference](https://docs.nvidia.com/cuda/parallel-thread-execution/#wgmma-mma) defines the
-//! operand shapes, descriptor encoding, asynchronous groups, and accumulator register distribution.
-//! These are physical transports of canonical array values, not additional semantic arrays. Each auxiliary allocation
-//! must have 256-byte base alignment so the 32-byte swizzle's descriptor base-offset field is zero.
+//! operand shapes, descriptor encoding, asynchronous groups and accumulator register distribution. The compiler packs
+//! the inputs into temporary shared buffers without changing their logical values. Each buffer requires 256-byte base
+//! alignment so the descriptor's base offset is zero for the 32-byte swizzle.
 
 use ryft_core::{
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, DotOperation, Operation as CoreOperation,
@@ -113,6 +110,10 @@ impl<'c, 't> Lowering<'c, 't> {
         let right = shape(&inputs[1].r#type)?;
         let contraction = left[1];
         let columns = right[1];
+
+        // Operand packing, descriptor fields and swizzles follow JAX commit `a7606f995e1a92707cbeb257e487fa53e7abe84b`,
+        // `jax/experimental/mosaic/gpu/{mma_utils,fragmented_array}.py`. Register ownership follows LLVM commit
+        // `979b722373384babff6ea2befe17c5c1c93b64bd`, `mlir/lib/Conversion/NVGPUToNVVM/NVGPUToNVVM.cpp`.
         for (operand, source) in inputs.iter().enumerate() {
             let scratch = scratch[operand];
             let source_columns = if operand == 0 { contraction } else { columns };

@@ -12,14 +12,11 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Transformation that adds a multiple of the parameters to the updates (i.e., `update + rate · parameter`), which is
-/// the analogue of
-/// [`optax.add_decayed_weights`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.add_decayed_weights).
-/// Placed after the rescaling of an adaptive optimizer and before its learning rate, this is the decoupled weight
-/// decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101), which [`AdamW`](crate::AdamW) uses.
-/// An optional mask selects the leaves that decay by their [`ParameterPath`]s (e.g., to exclude biases and
-/// normalization scales), and the updates of the other leaves are returned unchanged. This transformation is stateless.
+/// Stateless transformation that adds a multiple of each parameter to its update (i.e., `update + rate · parameter`).
+/// Applied after adaptive rescaling and before the learning rate, it implements the decoupled weight decay of
+/// [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101) used by [`AdamW`](crate::AdamW). An optional mask
+/// selects the leaves that decay by their [`ParameterPath`]s (e.g., to exclude biases and normalization scales). Other
+/// leaves keep their updates. A zero rate leaves all updates unchanged, even for non-finite parameters.
 #[derive(Clone)]
 pub struct AddDecayedWeights {
     /// Multiple of the parameters that is added to the updates.

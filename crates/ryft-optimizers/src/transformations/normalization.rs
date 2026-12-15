@@ -15,13 +15,12 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Transformation that scales the update of every leaf by the ratio of the norms of its parameter and its update, which
-/// is the layer-wise adaptation of LAMB of [You et al. (2020)](https://arxiv.org/abs/1904.00962) and the analogue of
-/// [`optax.scale_by_trust_ratio`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_trust_ratio).
-/// For an update `u` and its parameter `θ`, with the norms `‖θ‖` and `‖u‖` clamped from below at a minimum norm, it
-/// returns `u · c · ‖θ‖ / (‖u‖ + ε)` with the trust coefficient `c`, or `u` itself when either norm is zero. The
-/// defaults are a minimum norm of `0`, `c = 1`, and `ε = 0`.
+/// Layer-wise adaptation from [You et al. (2020)](https://arxiv.org/abs/1904.00962), used in [`Lamb`](crate::Lamb).
+/// This transformation scales each update leaf by the ratio of its parameter norm to its update norm.
+///
+/// For an update `u` and its parameter `θ`, the transformation clamps both norms `‖u‖` and `‖θ‖` from below at a
+/// minimum norm. If either clamped norm is zero, it returns `u` unchanged. Otherwise, it returns
+/// `u · c · ‖θ‖ / (‖u‖ + ε)` with trust coefficient `c`. The defaults are a minimum norm of `0`, `c = 1`, and `ε = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByTrustRatio {
     /// Smallest norm, at which the norms of the parameters and updates are clamped from below.
@@ -138,11 +137,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByTrustRatio {
     }
 }
 
-/// Transformation that scales the update of every leaf by the norm of its parameter, clamped from below at a minimum
-/// scale, which is the analogue of
-/// [`optax.scale_by_param_block_norm`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_param_block_norm).
-/// The default minimum scale is `1e-3`.
+/// Transformation that scales each update leaf by the norm of its parameter, clamped from below at a minimum scale. The
+/// default minimum scale is `1e-3`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByParamBlockNorm {
     /// Smallest scale, at which the norms of the parameters are clamped from below.
@@ -203,11 +199,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParamBlockNorm {
     }
 }
 
-/// Transformation that scales the update of every leaf by the root mean square of its parameter, clamped from below at
-/// a minimum scale, which is the analogue of
-/// [`optax.scale_by_param_block_rms`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_param_block_rms)
-/// and the relative step size of Adafactor. The default minimum scale is `1e-3`.
+/// Transformation that scales each update leaf by the root mean square of its parameter, clamped from below at a
+/// minimum scale. This gives [`Adafactor`](crate::Adafactor) its relative step size. The default minimum scale is
+/// `1e-3`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByParamBlockRms {
     /// Smallest scale, at which the root mean squares of the parameters are clamped from below.
@@ -269,11 +263,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParamBlockRms {
     }
 }
 
-/// Transformation that divides all updates by their global norm, which is the analogue of
-/// [`optax.normalize_by_update_norm`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.normalize_by_update_norm).
-/// With the global norm `‖g‖` of all leaves (accumulated in `f32`, or in `f64` when any leaf is `f64`), the scale
-/// factor `s`, and `ε`, it returns `g / ((‖g‖ + ε) / s)`. The defaults are `s = 1` and `ε = 1e-6`.
+/// Transformation that divides all updates by their global norm. For updates `g` with global norm `‖g‖`, a scale factor
+/// `s`, and a stabilizing term `ε`, it returns `g / ((‖g‖ + ε) / s)`. The sum of squares accumulates in `f32`, or in
+/// `f64` when any leaf is `f64`. The defaults are `s = 1` and `ε = 1e-6`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizeByUpdateNorm {
     /// Factor `s` by which the normalized updates are scaled.
@@ -367,10 +359,9 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
     }
 }
 
-/// Transformation that subtracts from every leaf of rank two or more its mean over all axes but the first, which is the
-/// gradient centralization of [Yong et al. (2020)](https://arxiv.org/abs/2004.01461) and the analogue of
-/// [`optax.centralize`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.centralize). Leaves of
-/// rank zero or one are returned unchanged.
+/// Gradient centralization of [Yong et al. (2020)](https://arxiv.org/abs/2004.01461). For each leaf of rank-2 or
+/// higher, this transformation subtracts the mean over all axes except the first. It leaves rank-0 and rank-1 updates
+/// unchanged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Centralize;
 
@@ -434,8 +425,8 @@ pub(crate) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(structure, updates)?)
 }
 
-/// Returns the rank-0 squared global norm of `leaves`, accumulated in `f32`, or in `f64` when any leaf is `f64`, which
-/// is `optax.tree.norm(leaves, squared=True)`, or [`None`] when there are no leaves.
+/// Returns the rank-0 squared global norm of `leaves`, or [`None`] when there are no leaves. The sum of squares
+/// accumulates in `f32`, or in `f64` when any leaf is `f64`.
 pub(crate) fn global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Option<P>, OptimizerError> {
     let statistic_type = if leaves.iter().any(|leaf| leaf.r#type().data_type() == DataType::F64) {
         DataType::F64
@@ -454,9 +445,8 @@ pub(crate) fn global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Opt
     Ok(squared_norm)
 }
 
-/// Returns the rank-0 norm of `value` clamped from below at `minimum_norm`, which is `optax.safe_norm`. The elements
-/// whose norm is at most the minimum are replaced with ones before the norm is recomputed, so that the derivative of
-/// the result stays finite at zero.
+/// Returns the rank-0 norm of `value` clamped from below at `minimum_norm`. When the norm is at most the minimum, the
+/// second norm computation uses ones in place of the elements of `value` so that the derivative stays finite at zero.
 fn safe_norm<P: OptimizerValue>(value: &P, minimum_norm: f64) -> Result<P, OptimizerError> {
     let norm = Mul::mul(value, value)?.reduce(&all_axes(value), ReductionKind::Sum)?.sqrt()?;
     let minimum = norm.fill_like(minimum_norm)?;
@@ -466,8 +456,8 @@ fn safe_norm<P: OptimizerValue>(value: &P, minimum_norm: f64) -> Result<P, Optim
     Ok(small.select(&minimum, &masked_norm)?)
 }
 
-/// Returns the rank-0 root mean square of `value` clamped from below at `minimum`, which is
-/// `optax.safe_root_mean_squares`, with the same masking as [`safe_norm`].
+/// Returns the rank-0 root mean square of `value` clamped from below at `minimum`, with the same masking as
+/// [`safe_norm`] to keep the derivative finite at zero.
 fn safe_root_mean_square<P: OptimizerValue>(value: &P, minimum: f64) -> Result<P, OptimizerError> {
     let root_mean_square = Mul::mul(value, value)?.reduce(&all_axes(value), ReductionKind::Mean)?.sqrt()?;
     let minimum = root_mean_square.fill_like(minimum)?;

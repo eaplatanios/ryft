@@ -35,18 +35,16 @@ impl<P: Parameter> AddNoiseState<P> {
     }
 }
 
-/// Transformation that adds annealed Gaussian noise to the updates, which is the gradient noise of
-/// [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807) and the analogue of
-/// [`optax.add_noise`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.add_noise). At the step
-/// count `t` (i.e., the number of updates including the current one), it returns `g + σ · n` with the standard
-/// deviation `σ = √(η / tᵞ)` and standard normal noise `n` of the shape of every leaf.
+/// Transformation that adds annealed Gaussian noise to the updates, following
+/// [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807). At step `t`, counting from `1`, it replaces each
+/// update `g` with `g + σ · n`, where `σ = √(η / tᵞ)` is the standard deviation and `n` is standard normal noise with
+/// the shape of `g`.
 ///
-/// The noise is drawn with the random operations of `ryft-core` from a ThreeFry generator state that the state of this
-/// transformation threads, which starts at `[seed, 0]`. As in Optax, every update splits the generator state into the
-/// state of the next update and a sampling state, which is split again into one state per leaf. The noise is therefore
-/// deterministic for a seed, but it is not bit-identical with the noise that JAX draws for the same seed, because the
-/// key derivation of JAX differs. The noise is drawn in the statistic data type of every leaf (i.e., `f32`, or `f64`
-/// for `f64` leaves). This transformation requires leaf values with the [`Random`] capability.
+/// The ThreeFry generator starts at `[seed, 0]`. Each update splits its state in two, keeping one state for the next
+/// update and splitting the other into one sampling state per leaf. A seed gives deterministic results. The key
+/// derivation differs from that of JAX, so the same seed can give different samples across the two libraries. Sampling
+/// uses the statistic data type of each leaf (i.e., `f32`, or `f64` for `f64` leaves) and requires the [`Random`]
+/// capability.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddNoise {
     /// Scale `η` of the variance of the noise.

@@ -29,13 +29,11 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Axes of a parameter that [`ScaleByMuon`] treats as the rows (i.e., the reduction axes, whose product is the fan in)
-/// and the columns (i.e., the output axes, whose product is the fan out) of the matrices that it orthogonalizes, which
-/// is the analogue of
-/// [`optax.contrib.MuonDimensionNumbers`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.MuonDimensionNumbers).
-/// All other axes are batch axes, along which every matrix is orthogonalized separately. Negative axes count from the
-/// last axis. The default is the reduction axis `0` and the output axis `1` of a rank-2 parameter.
+/// Axes that [`ScaleByMuon`] groups into the rows and columns of each matrix. The product of the reduction axis extents
+/// gives the number of rows (i.e., the fan in), and the product of the output axis extents gives the number of columns
+/// (i.e., the fan out). All remaining axes are batch axes. Each matrix in the batch is orthogonalized independently.
+/// Negative axes count from the end. For a rank-2 parameter, the default reduction axis is `0` and the default output
+/// axis is `1`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MuonDimensionNumbers {
     /// Axes whose extents multiply to the number of rows.
@@ -99,9 +97,8 @@ impl Default for MuonDimensionNumbers {
     }
 }
 
-/// Coefficients `(a, b, c)` of the Newton–Schulz iterations `X = a · X + (b · A + c · A²) · X` with `A = X Xᵀ` of
-/// [`ScaleByMuon`], which are the `ns_coeffs` of [`optax.contrib.scale_by_muon`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.scale_by_muon).
+/// Coefficients `(a, b, c)` that [`ScaleByMuon`] uses in the Newton–Schulz iteration `X = a · X + (b · A + c · A²) · X`
+/// with `A = X Xᵀ`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewtonSchulzCoefficients {
     /// One triple of coefficients for every iteration, of which there are as many as the number of Newton–Schulz steps.
@@ -113,14 +110,13 @@ pub enum NewtonSchulzCoefficients {
 }
 
 impl NewtonSchulzCoefficients {
-    /// Returns the default coefficients `(3.4445, -4.7750, 2.0315)` of Muon, which is the `standard` preset of Optax.
+    /// Returns the default coefficients `(3.4445, -4.7750, 2.0315)` of [`ScaleByMuon`].
     #[inline]
     pub fn standard() -> Self {
         Self::Constant([3.4445, -4.7750, 2.0315])
     }
 
-    /// Returns the five triples of coefficients of [Dion](https://arxiv.org/abs/2504.05295), which is the `dion` preset
-    /// of Optax.
+    /// Returns the five coefficient triples of [Dion](https://arxiv.org/abs/2504.05295).
     #[inline]
     pub fn dion() -> Self {
         Self::PerStep(vec![
@@ -133,11 +129,9 @@ impl NewtonSchulzCoefficients {
     }
 }
 
-/// Preconditioning of the matrices that [`ScaleByMuon`] applies before its Newton–Schulz iterations, which is the
-/// `preconditioning` of
-/// [`optax.contrib.scale_by_muon`](https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.scale_by_muon)
-/// without its `spectral` option, which needs the spectral norm of a matrix (i.e., a singular value decomposition)
-/// that `ryft-core` does not provide.
+/// Preconditioning that [`ScaleByMuon`] applies to each matrix before its Newton–Schulz iterations. Spectral
+/// normalization is unavailable because `ryft-core` provides neither the spectral norm nor a singular value
+/// decomposition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuonPreconditioning {
     /// Divides every matrix by its Frobenius norm plus `ε`.
@@ -153,19 +147,18 @@ pub enum MuonPreconditioning {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByMuon`], which is the analogue of
-    /// [`optax.contrib.MuonState`](https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.MuonState). It
-    /// holds the step count, the momentum with the structure `S` of the parameters, and the Newton–Schulz coefficients
-    /// (a vector of three coefficients or a matrix with one row of three coefficients per iteration, in `f32`).
+    /// State of [`ScaleByMuon`]. It holds the step count, the momentum with the parameter structure `S`, and the
+    /// Newton–Schulz coefficients. The coefficients are stored in `f32` as a vector of three values or a matrix with
+    /// one row of three values per iteration.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByMuonState<P, S> with family ScaleByMuonStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
         count: P,
 
-        /// Exponential moving averages of the gradients (i.e., the momentum), which are the `mu` of Optax.
+        /// Exponential moving averages of the gradients (i.e., the momentum).
         first_moments: S,
 
-        /// Newton–Schulz coefficients, which are the `ns_coeffs` of Optax.
+        /// Newton–Schulz coefficients.
         newton_schulz_coefficients: P,
     }
 }
@@ -190,12 +183,9 @@ impl<P: Parameter, S> ScaleByMuonState<P, S> {
     }
 }
 
-/// Transformation that orthogonalizes the bias corrected momentum of every parameter matrix with Newton–Schulz
-/// iterations, which is the rescaling of the Muon optimizer of
-/// [Jordan et al. (2024)](https://kellerjordan.github.io/posts/muon/) and the analogue of
-/// [`optax.contrib.scale_by_muon`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.scale_by_muon). For the gradients `gₜ` at the
-/// step count `t` (i.e., the number of updates including the current one), it computes
+/// Transformation that orthogonalizes the bias corrected momentum of each parameter matrix with Newton–Schulz
+/// iterations, as in the Muon optimizer of [Jordan et al. (2024)](https://kellerjordan.github.io/posts/muon/). For
+/// gradients `gₜ` at step `t` (i.e., the number of updates including the current one), it computes
 ///
 /// ```text
 /// μₜ = β · μₜ₋₁ + (1 − β) · gₜ
@@ -330,7 +320,7 @@ impl ScaleByMuon {
         Ok(self)
     }
 
-    /// Returns this transformation with its momentum stored in `data_type` (i.e., the `mu_dtype` of Optax).
+    /// Returns this transformation with its momentum stored in `data_type`.
     ///
     /// # Errors
     ///
@@ -362,9 +352,8 @@ impl ScaleByMuon {
         self
     }
 
-    /// Returns this transformation with `dimension_numbers` as the function that returns the dimension numbers of the
-    /// leaf at a path (i.e., the `weight_dimension_numbers` of Optax). Leaves for which it returns [`None`] are
-    /// rejected.
+    /// Returns this transformation with `dimension_numbers` mapping each leaf's [`ParameterPath`] to its
+    /// [`MuonDimensionNumbers`]. The transformation rejects leaves for which the function returns [`None`].
     pub fn with_dimension_numbers<DimensionNumbers>(mut self, dimension_numbers: DimensionNumbers) -> Self
     where
         DimensionNumbers: 'static + Fn(&ParameterPath) -> Option<MuonDimensionNumbers> + Send + Sync,
@@ -454,9 +443,8 @@ impl ScaleByMuon {
         }
     }
 
-    /// Returns the orthogonalization of `value` with the dimension numbers `dimension_numbers` and the coefficients
-    /// `coefficients` (refer to [`ScaleByMuonState::newton_schulz_coefficients`]), which is
-    /// `optax.contrib._muon.orthogonalize_via_newton_schulz` applied to every batch item.
+    /// Orthogonalizes each matrix in `value` independently using `dimension_numbers` to identify its axes and
+    /// `coefficients` from [`ScaleByMuonState::newton_schulz_coefficients`] for the Newton–Schulz iterations.
     fn orthogonalize<P: OptimizerValue>(
         &self,
         value: &P,

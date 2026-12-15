@@ -1,10 +1,11 @@
 //! The Adam family of optimizers, which rescale gradients by estimates of their moments.
 //!
-//! [`Adam`] covers Adam, NAdam, AdamW, and NAdamW, and [`AdamW`] is the same chain with the weight decay of
-//! `optax.adamw` by default. [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`], [`AdaBelief`], and [`Adan`] are chains of
-//! the variants of [`ScaleByAdam`] in the [`adam`](crate::transformations::adam) transformations module with a learning
-//! rate, and [`OptimisticAdam`] adds an optimistic gradient step for min-max problems. Their states are named structs
-//! rather than nested tuples of the states of their components, so that checkpoints refer to them by stable paths that
+//! [`Adam`] supports Nesterov momentum and decoupled weight decay, so it can implement Adam, NAdam, AdamW, or NAdamW.
+//! [`AdamW`] uses the same chain with a default weight decay of `1e-4`. [`Amsgrad`], [`Adamax`], [`Radam`], [`Yogi`],
+//! [`AdaBelief`], and [`Adan`] combine a variant of [`ScaleByAdam`] from the [`adam`](crate::transformations::adam)
+//! module with a learning rate. [`OptimisticAdam`] adds an optimistic gradient step for min-max problems.
+//!
+//! Each optimizer stores the states of its components in a named struct. This gives checkpoints stable paths that
 //! follow the parameter structure (e.g., `$.adam.first_moments.weights` for the parameter at `$.weights`).
 //!
 //! AdamW is Adam with decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
@@ -52,9 +53,8 @@ impl<P: Parameter, S> AdamWState<P, S> {
     }
 }
 
-/// Adam optimizer with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101),
-/// which adds the decay to the rescaled gradients instead of to the gradients, and which is the analogue of
-/// [`optax.adamw`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adamw). Its update is
+/// Adam optimizer with the decoupled weight decay of [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101).
+/// It applies weight decay after rescaling the gradients. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -164,8 +164,7 @@ impl<Sc: Schedule> AdamW<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`, which turns it into NAdamW (i.e.,
-    /// [`optax.nadamw`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.nadamw)).
+    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`, which turns it into NAdamW.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.adam = self.adam.with_nesterov(nesterov);
@@ -262,12 +261,8 @@ impl<P: Parameter, S> AdamState<P, S> {
     }
 }
 
-/// Adam optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980), which rescales the gradients by bias
-/// corrected estimates of their first and second moments and which covers
-/// [`optax.adam`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adam),
-/// [`optax.nadam`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.nadam),
-/// [`optax.adamw`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adamw), and
-/// [`optax.nadamw`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.nadamw). Its update is
+/// Adam optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). It rescales gradients using bias
+/// corrected estimates of their first and second moments. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -295,9 +290,8 @@ impl<P: Parameter, S> AdamState<P, S> {
 /// to the leaves that the mask selects. [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ`
 /// is stored.
 ///
-/// It is the chain of [`ScaleByAdam`], [`AddDecayedWeights`] (only when a weight decay is set), and
-/// [`ScaleBySchedule::learning_rate`]. [`AdamW`] is the same chain with the weight decay `1e-4` of `optax.adamw` by
-/// default.
+/// This optimizer chains [`ScaleByAdam`], [`AddDecayedWeights`] when weight decay is enabled, and
+/// [`ScaleBySchedule::learning_rate`]. [`AdamW`] uses the same chain with a default weight decay of `1e-4`.
 ///
 /// # References
 ///
@@ -477,9 +471,8 @@ impl<P: Parameter, S> AmsgradState<P, S> {
     }
 }
 
-/// AMSGrad optimizer of [Reddi et al. (2018)](https://arxiv.org/abs/1904.09237), which is Adam with a denominator that
-/// never decreases, and which is the analogue of
-/// [`optax.amsgrad`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.amsgrad). Its update is
+/// AMSGrad optimizer of [Reddi et al. (2018)](https://arxiv.org/abs/1904.09237). This variant of [`Adam`] keeps a
+/// running maximum of the second moment estimates so the denominator never decreases. Its update is
 ///
 /// ```text
 /// mₜ    = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -657,10 +650,8 @@ impl<P: Parameter, S> AdamaxState<P, S> {
     }
 }
 
-/// Adamax optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980), which is the variant of Adam that
-/// divides by an exponentially weighted infinity norm of the gradients, and which covers
-/// [`optax.adamax`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adamax) and
-/// [`optax.adamaxw`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adamaxw). Its update is
+/// Adamax optimizer of [Kingma and Ba (2015)](https://arxiv.org/abs/1412.6980). This variant of [`Adam`] divides by an
+/// exponentially weighted infinity norm of the gradients. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -673,10 +664,9 @@ impl<P: Parameter, S> AdamaxState<P, S> {
 /// the `t − 1` updates applied before the current one. The first moment `mₜ` and the infinity norm estimate `vₜ` start
 /// at zero, `β₁` and `β₂` are their decay rates, `ε` keeps the denominator positive, and `λ` is the rate of the
 /// decoupled weight decay. All operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.999`, and `ε = 1e-8`,
-/// without weight decay (i.e., `λ = 0`). [`Self::with_weight_decay`] sets `λ`, which turns this optimizer into AdamaxW
-/// (whose default weight decay in Optax is `1e-4`), and [`Self::with_weight_decay_mask`] restricts the weight decay to
-/// the leaves that the mask selects. Note that Kingma and Ba (2015) take the maximum of `|gₜ|` and `β₂ · vₜ₋₁` without
-/// adding `ε`.
+/// without weight decay (i.e., `λ = 0`). [`Self::with_weight_decay`] sets `λ` for AdamaxW (e.g., `1e-4`).
+/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. Note that Kingma
+/// and Ba (2015) take the maximum of `|gₜ|` and `β₂ · vₜ₋₁` without adding `ε`.
 ///
 /// It is the chain of [`ScaleByAdamax`], [`AddDecayedWeights`] (only when a weight decay is set), and
 /// [`ScaleBySchedule::learning_rate`].
@@ -832,9 +822,8 @@ impl<P: Parameter, S> RadamState<P, S> {
     }
 }
 
-/// RAdam optimizer of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265), which is Adam with a rectification of the
-/// variance of its adaptive learning rate that falls back to momentum SGD in the first steps, and which is the analogue
-/// of [`optax.radam`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.radam). Its update is
+/// RAdam optimizer of [Liu et al. (2020)](https://arxiv.org/abs/1908.03265). This variant of [`Adam`] rectifies the
+/// variance of the adaptive learning rate and falls back to momentum SGD in the first steps. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1006,12 +995,9 @@ impl<P: Parameter, S> YogiState<P, S> {
     }
 }
 
-/// Yogi optimizer of
-/// [Zaheer et al. (2018)](
-/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html),
-/// which is Adam with an additive update of the second moments that changes them by at most `(1 − β₂) · gₜ²` per step,
-/// and which is the analogue of [`optax.yogi`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.yogi).
-/// Its update is
+/// Yogi optimizer of [Zaheer et al. (2018)](
+/// https://proceedings.neurips.cc/paper/2018/hash/90365351ccc7437a1309dc64e4db32a3-Abstract.html). This variant of
+/// [`Adam`] updates the second moments additively, changing them by at most `(1 − β₂) · gₜ²` per step. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1168,10 +1154,8 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
     }
 }
 
-/// AdaBelief optimizer of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468), which is Adam with a denominator
-/// that tracks the deviation of the gradients from their moving average (i.e., the belief in the observed gradients)
-/// instead of their magnitude, and which is the analogue of
-/// [`optax.adabelief`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adabelief). Its update is
+/// AdaBelief optimizer of [Zhuang et al. (2020)](https://arxiv.org/abs/2010.07468). This variant of [`Adam`] uses the
+/// deviation of the gradients from their moving average to measure confidence in the observed gradients. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1186,13 +1170,13 @@ impl<P: Parameter, S> AdaBeliefState<P, S> {
 /// the `t − 1` updates applied before the current one. The first moment `mₜ` and the second moment of the prediction
 /// errors `sₜ` start at zero and decay with the rates `β₁` and `β₂`, `m̂ₜ` and `ŝₜ` are their bias corrected estimates,
 /// `ε̄` is added to `sₜ` (and so accumulates in the state) and `ε` is added outside the square root for numerical
-/// stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise. The defaults are
-/// `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without Nesterov momentum and without weight decay (i.e.,
-/// `λ = 0`). [`Self::with_nesterov`] replaces `m̂ₜ` with the Nesterov estimate
+/// stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise.
+///
+/// The defaults are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-16`, and `ε̄ = 1e-16`, without Nesterov momentum and without
+/// weight decay (i.e., `λ = 0`). [`Self::with_nesterov`] replaces `m̂ₜ` with the Nesterov estimate
 /// `β₁ · mₜ / (1 − β₁ᵗ⁺¹) + (1 − β₁) · gₜ / (1 − β₁ᵗ)`, [`Self::with_weight_decay`] sets `λ`, and
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. Note that the
-/// defaults of `ε` and `ε̄` are those of Optax, whose documentation states that Zhuang et al. (2020) use `ε = 1e-8` and
-/// `ε̄ = 0`.
+/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. For example,
+/// setting `ε = 1e-8` and `ε̄ = 0` adds a stability term only outside the square root.
 ///
 /// It is the chain of [`ScaleByBelief`], [`AddDecayedWeights`] (only when a weight decay is set), and
 /// [`ScaleBySchedule::learning_rate`].
@@ -1367,10 +1351,9 @@ impl<P: Parameter, S> AdanState<P, S> {
     }
 }
 
-/// Adan optimizer of [Xie et al. (2022)](https://arxiv.org/abs/2208.06677), which combines the moments of the gradients
-/// with a moment of the differences between consecutive gradients to estimate Nesterov momentum without evaluating the
-/// gradient at an extrapolated point, and which is the analogue of
-/// [`optax.adan`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.adan). Its update is
+/// Adan optimizer of [Xie et al. (2022)](https://arxiv.org/abs/2208.06677). It combines moments of the gradients and of
+/// the differences between consecutive gradients to estimate Nesterov momentum without evaluating the gradient at an
+/// extrapolated point. Its update is
 ///
 /// ```text
 /// dₜ = gₜ − gₜ₋₁
@@ -1390,10 +1373,11 @@ impl<P: Parameter, S> AdanState<P, S> {
 /// `v̂ₜ`, and `n̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the square root for
 /// numerical stability, and `λ` is the rate of the decoupled weight decay. All operations are element-wise. The
 /// defaults are `β₁ = 0.98`, `β₂ = 0.92`, `β₃ = 0.99`, `ε = 1e-8`, `ε̄ = 1e-8`, and `λ = 0`, and
-/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects. Note that the
-/// documentation of Optax states the algorithm of Xie et al. (2022) with moments that start at the first gradient and
-/// with a proximal weight decay that divides by `1 + λ · η`, while this implementation, like the code of Optax, starts
-/// the moments at zero with bias corrections and adds `λ · θₜ₋₁` to the rescaled update.
+/// [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask selects.
+///
+/// This implementation starts the moments at zero, corrects their initialization bias, and adds `λ · θₜ₋₁` to the
+/// rescaled update. The variant that initializes the moments from the first gradient and applies proximal weight decay
+/// by dividing by `1 + λ · ηₜ` is not supported.
 ///
 /// It is the chain of [`ScaleByAdan`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`].
 ///
@@ -1579,10 +1563,7 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 }
 
 /// Optimistic Adam optimizer of [Daskalakis et al. (2017)](https://arxiv.org/abs/1711.00141) for min-max problems
-/// (e.g., the training of generative adversarial networks), which extrapolates from the previous Adam update, and which
-/// is the analogue of
-/// [`optax.optimistic_adam_v2`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.optimistic_adam_v2).
-/// Its update is
+/// (e.g., training generative adversarial networks). It extrapolates from the previous Adam update. Its update is
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -1602,7 +1583,7 @@ impl<P: Parameter, S> OptimisticAdamState<P, S> {
 /// Adam update is the current one at the first update (i.e., `a₀ = a₁`). All operations are element-wise. The defaults
 /// are `β₁ = 0.9`, `β₂ = 0.999`, `ε = 1e-8`, `ε̄ = 0`, and `α = β = 1`. [`Self::with_adam`] replaces the Adam rescaling
 /// (e.g., to change its decay rates or to use the bias corrected estimate `m̂ₜ = mₜ / (1 − β₁ᵗ)` without Nesterov
-/// momentum). The deprecated `optax.optimistic_adam`, whose optimism was tied to the learning rate, is not provided.
+/// momentum). The optimism coefficient `β` is independent of the learning rate.
 ///
 /// It is the chain of [`ScaleByAdam`] (with Nesterov momentum by default), [`ScaleByOptimisticGradient`], and
 /// [`ScaleBySchedule::learning_rate`].

@@ -22,8 +22,8 @@ const KERNEL_ARGUMENT_INDEX_ATTRIBUTE: &str = "mosaic_gpu.from_kernel_arg_idx";
 /// Attribute identifying the original host memref cast before native lowering.
 const ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE: &str = "mosaic_gpu.original_kernel_arg";
 
-/// Loads kernel argument `index` from the `buffers` pointer array and wraps it in a row-major typed memref
-/// descriptor exactly like `utils.getelementptr` followed by `utils.ptr_as_memref` in the pinned JAX lowering.
+/// Loads the pointer at `buffers[index]` and wraps it in a rank-1 memref descriptor for the array's elements in
+/// row-major order. The native lowering uses the original argument index to identify the buffer.
 fn kernel_argument<'c, 't>(
     context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
@@ -83,7 +83,7 @@ fn kernel_argument<'c, 't>(
     append(block, cast)
 }
 
-/// Builds a Mosaic GPU module following the pinned JAX host ABI.
+/// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
 ///
 /// `body` receives the launch block, global argument memrefs, shared attribution memrefs, and TMA descriptor pointers
 /// in declaration order. Each `tma_sources` entry indexes `arguments`; host initialization captures its checked whole

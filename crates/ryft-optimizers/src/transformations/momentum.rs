@@ -35,9 +35,8 @@ impl<P: Parameter, S> TraceState<P, S> {
     }
 }
 
-/// Transformation that accumulates a decaying sum of the updates, which is the momentum of SGD and the analogue of
-/// [`optax.trace`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.trace). For an update `g` and
-/// the decay `μ`, it updates the trace as `t = g + μ · t` and returns `t`, or `g + μ · t` with Nesterov momentum
+/// Transformation that accumulates a decaying sum of updates for SGD with momentum. Given an update `g` and decay `μ`,
+/// it replaces the trace `t` with `t′ = g + μ · t`. It returns `t′` by default or `g + μ · t′` with Nesterov momentum
 /// ([Sutskever et al., 2013](http://proceedings.mlr.press/v28/sutskever13.html)).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
@@ -69,8 +68,8 @@ impl Trace {
         self
     }
 
-    /// Returns this transformation with its trace stored in `data_type` (i.e., the `accumulator_dtype` of Optax). The
-    /// trace is still computed in the statistic data type of each leaf and converted to `data_type` when it is stored.
+    /// Returns this transformation with its trace stored in `data_type`. It computes the trace in the statistic data
+    /// type of each leaf and converts it to `data_type` for storage.
     ///
     /// # Errors
     ///
@@ -166,10 +165,9 @@ impl<P: Parameter, S> EmaState<P, S> {
     }
 }
 
-/// Transformation that replaces the updates with their exponential moving average, which is the analogue of
-/// [`optax.ema`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.ema). For an update `g`, the
-/// decay `β`, and the step count `t` (i.e., the number of updates including the current one), it updates the average as
-/// `m = (1 - β) · g + β · m` and returns `m / (1 - βᵗ)`, or `m` itself when debiasing is disabled.
+/// Transformation that replaces updates with their exponential moving average. Given an update `g` and decay `β`, it
+/// updates the average as `m = (1 - β) · g + β · m`. After `t` updates, including the current one, it returns
+/// `m / (1 - βᵗ)` or `m` itself when debiasing is disabled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ema {
     /// Decay `β` of the moving average.

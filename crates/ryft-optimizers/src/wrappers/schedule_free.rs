@@ -13,13 +13,10 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScheduleFree`], which is the analogue of
-    /// [`optax.contrib.ScheduleFreeState`](
-    /// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.ScheduleFreeState).
-    /// It holds the interpolation coefficient, the sums of the weights and the maximum learning rate so far, the step
-    /// count, the state `I` of the base optimizer (whose leaf paths start with `$.base_optimizer_state`), and the
-    /// iterates `z` of the base optimizer with the structure `S` of the parameters. Its rank-0 floating-point arrays
-    /// have the statistic data type of the first parameter.
+    /// State of [`ScheduleFree`]. It holds the interpolation coefficient, the sum of the weights, the maximum learning
+    /// rate so far, the step count, the state `I` of the base optimizer, and its iterates `z` with the structure `S` of
+    /// the parameters. The leaf paths of `I` start with `$.base_optimizer_state`. The scalar statistics use the
+    /// statistic data type of the first parameter.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScheduleFreeState<P, S, I> with family ScheduleFreeStateFamily {
         /// Rank-0 array that holds the interpolation coefficient `β₁`.
@@ -32,7 +29,7 @@ parameterized_state! {
         /// schedule is evaluated.
         step_count: P,
 
-        /// Rank-0 array that holds the maximum learning rate so far, which is the `max_lr` of Optax.
+        /// Rank-0 array that holds the maximum learning rate so far.
         maximum_learning_rate: P,
 
         /// State of the base optimizer.
@@ -82,12 +79,10 @@ impl<P: Parameter, S, I> ScheduleFreeState<P, S, I> {
 }
 
 impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
-    /// Returns the parameters at which a [`ScheduleFree`] optimizer with this state should be evaluated (i.e., the
-    /// averaged iterates `x = (y - (1 - β₁) · z) / β₁` for the training parameters `y`), which is the analogue of
-    /// [`optax.contrib.schedule_free_eval_params`](
-    /// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free_eval_params).
-    /// The evaluation parameters are computed in the statistic data type of every parameter and returned in its data
-    /// type.
+    /// Returns the averaged iterates `x` at which to evaluate the model trained with [`ScheduleFree`]. Given the
+    /// training parameters `y` in `parameters`, the base iterates `z` and interpolation coefficient `β₁` in this state
+    /// determine `x = (y - (1 - β₁) · z) / β₁`. Each leaf is computed in the statistic data type of the corresponding
+    /// training parameter and returned in its data type.
     ///
     /// # Errors
     ///
@@ -111,12 +106,9 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
     }
 }
 
-/// Schedule-free wrapper of [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682), which replaces a decaying
-/// learning rate schedule with an interpolation between the iterates of a base optimizer (e.g., SGD or Adam with a
-/// constant learning rate) and their weighted average, and which is the analogue of
-/// [`optax.contrib.schedule_free`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free).
-/// Its update is
+/// Schedule-free wrapper of [Defazio et al. (2024)](https://arxiv.org/abs/2405.15682). It replaces a decaying learning
+/// rate schedule with an interpolation between the iterates of a base optimizer (e.g., SGD or Adam with a constant
+/// learning rate) and their weighted average. Its update is
 ///
 /// ```text
 /// γₜ    = η(t)
@@ -129,20 +121,20 @@ impl<P: OptimizerValue, S: Parameterized<P>, I> ScheduleFreeState<P, S, I> {
 /// uₜ    = yₜ − yₜ₋₁
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, the training parameters `yₜ₋₁` are those at which the
-/// gradient `gₜ` is computed and to which the update `uₜ` is added, `Δₜ` is the update of the base optimizer for `gₜ`
-/// at `yₜ₋₁`, `zₜ` are the iterates of the base optimizer, and `xₜ` is their weighted average, which gives the
-/// parameters to evaluate and which [`ScheduleFreeState::evaluation_parameters`] recovers as
-/// `xₜ = (yₜ − (1 − β₁) · zₜ) / β₁`. All three sequences start at the initial parameters (i.e., `x₀ = y₀ = z₀`). The
-/// weight `wₜ` of every iterate is the maximum `γₜᵐᵃˣ` of the learning rate [`Schedule`] `η` so far, which starts at
-/// zero, raised to the weight learning rate power `r`, and `cₜ = 0` while all weights are zero. All operations are
-/// element-wise. The defaults are `β₁ = 0.9` and `r = 2`. [`Self::with_b1`] sets `β₁`,
-/// [`Self::with_weight_learning_rate_power`] sets `r`, and [`Self::with_state_data_type`] only changes the data type in
-/// which `zₜ` is stored. Note that the schedule is evaluated at `t` (i.e., at the step count plus one) here, while
-/// optimizers evaluate their learning rate schedules at `t − 1`, so the base optimizer that [`Self::sgd`] and
-/// [`Self::adamw`] create evaluates the same schedule one step earlier. The warmup of Optax (i.e., `warmup_steps`) is
-/// the learning rate schedule `LinearSchedule::new(0.0, learning_rate, warmup_steps)` (refer to
-/// [`LinearSchedule`](crate::LinearSchedule)), which is passed as the learning rate.
+/// Here `t ≥ 1` counts the updates including the current one. The base optimizer computes `Δₜ` from the gradient `gₜ`
+/// at the training parameters `yₜ₋₁`. The wrapper applies `Δₜ` to the base iterates `zₜ₋₁`, computes their weighted
+/// average `xₜ`, and returns the update `uₜ` to add to `yₜ₋₁`. All three sequences start at the initial parameters
+/// (i.e., `x₀ = y₀ = z₀`). [`ScheduleFreeState::evaluation_parameters`] recovers the averaged iterates for evaluation
+/// as `xₜ = (yₜ − (1 − β₁) · zₜ) / β₁`.
+///
+/// The weight `wₜ` of each iterate is the maximum `γₜᵐᵃˣ` of the learning rate [`Schedule`] `η` so far, raised to the
+/// power `r`. The maximum starts at zero and `cₜ = 0` while all weights are zero. All operations are elementwise. The
+/// defaults are `β₁ = 0.9` and `r = 2`. [`Self::with_b1`] sets `β₁`, [`Self::with_weight_learning_rate_power`] sets
+/// `r`, and [`Self::with_state_data_type`] only changes the data type in which `zₜ` is stored.
+///
+/// The wrapper evaluates the schedule at `t` to compute the weight, while the base optimizers that [`Self::sgd`] and
+/// [`Self::adamw`] create evaluate the same schedule at `t − 1` to compute the step. For a linear warmup, pass
+/// [`LinearSchedule::new(0.0, learning_rate, warmup_steps)`](crate::LinearSchedule::new) as the learning rate.
 ///
 /// [`Self::sgd`] creates schedule-free SGD, whose base update is `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)` with the weight
 /// decay `λ`, and [`Self::adamw`] creates schedule-free AdamW, whose base update is
@@ -214,7 +206,7 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the iterates `z` stored in `data_type` (i.e., the `state_dtype` of Optax).
+    /// Returns this optimizer with the iterates `z` stored in `data_type`.
     ///
     /// # Errors
     ///
@@ -258,12 +250,10 @@ impl<O, Sc: Schedule> ScheduleFree<O, Sc> {
 }
 
 impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
-    /// Creates a new [`ScheduleFreeSgd`], which is the analogue of [`optax.contrib.schedule_free_sgd`](
-    /// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free_sgd) with the learning rate
-    /// schedule `learning_rate` (e.g., `1.0`, which is the default of Optax) and without weight decay. Its base
-    /// optimizer is [`Sgd`] after [`AddDecayedWeights`], whose update is `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)` for the
-    /// gradient `gₜ` at the training parameters `yₜ₋₁` and the weight decay `λ` (refer to [`ScheduleFree`] for the
-    /// update of the wrapper).
+    /// Creates a new [`ScheduleFreeSgd`] with learning rate schedule `learning_rate` (e.g., `1.0`) and no weight decay.
+    /// Its base optimizer applies [`AddDecayedWeights`] followed by [`Sgd`]. Given the gradient `gₜ` at the training
+    /// parameters `yₜ₋₁`, learning rate schedule `η`, and weight decay `λ`, the base update at step `t ≥ 1` is
+    /// `Δₜ = −η(t − 1) · (gₜ + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
     pub fn sgd(learning_rate: Sc) -> Self {
         Self::new(Chain::new(AddDecayedWeights::new(0.0).unwrap(), Sgd::new(learning_rate.clone())), learning_rate)
     }
@@ -282,13 +272,13 @@ impl<Sc: Schedule + Clone> ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc> {
 }
 
 impl<Sc: Schedule + Clone> ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc> {
-    /// Creates a new [`ScheduleFreeAdamW`], which is the analogue of [`optax.contrib.schedule_free_adamw`](
-    /// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free_adamw) with the learning
-    /// rate schedule `learning_rate` (e.g., `0.0025`, which is the default of Optax). Its base optimizer is the chain
-    /// of [`ScaleByRms`] (with the decay `β₂ = 0.999`, `ε = 1e-8` outside of the square root, and bias correction),
-    /// [`AddDecayedWeights`] (without weight decay by default), and [`ScaleBySchedule::learning_rate`], whose update is
-    /// `Δₜ = −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)` with the bias corrected moving average `v̂ₜ` of the squared
-    /// gradients (refer to [`ScheduleFree`] for the update of the wrapper).
+    /// Creates a new [`ScheduleFreeAdamW`] with learning rate schedule `learning_rate` (e.g., `0.0025`). Its base
+    /// optimizer applies [`ScaleByRms`] with decay `β₂ = 0.999`, bias correction, and `ε = 1e-8` outside the square
+    /// root, followed by [`AddDecayedWeights`] with no weight decay by default and [`ScaleBySchedule::learning_rate`].
+    ///
+    /// Given the gradient `gₜ` at the training parameters `yₜ₋₁`, the bias corrected moving average `v̂ₜ` of squared
+    /// gradients, the learning rate schedule `η`, and the weight decay `λ`, the base update at step `t ≥ 1` is
+    /// `Δₜ = −η(t − 1) · (gₜ / (√v̂ₜ + ε) + λ · yₜ₋₁)`. Refer to [`ScheduleFree`] for the update of the wrapper.
     pub fn adamw(learning_rate: Sc) -> Self {
         let rms = ScaleByRms::new()
             .with_decay(0.999)
@@ -422,16 +412,10 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for Schedule
     }
 }
 
-/// Schedule-free SGD, which is the analogue of
-/// [`optax.contrib.schedule_free_sgd`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free_sgd)
-/// and which [`ScheduleFree::sgd`] creates.
+/// Schedule-free SGD, constructed with [`ScheduleFree::sgd`].
 pub type ScheduleFreeSgd<Sc = f64> = ScheduleFree<Chain<AddDecayedWeights, Sgd<Sc>>, Sc>;
 
-/// Schedule-free AdamW, which is the analogue of
-/// [`optax.contrib.schedule_free_adamw`](
-/// https://optax.readthedocs.io/en/latest/api/contrib.html#optax.contrib.schedule_free_adamw)
-/// and which [`ScheduleFree::adamw`] creates.
+/// Schedule-free AdamW, constructed with [`ScheduleFree::adamw`].
 pub type ScheduleFreeAdamW<Sc = f64> =
     ScheduleFree<Chain<Chain<ScaleByRms, AddDecayedWeights>, ScaleBySchedule<Sc>>, Sc>;
 

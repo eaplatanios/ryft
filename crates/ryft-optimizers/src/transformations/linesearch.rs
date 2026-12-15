@@ -1,14 +1,13 @@
 //! Line searches, which scale the updates by a step size that decreases the objective sufficiently.
 //!
 //! [`ScaleByBacktrackingLinesearch`] tries decreasing step sizes until the objective decreases sufficiently (i.e., the
-//! Armijo criterion), and [`ScaleByZoomLinesearch`] brackets and then zooms into an interval of step sizes until one
-//! also satisfies the curvature condition (i.e., the strong Wolfe conditions). Optax runs its line searches as
-//! `jax.lax.while_loop`s that call the objective. The objective of [`UpdateArguments`] is a function of the leaf type
-//! `P`, which cannot be called on the values that `ryft-core` traces the body of a staged loop with, so the line
-//! searches of this crate unroll their loops to their maximum number of iterations instead. Every iteration evaluates
-//! the objective, and iterations after the search has finished keep its results through selections. The cost of an
-//! update is therefore always the maximum number of objective evaluations, rather than the number that the search
-//! needs.
+//! Armijo criterion). [`ScaleByZoomLinesearch`] brackets and then narrows an interval of step sizes to find one that
+//! also satisfies the curvature condition. Together these are the strong Wolfe conditions.
+//!
+//! The objective in [`UpdateArguments`] accepts parameters with leaves of type `P`. It cannot accept the tracers that
+//! `ryft-core` uses for the body of a staged loop, so both searches unroll their loops to the maximum number of
+//! iterations. Every iteration evaluates the objective, even after the search has finished. Array selections preserve
+//! the result of the completed search through the remaining iterations.
 
 use ryft_core::{Add, ComparisonDirection, Div, Mul, Neg, Not, Parameter, Parameterized, Sub};
 
@@ -20,14 +19,11 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Information about the last search of [`ScaleByBacktrackingLinesearch`], which is the analogue of
-/// [`optax.BacktrackingLinesearchInfo`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.BacktrackingLinesearchInfo).
+/// Information about the last search of [`ScaleByBacktrackingLinesearch`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct BacktrackingLinesearchInfo<P: Parameter> {
-    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried, which is the
-    /// `num_linesearch_steps` of Optax.
+    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried.
     linesearch_step_count: P,
 
     /// Rank-0 array that holds the error of the sufficient decrease criterion at the step size that the last search
@@ -50,11 +46,8 @@ impl<P: Parameter> BacktrackingLinesearchInfo<P> {
     }
 }
 
-/// State of [`ScaleByBacktrackingLinesearch`], which is the analogue of
-/// [`optax.ScaleByBacktrackingLinesearchState`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.ScaleByBacktrackingLinesearchState)
-/// without its optional gradient. Its rank-0 arrays have the statistic data type of the first parameter (i.e., `f64`
-/// for `f64` parameters and `f32` otherwise), except for the step count of the search information.
+/// State of [`ScaleByBacktrackingLinesearch`]. Except for the step count, its rank-0 arrays have the statistic data
+/// type of the first parameter (i.e., `f64` for an `f64` parameter and `f32` otherwise).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ScaleByBacktrackingLinesearchState<P: Parameter> {
@@ -89,23 +82,20 @@ impl<P: Parameter> ScaleByBacktrackingLinesearchState<P> {
     }
 }
 
-/// Transformation that scales the updates `u` by a learning rate `η` that satisfies the sufficient decrease criterion
-/// (i.e., the Armijo criterion) `f(w + η · u) ≤ (1 + δ) · f(w) + η · c · ⟨u, ∇f(w)⟩ + ε` at the parameters `w`, which
-/// is the analogue of
-/// [`optax.scale_by_backtracking_linesearch`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_backtracking_linesearch),
-/// where `c` is the slope relative tolerance, `δ` is the relative tolerance, and `ε` is the absolute tolerance. The
-/// search starts from the learning rate of the previous search multiplied by the increase factor and clipped at the
-/// maximum learning rate, and multiplies it by the decrease factor until the criterion holds or until it has tried
-/// `1 + maximum_backtracking_steps` learning rates. When the objective is NaN or infinite at the last learning rate
-/// that it tries, the learning rate is `0`. The updates must be a descent direction (i.e., `⟨u, ∇f(w)⟩ < 0`, e.g.,
-/// negated gradients) for the criterion to be satisfiable.
+/// Transformation that scales the updates `u` by a learning rate `η` chosen by backtracking. At the parameters `w`, the
+/// search tests the Armijo criterion `f(w + η · u) ≤ (1 + δ) · f(w) + η · c · ⟨u, ∇f(w)⟩ + ε`, where `c` is the slope
+/// relative tolerance, `δ` is the relative tolerance, and `ε` is the absolute tolerance. The updates should give a
+/// descent direction (i.e., `⟨u, ∇f(w)⟩ < 0`), such as the negated gradients.
 ///
-/// The update requires the `value`, `gradients`, and `objective` [`UpdateArguments`], which are the value and the
-/// gradients of the objective at the current parameters and the objective itself. The search is unrolled (refer to the
-/// [module documentation](self)), so every update evaluates the objective `1 + maximum_backtracking_steps` times. The
-/// `store_grad` option of Optax, which reuses the gradient at the accepted step size in the next update, needs the
-/// gradient of the objective at other parameters and is not provided.
+/// The search multiplies the previous learning rate by the increase factor and clips it at the maximum learning rate.
+/// It then multiplies the learning rate by the decrease factor until the criterion holds or it has tried
+/// `1 + maximum_backtracking_steps` learning rates. It uses the last learning rate tried, or zero if the decrease error
+/// is infinite.
+///
+/// The update requires the `value`, `gradients`, and `objective` arguments of [`UpdateArguments`]. It uses the value
+/// and gradients at the current parameters and evaluates only the objective at each trial point, so the state stores no
+/// gradient for reuse in the next update. The search is unrolled (refer to the [module documentation](self)), so every
+/// update evaluates the objective `1 + maximum_backtracking_steps` times.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByBacktrackingLinesearch {
     /// Maximum number of times that the learning rate is decreased.
@@ -383,9 +373,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByBacktrackingLinesearch {
     }
 }
 
-/// Strategy for the first step size that [`ScaleByZoomLinesearch`] tries, which is the `initial_guess_strategy` of
-/// [`optax.scale_by_zoom_linesearch`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_zoom_linesearch).
+/// Strategy for choosing the first step size that [`ScaleByZoomLinesearch`] tries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialGuessStrategy {
     /// Starts every search from the step size `1`, which suits quasi-Newton directions (e.g., those of L-BFGS).
@@ -395,14 +383,11 @@ pub enum InitialGuessStrategy {
     Keep,
 }
 
-/// Information about the last search of [`ScaleByZoomLinesearch`], which is the analogue of
-/// [`optax.ZoomLinesearchInfo`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.ZoomLinesearchInfo).
+/// Information about the last search of [`ScaleByZoomLinesearch`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ZoomLinesearchInfo<P: Parameter> {
-    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried, which is the
-    /// `num_linesearch_steps` of Optax.
+    /// Rank-0 `i32` array that holds the number of step sizes that the last search tried.
     linesearch_step_count: P,
 
     /// Rank-0 array that holds the error of the sufficient decrease criterion at the step size that the last search
@@ -435,11 +420,8 @@ impl<P: Parameter> ZoomLinesearchInfo<P> {
 }
 
 parameterized_state! {
-    /// State of [`ScaleByZoomLinesearch`], which is the analogue of
-    /// [`optax.ScaleByZoomLinesearchState`](
-    /// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.ScaleByZoomLinesearchState).
-    /// Its rank-0 arrays have the statistic data type of the first parameter, except for the step count of the search
-    /// information, and its gradients have the structure `S` of the parameters.
+    /// State of [`ScaleByZoomLinesearch`]. Except for the step count, its rank-0 statistics use the statistic data type
+    /// of the first parameter. Its gradients have the structure `S` of the parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByZoomLinesearchState<P, S> with family ScaleByZoomLinesearchStateFamily {
         /// Rank-0 array that holds the learning rate that the last search found, which is `1` initially.
@@ -470,9 +452,9 @@ impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
         &self.value
     }
 
-    /// Returns the gradients of the objective at the learning rate that the last search found, which a caller can use
-    /// as the value and the gradients at the next parameters of a deterministic objective, as
-    /// `optax.value_and_grad_from_state` does.
+    /// Returns the gradients of the objective at the step size that the last search found. For a deterministic
+    /// objective, callers can reuse these gradients and [`Self::value`] when the next parameters match the evaluated
+    /// trial point.
     #[inline]
     pub fn gradients(&self) -> &S {
         &self.gradients
@@ -485,28 +467,24 @@ impl<P: Parameter, S> ScaleByZoomLinesearchState<P, S> {
     }
 }
 
-/// Transformation that scales the updates `u` by a learning rate `η` that satisfies the strong Wolfe conditions (i.e.,
-/// sufficient decrease and small curvature) at the parameters `w`, found with the zoom line search of
-/// [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5) (Algorithms 3.5 and 3.6), which is the
-/// analogue of
-/// [`optax.scale_by_zoom_linesearch`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_zoom_linesearch).
-/// The search first increases the step size by the increase factor until it brackets an interval that contains an
-/// acceptable step size, and then zooms into that interval with safeguarded cubic or quadratic interpolation or with
-/// bisection. With the slope relative tolerance `c₁`, the curvature relative tolerance `c₂`, and the slope
-/// `s(η) = ⟨∇f(w + η · u), u⟩`, the step size is accepted when `f(w + η · u) ≤ f(w) + c₁ · η · s(0)` (or the
-/// approximate sufficient decrease condition of [Hager and Zhang (2006)](https://doi.org/10.1145/1132973.1132979),
-/// which tolerates rounding errors near the minimum, with the relative tolerance `1e-6` by default) and
-/// `|s(η)| ≤ c₂ · |s(0)|`, up to the tolerance. When the search fails, it falls back to the best step size that
-/// decreased the objective sufficiently, if any. The defaults are `c₁ = 1e-4`, `c₂ = 0.9`, the increase factor `2`,
-/// no maximum learning rate, the tolerance `0`, the interval precision `1e-5`, and [`InitialGuessStrategy::Keep`].
+/// Transformation that scales the updates `u` by a learning rate `η` chosen with the zoom line search in Algorithms 3.5
+/// and 3.6 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The search increases the step
+/// size until it brackets an interval containing an acceptable step size. It then narrows that interval with
+/// safeguarded cubic or quadratic interpolation or with bisection.
 ///
-/// The update requires the `value`, `gradients`, and `objective_with_gradients` [`UpdateArguments`], because Optax
-/// differentiates the objective at every step size that it tries. The state records the value and the gradients at
-/// the accepted step size (refer to [`ScaleByZoomLinesearchState::gradients`]). The search is unrolled (refer to the
-/// [module documentation](self)), so every update evaluates the objective and its gradients `maximum_linesearch_steps`
-/// times. Each iteration evaluates one step size, chosen by whether the interval was found before it, and both of the
-/// bracketing and the zooming updates of the search state are computed from it and selected.
+/// At parameters `w`, let `s(η) = ⟨∇f(w + η · u), u⟩` be the slope along the updates. The strong Wolfe conditions
+/// require sufficient decrease `f(w + η · u) ≤ f(w) + c₁ · η · s(0)` and bounded curvature `|s(η)| ≤ c₂ · |s(0)|`, up
+/// to the configured tolerance. The search also accepts the approximate decrease condition of
+/// [Hager and Zhang (2006)](https://doi.org/10.1145/1132973.1132979) to allow for rounding near the minimum, with a
+/// relative tolerance of `1e-6` by default. If the search fails, it falls back to the best step size that decreased the
+/// objective sufficiently, if any. The defaults are `c₁ = 1e-4`, `c₂ = 0.9`, the increase factor `2`, no maximum
+/// learning rate, the tolerance `0`, the interval precision `1e-5`, and [`InitialGuessStrategy::Keep`].
+///
+/// The update requires the `value`, `gradients`, and `objective_with_gradients` arguments of [`UpdateArguments`]. The
+/// state records the value and gradients at the chosen step size (refer to [`ScaleByZoomLinesearchState::gradients`]).
+/// The search is unrolled (refer to the [module documentation](self)), so every update evaluates the objective and its
+/// gradients `maximum_linesearch_steps` times. Each iteration evaluates one step size, computes both the bracketing and
+/// zooming updates from that evaluation, and selects the one for the current phase.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByZoomLinesearch {
     /// Maximum number of step sizes that a search tries.
@@ -718,9 +696,8 @@ impl ScaleByZoomLinesearch {
         self.initial_guess_strategy
     }
 
-    /// Returns the error of the sufficient decrease condition at the step size `stepsize` with the value `value` and
-    /// the slope `slope`, given the value `initial_value` and the slope `initial_slope` at the step size `0`, which is
-    /// `_compute_decrease_error` of Optax.
+    /// Returns the error of the sufficient decrease condition at `stepsize` using the objective `value` and `slope`
+    /// there and the corresponding `initial_value` and `initial_slope` at step size `0`.
     fn decrease_error<P: OptimizerValue>(
         &self,
         stepsize: &P,
@@ -746,8 +723,7 @@ impl ScaleByZoomLinesearch {
         not_nan_or_infinity(&error.max(&error.fill_like(0f64)?)?)
     }
 
-    /// Returns the error of the curvature condition for the slope `slope` and the slope `initial_slope` at the step
-    /// size `0`, which is `_compute_curvature_error` of Optax.
+    /// Returns the error of the curvature condition for the trial `slope` and the `initial_slope` at step size `0`.
     fn curvature_error<P: OptimizerValue>(&self, slope: &P, initial_slope: &P) -> Result<P, OptimizerError> {
         let error = Sub::sub(
             &slope.abs()?,
@@ -1001,9 +977,9 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByZoomLinesearch {
     }
 }
 
-/// State of one search of [`ScaleByZoomLinesearch`] while its loop is unrolled, which is the `ZoomLinesearchState` of
-/// Optax without the parameters, the updates, and the initial value and slope, which do not change during a search.
-/// Scalars are rank-0 arrays of the data type of the learning rate, except for the `i32` count and the boolean flags.
+/// State of one unrolled search of [`ScaleByZoomLinesearch`]. The parameters, updates, initial value, and initial slope
+/// stay constant throughout the search and are kept outside this state. Scalars are rank-0 arrays with the data type of
+/// the learning rate, except for the `i32` count and the boolean flags.
 #[derive(Clone)]
 struct ZoomSearch<P> {
     /// Number of step sizes tried so far.
@@ -1164,8 +1140,8 @@ fn within<P: OptimizerValue>(point: &P, left: &P, right: &P, margin: &P) -> Resu
     Ok(above.and(&point.compare(&Sub::sub(right, margin)?, ComparisonDirection::LessThan)?)?)
 }
 
-/// Returns the minimizer of the cubic that interpolates the value `fa` and the slope `fpa` at `a` and the values `fb`
-/// at `b` and `fc` at `c`, which is NaN or infinite when there is none, as `_cubicmin` of Optax computes it.
+/// Returns the local minimizer of the cubic that interpolates the value `fa` and slope `fpa` at `a` and the values `fb`
+/// at `b` and `fc` at `c`. The result can be NaN or infinite when there is no such minimizer.
 fn cubic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P, c: &P, fc: &P) -> Result<P, OptimizerError> {
     let db = Sub::sub(b, a)?;
     let dc = Sub::sub(c, a)?;
@@ -1186,8 +1162,7 @@ fn cubic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P, c: &P
     Ok(Add::add(a, &Div::div(&numerator, &Mul::mul(&a.fill_like(3f64)?, &cubic)?)?)?)
 }
 
-/// Returns the minimizer of the quadratic that interpolates the value `fa` and the slope `fpa` at `a` and the value
-/// `fb` at `b`, as `_quadmin` of Optax computes it.
+/// Returns the minimizer of the quadratic with value `fa` and slope `fpa` at `a` and value `fb` at `b`.
 fn quadratic_minimum<P: OptimizerValue>(a: &P, fa: &P, fpa: &P, b: &P, fb: &P) -> Result<P, OptimizerError> {
     let db = Sub::sub(b, a)?;
     let curvature = Div::div(&Sub::sub(&Sub::sub(fb, fa)?, &Mul::mul(fpa, &db)?)?, &Mul::mul(&db, &db)?)?;

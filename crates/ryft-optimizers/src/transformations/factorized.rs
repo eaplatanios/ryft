@@ -23,7 +23,7 @@ use crate::{
 parameterized_state! {
     /// State of [`ScaleByFactoredRms`], which holds the number of updates applied so far and, with the structure `S` of
     /// the parameters, the row and column statistics of factored leaves and the full statistics of the other leaves.
-    /// The statistics that a leaf does not use are vectors of one zero, as in Optax.
+    /// The statistics that a leaf does not use are vectors containing a single zero.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByFactoredRmsState<P, S> with family ScaleByFactoredRmsStateFamily {
         /// Rank-0 `i32` array that holds the number of updates applied so far.
@@ -66,19 +66,17 @@ impl<P: Parameter, S> ScaleByFactoredRmsState<P, S> {
     }
 }
 
-/// Transformation that divides the gradients by the root of factored estimates of their second moments, which is the
-/// rescaling of Adafactor of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235) and the analogue of
-/// [`optax.scale_by_factored_rms`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_factored_rms).
+/// Transformation that divides gradients by the square root of factored estimates of their second moments. It
+/// implements the Adafactor rescaling of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
+///
 /// At the step count `t` (i.e., the number of updates before the current one) with the step offset `o`, the decay is
-/// `β = 1 - (t - o + 1)^(-d)` with the decay rate `d`. A leaf of rank two or more whose second largest extent is at
-/// least the minimum extent to factor is factored over its largest axis `a₀` and its second largest axis `a₁`. For its
+/// `β = 1 - (t - o + 1)^(-d)` with the decay rate `d`. With factoring enabled, a leaf of rank 2 or higher is factored
+/// over its largest axis `a₀` and its second largest axis `a₁` if the extent of `a₁` meets the minimum. For its
 /// gradient `g`, the row and column statistics are updated as `r = β · r + (1 - β) · mean(g² + ε, a₀)` and
 /// `c = β · c + (1 - β) · mean(g² + ε, a₁)`, and the update is `g · (r / mean(r))^(-1/2) · c^(-1/2)` with `r` and `c`
 /// broadcast back along the axes that they were averaged over. Every other leaf keeps full statistics
 /// `v = β · v + (1 - β) · (g² + ε)` and is updated as `g · v^(-1/2)`. The defaults are factoring enabled, `d = 0.8`,
-/// `o = 0`, a minimum extent to factor of `128`, and `ε = 1e-30`. The custom decay rate functions of Optax are not
-/// supported.
+/// `o = 0`, a minimum extent to factor of `128`, and `ε = 1e-30`. The exponent `d` is fixed for the entire schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByFactoredRms {
     /// Whether large leaves are factored.
@@ -178,8 +176,8 @@ impl ScaleByFactoredRms {
         self.epsilon
     }
 
-    /// Returns the axes `(a₁, a₀)` over which `value` is factored (i.e., its second largest and its largest axis), or
-    /// [`None`] if it is not factored, which is `_factored_dims` of Optax with a stable sort of the extents.
+    /// Returns the axes `(a₁, a₀)` over which `value` is factored (i.e., its second largest and largest axes), or
+    /// [`None`] if it is not factored. A stable sort by extent places the higher axis index last in a tie.
     fn factored_axes<P: OptimizerValue>(&self, value: &P) -> Result<Option<(usize, usize)>, OptimizerError> {
         let dimensions = static_dimensions("ScaleByFactoredRms", value)?;
         if !self.factored || dimensions.len() < 2 {
@@ -350,16 +348,15 @@ impl<P: Parameter, S> ScaleBySm3State<P, S> {
     }
 }
 
-/// Transformation that keeps one second moment accumulator per index of every axis, which is the rescaling of SM3 of
-/// [Anil et al. (2019)](https://arxiv.org/abs/1901.11150) and the analogue of
-/// [`optax.scale_by_sm3`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_sm3). For a
-/// gradient `g` of a leaf of rank at least one with the accumulators `aᵢ` of its axes `i`, it computes the estimate
-/// `v = c · g² + β₂ · minᵢ aᵢ` (where every `aᵢ` is broadcast along the other axes and `c = 1 - β₂`, or `c = 1` when
-/// `β₂ = 1`), the update `u = g / √(v + ε)` where `v > 0` and `0` elsewhere, and the momentum
+/// Transformation that implements the SM3 rescaling of [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). It keeps
+/// one second moment accumulator per index of each axis and concatenates the accumulators of a leaf into one vector.
+/// Rank-0 leaves are rejected.
+///
+/// For a gradient `g` of a leaf of rank 1 or higher with the accumulators `aᵢ` of its axes `i`, it computes the
+/// estimate `v = c · g² + β₂ · minᵢ aᵢ` (where every `aᵢ` is broadcast along the other axes and `c = 1 - β₂`, or
+/// `c = 1` when `β₂ = 1`), the update `u = g / √(v + ε)` where `v > 0` and `0` elsewhere, and the momentum
 /// `m = (1 - β₁) · u + β₁ · m`, which it returns. The new accumulator of every axis is the maximum of `v` over the
-/// other axes (or `v` itself for vectors). Optax stores the accumulators of a leaf as a list of vectors, while this
-/// transformation stores them concatenated into one vector. Rank-0 leaves are rejected, as Optax rejects them. The
-/// defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε = 1e-8`.
+/// other axes (or `v` itself for vectors). The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε = 1e-8`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySm3 {
     /// Decay rate `β₁` of the momenta.

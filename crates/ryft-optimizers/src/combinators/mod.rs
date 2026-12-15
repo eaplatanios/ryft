@@ -1,17 +1,15 @@
-//! Combinators that compose optimizers or apply them to subsets of the leaves, in the style of the
-//! [Optax combinators](https://optax.readthedocs.io/en/latest/api/combining_optimizers.html).
+//! Combinators that apply optimizers in sequence or to selected parameter leaves.
 //!
-//!   - **Sequences:** [`Chain`] in [`chain`] applies two optimizers in order, and longer chains nest pairs.
-//!   - **Subsets of leaves:** [`Masked`] in [`masking`] applies an optimizer to the leaves that a predicate on their
-//!     [`ParameterPath`](ryft_core::ParameterPath)s selects and passes the other updates through unchanged, which with
-//!     [`SetToZero`](crate::SetToZero) freezes the selected leaves (refer to [`Freeze`]). [`Partition`] in
-//!     [`partition`] labels every leaf by its path and applies one optimizer per label, which with a frozen label
-//!     gives [`SelectiveTransform`].
+//! [`Chain`] in [`chain`] feeds the updates of one optimizer into the next. [`Masked`] in [`masking`] selects leaves by
+//! their [`ParameterPath`](ryft_core::ParameterPath) and passes the remaining updates through unchanged. [`Freeze`]
+//! uses [`SetToZero`](crate::SetToZero) to zero the selected updates. [`Partition`] in [`partition`] assigns each path
+//! a label and applies one optimizer per label. [`SelectiveTransform`] uses two labels to train some parameters and
+//! freeze the rest.
 //!
-//! The optimizers that [`Masked`] and [`Partition`] apply see only the selected leaves, as a [`SelectedLeaves`] map
-//! from the paths of those leaves to the leaves, so the leaves of their states are named by the paths of the
-//! parameters that they track. Combinators pass the same [`UpdateArguments`](crate::UpdateArguments) to every optimizer
-//! that they apply, restricted to the selected leaves where they apply an optimizer to a subset.
+//! Each optimizer inside [`Masked`] or [`Partition`] receives a [`SelectedLeaves`] map keyed by the paths of the
+//! parameters it tracks. These paths also identify the corresponding statistics in its state. Combinators forward the
+//! caller's [`UpdateArguments`](crate::UpdateArguments), restricting gradients and objective functions to the selected
+//! leaves when necessary.
 
 pub mod chain;
 pub mod masking;

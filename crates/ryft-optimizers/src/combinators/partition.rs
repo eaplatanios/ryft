@@ -16,12 +16,10 @@ use crate::{Chain, Masked, Optimizer, OptimizerError, OptimizerValue, SetToZero,
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Partition`], which is the analogue of [`optax.PartitionState`](
-    /// https://optax.readthedocs.io/en/latest/api/combining_optimizers.html#optax.PartitionState). It holds the state
-    /// `S` of the chain of [`Masked`] optimizers of the partition, so the leaves of the state of the optimizer of the
-    /// first label have paths that start with `$.inner_states.0` when there are two labels (or with
-    /// `$.inner_states.0.0` when there are three, and so on, following the nesting of [`Chain`]), and those of the last
-    /// label have paths that start with `$.inner_states.1`.
+    /// State of [`Partition`]. The state `S` contains the states of the [`Masked`] optimizers in the same nesting order
+    /// as their [`Chain`]. With two labels, the paths of the first optimizer's state leaves start with
+    /// `$.inner_states.0` and those of the last start with `$.inner_states.1`. Each additional label nests the previous
+    /// chain one level deeper, so the first prefix becomes `$.inner_states.0.0` with three labels.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PartitionState<P, S> with family PartitionStateFamily and marker leaf {
         /// States of the [`Masked`] optimizers of the labels, nested as their [`Chain`]s are.
@@ -37,21 +35,18 @@ impl<P: Parameter, S> PartitionState<P, S> {
     }
 }
 
-/// Optimizer that labels every leaf with a function of its [`ParameterPath`] and applies one optimizer per label to the
-/// leaves with that label, which is the analogue of
-/// [`optax.partition`](https://optax.readthedocs.io/en/latest/api/combining_optimizers.html#optax.partition) with a
-/// labeling function. Optax takes a mapping from labels to optimizers, which this optimizer encodes statically so
-/// that the optimizers of different labels can have different types. [`Self::new`] creates a partition with the
-/// optimizer of one label, and every [`Self::with_group`] adds the optimizer of another label. The optimizers are
-/// applied as the [`Chain`] of one [`Masked`] optimizer per label, in the order in which the labels were added, so
-/// a partition with the optimizers `a`, `b`, and `c` has the groups `Chain<Chain<Masked<A>, Masked<B>>, Masked<C>>`.
-/// Because the masks of different labels select disjoint leaves, this chain updates every leaf with the optimizer of
-/// its label only, which is what Optax does.
+/// Optimizer that assigns each leaf a label by its [`ParameterPath`] and applies one optimizer per label. [`Self::new`]
+/// associates the first label with an optimizer, and [`Self::with_group`] adds another label and optimizer. The
+/// labeling function can run several times per update and must return the same label for a given path throughout
+/// initialization and subsequent updates.
 ///
-/// Every leaf must carry the label of one of the optimizers, which [`Optimizer::initialize`] and [`Optimizer::update`]
-/// validate. Like [`Masked`], the optimizer of every label sees the [`SelectedLeaves`](crate::SelectedLeaves) of its
-/// leaves, so its state is named by the paths of those leaves, and it needs at least one leaf when it creates a step
-/// count.
+/// The groups form a [`Chain`] of [`Masked`] optimizers in insertion order. Each group can have a different optimizer
+/// type. For example, three groups form a `Chain<Chain<Masked<A>, Masked<B>>, Masked<C>>`. The masks are disjoint, so
+/// only the optimizer for a leaf's label transforms its update.
+///
+/// [`Optimizer::initialize`] and [`Optimizer::update`] check that every leaf has a label with an optimizer. Each
+/// optimizer sees only its [`SelectedLeaves`](crate::SelectedLeaves), whose paths identify the corresponding statistics
+/// in its state. An optimizer that creates a step count needs at least one leaf in its group.
 #[derive(Clone)]
 pub struct Partition<G> {
     /// Function that labels every leaf by its path.
@@ -81,10 +76,7 @@ impl<O> Partition<Masked<O>> {
 
 impl<O> Partition<Chain<Masked<O>, Masked<SetToZero>>> {
     /// Creates a new [`SelectiveTransform`] that freezes the leaves whose paths satisfy `freeze_mask` and applies
-    /// `optimizer` to all other leaves, which is the analogue of
-    /// [`optax.selective_transform`](
-    /// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.selective_transform).
-    /// The leaves are labeled `train` and `freeze`, in that order.
+    /// `optimizer` to all other leaves. The `train` group comes first and the `freeze` group second.
     pub fn selective<Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync>(
         optimizer: O,
         freeze_mask: Mask,
@@ -196,10 +188,8 @@ impl<P: OptimizerValue, G: Optimizer<P>> Optimizer<P> for Partition<G> {
     }
 }
 
-/// [`Partition`] that freezes the leaves that a predicate on their paths selects and applies an optimizer to all other
-/// leaves, which [`Partition::selective`] creates. It is the analogue of
-/// [`optax.selective_transform`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_wrappers.html#optax.selective_transform).
+/// A [`Partition`] that freezes selected leaves and applies an optimizer to all others. Use [`Partition::selective`] to
+/// supply the optimizer and the predicate that selects the leaves to freeze.
 pub type SelectiveTransform<O> = Partition<Chain<Masked<O>, Masked<SetToZero>>>;
 
 #[cfg(test)]

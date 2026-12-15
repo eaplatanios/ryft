@@ -42,9 +42,8 @@ impl<P: Parameter, S> SgdState<P, S> {
 }
 
 /// Stochastic gradient descent, optionally with the heavy ball momentum of
-/// [Polyak (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or with the Nesterov momentum of
-/// [Sutskever et al. (2013)](https://proceedings.mlr.press/v28/sutskever13.html), which is the analogue of
-/// [`optax.sgd`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.sgd). Its update is
+/// [Polyak (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or the Nesterov momentum of
+/// [Sutskever et al. (2013)](https://proceedings.mlr.press/v28/sutskever13.html). Its update with momentum is
 ///
 /// ```text
 /// mₜ = gₜ + μ · mₜ₋₁
@@ -214,21 +213,20 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 }
 
 /// Noisy SGD optimizer of [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807), which adds annealed Gaussian
-/// noise to the gradients, and which is the analogue of
-/// [`optax.noisy_sgd`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.noisy_sgd). Its update is
+/// noise to the gradients. Its update is
 ///
 /// ```text
 /// σₜ = √(ν / tᵞ)
 /// uₜ = −ηₜ · (gₜ + σₜ · ξₜ)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The noise `ξₜ` has independent standard normal elements of the
-/// shape of every leaf, `σₜ` is its standard deviation, `ν` is the scale of its variance (i.e., the `eta` of Optax),
-/// and `γ` is the exponent with which the variance decays. All operations are element-wise. There are no defaults,
-/// because the [`AddNoise`] transformation that holds `ν`, `γ`, and the seed of the noise is passed to [`Self::new`]
-/// (Optax uses `ν = 0.01` and `γ = 0.55`). It requires leaf values with the [`Random`] capability.
+/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
+/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
+/// `t − 1`. Each leaf receives independent standard normal samples `ξₜ` of the same shape as its gradient. The noise
+/// has standard deviation `σₜ`, with variance scale `ν` and decay exponent `γ`. All operations are element-wise.
+///
+/// Pass an [`AddNoise`] transformation to [`Self::new`] to specify `ν`, `γ`, and the seed. The optimizer requires leaf
+/// values with the [`Random`] capability.
 ///
 /// It is the chain of [`AddNoise`] and [`ScaleBySchedule::learning_rate`].
 ///
@@ -238,7 +236,7 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 ///     Networks](https://arxiv.org/abs/1511.06807).
 #[derive(Clone, Debug)]
 pub struct NoisySgd<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Transformation that adds noise to the gradients.
     noise: AddNoise,
 
     /// Transformation that scales the updates by the negated learning rate.
@@ -247,13 +245,12 @@ pub struct NoisySgd<Sc: Schedule> {
 
 impl<Sc: Schedule> NoisySgd<Sc> {
     /// Creates a new [`NoisySgd`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant
-    /// learning rate) and the gradient noise `noise` (e.g., `AddNoise::new(0.01, 0.55, seed)?` for the defaults of
-    /// `optax.noisy_sgd`).
+    /// learning rate) and the gradient noise `noise` (e.g., `AddNoise::new(0.01, 0.55, seed)?`).
     pub fn new(learning_rate: Sc, noise: AddNoise) -> Self {
         Self { noise, learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
 
-    /// Returns the [`AddNoise`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`AddNoise`] transformation that sets the variance scale, decay exponent, and seed.
     #[inline]
     pub fn noise(&self) -> &AddNoise {
         &self.noise
@@ -316,9 +313,8 @@ impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
     }
 }
 
-/// Optimistic gradient descent of [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511) for min-max problems,
-/// which extrapolates from the previous gradient, and which is the analogue of [`optax.optimistic_gradient_descent`](
-/// https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.optimistic_gradient_descent). Its update is
+/// Optimistic gradient descent of [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511) for min-max problems. It
+/// extrapolates from the previous gradient to compute the update
 ///
 /// ```text
 /// uₜ = −ηₜ · ((α + β) · gₜ − β · gₜ₋₁)
@@ -433,9 +429,8 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
     }
 }
 
-/// SGD with the Polyak step size of [Loizou et al. (2021)](https://arxiv.org/abs/2002.10542), which sets the step size
-/// from the gap between the value of the objective and its minimum, and which is the analogue of
-/// [`optax.polyak_sgd`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.polyak_sgd). Its update is
+/// SGD with the Polyak step size of [Loizou et al. (2021)](https://arxiv.org/abs/2002.10542). The step size depends on
+/// the gap between the current objective value and its minimum. The update is
 ///
 /// ```text
 /// dₜ = −sₜ · gₜ
@@ -444,16 +439,16 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 /// uₜ = γₜ · dₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them, and `sₜ` is the scaling [`Schedule`] evaluated at the `t − 1` updates applied
-/// before the current one. The value `f(θₜ₋₁)` of the objective is read from the `value` [`UpdateArguments`], `f*` is
-/// the minimum of the objective, `‖dₜ‖` is the global norm of `dₜ` over all leaves, `ε` keeps the denominator positive,
-/// `γₘₐₓ` is the largest step size, and `ε₆₄` is the machine epsilon of `f64`. The scaling is passed to [`Self::new`]
-/// (e.g., `1.0`, which is the default of Optax), and the other defaults are `f* = 0`, `ε = 0`, and `γₘₐₓ = 1`, with
-/// [`PolyakVariant::Sps`]. [`Self::with_minimum_value`], [`Self::with_epsilon`], and
-/// [`Self::with_maximum_learning_rate`] set `f*`, `ε`, and `γₘₐₓ`, and [`Self::with_variant`] with
-/// [`PolyakVariant::SpsPlus`] clamps the gap `f(θₜ₋₁) − f*` from below at zero. Note that the Polyak step size is
-/// computed from the scaled gradients `dₜ`, so the scaling enters it squared and the update is
+/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
+/// is the update added to them. The scaling `sₜ` is the value of the [`Schedule`] passed to [`Self::new`] at `t − 1`.
+/// The `value` argument of [`UpdateArguments`] supplies the objective value `f(θₜ₋₁)`. The minimum of the objective is
+/// `f*`, `‖dₜ‖` is the global norm of the scaled gradients over all leaves, `ε` offsets the denominator, `γₘₐₓ` is the
+/// largest step size, and `ε₆₄` is the machine epsilon of `f64`.
+///
+/// The defaults are `f* = 0`, `ε = 0`, and `γₘₐₓ = 1` with [`PolyakVariant::Sps`]. [`Self::with_minimum_value`],
+/// [`Self::with_epsilon`], and [`Self::with_maximum_learning_rate`] set `f*`, `ε`, and `γₘₐₓ`. Passing
+/// [`PolyakVariant::SpsPlus`] to [`Self::with_variant`] clamps the gap `f(θₜ₋₁) − f*` from below at zero. The squared
+/// norm includes the scaling, so when the denominator exceeds `ε₆₄` the update for [`PolyakVariant::Sps`] is
 /// `−min((f(θₜ₋₁) − f*) / (sₜ² · ‖gₜ‖² + ε), γₘₐₓ) · sₜ · gₜ`.
 ///
 /// It is the chain of [`ScaleBySchedule::learning_rate`] with the scaling schedule and [`ScaleByPolyak`].
@@ -474,7 +469,8 @@ pub struct PolyakSgd<Sc: Schedule> {
 }
 
 impl<Sc: Schedule> PolyakSgd<Sc> {
-    /// Creates a new [`PolyakSgd`] with the scaling schedule `scaling` (e.g., `1.0` for the default of Optax).
+    /// Creates a new [`PolyakSgd`] with the scaling schedule `scaling`. Use `1.0` to leave the gradient magnitude
+    /// unchanged before computing the Polyak step size.
     pub fn new(scaling: Sc) -> Self {
         Self { learning_rate: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
     }

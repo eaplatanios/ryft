@@ -1,9 +1,8 @@
-//! Composable gradient transformations, which are the building blocks of optimizers, in the style of the
-//! [Optax transformations](https://optax.readthedocs.io/en/latest/api/transformations.html).
+//! Gradient transformations that can be combined into optimizers.
 //!
-//! Each transformation implements [`Optimizer`](crate::Optimizer) and so maps gradients (or the updates of the
-//! previous transformation in a chain) to updates, threading its own state. The transformations are grouped in one
-//! submodule per family:
+//! Each transformation implements [`Optimizer`](crate::Optimizer) and has its own state. In a
+//! [`Chain`](crate::Chain), the first transformation receives gradients and each subsequent transformation receives
+//! the updates of its predecessor. Each submodule covers one family of transformations.
 //!
 //!   - **Adam family:** [`ScaleByAdam`] in [`adam`] rescales gradients by bias corrected estimates of their first and
 //!     second moments, and [`ScaleByAmsgrad`], [`ScaleByAdamax`], [`ScaleByRadam`], [`ScaleByYogi`],
@@ -30,21 +29,29 @@
 //!   - **Step sizes:** [`ScaleByOptimisticGradient`] in [`optimistic`] extrapolates from the previous gradient, and
 //!     [`ScaleByPolyak`] in [`polyak`] scales the updates by the Polyak step size, which needs the value of the
 //!     objective.
-//!   - **Scaling:** [`Scale`] in [`scaling`] multiplies the updates by a constant, [`ScaleBySchedule`] multiplies
-//!     them by the value of a [`Schedule`](crate::Schedule) at the current step (e.g., a negative learning rate, which
-//!     is `optax.scale_by_learning_rate`), and [`SetToZero`] replaces them with zeros.
+//!   - **Scaling:** [`Scale`] in [`scaling`] multiplies updates by a constant. [`ScaleBySchedule`] uses the value of a
+//!     [`Schedule`](crate::Schedule) at the current step, and [`ScaleBySchedule::learning_rate`] negates that value.
+//!     [`SetToZero`] replaces updates with zeros.
+//!   - **Line searches:** [`ScaleByBacktrackingLinesearch`] and [`ScaleByZoomLinesearch`] in [`linesearch`] evaluate
+//!     the objective at trial parameters to choose a step size. [`ScaleByLbfgs`] in [`lbfgs`] uses a history of
+//!     parameter and gradient differences to precondition the search direction.
 //!   - **Additions:** [`AddDecayedWeights`] in [`adding`] adds a multiple of the parameters to the updates, which is
 //!     the decoupled weight decay of AdamW, and [`AddNoise`] in [`noise`] adds annealed Gaussian noise.
 //!
-//! Transformations are composed with the combinators of the [`combinators`](crate::combinators) module. For example,
-//! `Chain::new(ClipByGlobalNorm::new(1.0)?, ScaleByAdam::new()).then(Scale::new(-1e-3)?)` clips the gradients,
-//! rescales them with Adam, and scales the result by a negative learning rate, which is the Optax chain
-//! `optax.chain(optax.clip_by_global_norm(1.0), optax.scale_by_adam(), optax.scale(-1e-3))`.
+//! For example, the following chain clips the gradients, rescales them with Adam, and applies a negative learning
+//! rate. See [`combinators`](crate::combinators) for ways to apply transformations to selected parameters.
 //!
-//! Stateless transformations use `()` as their state. Stateful ones store a rank-0 `i32` step count and, where they
-//! need them, per-leaf statistics as structures shaped like the parameters, as described in the documentation of
-//! [`Optimizer`](crate::Optimizer). All of them follow the numerics contract of the
-//! [crate documentation](crate#numerics).
+//! ```rust
+//! use ryft_optimizers::{Chain, ClipByGlobalNorm, Scale, ScaleByAdam};
+//!
+//! # fn main() -> Result<(), ryft_optimizers::OptimizerError> {
+//! let optimizer = Chain::new(ClipByGlobalNorm::new(1.0)?, ScaleByAdam::new()).then(Scale::new(-1e-3)?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Stateless transformations use `()` as their state. Stateful transformations can store a step count, per-leaf
+//! statistics, or both. See the [crate documentation](crate#numerics) for their data types.
 
 pub mod adam;
 pub mod adding;

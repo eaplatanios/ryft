@@ -1,33 +1,25 @@
-//! Learning rate schedules, which map the number of updates that an optimizer has applied so far to a hyperparameter
-//! value (e.g., a learning rate), in the style of the
-//! [Optax schedules](https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html).
+//! Learning rate schedules map the number of updates an optimizer has applied to a hyperparameter value.
 //!
-//! A [`Schedule`] is evaluated with array operations on a rank-0 `i32` step count array, rather than on a host
-//! integer, so that the step count can live in the optimizer state and the schedule can be evaluated inside compiled
-//! training steps, where the step count is a traced value. Schedules convert the step count to `f32` and return
-//! rank-0 `f32` values. [`ScaleBySchedule`](crate::ScaleBySchedule) evaluates a schedule at
-//! its own step count and scales updates by the result, and [`AdamW`](crate::AdamW) takes its learning rate as a
-//! schedule. A constant value is a schedule as well, because `f64` implements [`Schedule`].
+//! A [`Schedule`] computes a rank-0 `f32` value from the rank-0 `i32` step count in the optimizer state. It uses array
+//! operations so the count can stay on the device during a compiled training step.
+//! [`ScaleBySchedule`](crate::ScaleBySchedule) multiplies updates by the value at its current step. Optimizers such as
+//! [`AdamW`](crate::AdamW) accept any schedule as their learning rate.
 //!
-//! The schedules mirror those of Optax:
+//!   - An `f64` gives a constant value at every step.
+//!   - [`LinearSchedule`] and [`PolynomialSchedule`] interpolate between two values. For a linear warmup followed by a
+//!     constant learning rate, use [`LinearSchedule`] with the peak value as its end value.
+//!   - [`CosineDecaySchedule`] decays a value along half a cosine period. [`ExponentialDecaySchedule`] decays it
+//!     exponentially, either continuously or in discrete steps.
+//!   - [`PiecewiseConstantSchedule`] scales a value at step boundaries. [`PiecewiseInterpolateSchedule`] interpolates
+//!     between the scaled values to implement the one-cycle schedules [`LinearOneCycleSchedule`] and
+//!     [`CosineOneCycleSchedule`] of [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120).
+//!   - [`WarmupCosineDecaySchedule`] and [`WarmupExponentialDecaySchedule`] combine a linear warmup with a decay, a
+//!     common choice for training transformers. [`SgdrSchedule`] restarts warmup cosine decays as in the SGDR schedule
+//!     of [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983).
+//!   - [`JoinedSchedule`] switches from one schedule to another at a step boundary, restarting the step count of the
+//!     second schedule there. Joined schedules can nest to combine schedules of different types.
 //!
-//!   - **Constant:** `f64` itself, which is the analogue of `optax.constant_schedule`.
-//!   - **Interpolations:** [`LinearSchedule`] and [`PolynomialSchedule`] interpolate between two values,
-//!     [`CosineDecaySchedule`] decays a value along half a cosine period, and [`ExponentialDecaySchedule`] decays it
-//!     exponentially, continuously or in a staircase.
-//!   - **Piecewise schedules:** [`PiecewiseConstantSchedule`] scales a value at step boundaries, and
-//!     [`PiecewiseInterpolateSchedule`] interpolates linearly or along cosines between the scaled values, which is
-//!     what the one-cycle schedules [`LinearOneCycleSchedule`] and [`CosineOneCycleSchedule`] of
-//!     [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120) are built from.
-//!   - **Warmups and restarts:** [`WarmupCosineDecaySchedule`] and [`WarmupExponentialDecaySchedule`] combine a linear
-//!     warmup with a decay, which is a common choice for training transformers, and [`SgdrSchedule`] restarts warmup
-//!     cosine decays, as in the SGDR schedule of [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983).
-//!     A warmup to a constant value (i.e., `optax.warmup_constant_schedule`) is a [`LinearSchedule`] from the initial
-//!     value to the peak value over the warmup steps, because that is how Optax defines it.
-//!   - **Joining:** [`JoinedSchedule`] switches from one schedule to another at a step boundary, restarting the step
-//!     count of the second schedule there. Joined schedules nest, so they can hold schedules of different types.
-//!
-//! Their constructors validate their configurations, so a schedule that exists can always be evaluated.
+//! Schedule constructors validate their configurations before training begins.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -38,19 +30,12 @@ use crate::{OptimizerError, OptimizerValue, convert_to, validate_finite, validat
 
 // TODO(eaplatanios): Review this module.
 
-/// Function from a step count to a hyperparameter value, which is the analogue of an Optax
-/// [`Schedule`](https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.Schedule). The step count is
-/// the number of updates that have been applied so far, starting at `0`, and it is represented as a rank-0 `i32` array
-/// so that schedules can be evaluated inside compiled training steps. Implementations convert the step count to `f32`
-/// (which is exact up to `2^24`), compute their values with array operations on it, and never read it back to the host.
+/// Function from a step count to a hyperparameter value. The step count is the number of updates applied so far,
+/// starting at `0`. Optimizers store the count as a rank-0 `i32` array so they can evaluate schedules inside compiled
+/// training steps. The built-in schedules convert the count to `f32` and compute their values with array operations
+/// without reading the count back to the host. This conversion is exact through `2^24`.
 ///
-/// `f64` implements this trait as the constant schedule, which is the analogue of [`optax.constant_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.constant_schedule) and whose value at
-/// every step count `t` is the constant `c` itself, as in
-///
-/// ```text
-/// η(t) = c
-/// ```
+/// An `f64` implements the constant schedule. At every step, [`Self::value`] returns the constant converted to `f32`.
 pub trait Schedule {
     /// Returns the value of this schedule at `count`, as a rank-0 `f32` array.
     ///
@@ -71,11 +56,9 @@ impl Schedule for f64 {
     }
 }
 
-/// [`Schedule`] that interpolates linearly from an initial value to an end value over a number of steps after an
-/// optional delay, and that is constant outside of that interval, which is the analogue of [`optax.linear_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.linear_schedule). It is the usual linear
-/// warmup of the learning rate (e.g., the gradual warmup of [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677)),
-/// and its value is
+/// [`Schedule`] that interpolates linearly between two values after an optional delay. It holds the initial value
+/// before the transition and the end value afterwards. One use is the gradual learning rate warmup of
+/// [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677). Its value is
 ///
 /// ```text
 /// τ    = clip(t − b, 0, T)
@@ -176,10 +159,8 @@ impl Schedule for LinearSchedule {
     }
 }
 
-/// [`Schedule`] that decays an initial value along half a cosine period, which is the schedule of
-/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983) without restarts and the analogue of
-/// [`optax.cosine_decay_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.cosine_decay_schedule). Its value is
+/// [`Schedule`] that decays an initial value along half a cosine period. It uses the cosine annealing of
+/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983) without restarts. Its value is
 ///
 /// ```text
 /// τ    = min(t, T)
@@ -290,12 +271,9 @@ impl Schedule for CosineDecaySchedule {
     }
 }
 
-/// [`Schedule`] that warms up linearly from an initial value to a peak value and then decays to an end value along half
-/// a cosine period, which combines the linear warmup of [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677) with
-/// the cosine annealing of [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983), and which is the analogue
-/// of [`optax.warmup_cosine_decay_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.warmup_cosine_decay_schedule). Its value
-/// is
+/// [`Schedule`] that warms up linearly to a peak value and then decays to an end value along half a cosine period. It
+/// combines the linear warmup of [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677) with the cosine annealing of
+/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983). Its value is
 ///
 /// ```text
 /// η(t) = η₀ + (ηₚ − η₀) · t / W                                         if t < W
@@ -461,10 +439,8 @@ impl Schedule for WarmupCosineDecaySchedule {
     }
 }
 
-/// [`Schedule`] that interpolates from an initial value to an end value along a polynomial over a number of steps after
-/// an optional delay, and that is constant outside of that interval, which is the analogue of
-/// [`optax.polynomial_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.polynomial_schedule). Its value is
+/// [`Schedule`] that interpolates between two values along a polynomial after an optional delay and holds each value
+/// constant outside the transition interval. Its value is
 ///
 /// ```text
 /// τ    = clip(t − b, 0, T)
@@ -579,9 +555,7 @@ impl Schedule for PolynomialSchedule {
     }
 }
 
-/// [`Schedule`] that decays an initial value exponentially after an optional delay, which is the analogue of
-/// [`optax.exponential_decay`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.exponential_decay). Its value is
+/// [`Schedule`] that decays an initial value exponentially after an optional delay. Its value is
 ///
 /// ```text
 /// η(t) = η₀                     if t ≤ b
@@ -724,9 +698,7 @@ impl Schedule for ExponentialDecaySchedule {
     }
 }
 
-/// [`Schedule`] that scales an initial value by a factor at each of a set of step boundaries, which is the analogue of
-/// [`optax.piecewise_constant_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.piecewise_constant_schedule). Its value is
+/// [`Schedule`] that multiplies its current value by a specified factor at each step boundary. Its value is
 ///
 /// ```text
 /// η(t) = η₀ · ∏ { sᵢ : bᵢ ≤ t }
@@ -803,10 +775,8 @@ pub enum Interpolation {
     Cosine,
 }
 
-/// [`Schedule`] that interpolates between the values that a [`PiecewiseConstantSchedule`] with the same boundaries and
-/// scales takes at its boundaries, which is the analogue of [`optax.piecewise_interpolate_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.piecewise_interpolate_schedule). With the
-/// values `v₀ = η₀` and `vᵢ = vᵢ₋₁ · sᵢ` at the boundaries, its value is
+/// [`Schedule`] that interpolates between the values of a [`PiecewiseConstantSchedule`] at successive boundaries. Given
+/// the initial value `v₀ = η₀` and the scaled values `vᵢ = vᵢ₋₁ · sᵢ` at the boundaries, its value is
 ///
 /// ```text
 /// fᵢ(t) = (t − bᵢ) / max(bᵢ₊₁ − bᵢ, 1)
@@ -922,10 +892,8 @@ impl Schedule for PiecewiseInterpolateSchedule {
     }
 }
 
-/// [`Schedule`] with three linear phases, which is the one-cycle schedule of
-/// [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120) and the analogue of [`optax.linear_onecycle_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.linear_onecycle_schedule). Its value
-/// interpolates linearly between
+/// [`Schedule`] that implements the one-cycle schedule of [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120).
+/// Its three phases interpolate linearly between
 ///
 /// ```text
 /// η(0)       = ηₚ / d
@@ -1098,11 +1066,8 @@ impl Schedule for LinearOneCycleSchedule {
     }
 }
 
-/// [`Schedule`] that rises and then falls along half cosine periods, which is a cosine variant of the one-cycle
-/// schedule of [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120) and the analogue of
-/// [`optax.cosine_onecycle_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.cosine_onecycle_schedule). Its value
-/// interpolates along half cosine periods between
+/// [`Schedule`] that rises and then falls along half cosine periods. This variant of the one-cycle schedule of
+/// [Smith and Topin (2017)](https://arxiv.org/abs/1708.07120) interpolates between
 ///
 /// ```text
 /// η(0)       = ηₚ / d
@@ -1250,11 +1215,8 @@ impl Schedule for CosineOneCycleSchedule {
     }
 }
 
-/// [`Schedule`] that warms up linearly from an initial value to a peak value and then decays exponentially, which
-/// combines the linear warmup of [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677) with an exponential decay, and
-/// which is the analogue of [`optax.warmup_exponential_decay_schedule`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.warmup_exponential_decay_schedule). Its
-/// value is
+/// [`Schedule`] that warms up linearly to a peak value and then decays exponentially. It combines the linear warmup of
+/// [Goyal et al. (2017)](https://arxiv.org/abs/1706.02677) with an exponential decay. Its value is
 ///
 /// ```text
 /// η(t) = η₀ + (ηₚ − η₀) · t / W     if t < W
@@ -1379,10 +1341,8 @@ impl Schedule for WarmupExponentialDecaySchedule {
     }
 }
 
-/// [`Schedule`] that restarts a [`WarmupCosineDecaySchedule`] for every cycle, which is the SGDR schedule of
-/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983) and the analogue of
-/// [`optax.sgdr_schedule`](https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.sgdr_schedule).
-/// With the cycle schedules `S₀, …, Sₙ₋₁`, its value is
+/// [`Schedule`] that restarts a [`WarmupCosineDecaySchedule`] for each cycle, following the SGDR schedule of
+/// [Loshchilov and Hutter (2017)](https://arxiv.org/abs/1608.03983). For cycles `S₀, …, Sₙ₋₁`, its value is
 ///
 /// ```text
 /// Bⱼ   = D₀ + … + Dⱼ₋₁
@@ -1446,10 +1406,7 @@ impl Schedule for SgdrSchedule {
     }
 }
 
-/// [`Schedule`] that follows one schedule up to a step boundary and another schedule from it on, which is the analogue
-/// of [`optax.join_schedules`](
-/// https://optax.readthedocs.io/en/latest/api/optimizer_schedules.html#optax.join_schedules) for two schedules. Its
-/// value is
+/// [`Schedule`] that switches from one schedule to another at a step boundary. Its value is
 ///
 /// ```text
 /// η(t) = A(t)       if t < b
@@ -2110,7 +2067,7 @@ mod tests {
         assert_eq!(value_at(&schedule, 6), 0.125);
     }
 
-    /// Returns the values of `schedule` at each step of `steps`, for comparison with the values of Optax.
+    /// Returns the values of `schedule` at the given `steps` in order for comparison with the reference values.
     fn values_at<Sc: Schedule>(schedule: &Sc, steps: impl IntoIterator<Item = i32>) -> Vec<f32> {
         steps.into_iter().map(|step| value_at(schedule, step)).collect()
     }

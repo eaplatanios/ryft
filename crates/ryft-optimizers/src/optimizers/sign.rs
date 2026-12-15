@@ -39,10 +39,7 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 }
 
 /// Sign SGD of [Bernstein et al. (2018)](https://arxiv.org/abs/1802.04434), which descends along the signs of the
-/// gradients, and which is the analogue of
-/// [`optax.sign_sgd`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.sign_sgd) and, with momentum, of
-/// its Signum variant [`optax.signum`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.signum). Its
-/// update is
+/// gradients. Without momentum its update is
 ///
 /// ```text
 /// uₜ = −ηₜ · sign(gₜ)
@@ -55,15 +52,14 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 /// uₜ = −ηₜ · sign(mₜ)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The momentum `mₜ` starts at zero and decays with the rate `β`,
-/// and `sign` maps every element to `−1`, `0`, or `1`. All operations are element-wise. By default, this optimizer has
-/// no momentum. [`Self::with_momentum`] sets `β` (Optax uses `β = 0.9` for Signum), and
-/// [`Self::with_accumulator_data_type`] only changes the data type in which `mₜ` is stored.
+/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
+/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
+/// `t − 1`. The momentum `mₜ` starts at zero and decays with the rate `β`. The function `sign` maps each real element
+/// to `−1`, `0`, or `1` and preserves NaNs. All operations are element-wise.
 ///
-/// It is the chain of [`ScaleBySign`] and [`ScaleBySchedule::learning_rate`] without momentum, preceded by an [`Ema`]
-/// without debiasing with momentum.
+/// By default, the optimizer chains [`ScaleBySign`] and [`ScaleBySchedule::learning_rate`] without momentum.
+/// [`Self::with_momentum`] sets `β` (e.g., `0.9` for Signum) and prepends an [`Ema`] without bias correction.
+/// [`Self::with_accumulator_data_type`] only changes the data type in which `mₜ` is stored.
 ///
 /// # References
 ///
@@ -196,8 +192,7 @@ impl<P: Parameter, S> LionState<P, S> {
 }
 
 /// Lion optimizer of [Chen et al. (2023)](https://arxiv.org/abs/2302.06675), which descends along the sign of an
-/// interpolation between the gradient and its momentum, and which is the analogue of
-/// [`optax.lion`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.lion). Its update is
+/// interpolation between the gradient and its momentum. Its update is
 ///
 /// ```text
 /// cₜ = sign(β₁ · mₜ₋₁ + (1 − β₁) · gₜ)
@@ -243,7 +238,7 @@ impl<Sc: Schedule> Lion<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay rate of the first moment estimates (refer to
+    /// Returns this optimizer with `beta1` as the interpolation rate between the gradient and its momentum (refer to
     /// [`ScaleByLion::with_beta1`]).
     ///
     /// # Errors
@@ -254,8 +249,7 @@ impl<Sc: Schedule> Lion<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the second moment estimates (refer to
-    /// [`ScaleByLion::with_beta2`]).
+    /// Returns this optimizer with `beta2` as the decay rate of the momentum (refer to [`ScaleByLion::with_beta2`]).
     ///
     /// # Errors
     ///
@@ -368,10 +362,9 @@ impl<P: Parameter, S> RpropState<P, S> {
     }
 }
 
-/// Resilient backpropagation (Rprop) of [Riedmiller and Braun (1993)](https://doi.org/10.1109/ICNN.1993.298623), in the
-/// iRprop− form of [Igel and Hüsken (2003)](https://doi.org/10.1016/S0925-2312(01)00700-7), which adapts a step size
-/// per element from the signs of consecutive gradients, and which is the analogue of
-/// [`optax.rprop`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.rprop). Its update is
+/// Resilient backpropagation (Rprop) of [Riedmiller and Braun (1993)](https://doi.org/10.1109/ICNN.1993.298623), based
+/// on the iRprop− variant of [Igel and Hüsken (2003)](https://doi.org/10.1016/S0925-2312(01)00700-7). It adapts a step
+/// size per element from the signs of consecutive gradients. Its update is
 ///
 /// ```text
 /// pₜ = gₜ · dₜ₋₁
@@ -385,13 +378,14 @@ impl<P: Parameter, S> RpropState<P, S> {
 /// ```
 ///
 /// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update that is added to them. The step sizes `sₜ` start at the constant learning rate `η` (i.e., `s₀ = η`)
-/// and are clipped to `[sₘᵢₙ, sₘₐₓ]`, `η₊` and `η₋` are the factors by which they grow and shrink, and `dₜ` is the
-/// step, which starts at zero, is reset to zero where the gradient changes its sign, and is stored for the next update.
-/// All operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`. Note that,
-/// as in Optax, the update applies the step `dₜ₋₁` of the previous update rather than the new step `dₜ`, so the updates
-/// lag the steps of the paper by one and the first update is zero. As in Optax, the learning rate is a constant rather
-/// than a [`Schedule`].
+/// is the update added to them. The step sizes start at the constant learning rate `η` (i.e., `s₀ = η`). A nonzero
+/// product `pₜ` scales each step size by the growth factor `η₊` or the shrinkage factor `η₋` and clips the result to
+/// `[sₘᵢₙ, sₘₐₓ]`. A zero product keeps the previous step size, even if the initial learning rate lies outside those
+/// bounds. All operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
+///
+/// The stored step `dₜ` starts at zero and resets to zero where the gradient changes sign. This implementation applies
+/// the previous step `dₜ₋₁` where `pₜ ≥ 0`, so its updates lag those in the paper by one step and the first update is
+/// zero. The learning rate is fixed and cannot be a [`Schedule`].
 ///
 /// It is the chain of [`ScaleByRprop`] and [`Scale`] with the factor `−1`.
 ///
@@ -437,7 +431,8 @@ impl Rprop {
         Ok(self)
     }
 
-    /// Returns this optimizer with its step sizes clipped to `[minimum_step_size, maximum_step_size]`.
+    /// Returns this optimizer with step sizes clipped to `[minimum_step_size, maximum_step_size]` whenever they
+    /// grow or shrink. The initial step size is unchanged.
     ///
     /// # Errors
     ///

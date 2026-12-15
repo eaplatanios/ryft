@@ -37,12 +37,9 @@ impl<P: Parameter, S> ScaleByOptimisticGradientState<P, S> {
     }
 }
 
-/// Transformation that extrapolates from the previous gradient, which is the optimistic gradient method of
-/// [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511) and the analogue of
-/// [`optax.scale_by_optimistic_gradient`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.scale_by_optimistic_gradient).
-/// For a gradient `g` and the previous gradient `g₋₁` (which is `g` itself at the first update), it returns
-/// `(α + β) · g - β · g₋₁`. The defaults are `α = 1` and `β = 1`.
+/// Transformation that extrapolates from the previous gradient using the optimistic gradient method of
+/// [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511). Given the current gradient `g` and the previous gradient
+/// `g₋₁`, it returns `(α + β) · g - β · g₋₁`. The first update uses `g₋₁ = g`. The defaults are `α = 1` and `β = 1`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByOptimisticGradient {
     /// Coefficient `α` of the current gradient.

@@ -16,11 +16,10 @@ use super::select_structure;
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// Pair of fast and slow parameters with the structure `S`, which is the analogue of
-    /// [`optax.LookaheadParams`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.LookaheadParams).
-    /// Gradients are computed at the fast parameters, while the slow parameters are the ones to evaluate and to use for
-    /// inference, because they generalize better. Its leaf paths start with `$.fast` and `$.slow`, and [`Lookahead`]
-    /// returns its updates as a pair of the same structure, which [`apply_updates`](crate::apply_updates) applies.
+    /// Pair of fast and slow parameters with the same structure `S`. Compute gradients at the fast parameters and use
+    /// the slow parameters for evaluation and inference. Their leaf paths start with `$.fast` and `$.slow`,
+    /// respectively. [`Lookahead`] returns updates as a pair with the same structure, which
+    /// [`apply_updates`](crate::apply_updates) applies to both sets of parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LookaheadParameters<P, S> with family LookaheadParametersFamily and marker leaf {
         /// Fast parameters, at which gradients are computed.
@@ -38,8 +37,7 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
         Self { fast, slow, leaf: PhantomData }
     }
 
-    /// Creates a new [`LookaheadParameters`] whose fast and slow parameters are both `parameters`, which is
-    /// `optax.LookaheadParams.init_synced`.
+    /// Creates a new [`LookaheadParameters`] with both the fast and the slow parameters set to `parameters`.
     #[inline]
     pub fn synchronized(parameters: S) -> Self
     where
@@ -68,10 +66,8 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
 }
 
 parameterized_state! {
-    /// State of [`Lookahead`], which is the analogue of
-    /// [`optax.LookaheadState`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.LookaheadState). It
-    /// holds the state `S` of the fast optimizer, whose leaf paths start with `$.fast_state`, and the number of steps
-    /// since the last synchronization.
+    /// State of [`Lookahead`]. It holds the state `S` of the fast optimizer, whose leaf paths start with
+    /// `$.fast_state`, and the number of steps since the last synchronization.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LookaheadState<P, S> with family LookaheadStateFamily {
         /// State of the fast optimizer.
@@ -97,10 +93,9 @@ impl<P: Parameter, S> LookaheadState<P, S> {
     }
 }
 
-/// Lookahead optimizer of [Zhang et al. (2019)](https://arxiv.org/abs/1907.08610), which takes `k` steps with a fast
-/// optimizer and then moves a set of slow parameters part of the way towards the fast ones, and which is the analogue
-/// of [`optax.lookahead`](https://optax.readthedocs.io/en/latest/api/optimizers.html#optax.lookahead). With the fast
-/// parameters `φ` and the slow parameters `ψ` of a [`LookaheadParameters`] pair, its update is
+/// Lookahead optimizer of [Zhang et al. (2019)](https://arxiv.org/abs/1907.08610). It takes `k` steps with a fast
+/// optimizer, moves the slow parameters part of the way towards the fast ones, and synchronizes the two sets. For the
+/// fast parameters `φ` and slow parameters `ψ` of a [`LookaheadParameters`] pair, its update is
 ///
 /// ```text
 /// φ̃ₜ = φₜ₋₁ + vₜ
@@ -110,18 +105,19 @@ impl<P: Parameter, S> LookaheadState<P, S> {
 /// φₜ = φ̃ₜ                       otherwise
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `vₜ` is the update of the fast optimizer for the gradient
-/// at the fast parameters `φₜ₋₁`, `k` is the synchronization period, and `α` is the slow step size. The update that it
-/// returns is the pair `(φₜ − φₜ₋₁, ψₜ − ψₜ₋₁)`, which must be applied unchanged with
-/// [`apply_updates`](crate::apply_updates), or the two sets of parameters do not stay synchronized. All operations are
-/// element-wise. There are no defaults for `k` and `α`, which [`Self::new`] takes, and [`Self::with_reset_state`]
-/// reinitializes the state of the fast optimizer at every synchronization.
+/// Here `t ≥ 1` counts the updates including the current one and `vₜ` is the update of the fast optimizer for the
+/// gradient at the fast parameters `φₜ₋₁`. [`Self::new`] takes the synchronization period `k` and slow step size `α`.
+/// All operations are elementwise. Apply the returned pair `(φₜ − φₜ₋₁, ψₜ − ψₜ₋₁)` unchanged with
+/// [`apply_updates`](crate::apply_updates) to keep the two sets of parameters synchronized.
 ///
-/// Optax passes the pair of parameters to the update function of a gradient transformation whose gradients are those of
-/// the fast parameters only, which the [`Optimizer`] trait cannot express, because its gradients, parameters, and
-/// updates share one structure. So this optimizer does not implement [`Optimizer`] and provides [`Self::initialize`]
-/// and [`Self::update`] for [`LookaheadParameters`] instead, which cannot be chained with other optimizers. It wraps
-/// the fast optimizer, which can be any chain, rather than building a chain itself.
+/// With [`Self::with_reset_state`] enabled, each synchronization resets the state of the fast optimizer. The reset uses
+/// the fast parameters from the start of the step. This matters for optimizers that store the initial parameter values
+/// in their state.
+///
+/// [`Optimizer`] requires gradients, parameters, and updates to share a structure. Lookahead takes gradients for the
+/// fast parameters alone and returns updates for both sets. It therefore provides its own [`Self::initialize`] and
+/// [`Self::update`] for [`LookaheadParameters`]. It can wrap a chain of optimizers but cannot itself be a link in a
+/// chain.
 ///
 /// # References
 ///

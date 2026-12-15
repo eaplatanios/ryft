@@ -14,13 +14,10 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Transformation that rescales the updates so that their global norm is at most a maximum norm, which is the analogue
-/// of [`optax.clip_by_global_norm`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.clip_by_global_norm).
-/// The global norm `‖g‖` is the square root of the sum of the squares of all elements of all leaves, accumulated in
-/// `f32`, or in `f64` when any leaf is `f64`. Updates whose global norm is less than the maximum norm `c` are returned
-/// unchanged, and all others are scaled as `(g / ‖g‖) · c`, so that they keep their direction and have norm `c`. A
-/// zero global norm returns the updates unchanged and never produces NaNs. This transformation is stateless.
+/// Stateless transformation that bounds the global norm of the updates by a positive maximum `c`. The global norm `‖g‖`
+/// is the square root of the sum of the squares of all elements of all leaves. The sum accumulates in `f32`, or in
+/// `f64` when any leaf is `f64`. If `‖g‖ < c`, the updates pass through unchanged, including when the norm is zero.
+/// Otherwise, `(g / ‖g‖) · c` preserves their direction and gives them norm `c`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByGlobalNorm {
     /// Maximum global norm of the updates, which is always positive and finite.
@@ -105,8 +102,7 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
     }
 }
 
-/// Transformation that clips every element of the updates to `[-δ, δ]` for a maximum magnitude `δ`, which is the
-/// analogue of [`optax.clip`](https://optax.readthedocs.io/en/latest/api/transformations.html#optax.clip).
+/// Transformation that clips each element of the updates to `[-δ, δ]` for a maximum magnitude `δ`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
     /// Maximum magnitude `δ` of every element of the updates.
@@ -155,11 +151,8 @@ impl<P: OptimizerValue> Optimizer<P> for Clip {
     }
 }
 
-/// Transformation that rescales every leaf whose root mean square exceeds a threshold to have that root mean square,
-/// which is the analogue of
-/// [`optax.clip_by_block_rms`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.clip_by_block_rms).
-/// For a leaf `u` with the root mean square `rms(u)` and the threshold `τ`, it returns `u / max(1, rms(u) / τ)`.
+/// Transformation that bounds the root mean square of each update leaf by a threshold `τ`. For a leaf `u` with root
+/// mean square `rms(u)`, it returns `u / max(1, rms(u) / τ)`, so only leaves above the threshold are rescaled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByBlockRms {
     /// Largest root mean square `τ` of every leaf.
@@ -211,16 +204,18 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
     }
 }
 
-/// Transformation that clips the norms of the units of every leaf relative to the norms of the units of its parameter,
-/// which is the adaptive gradient clipping of [Brock et al. (2021)](https://arxiv.org/abs/2102.06171) and the analogue
-/// of [`optax.adaptive_grad_clip`](
-/// https://optax.readthedocs.io/en/latest/api/transformations.html#optax.adaptive_grad_clip).
-/// The unit norms of a leaf are the norms over the reduction axes, broadcast back to the shape of the leaf. Unless the
-/// axes are set with [`Self::with_axes`], they are all axes for leaves with at most one axis of an extent other than
-/// `1`, the first axis for leaves of rank two or three (i.e., linear layers), the first three axes for leaves of rank
-/// four (i.e., convolution kernels), and the first four axes for leaves of rank five. For the unit norms `‖g‖` of an
-/// update `g` and `‖θ‖` of its parameter, the clipping `λ`, and `ε`, the maximum norm is `m = λ · max(‖θ‖, ε)`, and the
-/// update is `g` where `‖g‖ < m` and `g · (m / max(‖g‖, 1e-6))` elsewhere. The default `ε` is `1e-3`.
+/// Adaptive gradient clipping of [Brock et al. (2021)](https://arxiv.org/abs/2102.06171). This transformation limits
+/// the norm of each unit of an update relative to the norm of the corresponding unit of the parameter.
+///
+/// The unit norms of a leaf are the norms over the reduction axes, broadcast back to the shape of the leaf. By default,
+/// a leaf with at most one axis of extent other than `1` uses all axes. Among the remaining leaves, rank-2 and rank-3
+/// leaves (e.g., linear layers) use the first axis, rank-4 leaves (e.g., convolution kernels) use the first three axes,
+/// and rank-5 leaves use the first four axes. [`Self::with_axes`] overrides these defaults and is required for higher
+/// ranks with more than one axis of extent other than `1`.
+///
+/// For the unit norms `‖g‖` of an update `g` and `‖θ‖` of its parameter, the clipping ratio `λ` sets the maximum norm
+/// `m = λ · max(‖θ‖, ε)`. The transformation returns `g` where `‖g‖ < m` and `g · (m / max(‖g‖, 1e-6))` elsewhere. The
+/// default `ε` is `1e-3`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdaptiveGradClip {
     /// Largest ratio `λ` of the unit norms of the updates to those of the parameters.
@@ -281,7 +276,7 @@ impl AdaptiveGradClip {
         self.axes.as_deref()
     }
 
-    /// Returns the unit norms of `value` broadcast to its shape, which is `optax.unitwise_norm`.
+    /// Returns the unit norms of `value` broadcast to its shape.
     fn unit_norms<P: OptimizerValue>(&self, value: &P) -> Result<P, OptimizerError> {
         let r#type = value.r#type();
         let rank = r#type.rank();

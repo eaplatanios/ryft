@@ -15,37 +15,46 @@
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and module or crate boundaries may change.
 
-`ryft-optimizers` hosts gradient-based optimizers for [`ryft-core`][ryft-core] parameter structures. Its design
-follows [Optax](https://optax.readthedocs.io/). An optimizer is a pure transformation from gradients and a state to
-updates and a new state, and larger optimizers (e.g., AdamW) are chains of smaller ones.
+`ryft-optimizers` provides gradient-based optimizers for [`ryft-core`][ryft-core] parameter structures. Its design is
+inspired by [Optax](https://optax.readthedocs.io/en/latest/).
 
-Among the Ryft crates, this crate depends only on `ryft-core` and `ryft-macros`, so its optimizers run eagerly on host
-arrays and inside compiled training steps on any backend.
+An optimizer takes gradients, the current state, and the parameters and returns updates and the next state.
+You can use a ready-made optimizer such as `AdamW` or chain transformations to clip gradients, accumulate momentum,
+and apply a learning rate schedule. The same update runs eagerly on host arrays or inside a compiled training step.
 
 ## Example
 
-The following example minimizes the sum of `(x - 3)²` over the elements `x` of a vector with `AdamW`, without weight
-decay. Updates are added to the parameters with `apply_updates`, and the optimizer state is threaded explicitly from
-one step to the next, so the same loop body can also run inside a compiled training step. For this host example,
-add `ryft-optimizers` and set `default-features = false` on `ryft` to skip XLA.
+Use `AdamW` with weight decay disabled to minimize the sum of `(x - 3)²` over the elements of a vector. For this host
+example, run `cargo add ryft --no-default-features` and `cargo add ryft-optimizers`, then put the following in
+`src/main.rs` and run `cargo run`.
 
 ```rust
 use ryft::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
 use ryft_optimizers::{AdamW, Optimizer, UpdateArguments, apply_updates};
 
-let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
-let mut parameters = Array::vector(vec![0.0f32, 1.0])?;
-let mut state = optimizer.initialize(&parameters)?;
-for _ in 0..200 {
-    let (_, gradients) = differentiate_at(parameters.clone()).value_and_gradient(|parameters| {
-        let residuals = Sub::sub(&parameters, &parameters.fill_like(3.0f32)?)?;
-        Mul::mul(&residuals, &residuals)?.reduce(&[0], ReductionKind::Sum)
-    })?;
-    let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
-    parameters = apply_updates(parameters, updates)?;
-    state = next_state;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let optimizer = AdamW::new(0.1).with_weight_decay(0.0)?;
+    let mut parameters = Array::vector(vec![0.0f32, 1.0])?;
+    let mut state = optimizer.initialize(&parameters)?;
+
+    for _ in 0..200 {
+        let (_, gradients) = differentiate_at(parameters.clone()).value_and_gradient(|parameters| {
+            let residuals = Sub::sub(&parameters, &parameters.fill_like(3.0f32)?)?;
+            Mul::mul(&residuals, &residuals)?.reduce(&[0], ReductionKind::Sum)
+        })?;
+
+        let (updates, next_state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new())?;
+        parameters = apply_updates(parameters, updates)?;
+        state = next_state;
+    }
+
+    println!("{:?}", parameters.elements::<f32>()?);
+    Ok(())
 }
 ```
+
+Both elements approach `3`. The optimizer keeps the moment estimates and step count in `state`. Each call to
+`update` returns a new state for the next iteration, and `apply_updates` adds the updates to the parameters.
 
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 
