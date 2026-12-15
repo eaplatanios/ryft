@@ -1,8 +1,8 @@
 //! Reductions and scans over logical tile axes, excluding the padding of their physical representation.
 //!
-//! [Reductions](Lowering::reduce_array) and [inclusive scans](Lowering::cumulative_array) mask padding with the
-//! combiner's identity. Floating-point extrema propagate NaNs in the combiner and normalize their payload once at
-//! the output. [Argmax](Lowering::argmax_array) only compares the intermediate maximum, so its payload is immaterial.
+//! [Reductions](ReduceOperation) and [inclusive scans](CumulativeOperation) mask padding with the combiner's identity.
+//! Floating-point extrema propagate NaNs in the combiner and normalize their payload once at the output.
+//! [Argmax](ArgMaxOperation) only compares the intermediate maximum, so its payload is immaterial.
 
 use cutile_ir::ir::ScalarType;
 use ryft_core::{

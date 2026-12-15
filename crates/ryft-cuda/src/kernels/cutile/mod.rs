@@ -1,6 +1,7 @@
 //! Verified portable kernels lowered to Tile IR and compiled with the `tileiras` assembler of the CUDA toolkit.
 //!
-//! The lowering writes Tile IR bytecode directly, so compilation needs neither Python nor the cuTile Python
+//! [`Compiler`] implements [`KernelCompiler`](ryft_kernels::KernelCompiler) for CUDA. The [lowering] writes Tile IR
+//! bytecode directly from a [`VerifiedKernel`], so compilation needs neither Python nor the cuTile Python
 //! distribution. Physical arguments use `cutile_python_v2`, the calling convention of the kernels that the cuTile
 //! Python frontend exports, with a device pointer followed by signed `i32` shape extents and element strides encoded
 //! through [`CudaKernelParameterBinding`]. Static constraints do not remove shape or stride arguments. Writable
@@ -58,9 +59,9 @@ use crate::{
     CudaKernelParameterBinding,
 };
 
-mod compiler;
-mod lowering;
-mod tiles;
+pub mod compiler;
+pub mod lowering;
+pub mod tiles;
 
 pub use compiler::Compiler;
 

@@ -1,9 +1,8 @@
 //! Addressing, clipping and masking of global parameter windows in Tile IR.
 //!
-//! [Reference transforms](Lowering::apply_transforms) keep each surviving axis relative to its enclosing window.
-//! [Tile offsets](Value::offset_window) move the origin within that view. [Window masks](Lowering::window) account
-//! for padding and projected coordinates before [address calculation](Lowering::element_pointers) checks the runtime
-//! extents of the original parameter.
+//! [Reference transforms](ryft_core::ArrayReferenceTransform) keep each surviving axis relative to its enclosing
+//! window. Tile offsets move the origin within that view. Window masks account for padding and projected coordinates
+//! before the address calculation checks the runtime extents of the original parameter.
 
 use cutile_ir::ir::ScalarType;
 use ryft_core::{ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex, ComparisonDirection, DataType};

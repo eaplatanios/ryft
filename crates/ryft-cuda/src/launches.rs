@@ -784,8 +784,6 @@ mod f64_bits {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! Host-side launch fixtures and tests. Mock addresses must never reach a CUDA driver.
-
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
@@ -801,6 +799,8 @@ pub(crate) mod tests {
     use crate::tests::test_artifact;
 
     use super::*;
+
+    // Never pass these mock addresses or stream handles to a CUDA driver.
 
     /// Supplies an opaque device address for metadata comparisons and mock driver calls.
     pub(crate) fn test_device_pointer(address: usize) -> CudaDevicePointer<'static> {

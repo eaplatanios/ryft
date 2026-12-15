@@ -58,7 +58,7 @@
 //! becomes a loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a
 //! negative block index keeps that block from executing the body.
 //!
-//! When there are no logical grid axes, [`Lowering::split_elementwise`] can distribute large whole-array maps
+//! When there are no logical grid axes, the lowering can distribute large whole-array maps
 //! across multiple physical blocks. Each block applies the same instructions to disjoint windows. The parameter
 //! shapes, strides and reference identities stay unchanged.
 //!
@@ -81,9 +81,9 @@
 //! Preserving its evaluation order and the passes in [`tiles`](crate::kernels::cutile::tiles) helps preserve the
 //! machine code that `tileiras` generates. Three consequences are visible in this module.
 //!
-//!   - The source spelled some values as expressions that the frontend compiled again at every use. An [`Expression`]
-//!     other than [`Expression::Tile`] is such a value, and its operations are appended again at every use, because
-//!     `tileiras` generates different code for a kernel that shares what the frontend repeated.
+//!   - The frontend compiled some expressions again at every use. The lowering repeats the operations of every
+//!     expression other than a materialized tile because `tileiras` generates different code for a kernel that
+//!     shares what the frontend repeated.
 //!   - A floating-point literal is the bitcast of an integer constant, which preserves every NaN payload.
 //!   - Operations appear in the order in which Python evaluates the corresponding expression, which is operands first
 //!     and from left to right.
@@ -111,8 +111,8 @@ use crate::kernels::cutile::tiles::{
 };
 use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
 
-mod memory;
-mod reductions;
+pub mod memory;
+pub mod reductions;
 
 // TODO(eaplatanios): Review this module.
 

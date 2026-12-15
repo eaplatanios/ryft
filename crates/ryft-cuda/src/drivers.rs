@@ -1,7 +1,7 @@
 //! CUDA context validation, kernel configuration, completion tracking, and module lifetime operations.
 //!
-//! [`CudaDriver`] validates a borrowed stream against the current context and loads a [`CudaLoadedKernel`] for the
-//! [launcher](crate::CudaKernelLauncher) or a [graph](crate::CudaKernelGraph). The launcher records one completion
+//! The driver validates a borrowed [`CudaStream`](crate::CudaStream) against the current context and loads a kernel
+//! for a [launcher](crate::CudaKernelLauncher) or [graph](crate::CudaKernelGraph). The launcher records one completion
 //! event per kernel and stream. A cache entry can retire once its host borrows end and all recorded events complete.
 //! A stream that repeatedly snapshots ordered sections can reuse a private graph until its event retires.
 //! If recording fails, explicit cleanup synchronizes the context before unloading. Explicitly captured graphs

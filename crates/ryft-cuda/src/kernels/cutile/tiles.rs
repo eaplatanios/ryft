@@ -1,21 +1,21 @@
 //! Typed construction of Tile IR for the cuTile lowering.
 //!
-//! [`Function`] records the entry function of one Tile IR module. Each of its functions appends one operation to the
-//! block under construction, derives the result type from the operand types, and returns the result value, so that a
-//! caller states only what the operands do not determine.
+//! The [lowering](super::lowering) builds one entry function per Tile IR [`Module`]. The builder appends each
+//! operation to the current block, derives the result type from the operand types, and returns the result value.
+//! The caller supplies only what the operands do not determine.
 //!
 //! Tile IR integers carry no sign. An operation whose result depends on the sign takes a [`Signedness`], and `i32`
 //! shape arguments, block indices, and dimension values are all signed.
 //!
-//! Elementwise operations broadcast their operands to one shape by prepending unit axes with [`Function::reshape`]
-//! followed by [`Function::broadcast`], and they emit neither when an operand already has that shape.
+//! Elementwise operations reshape their operands by prepending unit axes and then broadcast them to a common shape.
+//! An operand that already has that shape needs neither operation.
 //!
-//! Control flow nests blocks. [`Function::begin`] opens a block, which then receives the appended operations until
-//! [`Function::end`] closes it and returns it for the operation that owns it.
+//! Control flow nests blocks. Each new block receives the appended operations until the builder closes it and
+//! returns it to the operation that owns it.
 //!
 //! # Passes
 //!
-//! [`Function::finish_with_hints`] applies five passes before emitting the verified [`Module`].
+//! The builder applies five passes before emitting the verified module.
 //!
 //!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
 //!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.

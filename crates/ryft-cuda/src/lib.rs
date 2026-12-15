@@ -106,33 +106,16 @@
 //! fails to destroy a private section graph or unload its module, the launcher retires the module and leaves remaining
 //! resources for context teardown. Call [`Error::take_cleanup_errors`] to observe destructor failures.
 
-// TODO(eaplatanios): Review from here onwards.
-
-mod artifacts;
-mod drivers;
-mod errors;
-mod ffi;
-mod graphs;
-#[cfg(not(feature = "cutile"))]
-mod kernels;
-mod launchers;
-mod launches;
-mod versions;
-
-/// CUDA kernel compilers over canonical Ryft kernels.
-///
-/// Each submodule implements a [`KernelCompiler`](ryft_kernels::KernelCompiler) that lowers a portable
-/// [`VerifiedKernel`](ryft_kernels::VerifiedKernel) into a producer-independent
-/// [`CudaKernelArtifact`] and the physical parameter bindings required to launch it through [`CudaKernelLauncher`].
-/// Compilation owns no CUDA contexts, streams, or device allocations. The runtime APIs at the crate root load
-/// and execute the artifacts.
-///
-/// [`cutile`](kernels::cutile) lowers verified kernels directly to Tile IR bytecode.
-/// [`cutile::Compiler`](kernels::cutile::Compiler) invokes the CUDA toolkit's `tileiras` assembler to produce a cubin.
-/// [`CompiledKernel::from_manifest`](kernels::cutile::CompiledKernel::from_manifest) validates an existing cubin
-/// against the lowering without invoking the assembler.
-#[cfg(feature = "cutile")]
+pub mod artifacts;
+pub mod drivers;
+pub mod errors;
+pub mod ffi;
+pub mod graphs;
 pub mod kernels;
+pub mod launchers;
+pub mod launches;
+pub mod versions;
+
 #[cfg(feature = "xla")]
 pub mod xla;
 
@@ -151,8 +134,6 @@ pub use artifacts::CudaKernelParameterBinding;
 
 #[cfg(test)]
 mod tests {
-    //! Shared immutable fixtures for module unit tests.
-
     use std::sync::Mutex;
 
     use super::*;
