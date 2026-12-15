@@ -6,7 +6,8 @@ use ryft_kernels::{KernelContract, KernelNumerics, KernelPattern};
 
 use crate::{CompilationOptions, Operation, Session, Type};
 
-/// Increment this version when changing the proof or the mapping from a match to a portable kernel.
+/// After the first release, increment this version when changes to the proof, generated kernel or discovery report
+/// invalidate previously cached measurements.
 pub(super) const VERSION: &str = "whole-region-v1";
 
 /// Reject placement decisions that are absent from the staged array types. A feedback profile for the

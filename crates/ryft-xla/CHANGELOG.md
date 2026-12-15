@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sums or exchanges the arrays around an ordinary local kernel call and owns all intermediate buffers.
 - Added `Array::from_host_reader` to read only the elements needed by local shards and upload them in bounded chunks.
 - Added `KernelRegion::discover` to propose a portable matrix product or scaled score kernel from the staged reference.
-  Inspect `KernelCandidateReport::outline` to see which form matched before qualification.
+  Inspect `KernelCandidateReport::pattern` to see which form matched before qualification.
 
 ### Changed
 

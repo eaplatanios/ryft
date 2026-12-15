@@ -23,7 +23,7 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
-    KernelExecutionKey, KernelOperation, KernelOutline, KernelTuningKey, KernelVariant, NoKernelExtension,
+    KernelExecutionKey, KernelOperation, KernelPattern, KernelTuningKey, KernelVariant, NoKernelExtension,
 };
 
 use crate::arrays::host::dense_host_value_bytes;
@@ -167,7 +167,7 @@ impl KernelTuner {
         // Reserve the compilation budget for explicit proposals first, even if the caller put discovery first.
         // Restore declaration order for measurements, tie breaking, diagnostics and cache validation.
         let mut proposals = std::iter::once(reference).chain(alternatives).enumerate().collect::<Vec<_>>();
-        proposals[1..].sort_by_key(|(_, region)| matches!(region.implementation, Implementation::Outline(_)));
+        proposals[1..].sort_by_key(|(_, region)| matches!(region.implementation, Implementation::Discovery(_)));
         let mut staged = Vec::<StagedRegion>::with_capacity(proposals.len());
         for (index, region) in proposals {
             if region.name.trim().is_empty() || staged.iter().any(|other| other.report.name == region.name) {
@@ -179,7 +179,7 @@ impl KernelTuner {
             search.check()?;
 
             let binding = match &region.implementation {
-                Implementation::Outline(binding) => {
+                Implementation::Discovery(binding) => {
                     Some((hex::encode(Sha256::digest(binding.configuration())), binding.maximum_programs()))
                 }
                 _ => None,
@@ -190,7 +190,7 @@ impl KernelTuner {
             if let Some(binding) = binding {
                 // Share the compiler artifact with an explicit kernel. The measurement additionally depends
                 // on the proof, source program and binding, even when the pattern or compiler rejects the proposal.
-                let key = (outlining::VERSION, &staged[0].report.identity, report.outline, binding, &report.identity);
+                let key = (outlining::VERSION, &staged[0].report.identity, report.pattern, binding, &report.identity);
                 report.identity = hex::encode(Sha256::digest(serde_json::to_vec(&key)?));
             }
 
@@ -289,7 +289,7 @@ enum Implementation<'o> {
     Kernel(CompilationOptions, &'o KernelDefinition),
 
     /// Derives a kernel from the entire staged reference and pairs its compilation options with the supplied binding.
-    Outline(KernelCompilerBinding),
+    Discovery(KernelCompilerBinding),
 
     /// Records why the tuner should exclude this region without tracing it.
     Unsupported(String),
@@ -344,16 +344,16 @@ impl<'o> KernelRegion<'o> {
     /// supplied compiler binding. Each request occupies one candidate slot. A match still needs compiler admission,
     /// numerical qualification and timing.
     ///
-    /// Use [`KernelCandidateReport::outline`] to inspect the recognized computation and
+    /// Use [`KernelCandidateReport::pattern`] to inspect the recognized computation and
     /// [`KernelCandidateReport::rejection`] for a missed or excluded proposal. If the reference has already been
     /// transformed, only the final staged program is considered. The original trace runs once.
     #[track_caller]
-    pub fn outline(name: impl Into<String>, binding: KernelCompilerBinding) -> Self {
+    pub fn discover(name: impl Into<String>, binding: KernelCompilerBinding) -> Self {
         Self {
             name: name.into(),
             location: Location::caller(),
             aliases: Vec::new(),
-            implementation: Implementation::Outline(binding),
+            implementation: Implementation::Discovery(binding),
         }
     }
 
@@ -519,7 +519,7 @@ pub struct KernelCandidateReport {
 
     /// Computation recognized in the ordinary reference, before the compiler admits the generated definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    outline: Option<KernelOutline>,
+    pattern: Option<KernelPattern>,
 
     /// Digests of the code generation keys for admitted kernel calls, in program order.
     configuration: Vec<String>,
@@ -557,8 +557,8 @@ impl KernelCandidateReport {
     /// Returns the pattern recognized for an automatic proposal, including a match later rejected by the
     /// compiler or qualification. Explicit implementations and missed patterns return [`None`].
     #[inline]
-    pub fn outline(&self) -> Option<KernelOutline> {
-        self.outline
+    pub fn pattern(&self) -> Option<KernelPattern> {
+        self.pattern
     }
 
     /// Returns the SHA-256 digest of the region's compilation contract, independently of its label.
@@ -702,7 +702,7 @@ impl Record {
             // qualification before timing. Measured proposals must reproduce the same deployment decision.
             if stored.name != proposal.name
                 || stored.identity != proposal.identity
-                || stored.outline != proposal.outline
+                || stored.pattern != proposal.pattern
                 || stored.configuration != proposal.configuration
                 || stored.compiler_reports != proposal.compiler_reports
                 || proposal.rejection.is_some() && stored.rejection != proposal.rejection
@@ -922,13 +922,13 @@ impl Search<'_> {
     ) -> Result<(KernelCandidateReport, Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>), KernelTuningError>
     {
         let reference = candidates.is_empty();
-        let direct = matches!(region.implementation, Implementation::Kernel(..) | Implementation::Outline(_));
+        let direct = matches!(region.implementation, Implementation::Kernel(..) | Implementation::Discovery(_));
         let start = Instant::now();
         let mut report = KernelCandidateReport {
             name: region.name,
             location: region.location.to_string(),
             identity: String::new(),
-            outline: None,
+            pattern: None,
             configuration: Vec::new(),
             compiler_reports: Vec::new(),
             compile_time: Duration::ZERO,
@@ -947,16 +947,16 @@ impl Search<'_> {
             let (options, trace) = match region.implementation {
                 Implementation::Function(options, trace) => (options, trace),
                 Implementation::Kernel(options, definition) => (options, kernel_trace(contract, definition)?),
-                Implementation::Outline(binding) => {
+                Implementation::Discovery(binding) => {
                     let invalid = |message: &str| KernelTuningError::Invalid { message: message.into() };
                     let ordinary = candidates
                         .first()
                         .and_then(|region| region.lowering.as_ref())
-                        .ok_or_else(|| invalid("cannot outline the reference itself"))?;
+                        .ok_or_else(|| invalid("discovery requires an ordinary reference"))?;
                     outlining::validate_options(ordinary.options()).map_err(invalid)?;
                     let program = ordinary.staged().lifted_program().map_err(|error| invalid(&error.to_string()))?;
                     let pattern = outlining::recognize(&program, contract).map_err(invalid)?;
-                    report.outline = Some(pattern);
+                    report.pattern = Some(pattern);
                     generated =
                         pattern.definition(contract.input_types()).map_err(|error| invalid(&error.to_string()))?;
                     let options = ordinary.options().clone().with_kernel_compiler_binding(binding);
@@ -1130,7 +1130,7 @@ impl Search<'_> {
 
             let previous = &candidates[*index].report;
             if previous.configuration == report.configuration && previous.compiler_reports == report.compiler_reports {
-                if report.outline.is_some() {
+                if report.pattern.is_some() {
                     report.rejection = Some("same kernel and compiler settings already admitted".into());
                     report.startup = start.elapsed();
                     return Ok((report, None));
@@ -1151,7 +1151,7 @@ impl Search<'_> {
         // executable request, which is made only for regions that proceed to execution.
         // Leave room for the reference and every previously admitted executable. An optional discovery must
         // never consume the last request needed to run the original program.
-        if report.outline.is_some()
+        if report.pattern.is_some()
             && self.options.compilation_limit.saturating_sub(self.compilations) < self.admitted.len() + keys.len() + 1
         {
             report.rejection = Some("insufficient compilation budget for outlining".into());
@@ -1164,7 +1164,7 @@ impl Search<'_> {
         self.check()?;
         let lowered = match lowered {
             Ok(lowered) => lowered,
-            Err(error) if report.outline.is_some() => {
+            Err(error) if report.pattern.is_some() => {
                 report.rejection = Some(format!("outlined kernel lowering failed: {error}"));
                 report.startup = start.elapsed();
                 return Ok((report, None));
@@ -1365,7 +1365,7 @@ impl Search<'_> {
             self.check()?;
             let compiled = match compiled {
                 Ok(compiled) => compiled,
-                Err(error) if !cache_hit && report.outline.is_some() => {
+                Err(error) if !cache_hit && report.pattern.is_some() => {
                     report.compile_time += compile_time;
                     report.startup = report.compile_time;
                     report.rejection = Some(format!("outlined executable compilation failed: {error}"));
@@ -1558,7 +1558,7 @@ mod tests {
     };
     use ryft_kernels::{
         KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
-        KernelNumerics, KernelOutline, KernelRequest, KernelSchedule,
+        KernelNumerics, KernelPattern, KernelRequest, KernelSchedule,
     };
 
     use crate::kernels::compilation::tests::add_one_definition;
@@ -2070,7 +2070,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_region_outline() {
+    fn test_kernel_region_discover() {
         let fixture = Fixture::new();
         let directory = tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(directory.path()).unwrap());
@@ -2079,12 +2079,13 @@ mod tests {
         let inspections = Arc::new(AtomicUsize::new(0));
         let proposal = |key: &[u8]| {
             let binding = cpu_binding(key, "unused", 1024).with_inspection_count(inspections.clone());
-            KernelRegion::outline("discovered", binding)
+            KernelRegion::discover("discovered", binding)
         };
         let first = fixture.prepare(&tuner, vec![proposal(b"first")], &mut catalog).unwrap();
         let [ordinary, missed] = first.candidates() else { panic!("expected two candidates") };
-        assert_eq!(ordinary.outline(), None);
-        assert_eq!(missed.outline(), None);
+        assert_eq!(ordinary.pattern(), None);
+        assert_eq!(missed.pattern(), None);
+        assert!(serde_json::to_value(missed).unwrap().get("pattern").is_none());
         assert_eq!(
             missed.rejection(),
             Some("invalid kernel tuning request: no whole-region kernel pattern matches this computation"),
@@ -2100,7 +2101,7 @@ mod tests {
         let key = changed.identity().as_bytes();
         let bytes = cache.get_auxiliary(NAMESPACE, key).unwrap().unwrap();
         let mut record: Record = serde_json::from_slice(&bytes).unwrap();
-        record.candidates[1].outline = Some(KernelOutline::MatrixProduct);
+        record.candidates[1].pattern = Some(KernelPattern::MatrixProduct);
         cache.put_auxiliary(NAMESPACE, key, &serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(
             fixture.prepare(&tuner, vec![proposal(b"second")], &mut catalog),
@@ -2119,12 +2120,12 @@ mod tests {
                 &mut catalog,
                 4,
             ),
-            Err(KernelTuningError::Invalid { message: "cannot outline the reference itself".into() }),
+            Err(KernelTuningError::Invalid { message: "discovery requires an ordinary reference".into() }),
         );
     }
 
     #[test]
-    fn test_kernel_candidate_report_outline() {
+    fn test_kernel_candidate_report_pattern() {
         let fixture = Fixture::new();
         let tuner = KernelTuner::new(None);
         let matrix = ArrayType::new_static(DataType::BF16, [64, 64]);
@@ -2163,7 +2164,7 @@ mod tests {
             });
             let binding = cpu_binding(b"probe", "unused", 1024).with_inspection_count(inspections.clone());
             let mut proposals = vec![explicit];
-            proposals.insert(index - 1, KernelRegion::outline("discovered", binding));
+            proposals.insert(index - 1, KernelRegion::discover("discovered", binding));
             let result = tuner
                 .prepare_contract(
                     &fixture.session,
@@ -2179,7 +2180,8 @@ mod tests {
                 .unwrap();
             let report = &result.candidates()[index];
             assert_eq!(report.name(), "discovered");
-            assert_eq!(report.outline(), Some(KernelOutline::MatrixProduct));
+            assert_eq!(report.pattern(), Some(KernelPattern::MatrixProduct));
+            assert_eq!(serde_json::to_value(report).unwrap()["pattern"], "MatrixProduct");
             assert_eq!(report.rejection(), Some("insufficient compilation budget for outlining"));
             assert!(report.samples().is_empty());
             assert_eq!(result.candidates()[3 - index].rejection(), None);
@@ -2204,8 +2206,8 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let first = KernelOutline::MatrixProduct.definition(contract.input_types()).unwrap();
-        let second = KernelOutline::MatrixProduct.definition(contract.input_types()).unwrap();
+        let first = KernelPattern::MatrixProduct.definition(contract.input_types()).unwrap();
+        let second = KernelPattern::MatrixProduct.definition(contract.input_types()).unwrap();
         let ordinary = KernelRegion::new("ordinary", fixture.compilation.clone(), |inputs| {
             let inputs = inputs.project_parameters::<ArrayType>()?;
             let product =

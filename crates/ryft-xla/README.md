@@ -346,9 +346,10 @@ unplaced dense arrays. A transposed key matrix and a contraction over the last a
 extra operation, alias, capture, placement override or effect prevents replacement. The compiler sees the same portable
 definition that you can pass explicitly with `KernelRegion::kernel`.
 
-Read `KernelCandidateReport::outline` for the recognized form and `rejection` for any exclusion. Explicit proposals have
-priority for the compilation budget. A match still competes with the ordinary computation in the declared order. The
-search never retries a failed submission.
+Read `KernelCandidateReport::pattern` for the recognized form and `rejection` for any exclusion. Serialized reports omit
+`pattern` when no match was found or the proposal was explicit. Explicit proposals have priority for the compilation
+budget. A match still competes with the ordinary computation in the declared order. The search never retries a failed
+submission.
 
 Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
 Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
