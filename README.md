@@ -119,6 +119,9 @@ individual crates directly.
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
     alt="" width="20" height="20" align="absmiddle">
   [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-rocm`][ryft-rocm] loads AMD GPU kernels and launches them through HIP.
 
 ## Feature Flags
 
@@ -129,10 +132,10 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`xla`** is enabled by default. It adds [`ryft::xla`][ryft-xla] for placement and compilation,
   [`ryft::mlir`][ryft-mlir] for building and transforming compiler programs, and [`ryft::pjrt`][ryft-pjrt]
   for device access and execution.
-- **`cuda`** exposes the CUDA launcher through [`ryft::cuda`][ryft-cuda]. Disable default features to use it on
-  its own. With `xla`, the launcher also provides an XLA adapter.
+- **`cuda` and `rocm`** expose the GPU launchers through [`ryft::cuda`][ryft-cuda] and [`ryft::rocm`][ryft-rocm].
+  Disable default features to use either launcher on its own. With `xla`, each launcher also provides an XLA adapter.
 - **`cuda-12` and `cuda-13`** enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
-- **`rocm-10`** enables `xla` and selects the ROCm PJRT plugin.
+- **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
 - **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
 
@@ -191,6 +194,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-macros]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md
 [ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
 [ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
+[ryft-rocm]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs

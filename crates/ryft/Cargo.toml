@@ -38,19 +38,27 @@ ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
+ryft-rocm = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [features]
 default = ["xla"]
-xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-cuda?/xla"]
+
+# The `?` enables the XLA adapter for each selected launcher without pulling either launcher into the default build.
+xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
+
 cuda = ["dep:ryft-cuda"]
+rocm = ["dep:ryft-rocm"]
+
 cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12"]
 cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13"]
-rocm-10 = ["xla", "ryft-xla/rocm-10"]
+rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10"]
+
 tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
 metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
+
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
 
 [[example]]
