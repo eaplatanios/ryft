@@ -1,0 +1,266 @@
+//! Compare ordinary XLA with an explicit CUDA kernel. Each workload has a private compilation cache. A fresh session
+//! must reproduce the choice before we validate the held-out sample.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+
+use ryft::kernels::{KernelCatalog, KernelContract, KernelDefinition, KernelNumerics, KernelRequest, KernelSchedule};
+use ryft::xla::{
+    CompilationOptions, KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget,
+    PreparedKernel,
+};
+use ryft::{
+    Array, ArrayType, DataType, DiskCache, Dot, DotDimensionNumbers, Mul, ParameterProjection, ProgramError, Transpose,
+    Typed, bf16, kernel,
+};
+
+use super::execution::{Backend, DeviceRunner, run, sample_digest};
+use super::qualification::Sample;
+
+/// Reads one complete contraction window from each matrix for every output tile. Both kernels use 32 rows so the
+/// default Triton lowering on SM100 can emit a dot without architecture-specific tensor memory instructions.
+#[kernel(grid(row = left.shape()[0] / 32, column = right.shape()[1] / 64))]
+fn matrix_product(
+    #[input(data_type = BF16, rank = 2, block = [32, left.shape()[1]], index = [row, 0])] left: &Array,
+    #[input(data_type = BF16, rank = 2, block = [right.shape()[0], 64], index = [0, column])] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], block = [32, 64], index = [row, column])]
+    output: &mut Array,
+) {
+    output.store(left.load().dot::<f32>(right.load()));
+}
+
+/// Transposes only the current key tile and applies the scale after accumulation.
+#[kernel(grid(row = queries.shape()[0] / 32, column = keys.shape()[0] / 64))]
+fn scaled_scores(
+    #[input(data_type = BF16, rank = 2, block = [32, queries.shape()[1]], index = [row, 0])] queries: &Array,
+    #[input(data_type = BF16, rank = 2, block = [64, keys.shape()[1]], index = [column, 0])] keys: &Array,
+    #[input(data_type = F32, rank = 0)] scale: &Array,
+    #[output(data_type = F32, shape = [queries.shape()[0], keys.shape()[0]], block = [32, 64], index = [row, column])]
+    output: &mut Array,
+) {
+    output.store(queries.load().dot::<f32>(keys.load().transpose([1, 0])) * scale.load());
+}
+
+/// Matrix computations with independent host references and explicit tiled implementations.
+#[derive(Clone, Copy, Debug)]
+enum Workload {
+    MatrixProduct,
+    ScaledScores,
+}
+
+impl Workload {
+    /// Trace the alternative on the same inputs as the ordinary region.
+    fn definition(self, inputs: &[ArrayType]) -> KernelDefinition {
+        match self {
+            Self::MatrixProduct => matrix_product::definition(&inputs[0], &inputs[1]).unwrap(),
+            Self::ScaledScores => scaled_scores::definition(&inputs[0], &inputs[1], &inputs[2]).unwrap(),
+        }
+    }
+}
+
+/// Generate two sets of rows with small signed values. The integer products and sums fit exactly in F32, and all
+/// fractional inputs and scales are multiples of powers of two. Compute each answer independently of Ryft's dot.
+fn sample(workload: Workload, size: usize, depth: usize, seed: usize) -> Sample {
+    let unit = [1.0, 0.25, 0.125][seed];
+    let left = (0..size * depth).map(|i| ((7 * i + i / 19 + 5 * seed) % 23) as i32 - 11).collect::<Vec<_>>();
+    let right = (0..size * depth).map(|i| ((3 * i + i / 13 + 9 * seed) % 17) as i32 - 8).collect::<Vec<_>>();
+    let scale = match workload {
+        Workload::MatrixProduct => 1.0,
+        Workload::ScaledScores => [2.0, 0.125, 0.375][seed],
+    };
+    let mut expected = Vec::with_capacity(size * size);
+    for row in left.chunks_exact(depth) {
+        for column in right.chunks_exact(depth) {
+            let sum = row.iter().zip(column).map(|(a, b)| a * b).sum::<i32>();
+            expected.push(sum as f32 * unit * unit * scale);
+        }
+    }
+
+    let left = left.into_iter().map(|x| bf16::from_f32(x as f32 * unit)).collect();
+    let right = right.into_iter().map(|x| bf16::from_f32(x as f32 * unit)).collect::<Vec<_>>();
+    let mut inputs = vec![Array::matrix(size, depth, left).unwrap()];
+    match workload {
+        Workload::MatrixProduct => {
+            let data = (0..right.len()).map(|i| right[(i % size) * depth + i / size]).collect();
+            inputs.push(Array::matrix(depth, size, data).unwrap());
+        }
+        Workload::ScaledScores => {
+            inputs.push(Array::matrix(size, depth, right).unwrap());
+            inputs.push(Array::scalar(scale).unwrap());
+        }
+    }
+    Sample::new(inputs, vec![Array::matrix(size, size, expected).unwrap()])
+}
+
+/// Use ordinary operations both eagerly and inside the tuner. Only the alternative can call a kernel.
+fn ordinary<T: Dot + Transpose + Mul>(inputs: &[T]) -> Result<T, ProgramError> {
+    let dimensions = DotDimensionNumbers::matmul();
+    match inputs {
+        [left, right] => left.dot_with_accumulation_type(right, &dimensions, DataType::F32),
+        [queries, keys, scale] => {
+            queries.dot_with_accumulation_type(&keys.transpose([1, 0])?, &dimensions, DataType::F32)?.mul(scale)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Emit costs in nanoseconds and retain the complete compiler decisions alongside the measured samples.
+fn candidate(report: &KernelCandidateReport) -> Value {
+    json!({
+        "name": report.name(),
+        "identity": report.identity(),
+        "configuration": report.configuration(),
+        "compiler_reports": report.compiler_reports(),
+        "compile_ns": report.compile_time().as_nanos(),
+        "startup_ns": report.startup().as_nanos(),
+        "artifact_bytes": report.artifact_bytes(),
+        "scratch_bytes": report.scratch_bytes(),
+        "samples_ns": report.samples().iter().map(Duration::as_nanos).collect::<Vec<_>>(),
+        "median_ns": report.median().unwrap().as_nanos(),
+        "p95_ns": report.p95().unwrap().as_nanos(),
+    })
+}
+
+/// Measure cold selection, reload and held-out qualification with the same compiler settings.
+fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize) {
+    let seeds = [sample(workload, size, depth, 0), sample(workload, size, depth, 1)];
+    let held_out = sample(workload, size, depth, 2);
+    let inputs = seeds[0].inputs().iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+    let options = CompilationOptions::new(runner.mesh.clone());
+    let backend = format!("{:?}", runner.backend());
+    let root =
+        PathBuf::from(env::var_os("RYFT_SELECTION_CACHE").expect("set RYFT_SELECTION_CACHE to a private directory"));
+    let directory = root.join(format!("{backend}-{workload:?}-{size}-{depth}"));
+    fs::create_dir(&directory).unwrap();
+
+    let prepare = |samples: &[Sample], warmups, repeats| {
+        let cache = DiskCache::open(&directory).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let session = runner.session_builder().unwrap().disk_cache(cache).build().unwrap();
+        let contract = KernelContract::new(
+            format!("{workload:?}"),
+            1,
+            session.kernel_environment(&runner.mesh).unwrap(),
+            KernelNumerics::Exact,
+            inputs.clone(),
+            vec![ArrayType::new_static(DataType::F32, [size, size])],
+            vec![],
+        )
+        .unwrap();
+        let budget = KernelTuningBudget::new(2, warmups, repeats, Duration::from_secs(120)).unwrap();
+        let selection = KernelSelectionOptions::new(budget, format!("{backend}-cuda13-uncaptured-v1"))
+            .with_expected(samples.iter().map(|sample| sample.expected().to_vec()).collect());
+        let arguments = samples.iter().map(|sample| sample.inputs().to_vec()).collect::<Vec<_>>();
+        let mut catalog = KernelCatalog::new(0);
+
+        let start = Instant::now();
+        let reference = KernelRegion::new("ordinary", options.clone(), |inputs| {
+            let inputs = inputs.project_parameters::<ArrayType>()?;
+            Ok(vec![ordinary(&inputs)?.into_value()])
+        });
+        let binding = runner.binding_for(&[], KernelSchedule::default()).unwrap();
+        let definition = workload.definition(&inputs);
+        let alternative =
+            KernelRegion::kernel("explicit", options.clone().with_kernel_compiler_binding(binding), &definition);
+        let report = KernelTuner::for_session(&session)
+            .prepare_contract(
+                &session,
+                &contract,
+                reference,
+                vec![alternative],
+                &arguments,
+                &selection,
+                &AtomicBool::new(false),
+                &mut catalog,
+                1,
+            )
+            .unwrap();
+        let elapsed = start.elapsed();
+        let statistics = session.compilation_cache().statistics();
+        assert_eq!(statistics.persistent_errors, 0);
+        let [reference, proposed] = report.candidates() else { panic!("expected two candidates") };
+        for result in [reference, proposed] {
+            assert_eq!(result.rejection(), None);
+            assert_eq!(result.samples().len(), repeats);
+            assert!(result.artifact_bytes() > 0);
+        }
+        assert!(reference.compiler_reports().is_empty());
+        assert_eq!(proposed.compiler_reports().len(), 1);
+
+        // A warm selection can retain just the ordinary executable. Check the actual deployed winner either way.
+        if report.cache_hit() {
+            let selected = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
+            assert_eq!(selected.variant().name(), report.winner());
+            let pending = selected.submit(held_out.inputs().to_vec(), PreparedKernel::submit_host).unwrap();
+            let outputs = pending.r#await().unwrap();
+            let [output] = outputs.as_slice() else { panic!("expected one output") };
+            let output = output.as_array().unwrap().copy_to_host().unwrap();
+            contract.validate_outputs(held_out.expected(), &[output]).unwrap();
+        }
+        (report, elapsed, statistics)
+    };
+
+    let (report, prepare_time, cold) = prepare(&seeds, 8, 96);
+    assert!(!report.cache_hit());
+    assert_eq!(cold.compilations, 2);
+    assert_eq!(cold.persistent_hits, 0);
+    let (restored, reload_time, warm) = prepare(&seeds, 8, 96);
+    assert!(restored.cache_hit());
+    assert_eq!(restored.candidates(), report.candidates());
+    assert_eq!(restored.winner(), report.winner());
+    assert_eq!(warm.compilations, 0);
+    assert_eq!(warm.persistent_hits, if restored.winner() == "ordinary" { 1 } else { 2 });
+
+    // Requalify both executables on unseen data, including any alternative dropped from the deployed catalog.
+    let (checked, _, validation) = prepare(std::slice::from_ref(&held_out), 0, 1);
+    assert!(!checked.cache_hit());
+    assert_eq!(validation.persistent_hits, 2);
+    let row = json!({
+        "backend": backend, "workload": format!("{workload:?}"), "size": size, "depth": depth,
+        "seeds": sample_digest(&seeds), "held_out": sample_digest([&held_out]),
+        "prepare_ns": prepare_time.as_nanos(), "reload_ns": reload_time.as_nanos(),
+        "backend_compile_ns": cold.compilation_duration.as_nanos(),
+        "persistent_lookup_ns": warm.persistent_lookup_duration.as_nanos(),
+        "cache_hit": restored.cache_hit(), "persistent_hits": warm.persistent_hits,
+        "held_out_hits": validation.persistent_hits,
+        "winner": report.winner(), "identity": report.identity(),
+        "candidates": report.candidates().iter().map(candidate).collect::<Vec<_>>(),
+    });
+    eprintln!("selection {row}");
+}
+
+#[test]
+fn test_selection_samples() {
+    for workload in [Workload::MatrixProduct, Workload::ScaledScores] {
+        for seed in 0..3 {
+            let sample = sample(workload, 64, 16, seed);
+            let inputs = sample.inputs().iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+            let definition = workload.definition(&inputs);
+            assert_eq!(definition.interpret(sample.inputs().to_vec(), 2).unwrap(), sample.expected());
+            assert_eq!(ordinary(sample.inputs()).unwrap(), sample.expected()[0]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the CUDA 13 PJRT plugin and one GPU"]
+fn test_selection_on_cuda() {
+    let depth = env::var("RYFT_SELECTION_DEPTH").map_or(64, |value| value.parse().unwrap());
+    assert!(matches!(depth, 16 | 32 | 64 | 128));
+    let mut checked = false;
+    for backend in [Backend::Triton, Backend::CuTile] {
+        run(backend, |runner| {
+            for workload in [Workload::MatrixProduct, Workload::ScaledScores] {
+                for size in [256, 1024] {
+                    measure(runner, workload, size, depth);
+                }
+            }
+            checked = true;
+        });
+    }
+    assert!(checked, "enable the Triton or cuTile adapter for this check");
+}

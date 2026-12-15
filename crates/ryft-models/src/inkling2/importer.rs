@@ -80,7 +80,7 @@ impl Inkling2Importer {
     /// # Errors
     ///
     /// Returns [`CheckpointError::Import`] that names the first missing, malformed, or unaccounted array.
-    pub fn validate<C: Checkpoint>(&self, checkpoint: &C) -> Result<(), CheckpointError> {
+    pub fn validate(&self, checkpoint: &dyn Checkpoint) -> Result<(), CheckpointError> {
         let specification = Inkling2Decoder::specification(&self.configuration);
         let mut expected = HashSet::new();
         for leaf in specification.parameters() {
@@ -102,9 +102,9 @@ impl Inkling2Importer {
 impl Importer for Inkling2Importer {
     type Parameters<P: Parameter> = Inkling2Decoder<P>;
 
-    fn import<C: Checkpoint, P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
+    fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
-        checkpoint: &C,
+        checkpoint: &dyn Checkpoint,
         place: F,
     ) -> Result<Self::Parameters<P>, CheckpointError> {
         self.validate(checkpoint)?;
@@ -170,8 +170,8 @@ fn import_error(specification: &ArraySpecification, message: String) -> Checkpoi
 
 /// Recognizes the storage format of the array of `specification` in `checkpoint` and checks the shapes and data
 /// types of the array and of the scale arrays that its format requires.
-fn storage_format<C: Checkpoint>(
-    checkpoint: &C,
+fn storage_format(
+    checkpoint: &dyn Checkpoint,
     specification: &ArraySpecification,
 ) -> Result<StorageFormat, CheckpointError> {
     let name = specification.name();
@@ -235,8 +235,8 @@ fn storage_format<C: Checkpoint>(
 }
 
 /// Returns the names of the checkpoint arrays that importing the leaf of `specification` reads.
-fn required_arrays<C: Checkpoint>(
-    checkpoint: &C,
+fn required_arrays(
+    checkpoint: &dyn Checkpoint,
     specification: &ArraySpecification,
 ) -> Result<Vec<String>, CheckpointError> {
     let name = specification.name();
@@ -249,7 +249,7 @@ fn required_arrays<C: Checkpoint>(
 }
 
 /// Reads the leaf of `specification` from `checkpoint` as an `f32` array, decoding packed projections.
-fn read_array<C: Checkpoint>(checkpoint: &C, specification: &ArraySpecification) -> Result<Array, CheckpointError> {
+fn read_array(checkpoint: &dyn Checkpoint, specification: &ArraySpecification) -> Result<Array, CheckpointError> {
     let name = specification.name();
     let format = storage_format(checkpoint, specification)?;
     if format == StorageFormat::Floating {

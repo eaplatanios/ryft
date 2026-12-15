@@ -275,14 +275,14 @@ where
                 ArrayAddressing::new(r#type.clone())?;
             }
 
-            if !requested.insert(descriptor.name()) && !self.options.has_name_mapping() {
+            if !requested.insert(descriptor.name()) && !self.options.allows_shared_arrays() {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
             }
             leaves.push((path, descriptor.name()));
         }
 
         // With a mapping, distinct stored names alone cannot establish that the original paths were unique.
-        if self.options.has_name_mapping() {
+        if self.options.allows_shared_arrays() {
             let mut paths = HashSet::with_capacity(leaves.len());
             for (path, _) in &leaves {
                 if !paths.insert(path) {
@@ -492,6 +492,11 @@ mod tests {
         let abstract_state = state.clone().map_parameters(|leaf: Array| leaf.r#type().into_owned()).unwrap();
         state.remove(&Key("a"));
         handler.save(&directory, &state, &MultiprocessingOptions::default()).unwrap();
+        assert_eq!(handler.load(&directory, abstract_state.clone()), Err(error.clone()));
+
+        // Selecting a subtree does not authorize sharing an array between distinct leaves.
+        let options = options.with_prefix("$");
+        let handler = ParameterizedHandler::new(&ArrayLeafHandler, &TestFormat, &options);
         assert_eq!(handler.load(&directory, abstract_state), Err(error));
     }
 

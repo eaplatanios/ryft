@@ -423,12 +423,13 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// directory is created when it is missing, temporary directories of interrupted saves are removed when `options`
     /// ask for it, the custom metadata of `options` is written as [`RootMetadata`] when the root directory has none,
     /// and the existing finalized checkpoints are loaded. Only the primary process removes temporary directories and
-    /// writes root metadata. Processes that request cleanup wait for the primary to finish before scanning for steps.
+    /// writes root metadata. Processes saving together must agree on whether to request cleanup or root metadata.
+    /// When either is requested, they wait for the primary to finish before scanning for steps.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] for an invalid step name format, [`CheckpointError::Io`] if the
-    /// root directory cannot be created, listed, or cleaned up, the errors of synchronizing cleanup, and the errors of
+    /// root directory cannot be created, listed, or cleaned up, the errors of synchronizing startup, and the errors of
     /// [`StepMetadata::read`] for a finalized checkpoint whose step metadata is invalid.
     pub fn new<P: Into<CheckpointPath>>(
         directory: P,
@@ -454,9 +455,12 @@ impl<L: LeafHandler> Checkpointer<L> {
             }
         }
 
-        // A peer must not reject the next step because it can still see an interrupted save being removed.
-        if options.cleanup_temporary_directories() && multiprocessing.process_count() > 1 {
-            multiprocessing.synchronize(&format!("cleanup_complete:{directory}"))?;
+        // Peers must see the completed root metadata and the removal of any interrupted saves.
+        if multiprocessing.process_count() > 1
+            && multiprocessing.primary_process().is_some()
+            && (options.cleanup_temporary_directories() || options.custom_metadata().is_some())
+        {
+            multiprocessing.synchronize(&format!("root_ready:{directory}"))?;
         }
 
         let mut checkpointer = Self {
@@ -1128,6 +1132,24 @@ mod tests {
         Checkpointer::new(root.path(), test_context(), options).unwrap();
         assert!(!root.path().join("8.ryft-checkpoint-tmp").exists());
         assert!(!root.path().join("6").exists());
+    }
+
+    #[test]
+    fn test_checkpointer_new_waits_for_root_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let multiprocessing = MultiprocessingOptions::new(1, 2)
+            .unwrap()
+            .with_barrier(Arc::new(LocalProcessBarrier::new(2)))
+            .with_barrier_timeout(Some(Duration::ZERO));
+        let context = test_context().with_multiprocessing_options(multiprocessing);
+        let options = CheckpointerOptions::new().with_custom_metadata(json!("run"));
+        assert_eq!(
+            Checkpointer::new(root.path(), context, options).map(|_| ()),
+            Err(CheckpointError::Barrier {
+                key: format!("root_ready:{}", root.path().display()),
+                message: "timed out after 1 of 2 participants arrived".to_string(),
+            }),
+        );
     }
 
     #[test]

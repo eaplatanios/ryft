@@ -340,10 +340,10 @@ impl ArrayFormat for SafetensorsFormat {
         &self,
         directory: &CheckpointPath,
         arrays: &[ArrayDescriptor],
-        shard_byte_size: &dyn Fn(usize) -> Option<u64>,
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
-        let _ = shard_byte_size;
+        let _ = shard_shape;
         if !directory.filesystem().supports_shared_writes() {
             return Ok(None);
         }

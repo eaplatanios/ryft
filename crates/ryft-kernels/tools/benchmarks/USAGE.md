@@ -57,10 +57,10 @@ containing the same two directories under `PATH/crates`.
 
 ## Check a Routed Kernel on the Host
 
-Before timing pages or transfers, both builds run a [six-call trace](kernels/profile.rs) outside the measured
-processes. A two-lane `BF16` profile selects direct gate and up for one active lane and the ordinary gather and dot for
-two. Both use the ordinary down projection. The test checks clipped routes, exact projection outputs, cancellation and
-retry, retained pages and weight replacement. This small interpreter check measures no service latency.
+Before timing pages or transfers, both builds run a [six-call trace](kernels/profile.rs) outside the measured processes.
+A two-lane `BF16` profile selects direct gate and up for one active lane and the ordinary gather and dot for two. Both
+use the ordinary down projection. The test checks clipped routes, exact projection outputs, cancellation and retry,
+retained pages and weight replacement. This small interpreter check measures no service latency.
 
 To run just this check without XLA or a GPU, use the current kernel sources in a temporary workspace.
 
@@ -83,8 +83,8 @@ PY
 
 To check device execution, use the [CUDA benchmark build](#check-tensor-memory-on-b200) and set `first` to one GPU's
 UUID. The [projection check](kernels/qualification.rs) compiles and reloads the direct kernel and the ordinary XLA
-gather and dot separately. Both run on all six packets, including cancelled and padded lanes. It compares every
-result and verifies that neither executable changed any input. Page ownership and the down projection stay on the host.
+gather and dot separately. Both run on all six packets, including cancelled and padded lanes. It compares every result
+and verifies that neither executable changed any input. Page ownership and the down projection stay on the host.
 
 ```sh
 CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
@@ -141,8 +141,8 @@ between kernels. Inspect the `kernels` list for launch shapes and resources.
 
 ### Check Tensor Memory on B200
 
-Two optional checks run independently of the timed comparisons. Build the benchmark target once from the working tree
-in a private directory. Set `first` and, for the gather, `second` to the full UUIDs of the assigned GPUs.
+Two optional checks run independently of the timed comparisons. Build the benchmark target once from the working tree in
+a private directory. Set `first` and, for the gather, `second` to the full UUIDs of the assigned GPUs.
 
 ```sh
 build=$(mktemp -d)
@@ -159,8 +159,8 @@ export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buf
 ```
 
 On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
-set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales.
-Each reloaded executable must preserve all inputs and match every `F32` result computed from the values before packing.
+set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each
+reloaded executable must preserve all inputs and match every `F32` result computed from the values before packing.
 
 ```sh
 CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
@@ -168,52 +168,49 @@ CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --no
 ```
 
 On two GPUs, the [gather test](kernels/gather.rs) stages a portable peer kernel through XLA and Mosaic. Compare its
-rank-ordered gather and local product with the explicit all-gather followed by a tensor memory product or an XLA dot.
-A separate exchange routes a remote input before the call and a remote result after it. That case has different
-outputs and serves as a correctness check. Each case checks both logical device orders against the peer interpreter.
+rank-ordered gather and local product with the explicit all-gather followed by a tensor memory product or an XLA dot. A
+separate exchange routes a remote input before the call and a remote result after it. That case has different outputs
+and serves as a correctness check. Each case checks both logical device orders against the peer interpreter.
 
 ```sh
 CUDA_VISIBLE_DEVICES="$first,$second" timeout 600 "$build/test-A" --ignored --exact --nocapture \
     kernels::gather::test_mosaic_gather_on_cuda
 ```
 
-## Compare Explicit and Automatic Outlining
+## Compare Explicit Kernels With Ordinary XLA
 
-Use the [CUDA benchmark build](#check-tensor-memory-on-b200) and one GPU. The [outlining test](kernels/outlining.rs)
-compares an ordinary XLA region against an explicit kernel and then against the same kernel discovered from
-the region. Separate searches give each candidate its own measurements. Reverse their order in a second process.
-For cuTile, set `RYFT_PJRT_RUN_CUTILE_KERNELS=1` and `RYFT_CUTILE_TILEIRAS` as described above. Each enabled adapter
-runs both patterns.
+Use the [CUDA benchmark build](#check-tensor-memory-on-b200) and one GPU. The [selection test](kernels/selection.rs)
+compares ordinary XLA with an explicit tiled kernel for a matrix product and for scaled attention scores. Enable Triton
+as shown below. To include cuTile, also set `RYFT_PJRT_RUN_CUTILE_KERNELS=1` and `RYFT_CUTILE_TILEIRAS` as described
+above.
 
 ```sh
 results=$(mktemp -d)
-for order in forward reverse; do
-    CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
-        RYFT_OUTLINE_ORDER="$order" RYFT_OUTLINE_CACHE="$(mktemp -d)" \
-        timeout 600 "$build/test-A" --ignored --exact --nocapture kernels::outlining::test_outlining_on_cuda \
-        2>"$results/$order.log" || break
-    tr -d '\000' < "$results/$order.log" | sed -n 's/^outline //p' > "$results/$order.jsonl"
-done
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    RYFT_SELECTION_CACHE="$(mktemp -d)" \
+    timeout 600 "$build/test-A" --ignored --exact --nocapture kernels::selection::test_selection_on_cuda \
+    2>"$results/selection.log"
+tr -d '\000' < "$results/selection.log" | sed -n 's/^selection //p' > "$results/selection.jsonl"
 ```
 
-Each process emits eight JSON records per adapter. Both the matrix product and scaled scores use `BF16` inputs
-and square `F32` results of size 256 or 1024. The contraction defaults to 64. Set `RYFT_OUTLINE_DEPTH` to 16, 32,
-64 or 128 to choose a depth. An integer seed and a fractional seed have exact host references. After eight
-warmups, 96 calls measure submission through completion on resident inputs. Compare `median_ns` and `p95_ns`
-for the proposed kernels in both orders. Keep the ordinary measurements and the winner of each search.
+Each enabled adapter emits four JSON records. Each `workload` uses `BF16` matrices and square `F32` results of size 256
+or 1024. The contraction depth defaults to 64. Set `RYFT_SELECTION_DEPTH` to 16, 32, 64 or 128 to choose a depth. An
+integer seed and a fractional seed have exact host references. After eight warmups, 96 calls measure submission through
+completion on resident inputs. Compare `median_ns` and `p95_ns` for both candidates and record the winner of each
+search.
 
-`prepare_ns` covers region construction and selection, including compilation, qualification and timed calls.
-`reload_ns` covers repeating the search with a fresh session and the same private disk cache. Within these totals,
+`prepare_ns` covers region construction and selection, including compilation, qualification and timed calls. `reload_ns`
+covers repeating the search with a fresh session and the same private disk cache. Within these totals,
 `backend_compile_ns` counts the two executable compilations and `persistent_lookup_ns` measures lookup and
-deserialization on reload. The test checks reuse of the selection and executable artifacts, submits a held-out
-sample to the deployed winner, then checks both executables on that sample in a separate search. The explicit
-case also checks that a duplicate automatic proposal is excluded. These checks run outside the reported durations.
+deserialization on reload. The test checks reuse of the selection and executable artifacts, submits a held-out sample to
+the deployed winner, then checks both executables on that sample in a separate search. These checks run outside the
+reported durations.
 
 ## Worker Control
 
-Use this standalone CUDA [control](workers.cu) to test whether a more complex worker assignment or longer copy
-window merits an implementation in Ryft. It requires CUDA 13 and a GPU with compute capability 8.0 or newer.
-Choose one idle device, set `first` to its full UUID and compile for that architecture. For example, on B200 run
+Use this standalone CUDA [control](workers.cu) to test whether a more complex worker assignment or longer copy window
+merits an implementation in Ryft. It requires CUDA 13 and a GPU with compute capability 8.0 or newer. Choose one idle
+device, set `first` to its full UUID and compile for that architecture. For example, on B200 run
 
 ```sh
 results=$(mktemp -d)
@@ -226,21 +223,21 @@ python3 "$tools/workers.py" "$results"
 
 Each task computes the sum and sum of squares of 128 channels over 0–255 rows. Both statistics must match the CPU
 exactly after every call. Separate instrumented launches check unique visits and one terminal ticket per worker,
-including empty work. With four workers per SM, the two case sizes are the worker count plus 13 and 16 times the
-worker count plus 13. Each process rotates all eight policies for eight warmups and 40 timed rounds, alternating
-two sets of values and segment boundaries. Resident timings include any ticket reset, launch and synchronization.
-Fresh timings also include sorting when needed, upload and readback. Both start with prepared host inputs.
+including empty work. With four workers per SM, the two case sizes are the worker count plus 13 and 16 times the worker
+count plus 13. Each process rotates all eight policies for eight warmups and 40 timed rounds, alternating two sets of
+values and segment boundaries. Resident timings include any ticket reset, launch and synchronization. Fresh timings also
+include sorting when needed, upload and readback. Both start with prepared host inputs.
 
 The [offline comparison](workers.py) prints per-process medians and nearest-rank p95s in nanoseconds. The
-`tickets_improved` flag requires a median at least 1% below the fastest direct, cyclic, two-task chunk or sorted
-cyclic assignment in all four processes. With one block per task, the `pair`, `eight` and `continuous` controls use
-two private slots per channel and drain every two rows, every eight rows or only at the end. The
-`continuous_improved` flag requires the same margin against both shorter windows and ordinary direct loads.
-These comparisons measure synchronized host time. They do not count concurrent copy and arithmetic cycles.
+`tickets_improved` flag requires a median at least 1% below the fastest direct, cyclic, two-task chunk or sorted cyclic
+assignment in all four processes. With one block per task, the `pair`, `eight` and `continuous` controls use two private
+slots per channel and drain every two rows, every eight rows or only at the end. The `continuous_improved` flag requires
+the same margin against both shorter windows and ordinary direct loads. These comparisons measure synchronized host
+time. They do not count concurrent copy and arithmetic cycles.
 
-The corresponding [authored kernel](kernels/workers.rs) checks the cyclic and two-task assignments with masked
-tails. Reuse the [benchmark build](#check-tensor-memory-on-b200) for a small host interpretation and a reloaded
-Triton executable with the B200 control's 592 workers. The latter checks both full input sets and both outputs.
+The corresponding [authored kernel](kernels/workers.rs) checks the cyclic and two-task assignments with masked tails.
+Reuse the [benchmark build](#check-tensor-memory-on-b200) for a small host interpretation and a reloaded Triton
+executable with the B200 control's 592 workers. The latter checks both full input sets and both outputs.
 
 ```sh
 timeout 600 "$build/test-A" --exact kernels::workers::test_statistics

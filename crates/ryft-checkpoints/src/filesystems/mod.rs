@@ -483,8 +483,14 @@ mod tests {
 
         assert_eq!(source.rename(&destination), Ok(()));
         assert_eq!(root.list(), Ok(vec!["destination".to_string()]));
-        assert_eq!(destination.join("item/file").read(), Ok(b"contents".to_vec()));
 
+        // Renaming onto an existing file must preserve both files.
+        let file = destination.join("item/file");
+        assert_eq!(
+            destination.join("other").rename(&file),
+            Err(CheckpointError::Io { path: file.to_string(), message: "the destination already exists".to_string() }),
+        );
+        assert_eq!(file.read(), Ok(b"contents".to_vec()));
         assert_eq!(destination.join("other").remove(), Ok(()));
         assert_eq!(destination.remove(), Ok(()));
         assert_eq!(root.list(), Ok(Vec::new()));

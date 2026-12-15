@@ -40,7 +40,7 @@ pub struct ParameterizedOptions {
 
     /// Mapping from the path of every leaf of the abstract state to the name of the stored array that it is loaded
     /// from, if any.
-    names: Option<Arc<NameMapping>>,
+    names: Option<NameMapping>,
 }
 
 impl ParameterizedOptions {
@@ -71,21 +71,18 @@ impl ParameterizedOptions {
     /// Loading resolves each path once. Distinct paths may select the same array.
     #[inline]
     pub fn with_names<N: 'static + Send + Sync + Fn(&ParameterPath) -> String>(mut self, names: N) -> Self {
-        self.names = Some(Arc::new(names));
+        self.names = Some(NameMapping::Custom(Arc::new(names)));
         self
     }
 
     /// Returns these options with the abstract state loaded from the substructure of the saved structure at `prefix`,
     /// which maps the leaf path `$<rest>` to the stored name `<prefix><rest>` (e.g., the prefix `$.0` loads an abstract
     /// state of a single array from the first element of a saved pair). This replaces names set with
-    /// [`Self::with_names`]. Loading a substructure ignores the rest of the saved structure only with
-    /// [`Self::with_partial_load`].
-    pub fn with_prefix(self, prefix: &str) -> Self {
-        let prefix = prefix.to_string();
-        self.with_names(move |path| {
-            let path = path.to_string();
-            format!("{prefix}{}", path.strip_prefix('$').unwrap_or(&path))
-        })
+    /// [`Self::with_names`]. Each leaf must still name a distinct array. Loading a substructure ignores the rest of
+    /// the saved structure only with [`Self::with_partial_load`].
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        self.names = Some(NameMapping::Prefix(prefix.into()));
+        self
     }
 
     /// Returns whether stored arrays that the abstract state does not name are ignored.
@@ -103,14 +100,18 @@ impl ParameterizedOptions {
     /// Returns the name of the stored array that the leaf at `path` is loaded from.
     pub fn array_name(&self, path: &ParameterPath) -> String {
         match &self.names {
-            Some(names) => names(path),
             None => path.to_string(),
+            Some(NameMapping::Prefix(prefix)) => {
+                let path = path.to_string();
+                format!("{prefix}{}", path.strip_prefix('$').unwrap_or(&path))
+            }
+            Some(NameMapping::Custom(names)) => names(path),
         }
     }
 
     /// Returns whether distinct paths can explicitly select the same stored array.
-    pub(crate) fn has_name_mapping(&self) -> bool {
-        self.names.is_some()
+    pub(crate) fn allows_shared_arrays(&self) -> bool {
+        matches!(self.names, Some(NameMapping::Custom(_)))
     }
 }
 
@@ -120,7 +121,7 @@ impl Debug for ParameterizedOptions {
             .debug_struct("ParameterizedOptions")
             .field("partial_load", &self.partial_load)
             .field("convert_data_types", &self.convert_data_types)
-            .field("renamed", &self.has_name_mapping())
+            .field("renamed", &self.names.is_some())
             .finish()
     }
 }
@@ -253,7 +254,14 @@ impl<L: LeafHandler + Debug> Debug for Context<L> {
 }
 
 /// Mapping from the path of a leaf of an abstract state to the name of the stored array that it is loaded from.
-type NameMapping = dyn Fn(&ParameterPath) -> String + Send + Sync;
+#[derive(Clone)]
+enum NameMapping {
+    /// Replaces the root of a displayed path, preserving the requirement that names be unique.
+    Prefix(Arc<str>),
+
+    /// Maps distinct paths to arbitrary names, including the same name for shared weights.
+    Custom(Arc<dyn Fn(&ParameterPath) -> String + Send + Sync>),
+}
 
 #[cfg(test)]
 pub(crate) mod tests {

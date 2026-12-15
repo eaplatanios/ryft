@@ -22,7 +22,7 @@
 //! thread until the operation completes.
 
 use std::fmt::{Debug, Formatter};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use object_store::path::{Path as ObjectPath, PathPart};
 use object_store::{
-    Error as ObjectStoreError, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutPayloadMut,
+    Error as ObjectStoreError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutPayloadMut,
 };
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -124,29 +124,6 @@ impl ObjectStoreFileSystem {
             pending.extend(listing.common_prefixes);
         }
         Ok(keys)
-    }
-
-    /// Reads an exact range while retaining the store's buffer until the caller can copy or take ownership of it.
-    fn range_bytes(&self, path: &Path, range: Range<u64>) -> Result<impl AsRef<[u8]> + Into<Vec<u8>>, CheckpointError> {
-        let length = validate_range(path, &range)?;
-        let key = self.key(path)?;
-
-        // The store rejects empty requests and can truncate a read that extends beyond the end of the object. Only an
-        // empty request needs a separate size query.
-        if length == 0 {
-            let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
-            if range.end > size {
-                return Err(self.error(
-                    path,
-                    format!("empty range at offset {} exceeds the file size of {size} bytes", range.start),
-                ));
-            }
-            return Ok(Default::default());
-        }
-
-        let bytes = self.block_on(self.store.get_range(&key, range)).map_err(|error| self.error(path, error))?;
-        validate_read_length(path, length, bytes.len())?;
-        Ok(bytes)
     }
 
     /// Runs `future` to completion on the runtime of this file system. Within the asynchronous context of another Tokio
@@ -303,13 +280,51 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        Ok(self.range_bytes(path, range)?.into())
+        let length = validate_range(path, &range)?;
+        let key = self.key(path)?;
+
+        // The store rejects empty requests and can truncate a read that extends beyond the end of the object. Only an
+        // empty request needs a separate size query.
+        if length == 0 {
+            let size = self.block_on(self.store.head(&key)).map_err(|error| self.error(path, error))?.size;
+            if range.end > size {
+                return Err(self.error(
+                    path,
+                    format!("empty range at offset {} exceeds the file size of {size} bytes", range.start),
+                ));
+            }
+            return Ok(Vec::new());
+        }
+
+        let bytes = self.block_on(self.store.get_range(&key, range)).map_err(|error| self.error(path, error))?;
+        validate_read_length(path, length, bytes.len())?;
+        Ok(bytes.into())
     }
 
     fn read_range_into(&self, path: &Path, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
         let range = buffer_range(path, offset, buffer.len())?;
-        buffer.copy_from_slice(self.range_bytes(path, range)?.as_ref());
-        Ok(())
+        if buffer.is_empty() {
+            return self.read_range(path, range).map(drop);
+        }
+
+        // Stream the response into the destination so a large range does not need a second contiguous buffer.
+        let key = self.key(path)?;
+        let options = GetOptions::default().with_range(Some(range));
+        self.block_on(async {
+            let response = self.store.get_opts(&key, options).await.map_err(|error| self.error(path, error))?;
+            let mut stream = response.into_stream();
+            let mut written = 0;
+            while let Some(part) = poll_fn(|context| stream.as_mut().poll_next(context)).await {
+                let part = part.map_err(|error| self.error(path, error))?;
+                let end = written + part.len();
+                if end > buffer.len() {
+                    return validate_read_length(path, buffer.len(), end);
+                }
+                buffer[written..end].copy_from_slice(&part);
+                written = end;
+            }
+            validate_read_length(path, buffer.len(), written)
+        })
     }
 
     fn size(&self, path: &Path) -> Result<u64, CheckpointError> {
@@ -567,7 +582,17 @@ pub(crate) mod tests {
 
     #[test]
     fn test_object_store_file_system_read_range_into() {
-        check_file_system_read_range_into(&test_object_store_root().join("file"));
+        let path = test_object_store_root().join("file");
+        check_file_system_read_range_into(&path);
+
+        // The store can return a truncated range when the requested end exceeds the object size.
+        assert_eq!(
+            path.read_range_into(3, &mut [0; 2]),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "expected to read 2 bytes but received 1".to_string(),
+            }),
+        );
     }
 
     #[test]

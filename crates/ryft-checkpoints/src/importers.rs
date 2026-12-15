@@ -36,9 +36,9 @@ pub trait Importer {
     ///
     /// Returns a [`CheckpointError`] if the checkpoint does not contain exactly the arrays that this importer expects
     /// with the expected data types and shapes, if an array cannot be read or decoded, or if `place` fails.
-    fn import<C: Checkpoint, P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
+    fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
-        checkpoint: &C,
+        checkpoint: &dyn Checkpoint,
         place: F,
     ) -> Result<Self::Parameters<P>, CheckpointError>;
 }

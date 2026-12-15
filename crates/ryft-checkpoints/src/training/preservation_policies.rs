@@ -16,7 +16,7 @@ use crate::training::CheckpointMetadata;
 /// Policy that selects the checkpoints to keep after a save.
 pub trait PreservationPolicy: Send + Sync {
     /// Returns whether to keep every checkpoint of `checkpoints`, which are ordered from the oldest to the newest, in
-    /// the same order.
+    /// the same order. Missing decisions keep the corresponding checkpoints.
     fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool>;
 }
 
@@ -129,8 +129,8 @@ impl MetricMode {
     /// Orders better values first. Nonfinite metrics all rank below every finite value in either mode.
     fn compare(self, left: f64, right: f64) -> Ordering {
         match (left.is_finite(), right.is_finite(), self) {
-            (true, true, Self::Maximize) => right.total_cmp(&left),
-            (true, true, Self::Minimize) => left.total_cmp(&right),
+            (true, true, Self::Maximize) => right.partial_cmp(&left).unwrap(),
+            (true, true, Self::Minimize) => left.partial_cmp(&right).unwrap(),
             (true, false, _) => Ordering::Less,
             (false, true, _) => Ordering::Greater,
             (false, false, _) => Ordering::Equal,
@@ -213,8 +213,9 @@ impl PreservationPolicy for AnyPreservationPolicy {
     fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
         let mut preserve = vec![false; checkpoints.len()];
         for policy in &self.policies {
-            for (preserved, keep) in preserve.iter_mut().zip(policy.should_preserve(checkpoints)) {
-                *preserved |= keep;
+            let mut decisions = policy.should_preserve(checkpoints).into_iter();
+            for keep in &mut preserve {
+                *keep |= decisions.next().unwrap_or(true);
             }
         }
         preserve
@@ -273,9 +274,9 @@ mod tests {
         let checkpoints = [
             checkpoint(1, 0, Some(0.5)),
             checkpoint(2, 0, None),
-            checkpoint(3, 0, Some(0.25)),
+            checkpoint(3, 0, Some(-0.0)),
             checkpoint(4, 0, Some(0.75)),
-            checkpoint(5, 0, Some(0.25)),
+            checkpoint(5, 0, Some(0.0)),
         ];
 
         assert_eq!(
@@ -303,7 +304,7 @@ mod tests {
             vec![true, false, false, false],
         );
 
-        // Ties prefer the newer checkpoint, and checkpoints without the metric can be deleted.
+        // Ties, including opposite signs of zero, prefer the newer checkpoint.
         assert_eq!(
             BestN::new("loss", MetricMode::Minimize, 1)
                 .with_keep_checkpoints_without_metrics(false)
@@ -320,10 +321,23 @@ mod tests {
 
     #[test]
     fn test_any_preservation_policy_should_preserve() {
+        /// A custom policy that supplies only the first decision.
+        struct Incomplete;
+
+        impl PreservationPolicy for Incomplete {
+            fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+                let _ = checkpoints;
+                vec![false]
+            }
+        }
+
         let checkpoints = [checkpoint(10, 0, None), checkpoint(15, 0, None), checkpoint(17, 0, None)];
         let policy =
             AnyPreservationPolicy::new(vec![Box::new(LatestN::new(1)), Box::new(EveryNSteps::new(10).unwrap())]);
         assert_eq!(policy.should_preserve(&checkpoints), vec![true, false, true]);
         assert_eq!(AnyPreservationPolicy::new(Vec::new()).should_preserve(&checkpoints), vec![false; 3]);
+
+        let incomplete = AnyPreservationPolicy::new(vec![Box::new(Incomplete)]);
+        assert_eq!(incomplete.should_preserve(&checkpoints), vec![false, true, true]);
     }
 }

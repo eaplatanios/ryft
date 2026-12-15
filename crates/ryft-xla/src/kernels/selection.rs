@@ -23,16 +23,16 @@ use ryft_core::{
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
-    KernelExecutionKey, KernelOperation, KernelPattern, KernelTuningKey, KernelVariant, NoKernelExtension,
+    KernelExecutionKey, KernelOperation, KernelTuningKey, KernelVariant, NoKernelExtension,
 };
 
 use crate::arrays::host::dense_host_value_bytes;
-use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, definition_from_body};
+use crate::kernels::staging::{KernelExecutionFacts, definition_from_body};
 use crate::kernels::tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, MAXIMUM_IDENTITY_BYTES, MAXIMUM_RECORD_BYTES,
     MAXIMUM_TOTAL_SAMPLES, upper_median,
 };
-use crate::kernels::{CustomCallOperationKernelExtension, outlining, validate_kernel_effects};
+use crate::kernels::{CustomCallOperationKernelExtension, validate_kernel_effects};
 use crate::{Array, CompilationOptions, Constant, Error, Operation, Session, Type, Value};
 
 impl Session {
@@ -164,48 +164,28 @@ impl KernelTuner {
             admitted: Vec::new(),
         };
 
-        // Reserve the compilation budget for explicit proposals first, even if the caller put discovery first.
-        // Restore declaration order for measurements, tie breaking, diagnostics and cache validation.
-        let mut proposals = std::iter::once(reference).chain(alternatives).enumerate().collect::<Vec<_>>();
-        proposals[1..].sort_by_key(|(_, region)| matches!(region.implementation, Implementation::Discovery(_)));
-        let mut staged = Vec::<StagedRegion>::with_capacity(proposals.len());
-        for (index, region) in proposals {
-            if region.name.trim().is_empty() || staged.iter().any(|other| other.report.name == region.name) {
+        // Keep a slot for each rejected region so the reports and lowerings line up on cache hits. The ordinary
+        // reference comes first and wins exact ties. Alternatives compete in declaration order.
+        let mut candidates = Vec::<KernelCandidateReport>::with_capacity(alternatives.len() + 1);
+        let mut lowerings = Vec::with_capacity(alternatives.len() + 1);
+        for region in std::iter::once(reference).chain(alternatives) {
+            if region.name.trim().is_empty() || candidates.iter().any(|candidate| candidate.name == region.name) {
                 return Err(KernelTuningError::Invalid {
                     message: "empty or duplicate contract implementation name".into(),
                 });
             }
 
             search.check()?;
-
-            let binding = match &region.implementation {
-                Implementation::Discovery(binding) => {
-                    Some((hex::encode(Sha256::digest(binding.configuration())), binding.maximum_programs()))
-                }
-                _ => None,
-            };
-
-            let (mut report, lowering) = search.stage(region, &staged)?;
-
-            if let Some(binding) = binding {
-                // Share the compiler artifact with an explicit kernel. The measurement additionally depends
-                // on the proof, source program and binding, even when the pattern or compiler rejects the proposal.
-                let key = (outlining::VERSION, &staged[0].report.identity, report.pattern, binding, &report.identity);
-                report.identity = hex::encode(Sha256::digest(serde_json::to_vec(&key)?));
-            }
-
-            if lowering.is_some() && staged.iter().any(|other| other.report.identity == report.identity) {
+            let (report, lowering) = search.stage(region, &candidates)?;
+            if lowering.is_some() && candidates.iter().any(|candidate| candidate.identity == report.identity) {
                 return Err(KernelTuningError::Invalid {
                     message: "duplicate contract implementation identity".into(),
                 });
             }
 
-            staged.push(StagedRegion { index, report, lowering });
+            candidates.push(report);
+            lowerings.push(lowering);
         }
-
-        staged.sort_unstable_by_key(|region| region.index);
-        let (candidates, lowerings): (Vec<_>, Vec<_>) =
-            staged.into_iter().map(|region| (region.report, region.lowering)).unzip();
 
         // Look up timings only after staging has established which proposals the current compilers admit.
         let identity = search.identity(&candidates, seeds, execution)?;
@@ -260,7 +240,7 @@ impl KernelTuner {
 type Trace<'o> =
     Box<dyn FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError> + 'o>;
 
-/// Verify both explicit and generated kernels before exposing them to the staging context.
+/// Verify a direct kernel call against its contract before exposing it to the staging context.
 fn kernel_trace<'o>(
     contract: &KernelContract,
     definition: &'o KernelDefinition,
@@ -280,16 +260,13 @@ fn kernel_trace<'o>(
     }))
 }
 
-/// How to obtain a region once the ordinary program and live device are known.
+/// How to stage a region under the tuner gate.
 enum Implementation<'o> {
     /// Traces the caller's function once on the contract inputs using the supplied compilation options.
     Function(CompilationOptions, Trace<'o>),
 
     /// Stages a single call to the caller's portable kernel with the contract inputs in signature order.
     Kernel(CompilationOptions, &'o KernelDefinition),
-
-    /// Derives a kernel from the entire staged reference and pairs its compilation options with the supplied binding.
-    Discovery(KernelCompilerBinding),
 
     /// Records why the tuner should exclude this region without tracing it.
     Unsupported(String),
@@ -337,23 +314,6 @@ impl<'o> KernelRegion<'o> {
             location: Location::caller(),
             aliases: definition.operation().aliases(),
             implementation: Implementation::Kernel(options, definition),
-        }
-    }
-
-    /// Requests an alternative derived from the entire ordinary reference, using its compilation options and the
-    /// supplied compiler binding. Each request occupies one candidate slot. A match still needs compiler admission,
-    /// numerical qualification and timing.
-    ///
-    /// Use [`KernelCandidateReport::pattern`] to inspect the recognized computation and
-    /// [`KernelCandidateReport::rejection`] for a missed or excluded proposal. If the reference has already been
-    /// transformed, only the final staged program is considered. The original trace runs once.
-    #[track_caller]
-    pub fn discover(name: impl Into<String>, binding: KernelCompilerBinding) -> Self {
-        Self {
-            name: name.into(),
-            location: Location::caller(),
-            aliases: Vec::new(),
-            implementation: Implementation::Discovery(binding),
         }
     }
 
@@ -517,10 +477,6 @@ pub struct KernelCandidateReport {
     #[serde(skip)]
     location: String,
 
-    /// Computation recognized in the ordinary reference, before the compiler admits the generated definition.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pattern: Option<KernelPattern>,
-
     /// Digests of the code generation keys for admitted kernel calls, in program order.
     configuration: Vec<String>,
 
@@ -552,13 +508,6 @@ impl KernelCandidateReport {
     #[inline]
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    /// Returns the pattern recognized for an automatic proposal, including a match later rejected by the
-    /// compiler or qualification. Explicit implementations and missed patterns return [`None`].
-    #[inline]
-    pub fn pattern(&self) -> Option<KernelPattern> {
-        self.pattern
     }
 
     /// Returns the SHA-256 digest of the region's compilation contract, independently of its label.
@@ -702,7 +651,6 @@ impl Record {
             // qualification before timing. Measured proposals must reproduce the same deployment decision.
             if stored.name != proposal.name
                 || stored.identity != proposal.identity
-                || stored.pattern != proposal.pattern
                 || stored.configuration != proposal.configuration
                 || stored.compiler_reports != proposal.compiler_reports
                 || proposal.rejection.is_some() && stored.rejection != proposal.rejection
@@ -884,18 +832,6 @@ struct Search<'o> {
     admitted: Vec<(Admission, usize)>,
 }
 
-/// Keep a slot even for a rejected region so that reports and lowerings line up on a cache hit.
-struct StagedRegion {
-    /// Declaration order, with the ordinary reference at index zero.
-    index: usize,
-
-    /// Evidence gathered during admission.
-    report: KernelCandidateReport,
-
-    /// Only admitted candidates proceed to compilation.
-    lowering: Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>,
-}
-
 impl Search<'_> {
     /// Checks the cooperative deadline before the next potentially expensive step.
     fn check(&self) -> Result<(), KernelTuningError> {
@@ -918,17 +854,16 @@ impl Search<'_> {
     fn stage(
         &mut self,
         region: KernelRegion<'_>,
-        candidates: &[StagedRegion],
+        candidates: &[KernelCandidateReport],
     ) -> Result<(KernelCandidateReport, Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>), KernelTuningError>
     {
         let reference = candidates.is_empty();
-        let direct = matches!(region.implementation, Implementation::Kernel(..) | Implementation::Discovery(_));
+        let direct = matches!(region.implementation, Implementation::Kernel(..));
         let start = Instant::now();
         let mut report = KernelCandidateReport {
             name: region.name,
             location: region.location.to_string(),
             identity: String::new(),
-            pattern: None,
             configuration: Vec::new(),
             compiler_reports: Vec::new(),
             compile_time: Duration::ZERO,
@@ -943,25 +878,9 @@ impl Search<'_> {
         // failed reference leaves no basis for comparing the other proposals.
         let result = (|| {
             let contract = self.contract;
-            let generated;
             let (options, trace) = match region.implementation {
                 Implementation::Function(options, trace) => (options, trace),
                 Implementation::Kernel(options, definition) => (options, kernel_trace(contract, definition)?),
-                Implementation::Discovery(binding) => {
-                    let invalid = |message: &str| KernelTuningError::Invalid { message: message.into() };
-                    let ordinary = candidates
-                        .first()
-                        .and_then(|region| region.lowering.as_ref())
-                        .ok_or_else(|| invalid("discovery requires an ordinary reference"))?;
-                    outlining::validate_options(ordinary.options()).map_err(invalid)?;
-                    let program = ordinary.staged().lifted_program().map_err(|error| invalid(&error.to_string()))?;
-                    let pattern = outlining::recognize(&program, contract).map_err(invalid)?;
-                    report.pattern = Some(pattern);
-                    generated =
-                        pattern.definition(contract.input_types()).map_err(|error| invalid(&error.to_string()))?;
-                    let options = ordinary.options().clone().with_kernel_compiler_binding(binding);
-                    (options, kernel_trace(contract, &generated)?)
-                }
                 Implementation::Unsupported(message) => return Err(KernelTuningError::Invalid { message }),
             };
 
@@ -1128,13 +1047,8 @@ impl Search<'_> {
                 continue;
             }
 
-            let previous = &candidates[*index].report;
+            let previous = &candidates[*index];
             if previous.configuration == report.configuration && previous.compiler_reports == report.compiler_reports {
-                if report.pattern.is_some() {
-                    report.rejection = Some("same kernel and compiler settings already admitted".into());
-                    report.startup = start.elapsed();
-                    return Ok((report, None));
-                }
                 return Err(KernelTuningError::Invalid {
                     message: "duplicate contract implementation identity".into(),
                 });
@@ -1149,28 +1063,11 @@ impl Search<'_> {
 
         // Lowering can invoke the native compiler once per call. Charge these separately from the enclosing
         // executable request, which is made only for regions that proceed to execution.
-        // Leave room for the reference and every previously admitted executable. An optional discovery must
-        // never consume the last request needed to run the original program.
-        if report.pattern.is_some()
-            && self.options.compilation_limit.saturating_sub(self.compilations) < self.admitted.len() + keys.len() + 1
-        {
-            report.rejection = Some("insufficient compilation budget for outlining".into());
-            report.startup = start.elapsed();
-            return Ok((report, None));
-        }
         self.charge(keys.len())?;
 
         let lowered = staged.lower(&self.session);
         self.check()?;
-        let lowered = match lowered {
-            Ok(lowered) => lowered,
-            Err(error) if report.pattern.is_some() => {
-                report.rejection = Some(format!("outlined kernel lowering failed: {error}"));
-                report.startup = start.elapsed();
-                return Ok((report, None));
-            }
-            Err(error) => return Err(KernelTuningError::from_compilation_error(error)),
-        };
+        let lowered = lowered.map_err(KernelTuningError::from_compilation_error)?;
 
         self.admitted.push((admission, candidates.len()));
 
@@ -1363,16 +1260,7 @@ impl Search<'_> {
             let compiled = lowering.compile(&self.session);
             let compile_time = start.elapsed();
             self.check()?;
-            let compiled = match compiled {
-                Ok(compiled) => compiled,
-                Err(error) if !cache_hit && report.pattern.is_some() => {
-                    report.compile_time += compile_time;
-                    report.startup = report.compile_time;
-                    report.rejection = Some(format!("outlined executable compilation failed: {error}"));
-                    continue;
-                }
-                Err(error) => return Err(KernelTuningError::from_compilation_error(error)),
-            };
+            let compiled = compiled.map_err(KernelTuningError::from_compilation_error)?;
 
             // Even a hit in the executable cache consumes artifact space. Count the serialized program before
             // any further checks can disqualify it.
@@ -1553,13 +1441,14 @@ mod tests {
     use tempfile::tempdir;
 
     use ryft_core::{
-        Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, Dot, DotDimensionNumbers, FillLike, Layout,
-        MeshAxis, MeshAxisType, ParameterProjection, ProgramError, StagedFunction, TiledLayout, Typed, bf16,
+        Add, Array, ArrayType, DataType, Device, DeviceMesh, DiskCache, FillLike, Layout, MeshAxis, MeshAxisType,
+        ParameterProjection, ProgramError, StagedFunction, TiledLayout, Typed,
     };
     use ryft_kernels::{
         KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
-        KernelNumerics, KernelPattern, KernelRequest, KernelSchedule,
+        KernelNumerics, KernelRequest, KernelSchedule,
     };
+    use ryft_macros::kernel;
 
     use crate::kernels::compilation::tests::add_one_definition;
     use crate::kernels::staging::KernelExecutionFacts;
@@ -2070,171 +1959,31 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_region_discover() {
-        let fixture = Fixture::new();
-        let directory = tempdir().unwrap();
-        let cache = Arc::new(DiskCache::open(directory.path()).unwrap());
-        let tuner = KernelTuner::new(Some(cache.clone()));
-        let mut catalog = KernelCatalog::new(0);
-        let inspections = Arc::new(AtomicUsize::new(0));
-        let proposal = |key: &[u8]| {
-            let binding = cpu_binding(key, "unused", 1024).with_inspection_count(inspections.clone());
-            KernelRegion::discover("discovered", binding)
-        };
-        let first = fixture.prepare(&tuner, vec![proposal(b"first")], &mut catalog).unwrap();
-        let [ordinary, missed] = first.candidates() else { panic!("expected two candidates") };
-        assert_eq!(ordinary.pattern(), None);
-        assert_eq!(missed.pattern(), None);
-        assert!(serde_json::to_value(missed).unwrap().get("pattern").is_none());
-        assert_eq!(
-            missed.rejection(),
-            Some("invalid kernel tuning request: no whole-region kernel pattern matches this computation"),
-        );
-        assert_eq!(first.winner(), "ordinary");
-        assert!(fixture.prepare(&tuner, vec![proposal(b"first")], &mut catalog).unwrap().cache_hit());
-        let changed = fixture.prepare(&tuner, vec![proposal(b"second")], &mut catalog).unwrap();
-        assert_ne!(first.identity(), changed.identity());
-        assert!(!changed.cache_hit());
-        assert_eq!(inspections.load(Ordering::Relaxed), 0);
-
-        // A cached match must not change a live miss into a claimed discovery.
-        let key = changed.identity().as_bytes();
-        let bytes = cache.get_auxiliary(NAMESPACE, key).unwrap().unwrap();
-        let mut record: Record = serde_json::from_slice(&bytes).unwrap();
-        record.candidates[1].pattern = Some(KernelPattern::MatrixProduct);
-        cache.put_auxiliary(NAMESPACE, key, &serde_json::to_vec(&record).unwrap()).unwrap();
-        assert_eq!(
-            fixture.prepare(&tuner, vec![proposal(b"second")], &mut catalog),
-            Err(KernelTuningError::Invalid { message: "stale or inconsistent contract record".into() }),
-        );
-        assert_eq!(catalog.generation(), 3);
-        assert_eq!(
-            tuner.prepare_contract(
-                &fixture.session,
-                &fixture.contract,
-                proposal(b"first"),
-                vec![],
-                &fixture.seeds,
-                &fixture.options,
-                &AtomicBool::new(false),
-                &mut catalog,
-                4,
-            ),
-            Err(KernelTuningError::Invalid { message: "discovery requires an ordinary reference".into() }),
-        );
-    }
-
-    #[test]
-    fn test_kernel_candidate_report_pattern() {
-        let fixture = Fixture::new();
-        let tuner = KernelTuner::new(None);
-        let matrix = ArrayType::new_static(DataType::BF16, [64, 64]);
-        let contract = KernelContract::new(
-            "product",
-            1,
-            fixture.contract.environment().clone(),
-            KernelNumerics::Exact,
-            vec![matrix.clone(), matrix],
-            vec![ArrayType::new_static(DataType::F32, [64, 64])],
-            vec![],
-        )
-        .unwrap();
-        let ones = Array::matrix(64, 64, vec![bf16::ONE; 64 * 64]).unwrap();
-        let seeds = [vec![ones.clone(), ones]];
-        let options = fixture.options.with_compilation_limit(3);
-        let traces = AtomicUsize::new(0);
-        let inspections = Arc::new(AtomicUsize::new(0));
-        let mut catalog = KernelCatalog::new(0);
-
-        // Two ordinary executables leave room for one request. The outlined kernel needs both a native call
-        // and its enclosing executable, so it must stop after admission regardless of declaration order.
-        for (generation, index) in [(1, 1), (2, 2)] {
-            let reference = KernelRegion::new("ordinary", fixture.compilation.clone(), |inputs| {
-                traces.fetch_add(1, Ordering::Relaxed);
-                let inputs = inputs.project_parameters::<ArrayType>()?;
-                let product =
-                    inputs[0].dot_with_accumulation_type(&inputs[1], &DotDimensionNumbers::matmul(), DataType::F32)?;
-                Ok(vec![product.into_value()])
-            });
-            let explicit = KernelRegion::new("explicit", fixture.compilation.clone(), |inputs| {
-                let inputs = inputs.project_parameters::<ArrayType>()?;
-                let product =
-                    inputs[0].dot_with_accumulation_type(&inputs[1], &DotDimensionNumbers::matmul(), DataType::F32)?;
-                Ok(vec![product.add(&product.fill_like(0f32)?)?.into_value()])
-            });
-            let binding = cpu_binding(b"probe", "unused", 1024).with_inspection_count(inspections.clone());
-            let mut proposals = vec![explicit];
-            proposals.insert(index - 1, KernelRegion::discover("discovered", binding));
-            let result = tuner
-                .prepare_contract(
-                    &fixture.session,
-                    &contract,
-                    reference,
-                    proposals,
-                    &seeds,
-                    &options,
-                    &AtomicBool::new(false),
-                    &mut catalog,
-                    generation,
-                )
-                .unwrap();
-            let report = &result.candidates()[index];
-            assert_eq!(report.name(), "discovered");
-            assert_eq!(report.pattern(), Some(KernelPattern::MatrixProduct));
-            assert_eq!(serde_json::to_value(report).unwrap()["pattern"], "MatrixProduct");
-            assert_eq!(report.rejection(), Some("insufficient compilation budget for outlining"));
-            assert!(report.samples().is_empty());
-            assert_eq!(result.candidates()[3 - index].rejection(), None);
-            assert_eq!(result.candidates()[3 - index].samples().len(), 3);
-        }
-        assert_eq!(traces.load(Ordering::Relaxed), 2);
-        assert_eq!(inspections.load(Ordering::Relaxed), 2);
-        assert_eq!(catalog.generation(), 2);
-    }
-
-    #[test]
     fn test_kernel_region_kernel_independent_traces() {
-        let fixture = Fixture::new();
-        let matrix = ArrayType::new_static(DataType::BF16, [64, 64]);
-        let contract = KernelContract::new(
-            "product",
-            1,
-            fixture.contract.environment().clone(),
-            KernelNumerics::Exact,
-            vec![matrix.clone(), matrix],
-            vec![ArrayType::new_static(DataType::F32, [64, 64])],
-            vec![],
-        )
-        .unwrap();
-        let first = KernelPattern::MatrixProduct.definition(contract.input_types()).unwrap();
-        let second = KernelPattern::MatrixProduct.definition(contract.input_types()).unwrap();
-        let ordinary = KernelRegion::new("ordinary", fixture.compilation.clone(), |inputs| {
-            let inputs = inputs.project_parameters::<ArrayType>()?;
-            let product =
-                inputs[0].dot_with_accumulation_type(&inputs[1], &DotDimensionNumbers::matmul(), DataType::F32)?;
-            Ok(vec![product.into_value()])
-        });
+        // Tracing the same mapping twice gives the grid axes distinct local identities.
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn add_two(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] input: &Array,
+            #[output(data_type = F32, shape = [2], block = [1], index = [i])] output: &mut Array,
+        ) {
+            output.store(input.load() + 2f32);
+        }
 
-        // A single native compilation is enough for duplicate detection. Never submit the fixture handler.
+        let mut fixture = Fixture::new();
+        let input = &fixture.contract.input_types()[0];
+        let first = add_two::definition(input).unwrap();
+        let second = add_two::definition(input).unwrap();
         let binding = cpu_binding(b"duplicate", "unused", 1024);
-        let options = fixture.compilation.with_kernel_compiler_binding(binding);
+        let options = fixture.compilation.clone().with_kernel_compiler_binding(binding);
         let proposals = vec![
             KernelRegion::kernel("first", options.clone(), &first),
             KernelRegion::kernel("second", options, &second),
         ];
-        let ones = Array::matrix(64, 64, vec![bf16::ONE; 64 * 64]).unwrap();
+
+        // Detect the duplicate before charging a second compilation or submitting the fixture handler.
+        fixture.options = fixture.options.with_compilation_limit(1);
         assert_eq!(
-            KernelTuner::new(None).prepare_contract(
-                &fixture.session,
-                &contract,
-                ordinary,
-                proposals,
-                &[vec![ones.clone(), ones]],
-                &fixture.options.with_compilation_limit(1),
-                &AtomicBool::new(false),
-                &mut KernelCatalog::new(0),
-                1,
-            ),
+            fixture.prepare(&KernelTuner::new(None), proposals, &mut KernelCatalog::new(0)),
             Err(KernelTuningError::Invalid { message: "duplicate contract implementation identity".into() }),
         );
     }

@@ -26,15 +26,19 @@
 //!
 //! # Chunks
 //!
-//! By default each nonempty array is one chunk. [`ZarrFormat::with_chunk_byte_size`] splits only the leading dimension.
-//! Each chunk contains as many whole leading entries as fit in the requested byte budget, with a minimum of one even
-//! when a single entry exceeds the budget. The regular grid requires a fixed chunk shape, so the writer pads the last
-//! chunk with the fill value and the reader ignores the padding.
+//! By default each nonempty array occupies one chunk. Distributed saves to object stores use one chunk per distinct
+//! nonempty shard when the shards form a regular grid. Any combination of dimensions can be split. The shard at the
+//! origin determines the chunk shape, and shards at the edges can be smaller in any dimension. For example, a `3 × 5`
+//! matrix split in half along both dimensions uses four `2 × 3` chunks.
+//!
+//! An explicit budget in [`ZarrFormat::with_chunk_byte_size`] overrides the default and splits only the leading
+//! dimension. Each chunk contains as many whole leading entries as fit in the requested byte budget, with a minimum of
+//! one even when a single entry exceeds the budget. A regular grid requires a fixed shape, so the writer pads edge
+//! chunks with the fill value and the reader ignores the padding.
 //!
 //! Chunk keys are `c/<i>/<j>/...` and `c` alone for rank-0 arrays. Empty arrays have positive chunk extents and no
 //! chunks. For other arrays the writer stores every chunk. [`ZarrCheckpoint`] treats a missing chunk as a damaged
-//! checkpoint even though the specification permits substituting the fill value. Chunks must span all dimensions except
-//! possibly the leading one.
+//! checkpoint even though the specification permits substituting the fill value.
 //!
 //! # Concurrent Writes
 //!
@@ -44,20 +48,20 @@
 //! (e.g., in the ext4 journal).
 //!
 //! In [`ArrayFormat::write`], the calling thread produces arrays one at a time in order. It hands small files directly
-//! to waiting workers and writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. This bounds the data held
-//! by workers and keeps large arrays out of the handoff between threads.
+//! to waiting workers and writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. This bounds the data held by
+//! workers and keeps large arrays out of the handoff between threads.
 //!
 //! Distributed writers can fill disjoint ranges of the same chunk on shared file systems. On object stores,
-//! [`ArrayFormat::shard_writer`] requires one process per chunk. When every chunk of an array lies within one
-//! shard, its owner streams it directly. Otherwise the processes stage that array and write its chunks in
-//! round-robin order. In both cases, the primary writes the metadata and a chunk can exceed the transfer limit.
+//! [`ArrayFormat::shard_writer`] requires one process per chunk. When every chunk of an array lies within one shard,
+//! its owner streams it directly. Otherwise the processes stage that array and write its chunks in round-robin order.
+//! In both cases, the primary writes the metadata and a chunk can exceed the transfer limit.
 //!
 //! # Names
 //!
 //! Each array occupies a child node. Most parameter paths (e.g., `$.layers[0].weight`) are already valid Zarr node
 //! names. The writer escapes `%` and path separators, the first `_` of a reserved `__` prefix, and periods in the
-//! reserved name `zarr.json` or in names consisting only of periods. It replaces each escaped byte with `%` and two
-//! uppercase hexadecimal digits. Empty names and names that collide after lowercasing are rejected.
+//! reserved name `zarr.json` (ignoring case) or in names consisting only of periods. It replaces each escaped byte
+//! with `%` and two uppercase hexadecimal digits. Empty names and names that collide after lowercasing are rejected.
 //!
 //! The reader gets the original names from the group attributes. Without the group name table it uses each array's
 //! `ryft.name` attribute or the literal node name.
@@ -67,11 +71,17 @@
 //! The [`ArrayDescriptor`]s of a [`ZarrCheckpoint`] carry virtual byte ranges, because the arrays do not share one
 //! file. The range of every array starts where the range of the previous array ends, in the listed order, so the ranges
 //! describe the sizes of the arrays and a consistent layout of the whole checkpointable.
+//!
+//! A read of a contiguous range within one chunk needs a single request. When rows of a logical range interleave
+//! several chunks, the reader groups rows from each chunk into bounded reads and copies them into logical order.
+//! [`Checkpoint::read_ranges_into`] also combines strided rows that follow each other in a chunk. It reads across
+//! padding only when it fits in the remaining destination and removes it in place. Neither path combines rows if the
+//! resulting read would contain more padding than data. Separate calls do not share a cache.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, SeekFrom};
-use std::num::NonZeroU64;
+use std::fmt::Write;
+use std::io::SeekFrom;
 use std::ops::Range;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,7 +90,7 @@ use std::thread::{self, Builder};
 use ryft_core::{Array, ArrayAddressing, DataType, Typed};
 use serde_json::{Value, json};
 
-use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
+use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, invalid_read_length, little_endian_bytes};
 use crate::filesystems::read_buffer;
 use crate::formats::{validate_shard_write, write_chunks};
 use crate::metadata::read_json;
@@ -114,15 +124,17 @@ pub struct ZarrFormat {
 }
 
 impl ZarrFormat {
-    /// Creates a new [`ZarrFormat`] that stores every array as one chunk and writes files on up to
-    /// [`DEFAULT_WRITE_CONCURRENCY`] threads.
+    /// Creates a [`ZarrFormat`] with the [default chunk layout](self#chunks) and up to [`DEFAULT_WRITE_CONCURRENCY`]
+    /// threads writing files.
     #[inline]
     pub fn new() -> Self {
         Self { chunk_byte_size: None, write_concurrency: DEFAULT_WRITE_CONCURRENCY }
     }
 
     /// Returns this format with a target of `chunk_byte_size` bytes per chunk. Each chunk holds at least one whole
-    /// leading entry, even when that exceeds the target. With [`None`], each nonempty array occupies a single chunk.
+    /// leading entry, even when that exceeds the target. With [`None`], distributed saves to object stores use one
+    /// chunk per shard when the shards form a regular grid, allowing smaller shards at its edges. Other saves use a
+    /// single chunk per nonempty array.
     #[inline]
     pub fn with_chunk_byte_size(mut self, chunk_byte_size: Option<u64>) -> Self {
         self.chunk_byte_size = chunk_byte_size;
@@ -137,7 +149,7 @@ impl ZarrFormat {
         self
     }
 
-    /// Returns the target number of bytes per chunk, or [`None`] for a single chunk per nonempty array.
+    /// Returns the target number of bytes per chunk, or [`None`] for the [default chunk layout](self#chunks).
     #[inline]
     pub fn chunk_byte_size(&self) -> Option<u64> {
         self.chunk_byte_size
@@ -150,9 +162,9 @@ impl ZarrFormat {
     }
 
     /// Returns the chunk shape for an array of `shape` occupying `byte_count` logical bytes.
-    fn chunk_shape(&self, shape: &[usize], byte_count: u64) -> Vec<usize> {
+    fn chunk_shape(shape: &[usize], byte_count: u64, chunk_byte_size: Option<u64>) -> Vec<usize> {
         let mut chunk_shape = shape.iter().map(|extent| (*extent).max(1)).collect::<Vec<_>>();
-        if let (Some(target), Some(leading)) = (self.chunk_byte_size, chunk_shape.first_mut())
+        if let (Some(target), Some(leading)) = (chunk_byte_size, chunk_shape.first_mut())
             && byte_count != 0
         {
             let entry_byte_count = byte_count / *leading as u64;
@@ -166,12 +178,13 @@ impl ZarrFormat {
         &self,
         directory: &CheckpointPath,
         specifications: &[ArraySpecification],
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Vec<ZarrArrayLayout>, CheckpointError> {
         let mut layouts = Vec::with_capacity(specifications.len());
         let mut node_names = HashSet::with_capacity(specifications.len());
         let mut offset = 0u64;
-        for specification in specifications {
+        for (index, specification) in specifications.iter().enumerate() {
             let name = specification.name();
             let invalid = |message: String| CheckpointError::InvalidArray { name: name.to_string(), message };
             let r#type = specification.r#type();
@@ -192,10 +205,16 @@ impl ZarrFormat {
             let byte_count = array_byte_count(r#type.data_type(), &shape)
                 .ok_or_else(|| invalid("array byte count overflows".to_string()))?;
             offset = offset.checked_add(byte_count).ok_or_else(|| invalid("array offset overflows".to_string()))?;
-            let chunk_shape = self.chunk_shape(&shape, byte_count);
-            let chunk_byte_count = array_byte_count(r#type.data_type(), &chunk_shape)
-                .ok_or_else(|| invalid("chunk byte count overflows".to_string()))?;
-            layouts.push(ZarrArrayLayout { data_type, node_name, shape, chunk_shape, byte_count, chunk_byte_count });
+
+            let chunk_shape = if self.chunk_byte_size.is_none()
+                && let Some(chunk) = shard_shape(index)
+            {
+                chunk
+            } else {
+                Self::chunk_shape(&shape, byte_count, self.chunk_byte_size)
+            };
+            let grid = ZarrGrid::new(&shape, chunk_shape, data_type.data_type).map_err(invalid)?;
+            layouts.push(ZarrArrayLayout { data_type, node_name, shape, byte_count, grid });
         }
 
         if primary {
@@ -212,11 +231,12 @@ impl ZarrFormat {
         &self,
         directory: &CheckpointPath,
         arrays: &[ArrayDescriptor],
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
         shared: bool,
     ) -> Result<ZarrShardWriter, CheckpointError> {
         let specifications = arrays.iter().map(ArraySpecification::from).collect::<Vec<_>>();
-        let layouts = self.prepare_group(directory, &specifications, primary)?;
+        let layouts = self.prepare_group(directory, &specifications, shard_shape, primary)?;
         if primary {
             for (array, layout) in arrays.iter().zip(&layouts) {
                 layout.write_metadata(directory, array.name())?;
@@ -247,10 +267,13 @@ impl ArrayFormat for ZarrFormat {
         &self,
         directory: &CheckpointPath,
         arrays: &[ArrayDescriptor],
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
+        // On a shared file system, splitting an array would create extra files without saving a copy.
         let shared = directory.filesystem().supports_shared_writes();
-        Ok(Some(Box::new(self.prepare_writer(directory, arrays, primary, shared)?)))
+        let shard_shape = if shared { &|_| None } else { shard_shape };
+        Ok(Some(Box::new(self.prepare_writer(directory, arrays, shard_shape, primary, shared)?)))
     }
 
     fn write<'o>(
@@ -259,7 +282,7 @@ impl ArrayFormat for ZarrFormat {
         specifications: &[ArraySpecification],
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError> {
-        let layouts = self.prepare_group(directory, specifications, true)?;
+        let layouts = self.prepare_group(directory, specifications, &|_| None, true)?;
 
         // Reserve a slot for the calling thread, which can write a large file while workers write smaller ones.
         let worker_count = (self.write_concurrency - 1).min(specifications.len());
@@ -330,10 +353,11 @@ impl ArrayFormat for ZarrFormat {
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        let mut writer = self.prepare_writer(directory, checkpoint.arrays(), multiprocessing.is_primary(), false)?;
+        let mut writer =
+            self.prepare_writer(directory, checkpoint.arrays(), &|_| None, multiprocessing.is_primary(), false)?;
 
-        // Keep distributing chunks across array boundaries so even arrays stored as one chunk share the work.
-        // Without a designated primary each process writes a complete checkpoint to its own directory.
+        // Keep distributing chunks across array boundaries so even arrays stored as one chunk share the work. Without a
+        // designated primary each process writes a complete checkpoint to its own directory.
         let (process_index, process_count) = if multiprocessing.primary_process().is_some() {
             (multiprocessing.process_index(), multiprocessing.process_count())
         } else {
@@ -413,16 +437,23 @@ impl ZarrCheckpoint {
         let mut indices = HashMap::with_capacity(nodes.len());
         let mut offset = 0u64;
         for (name, node_name) in nodes {
-            let node = directory.join(&node_name);
+            let mut node = directory.join(&node_name);
 
-            // Earlier Unix writers left backslashes literal. Never treat one as a directory separator.
-            #[cfg(unix)]
-            let node = if node_name.contains("%5C") && name.is_some() && !node.exists()? {
-                directory.join(node_name.replace("%5C", "\\"))
-            } else {
-                node
-            };
-            if name.is_none() && !node.is_directory()? {
+            if let Some(name) = name {
+                // Older writers on case-sensitive file systems escaped only the exact spelling of `zarr.json`.
+                if name != ZARR_METADATA_FILE_NAME
+                    && name.eq_ignore_ascii_case(ZARR_METADATA_FILE_NAME)
+                    && !node.exists()?
+                {
+                    node = directory.join(name);
+                }
+
+                // Earlier Unix writers left backslashes literal. Never treat one as a directory separator.
+                #[cfg(unix)]
+                if node_name.contains("%5C") && !node.exists()? {
+                    node = directory.join(node_name.replace("%5C", "\\"));
+                }
+            } else if !node.is_directory()? {
                 continue;
             }
 
@@ -458,12 +489,22 @@ impl Checkpoint for ZarrCheckpoint {
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
         let &index = self.indices.get(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         self.arrays[index].validate_read_range(&byte_range)?;
-        self.storages[index].read(byte_range)
+        self.storages[index].read(&self.arrays[index], byte_range)
+    }
+
+    fn read_ranges_into(
+        &self,
+        name: &str,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let &index = self.indices.get(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
+        self.storages[index].read_ranges_into(&self.arrays[index], ranges, bytes)
     }
 }
 
-/// A process writes successive ranges of a tile into the corresponding chunk files. Keep only one file open,
-/// even if the tile spans many chunks. Another process can be writing other columns of the same chunk.
+/// A process writes successive ranges of a tile into the corresponding chunk files. Keep only one file open, even if
+/// the tile spans many chunks. Another process can be writing other columns of the same chunk.
 struct ZarrShardWriter {
     /// Root of the Zarr group.
     directory: CheckpointPath,
@@ -479,16 +520,17 @@ struct ZarrShardWriter {
 }
 
 impl ShardWriter for ZarrShardWriter {
-    fn chunk_byte_count(&self, index: usize) -> Option<NonZeroU64> {
-        if self.shared { None } else { NonZeroU64::new(self.layouts.get(index)?.chunk_byte_count) }
+    fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
+        if self.shared { None } else { Some(&self.layouts.get(index)?.grid.chunk_shape) }
     }
 
     fn write_at(&mut self, index: usize, mut offset: u64, mut bytes: &[u8]) -> Result<(), CheckpointError> {
         validate_shard_write(index, offset, bytes, self.layouts.get(index).map(|layout| layout.byte_count))?;
         let layout = &self.layouts[index];
-        let size = layout.chunk_byte_count;
+        let size = layout.grid.chunk_byte_count;
         while !bytes.is_empty() {
-            let chunk = offset / size;
+            let span = layout.grid.span(&layout.shape, layout.byte_count, offset);
+            let chunk = span.chunk;
             if self.current.as_ref().is_none_or(|&(array, part, _)| (array, part) != (index, chunk)) {
                 if let Some((_, _, writer)) = self.current.take() {
                     writer.finish()?;
@@ -502,14 +544,14 @@ impl ShardWriter for ZarrShardWriter {
                 self.current = Some((index, chunk, writer));
             }
 
-            let start = offset % size;
-            let count = (size - start).min(bytes.len() as u64);
+            let start = span.offset;
+            let count = span.length.min(bytes.len() as u64);
             let (part, remaining) = bytes.split_at(count as usize);
             bytes = remaining;
             offset += count;
 
-            // Exactly one process owns the final byte. It also supplies the fill value of the partial chunk.
-            let padding = if offset == layout.byte_count { size - start - count } else { 0 };
+            // The process writing the final byte of a run also supplies any padding before the next run.
+            let mut padding = if count == span.length { span.padding } else { 0 };
             let io_error = |error: std::io::Error| CheckpointError::Io {
                 path: layout.node_name.clone(),
                 message: error.to_string(),
@@ -530,8 +572,13 @@ impl ShardWriter for ZarrShardWriter {
                 }
             };
             writer.write_all(part).map_err(io_error)?;
-            if padding != 0 {
-                std::io::copy(&mut std::io::repeat(0).take(padding), writer).map_err(io_error)?;
+
+            // Reuse the same zeroes for every padded row, even when a whole plane needs padding.
+            const ZEROES: &[u8] = &[0; 8 * 1024];
+            while padding != 0 {
+                let count = padding.min(ZEROES.len() as u64) as usize;
+                writer.write_all(&ZEROES[..count]).map_err(io_error)?;
+                padding -= count as u64;
             }
         }
         Ok(())
@@ -584,14 +631,11 @@ struct ZarrArrayLayout {
     /// Shape of the array.
     shape: Vec<usize>,
 
-    /// Shape of every chunk of the array.
-    chunk_shape: Vec<usize>,
-
     /// Logical size of the array, excluding padding.
     byte_count: u64,
 
-    /// Size of a chunk including any padding in the last chunk.
-    chunk_byte_count: u64,
+    /// Regular grid of the stored chunks.
+    grid: ZarrGrid,
 }
 
 impl ZarrArrayLayout {
@@ -614,7 +658,7 @@ impl ZarrArrayLayout {
             "node_type": "array",
             "shape": self.shape,
             "data_type": self.data_type.name,
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": self.chunk_shape}},
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": self.grid.chunk_shape}},
             "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
             "fill_value": self.data_type.fill_value(),
             "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
@@ -624,11 +668,7 @@ impl ZarrArrayLayout {
 
     /// Returns the path of a chunk and creates its parent directory, which another process may also be creating.
     fn chunk_path(&self, node: &CheckpointPath, chunk: u64) -> Result<CheckpointPath, CheckpointError> {
-        let path = if self.shape.is_empty() {
-            node.join("c")
-        } else {
-            node.join(format!("c/{chunk}{}", "/0".repeat(self.shape.len() - 1)))
-        };
+        let path = self.grid.path(node, &self.shape, '/', chunk);
         path.parent().unwrap().create_directory()?;
         Ok(path)
     }
@@ -651,38 +691,36 @@ struct ZarrDataType {
 }
 
 impl ZarrDataType {
+    /// Names of data types with a native representation in the format.
+    const NAMES: &[(DataType, &str)] = &[
+        (DataType::Boolean, "bool"),
+        (DataType::I8, "int8"),
+        (DataType::I16, "int16"),
+        (DataType::I32, "int32"),
+        (DataType::I64, "int64"),
+        (DataType::U8, "uint8"),
+        (DataType::U16, "uint16"),
+        (DataType::U32, "uint32"),
+        (DataType::U64, "uint64"),
+        (DataType::F16, "float16"),
+        (DataType::BF16, "bfloat16"),
+        (DataType::F32, "float32"),
+        (DataType::F64, "float64"),
+        (DataType::C64, "complex64"),
+        (DataType::C128, "complex128"),
+    ];
+
     /// Returns the Zarr data type that stores `data_type`, or an error message if there is none.
     fn from_data_type(data_type: DataType) -> Result<Self, String> {
         let element_byte_count = ArrayAddressing::element_byte_width_for_data_type(data_type);
-        let name = match data_type {
-            DataType::Boolean => "bool",
-            DataType::I8 => "int8",
-            DataType::I16 => "int16",
-            DataType::I32 => "int32",
-            DataType::I64 => "int64",
-            DataType::U8 => "uint8",
-            DataType::U16 => "uint16",
-            DataType::U32 => "uint32",
-            DataType::U64 => "uint64",
-            DataType::F16 => "float16",
-            DataType::BF16 => "bfloat16",
-            DataType::F32 => "float32",
-            DataType::F64 => "float64",
-            DataType::C64 => "complex64",
-            DataType::C128 => "complex128",
-            _ => {
-                let tag = data_type_tag(data_type)
-                    .filter(|_| element_byte_count > 0)
-                    .ok_or_else(|| format!("data type `{data_type}` has neither a Zarr name nor a data type tag"))?;
-                return Ok(Self {
-                    data_type,
-                    name: format!("r{}", element_byte_count * 8),
-                    tag: Some(tag),
-                    element_byte_count,
-                });
-            }
-        };
-        Ok(Self { data_type, name: name.to_string(), tag: None, element_byte_count })
+        if let Some(name) = Self::NAMES.iter().find_map(|&(candidate, name)| (candidate == data_type).then_some(name)) {
+            return Ok(Self { data_type, name: name.to_string(), tag: None, element_byte_count });
+        }
+
+        let tag = data_type_tag(data_type)
+            .filter(|_| element_byte_count > 0)
+            .ok_or_else(|| format!("data type `{data_type}` has neither a Zarr name nor a data type tag"))?;
+        Ok(Self { data_type, name: format!("r{}", element_byte_count * 8), tag: Some(tag), element_byte_count })
     }
 
     /// Returns the Zarr data type named `name` whose raw bits data type, if any, stores the data type tagged `tag`.
@@ -699,24 +737,11 @@ impl ZarrDataType {
             }
             return Ok(zarr_data_type);
         }
-        let data_type = match name {
-            "bool" => DataType::Boolean,
-            "int8" => DataType::I8,
-            "int16" => DataType::I16,
-            "int32" => DataType::I32,
-            "int64" => DataType::I64,
-            "uint8" => DataType::U8,
-            "uint16" => DataType::U16,
-            "uint32" => DataType::U32,
-            "uint64" => DataType::U64,
-            "float16" => DataType::F16,
-            "bfloat16" => DataType::BF16,
-            "float32" => DataType::F32,
-            "float64" => DataType::F64,
-            "complex64" => DataType::C64,
-            "complex128" => DataType::C128,
-            _ => return Err(format!("unsupported data type `{name}`")),
-        };
+
+        let data_type = Self::NAMES
+            .iter()
+            .find_map(|&(data_type, candidate)| (candidate == name).then_some(data_type))
+            .ok_or_else(|| format!("unsupported data type `{name}`"))?;
         Self::from_data_type(data_type)
     }
 
@@ -739,11 +764,8 @@ struct ZarrArrayStorage {
     /// Directory of the array node.
     node: CheckpointPath,
 
-    /// Number of dimensions represented in each chunk key.
-    rank: usize,
-
-    /// Number of bytes in a full chunk, including any padding in the last chunk.
-    chunk_byte_count: u64,
+    /// Regular grid of the stored chunks.
+    grid: ZarrGrid,
 
     /// Separator of the chunk keys.
     separator: char,
@@ -782,24 +804,15 @@ impl ZarrArrayStorage {
             return Err(invalid("field `fill_value` is missing".to_string()));
         }
 
-        // The regular chunk grid must span every dimension except possibly the leading one.
         if document.pointer("/chunk_grid/name") != Some(&json!("regular")) {
             return Err(invalid("only the `regular` chunk grid is supported".to_string()));
         }
         let chunk_shape: Vec<usize> =
             extents(document.pointer("/chunk_grid/configuration/chunk_shape"), "chunk_shape")?;
-        if chunk_shape.len() != shape.len() || chunk_shape.contains(&0) {
-            return Err(invalid("the chunk shape must have one positive extent per dimension".to_string()));
-        }
-        if !shape.contains(&0) && chunk_shape.iter().zip(&shape).skip(1).any(|(chunk, extent)| chunk != extent) {
-            return Err(invalid("only chunks that span every dimension but the leading one are supported".to_string()));
-        }
-
+        let grid = ZarrGrid::new(&shape, chunk_shape, data_type.data_type).map_err(invalid)?;
         let byte_count = array_byte_count(data_type.data_type, &shape)
             .ok_or_else(|| invalid("array byte count overflows".to_string()))?;
         let end = offset.checked_add(byte_count).ok_or_else(|| invalid("array offset overflows".to_string()))?;
-        let chunk_byte_count = array_byte_count(data_type.data_type, &chunk_shape)
-            .ok_or_else(|| invalid("chunk byte count overflows".to_string()))?;
 
         let separator = match document.pointer("/chunk_key_encoding/name") {
             Some(name) if name == "default" => match document.pointer("/chunk_key_encoding/configuration/separator") {
@@ -832,59 +845,329 @@ impl ZarrArrayStorage {
             return Err(invalid("exactly one `bytes` codec is supported".to_string()));
         }
 
-        if document
-            .get("storage_transformers")
-            .and_then(Value::as_array)
-            .is_some_and(|transformers| !transformers.is_empty())
+        if let Some(transformers) = document.get("storage_transformers")
+            && !matches!(transformers, Value::Array(entries) if entries.is_empty())
         {
             return Err(invalid("storage transformers are not supported".to_string()));
         }
 
-        let rank = shape.len();
         let descriptor = ArrayDescriptor::new(name, data_type.data_type, shape, offset..end);
-        Ok((descriptor, Self { node, rank, chunk_byte_count, separator }))
+        Ok((descriptor, Self { node, grid, separator }))
     }
 
-    /// Reads `byte_range` of the array contents from the chunks that intersect it.
-    fn read(&self, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        if byte_range.start == byte_range.end {
+    /// Reads the intersecting chunks in logical order. Only the first span in each chunk issues reads.
+    fn read(&self, array: &ArrayDescriptor, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+        if range.is_empty() {
             return Ok(Vec::new());
         }
-        if self.rank == 0 {
-            return self.node.join("c").read_range(byte_range);
+
+        let shape = array.shape();
+        let span = self.grid.span(shape, range.end, range.start);
+        if span.start + span.length == range.end {
+            let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
+            return path.read_range(span.offset..span.offset + span.length);
         }
 
-        let chunk_path = |chunk: u64| {
-            let mut key = format!("c{}{chunk}", self.separator);
-            for _ in 1..self.rank {
-                key.push(self.separator);
-                key.push('0');
-            }
-            self.node.join(key)
-        };
-
-        let first = byte_range.start / self.chunk_byte_count;
-        let last = (byte_range.end - 1) / self.chunk_byte_count;
-        let mut start = byte_range.start % self.chunk_byte_count;
-        if first == last {
-            return chunk_path(first).read_range(start..byte_range.end - first * self.chunk_byte_count);
-        }
-
-        // Fill the result directly, clipping each chunk to the remaining output. The padded last chunk can extend past
-        // the largest representable file offset, so all offsets within a chunk are relative to its start.
-        let byte_count = (byte_range.end - byte_range.start) as usize;
-        let mut bytes = read_buffer(&self.node, byte_count)?;
-        let mut remaining = bytes.as_mut_slice();
-        for chunk in first..=last {
-            let count = (self.chunk_byte_count - start).min(remaining.len() as u64) as usize;
-            let (buffer, rest) = remaining.split_at_mut(count);
-            let path = chunk_path(chunk);
-            path.read_range_into(start, buffer)?;
-            remaining = rest;
-            start = 0;
-        }
+        let mut bytes = read_buffer(&self.node, (range.end - range.start) as usize)?;
+        self.read_into(array, range, span, &mut bytes)?;
         Ok(bytes)
     }
+
+    /// Reads successive ranges that follow one another in a chunk directly into their common destination.
+    fn read_ranges_into(
+        &self,
+        array: &ArrayDescriptor,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        mut bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let span = |start| self.grid.span(array.shape(), array.byte_count(), start);
+        let mut ranges = ranges.peekable();
+        while let Some(range) = ranges.next() {
+            let count = array.validate_read_range(&range)?;
+            if count == 0 {
+                continue;
+            }
+            if count > bytes.len() {
+                return Err(invalid_read_length());
+            }
+
+            // A row can itself cross chunk boundaries when the requested sharding differs from the stored grid.
+            let first = span(range.start);
+            if count as u64 > first.length {
+                self.read_into(array, range, first, &mut bytes[..count])?;
+                bytes = &mut bytes[count..];
+                continue;
+            }
+
+            // Only cross a gap if it consists entirely of padding. The first and last rows may be partial.
+            let mut last = first;
+            let mut end = first.offset + count as u64;
+            let mut length = count;
+            while end == last.offset + last.length
+                && let Some(next) = ranges.peek()
+                && next.start == last.next
+                && !next.is_empty()
+            {
+                let count = array.validate_read_range(next)?;
+                let row = span(next.start);
+                if count as u64 > row.length {
+                    break;
+                }
+
+                let next_end = row.offset + count as u64;
+                if !read_fits(next_end - first.offset, length + count, bytes.len()) {
+                    break;
+                }
+                length += count;
+                end = next_end;
+                last = row;
+                ranges.next();
+            }
+
+            let path = self.grid.path(&self.node, array.shape(), self.separator, first.chunk);
+            let size = (end - first.offset) as usize;
+            path.read_range_into(first.offset, &mut bytes[..size])?;
+
+            // Compact padded rows in the upload buffer. No list of row offsets or second buffer is needed.
+            if size != length {
+                let mut row = first;
+                let mut written = 0;
+                while row.start != last.start {
+                    written += row.length as usize;
+                    row = span(row.next);
+                    let start = (row.offset - first.offset) as usize;
+                    let count = row.length.min((length - written) as u64) as usize;
+                    bytes.copy_within(start..start + count, written);
+                }
+            }
+            bytes = &mut bytes[length..];
+        }
+        if !bytes.is_empty() {
+            return Err(invalid_read_length());
+        }
+        Ok(())
+    }
+
+    /// Reads a logical range spanning several runs, starting with `span`.
+    fn read_into(
+        &self,
+        array: &ArrayDescriptor,
+        range: Range<u64>,
+        mut span: ZarrSpan,
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let shape = array.shape();
+        loop {
+            if span.previous_end <= range.start {
+                let path = self.grid.path(&self.node, shape, self.separator, span.chunk);
+                self.grid.read_chunk(&path, shape, &range, span, bytes)?;
+            }
+
+            let start = span.start + span.length;
+            if start == range.end {
+                return Ok(());
+            }
+            span = self.grid.span(shape, range.end, start);
+        }
+    }
+}
+
+/// Regular grid shared by Zarr readers and writers. Shapes and byte counts are validated before indexing.
+#[derive(Clone, Debug)]
+struct ZarrGrid {
+    /// Full shape, including padding, of every chunk.
+    chunk_shape: Vec<usize>,
+
+    /// Number of bytes in a full chunk.
+    chunk_byte_count: u64,
+
+    /// Dimensions before the innermost split index rows. The remaining dimensions form one contiguous row.
+    outer_rank: usize,
+
+    /// Width of a row in the logical array.
+    row_bytes: u64,
+
+    /// Width of a row in a chunk, including padding.
+    chunk_row_bytes: u64,
+}
+
+impl ZarrGrid {
+    /// Validates the grid independently of whether the array contains any elements.
+    fn new(shape: &[usize], chunk_shape: Vec<usize>, data_type: DataType) -> Result<Self, String> {
+        if chunk_shape.len() != shape.len() || chunk_shape.contains(&0) {
+            return Err("the chunk shape must have one positive extent per dimension".to_string());
+        }
+        let chunk_byte_count =
+            array_byte_count(data_type, &chunk_shape).ok_or_else(|| "chunk byte count overflows".to_string())?;
+
+        // Collapse the unsplit trailing dimensions. For scalar and leading-axis chunks this leaves a single row and the
+        // mapping reduces to division and remainder by the chunk byte count.
+        let outer_rank = shape.iter().zip(&chunk_shape).rposition(|(n, k)| n != k).unwrap_or(0);
+        let row_bytes = array_byte_count(data_type, &shape[outer_rank..])
+            .ok_or_else(|| "array byte count overflows".to_string())?;
+        let chunk_row_bytes = array_byte_count(data_type, &chunk_shape[outer_rank..]).unwrap();
+        Ok(Self { chunk_shape, chunk_byte_count, outer_rank, row_bytes, chunk_row_bytes })
+    }
+
+    /// Expands a row-major chunk index into a Zarr v3 key.
+    fn path(&self, node: &CheckpointPath, shape: &[usize], separator: char, mut chunk: u64) -> CheckpointPath {
+        let mut key = String::from("c");
+        if self.outer_rank == 0 {
+            for _ in shape {
+                write!(key, "{separator}{chunk}").unwrap();
+                chunk = 0;
+            }
+            return node.join(key);
+        }
+
+        let mut count = shape.iter().zip(&self.chunk_shape).map(|(&n, &k)| n.div_ceil(k) as u64).product::<u64>();
+        for (&extent, &size) in shape.iter().zip(&self.chunk_shape) {
+            count /= extent.div_ceil(size) as u64;
+            write!(key, "{separator}{}", chunk / count).unwrap();
+            chunk %= count;
+        }
+        node.join(key)
+    }
+
+    /// Finds the longest run of `start..end` that is contiguous both in the array and in one chunk.
+    fn span(&self, shape: &[usize], end: u64, start: u64) -> ZarrSpan {
+        let column = if self.outer_rank == 0 { start } else { start % self.row_bytes };
+        let offset = column % self.chunk_row_bytes;
+        let length = (self.chunk_row_bytes - offset).min(self.row_bytes - column);
+        let mut span = ZarrSpan {
+            start,
+            chunk: column / self.chunk_row_bytes,
+            offset,
+            length: length.min(end - start),
+            padding: self.chunk_row_bytes - offset - length,
+            previous_end: 0,
+            next: u64::MAX,
+        };
+        if self.outer_rank == 0 {
+            return span;
+        }
+
+        let mut row = start / self.row_bytes;
+        let mut stride = self.row_bytes;
+        let mut file_stride = self.chunk_row_bytes;
+        let mut chunk_stride = self.row_bytes.div_ceil(self.chunk_row_bytes);
+
+        // The gap between consecutive runs in the logical array starts with the other columns of this row. Each outer
+        // dimension adds the rows that belong to other chunks along that dimension.
+        let mut gap = self.row_bytes - offset - length;
+        for dimension in (0..self.outer_rank).rev() {
+            let extent = shape[dimension] as u64;
+            let size = self.chunk_shape[dimension] as u64;
+            let coordinate = row % extent;
+            row /= extent;
+            let local = coordinate % size;
+            let used = size.min(extent - (coordinate - local));
+            span.chunk += coordinate / size * chunk_stride;
+            span.offset += local * file_stride;
+
+            // The first dimension that can advance gives the next row in this chunk. Carrying across a dimension skips
+            // the other chunks in the array and any padded rows in the file.
+            if span.previous_end == 0 && local > 0 {
+                span.previous_end = start - offset - gap;
+            }
+            if span.next == u64::MAX {
+                if local + 1 < used {
+                    span.next = start + length + gap;
+                } else {
+                    span.padding += (size - used) * file_stride;
+                }
+            }
+            gap += (extent - used) * stride;
+            stride *= extent;
+            file_stride *= size;
+            chunk_stride *= extent.div_ceil(size);
+        }
+        span
+    }
+
+    /// Gathers successive rows from one object. Limit each read, including any padding, to the size of the request even
+    /// when an external writer used chunks much larger than the array.
+    fn read_chunk(
+        &self,
+        path: &CheckpointPath,
+        shape: &[usize],
+        range: &Range<u64>,
+        mut first: ZarrSpan,
+        bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        loop {
+            let mut last = first;
+            let mut length = first.length as usize;
+            while last.next < range.end {
+                let next = self.span(shape, range.end, last.next);
+                length += next.length as usize;
+                if !read_fits(next.offset + next.length - first.offset, length, bytes.len()) {
+                    break;
+                }
+                last = next;
+            }
+
+            if first.start == last.start {
+                path.read_range_into(first.offset, &mut bytes[first.destination(range.start)])?;
+            } else {
+                let data = path.read_range(first.offset..last.offset + last.length)?;
+                let mut span = first;
+                loop {
+                    let source = (span.offset - first.offset) as usize;
+                    bytes[span.destination(range.start)].copy_from_slice(&data[source..source + span.length as usize]);
+                    if span.start == last.start {
+                        break;
+                    }
+                    span = self.span(shape, range.end, span.next);
+                }
+            }
+
+            if last.next >= range.end {
+                return Ok(());
+            }
+            first = self.span(shape, range.end, last.next);
+        }
+    }
+}
+
+/// Contiguous part of a logical array in a single Zarr chunk.
+#[derive(Clone, Copy)]
+struct ZarrSpan {
+    /// Start in the logical array.
+    start: u64,
+
+    /// Row-major index of the chunk.
+    chunk: u64,
+
+    /// Start within the padded chunk.
+    offset: u64,
+
+    /// Logical bytes remaining in this run.
+    length: u64,
+
+    /// Number of padding bytes following the run in the chunk.
+    padding: u64,
+
+    /// End of the preceding run in this chunk, or zero for the first.
+    previous_end: u64,
+
+    /// Start of the following run in this chunk, or `u64::MAX` if there are no more rows.
+    next: u64,
+}
+
+impl ZarrSpan {
+    /// Returns the range of this span in the result of a read starting at `start`.
+    fn destination(self, start: u64) -> Range<usize> {
+        let offset = (self.start - start) as usize;
+        offset..offset + self.length as usize
+    }
+}
+
+/// Combines rows only when the read fits the destination and carries at least as much data as padding. Otherwise,
+/// a narrow edge of a large chunk could make the reader transfer mostly padding, even with a small destination.
+fn read_fits(physical_bytes: u64, logical_bytes: usize, capacity: usize) -> bool {
+    let padding = physical_bytes - logical_bytes as u64;
+    physical_bytes <= capacity as u64 && padding <= logical_bytes as u64
 }
 
 /// Writes the metadata documents and the chunks of the arrays that `specifications` describe into the existing group
@@ -920,7 +1203,7 @@ fn write_arrays<'o>(
         }
 
         // A nonempty array contains a whole chunk, so its chunk size fits in a host buffer.
-        let chunk_byte_count = layout.chunk_byte_count as usize;
+        let chunk_byte_count = layout.grid.chunk_byte_count as usize;
         if bytes.len() == chunk_byte_count {
             // Pass ownership through to the writer when a layout conversion already produced the entire chunk.
             write(layout.chunk_path(&node, 0)?, bytes)?;
@@ -956,7 +1239,7 @@ fn encode_node_name(name: &str) -> Result<String, String> {
     }
 
     let only_periods = name.bytes().all(|byte| byte == b'.');
-    let reserved = name == ZARR_METADATA_FILE_NAME;
+    let reserved = name.eq_ignore_ascii_case(ZARR_METADATA_FILE_NAME);
     let mut encoded = String::with_capacity(name.len());
     for (index, character) in name.char_indices() {
         let escape = match character {
@@ -1005,6 +1288,29 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
+    /// Writes a grid with a dot separator and nonzero padding on both inner dimensions.
+    fn write_multidimensional_grid(directory: &CheckpointPath) -> Array {
+        let node = directory.join("stack");
+        let values = (1u16..=30).collect::<Vec<_>>();
+        let array = Array::from_elements(ArrayType::new_static(DataType::U16, [2, 3, 5]), &values).unwrap();
+        write(ZarrFormat::new(), directory, &[("stack", array.clone())]).unwrap();
+
+        let path = node.join("zarr.json");
+        let mut metadata = document(path.path());
+        metadata["chunk_grid"]["configuration"]["chunk_shape"] = json!([2, 2, 3]);
+        metadata["chunk_key_encoding"]["configuration"]["separator"] = json!(".");
+        path.write(&document_bytes(&metadata)).unwrap();
+        for (key, elements) in [
+            ("c.0.0.0", [1, 2, 3, 6, 7, 8, 16, 17, 18, 21, 22, 23]),
+            ("c.0.0.1", [4, 5, 99, 9, 10, 99, 19, 20, 99, 24, 25, 99]),
+            ("c.0.1.0", [11, 12, 13, 99, 99, 99, 26, 27, 28, 99, 99, 99]),
+            ("c.0.1.1", [14, 15, 99, 99, 99, 99, 29, 30, 99, 99, 99, 99]),
+        ] {
+            node.join(key).write(&elements.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        }
+        array
+    }
+
     #[test]
     fn test_zarr_format_new() {
         assert_eq!(ZarrFormat::new(), ZarrFormat::default());
@@ -1020,13 +1326,21 @@ mod tests {
     fn test_zarr_format_shard_writer() {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::local(temporary.path());
-        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let arrays = [ArrayDescriptor::new("rows", DataType::U8, [3, 2], 0..6)];
 
-        // A write crosses a chunk boundary. The peer fills the remaining columns in reverse order, reopening
-        // the first chunk without truncating it. Only the writer of the final element supplies padding.
-        let mut first = format.shard_writer(&directory, &arrays, true).unwrap().unwrap();
-        let mut second = format.shard_writer(&directory, &arrays, false).unwrap().unwrap();
+        // Shared writers can fill one file even when the shards suggest a split after two rows.
+        let shared = directory.join("shared");
+        let mut writer =
+            ZarrFormat::new().shard_writer(&shared, &arrays, &|_| Some(vec![2, 2]), true).unwrap().unwrap();
+        assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5, 6]), Ok(()));
+        assert_eq!(writer.finish(), Ok(()));
+        assert_eq!(shared.join("rows/c/0/0").size(), Ok(6));
+
+        // A write crosses a chunk boundary. The peer fills the remaining columns in reverse order, reopening the first
+        // chunk without truncating it. Only the writer of the final element supplies padding.
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+        let mut first = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        let mut second = format.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
         assert_eq!(first.write_at(0, 2, &[3, 4, 5]), Ok(()));
         assert_eq!(first.finish(), Ok(()));
         assert_eq!(second.write_at(0, 5, &[6]), Ok(()));
@@ -1051,8 +1365,8 @@ mod tests {
         let directory = test_object_store_root();
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let arrays = [ArrayDescriptor::new("rows", DataType::U8, [8], 0..8)];
-        let mut writer = format.shard_writer(&directory, &arrays, true).unwrap().unwrap();
-        assert_eq!(writer.chunk_byte_count(0), NonZeroU64::new(4));
+        let mut writer = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(writer.chunk_shape(0), Some([4].as_slice()));
 
         // Crossing a chunk boundary publishes the first object. A repeated byte cannot complete the second.
         assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5]), Ok(()));
@@ -1349,6 +1663,13 @@ mod tests {
 
         let abstract_state = (ArrayType::new_static(DataType::F32, [3, 2]), vec![ArrayType::scalar(DataType::I32)]);
         assert_eq!(handler.load(&directory, abstract_state), Ok(state));
+
+        // Older writers on case-sensitive storage left case variants of the group metadata name unescaped.
+        let directory = test_object_store_root().join("legacy");
+        let array = Array::scalar(3u8).unwrap();
+        write(ZarrFormat::new(), &directory, &[("ZARR.JSON", array.clone())]).unwrap();
+        directory.join("ZARR%2EJSON").rename(&directory.join("ZARR.JSON")).unwrap();
+        assert_eq!(ZarrCheckpoint::open(&directory).unwrap().read("ZARR.JSON"), Ok(array));
     }
 
     #[test]
@@ -1468,6 +1789,17 @@ mod tests {
             }),
         );
 
+        let mut malformed = original.clone();
+        malformed["storage_transformers"] = json!({});
+        std::fs::write(&metadata, document_bytes(&malformed)).unwrap();
+        assert_eq!(
+            ZarrCheckpoint::open(&directory).map(|_| ()),
+            Err(CheckpointError::InvalidFile {
+                path: metadata.display().to_string(),
+                message: "storage transformers are not supported".to_string(),
+            }),
+        );
+
         // A missing chunk fails the read that needs it.
         std::fs::write(&metadata, serde_json::to_vec(&original).unwrap()).unwrap();
         let chunk = temporary.path().join("a").join("c").join("0");
@@ -1539,6 +1871,76 @@ mod tests {
     }
 
     #[test]
+    fn test_zarr_checkpoint_read_bytes_multidimensional() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let node = directory.join("stack");
+        let array = write_multidimensional_grid(&directory);
+        let bytes = little_endian_bytes(&array).unwrap().into_owned();
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(checkpoint.read("stack"), Ok(array));
+        assert_eq!(
+            filesystem.take_reads(),
+            vec![
+                (node.join("c.0.0.0").path().to_path_buf(), 0..24),
+                (node.join("c.0.0.1").path().to_path_buf(), 0..22),
+                (node.join("c.0.1.0").path().to_path_buf(), 0..18),
+                (node.join("c.0.1.1").path().to_path_buf(), 0..16),
+            ]
+        );
+
+        // Include starts and ends inside elements, rows and planes. Even a padded read stays within the budget.
+        for (start, end) in [(3, 9), (7, 25), (16, 47), (27, 32), (29, 59), (57, 60)] {
+            assert_eq!(checkpoint.read_bytes("stack", start..end), Ok(bytes[start as usize..end as usize].to_vec()));
+            assert!(filesystem.take_reads().iter().all(|(_, range)| range.end - range.start <= end - start));
+        }
+    }
+
+    #[test]
+    fn test_zarr_checkpoint_read_ranges_into() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let directory = CheckpointPath::new(filesystem.clone(), temporary.path());
+        let node = directory.join("stack");
+        let array = write_multidimensional_grid(&directory);
+        let bytes = little_endian_bytes(&array).unwrap();
+        let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        let read = |ranges: &[Range<u64>]| {
+            let expected =
+                ranges.iter().flat_map(|r| &bytes[r.start as usize..r.end as usize]).copied().collect::<Vec<_>>();
+            let mut buffer = vec![0; expected.len()];
+            checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut buffer).unwrap();
+            assert_eq!(buffer, expected);
+            filesystem.take_reads()
+        };
+
+        // Four rows fit in one read. At the right edge, the intervening padding leaves room for only three.
+        let left = node.join("c.0.0.0").path().to_path_buf();
+        let right = node.join("c.0.0.1").path().to_path_buf();
+        assert_eq!(read(&[0..6, 10..16, 30..36, 40..46]), vec![(left.clone(), 0..24)]);
+        assert_eq!(read(&[6..10, 16..20, 36..40, 46..50]), vec![(right.clone(), 0..16), (right, 18..22)]);
+
+        // Partial rows can meet in storage. Never bridge a gap containing unrequested elements.
+        assert_eq!(read(&[2..6, 10..12]), vec![(left.clone(), 2..8)]);
+        assert_eq!(read(&[0..2, 10..12]), vec![(left.clone(), 0..2), (left.clone(), 6..8)]);
+
+        // Even with room to spare, skip a padded plane larger than both requested fragments combined.
+        let corner = node.join("c.0.1.1").path().to_path_buf();
+        assert_eq!(
+            read(&[27..30, 56..57, 0..6, 10..16]),
+            vec![(corner.clone(), 1..4), (corner, 12..13), (left, 0..12)],
+        );
+
+        // A different sharding may request ranges spanning multiple chunks.
+        read(&[2..14, 16..16, 41..53]);
+        assert_eq!(
+            checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 11]),
+            Err(invalid_read_length())
+        );
+    }
+
+    #[test]
     fn test_encode_node_name() {
         assert_eq!(encode_node_name("$.layers[0].weight"), Ok("$.layers[0].weight".to_string()));
         assert_eq!(encode_node_name("$[\"a/b%\"]"), Ok("$[\"a%2Fb%25\"]".to_string()));
@@ -1546,6 +1948,7 @@ mod tests {
         assert_eq!(encode_node_name("__x"), Ok("%5F_x".to_string()));
         assert_eq!(encode_node_name(".."), Ok("%2E%2E".to_string()));
         assert_eq!(encode_node_name("zarr.json"), Ok("zarr%2Ejson".to_string()));
+        assert_eq!(encode_node_name("ZARR.JSON"), Ok("ZARR%2EJSON".to_string()));
         assert_eq!(encode_node_name(""), Err("array names must not be empty".to_string()));
     }
 }

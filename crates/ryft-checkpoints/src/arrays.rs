@@ -113,7 +113,6 @@ impl ArrayDescriptor {
     }
 
     /// Checks a range relative to this array and returns its length as a host buffer size.
-    #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
     pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
         let Range { start, end } = *range;
         if start > end || end > self.byte_count() {
@@ -198,6 +197,40 @@ pub trait Checkpoint {
     /// [`CheckpointError::Io`] if the underlying storage cannot be read.
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
+    /// Fills `bytes` with the concatenation of logical byte ranges of `name`, in order. The default implementation
+    /// reads each range separately. A format can combine reads of ranges that are consecutive in storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::read_bytes`], [`CheckpointError::InvalidArray`] if a read returns the wrong number
+    /// of bytes, or [`CheckpointError::InvalidArgument`] if the ranges do not exactly fill `bytes`. A failed read can
+    /// leave the destination partially filled.
+    fn read_ranges_into(
+        &self,
+        name: &str,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        mut bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let array = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
+        for range in ranges {
+            let count = array.validate_read_range(&range)?;
+            let (buffer, rest) = bytes.split_at_mut_checked(count).ok_or_else(invalid_read_length)?;
+            let data = self.read_bytes(name, range)?;
+            if data.len() != count {
+                return Err(CheckpointError::InvalidArray {
+                    name: name.to_string(),
+                    message: format!("expected to read {count} bytes but received {}", data.len()),
+                });
+            }
+            buffer.copy_from_slice(&data);
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            return Err(invalid_read_length());
+        }
+        Ok(())
+    }
+
     /// Reads the complete array named `name` into a host [`Array`].
     ///
     /// # Errors
@@ -259,6 +292,11 @@ fn element_count(shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
 }
 
+/// Reports a mismatch between the requested ranges and the destination of [`Checkpoint::read_ranges_into`].
+pub(crate) fn invalid_read_length() -> CheckpointError {
+    CheckpointError::InvalidArgument { message: "the byte ranges must exactly fill the destination".to_string() }
+}
+
 /// Returns the number of logical bytes of a dense array, or [`None`] if its element or byte count overflows.
 pub(crate) fn array_byte_count(data_type: DataType, shape: &[usize]) -> Option<u64> {
     (element_count(shape)? as u64).checked_mul(ArrayAddressing::element_byte_width_for_data_type(data_type) as u64)
@@ -292,52 +330,34 @@ pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec
     bytes
 }
 
-/// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag. Manifests use these tags even
-/// without the `safetensors` feature. Leaf metadata falls back to the Ryft name for types without such a tag.
+/// Safetensors tags shared by the format, manifests and leaf metadata.
+const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
+    (DataType::Boolean, "BOOL"),
+    (DataType::I8, "I8"),
+    (DataType::I16, "I16"),
+    (DataType::I32, "I32"),
+    (DataType::I64, "I64"),
+    (DataType::U8, "U8"),
+    (DataType::U16, "U16"),
+    (DataType::U32, "U32"),
+    (DataType::U64, "U64"),
+    (DataType::F8E4M3FN, "F8_E4M3"),
+    (DataType::F8E5M2, "F8_E5M2"),
+    (DataType::BF16, "BF16"),
+    (DataType::F16, "F16"),
+    (DataType::F32, "F32"),
+    (DataType::F64, "F64"),
+    (DataType::C64, "C64"),
+];
+
+/// Returns the Ryft [`DataType`] for a safetensors tag, or [`None`] for an unknown tag.
 pub(crate) fn data_type_from_tag(tag: &str) -> Option<DataType> {
-    Some(match tag {
-        "BOOL" => DataType::Boolean,
-        "I8" => DataType::I8,
-        "I16" => DataType::I16,
-        "I32" => DataType::I32,
-        "I64" => DataType::I64,
-        "U8" => DataType::U8,
-        "U16" => DataType::U16,
-        "U32" => DataType::U32,
-        "U64" => DataType::U64,
-        "F8_E4M3" => DataType::F8E4M3FN,
-        "F8_E5M2" => DataType::F8E5M2,
-        "BF16" => DataType::BF16,
-        "F16" => DataType::F16,
-        "F32" => DataType::F32,
-        "F64" => DataType::F64,
-        "C64" => DataType::C64,
-        _ => return None,
-    })
+    DATA_TYPE_TAGS.iter().find_map(|&(data_type, name)| (name == tag).then_some(data_type))
 }
 
-/// Returns the data type tag of `data_type`, or [`None`] for data types that have no tag (e.g., sub-byte data types).
-/// This is the inverse of [`data_type_from_tag`].
+/// Returns the safetensors tag of `data_type`. Leaf metadata falls back to the Ryft name for types without a tag.
 pub(crate) fn data_type_tag(data_type: DataType) -> Option<&'static str> {
-    Some(match data_type {
-        DataType::Boolean => "BOOL",
-        DataType::I8 => "I8",
-        DataType::I16 => "I16",
-        DataType::I32 => "I32",
-        DataType::I64 => "I64",
-        DataType::U8 => "U8",
-        DataType::U16 => "U16",
-        DataType::U32 => "U32",
-        DataType::U64 => "U64",
-        DataType::F8E4M3FN => "F8_E4M3",
-        DataType::F8E5M2 => "F8_E5M2",
-        DataType::BF16 => "BF16",
-        DataType::F16 => "F16",
-        DataType::F32 => "F32",
-        DataType::F64 => "F64",
-        DataType::C64 => "C64",
-        _ => return None,
-    })
+    DATA_TYPE_TAGS.iter().find_map(|&(r#type, tag)| (r#type == data_type).then_some(tag))
 }
 
 #[cfg(test)]
@@ -406,6 +426,23 @@ pub(crate) mod tests {
         let specification = ArraySpecification::new("weights", ArrayType::new_static(DataType::F32, [2]));
         assert_eq!(specification.name(), "weights");
         assert_eq!(specification.r#type(), &ArrayType::new_static(DataType::F32, [2]));
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_checkpoint_read_ranges_into() {
+        let checkpoint = test_checkpoint();
+        let ranges = [8..12, 4..4, 4..8];
+        let mut bytes = [0; 8];
+        checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), [2f32.to_le_bytes(), 1f32.to_le_bytes()].concat());
+
+        for length in [7, 9] {
+            assert_eq!(
+                checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut vec![0; length]),
+                Err(invalid_read_length()),
+            );
+        }
     }
 
     #[cfg(feature = "safetensors")]

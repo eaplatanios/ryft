@@ -39,9 +39,9 @@ exports. Inspect raw reports for local paths and process details before sharing 
 
 ### Compare the Pallas Gather
 
-On an NVSwitch pair with multicast support, optionally replace the XLA gather with the Pallas Mosaic GPU
-implementation from JAX 0.12.1. Keep the same F32 product and return both arrays. The supplied Pallas collective
-matrix product only supports lower-precision outputs. Run both orders in the same environment as the controls.
+On an NVSwitch pair with multicast support, optionally replace the XLA gather with the Pallas Mosaic GPU implementation
+from JAX 0.12.1. Keep the same F32 product and return both arrays. The supplied Pallas collective matrix product only
+supports lower-precision outputs. Run both orders in the same environment as the controls.
 
 ```sh
 export OPENBLAS_NUM_THREADS=8 XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -51,10 +51,10 @@ timeout 600 python3 "$tools/compare.py" pallas "$out/pallas-reverse.json" --reve
 python3 "$tools/summarize.py" "$out" --pallas
 ```
 
-`pallas` runs the gather and product in one compiled call. `pallas_split` waits for the gather on the host
-before starting the product. Both check the Mosaic GPU call in the compiled HLO. Offline analysis requires
-matching JAX and jaxlib versions across the XLA and Pallas controls. Combine `--pallas` with `--provider` to
-include the Rust runs. With `--profile`, only the XLA and native controls contribute traces.
+`pallas` runs the gather and product in one compiled call. `pallas_split` waits for the gather on the host before
+starting the product. Both check the Mosaic GPU call in the compiled HLO. Offline analysis requires matching JAX and
+jaxlib versions across the XLA and Pallas controls. Combine `--pallas` with `--provider` to include the Rust runs. With
+`--profile`, only the XLA and native controls contribute traces.
 
 ### Run the Ryft Provider
 
@@ -84,8 +84,8 @@ Use `RYFT_CUTILE_TILEIRAS` to select a CUDA 13.5 or newer assembler with matchin
 runs the library provider, direct reads, staged reads and the local product. It then repeats the selected cases in
 reverse process order.
 
-To compare scheduling choices, run the three `--local` configurations below. Use the same four control records
-from the same devices. Each command writes its own `provider.json`.
+To compare scheduling choices, run the three `--local` configurations below. Use the same four control records from the
+same devices. Each command writes its own `provider.json`.
 
 ```sh
 for mode in default tuned reuse; do
@@ -98,67 +98,66 @@ python3 -B "$tools/provider.py" "$out/reuse" --local --tuned --reuse > "$out/reu
 ```
 
 The default schedule uses an unroll factor of one, leaves occupancy unspecified (`0`) and allows TMA stores. The tuned
-schedule requests two resident blocks per multiprocessor. It groups two iterations with `#[unroll(2)]` for the
-local product. The direct and staged kernels keep the original loop and disable TMA stores to reserve shared memory
-for loads. Grouping their products increased compilation time on B200 without improving execution.
+schedule requests two resident blocks per multiprocessor. It groups two iterations with `#[unroll(2)]` for the local
+product. The direct and staged kernels keep the original loop and disable TMA stores to reserve shared memory for loads.
+Grouping their products increased compilation time on B200 without improving execution.
 
 `--reuse` requires `--local --tuned`. For the local product it groups two row tiles of the same column so that
-consecutive blocks can reuse the same right tile through the cache. It requests pointer loads for parameter
-one, the right matrix. The direct and staged kernels keep their tuned schedules. Compare the tuned and reuse runs to
-measure the combined effect of these choices.
+consecutive blocks can reuse the same right tile through the cache. It requests pointer loads for parameter one, the
+right matrix. The direct and staged kernels keep their tuned schedules. Compare the tuned and reuse runs to measure the
+combined effect of these choices.
 
-To measure the cost of producing A and selecting its rows, use `--gather` in a fresh results directory.
-The gathered input and the local product use the same tile sizes, row grouping, unroll factor and load settings.
-Both gathered input schedules run the same kernel body. The default gather copies the missing half of A before
-the matrix kernel on each submission. The chunked version copies it during execution. Both include the transfer
-in every timed sample, even when the same generation is submitted repeatedly.
+To measure the cost of producing A and selecting its rows, use `--gather` in a fresh results directory. The gathered
+input and the local product use the same tile sizes, row grouping, unroll factor and load settings. Both gathered input
+schedules run the same kernel body. The default gather copies the missing half of A before the matrix kernel on each
+submission. The chunked version copies it during execution. Both include the transfer in every timed sample, even when
+the same generation is submitted repeatedly.
 
-Use `--packed` to include the `--gather` comparisons and two more kernels with contiguous matrix tiles.
-The gathered case packs each B shard into panels of 128 columns before upload. The resident case also packs
-the complete A into 128 × 128 tiles. Each process reports `pack_ns` for preparing the first generation on
-the host, including both B shards and, for the resident case, one shared A. The second generation is only
-for validation. Count preparation again whenever those matrices change. Both kernels preserve the 128-element
-contractions, ordered additions and physical device storage of the corresponding unpacked case.
+Use `--packed` to include the `--gather` comparisons and two more kernels with contiguous matrix tiles. The gathered
+case packs each B shard into panels of 128 columns before upload. The resident case also packs the complete A into 128 ×
+128 tiles. Each process reports `pack_ns` for preparing the first generation on the host, including both B shards and,
+for the resident case, one shared A. The second generation is only for validation. Count preparation again whenever
+those matrices change. Both kernels preserve the 128-element contractions, ordered additions and physical device storage
+of the corresponding unpacked case.
 
-Use `--panels` to compare the three-stage Blackwell pipeline with the same controls. The host packs A and the
-transpose of each B shard in groups of eight `BF16` values along the contraction dimension. Packing uses up to
-eight host threads per matrix. Wall time includes starting and joining those threads. Each `panel_dot` computes
-an independent 128-element contraction before the kernel adds its `F32` result to the running sum. As with the other
-resident products, both devices start with the full A and return only the product. Compare `ryft_panel_local` with
-`ryft_packed_local` and include `pack_ns` when estimating how many calls justify preparing the inputs.
+Use `--panels` to compare the three-stage Blackwell pipeline with the same controls. The host packs A and the transpose
+of each B shard in groups of eight `BF16` values along the contraction dimension. Packing uses up to eight host threads
+per matrix. Wall time includes starting and joining those threads. Each `panel_dot` computes an independent 128-element
+contraction before the kernel adds its `F32` result to the running sum. As with the other resident products, both
+devices start with the full A and return only the product. Compare `ryft_panel_local` with `ryft_packed_local` and
+include `pack_ns` when estimating how many calls justify preparing the inputs.
 
 Use `--overlap` to isolate the effect of moving the wait for the incoming shard of A. Both schedules use
-`shared_product` with two rows per group, no loop unrolling and ordinary dense A and B. They return the complete
-dense A and the product. Neither schedule packs inputs, so neither reports `pack_ns`. Each GPU copies the other
-rank's 32 MiB shard on every submission and launches the same product twice, once per shard. With
-`ryft_panel_serial` it waits for the copy before computing the local rows. With `ryft_panel_gather` the copy can
-run alongside that first product. The second product always waits for the copy. Compare timings between those two
-cases in each process order. The resident control uses packed A and B and a single launch.
+`shared_product` with two rows per group, no loop unrolling and ordinary dense A and B. They return the complete dense A
+and the product. Neither schedule packs inputs, so neither reports `pack_ns`. Each GPU copies the other rank's 32 MiB
+shard on every submission and launches the same product twice, once per shard. With `ryft_panel_serial` it waits for the
+copy before computing the local rows. With `ryft_panel_gather` the copy can run alongside that first product. The second
+product always waits for the copy. Compare timings between those two cases in each process order. The resident control
+uses packed A and B and a single launch.
 
-Use `--persistent` to compare two ways to distribute the same 1,024 output tiles in each shard. The ordinary
-grid launches one block per tile. The persistent grid launches 148 blocks and each block processes multiple tiles.
-Compare `ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather`
-to hold the copy schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
+Use `--persistent` to compare two ways to distribute the same 1,024 output tiles in each shard. The ordinary grid
+launches one block per tile. The persistent grid launches 148 blocks and each block processes multiple tiles. Compare
+`ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather` to hold the copy
+schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
 
-These cases request three pipeline stages with default compiler options. The runner restores the compiled
-kernel from its manifest and cubin before launching it. It checks the block dimensions `[192, 1, 1]` to reject an
-ordinary Tile IR fallback. Each order records `pipeline_stages`, `block_threads` and the separate restoration cost
-`restore_ns`. For the dense gathers the runner also checks the physical grid size. Offline analysis checks
-`blocks_per_shard`, `gather_overlap` and, for the persistent grid, `persistent_workers` in both orders. The
-compiler options describe the request. In particular, `tma_stores` allows the compiler to select TMA stores
-without requiring their use.
+These cases request three pipeline stages with default compiler options. The runner restores the compiled kernel from
+its manifest and cubin before launching it. It checks the block dimensions `[192, 1, 1]` to reject an ordinary Tile IR
+fallback. Each order records `pipeline_stages`, `block_threads` and the separate restoration cost `restore_ns`. For the
+dense gathers the runner also checks the physical grid size. Offline analysis checks `blocks_per_shard`,
+`gather_overlap` and, for the persistent grid, `persistent_workers` in both orders. The compiler options describe the
+request. In particular, `tma_stores` allows the compiler to select TMA stores without requiring their use.
 
 The runner overrides inherited `RYFT_COLLECTIVE_TUNED` and `RYFT_COLLECTIVE_REUSE` values. Offline analysis checks
-`unroll`, `occupancy`, `tma_stores`, `row_group` and `pointer_loads` in both orders for each cuTile case. A row group
-of one preserves the original grid order. An empty pointer load list leaves the load choice to the compiler.
+`unroll`, `occupancy`, `tma_stores`, `row_group` and `pointer_loads` in both orders for each cuTile case. A row group of
+one preserves the original grid order. An empty pointer load list leaves the load choice to the compiler.
 
 Each cuTile process makes one cold call, validates two generations, warms up six times, measures 36 resident calls and
-repeats validation. Compilation includes the kernel definition. Each variant must produce the same cubin in both
-orders. Each grid uses one cubin for both copy schedules. Different grids must produce distinct cubins.
-Direct reads add a four-byte rank scalar to each device's 256 MiB of logical storage. Staging adds a 32 MiB copy and
-4 KiB of publication flags per device. The local product and the default gathered input each retain 224 MiB per
-device. The chunked gather adds 8 KiB of flags. The three-stage gathers add three 128-byte tensor maps per device, one
-for each shard of A and one for the local shard of B. These counts exclude allocation rounding and runtime workspaces.
+repeats validation. Compilation includes the kernel definition. Each variant must produce the same cubin in both orders.
+Each grid uses one cubin for both copy schedules. Different grids must produce distinct cubins. Direct reads add a
+four-byte rank scalar to each device's 256 MiB of logical storage. Staging adds a 32 MiB copy and 4 KiB of publication
+flags per device. The local product and the default gathered input each retain 224 MiB per device. The chunked gather
+adds 8 KiB of flags. The three-stage gathers add three 128-byte tensor maps per device, one for each shard of A and one
+for the local shard of B. These counts exclude allocation rounding and runtime workspaces.
 
 [The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference hashes, NumPy
 version and XLA flags against both control runs. Two fresh processes validate both input generations before and after
@@ -176,8 +175,8 @@ directory for a repeat. The runner refuses to overwrite `provider.json`.
 
 Each [gather comparison](compare.py) starts with a resident `BF16` row shard of A and a distinct `BF16` column shard of
 B on each GPU. Both shards have shape `[4096, 4096]`. Each rank returns the rank-ordered A and its `FP32` column shard
-of A × B, both with shape `[8192, 4096]`. Each rank needs 32 MiB from the peer per call. This counts only the
-logical payload.
+of A × B, both with shape `[8192, 4096]`. Each rank needs 32 MiB from the peer per call. This counts only the logical
+payload.
 
 | Case | Schedule |
 |------|----------|
@@ -210,14 +209,14 @@ publish one flag. A consumer checks all 32 flags for its 128 rows once. If any f
 immutable peer input without waiting. Timings include the flag reset on every submission. Use fabric counters to measure
 actual traffic, which depends on how many consumers take the fallback.
 
-With `#[input(gather = left)]`, the two halves of A form one rank-ordered input and the first result. The
-program reads a single window and writes only the product. Adding `chunk_elements` uses the same bounded
-publication protocol as staged reads. The local half starts ready. Only the incoming half needs its flags reset.
+With `#[input(gather = left)]`, the two halves of A form one rank-ordered input and the first result. The program reads
+a single window and writes only the product. Adding `chunk_elements` uses the same bounded publication protocol as
+staged reads. The local half starts ready. Only the incoming half needs its flags reset.
 
-Use `ryft_local` to time the matrix product through the same paired launcher. Each rank holds all 64 MiB of A, 32 MiB
-of B and 128 MiB of output. The peer binding points to the other rank's existing B shard, but the kernel never reads it.
-This case omits the gather, its output, the flag resets and the associated cross-device waits. Compare schedules
-within each case. Subtracting local latency from staged latency cannot isolate communication time.
+Use `ryft_local` to time the matrix product through the same paired launcher. Each rank holds all 64 MiB of A, 32 MiB of
+B and 128 MiB of output. The peer binding points to the other rank's existing B shard, but the kernel never reads it.
+This case omits the gather, its output, the flag resets and the associated cross-device waits. Compare schedules within
+each case. Subtracting local latency from staged latency cannot isolate communication time.
 
 Compare `overlap` with `serial` to isolate the position of the stream wait. Both read the immutable local shard
 directly, use separate communication and compute streams and write disjoint output tiles. Compare with `whole` to
@@ -268,12 +267,14 @@ timeout 600 python3 -B "$tools/rendezvous.py" > "$out/rendezvous.json"
 ```
 
 [The probe](rendezvous.py) starts two trusted children with an inherited Unix socket pair. Each child owns one device,
-uploads an `F32` vector and maps the other child's input read-only using a [CUDA allocation
-descriptor](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html).
-Both uploads finish before either rank runs the [compiled subtraction](rendezvous.rs). Both kernels drain before
-reusing inputs. The children check generations 1 and 3 against the host interpreter and jointly cancel generation 2.
+uploads an `F32` vector and maps the other child's input read-only using a [CUDA allocation descriptor][cuda-memory].
+Both uploads finish before either rank runs the [compiled subtraction](rendezvous.rs). Both kernels drain before reusing
+inputs. The children check generations 1 and 3 against the host interpreter and jointly cancel generation 2.
 
 Expect exit codes `[0, 0]` for the initial and replacement groups. In between, rank 1 exits after draining its kernel,
 without confirming completion. Rank 0 discards the result and leaves its mappings intact until process exit. Expect
 `[43, 42]` for this case. The parent checks both exit codes before accepting the run. The check qualifies one local
 program and its teardown protocol. The production CUDA peer launcher still owns every rank in one process.
+
+[cuda-memory]:
+  https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html

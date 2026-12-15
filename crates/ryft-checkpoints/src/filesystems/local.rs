@@ -81,6 +81,13 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), CheckpointError> {
+        // A local rename can replace an existing file, including a dangling symbolic link.
+        if self.exists(to)? || self.is_symlink(to)? {
+            return Err(CheckpointError::Io {
+                path: to.display().to_string(),
+                message: "the destination already exists".to_string(),
+            });
+        }
         fs::rename(from, to).map_err(|error| CheckpointError::from_io_error(to, error))
     }
 

@@ -3,7 +3,8 @@
 //! [`Array::from_host_buffer`] takes the dense row-major bytes of the whole logical value, derives the shard of every
 //! device from the type, mesh, and sharding, and uploads only the shards of the devices of this process. Every process
 //! of a distributed array passes the same value, which it does not check. [`Array::from_host_reader`] reads just the
-//! ranges of that value needed by this process, in bounded chunks. [`Array::from_host_shards`] takes the bytes of each
+//! ranges of that value needed by this process, in bounded chunks. [`Array::from_host_chunk_reader`] presents those
+//! ranges together for each upload so storage can combine reads. [`Array::from_host_shards`] takes the bytes of each
 //! local shard, which may differ between processes and between the devices along unreduced axes. [`Session::place`]
 //! also accepts host values and uploads them through [`Array::from_host_buffer`]. It compares the values of the
 //! processes when every process of a run takes part in the target (refer to
@@ -321,6 +322,45 @@ impl Array {
         sharding: Option<Sharding>,
         max_chunk_bytes: usize,
         mut read: impl FnMut(Range<usize>) -> Result<Vec<u8>, Error>,
+    ) -> Result<Self, Error> {
+        let width = r#type.data_type().size_in_bytes()?;
+        Self::from_host_chunk_reader(session, r#type, mesh, sharding, max_chunk_bytes, |count, ranges| {
+            let mut bytes = Vec::new();
+            for range in ranges {
+                let expected = range.len() * width;
+                let span = read(range)?;
+                if span.len() != expected {
+                    return Err(Error::from(ArrayError::HostBufferByteCountMismatch { expected, actual: span.len() }));
+                }
+                if expected == count * width {
+                    return Ok(span);
+                }
+                if bytes.is_empty() {
+                    bytes.reserve_exact(count * width);
+                }
+                bytes.extend_from_slice(&span);
+            }
+            Ok(bytes)
+        })
+    }
+
+    /// Creates an [`Array`] like [`Self::from_host_reader`], passing all the ranges of each upload to `read` together.
+    /// This lets a reader combine ranges that are consecutive in storage even when they are strided in the array.
+    ///
+    /// The reader receives the number of elements in the upload and an iterator of nonempty, increasing ranges of
+    /// global row-major element indices. It must return their native bytes concatenated in order. The iterator
+    /// computes ranges on demand, so the number of rows in an upload does not determine its memory usage.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::from_host_reader`], including a byte count mismatch for an incomplete upload.
+    pub fn from_host_chunk_reader(
+        session: &Session,
+        r#type: ArrayType,
+        mesh: DeviceMesh,
+        sharding: Option<Sharding>,
+        max_chunk_bytes: usize,
+        mut read: impl FnMut(usize, &mut dyn Iterator<Item = Range<usize>>) -> Result<Vec<u8>, Error>,
     ) -> Result<Self, Error> {
         let data_type = r#type.data_type();
         let element_size = data_type.size_in_bytes()?;
@@ -1402,21 +1442,27 @@ struct HostShardUpload {
 }
 
 impl HostShardUpload {
-    /// Gathers a range of shard-local elements into one upload, reading each contiguous span of the global value
-    /// once. A chunk that fits in one span can use the allocation returned by `read` directly.
+    /// Supplies the reader with the global element ranges of one shard-local upload.
     fn read_chunk(
         &self,
         mut range: Range<usize>,
         element_size: usize,
-        mut read: impl FnMut(Range<usize>) -> Result<Vec<u8>, Error>,
+        mut read: impl FnMut(usize, &mut dyn Iterator<Item = Range<usize>>) -> Result<Vec<u8>, Error>,
     ) -> Result<Vec<u8>, Error> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
         let (window, strides) = match &self.source {
             HostShardSource::AdditiveIdentity { element, .. } => return Ok(element.repeat(range.len())),
             HostShardSource::Window { window, byte_strides } => (window, byte_strides.as_deref().unwrap_or_default()),
         };
 
-        let mut bytes = Vec::new();
-        while !range.is_empty() {
+        let count = range.len();
+        let mut ranges = std::iter::from_fn(|| {
+            if range.is_empty() {
+                return None;
+            }
+
             // The chunk may start or end within a block. Only the leading coordinates skip elements between blocks
             // in the global array.
             let mut block = range.start / self.block_element_count;
@@ -1429,22 +1475,14 @@ impl HostShardUpload {
                 block /= extent;
             }
 
-            let span = read(start..start + count)?;
-            let expected = count * element_size;
-            if span.len() != expected {
-                return Err(Error::from(ArrayError::HostBufferByteCountMismatch { expected, actual: span.len() }));
-            }
-
-            if bytes.is_empty() {
-                if count == range.len() {
-                    return Ok(span);
-                }
-                bytes.reserve_exact(range.len() * element_size);
-            }
-
-            bytes.extend_from_slice(&span);
-
             range.start += count;
+            Some(start..start + count)
+        });
+
+        let bytes = read(count, &mut ranges)?;
+        let expected = count * element_size;
+        if bytes.len() != expected {
+            return Err(Error::from(ArrayError::HostBufferByteCountMismatch { expected, actual: bytes.len() }));
         }
         Ok(bytes)
     }
@@ -3771,6 +3809,46 @@ mod tests {
                 if matches!(error.as_ref(), ArrayError::HostBufferByteCountMismatch { expected: 4, actual: 3 }),
         ));
         session.synchronize().unwrap();
+    }
+
+    #[test]
+    fn test_array_from_host_chunk_reader() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 2);
+        let sharding = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        let r#type = ArrayType::new_static(DataType::U8, [3, 4]);
+
+        // Each upload contains two disjoint ranges. The first ends halfway through the second row.
+        let mut reads = Vec::new();
+        let array = Array::from_host_chunk_reader(
+            &session,
+            r#type.clone(),
+            mesh.clone(),
+            Some(sharding),
+            3,
+            |count, ranges| {
+                let ranges = ranges.collect::<Vec<_>>();
+                reads.push((count, ranges.clone()));
+                Ok(ranges.into_iter().flatten().map(|index| index as u8).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reads,
+            vec![(3, vec![0..2, 4..5]), (3, vec![5..6, 8..10]), (3, vec![2..4, 6..7]), (3, vec![7..8, 10..12]),]
+        );
+        assert_eq!(array.copy_to_host_bytes().unwrap(), (0u8..12).collect::<Vec<_>>());
+
+        let result = Array::from_host_chunk_reader(&session, r#type, mesh, None, 12, |_, _| Ok(vec![0; 11]));
+        assert!(matches!(
+            result, Err(Error::Array(error))
+                if matches!(error.as_ref(), ArrayError::HostBufferByteCountMismatch { expected: 12, actual: 11 }),
+        ));
     }
 
     #[test]

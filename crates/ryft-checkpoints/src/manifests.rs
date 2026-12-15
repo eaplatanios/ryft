@@ -160,10 +160,10 @@ impl Manifest {
     }
 
     /// Creates a [`Manifest`] with no files whose array table is that of `checkpoint`.
-    pub fn from_checkpoint<N: Into<String>, R: Into<String>, C: Checkpoint>(
+    pub fn from_checkpoint<N: Into<String>, R: Into<String>>(
         repository: N,
         revision: R,
-        checkpoint: &C,
+        checkpoint: &dyn Checkpoint,
     ) -> Self {
         Self::new(repository, revision).with_arrays(checkpoint.arrays().to_vec())
     }
@@ -268,7 +268,7 @@ impl Manifest {
     /// Returns [`CheckpointError::InvalidManifest`] for duplicate names or invalid byte ranges. A
     /// [`CheckpointError::ManifestMismatch`] names the first recorded array that `checkpoint` lacks or describes
     /// differently, or otherwise the first array of `checkpoint` that this manifest does not record.
-    pub fn validate_checkpoint<C: Checkpoint>(&self, checkpoint: &C) -> Result<(), CheckpointError> {
+    pub fn validate_checkpoint(&self, checkpoint: &dyn Checkpoint) -> Result<(), CheckpointError> {
         let recorded = self.validate_names()?;
         for expected in &self.arrays {
             validate_byte_range(expected)?;
@@ -322,7 +322,7 @@ impl Manifest {
     ///
     /// Returns [`CheckpointError::InvalidManifest`] if the manifest has duplicate file paths or records no file at
     /// `release_path`, [`CheckpointError::Io`] if the file cannot be read, and [`CheckpointError::ManifestMismatch`] if
-    /// its size or digest differs from the recorded one.
+    /// it is not a regular file or its size or digest differs from the recorded one.
     pub fn validate_file<P: AsRef<Path>>(&self, release_path: &str, path: P) -> Result<(), CheckpointError> {
         self.validate_file_paths()?;
         let record = self.file(release_path).ok_or_else(|| CheckpointError::InvalidManifest {
@@ -331,7 +331,14 @@ impl Manifest {
 
         let path = path.as_ref();
         let mut file = File::open(path).map_err(|error| CheckpointError::from_io_error(path, error))?;
-        let byte_count = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?.len();
+        let metadata = file.metadata().map_err(|error| CheckpointError::from_io_error(path, error))?;
+        if !metadata.is_file() {
+            return Err(CheckpointError::ManifestMismatch {
+                message: format!("`{}` is not a regular file", path.display()),
+            });
+        }
+
+        let byte_count = metadata.len();
         if byte_count != record.byte_count() {
             return Err(CheckpointError::ManifestMismatch {
                 message: format!(
@@ -523,8 +530,8 @@ mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_manifest_from_checkpoint() {
-        let checkpoint = test_checkpoint();
-        let manifest = Manifest::from_checkpoint("organization/model", "0123abcd", &checkpoint);
+        let checkpoint: &dyn Checkpoint = &test_checkpoint();
+        let manifest = Manifest::from_checkpoint("organization/model", "0123abcd", checkpoint);
         assert_eq!(manifest.arrays(), checkpoint.arrays());
         assert_eq!(manifest.files(), &[]);
     }
@@ -681,6 +688,19 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
         let manifest = test_manifest();
         assert_eq!(manifest.validate_file("model.safetensors", &path), Ok(()));
+
+        // An open directory can have the expected size even though it cannot supply the recorded file.
+        #[cfg(unix)]
+        {
+            let size = directory.path().metadata().unwrap().len();
+            let record = Manifest::new("r", "v").with_files(vec![FileRecord::new("a", size)]);
+            assert_eq!(
+                record.validate_file("a", directory.path()),
+                Err(CheckpointError::ManifestMismatch {
+                    message: format!("`{}` is not a regular file", directory.path().display()),
+                }),
+            );
+        }
 
         let files = vec![FileRecord::new("a", 5), FileRecord::new("a", 6)];
         assert_eq!(

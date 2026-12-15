@@ -32,7 +32,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ryft_core::Parameterized;
 
 use crate::metadata::STEP_METADATA_FILE_NAME;
-use crate::paths::{COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, is_child_name, remove_checkpoint, temporary_path};
+use crate::paths::{
+    COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, checkpoint_name, is_child_name, remove_checkpoint, temporary_path,
+};
 use crate::{
     AsyncResponse, Atomicity, CheckpointError, CheckpointPath, CheckpointableSaver, Context, LeafHandler,
     MultiprocessingOptions, StepMetadata,
@@ -237,9 +239,10 @@ where
 
 /// Saves `checkpointables` together at `path`. See the [module documentation](self) for the steps of a save.
 ///
-/// The destination must be absent unless [`SaveOptions::overwrite`] is set. Overwriting removes the previous directory
-/// before writing the replacement, so a failed save can leave no checkpoint at `path`. In [`Atomicity::Rename`] mode,
-/// the writer also removes any stale temporary directory for the same path.
+/// Choose a named directory for each checkpoint and serialize independent saves to the same path. The destination
+/// must be absent unless [`SaveOptions::overwrite`] is set. Overwriting removes the previous directory before writing
+/// the replacement, so a failed save can leave no checkpoint at `path`. In [`Atomicity::Rename`] mode, the writer also
+/// removes any stale temporary directory for the same path.
 ///
 /// On a write failure the primary process attempts to remove the working directory. An error after publication (e.g.,
 /// from a handler's finalization hook) leaves the new checkpoint in place. The primary process runs every finalization
@@ -249,12 +252,12 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidArgument`] for an invalid name (see [`Checkpointables`]), a destination ending in
-/// [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case, or [`Atomicity::Rename`] without atomic rename support. Returns
-/// [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten or the temporary path collides with
-/// another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for file system failures, and
-/// [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`] reports a failed cleanup
-/// together with the original error.
+/// Returns [`CheckpointError::InvalidArgument`] for an invalid name (see [`Checkpointables`]), a destination without a
+/// directory name or ending in [`TEMPORARY_DIRECTORY_SUFFIX`] ignoring case, or [`Atomicity::Rename`] without atomic
+/// rename support. Returns [`CheckpointError::ExistingCheckpoint`] if `path` exists and is not overwritten or the
+/// temporary path collides with another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for
+/// file system failures, and [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`]
+/// reports a failed cleanup together with the original error.
 pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
     path: P,
     checkpointables: &Checkpointables<'_>,
@@ -265,10 +268,7 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
     let directory = path.into();
 
     // Reserve case variants for new saves without treating existing directories with such names as stale.
-    if directory
-        .file_name()
-        .is_some_and(|name| name.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX))
-    {
+    if checkpoint_name(&directory)?.to_ascii_lowercase().ends_with(TEMPORARY_DIRECTORY_SUFFIX) {
         return Err(CheckpointError::InvalidArgument {
             message: format!(
                 "checkpoint path `{directory}` ends in the reserved suffix `{TEMPORARY_DIRECTORY_SUFFIX}`"
@@ -629,6 +629,15 @@ mod tests {
             }),
         );
         assert!(!destination.exists());
+
+        // A parent directory has no checkpoint name from which to derive a temporary sibling.
+        let parent = directory.join("..");
+        assert_eq!(
+            save_checkpointables(&parent, &checkpointables, &options, &context),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("checkpoint path `{}` must end in a directory name", parent.display()),
+            }),
+        );
 
         for reserved in [temporary(&destination), root.path().join("2.RYFT-CHECKPOINT-TMP")] {
             assert_eq!(

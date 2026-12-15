@@ -11,7 +11,6 @@
 //! version 3 group with an array per leaf.
 
 use std::borrow::Cow;
-use std::num::NonZeroU64;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
 
@@ -19,6 +18,8 @@ use ryft_core::Array;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
+#[cfg(any(feature = "zarr", feature = "xla"))]
+use crate::arrays::array_byte_count;
 use crate::{ArrayDescriptor, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
@@ -31,18 +32,18 @@ pub trait ArrayFormat: Send + Sync {
     /// parameter structure.
     fn name(&self) -> &'static str;
 
-    /// Returns a key that must agree across processes saving shards together. Formats with options that affect
-    /// how files are laid out or which process writes them must include those options in the key.
+    /// Returns a key that must agree across processes saving shards together. Formats with options that affect how
+    /// files are laid out or which process writes them must include those options in the key.
     fn distributed_write_key(&self) -> String {
         self.name().to_string()
     }
 
-    /// Opens a writer for the disjoint ranges owned by this process in a new checkpoint. Every process sees the
-    /// same dense `arrays` in order. Only the primary writes the headers and metadata. All processes must finish
-    /// opening their writers before any of them calls [`ShardWriter::write_at`]. On sequential storage, a writer can
-    /// require whole chunks with [`ShardWriter::chunk_byte_count`]. For each array index, `shard_byte_size` suggests
-    /// a chunk size that gives each distinct shard its own chunk along the leading dimension, or [`None`] when
-    /// there is no such split. The last shard can be shorter.
+    /// Opens a writer for the disjoint ranges owned by this process in a new checkpoint. Every process sees the same
+    /// dense `arrays` in order. Only the primary writes the headers and metadata. All processes must finish opening
+    /// their writers before any of them calls [`ShardWriter::write_at`]. On sequential storage, a writer can require
+    /// whole chunks with [`ShardWriter::chunk_shape`]. For each array index, `shard_shape` suggests the chunk shape for
+    /// a regular grid with one chunk per distinct shard, or [`None`] when there is no such split. Shards at the edges
+    /// of the grid can be smaller.
     ///
     /// Returning [`None`] without writing anything selects staging followed by [`Self::write_from_checkpoint`].
     ///
@@ -53,10 +54,10 @@ pub trait ArrayFormat: Send + Sync {
         &self,
         directory: &CheckpointPath,
         arrays: &[ArrayDescriptor],
-        shard_byte_size: &dyn Fn(usize) -> Option<u64>,
+        shard_shape: &dyn Fn(usize) -> Option<Vec<usize>>,
         primary: bool,
     ) -> Result<Option<Box<dyn ShardWriter>>, CheckpointError> {
-        let _ = (directory, arrays, shard_byte_size, primary);
+        let _ = (directory, arrays, shard_shape, primary);
         Ok(None)
     }
 
@@ -84,13 +85,13 @@ pub trait ArrayFormat: Send + Sync {
 
     /// Writes the arrays of `checkpoint` into `directory` using reads of at most `chunk_byte_size` bytes. Every
     /// participating process calls this function with the same source. The format assigns each output file to one
-    /// writer. The default implementation delegates to [`Self::write`] on the primary process when each array fits
-    /// in one chunk. Formats that support larger arrays can stream them with [`Checkpoint::read_bytes`].
+    /// writer. The default implementation delegates to [`Self::write`] on the primary process when each array fits in
+    /// one chunk. Formats that support larger arrays can stream them with [`Checkpoint::read_bytes`].
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::write`] and [`Checkpoint::read_bytes`], or [`CheckpointError::InvalidArgument`]
-    /// if the format cannot write the arrays within the specified limit.
+    /// Returns the errors of [`Self::write`] and [`Checkpoint::read_bytes`], or [`CheckpointError::InvalidArgument`] if
+    /// the format cannot write the arrays within the specified limit.
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
@@ -122,14 +123,14 @@ pub trait ArrayFormat: Send + Sync {
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError>;
 }
 
-/// Writes disjoint ranges of the arrays passed to [`ArrayFormat::shard_writer`]. Across all
-/// processes, the writes must cover every byte of each array exactly once.
+/// Writes disjoint ranges of the arrays passed to [`ArrayFormat::shard_writer`]. Across all processes, the writes must
+/// cover every byte of each array exactly once.
 pub trait ShardWriter {
-    /// Returns the fixed size of the chunks of array `index` that must each be written by one process, or [`None`]
-    /// for arbitrary ranges.
-    /// When a size is specified, each chunk must be streamed in order from its first byte to its last before
-    /// starting another chunk. The last chunk of an array can be shorter and the writer handles any padding.
-    fn chunk_byte_count(&self, index: usize) -> Option<NonZeroU64> {
+    /// Returns the shape of the chunks of array `index` that each require a single writer, or [`None`] for arbitrary
+    /// ranges. Use either the suggested shard shape or chunks split only along the leading dimension. The shape must
+    /// have a positive extent for each dimension and remain fixed for the lifetime of the writer. Each process streams
+    /// one complete chunk at a time in logical row-major order. The writer supplies any padding at the edges.
+    fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
         let _ = index;
         None
     }
@@ -138,8 +139,8 @@ pub trait ShardWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::InvalidArgument`] if the index or range is out of bounds or a sequential write
-    /// is out of order, or the error of the file system if the write fails.
+    /// Returns [`CheckpointError::InvalidArgument`] if the index or range is out of bounds or a sequential write is out
+    /// of order, or the error of the file system if the write fails.
     fn write_at(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<(), CheckpointError>;
 
     /// Completes this process's writes before the checkpoint can be published.
@@ -171,8 +172,8 @@ pub(crate) fn validate_shard_write(
     Ok(())
 }
 
-/// Streams assigned chunks from an existing checkpoint in bounded reads. The caller can continue the assignment
-/// across arrays by reusing the same iterator of process indices.
+/// Streams assigned chunks from an existing checkpoint in bounded reads. The caller can continue the assignment across
+/// arrays by reusing the same iterator of process indices.
 #[cfg(any(feature = "zarr", feature = "xla"))]
 pub(crate) fn write_chunks(
     writer: &mut dyn ShardWriter,
@@ -183,7 +184,20 @@ pub(crate) fn write_chunks(
     owners: &mut impl Iterator<Item = usize>,
 ) -> Result<(), CheckpointError> {
     let array = &checkpoint.arrays()[index];
-    let size = writer.chunk_byte_count(index).unwrap().get();
+    if array.byte_count() == 0 {
+        return Ok(());
+    }
+
+    // Only leading-axis chunks can require assembly from several shards.
+    let size = writer
+        .chunk_shape(index)
+        .filter(|shape| shape.get(1..) == array.shape().get(1..))
+        .and_then(|shape| array_byte_count(array.data_type(), shape))
+        .filter(|&size| size > 0)
+        .ok_or_else(|| CheckpointError::InvalidArray {
+            name: array.name().to_string(),
+            message: "staged writes require contiguous chunks with a positive byte count".to_string(),
+        })?;
     for (chunk, owner) in (0..array.byte_count().div_ceil(size)).zip(owners) {
         if owner == process {
             let start = chunk * size;
@@ -229,8 +243,8 @@ pub(crate) fn read_array_range(
     Ok(())
 }
 
-/// Checks the encodings of elements read as raw bytes. Only booleans and sub-byte types have invalid byte
-/// encodings, and each of their elements occupies a full byte in the checkpoint.
+/// Checks the encodings of elements read as raw bytes. Only booleans and sub-byte types have invalid byte encodings,
+/// and each of their elements occupies a full byte in the checkpoint.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
     if data_type == DataType::Boolean || data_type.bit_width() < 8 {

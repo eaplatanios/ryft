@@ -24,8 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `KernelStagingContext::stage_peer_kernel` to execute peer kernels over a checked manual axis. XLA gathers,
   sums or exchanges the arrays around an ordinary local kernel call and owns all intermediate buffers.
 - Added `Array::from_host_reader` to read only the elements needed by local shards and upload them in bounded chunks.
-- Added `KernelRegion::discover` to propose a portable matrix product or scaled score kernel from the staged reference.
-  Inspect `KernelCandidateReport::pattern` to see which form matched before qualification.
+  `Array::from_host_chunk_reader` supplies the ranges of each upload together so readers can combine storage requests.
 
 ### Changed
 

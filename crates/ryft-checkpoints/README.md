@@ -31,11 +31,11 @@ dependency is `ryft-core`.
   barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
-  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
-  A commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
+  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time. A
+  commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
   backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
 - `zarr` stores the arrays of each parameter structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with
-  one array per leaf. Large arrays can be split into chunks along the leading dimension.
+  one array per leaf. Distributed saves can split arrays into chunks along any combination of dimensions.
 
 The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
 safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
@@ -50,16 +50,20 @@ sharding, the handler replicates the array. The mesh and sharding can differ fro
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
 each upload before reading the next chunk. `XlaLeafHandler::with_chunk_byte_size` limits each read and upload to 64 MiB
-by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers
-of that size. The whole parameter need not fit in host memory.
+by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers of
+that size. The whole parameter need not fit in host memory.
+
+When the stored and requested data types match, Zarr combines rows of the same chunk within each upload. For example,
+the local columns of many rows can arrive in one request if the chunk boundaries follow the column sharding. The
+reader removes any intervening padding in place and skips gaps that would make a request read more padding than data.
 
 If either the stored or converted shard exceeds the limit, loading requires dense row-major device storage and a PJRT
 plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 
-To save one checkpoint across processes, use the same path on shared storage and call `save` on every process.
-Configure the context with the process index and count of the distributed XLA runtime and a shared barrier.
+To save one checkpoint across processes, use the same path on shared storage and call `save` on every process. Configure
+the context with the process index and count of the distributed XLA runtime and a shared barrier.
 
 ```rust
 let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
@@ -79,20 +83,23 @@ On a shared mount accessed through `LocalFileSystem`, each process writes its ra
 or Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This requires
 space for just one copy of the payload. Splitting a matrix by columns can require a separate write per row.
 
-Object stores require one writer per object. For Zarr, each process streams its shards directly to the final chunk keys
-when every shard of an array spans whole chunks. The last chunk can include padding. Use
-`ZarrFormat::with_chunk_byte_size` to place chunk boundaries at every shard boundary along the leading dimension.
-For example, a 5 × 2 matrix of `u16` split after three rows has a shard boundary at byte 12. A 12-byte chunk puts each
-shard in its own object. An 8-byte chunk crosses the boundary.
+Object stores require one writer per object. With `ZarrFormat::new()`, each process streams its shards directly to the
+final chunk keys when they form a regular grid along any combination of dimensions. Each distinct nonempty shard gets
+one chunk. For example, splitting a 3 × 5 matrix across a 2 × 2 mesh produces four 2 × 3 chunks. The bottom and right
+edges include padding, which the reader skips. The array can be restored with a different sharding.
+
+Other layouts keep one chunk per nonempty array. For example, a split into three, two and two rows would require one
+object per row to align every boundary. An explicit `ZarrFormat::with_chunk_byte_size(Some(bytes))` takes precedence
+and splits only the leading dimension. Shards can still stream directly if each spans whole chunks.
 
 If any chunk crosses a shard boundary, the processes stage just that array and divide its chunks among them. For
 safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
 copy of the staged arrays until the primary removes the temporary tiles before publication.
 
 `XlaLeafHandler::with_chunk_byte_size` bounds device readbacks and reads of staged data independently of the Zarr chunk
-size. A larger shard needs dense row-major device storage and a PJRT plugin that supports partial readback. Streaming
-to an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole leaf
-at a time.
+size. A larger shard needs dense row-major device storage and a PJRT plugin that supports partial readback. Streaming to
+an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole leaf at
+a time.
 
 ## Example
 

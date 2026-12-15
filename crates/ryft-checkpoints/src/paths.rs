@@ -178,14 +178,14 @@ impl StepNameFormat {
 /// into in [`Atomicity::Rename`] mode, which is the sibling of `final_path` whose name ends with
 /// [`TEMPORARY_DIRECTORY_SUFFIX`].
 pub fn temporary_path(final_path: &CheckpointPath) -> CheckpointPath {
-    // Normal components only are kept, so that a trailing separator or `.` does not hide the last name.
+    // Strip trailing separators and `.` so that the suffix is appended to the last name.
     let mut path = final_path
         .path()
         .components()
         .filter(|component| !matches!(component, Component::CurDir))
         .collect::<PathBuf>();
-    let name =
-        format!("{}{TEMPORARY_DIRECTORY_SUFFIX}", path.file_name().and_then(|name| name.to_str()).unwrap_or_default());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(TEMPORARY_DIRECTORY_SUFFIX);
     path.set_file_name(name);
     CheckpointPath::new(final_path.filesystem().clone(), path)
 }
@@ -218,8 +218,10 @@ pub fn is_checkpoint_finalized(path: &CheckpointPath) -> Result<bool, Checkpoint
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Io`] if the checkpoint cannot be removed.
+/// Returns [`CheckpointError::InvalidArgument`] if the path has no directory name and [`CheckpointError::Io`] if the
+/// checkpoint cannot be removed.
 pub fn remove_checkpoint(path: &CheckpointPath) -> Result<(), CheckpointError> {
+    checkpoint_name(path)?;
     if path.filesystem().is_symlink(path.path())? {
         return path.remove();
     }
@@ -293,6 +295,14 @@ pub fn cleanup_temporary_paths(
         path.remove()?;
     }
     Ok(())
+}
+
+/// Requires a named checkpoint before creating or removing files. A root, `.` or trailing `..` can otherwise make
+/// overwrite or cleanup remove the containing directory.
+pub(crate) fn checkpoint_name(path: &CheckpointPath) -> Result<&str, CheckpointError> {
+    path.file_name().ok_or_else(|| CheckpointError::InvalidArgument {
+        message: format!("checkpoint path `{path}` must end in a directory name"),
+    })
 }
 
 /// Returns whether `name` identifies exactly one normal child on local and object storage.
@@ -476,6 +486,14 @@ mod tests {
         root.join("4").join("arrays").write(b"data").unwrap();
         assert_eq!(remove_checkpoint(&root.join("4")), Ok(()));
         assert_eq!(root.list(), Ok(Vec::new()));
+
+        let parent = root.join("missing/..");
+        assert_eq!(
+            remove_checkpoint(&parent),
+            Err(CheckpointError::InvalidArgument {
+                message: format!("checkpoint path `{parent}` must end in a directory name"),
+            }),
+        );
     }
 
     #[test]

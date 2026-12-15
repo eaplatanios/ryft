@@ -1,6 +1,6 @@
-//! Each process derives the same disjoint tiles from the global shard descriptors. A shared writer can put each
-//! tile directly into the final files. A sequential writer can do so when each tile spans whole chunks. For other
-//! arrays the processes stage their tiles and read them as a single logical [`Checkpoint`].
+//! Each process derives the same disjoint tiles from the global shard descriptors. A shared writer can put each tile
+//! directly into the final files. A sequential writer can do so when each tile spans whole chunks. For other arrays the
+//! processes stage their tiles and read them as a single logical [`Checkpoint`].
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -43,7 +43,7 @@ pub(super) fn save(
             let writer = format.shard_writer(
                 directory,
                 &checkpoint.arrays,
-                &|index| checkpoint.shard_byte_size(index),
+                &|index| checkpoint.shard_shape(index),
                 multiprocessing.is_primary(),
             )?;
             digest.update([u8::from(writer.is_some())]);
@@ -125,8 +125,8 @@ impl<'o> ShardedCheckpoint<'o> {
                     continue;
                 }
 
-                // The first device in mesh order owns a replicated tile. Locally assigned values have no common
-                // device assignment, so the primary supplies them.
+                // The first device in mesh order owns a replicated tile. Locally assigned values have no common device
+                // assignment, so the primary supplies them.
                 let owner = if array.is_locally_assigned() {
                     multiprocessing.primary_process().unwrap()
                 } else {
@@ -156,29 +156,34 @@ impl<'o> ShardedCheckpoint<'o> {
         Ok(Self { arrays, tiles })
     }
 
-    /// Returns the size of a regular chunk spanning one tile along the leading dimension. Smaller common divisors
-    /// could turn an uneven split into one object per row.
-    fn shard_byte_size(&self, index: usize) -> Option<u64> {
+    /// The tile at the origin determines the only regular grid that can hold one tile per chunk. Verify the remaining
+    /// tiles in mesh order, allowing shorter extents at the edges without subdividing irregular tiles.
+    fn shard_shape(&self, index: usize) -> Option<Vec<usize>> {
         let array = &self.arrays[index];
-        let count = self.tiles[array.name()].1.len();
-        if count <= 1 {
+        let tiles = &self.tiles[array.name()].1;
+        if tiles.len() <= 1 {
             return None;
         }
 
-        let rows = *array.shape().first()? as u64;
-        let size = rows.div_ceil(count as u64) * (array.byte_count() / rows);
-        self.aligned(index, size).then_some(size)
+        let origin = tiles.iter().find(|tile| tile.slice.iter().all(|range| range.start == 0))?;
+        let shape = origin.slice.iter().map(Range::len).collect::<Vec<_>>();
+        tiles
+            .iter()
+            .all(|tile| {
+                tile.slice.iter().zip(&shape).zip(array.shape()).all(|((range, &size), &extent)| {
+                    range.start.is_multiple_of(size) && range.len() == size.min(extent - range.start)
+                })
+            })
+            .then_some(shape)
     }
 
-    /// A sequential writer needs each tile to be a contiguous sequence of whole chunks. The tiles partition the
-    /// array, so checking every start also checks every end except the last, which may require padding.
-    fn aligned(&self, index: usize, size: u64) -> bool {
+    /// Tiles partition the array, so checking every start also checks the ends except at the array boundary.
+    fn aligned(&self, index: usize, shape: &[usize]) -> bool {
         let array = &self.arrays[index];
-        let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
-        self.tiles[array.name()].1.iter().all(|tile| {
-            tile.slice.iter().map(Range::len).product::<usize>() * width == tile.block_bytes
-                && (tile.global_offset(array.shape(), width, 0) as u64).is_multiple_of(size)
-        })
+        self.tiles[array.name()]
+            .1
+            .iter()
+            .all(|tile| tile.slice.iter().zip(shape).all(|(range, &size)| range.start.is_multiple_of(size)))
     }
 
     /// Stages only arrays that cannot be written directly. A staged file holds one tile in dense logical order.
@@ -191,10 +196,12 @@ impl<'o> ShardedCheckpoint<'o> {
     ) -> Result<(), CheckpointError> {
         for (index, array) in self.arrays.iter().enumerate() {
             if let Some(writer) = writer {
-                let Some(size) = writer.chunk_byte_count(index) else { continue };
+                let Some(shape) = writer.chunk_shape(index) else { continue };
                 digest.update((index as u64).to_le_bytes());
-                digest.update(size.get().to_le_bytes());
-                if self.aligned(index, size.get()) {
+                for &extent in shape {
+                    digest.update((extent as u64).to_le_bytes());
+                }
+                if self.aligned(index, shape) {
                     continue;
                 }
             }
@@ -222,7 +229,7 @@ impl<'o> ShardedCheckpoint<'o> {
         let process = multiprocessing.process_index();
         let mut owners = (0..multiprocessing.process_count()).cycle();
         for (index, array) in self.arrays.iter().enumerate() {
-            if writer.chunk_byte_count(index).is_some_and(|size| !self.aligned(index, size.get())) {
+            if writer.chunk_shape(index).is_some_and(|shape| !self.aligned(index, shape)) {
                 write_chunks(writer.as_mut(), self, index, chunk_byte_size, process, &mut owners)?;
                 continue;
             }
@@ -264,8 +271,8 @@ impl Checkpoint for ShardedCheckpoint<'_> {
         let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
         let mut bytes = read_buffer(name, length)?;
 
-        // Filtering any row-major interval to one tile preserves its order. Read the corresponding interval of
-        // each intersecting tile once, even when the requested bytes span many rows of a column-sharded matrix.
+        // Filtering any row-major interval to one tile preserves its order. Read the corresponding interval of each
+        // intersecting tile once, even when the requested bytes span many rows of a column-sharded matrix.
         for tile in tiles {
             let start = tile.local_offset(array, byte_range.start);
             let end = tile.local_offset(array, byte_range.end);
@@ -345,8 +352,8 @@ impl Tile<'_> {
     }
 }
 
-/// Every participant reaches the barrier even after a local error. A missing marker or a different assignment of
-/// tiles prevents every process from proceeding, including the one that would publish the checkpoint.
+/// Every participant reaches the barrier even after a local error. A missing marker or a different assignment of tiles
+/// prevents every process from proceeding, including the one that would publish the checkpoint.
 fn complete<T>(
     directory: &CheckpointPath,
     phase: &str,
@@ -401,8 +408,8 @@ fn read_tile(
     if length <= chunk_byte_size {
         write(0, shard.copy_to_host_bytes().map_err(|error| leaf_error(path, error))?, length)?;
     } else {
-        // A partial read copies raw bytes. A packed, transposed or padded buffer needs a layout conversion that
-        // PJRT only provides for whole-buffer copies.
+        // A partial read copies raw bytes. A packed, transposed or padded buffer needs a layout conversion that PJRT
+        // only provides for whole-buffer copies.
         let buffer = shard.buffer().ok_or_else(|| leaf_error(path, "missing device buffer"))?;
         let specification = buffer.specification().map_err(|error| leaf_error(path, error))?;
         if specification.layout != ryft_pjrt::Layout::dense_major_to_minor(shape.rank())
@@ -431,13 +438,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_sharded_checkpoint_shard_shape() {
+        let shape = |slices: &[[Range<usize>; 2]]| {
+            let tiles = slices
+                .iter()
+                .map(|slice| Tile {
+                    file: CheckpointPath::local("tile"),
+                    local: None,
+                    slice,
+                    block_bytes: if slice[1].len() == 2 { slice[0].len() * 4 } else { 2 },
+                })
+                .collect();
+            let checkpoint = ShardedCheckpoint {
+                arrays: vec![ArrayDescriptor::new("weights", DataType::U16, [10, 2], 0..40)],
+                tiles: HashMap::from([("weights".to_string(), (0, tiles))]),
+            };
+            checkpoint.shard_shape(0)
+        };
+
+        // Mesh order need not match the grid order.
+        assert_eq!(shape(&[[5..10, 0..2], [0..5, 0..2]]), Some(vec![5, 2]));
+        assert_eq!(shape(&[[0..10, 0..1], [0..10, 1..2]]), Some(vec![10, 1]));
+
+        // The last two shards are shorter. Aligning all four would require a separate chunk for every row.
+        assert_eq!(shape(&[[0..3, 0..2], [3..6, 0..2], [6..8, 0..2], [8..10, 0..2]]), None);
+    }
+
+    #[test]
     fn test_tile_offsets() {
         let array = ArrayDescriptor::new("weights", DataType::U16, [2, 3, 4], 0..48);
         let tile =
             Tile { file: CheckpointPath::local("tile"), local: None, slice: &[0..2, 1..3, 1..3], block_bytes: 4 };
 
-        // Each of the two planes contributes two rows of two elements. Include boundaries inside an element
-        // and in the gaps between the rows and planes.
+        // Each of the two planes contributes two rows of two elements. Include boundaries inside an element and in the
+        // gaps between the rows and planes.
         let offsets = [10, 11, 12, 13, 18, 19, 20, 21, 34, 35, 36, 37, 42, 43, 44, 45];
         for (local, &global) in offsets.iter().enumerate() {
             assert_eq!(tile.global_offset(array.shape(), 2, local), global);

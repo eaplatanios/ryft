@@ -331,25 +331,16 @@ computation and all alternatives share this `KernelEnvironment`. It pairs the su
 both against the session before qualification. Each native kernel's compiler target implements `KernelTarget`
 to check whether the devices and plugin support it.
 
-Create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
-Supply each kernel's verified compiler configuration through its `CompilationOptions`. A region can call several
-kernels and expose only the final results. Declare every public state change as an output-to-input pair. Supply
-concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes.
-Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated
-state bit for bit and compares other results using the contract's numerical policy. It rejects custom policies
-before measurement. Passing this finite check is evidence for the supplied cases only.
+Use [`KernelRegion::new`][selection] for the ordinary computation and for each alternative that combines several
+operations or kernel calls. Use `KernelRegion::kernel` for a single portable definition. Pass each alternative's
+compiler binding through its `CompilationOptions`. To compare schedules for the same kernel, supply a separate region
+and binding for each schedule. The ordinary computation wins ties, followed by the alternatives in declaration order.
 
-Pass `KernelRegion::discover("automatic", binding)` as an alternative to look for a kernel in the staged reference. This
-uses one candidate slot. The search recognizes a whole `BF16` matrix product with `F32` accumulation or a query and key
-product followed by a scalar `F32` scale. Both forms require default dot precision, complete tiles, exact comparison and
-unplaced dense arrays. A transposed key matrix and a contraction over the last axes have the same interpretation. An
-extra operation, alias, capture, placement override or effect prevents replacement. The compiler sees the same portable
-definition that you can pass explicitly with `KernelRegion::kernel`.
-
-Read `KernelCandidateReport::pattern` for the recognized form and `rejection` for any exclusion. Serialized reports omit
-`pattern` when no match was found or the proposal was explicit. Explicit proposals have priority for the compilation
-budget. A match still competes with the ordinary computation in the declared order. The search never retries a failed
-submission.
+A region can keep intermediate values private. Declare every public state change as an output-to-input pair. Supply
+concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes. Use
+`KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated state bit
+for bit and compares other results using the contract's numerical policy. It rejects custom policies before measurement.
+Passing this finite check is evidence for the supplied cases only. The search never retries a failed submission.
 
 Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
 Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
