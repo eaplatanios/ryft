@@ -350,8 +350,15 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 ///   - `grid(name = extent, ...)` declares the grid axes in order. An extent is shape metadata or a symbolic binding.
 ///     An axis is parallel by default, also written `parallel(extent)`. Use `sequential(extent)` for programs that run
-///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without
-///     a grid or an output tile, the kernel runs a single program.
+///     in order and may carry state between steps. Each axis name binds the current coordinate in the body. Without a
+///     grid or an output tile, the kernel runs a single program.
+///   - `grid(task = cyclic(workers, rounds, chunk))` distributes independent tasks over parallel workers. Each round
+///     assigns `chunk` consecutive tasks to each worker. The default chunk size is one. The arguments are static shape
+///     expressions. Only the round count can be zero. The body and window mappings see the same `task` index,
+///     `(round * workers + worker) * chunk + offset`. The final round runs in full. Use masked windows for partial
+///     rounds and guard any other effects. For example, `cyclic(4, 3)` gives worker zero tasks 0, 4 and 8. Round and
+///     offset are separate sequential axes. A task at the start of a new round cannot rely on the last offset of the
+///     preceding round having completed.
 ///   - `requires = ...` specifies a Boolean constraint on shape metadata.
 ///   - `batch(name, ...)` selects one or more distinct `input` or `prefetch` arguments for
 ///     [packing into one byte vector](#batching-inputs).
@@ -407,6 +414,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// Before verification or compilation, call `definition.specialize_grid(&[3, 3, 2])` to supply one extent per axis,
 /// including the repeated and static axes. Specialization checks the bounds and agreements without retracing the body.
+/// Supply the expanded extents of cyclic assignments in order, including the chunk size only when it exceeds one.
+/// For example, `grid(row = symbolic(rows), task = cyclic(2, 1, 2), column = 2)` takes `[2, 2, 1, 2, 2]` for two rows.
 /// If the kernel also uses prefetched scalars, bind them with `specialize_prefetch`. The selected launch must still
 /// cover every write-only output. An `inout` parameter can retain elements outside the selected blocks. Symbolic
 /// names describe grid extents only. Array shapes, window sizes and tile sizes must remain static.

@@ -6,8 +6,10 @@
 **[Phases 1–4 are implemented](#implementation-status).** A kernel author can now qualify several definitions
 against one ordinary implementation and deploy the measured choice.
 [Phase 5](#phase-5--rotating-buffers-and-warp-specialization) now has bounded tile loops and a verified
-Mosaic copy path. Prepared dispatch and both pipeline forms remain opt-in. Warp specialization, physical
-counters and execution on three other target classes still need hardware access.
+Mosaic copy path. [Phase 6](#phase-6--bounded-persistent-workers) adds checked cyclic grids and exact
+schedule replay. The Spark comparisons favor static assignment. Prepared dispatch and both pipeline forms
+remain opt-in. Warp specialization, physical counters and execution on three other target classes still need
+hardware access.
 Keep Inkling 2 Mini as a benchmark workload.
 
 The original budget was **23,783 lines across 98 files** for Phases 1–4. Funding every kernel branch
@@ -29,7 +31,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 3     | Pallas, Triton and hardware comparisons    | Start with 1, repeat after changes   |
 | 4     | Finite native tile pipeline                | Use the controls from 3              |
 | 5     | Rotating tile loop and warp roles          | Loop implemented, warp roles gated   |
-| 6     | Persistent workers within a launch         | Conditional on fresh evidence        |
+| 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and S1–S3      |
 | 8     | Native device communication                | Conditional on a topology bottleneck |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
@@ -37,8 +39,8 @@ This plan numbers new work independently. It does not reset any completed stage.
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
   unprofiled performance and collect profiles in separate runs on an otherwise idle device.
 - **Evidence-dependent work.** Keep the compact loop for the scaling limits measured in 5. Require evidence
-  of useful overlap before extending the lifetime of asynchronous work. Reopen 6 only for a new
-  payload with demonstrated imbalance. Assess 8 and 9 independently. Stop and retain a negative result when
+  of useful overlap before extending the lifetime of asynchronous work. Reopen dynamic claims in 6 only for a
+  new payload with demonstrated imbalance. Assess 8 and 9 independently. Stop and retain a negative result when
   a gate fails. Do not spend the rest of a conditional budget to complete a checklist.
 - **Service.** Phase 7 needs a qualified bounded profile and the shared [inference work](#service-prerequisites).
   It can run without 5, 6, 8 or 9. The service uses the existing static path until another one qualifies.
@@ -241,32 +243,38 @@ loop as well as the finite pipeline, and include short sequences, tails and the 
 
 ## Phase 6 — Bounded persistent workers
 
-**Start when** a new region shows sustained measured imbalance after static scheduling. In the
-[prior experiment](#independent-task-scheduling) none of 19 cases improved on the
-best static result by even 1% in both orders. Rerun direct, cyclic, chunked and bucketed controls first.
-Include planning, reset and transfer costs. Compare with
-[Triton's persistent examples](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html)
-on matching problems. This phase covers a bounded launch. A device service accepting an unbounded stream
-of new requests would require a separate protocol.
+**Static workers qualified on December 14.** The [Spark tests](#bounded-workers-on-the-spark) cover
+a finite launch with independent tasks. A device service accepting an unbounded stream of new requests
+would require a separate protocol.
 
-- [ ] **6A.** First compare independent claims with the existing queue fixture. Require a repeatable
-      end-to-end gain before exposing a returned-value atomic. Define a separate bounded counter operation
-      with explicit integer type, storage, scope and ordering. Preserve accumulation's existing result
-      contract. Verify alignment, unique ownership, empty work, terminal claims and overflow. Implement
-      one CUDA path through Triton and explicit rejection elsewhere. Cross-check host interleavings.
-- [ ] **6B.** Only for a further measured benefit, add dependencies with explicit release and acquire.
-      Separate claiming work from publishing its data. Specify initialized payloads, participants, visibility,
-      retirement after the last asynchronous consumer and generation rollover. Model delayed producers,
-      stale observations, divergent participants and exhaustion. Extend the flat interleaving model only
-      for verified patterns, with a finite step bound and a reproducible failing trace.
-- [ ] **6C.** Prefer schedules that progress under oversubscription. If simultaneous residency is essential,
-      qualify one cooperative or cluster launch mode. Validate resource limits, geometry and support before
-      submission. Include those requirements in cache identity, artifact loading and graph eligibility.
-      Never launch a known unsafe grid to test rejection.
+- [x] **6A. Independent claims.** Repeat the [original CUDA comparison](#independent-task-scheduling)
+      and compare a second, stateful workload using the same computation for direct, cyclic, chunked,
+      bucketed and ticket assignments in Triton. Include planning, reset, transfers and completion.
+      Neither experiment supports a returned-value atomic. Keep the existing accumulation contract.
+- [x] **6A. Static assignment.** Bind the checked task index in the body and block mappings with
+      `grid(task = cyclic(workers, rounds, chunk))`. Check empty grids, overflow, tails, coverage,
+      conflicting writes, batching, specialization and source identity. Use the same tiling proof for
+      native copy bounds and BF16 alignment.
+- [x] **6B. Publication.** Exercise a producer and consumer sharing private scratch, a matching wait and
+      an observable update. Replay a complete instruction order under the host scheduler's existing
+      limits and reproduce a failed run. Inputs are ready before launch. No task reads another task's
+      output. Completion publishes the results, so cross-worker release and acquire would buy nothing here.
+- [x] **6C. Progress.** Exercise serialized workers and an oversubscribed ordinary launch. The bound
+      is explicit and no block waits for another to become resident. No cooperative launch is required.
 
-**Exit.** One bounded, macro-authored producer and consumer example matches ordinary state and outputs on
-adversarial inputs. Require a progress argument, bounded replay, memory and synchronization diagnostics
-and an improvement over the best static control at each promoted step. Keep the decisions independent.
+**Conditions for further work.** Each step below needs independent evidence.
+
+- [ ] Reopen dynamic claims for a repeatable end-to-end gain over the best eligible static policy.
+      Define a dedicated bounded counter with explicit type, storage, scope and ordering. Verify alignment,
+      ownership, empty work, terminal claims and overflow. Qualify one CUDA path through Triton, check
+      rejection elsewhere and compare with host interleavings.
+- [ ] Add cross-worker release and acquire only for a further measured benefit. Separate claims from
+      publication. Specify initialization, participants, visibility, retirement after the last asynchronous
+      consumer and generation rollover. Model delayed producers, stale observations, divergent participants
+      and exhaustion. Require bounded replay before admitting more patterns.
+- [ ] Qualify a cooperative or cluster mode only for a workload requiring simultaneous residency.
+      Validate resources, geometry and support before submission. Include the requirements in cache identity,
+      artifact loading and graph eligibility. Never launch a known unsafe grid to test rejection.
 
 ## Phase 7 — Qualify the selected region in service
 
@@ -1167,6 +1175,100 @@ The local files `.tasks/kernel_host_latency_spark.csv` and `.tasks/kernel_host_l
 contain the final comparison and the raw measurements, reduced traces, compiler output, manifests and
 replay checks. The archive separates earlier probes and the first, less balanced upload comparison.
 
+### Bounded workers on the Spark
+
+The December 14 comparison used a DGX Spark with 48 GB10 SMs and CUDA 13. The
+[reproduction commands](crates/experimental/README.md#comparing-independent-task-schedulers)
+cover the CUDA control, the macro tests and a second stateful workload. The timing comparison
+isolates the assignment policy within each harness. It does not compare Ryft runtime latency with Python.
+
+**Assignment and progress.** The [producer and consumer](crates/experimental/src/kernels/persistent.rs)
+use `#[kernel(grid(task = cyclic(WORKERS, rounds)))]`. For a chunk size C, worker w processes
+`(round * WORKERS + w) * C + offset`. Integer division and remainder recover the unique owner, round
+and offset of every live task. The last round runs in full. A partial window needs a mask. Round and
+offset are separate sequential axes, so the start of a new round cannot depend on the preceding
+round's last offset. There is no barrier across workers.
+
+Each producer copies one 128-element F32 row into private scratch. The consumer reads the previous
+state, waits for the copy, stores half the previous state plus the row and returns the squared row.
+The last read precedes slot reuse. All inputs are initialized before the launch. Every worker can
+finish its finite set of tasks alone and the host reads the results only after successful completion.
+The [replay API](crates/ryft-kernels/src/scheduling.rs) checks every instruction choice before running
+a flat, in-bounds body. With two workers and three rounds, we replayed one whole worker before the
+other, eight sampled interleavings per input and a failed numerical check with its original trace.
+The masked sequence loop uses ordinary interpretation. It remains outside instruction-level replay.
+
+**GPU verification.** After serialization and reload, Triton, Mosaic and cuTile matched both the updated
+state and the squared row bit for bit for two workers processing six rows and 2,048 workers processing
+4,096 rows. The latter oversubscribes the device even at 32 resident blocks per SM. Both inputs changed
+between calls. Original input buffers were unchanged after readback. The
+[shared tiling proof](crates/ryft-kernels/src/mappings.rs) now supplies per-axis block counts for Mosaic
+to check complete copy windows and BF16 pair alignment. A missing final row or a misaligned stride
+still fails qualification.
+
+An independent Nsight Systems run captured all 18 launches. The local copy used 128 threads and
+18 registers per thread on Triton and cuTile, without shared memory. Mosaic used 32 threads,
+40 registers and 3,088 shared bytes. The three ragged Triton configurations used 128 threads,
+30–34 registers and no shared memory. Each grid matched its requested worker count.
+
+**Assignment measurements.** The [CUDA control](#independent-task-scheduling) again had zero of 19
+cases where tickets improved on the fastest static median by even 1% in both orders. The closest
+case, 4,097 equal tasks on 192 workers, improved by 0.3% and 0.6%.
+
+The [Triton control](crates/experimental/tools/megakernel_workers.py) adapts the
+[grid-stride traversal](https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html)
+to the macro's packed sequence recurrence. Each of 128 channels starts from its own F32 state.
+For each live row, halve the state and add the row. Return both the new state and its difference
+from the original. The Ryft Triton implementation ran the skewed inputs for 257 and 1,536 tasks
+with 192 workers, including a two-task chunk for 257. Every result matched the scalar oracle exactly.
+
+The comparison ran PyTorch 2.15.0+cu132 and Triton 3.9.0. Equal tasks have 16 rows. Skewed tasks
+repeat lengths 64, 5, 5, 5, 0, 0, 0, 0. Clustered tasks group the same lengths in descending order.
+Compare 257 tasks on 192 workers and 1,536 tasks on 192 and 768 workers. Also audit empty work and
+17 tasks on 768 workers. The shared ticket is an aligned global U32 with a relaxed device-scope
+fetch-add. Exactly N + W claims cover N tasks and one terminal claim per worker. The reset, claims
+and completion are timed. The separate audit checks unique visits, ownership, final counter, original
+inputs and both results with poisoned storage.
+
+Two pairs of fresh processes reversed the order, rotating the five policies within each process.
+The GPU process samples saw only the benchmark. Exclude two additional pairs with overlapping GPU
+activity. Each policy gets ten warmups and 40 synchronized measurements per configuration. Resident
+calls use prepared inputs. Fresh calls alternate requests, prepare and upload the work, including
+any sort and index transfer, and read both results back. Both modes reuse buffers and check results
+outside the timer. No fresh or resident case improved by 1% in both orders in either pair.
+
+For 1,536 skewed tasks with 192 workers, cyclic assignment left 96 workers with no live rows and
+gave one worker 512 rows. The busiest ticket holder processed 143–197 rows. Stable bucketing
+reduced that to 79. Both eliminated idle workers. Direct assignment still won all four comparisons
+at this shape. The queue used 21 registers, four shared bytes and no spills.
+
+The table gives the median of the four process medians and the median of their nearest-rank p95s
+in µs for skewed inputs. Each process selects its static control by the lowest median and reports
+that same policy's p95. In the four 1,536-task, 192-worker runs tickets added 29.3–31.2% to the
+resident median and 0.9–1.5% to the fresh median.
+
+| Tasks | Workers | Inputs | Best static median / p95 | Tickets median / p95 |
+| ----: | ------: | :----- | -----------------------: | -------------------: |
+| 257 | 192 | Resident | 17.36 / 17.70 | 20.15 / 20.64 |
+| 257 | 192 | Fresh | 62.53 / 69.18 | 65.91 / 71.82 |
+| 1,536 | 192 | Resident | 24.04 / 24.70 | 31.31 / 32.02 |
+| 1,536 | 192 | Fresh | 204.94 / 206.48 | 206.92 / 208.12 |
+| 1,536 | 768 | Resident | 22.48 / 23.11 | 27.50 / 28.52 |
+| 1,536 | 768 | Fresh | 203.58 / 205.09 | 204.07 / 206.09 |
+
+**Diagnostics.** Compute Sanitizer passed memory, synchronization and shared-memory race checks for
+the CUDA control. The new Ryft programs and the Python Triton smoke suite passed the device checks
+with CUDA API reporting disabled.
+With API reporting enabled, memcheck reported 14 `cuGetProcAddress_v2` invalid arguments during
+XLA FFI state destruction. The existing buffering test reproduced eight of these errors on both the
+original and updated builds. Keep this runtime diagnostic open. No timing comes from a profiler or
+sanitizer run.
+
+The local files `.tasks/persistent_workers_spark.csv` and `.tasks/persistent_workers_spark.zip` contain
+the comparisons and supporting evidence. The archive separates the excluded runs, early probes,
+compiler and sanitizer logs, source manifests and launch records. Static assignments remain explicit.
+No model default, accumulation operation or device publication contract changed.
+
 ### Verification and remaining scope
 
 The original local suites passed for the macro (233), macro integration (189), kernels (1,427), XLA (3,266),
@@ -1188,12 +1290,19 @@ in isolation and in the full four-thread rerun. Strict library Clippy and rustdo
 production crates. Test Clippy retained existing warnings. The local archive reproduced 356 measurement
 rows, including the initial controls, and matched shared memory and register counts to assembler reports.
 
+For bounded workers, the local suites passed 1,469 kernel, 236 macro, 198 macro integration, 220 Mosaic,
+223 CUDA, 115 Triton, 194 experimental, 3,281 XLA, 24 documentation and 103 Python tests. Three experimental
+tests, 18 XLA tests and 26 doctests were ignored. Strict library Clippy and rustdoc passed for kernels,
+macros and Mosaic. Test Clippy retained existing warnings. The Spark passed all 23 tests in the worker,
+queue, persistent and tile suites with all three CUDA paths enabled.
+
 The first milestone leaves hardware qualification open above. Phase 5 now covers windowed rotation with
 ordinary consumers. Its original 8,785-line allowance included new operations, interpretation and serialization.
 Reusing existing regions removed that work for windowed rotation. If the hardware and performance gates open,
 allow roughly 5,000–8,000 more nonblank lines for lifetimes across windows, native asynchronous matrix
 consumers, warp roles and their qualification. Reassess after selecting the hardware and instruction family.
-The original budgets for Phases 6, 8 and 9 still total 34,722 lines. None of their gates changed.
+The original budgets for Phases 6, 8 and 9 total 34,722 lines. The conditional Phase 6 budgets include
+device protocols that the measurements did not justify. Re-estimate them if a workload opens those gates.
 Keep 2,510 lines for Phase 7 integration once a service exists. Shared service prerequisites remain a
 separate 114,679-line estimate.
 

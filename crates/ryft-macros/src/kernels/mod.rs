@@ -351,8 +351,10 @@ impl KernelCodeGenerator {
         }
 
         for axis in grid.iter_mut().flatten() {
-            if let GridExtent::Static(extent) = &mut axis.extent {
-                paths.visit_expr_mut(extent);
+            match &mut axis.extent {
+                GridExtent::Static(extent) => paths.visit_expr_mut(extent),
+                GridExtent::Cyclic(call) => paths.visit_expr_call_mut(call),
+                GridExtent::Symbolic(_) => {}
             }
         }
 
@@ -395,6 +397,16 @@ impl KernelCodeGenerator {
     /// Returns the grid axes in declaration order, or an empty slice if the kernel declares no grid.
     fn axes(&self) -> &[GridAxis] {
         self.grid.as_deref().unwrap_or_default()
+    }
+
+    /// A cyclic axis expands to two or three physical axes when the definition evaluates its chunk size.
+    fn has_cyclic_axis(&self) -> bool {
+        self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Cyclic(_)))
+    }
+
+    /// Returns a physical index or cyclic assignment. Ordinary grids have fixed indices at macro expansion time.
+    fn axis_binding(&self, index: usize) -> TokenStream {
+        if self.has_cyclic_axis() { format_ident!("__kernel_axis_{index}").to_token_stream() } else { quote!(#index) }
     }
 
     /// The portable callable accepts neither a target-specific operation family nor symbolic launch arguments.
@@ -996,7 +1008,7 @@ impl KernelCodeGenerator {
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
-        let operation = self.generate_operation()?;
+        let (grid_bindings, operation) = self.generate_operation()?;
         let reference_parameters = self
             .parameters
             .iter()
@@ -1006,7 +1018,13 @@ impl KernelCodeGenerator {
         let references = reference_parameters.iter().map(|(_, parameter)| &parameter.name).collect::<Vec<_>>();
         let reference_indices = 0..references.len();
         let axes = self.axes().iter().map(|axis| &axis.name).collect::<Vec<_>>();
-        let axis_indices = 0..axes.len();
+        let coordinates = self.axes().iter().enumerate().map(|(index, axis)| {
+            let binding = self.axis_binding(index);
+            match axis.extent {
+                GridExtent::Cyclic(_) => quote!(#binding.coordinate(&__kernel_coordinates)?),
+                _ => quote!(__kernel_coordinates[#binding].clone()),
+            }
+        });
         let prefetches = self.prefetches().map(|parameter| &parameter.name).collect::<Vec<_>>();
         let prefetch_indices = 0..prefetches.len();
 
@@ -1043,6 +1061,7 @@ impl KernelCodeGenerator {
                     #(#checks)*
                     #requirement
                     #(#output_types)*
+                    #grid_bindings
                     let __kernel_operation = #operation;
                     #metadata
                     #kernels::__private::trace_kernel(
@@ -1058,7 +1077,7 @@ impl KernelCodeGenerator {
 
                             #(
                                 #[allow(unused_variables)]
-                                let #axes = __kernel_coordinates[#axis_indices].clone();
+                                let #axes = #coordinates;
                             )*
 
                             #(
@@ -1076,13 +1095,71 @@ impl KernelCodeGenerator {
         })
     }
 
-    /// Generates the kernel call operation. For a tiled output, `KernelCallOperation::from_tiled_output` constructs
-    /// a parallel grid over the output tiles with whole array inputs. A kernel without a grid, block windows, or
-    /// `prefetch` parameters runs a single program over whole arrays. Every other kernel constructs its call with
-    /// `KernelCallOperation::from_windows` over its grid, with one window per reference parameter and the types
-    /// of its `prefetch` parameters. The generated expression uses the `definition` function parameters and the
-    /// `__kernel_<output>_type` bindings.
-    fn generate_operation(&self) -> syn::Result<TokenStream> {
+    /// Generates the physical grid axes and any bindings needed by both block mappings and the body. A cyclic
+    /// assignment may add an offset axis depending on specialization, so bind every axis position as we build the grid.
+    /// Without cyclic assignments, emit the fixed axes directly.
+    fn generate_grid_axes(&self) -> syn::Result<(TokenStream, TokenStream)> {
+        let Self { core, kernels, .. } = self;
+        let expanded = self.has_cyclic_axis();
+        let axes = self
+            .axes()
+            .iter()
+            .enumerate()
+            .map(|(index, GridAxis { name, extent, sequential })| {
+                let binding = self.axis_binding(index);
+                let name = name.unraw().to_string();
+                let extent = match extent {
+                    GridExtent::Static(shape) => {
+                        let shape = self.generate_size(shape, None)?;
+                        quote!(#core::Dimension::Static(#shape))
+                    }
+                    GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
+                    GridExtent::Cyclic(call) => {
+                        let workers = self.generate_size(&call.args[0], None)?;
+                        let rounds = self.generate_size(&call.args[1], None)?;
+                        let chunk = match call.args.get(2) {
+                            Some(chunk) => self.generate_size(chunk, None)?,
+                            None => quote!(1),
+                        };
+                        return Ok(quote! {
+                            let #binding = #kernels::__private::CyclicAxis::append(
+                                &mut __kernel_axes, #name, #workers, #rounds, #chunk,
+                            )?;
+                        });
+                    }
+                };
+                let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
+                let axis = quote! {
+                    #kernels::GridAxis::new(
+                        #extent,
+                        #kernels::GridExecution::#execution,
+                    )
+                    .with_name(#name)?
+                };
+                if expanded {
+                    Ok(quote! {
+                        let #binding = __kernel_axes.len();
+                        __kernel_axes.push(#axis);
+                    })
+                } else {
+                    Ok(axis)
+                }
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        Ok(if expanded {
+            (quote! { let mut __kernel_axes = ::std::vec::Vec::new(); #(#axes)* }, quote!(__kernel_axes))
+        } else {
+            (TokenStream::new(), quote!(::std::vec![#(#axes),*]))
+        })
+    }
+
+    /// Generates the shared grid bindings and kernel call operation. For a tiled output,
+    /// `KernelCallOperation::from_tiled_output` constructs a parallel grid over the output tiles with whole array
+    /// inputs. A kernel without a grid, block windows, or `prefetch` parameters runs a single program over whole
+    /// arrays. Every other kernel constructs its call with `KernelCallOperation::from_windows` over its grid, with
+    /// one window per reference parameter and the types of its `prefetch` parameters. The generated expression
+    /// uses the `definition` function parameters and the `__kernel_<output>_type` bindings.
+    fn generate_operation(&self) -> syn::Result<(TokenStream, TokenStream)> {
         let kernels = &self.kernels;
 
         let r#type = |parameter: &Parameter| {
@@ -1100,19 +1177,23 @@ impl KernelCodeGenerator {
             let Window::Tiled(Tiling { tile, boundary }) = &output.window else { unreachable!() };
             let inputs = self.arguments().map(|parameter| &parameter.name);
             let output_type = r#type(output);
+
             // The output keeps its declared position among the references, which the body binds in declaration order.
             let output_index =
                 self.references().position(|parameter| same_name(&parameter.name, &output.name)).unwrap();
             let tile = self.generate_shape(tile, None)?;
             let boundary = boundary.generate(kernels);
-            return Ok(quote!(
-                #kernels::KernelCallOperation::from_tiled_output(
-                    &[#(#inputs.clone()),*],
-                    #output_type,
-                    #output_index,
-                    (#tile).to_vec(),
-                    #boundary,
-                )?
+            return Ok((
+                TokenStream::new(),
+                quote!(
+                    #kernels::KernelCallOperation::from_tiled_output(
+                        &[#(#inputs.clone()),*],
+                        #output_type,
+                        #output_index,
+                        (#tile).to_vec(),
+                        #boundary,
+                    )?
+                ),
             ));
         }
 
@@ -1125,36 +1206,16 @@ impl KernelCodeGenerator {
                 let access = parameter.access.generate(kernels);
                 quote!(#kernels::KernelParameter::whole_array(#r#type, #access)?)
             });
-            return Ok(quote!({
-                let __kernel_parameters = ::std::vec![#(#parameters),*];
-                #kernels::KernelCallOperation::new(#kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
-            }));
+            return Ok((
+                TokenStream::new(),
+                quote!({
+                    let __kernel_parameters = ::std::vec![#(#parameters),*];
+                    #kernels::KernelCallOperation::new(#kernels::Grid::new(::std::vec![])?, __kernel_parameters)?
+                }),
+            ));
         }
 
-        let core = &self.core;
-        let axes = self
-            .axes()
-            .iter()
-            .map(|GridAxis { name, extent, sequential }| {
-                let extent = match extent {
-                    GridExtent::Static(shape) => {
-                        let shape = self.generate_size(shape, None)?;
-                        quote!(#core::Dimension::Static(#shape))
-                    }
-                    GridExtent::Symbolic(name) => quote!(#core::Dimension::Dynamic(::core::clone::Clone::clone(#name))),
-                };
-                let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
-                let name = name.unraw().to_string();
-                Ok(quote! {
-                    #kernels::GridAxis::new(
-                        #extent,
-                        #kernels::GridExecution::#execution,
-                    )
-                    .with_name(#name)?
-                })
-            })
-            .collect::<syn::Result<Vec<_>>>()?;
-
+        let (bindings, axes) = self.generate_grid_axes()?;
         let parameters = self
             .references()
             .map(|parameter| {
@@ -1195,13 +1256,16 @@ impl KernelCodeGenerator {
 
         let prefetches = self.prefetches().map(|parameter| &parameter.name);
 
-        Ok(quote! {
-            #kernels::KernelCallOperation::from_windows(
-                #kernels::Grid::new(::std::vec![#(#axes),*])?,
-                ::std::vec![#(#parameters),*],
-                ::std::vec![#(#prefetches.clone()),*],
-            )?
-        })
+        Ok((
+            bindings,
+            quote! {
+                #kernels::KernelCallOperation::from_windows(
+                    #kernels::Grid::new(#axes)?,
+                    ::std::vec![#(#parameters),*],
+                    ::std::vec![#(#prefetches.clone()),*],
+                )?
+            },
+        ))
     }
 
     /// Generates the lowering of the provided kernel body statements, which declare their bindings in `scope`.
@@ -2169,16 +2233,24 @@ impl KernelParser {
                     }
 
                     let extent = axis.value()?.parse::<syn::Expr>()?;
-                    let (sequential, extent) = match unparen(&extent) {
+                    let (execution, extent) = match unparen(&extent) {
                         syn::Expr::Call(call) if call.args.len() == 1 => match identifier(&call.func) {
-                            Some(execution) if execution == "sequential" => (true, call.args[0].clone()),
-                            Some(execution) if execution == "parallel" => (false, call.args[0].clone()),
-                            _ => (false, extent),
+                            Some(execution) if execution == "sequential" => (Some(true), call.args[0].clone()),
+                            Some(execution) if execution == "parallel" => (Some(false), call.args[0].clone()),
+                            _ => (None, extent),
                         },
-                        _ => (false, extent),
+                        _ => (None, extent),
                     };
-
-                    axes.push(GridAxis { name, extent: GridExtent::parse(extent)?, sequential });
+                    let extent = GridExtent::parse(extent)?;
+                    if let GridExtent::Cyclic(call) = &extent
+                        && execution.is_some()
+                    {
+                        return Err(syn::Error::new_spanned(
+                            call,
+                            "kernel `cyclic` already specifies parallel workers and sequential rounds",
+                        ));
+                    }
+                    axes.push(GridAxis { name, extent, sequential: execution.unwrap_or(false) });
 
                     Ok(())
                 })?;
@@ -2916,6 +2988,9 @@ enum GridExtent {
     /// A checked shape expression evaluated while building the definition.
     Static(syn::Expr),
 
+    /// Checked worker and round counts, with an optional size for each contiguous chunk of tasks.
+    Cyclic(syn::ExprCall),
+
     /// A caller-supplied dimension variable whose identity can be shared across axes.
     Symbolic(syn::Ident),
 }
@@ -2923,6 +2998,17 @@ enum GridExtent {
 impl GridExtent {
     /// Parses the extent after removing the optional execution policy.
     fn parse(expression: syn::Expr) -> syn::Result<Self> {
+        if let syn::Expr::Call(call) = unparen(&expression)
+            && identifier(&call.func).is_some_and(|name| name == "cyclic")
+        {
+            if !matches!(call.args.len(), 2 | 3) {
+                return Err(syn::Error::new_spanned(
+                    call,
+                    "kernel `cyclic` requires worker and round counts and an optional chunk size",
+                ));
+            }
+            return Ok(Self::Cyclic(call.clone()));
+        }
         if let syn::Expr::Call(call) = unparen(&expression)
             && identifier(&call.func).is_some_and(|name| name == "symbolic")
         {
@@ -4077,7 +4163,7 @@ mod tests {
         generator.requirement = Some(parse_quote!(left.shape()[0] == indices.shape()[0]));
         let rows = input_extent("left", 0);
         let count = input_extent("indices", 0);
-        let operation = generator.generate_operation().unwrap();
+        let (_, operation) = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("gather");
         let companion = generator.generate_callable(&function(), true);
         assert_eq!(
@@ -4153,7 +4239,7 @@ mod tests {
         // Every argument is checked and every output type is constructed, and the grid coordinates and prefetched
         // values are bound after the references.
         let generator = mapped_generator();
-        let operation = generator.generate_operation().unwrap();
+        let (_, operation) = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("update");
         let companion = generator.generate_callable(&mapped_function(), true);
         let rows = input_extent("left", 0);
@@ -4226,7 +4312,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_generate_operation() {
         assert_eq!(
-            generator().generate_operation().unwrap().to_string(),
+            generator().generate_operation().unwrap().1.to_string(),
             quote! {
                 kernels::KernelCallOperation::from_tiled_output(
                     &[left.clone(), indices.clone()],
@@ -4243,7 +4329,7 @@ mod tests {
         let mut generator = generator();
         generator.parameters[2].window = Window::WholeArray;
         assert_eq!(
-            generator.generate_operation().unwrap().to_string(),
+            generator.generate_operation().unwrap().1.to_string(),
             quote!({
                 let __kernel_parameters = ::std::vec![
                     kernels::KernelParameter::whole_array(left.clone(), kernels::KernelParameterAccess::ReadOnly)?,
@@ -4262,7 +4348,7 @@ mod tests {
         let generator = mapped_generator();
         let blocks = generator.generate_size(&parse_quote!(left.shape()[0].div_ceil(8)), None).unwrap();
         assert_eq!(
-            generator.generate_operation().unwrap().to_string(),
+            generator.generate_operation().unwrap().1.to_string(),
             quote! {
                 kernels::KernelCallOperation::from_windows(
                     kernels::Grid::new(::std::vec![
@@ -5143,6 +5229,10 @@ mod tests {
         assert_eq!(error(quote!(grid(i = 1, r#i = 2))), "kernel grid axis names must be unique");
         assert_eq!(error(quote!(grid(axes::i = 1))), "kernel grid axes require a name");
         assert_eq!(error(quote!(grid(type = 1))), "kernel grid axes require a name");
+        assert_eq!(
+            error(quote!(grid(task = sequential(cyclic(2, 4))))),
+            "kernel `cyclic` already specifies parallel workers and sequential rounds",
+        );
         let grid = KernelParser::new(quote!(grid(r#type = 1))).grid;
         assert_eq!(grid.unwrap()[0].name, "r#type");
         assert_eq!(
@@ -5153,6 +5243,13 @@ mod tests {
 
     #[test]
     fn test_grid_extent_parse() {
+        for expression in [parse_quote!(cyclic()), parse_quote!(cyclic(2)), parse_quote!(cyclic(1, 2, 3, 4))] {
+            let error = GridExtent::parse(expression).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "kernel `cyclic` requires worker and round counts and an optional chunk size",
+            );
+        }
         for expression in [
             parse_quote!(symbolic()),
             parse_quote!(symbolic(x, y)),

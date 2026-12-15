@@ -1,0 +1,89 @@
+**CUDA Launch Benchmarks**
+
+---
+
+*Compare direct launches and CUDA graph replay on the DGX Spark.*
+
+---
+
+Run from the repository root on an idle 64-bit Linux DGX Spark. Use the repository's Rust toolchain, Python 3.10
+or newer, Git, `tar`, the CUDA driver (`libcuda.so.1`) and a compatible
+[Tile IR assembler installation](../../README.md#installation-and-identity). Set `RYFT_CUTILE_TILEIRAS` to the
+absolute path of `tileiras` to record its version. The first visible GPU must support `sm_121`.
+
+```sh
+python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD
+```
+
+A is the specified Git revision and B is the working copy of `ryft-cuda`, including unstaged edits. With a clean
+checkout, use a previous revision such as `HEAD^` to measure a change. Both builds use the working versions of the
+other crates, so pick a trusted revision compatible with today's dependencies and launch API. The runner copies
+both CUDA packages and the lockfile into a temporary workspace and builds one release example linking both versions.
+
+Each workload runs serially in four fresh processes. Use `--runs 8` for more samples and `--cpu 18` to pin measurement
+to CPU 18 if available. For a host-only change, add the same-graph crossover experiment with the following command.
+It requires `patch` and adds a separate executable built after the ordinary one.
+
+```sh
+python3 crates/ryft-cuda/tools/benchmarks/run.py --baseline HEAD --crossover
+```
+
+## Workloads
+
+Each process compiles a whole-array `i64` complement of shape `[1024, 1024]` once and restores the same manifest
+and cubin in both builds. Before timing steady state, it checks the whole allocation against a host snapshot,
+including guards and untouched inputs. The five layouts are disjoint, exactly in place, shifted by one word in
+either direction and shifted forward by a quarter of the array. The runner checks pool policy and cleanup too.
+
+- `sync` measures direct calls without live explicit graphs. The one-word shifts use batches of 1, 4, 16 and 64
+  launches per stream wait. The other layouts use 1 and 64.
+- `fixed` keeps captures alive on one set of bindings. It measures replay for both one-word shifts, mixes
+  direct calls and replays across all five layouts in 64-call batches, then measures the shifts directly (`held`).
+- `rotating` runs the mixed workload across eight regions of the same allocation.
+- `crossover` repeats the rotating workload and measures replay alone for both one-word shifts. Both builds
+  submit each live graph with its original scratch storage. Only the temporary copies of `graphs.rs` receive
+  [the patch](graphs.patch). The fixture changes the borrowed replay target between synchronized rounds and
+  keeps both owners alive through the final wait. Use this experiment only when both captures have the same
+  semantics and the change under study is in host submission. Compare submitters within the crossover executable
+  because instrumentation can change the generated host code.
+
+Each process balances eight A/B pairs across creation orders and two offsets. Workloads with captures also
+include A/A and B/B controls to measure variation between captures of the same build. Mixed rounds repeat
+the shuffle with reversed slots. Crossover rounds repeat both orders with exchanged submitters. The first four
+rounds warm up each group. Each pair contributes one median per measurement, regardless of its speed. CUDA can
+reuse physical storage across captures, so distinct addresses alone cannot establish independent placements.
+
+## Reports
+
+The runner prints the run directory under `target/ryft-cuda-benchmarks/` or the corresponding `CARGO_TARGET_DIR`.
+Keep `run.json` and the numbered CSV files and logs together. They identify the inputs, binaries and device,
+record individual batches and allow validation and analysis on a machine without CUDA. Replace the example
+directory below with the one printed by the runner.
+
+```sh
+python3 crates/ryft-cuda/tools/benchmarks/analyze.py target/ryft-cuda-benchmarks/20261214-162433-yqtl1pq7
+```
+
+Times are microseconds per invocation. `host` measures CPU submission, `event` measures the CUDA stream interval
+including any submission gaps, and `total` includes waiting for completion. These intervals overlap. Positive
+changes mean B took longer.
+
+- `summary.csv` compares means of paired medians. Check `breakdown.csv` by process, capture order and offset,
+  `controls.csv` for replay gaps within and between builds, and `pairs.csv` for the underlying medians.
+- `first_use.csv` separates the first direct forward shift after module preload by process startup and submission
+  order. Neither launcher calls `prepare`.
+- `crossed.csv` records the four replay medians per pair. In `eventAB`, A owns the graph and B submits it.
+  For same-build controls the letters identify slots. In `crossover.csv`, `host_pct` compares submitters holding
+  captures fixed and `capture_pct` compares captures averaging over submitters. The 95% Student t interval
+  (`low_pct`, `high_pct`) uses the process-level changes around `mean_host_pct`. A high `paired_same_winner`
+  count means the same capture stayed faster after exchanging submitters.
+
+## Checking Changes Without a GPU
+
+The runner installs the Rust modules as a temporary Cargo example. Check both variants and the analysis separately.
+
+```sh
+python3 crates/ryft-cuda/tools/benchmarks/run.py --check --crossover
+python3 -m unittest discover -s crates/ryft-cuda/tools/benchmarks
+rustfmt +nightly --edition 2024 --check crates/ryft-cuda/tools/benchmarks/main.rs
+```

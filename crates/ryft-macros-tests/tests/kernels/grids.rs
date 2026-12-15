@@ -1,16 +1,147 @@
-//! Symbolic launch extents over statically shaped buffers.
+//! Symbolic launch extents and bounded cyclic task assignments over statically shaped buffers.
 
 use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
 use core_alias::{
-    Add, Array, ArrayIrValue, ArrayType, Context, DataType, DimensionBounds, DimensionError, DimensionVariable,
-    MAX_DIMENSION_EXTENT, ProgramError, ReferenceRead, ReferenceWrite, Typed,
+    Add, Array, ArrayIrValue, ArrayType, Context, DataType, DimensionBounds, DimensionError, DimensionValue,
+    DimensionVariable, MAX_DIMENSION_EXTENT, ProgramError, ReferenceRead, ReferenceWrite, Typed,
 };
 use kernels_alias::{
-    BoundaryPolicy, Grid, GridAxis, GridError, KernelCallOperation, KernelDefinition, KernelError,
+    BlockMappingError, BoundaryPolicy, Grid, GridAxis, GridError, KernelCallOperation, KernelDefinition, KernelError,
     KernelInitializationError, KernelParameterAccess, MappingExpression, ParameterWindow,
 };
+
+/// Adds each task's index to the element selected by its block mapping, masking the final partial round.
+#[kernel(crate = "kernels_alias", grid(task = cyclic(WORKERS, x.shape()[0].div_ceil(WORKERS * CHUNK), CHUNK)))]
+fn enumerate<const WORKERS: usize, const CHUNK: usize>(
+    #[input(data_type = I32, rank = 1, block = [1], start = [task], boundary = masked)] x: &Array,
+    #[output(data_type = I32, shape = [x.shape()[0]], block = [1], index = [task], boundary = masked)] y: &mut Array,
+) {
+    y.store(x.load_or(0i32) + (task as i32));
+}
+
+#[test]
+fn test_kernel_cyclic_grid() {
+    let x = Array::vector((0i32..13).rev().collect()).unwrap();
+    let y = Array::vector(vec![12i32; 13]).unwrap();
+    let definition = enumerate::definition::<3, 2>(&x.r#type()).unwrap();
+    let grid = Grid::new(vec![
+        GridAxis::parallel(3).with_name("task").unwrap(),
+        GridAxis::sequential(3).with_name("task.round").unwrap(),
+        GridAxis::sequential(2).with_name("task.offset").unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(definition.operation().grid(), &grid);
+    for parameter in definition.operation().parameters() {
+        assert!(parameter.mapping().has_mixed_radix_tiling(&grid));
+        for (coordinates, index) in [([2, 1, 1], 11), ([0, 2, 0], 12), ([0, 2, 1], 13), ([2, 2, 1], 17)] {
+            let inputs = coordinates.map(|extent| DimensionValue::constant(extent).unwrap());
+            let window = parameter.mapping().evaluate(&inputs, &[13]).unwrap();
+            assert_eq!(window.starts(), &[index]);
+            assert_eq!(window.requires_mask(), index >= 13);
+        }
+    }
+    definition.verify_with_limit(0).unwrap();
+    let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+    assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+    assert_eq!(restored.interpret(vec![x.clone()], 18), Ok(vec![y.clone()]));
+    assert_eq!(enumerate::<3, 2, _>(&x), Ok(y));
+
+    let empty = Array::vector(Vec::<i32>::new()).unwrap();
+    let definition = enumerate::definition::<3, 2>(&empty.r#type()).unwrap();
+    assert_eq!(definition.operation().grid().static_extents(), Some(vec![3, 0, 2]));
+    assert_eq!(definition.interpret(vec![empty.clone()], 0), Ok(vec![empty]));
+}
+
+#[test]
+fn test_kernel_cyclic_grid_validation() {
+    /// Two rounds of three workers cover exactly six elements.
+    #[kernel(crate = "kernels_alias", grid(task = cyclic(3, 2)))]
+    fn fill<const N: usize>(#[output(data_type = I32, shape = [N], block = [1], index = [task])] y: &mut Array) {
+        y.store(ones::<i32>([1]));
+    }
+
+    assert_eq!(
+        fill::definition::<5>().unwrap().verify().map(|_| ()),
+        Err(KernelInitializationError::Mapping(BlockMappingError::OutOfBounds {
+            axis: 0,
+            start: 5,
+            limit: 6,
+            extent: 5,
+        })),
+    );
+    assert_eq!(
+        fill::definition::<7>().unwrap().verify().map(|_| ()),
+        Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
+    );
+
+    /// Two parallel workers would write the same element in each round.
+    #[kernel(crate = "kernels_alias", grid(task = cyclic(2, 2)))]
+    fn overlap(#[output(data_type = I32, shape = [2], block = [1], index = [task / 2])] y: &mut Array) {
+        y.store(ones::<i32>([1]));
+    }
+
+    assert_eq!(
+        overlap::definition().unwrap().verify().map(|_| ()),
+        Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
+    );
+
+    /// Adjacent tasks at a chunk boundary are incomparable even on a single worker. The round advances
+    /// but the offset goes back to zero, so tasks one and two cannot both write the middle element.
+    #[kernel(crate = "kernels_alias", grid(task = cyclic(1, 2, 2)))]
+    fn chunk_boundary(#[output(data_type = I32, shape = [3], block = [1], index = [(task + 1) / 2])] y: &mut Array) {
+        y.store(ones::<i32>([1]));
+    }
+
+    assert_eq!(
+        chunk_boundary::definition().unwrap().verify().map(|_| ()),
+        Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
+    );
+}
+
+#[test]
+fn test_kernel_cyclic_grid_batched() {
+    /// An omitted chunk size gives one task per worker per round.
+    #[kernel(crate = "kernels_alias", grid(task = cyclic(2, 2)))]
+    fn unchunked(
+        #[input(data_type = I32, rank = 1, block = [1], start = [task], boundary = masked)] x: &Array,
+        #[output(data_type = I32, shape = [x.shape()[0]], block = [1], index = [task], boundary = masked)]
+        y: &mut Array,
+    ) {
+        y.store(x.load_or(0i32) + (task as i32));
+    }
+
+    let vector = ArrayType::new_static(DataType::I32, [4]);
+    let definition = unchunked::definition(&vector).unwrap();
+    let key = definition.semantic_key().unwrap();
+    assert_eq!(key, enumerate::definition::<2, 1>(&vector).unwrap().semantic_key().unwrap());
+    assert_ne!(key, enumerate::definition::<1, 2>(&vector).unwrap().semantic_key().unwrap());
+    let batched = definition.batched(2, &[Some(0), Some(0)], 8).unwrap();
+    let input = Array::matrix(2, 4, (0i32..8).collect()).unwrap();
+    let expected = Array::matrix(2, 4, vec![0i32, 2, 4, 6, 4, 6, 8, 10]).unwrap();
+    assert_eq!(batched.interpret(vec![input], 8), Ok(vec![expected]));
+}
+
+#[test]
+fn test_kernel_cyclic_grid_prefetch() {
+    /// Ordinary axes on both sides of the cyclic axis keep their original logical coordinates.
+    #[kernel(crate = "kernels_alias", grid(row = symbolic(rows), task = cyclic(2, 1, 2), column = 2))]
+    fn shift(
+        #[prefetch(data_type = I32)] offset: &Array,
+        #[inout(data_type = I32, rank = 2, block = [1, 1], index = [row, task * 2 + column + offset])] x: &mut Array,
+    ) {
+        x.store(x.load() + (row as i32) + (task as i32) + (column as i32));
+    }
+
+    let x = Array::matrix(2, 9, vec![0i32; 18]).unwrap();
+    let offset = Array::scalar(1i32).unwrap();
+    let rows = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(3)).unwrap());
+    let definition = shift::definition(&offset.r#type(), &x.r#type(), &rows).unwrap();
+    let definition = definition.specialize_grid(&[2, 2, 1, 2, 2]).unwrap().specialize_prefetch(&[offset]).unwrap();
+    let expected = Array::matrix(2, 9, vec![0i32, 0, 1, 1, 2, 2, 3, 3, 4, 0, 1, 2, 2, 3, 3, 4, 4, 5]).unwrap();
+    assert_eq!(definition.interpret(vec![x], 16), Ok(vec![expected]));
+}
 
 /// Increments each selected cell once per sequential step. The row and step axes have the same extent but
 /// independent coordinates. The column axis takes a second extent.

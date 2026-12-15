@@ -243,15 +243,16 @@
 //!
 //! ## Declaring a Grid
 //!
-//! A `grid(...)` argument declares the grid explicitly instead, with one named axis per entry, each of which is
-//! parallel unless it is declared as `sequential(extent)`. Each parameter then declares its window with `block` and
-//! either `index`, whose entries are block indices over the grid axes, or `start`, whose entries are element starts,
-//! and optionally with `boundary = masked`. Inside the body, the axis names are the grid coordinates of the current
-//! program. The programs along a sequential axis run in order and may carry a write-only output window from one step
-//! to the next, so a body that initializes its window when the coordinate of that axis is zero (e.g., `if k == 0`)
-//! and accumulates into it at every step computes a sequentially carried reduction. A masked window is loaded with
-//! `load_or(fill)`, which fills its padding elements, and `accumulate` publishes only its valid elements. The following
-//! kernel multiplies a 3 by 3 matrix with a 3 by 2 matrix in blocks of 2 by 2 elements, so both the output blocks and
+//! A `grid(...)` argument declares the grid explicitly. An ordinary axis is parallel by default. Use
+//! `sequential(extent)` to run its programs in order or `cyclic(workers, rounds)` to distribute independent tasks over
+//! parallel workers in sequential rounds. Each parameter then declares its window with `block` and either `index`,
+//! whose entries are block indices over the grid axes, or `start`, whose entries are element starts, and optionally
+//! with `boundary = masked`. Inside the body, the axis names are the grid coordinates of the current program. The
+//! programs along a sequential axis run in order and may carry a write-only output window from one step to the next,
+//! so a body that initializes its window when the coordinate of that axis is zero (e.g., `if k == 0`) and accumulates
+//! into it at every step computes a sequentially carried reduction. A masked window is loaded with `load_or(fill)`,
+//! which fills its padding elements, and `accumulate` publishes only its valid elements. The following kernel
+//! multiplies a 3 by 3 matrix with a 3 by 2 matrix in blocks of 2 by 2 elements, so both the output blocks and
 //! the blocks of the contraction axis are partial at the edges.
 //!
 //! ```rust
@@ -461,7 +462,8 @@
 //! whole invocation. The schedule explorers [`KernelDefinition::interpret_interleavings`] and
 //! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points and check an upper bound
 //! on replay steps per interleaving against any step cap before replay. They either bound the exhaustive count of
-//! interleavings or sample a requested number of schedules deterministically.
+//! interleavings or sample a requested number of schedules deterministically. Under the same limits,
+//! [`KernelDefinition::interpret_interleaving`] validates and replays a specific [`KernelInterleaving::order`].
 //!
 //! # Transforms, Identity, and Debugging
 //!
@@ -568,13 +570,15 @@ pub use validation::{
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
 /// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
+/// [`CyclicAxis`](authoring::CyclicAxis) computes the same task index in block mappings and the kernel body.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output, kernel_unroll_iteration,
+        CyclicAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output,
+        kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;
 }

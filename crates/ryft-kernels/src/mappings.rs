@@ -445,6 +445,29 @@ impl BlockMapping {
         used_instructions.iter().all(|&used| used).then_some(input_indices)
     }
 
+    /// Returns the number of consecutive block positions along each array axis for a recognized tiling. The starts
+    /// along an axis are multiples of the block extent, starting at zero. For example, four workers visiting three
+    /// rounds of complete rows have counts `[12, 1]`, regardless of the row width.
+    ///
+    /// Use the owning call's grid after specialization. Both [separable](Self::tiling_axes) and
+    /// [mixed-radix](Self::has_mixed_radix_tiling) starts are supported. Returns [`None`] for other expressions,
+    /// unbound mapping inputs or dynamic grid sizes. Constant zero starts count as one position. A separable axis
+    /// indexed by an empty grid axis has zero positions. The counts bound each axis independently, so they do not
+    /// prove coverage or disjointness. The caller must check the final block against the array shape.
+    pub fn tiling_counts(&self, grid: &Grid) -> Option<Vec<usize>> {
+        if grid.axes().len() != self.program.input_ids().len() {
+            return None;
+        }
+
+        if let Some(axes) = self.tiling_axes() {
+            let extents = grid.static_extents()?;
+            return Some(axes.into_iter().map(|axis| axis.map_or(1, |index| extents[index])).collect());
+        }
+
+        let mut counts = Vec::with_capacity(self.block_shape.len());
+        self.visit_mixed_radix_tiling(grid, |count| counts.push(count)).then_some(counts)
+    }
+
     /// Proves that the nonempty static `grid` tiles a rectangle of disjoint logical blocks starting at the origin,
     /// combining two or more coordinates into at least one block index. For example, with four workers,
     /// `worker + 4 * step` assigns consecutive blocks to successive workers and then starts the next group.
@@ -458,6 +481,11 @@ impl BlockMapping {
     /// can use this proof to rule out overlapping windows across iterations. Qualification must still check the array
     /// bounds, masking policy and coverage of the actual array.
     pub fn has_mixed_radix_tiling(&self, grid: &Grid) -> bool {
+        self.visit_mixed_radix_tiling(grid, |_| {})
+    }
+
+    /// Reports each axis as its digits are checked. Discard every count if a later check fails.
+    fn visit_mixed_radix_tiling(&self, grid: &Grid, mut visit: impl FnMut(usize)) -> bool {
         let Some(extents) = grid.static_extents() else { return false };
         if extents.len() < 2 || extents.len() != self.program.input_ids().len() || extents.contains(&0) {
             return false;
@@ -489,6 +517,7 @@ impl BlockMapping {
         for (&output, &block) in self.program.output_ids().iter().zip(&self.block_shape) {
             if constant(output) == Some(0) {
                 used[output.index()] = true;
+                visit(1);
                 continue;
             }
 
@@ -545,6 +574,9 @@ impl BlockMapping {
 
                 span = limit;
             }
+
+            // A non-constant output uses at least one digit. Its first stride proves a positive block size.
+            visit(span / block);
         }
 
         mixed
@@ -1989,6 +2021,24 @@ mod tests {
         // A non-zero block index folds to a non-zero constant start, which the proof does not describe.
         let values = [8, 2].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mapping.specialize(&values).unwrap().tiling_axes(), None);
+    }
+
+    #[test]
+    fn test_block_mapping_tiling_counts() {
+        let grid = Grid::new(vec![GridAxis::parallel(3), GridAxis::sequential(2)]).unwrap();
+        let index = GridCoordinate(1) * Constant(3) + GridCoordinate(0);
+        let mapping = indexed_mapping(&grid, vec![4, 128], vec![index, Constant(0)]);
+        assert_eq!(mapping.tiling_counts(&grid), Some(vec![6, 1]));
+        let diagonal = indexed_mapping(&grid, vec![1, 2], vec![GridCoordinate(0), GridCoordinate(0)]);
+        assert_eq!(diagonal.tiling_counts(&grid), Some(vec![3, 3]));
+        let empty = Grid::new(vec![GridAxis::parallel(0), GridAxis::sequential(2)]).unwrap();
+        assert_eq!(diagonal.tiling_counts(&empty), Some(vec![0, 0]));
+        assert_eq!(mapping.tiling_counts(&empty), None);
+        assert_eq!(diagonal.tiling_counts(&Grid::new(vec![]).unwrap()), None);
+
+        let gap = GridCoordinate(1) * Constant(4) + GridCoordinate(0);
+        let mapping = indexed_mapping(&grid, vec![1, 4], vec![Constant(0), gap]);
+        assert_eq!(mapping.tiling_counts(&grid), None);
     }
 
     #[test]

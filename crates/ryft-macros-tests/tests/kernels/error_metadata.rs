@@ -199,4 +199,13 @@ fn inline_extent(input: &Array) -> Array {
     ones::<i32>([input])
 }
 
+#[kernel(crate = "ryft_kernels", grid(task = cyclic(2)))]
+fn missing_rounds(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(task = parallel(cyclic(2, 3))))]
+fn nested_policy(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
+#[kernel(crate = "ryft_kernels", grid(task = cyclic(2, 3, task)))]
+fn dynamic_chunk(#[inout(data_type = I32, rank = 1)] state: &mut Array) {}
+
 fn main() {}

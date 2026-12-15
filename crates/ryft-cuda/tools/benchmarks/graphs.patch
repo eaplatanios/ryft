@@ -1,0 +1,42 @@
+--- a/src/graphs.rs
++++ b/src/graphs.rs
+@@ -65,2 +65,5 @@
+     executable: Option<NonNull<ffi::CUgraphExec_st>>,
++
++    /// Borrowed replay target in the isolated benchmark. Destruction always uses the owned executable.
++    replay_target: Option<NonNull<ffi::CUgraphExec_st>>,
+
+@@ -142,2 +145,3 @@
+             executable: None,
++            replay_target: None,
+             pending: false,
+@@ -174,2 +178,20 @@
+
++    /// Identifies this capture and its private scratch allocation in the crossover benchmark.
++    pub fn benchmark_binding(&self) -> (*mut std::ffi::c_void, Option<u64>) {
++        (self.executable.unwrap().as_ptr().cast(), self.scratch)
++    }
++
++    /// Selects a borrowed executable so both host paths can submit the same graph.
++    ///
++    /// # Safety
++    ///
++    /// Supply a live executable with identical kernels, bindings, stream and context. Switch only after
++    /// synchronization and retain both owners until all submissions have completed.
++    pub unsafe fn select_benchmark_target(&mut self, target: *mut std::ffi::c_void) {
++        self.replay_target = Some(NonNull::new(target.cast()).unwrap());
++
++        // The other wrapper may submit our own executable. Drain on teardown even if its submission fails.
++        self.pending = true;
++    }
++
+     /// Enqueues one replay on the captured stream. Repeated launches are ordered on that stream, including
+@@ -198,3 +220,3 @@
+         let stream = self.preflight(true)?;
+-        let executable = self.executable.unwrap();
++        let executable = self.replay_target.unwrap();
+         self.pending = true;
+@@ -366,2 +388,3 @@
+         self.executable = Some(executable);
++        self.replay_target = Some(executable);
+         self.pending = true;
