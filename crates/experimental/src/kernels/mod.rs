@@ -3555,7 +3555,7 @@ mod triton {
         )
         .unwrap();
         let rocm = RocmKernelArtifact::new(
-            Arc::from(include_bytes!("../../../ryft-rocm/src/fixtures/vector-gfx942.hsaco").as_slice()),
+            Arc::from(include_bytes!("../../../ryft-rocm/tests/fixtures/vector-gfx942.hsaco").as_slice()),
             "ryft_kernel",
             "gfx942",
             3,

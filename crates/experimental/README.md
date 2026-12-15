@@ -6,7 +6,12 @@ _Integration Tests and Benchmarks for GPU Kernels_
 
 ---
 
-This unpublished crate contains test-only integration seam probes. It does not expose supported runtime APIs.
+This unpublished crate tests how Ryft compiles and runs [portable kernels](#portable-kernels). It exposes no
+supported runtime APIs. Start with the [GPU checks](#checking-gpu-results) to compare results with the interpreter.
+The [decode experiments](#comparing-single-gpu-decode-regions) compare implementations. The
+[request benchmarks](#selecting-warmed-kernels-under-changing-load) measure how they handle changing workloads.
+
+## GPU Integration Tests
 
 The cuTile CUDA probe exports a cubin and a JSON metadata record with `tools/cutile/export_vector_add.py`. The test
 consumes both `RYFT_CUTILE_CUBIN` and `RYFT_CUTILE_METADATA`, validates the artifact checksum, ELF architecture, and
@@ -14,7 +19,7 @@ launch contract, launches it through `ryft-cuda` using its production XLA FFI ad
 re-executes it after serializing and reloading the enclosing executable. It runs when
 `RYFT_PJRT_RUN_CUTILE_SEAM_PROBE=1` and the `cuda-13` feature are set.
 
-The Mosaic GPU probes (`src/jax/mosaic_gpu.rs`) build a vector-add and a tiled-matmul kernel through typed `ryft-mlir`
+The [Mosaic GPU probes](src/jax/mosaic_gpu.rs) build a vector-add and a tiled-matmul kernel through typed `ryft-mlir`
 constructors following the pinned JAX host ABI, serialize them with the `mosaic_gpu-serde` pass, and embed the
 bytecode in a StableHLO `custom_call @mosaic_gpu_v2`. Module construction, serialization, binary round trips, and
 program construction are tested portably; compilation, execution, AOT reload, PTX dump evidence
@@ -121,7 +126,7 @@ axis, interior and nested batch axes, copies from a shared input, updates to two
 with 19 tokens in one split. These checks and the separate merge kernels fall outside the eight source cases used
 for the admission count.
 
-### Selecting and reloading an implementation
+### Selecting and Reloading an Implementation
 
 Run the [attention comparison](src/kernels/selection.rs) with the three adapter switches above and the
 [projection comparison](../ryft-experiments/src/inkling2_decode/benchmark.rs) with cuTile. Build the test
@@ -146,7 +151,7 @@ the normalized result. The second uses synthetic `BF16` weights at reduced and M
 stays on the ordinary path. A reload rechecks live eligibility and results. Once published, the same selection
 can serve repeated requests without going through preparation again.
 
-### Comparing independently written kernels
+### Comparing Independently Written Kernels
 
 Use [the Rust fixture test](src/kernels/comparison.rs) to freeze all seven workloads. The interpreter checks
 the scalar references before export. Inputs include partially occupied product tiles, repeated routes, empty
@@ -201,7 +206,7 @@ previously allocated pools. It cannot be attributed exclusively to one kernel.
   selection API also compares different definitions and multi-launch regions and validates their output
   and state contracts.
 
-### Checking finite tile pipelines
+### Checking Finite Tile Pipelines
 
 The [tile comparison](src/kernels/tiles.rs) checks direct loads, one scratch slot, two slots with a drain
 before each new issue and two slots allowing two pending groups. Both two-slot forms can issue the next copy
@@ -220,7 +225,7 @@ Use a separate Nsight Systems run to inspect kernel durations, registers and sha
 seven waits with one group remaining, the final drain and the assembler's spill counts. These prove the
 schedule was emitted. They do not measure the number of cycles during which a transfer overlapped arithmetic.
 
-### Scaling a matrix reduction
+### Scaling a Matrix Reduction
 
 The [matrix experiment](src/kernels/matrix.rs) holds the grid at 1,024 independent products of shape
 `[8, K] × [K, 16]`. The `BF16` inputs have 2, 4, 8, 16, 24 or 32 contracting tiles of width 16. `F32` accumulation
@@ -266,7 +271,7 @@ timeout 600 "$test_binary" kernels::matrix::test_ --skip kernels::matrix::test_s
   --skip kernels::matrix::test_completion_on_cuda --test-threads=1
 ```
 
-### Comparing completion waits
+### Comparing Completion Waits
 
 With the same device settings, compare waits for the ordinary loop at two and 24 tiles. Each process rotates
 through all six orders of three policies on one reloaded executable per size. The `matrix_completion` records
@@ -330,7 +335,7 @@ inputs happen outside the measured intervals. The runner separately times stagin
 combined serialization and reload step. The lowest observed median refers to synchronized execution for these
 inputs on this device. The DGX Spark comparison reported the observed ranges for both attention loops.
 
-### Comparing Single-GPU Decode Regions
+## Comparing Single-GPU Decode Regions
 
 The [megakernel experiment](src/kernels/megakernel.rs) compares [ordinary XLA](src/kernels/attention_xla.rs)
 with three explicit implementations of paged attention for one decode token. Each takes the same five inputs
@@ -372,7 +377,7 @@ the paired samples in round order. The median and 95th percentile include host d
 synchronization. Inputs stay on the device and readback occurs outside the timer. The runner reports staging,
 lowering, compilation and the combined serialization and reload step separately.
 
-### Sweeping static workers and page schedules
+### Sweeping Static Workers and Page Schedules
 
 The [worker test](src/kernels/workers.rs) assigns task `worker + workers * step` to each program and masks
 the final group. It compares a direct launch with three worker counts. A separate two-stream control changes
@@ -413,7 +418,7 @@ name, the analyzer preserves the label and warns only after an independent adapt
 sequence of launch geometries and allocations. Otherwise it rejects the trace. Keep profiled samples
 separate from ordinary host timings.
 
-### Projecting the attention output
+### Projecting the Attention Output
 
 The [projection comparison](src/kernels/projections.rs) adds the same resident
 `BF16[hidden, groups × 512]` weight to each attention workload. Ordinary XLA and three smaller attention
@@ -443,7 +448,7 @@ Four marker copies delimit validation, the resident calls and a second validatio
 the repeated launch sequences before reporting intervals and per-launch resources. `partial_bytes` counts
 the `F32` projection partials. `temporary_bytes` comes from the entire executable. The two can overlap.
 
-### Comparing independent task schedulers
+### Comparing Independent Task Schedulers
 
 The [Rust model](src/kernels/queue.rs) enumerates finite claim and completion orders. The standalone
 [CUDA experiment](tools/megakernel_queue.cu) compares scheduling costs on a weighted `BF16` value reduction
@@ -504,7 +509,7 @@ selects the fastest static median independently in each process and gives p95 fo
 A positive gain means the queue was faster. Compare policies within this harness because the runtimes and
 buffer ownership differ from Ryft's.
 
-### Timing submission and completion
+### Timing Submission and Completion
 
 The [timeline test](src/kernels/timeline.rs) adds a fifth program, doubling the query tensor. The control
 produces the same number of output bytes as the attention programs. Run the following with the three adapter
@@ -530,7 +535,7 @@ Pass that run's log and `--trace <export.sqlite>` to the script. It checks the f
 each side, the caller thread, kernel counts and custom launch grids. It rejects a changed launch pattern.
 Driver duration, time from launch API entry to GPU start, GPU activity and host blocking can overlap.
 
-### Appending and reading a paged cache
+### Appending and Reading a Paged Cache
 
 Run the [cache comparison](src/kernels/cache.rs) with the same adapter switches and disabled graph capture.
 
@@ -553,7 +558,7 @@ inside a complete decoder step. It keeps immutable prefixes for timing and does 
 
 See the [megakernel plan](../../plan-megakernels.md) for the measured envelope, limitations and next experiments.
 
-### Selecting warmed kernels under changing load
+## Selecting Warmed Kernels Under Changing Load
 
 The [traffic test](src/kernels/traffic.rs) compares ordinary XLA, two explicit kernels and a catalog that selects
 the kernels for a full batch with stable membership. Use the [GPU switches](#checking-gpu-results) for the
@@ -581,7 +586,7 @@ as below with the traffic test and capture disabled. Supply `--trace traffic.sql
 It verifies the input transfers, weight replacements, output readbacks and explicit kernels of each step.
 The reported uncovered interval includes host stalls. It cannot attribute their cause.
 
-### Batching inputs and replacing pages
+### Batching Inputs and Replacing Pages
 
 The [page test](src/kernels/pages.rs) repeats the same 39 ticks with three storage and submission policies.
 `Direct` uploads seven inputs separately. `Batched` uses one [input batch](../ryft-kernels/src/inputs.rs)
@@ -614,7 +619,7 @@ interval includes the two policy changes while earlier calls are outstanding. Us
 to count explicit transfers and launches. The [analyzer](tools/megakernel_pages.py) checks their order, byte
 sizes and grids and rejects a whole-pool copy on the paged path. Kernel memory accesses are outside those counts.
 
-### Reusing host buffers for asynchronous transfers
+### Reusing Host Buffers for Asynchronous Transfers
 
 Run the [transfer test](src/kernels/pages.rs) with the same binary and adapter switches as the
 [page comparison](#batching-inputs-and-replacing-pages). All policies share the three warmed row masks.
@@ -646,7 +651,7 @@ from timing. Queued readback moves the cost of submitting the copy into dispatch
 interval. Compare entire steps. The CUDA trace measures actual overlap separately from the gap between the last
 kernel and the readback. A negative gap alone can also indicate a copy between kernels.
 
-### Overlapping independent requests
+### Overlapping Independent Requests
 
 Use the same binary and adapter switches as the [page comparison](#batching-inputs-and-replacing-pages).
 The [overlap test](src/kernels/overlap.rs) runs each warmed program with a
@@ -688,7 +693,7 @@ kernels and separately with all kernels. Combined fractions count simultaneous c
 updates. A request's own kernel depends on its upload and precedes its readback, so intersections with explicit
 kernels measure overlap across requests. A full host queue alone gives no such guarantee.
 
-### Dispatching short kernels concurrently
+### Dispatching Short Kernels Concurrently
 
 Hold the [independent page workload](#overlapping-independent-requests) at depth four. Compare inline
 submission with four reusable [scoped workers](../ryft-kernels/src/pipeline.rs). Repeat both policies with
@@ -717,7 +722,7 @@ includes the callback. With four workers the callback can run after handoff, so 
 host dispatch. Compare arrival through delivery or discard, total elapsed time and the separate device
 intersections. Validation compares every readback byte across policies, including rejected speculation.
 
-### Measuring prepared dispatch
+### Measuring Prepared Dispatch
 
 Keep the four independent request streams and depth four. The
 [held-out comparison](src/kernels/pages.rs) changes token values and preserves the masks, shared prefix,
@@ -746,7 +751,7 @@ thread and callback when possible. PJRT can issue copies on a different thread. 
 tick, the analyzer uses clock bounds, dependencies and copy counts to enumerate possible owners. It counts
 a copy as inferred only when every feasible assignment agrees. Unattributed work stays in the window total.
 
-### Sharing a submission across requests
+### Sharing a Submission Across Requests
 
 The [submission test](src/kernels/pages.rs) uses four new streams with the same arrival and cancellation
 schedule. It compares four inline calls, four workers and one invocation for all four requests. Each tick
@@ -776,7 +781,7 @@ timings separate from the unprofiled results. The submission timer covers page b
 before the dependent copy. The per-request figure divides the median invocation time by the number of
 requests in it. Worker submissions can overlap. Compare whole-request latency and throughput independently.
 
-### Checking partial groups and cancellation
+### Checking Partial Groups and Cancellation
 
 The [fixed-width test](src/kernels/service.rs) stages two calls to the same binary recurrence. It packs
 one or two active lanes into the same input buffer. Each invocation sends two selected IDs and two scores
@@ -791,7 +796,7 @@ With the release test binary and CUDA environment from the preceding section, ru
 RYFT_PJRT_RUN_TRITON_KERNELS=1 timeout 600 "$test_binary" kernels::service:: --nocapture --test-threads=1
 ```
 
-### Checking graph replay
+### Checking Graph Replay
 
 The [replay test](src/kernels/replay.rs) keeps a fixed executable signature while the page map, valid lengths,
 weights and buffer addresses change. Build the test binary with the features above, then run it directly so
@@ -838,7 +843,7 @@ python3 "$counter" kernels.csv --raw raw.csv > counters.csv
 A permission failure or a missing metric leaves the measurement open. Logical transfer sizes and Nsight
 Systems intervals cannot determine DRAM traffic or warp stalls.
 
-### Mosaic GPU
+## Mosaic GPU
 
 After building the CUDA plugin, run the original native cases with
 `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 cargo test -p ryft-experimental --features mosaic-gpu,cuda-13 kernels::gpu`.
@@ -908,7 +913,7 @@ RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE=1 \
     )
   ```
 
-### cuTile
+## cuTile
 
 The cuTile adapter experiments reuse the same `vector_add`, `sum`, and partial-tile `matmul` macro definitions and
 independent scalar/interpreter oracles as Mosaic. Additional cases exercise two ordered updates through one
@@ -940,3 +945,18 @@ Verify the conversion and precision checks with
 [inkling]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md#profiling-a-resident-inkling-2-step
 [tileiras]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity
+
+#### License
+
+<sup>
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
+</sup>
+
+<br>
+
+<sub>
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+</sub>

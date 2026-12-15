@@ -4,13 +4,22 @@ version = "0.0.1"
 readme = "README.md"
 description = "ROCm kernel loading and execution support for Ryft."
 keywords = ["ryft", "rocm", "gpu", "kernel", "hip"]
+include = [
+    "src/**/*",
+    "tests/fixtures/*.hsaco",
+    "Cargo.toml",
+    "CHANGELOG.md",
+    "README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
+]
 
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
-include.workspace = true
 
 [features]
 default = []

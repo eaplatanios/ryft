@@ -111,6 +111,20 @@ pub trait KernelPending {
     /// Returns the submission failure once the whole request has drained.
     fn r#await(self) -> Result<Self::Output, Self::Error>;
 
+    /// Drains this submission without publishing the result. The default discards the returned output and any
+    /// publication rights it owns. Backends that publish into resident storage during [`Self::await`] must override
+    /// this method to keep those writes inaccessible.
+    ///
+    /// # Errors
+    ///
+    /// Returns execution failures after draining the submission.
+    fn cancel(self) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
+        self.r#await().map(drop)
+    }
+
     /// Waits for this submission, polling for up to `budget` before blocking. Between unsuccessful polls the calling
     /// thread yields to other runnable threads. On an idle core it can still use the entire core during that interval.
     /// Use this for short calls where waking the caller adds measurable latency.
@@ -264,15 +278,16 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     pub fn try_complete(&mut self) -> Option<(K, Result<S::Output, S::Error>)> {
         let index = self.pending.iter_mut().position(|(_, request)| request.ready(&mut self.slots))?;
         let (key, request) = self.pending.remove(index).unwrap();
-        Some((key, request.wait(&mut self.slots)))
+        Some((key, request.submission(&mut self.slots).r#await()))
     }
 
     /// Collects a ready request as in [`Self::try_complete`]. If none is ready, waits for the oldest submission.
     /// Returns [`None`] only when the pipeline is empty. A failed request leaves other submissions intact.
     #[inline]
     pub fn complete(&mut self) -> Option<(K, Result<S::Output, S::Error>)> {
-        self.try_complete()
-            .or_else(|| self.pending.pop_front().map(|(key, request)| (key, request.wait(&mut self.slots))))
+        self.try_complete().or_else(|| {
+            self.pending.pop_front().map(|(key, request)| (key, request.submission(&mut self.slots).r#await()))
+        })
     }
 
     /// Collects the first ready request, polling the queue for up to `budget` before falling back to
@@ -298,7 +313,7 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     pub fn cancel(&mut self, key: &K) -> Option<Result<(), S::Error>> {
         let index = self.pending.iter().position(|(other, _)| other == key)?;
         let (_key, request) = self.pending.remove(index).unwrap();
-        Some(request.wait(&mut self.slots).map(drop))
+        Some(request.submission(&mut self.slots).cancel())
     }
 
     /// Checks key and capacity before packing. Only a successful handoff consumes a queue entry.
@@ -449,7 +464,7 @@ impl<K, S: KernelPending> Drop for KernelPipeline<K, S> {
     fn drop(&mut self) {
         // Keep even the key alive through completion. It can own request-specific resources.
         for (_key, request) in self.pending.drain(..) {
-            drop(request.wait(&mut self.slots));
+            drop(request.submission(&mut self.slots).cancel());
         }
     }
 }
@@ -588,12 +603,16 @@ where
     fn r#await(mut self) -> Result<Self::Output, Self::Error> {
         self.take().ok_or_else(dispatch_failure)??.r#await()
     }
+
+    fn cancel(mut self) -> Result<(), Self::Error> {
+        self.take().ok_or_else(dispatch_failure)??.cancel()
+    }
 }
 
 impl<S: KernelPending> Drop for KernelDispatch<S> {
     fn drop(&mut self) {
         if let Some(Ok(submission)) = self.take() {
-            drop(submission.r#await());
+            drop(submission.cancel());
         }
     }
 }
@@ -645,15 +664,15 @@ impl<S: KernelPending> Request<S> {
         !matches!(submission.is_ready(), Ok(false))
     }
 
-    /// Drains both stages even if the pipeline has never been polled.
-    fn wait(self, slots: &mut [DispatchSlot<S>]) -> Result<S::Output, S::Error> {
+    /// Completes the host stage before the caller awaits or cancels the device submission.
+    fn submission(self, slots: &mut [DispatchSlot<S>]) -> S {
         match self {
-            Self::Submitted(submission) => submission.r#await(),
+            Self::Submitted(submission) => submission,
             Self::Worker(index) => {
                 let slot = &mut slots[index];
                 let submission = slot.receiver().recv().unwrap();
                 slot.busy = false;
-                submission.r#await()
+                submission
             }
         }
     }
@@ -1054,6 +1073,50 @@ mod tests {
         assert_eq!(pipeline.cancel(&1), Some(Ok(())));
         assert_eq!(pending.is_ready(), Ok(true));
         assert_eq!(pipeline.complete(), None);
+    }
+
+    #[test]
+    fn test_kernel_pipeline_cancel_resident_output() {
+        /// Awaiting publishes resident writes immediately. Discarding the returned unit cannot undo publication.
+        struct Resident(Arc<AtomicBool>);
+
+        impl KernelPending for Resident {
+            type Output = ();
+            type Error = ProgramError;
+
+            fn is_ready(&self) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            fn r#await(self) -> Result<(), Self::Error> {
+                // Ordinary completion leaves the cancellation flag unset.
+                Ok(())
+            }
+
+            fn cancel(self) -> Result<(), Self::Error> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (batch, input) = batch();
+        for count in [0, 1] {
+            thread::scope(|scope| {
+                let mut pipeline = KernelPipeline::prepared(&batch, 2).unwrap();
+                let workers = pipeline.dispatcher(scope, count).unwrap();
+                let drained = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
+                for (key, flag) in drained.iter().enumerate() {
+                    let flag = Arc::clone(flag);
+                    let submit = move |_| Ok(Resident(flag));
+                    assert_eq!(pipeline.try_dispatch(&workers, &batch, key, &[&input], submit), Ok(true));
+                }
+                assert_eq!(pipeline.cancel(&0), Some(Ok(())));
+                assert!(drained[0].load(Ordering::SeqCst));
+                assert!(!drained[1].load(Ordering::SeqCst));
+                drop(pipeline);
+                assert!(drained[1].load(Ordering::SeqCst));
+            });
+        }
     }
 
     #[test]

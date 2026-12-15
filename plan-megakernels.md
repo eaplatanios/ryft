@@ -9,8 +9,9 @@ direct measurement of copy and compute overlap remain open.
 [Phase 5](#phase-5--rotating-buffers-and-warp-specialization) now has bounded tile loops and a verified
 Mosaic copy path. The [B200 qualification](#b200-qualification) adds fixed series of tensor memory products,
 bounded shared storage and optional producer warps. [Phase 6](#phase-6--bounded-persistent-workers) adds
-checked cyclic grids and exact schedule replay. Both machines favor static assignment. A two-GPU experiment
-supports pursuing a CUDA provider in Phase 8. Hardware qualification still needs Hopper and AMD GPUs.
+checked cyclic grids and exact schedule replay. Both machines favor static assignment.
+[Phase 8](#phase-8--one-native-device-communication-path) now has an explicit two-rank CUDA provider.
+Hardware qualification still needs Hopper and AMD GPUs.
 The [Phase 7 kernel checks](#kernel-prerequisites-for-phase-7) pass on the Spark with
 full F32 operand precision for ordinary F32 dots. The service comparison remains open.
 Keep Inkling 2 Mini as a benchmark workload.
@@ -35,7 +36,7 @@ This plan numbers new work independently. It does not reset any completed stage.
 | 5     | Rotating tile loop and warp roles          | Bounded warp roles tested on B200    |
 | 6     | Persistent workers within a launch         | Static workers, dynamic claims gated |
 | 7     | Full-checkpoint service qualification      | 1–3, selected profile and service    |
-| 8     | Native device communication                | Two-rank B200 control passed         |
+| 8     | Native device communication                | Two-rank B200 provider qualified     |
 | 9     | Automatic outlining                        | Conditional on recurring regions     |
 
 - **First milestone.** Build 1–4. Start 2A and 3A alongside 1A so the baseline precedes optimization. Measure
@@ -125,6 +126,8 @@ ordinary down unless a new comparison clears the [existing gate](#projection-bou
 
 ### 2B — Shorten the measured path
 
+- [x] [Measure host completion](#b200-qualification) separately from launch and output checks. Publish the
+      PJRT fence result once after cleanup and reuse a resident input's layout after every local buffer agrees.
 - [x] Reuse validated placement, checks, packet offsets, binding layout and destination slots where lifetime
       permits. Keep per-request key and generation checks. Compare inline, scoped workers and a prepared path.
       Bound host allocations and completion bookkeeping. Reclaim each slot after the last transport user.
@@ -306,19 +309,25 @@ Keep this work in the existing crates. Do not add a serving runtime to qualify a
 
 ## Phase 8 — One native device communication path
 
-**The [two-rank B200 control](#b200-qualification) passed.** A native CUDA provider still needs the
-lifetime and failure contracts below. Keep the ordinary XLA collective as the baseline.
-The existing [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
-coordinates host transfers and can supply a correctness control.
+**Qualified for [one local B200 pair](#b200-qualification).** The optional
+[CUDA provider](crates/ryft-cuda/src/collectives/mod.rs) owns both ranks and issues NCCL and cuBLAS
+calls from one host thread. One ordered pair of distinct devices, one width and one input generation
+describe every participant. Upload completes before either rank can submit. Each submission holds
+exclusive access until both completion events succeed or both ranks are quarantined.
+[Pipeline cancellation](crates/ryft-kernels/src/pipeline.rs) drains work without publishing either result.
+
+Keep ordinary XLA as the baseline. The [distributed wrapper](crates/ryft-xla/src/kernels/distributed.rs)
+still coordinates host transfers. This qualification covers a fixed library composition. It does not
+add a device-side collective to `#[kernel]`, extend local-mesh admission, or cover independent processes.
 
 - [x] Pick one supported CUDA topology, two local ranks and one tiled all-gather plus product. Compare
       explicit XLA communication, separate communication and compute, and overlapped execution. Include a
       [Pallas collective comparison](https://docs.jax.dev/en/latest/pallas/gpu/collective_matmul.html)
       only with compatible hardware and semantics.
-- [ ] Keep registration, context ownership and release in the CUDA provider. Agree on participants,
+- [x] Keep registration, context ownership and release in the CUDA provider. Agree on participants,
       transport, generation, shape, ordering and collective sequence before touching peer storage. Verify
       remote visibility, progress and explicit completion. Keep device pointers out of persistent artifacts.
-- [ ] Test mismatched ranks, skew, missing participants, cancellation, failure during issue, unknown
+- [x] Test mismatched ranks, skew, missing participants, cancellation, failure during issue, unknown
       completion, replay rebuild and coordinated teardown. Quarantine uncertain resources until reclamation
       is safe. Keep native local-mesh checks intact for ordinary kernels.
 
@@ -1182,6 +1191,16 @@ A separate failure in Triton’s maximum reduction came from selecting a target-
 SM100. The explicit combiner passed F16 and F32 tests with NaNs on either side and both signs of zero.
 Hopper WGMMA, ROCm and execution of block-scaled products remain separate qualifications.
 
+**cuTile matrix selection.** On SM100, ordinary `.dot::<f32>` on BF16 inputs lowers to Tile IR
+`mmaf`. With matching CUDA 13.3 and 13.4 assembler, NVVM and PTX assembler packages, disassembly
+showed one `UTCHMMA` for [128, 16] × [16, 32], two for [128, 32] × [32, 128] and four for
+[128, 64] × [64, 128]. The [32, 32] square case used `HMMA` instead. With 13.3, a single product
+and the sum of two products at the first shape passed the same integer reference after reload and
+input replacement. Profiled median device spans were 2.99 and 3.60 µs over 32 calls each.
+The compiler selected the instructions. Ryft's cuTile lowering does not expose Mosaic's explicit
+accumulator lifetime, transfer barriers or producer warp assignment. Keep these controls distinct
+when comparing schedules. Installing NVVM 13.5 alongside either older assembler failed at PTX assembly.
+
 **Authoring and storage.** A helper can take fixed arrays of shared references in an ordinary Rust call.
 The macro checks each element against every other borrow in the call. For example, the
 [Mosaic helper](crates/ryft-mosaic/README.md) accepts
@@ -1271,6 +1290,29 @@ With a 1 ms polling budget, the shared program submitted in 24.33 µs and waited
 in 27.51 µs and waited 45.26 µs. The wait ends when the execution returns its outputs. Total time includes
 checking each output buffer. Both benefit from bounded polling, which can occupy a CPU core. Keep it
 optional. A lower device span alone does not justify switching the caller to the authored kernel.
+
+**Host completion follow-up.** A [PJRT fence](crates/ryft-pjrt/src/programs.rs) now publishes one
+immutable result after the last dependency and native cleanup. Polling no longer takes the callback
+lock. This change alone did not reliably shorten device calls. [XLA arrays](crates/ryft-xla/src/arrays/mod.rs)
+now remember an executable layout only after every local input buffer has matched it. This saves a layout
+conversion and buffer queries on repeated submissions. Output readiness, donation and failure checks remain.
+
+Twelve before/after process pairs alternated build order and program order on one B200. Each used the
+same 256-column test, 96 calls per policy after warmup and the same reference checks as above.
+Medians and p95s below are medians across processes in µs. Compare within each row.
+
+| Implementation and policy | Median before → after | p95 before → after | Pairs with lower median |
+|---------------------------|----------------------:|-------------------:|------------------------:|
+| Shared, ordinary          |         75.07 → 73.59 |      84.64 → 83.33 |                   10/12 |
+| Shared, blocking          |         75.47 → 73.84 |      84.77 → 85.00 |                   10/12 |
+| Shared, polling           |         72.85 → 71.03 |      81.34 → 79.30 |                   11/12 |
+| XLA, ordinary             |         74.52 → 73.05 |      83.00 → 81.77 |                    9/12 |
+| XLA, blocking             |         74.54 → 72.81 |      83.48 → 82.24 |                   10/12 |
+| XLA, polling              |         72.92 → 70.66 |      81.38 → 78.16 |                   11/12 |
+
+Shared polling submission fell from 23.62 to 22.85 µs in the aggregate and improved in every pair.
+Waiting moved from 46.72 to 46.59 µs and improved in seven pairs. Keep the polling budget optional.
+These results support layout reuse and leave the device-to-host notification cost open.
 
 **Physical counters.** Nsight Compute replayed validation launches with cold caches and unmodified clocks.
 Use the separate unprofiled calls for timing. For page size 16 the two complete length cases gave the

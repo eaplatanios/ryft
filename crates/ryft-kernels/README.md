@@ -975,7 +975,7 @@ independent calculation after the launch completes.
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
-[contracts]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/src/contracts.rs
+[contracts]: https://docs.rs/crate/ryft-kernels/latest/source/src/contracts.rs
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
 [cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs

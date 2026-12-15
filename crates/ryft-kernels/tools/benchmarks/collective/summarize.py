@@ -45,7 +45,30 @@ def validate(trial, backend, reverse, profiled):
     return {k: trial[k] for k in ("size", "input_sha256", "oracle_sha256", "numpy", "devices", "xla_flags")}
 
 
-def summarize(directory, include_profiles):
+def add_provider(directory, summary):
+    """Compare two validated Rust process orders with the controls, keeping initialization separate."""
+    result = json.loads((directory / "provider.json").read_text())
+    if result["settings"] != summary["settings"] or not re.fullmatch("[0-9a-f]{64}", result["binary_sha256"]):
+        raise ValueError("mismatched provider inputs, devices or missing executable identity")
+    if result["resident_bytes_per_rank"] != 16 * summary["settings"]["size"] ** 2:
+        raise ValueError("unexpected provider resident storage")
+    summary["provider"] = {k: result[k] for k in ("binary_sha256", "resident_bytes_per_rank")}
+    names = ["ryft_serial", "ryft_overlap"]
+    for reverse, trial in zip((False, True), result["trials"], strict=True):
+        process = "provider-reverse" if reverse else "provider"
+        costs = {key: trial[key] for key in ("setup_ns", "first_call_ns", "close_ns")}
+        if trial["reverse"] is not reverse or any(type(t) is not int or t <= 0 for t in costs.values()):
+            raise ValueError("invalid provider order or setup measurements")
+        summary["processes"][process] = dict(costs, first=names[int(reverse)])
+        for name in names:
+            times = trial[name]
+            if len(times) != 36 or any(type(t) is not int or t <= 0 for t in times):
+                raise ValueError("missing or invalid provider host samples")
+            row = dict(reverse=reverse, median_ns=median(times), p95_ns=sorted(times)[34])
+            summary["calls"].setdefault(name, []).append(row)
+
+
+def summarize(directory, include_profiles, include_provider=False):
     """Compare only unprofiled, fully synchronized calls with matching inputs and device assignments."""
     summary = dict(processes={}, calls={})
     versions = {}
@@ -72,6 +95,8 @@ def summarize(directory, include_profiles):
                 p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
                 row = dict(reverse=reverse, median_ns=median(samples), p95_ns=p95)
                 summary["calls"].setdefault(case, []).append(row)
+    if include_provider:
+        add_provider(directory, summary)
     return summary
 
 
@@ -79,8 +104,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--provider", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(summarize(args.directory, args.profile), indent=2, sort_keys=True, allow_nan=False))
+        print(json.dumps(summarize(args.directory, args.profile, args.provider), indent=2, sort_keys=True, allow_nan=False))
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
         raise SystemExit(str(error)) from error

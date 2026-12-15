@@ -89,6 +89,34 @@ class CollectiveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incompatible"):
                 summarize.summarize(root, False)
 
+    def test_provider(self):
+        base = trial("xla")
+        settings = summarize.validate(base, "xla", False, False)
+        times = list(range(1, 37))
+        rows = [dict(reverse=reverse, setup_ns=120, first_call_ns=25, close_ns=30,
+                     ryft_serial=times, ryft_overlap=times[::-1]) for reverse in (False, True)]
+        record = dict(settings=settings, binary_sha256="a" * 64, trials=rows, resident_bytes_per_rank=16 * 4096**2)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+
+            def replay(**changes):
+                report = dict(calls={}, processes={}, settings=settings)
+                (root / "provider.json").write_text(json.dumps(dict(record, **changes)))
+                summarize.add_provider(root, report)
+                return report
+
+            report = replay()
+            self.assertEqual(report["calls"]["ryft_serial"][0], dict(reverse=False, median_ns=18.5, p95_ns=35))
+            self.assertEqual(report["processes"]["provider-reverse"]["first"], "ryft_overlap")
+            for change in [
+                dict(settings=dict(settings, devices=["right", "left"])), dict(binary_sha256=""),
+                dict(resident_bytes_per_rank=0), dict(trials=rows[:1]), dict(trials=rows[::-1]),
+                dict(trials=[dict(rows[0], ryft_overlap=times[1:]), rows[1]]),
+                dict(trials=[dict(rows[0], first_call_ns=0), rows[1]]),
+            ]:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**change)
+
     def test_validate(self):
         for fields in [dict(profile=True), dict(validated=False), dict(order=[]), dict(elapsed_ns={}),
                        dict(devices=["one", "one"]), dict(samples=0), dict(oracle_sha256=[])]:

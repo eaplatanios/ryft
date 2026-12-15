@@ -12,12 +12,70 @@
 
 ---
 
-Direct Triton compilation of verified Ryft kernels. The compiler constructs typed TTIR through `ryft-mlir` and invokes
-the linked `ryft-xla-sys` C ABI. It has no dependency on Python or JAX Pallas lowering, and it depends on `ryft-xla`
-only through its optional `xla` feature.
-NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the concrete `ryft-rocm` HIP launcher.
+`ryft-triton` compiles [Ryft kernels][ryft-kernels] for NVIDIA and AMD GPUs. The compiler builds Triton IR (TTIR)
+with [`ryft-mlir`][ryft-mlir] and invokes the linked `ryft-xla-sys` C API. It requires neither Python nor JAX Pallas.
+The optional `xla` feature of `ryft-triton` adds [`ryft-xla`][ryft-xla] integration.
 
-## Supported contract
+Start by [compiling a kernel](#native-compiler-and-selection). Check the [supported operations](#supported-contract)
+before choosing a target, and see [persistence and deployment](#persistence-and-deployment) to reuse a compiled kernel.
+
+## Native Compiler and Selection
+
+Enable the `triton` feature of `ryft` to use the compiler and its XLA integration. On Linux, also enable `cuda-12`,
+`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive, PJRT plugin and GPU launcher.
+For the CUDA target below, run `cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can
+supply another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support.
+CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires
+no executable path and does not initialize a GPU runtime.
+
+This kernel squares 1,003 samples in tiles of 256. The final tile holds 235 samples. The padded load supplies
+zeros for the missing elements and the masked store writes only the valid results.
+
+```rust,no_run
+use ryft::kernels::KernelSchedule;
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::{ArrayType, DataType, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 1)]
+    samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)]
+    squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([256]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = ArrayType::new_static(DataType::F32, [1003]);
+    let definition = square::definition(&samples)?;
+    let verified = definition.verify()?;
+
+    let compiler = Compiler::new();
+    let target = Target::Cuda { major: 12, minor: 1 };
+    let options = Options::default();
+    let schedule = KernelSchedule::default();
+    let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
+    assert_eq!(compiled.parameter_types().len(), 2);
+    Ok(())
+}
+```
+
+The compiler needs the type and shape of the samples. Their values can change on every launch. The two parameters
+of the compiled kernel correspond to the input and output buffers. To inspect the target code, use
+`compiled.artifact()` before returning from `main`.
+
+For XLA, pass these choices with `ryft::triton::xla::TritonCustomCallAdapter` to `KernelCompilerBinding::new`, then
+select the binding through `CompilationOptions::with_kernel_compiler_binding`. To execute the artifact, add the
+launcher's provider to the session's `RuntimeExtensions` with `unsafe { ryft::cuda::xla::runtime_provider() }` or
+`unsafe { ryft::rocm::xla::runtime_provider() }`. The installer vouches for each submitted kernel and its buffer ABI,
+including restored executables, and coordinates graph capture across shared contexts until teardown. `ryft::kernels`
+has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
+
+## Supported Contract
 
 The table records earlier compiler and hardware qualification. The [GPU adapter checks][results] distinguish
 verification of the generated IR from native compilation and numerical execution for the portable kernel suite.
@@ -91,14 +149,7 @@ contract. Batched indexed references use the existing portable transform. Custom
 rematerialization, tuning and distributed composition remain subject to the same canonical verification and target
 admission; selecting Triton does not add a new transform policy or silently select another backend.
 
-## Native compiler and selection
-
-Enable the `triton` feature of `ryft` to use the compiler and its XLA integration. On Linux, also enable `cuda-12`,
-`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive, PJRT plugin and GPU launcher.
-For the CUDA target below, run `cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can
-supply another compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support.
-CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires
-no executable path and does not initialize a GPU runtime.
+### Compilation and Diagnostics
 
 Compilation borrows the typed MLIR module under its context's exclusive guard and lowers a native clone, preserving
 the caller's module. Owned native outputs are released after success, failure or cancellation. Artifact and diagnostic
@@ -108,26 +159,7 @@ as ordinary in-process XLA compilation has no such isolation. Unsupported portab
 compilation. [Compiler diagnostics][diagnostics] can identify the instruction and the enclosing inline helper calls.
 Native failures retain bounded diagnostics.
 
-```rust,ignore
-use ryft::kernels::KernelSchedule;
-use ryft::triton::kernels::{Compiler, Options, Target};
-
-let compiler = Compiler::new();
-let target = Target::Cuda { major: 12, minor: 1 };
-let options = Options::default();
-let schedule = KernelSchedule::default();
-let verified = definition.verify()?;
-let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
-```
-
-For XLA, pass these choices with `ryft::triton::xla::TritonCustomCallAdapter` to `KernelCompilerBinding::new`, then
-select the binding through `CompilationOptions::with_kernel_compiler_binding`. To execute the artifact, add the
-launcher's provider to the session's `RuntimeExtensions` with `unsafe { ryft::cuda::xla::runtime_provider() }` or
-`unsafe { ryft::rocm::xla::runtime_provider() }`. The installer vouches for each submitted kernel and its buffer ABI,
-including restored executables, and coordinates graph capture across shared contexts until teardown. `ryft::kernels`
-has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
-
-## Persistence and deployment
+## Persistence and Deployment
 
 Schema 1 compiler identity includes validated source/toolchain versions, linked compiler capabilities, target
 architecture, warp count, pipeline stages and scratch budget. The lowering digest covers the compiler and the
@@ -153,7 +185,7 @@ The restored compiler cannot compile new kernels. The deployment still requires 
 or HIP runtime. Persisted artifacts contain native executable code. Their digests detect corruption and provide no
 producer authentication.
 
-## Verification and examples
+## Verification and Examples
 
 `crates/experimental/src/kernels/mod.rs` contains shared macro-authored vector addition, sum and matrix multiplication
 examples, with independent numerical oracles. The Triton tests use those same definitions, including partial tiles,
@@ -169,8 +201,6 @@ The CUDA test exercises a masked `F16` matrix product and padded reductions. The
 currently accepts `F32` buffers, so the AMD test runs a masked `F32` vector addition. Both tests reject a bundle
 binding for another architecture and compare the reloaded executable's output byte for byte. Run each command on
 its matching GPU.
-
-[rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
 
 ```sh
 RYFT_PJRT_RUN_TRITON_KERNELS=1 cargo test -p ryft-experimental --lib \
@@ -216,5 +246,24 @@ stages and completed numerical samples. Its timings include host readback and ca
 [loop]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
+[rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [xla-sys-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#native-triton-compiler
+
+#### License
+
+<sup>
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
+</sup>
+
+<br>
+
+<sub>
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+</sub>

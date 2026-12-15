@@ -235,8 +235,6 @@ On an Inferentia or Trainium instance, install the [Neuron driver and runtime][n
 plugin. On Ubuntu the packages are `aws-neuronx-dkms`, `aws-neuronx-runtime-lib`, `aws-neuronx-collectives`, and
 `aws-neuronx-tools`.
 
-[neuron]: https://awsdocs-neuron.readthedocs-hosted.com/en/v2.34.0/neuron-runtime/guides/nrt-developer-guide.html
-
 ## Native Archive Contract
 
 The [archive][bazel-build] contains one static library under `lib/`, public C and C++ headers under `include/`,
@@ -385,6 +383,7 @@ gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref "$branch" 
 [mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
 [mlir-stablehlo]: https://docs.rs/crate/ryft-mlir/latest/source/src/dialects/stable_hlo/mod.rs
 [mosaic-gpu]: https://docs.rs/crate/ryft-xla-sys/latest/source/src/mlir/dialects/mosaic/gpu.rs
+[neuron]: https://awsdocs-neuron.readthedocs-hosted.com/en/v2.34.0/neuron-runtime/guides/nrt-developer-guide.html
 [patches]: https://docs.rs/crate/ryft-xla-sys/latest/source/patches/
 [pjrt-distributed]: https://docs.rs/crate/ryft-pjrt/latest/source/src/distributed.rs
 [pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example

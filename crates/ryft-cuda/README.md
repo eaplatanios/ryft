@@ -18,6 +18,7 @@ CUDA. Execution requires a CUDA 12.0 or newer driver on 64-bit Linux or Windows.
 
 - [Launch a kernel](#introduction) from cubin, fatbin or PTX bytes with typed arguments on an existing stream.
 - [Record a CUDA graph](#direct-cuda-graphs) to replay a fixed sequence of launches with the same bindings.
+- [Gather and multiply](#two-gpu-collectives) `BF16` shards on two local devices with `collectives`.
 - [Compile a portable kernel](#cutile-compilation) into a cubin and its argument bindings with `cutile`.
 - [Embed an artifact in XLA](#xla-integration) with `xla` to run it as part of a Ryft program.
 
@@ -157,6 +158,44 @@ wait leaves that work outstanding and disables replay. Retry the wait or shutdow
 failed release leaves reclamation to the context owner. If rollback, shutdown or drop cannot confirm completion or
 destroy the graph, retain the affected resources through context teardown. Check `Error::take_cleanup_errors()` for
 failures during drop.
+
+### Two-GPU Collectives
+
+Run `cargo add ryft-cuda --features collectives` for a single-process all-gather and matrix product. The example
+also uses `ryft` with `default-features = false` for `bf16` and `KernelPending`. The provider loads CUDA 13, cuBLAS 13
+and NCCL 2.10.3 or newer in the 2.x series at runtime on 64-bit Linux. Each GPU needs compute capability 8.0 or newer
+and peer access to the other. The provider retains both primary contexts and owns the streams, communication handles
+and buffers. Run outside other NCCL groups and stream capture. Do not reset either device while the provider is live.
+
+Each rank supplies a square `BF16` row shard of A and a square `BF16` column shard of B. Both GPUs gather the rows
+in device-list order and compute their column shard of A × B in `F32`. With `Overlapped`, each GPU multiplies its
+own tile while the gather runs. Only the remote tile depends on the receive event. `Serial` waits for the gather
+before either product.
+
+```rust,no_run
+use ryft::bf16;
+use ryft::kernels::KernelPending;
+use ryft_cuda::collectives::{CudaAllGatherMatmul, CudaCollectiveSchedule};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let a = vec![bf16::ONE; 128 * 128];
+    let b = vec![bf16::from_f32(2.0); 128 * 128];
+    let mut provider = CudaAllGatherMatmul::new([0, 1], 128)?;
+    let inputs = provider.upload([&a, &b], [&b, &a])?;
+    provider.submit(inputs, CudaCollectiveSchedule::Overlapped)?.r#await()?;
+
+    let (gathered, product) = provider.download(inputs, 0)?;
+    assert_eq!(gathered.len(), 256 * 128);
+    assert_eq!(product[0], 256.0);
+    provider.shutdown()?;
+    Ok(())
+}
+```
+
+One upload can serve repeated submissions. Awaiting publishes both results together. Cancelling or dropping the
+submission waits and discards both results. A new upload invalidates earlier generations. If completion cannot be
+confirmed, discard the provider. It retains the affected resources until process exit. The 30-second progress limit
+covers polling after enqueue. It cannot interrupt a vendor call.
 
 ### XLA Integration
 

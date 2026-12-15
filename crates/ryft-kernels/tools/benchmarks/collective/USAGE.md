@@ -7,8 +7,8 @@
 ---
 
 These optional controls compare JAX/XLA with NCCL and cuBLAS. They run independently of the
-[Ryft kernel suite](../USAGE.md) and add no Cargo dependencies. They measure a scheduling opportunity
-for Ryft. They do not execute an authored Ryft kernel.
+[single-GPU suite](../USAGE.md). The [Rust comparison](#run-the-ryft-provider) exercises the
+two-device provider in `ryft-cuda`. All three paths use library operations.
 
 ## Run
 
@@ -37,6 +37,30 @@ preallocation and sets `OPENBLAS_NUM_THREADS=8` for the host reference. It retai
 compiled HLO, the native library, version information and `summary.json` in the output directory.
 Profiling adds NVTX-tagged runs, raw Nsight reports and SQLite exports. Inspect raw reports for local
 paths and process details before sharing them.
+
+### Run the Ryft provider
+
+With the same two devices visible in the same order, run the Rust provider against those saved controls.
+Keep the Python environment active, make `libnccl.so.2` and `libcublas.so.13` visible to the dynamic loader
+and use the repository's Rust toolchain. The runner uses a private workspace containing the Ryft crates.
+It registers [the measurement](provider.rs) as a temporary `ryft-cuda` test and enables only `collectives`.
+
+```sh
+python3 -B "$tools/provider.py" "$out" > "$out/with-provider.json"
+python3 -B "$tools/summarize.py" "$out" --provider
+```
+
+[The runner](provider.py) regenerates the NumPy samples and checks the device UUIDs, input and reference
+hashes, NumPy version and XLA flags against both control runs. Two fresh processes validate both input
+generations before and after timing. Within each process six warmup pairs precede 36 alternating pairs of
+`ryft_serial` and `ryft_overlap`. Timings cover Rust submission through completion. Both schedules reuse
+generation zero. The controls rotate the two resident generations. This changes the cache workload.
+Setup includes device initialization and a single upload per rank. The first submission, teardown and
+resident samples are reported separately. The provider retains 256 MiB per rank before library workspaces.
+
+The second command replays `provider.json` and the controls offline with only the Python standard library.
+Add `--profile` if the original controls included traces. Traces in that report cover the controls.
+Use a fresh output directory for a repeat. The runner refuses to overwrite `provider.json`.
 
 ## Compare the schedules
 

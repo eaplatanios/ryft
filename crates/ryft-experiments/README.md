@@ -20,7 +20,7 @@
 [`ryft-xla`][ryft-xla] to compile and run training and decode steps on the selected PJRT plugin, and saves
 and loads training state with [`ryft-checkpoints`][ryft-checkpoints].
 
-These features change what it includes:
+## Feature Flags
 
 - `safetensors` (enabled by default) stores the arrays of checkpoints in the safetensors file format and builds the
   `inkling2_checkpoint` binary.
@@ -35,7 +35,12 @@ These features change what it includes:
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 
-### Profiling a resident Inkling 2 step
+## Running the Inkling 2 Decoder
+
+From a Ryft checkout, use `inkling2_decode` to [profile a step](#profiling-a-resident-inkling-2-step),
+[check greedy feedback](#checking-greedy-feedback) or [compare projections](#comparing-projections).
+
+### Profiling a Resident Inkling 2 Step
 
 The following command uses the reduced decoder with deterministic weights and tokens. The two rows start with
 the same three tokens. Each has its own contiguous cache, so the example tests shared content without aliasing
@@ -87,7 +92,7 @@ size in `final_logits_bytes` to find these boundaries. The series share resident
 order. For a separate ordinary-only control, omit `--append-kernel` and pass `--f32-dot-precision highest`
 to match the default precision of the paired run.
 
-### Checking greedy feedback
+### Checking Greedy Feedback
 
 Use `--greedy-steps` to validate a sequence of resident steps instead of timing one step. For example, the
 following batch starts with one shared token. The first row generates tokens while the second is still
@@ -136,7 +141,7 @@ RYFT_INKLING2_COMPARE_APPEND=1 timeout 600 cargo test --locked --release -p ryft
   --nocapture --test-threads=1
 ```
 
-### Comparing projections
+### Comparing Projections
 
 To measure the cost of gathering selected expert matrices, use the same CUDA setup and run both orders in
 separate processes. Set `mini` to the directory containing the pinned release. Use `--estimate-only` first
@@ -169,7 +174,7 @@ diagnostic. The comparison to the ordinary step always runs.
 
 Each process imports the weights once. The `projection_order` field gives the order of the measured
 series in `variants`. The ordinary step gathers the matrices for the sorted expert indices and uses the
-model's usual contractions. For eligible single rows, [direct_shared](src/inkling2_decode/experts.rs)
+model's usual contractions. For eligible single rows, [`direct_shared`](src/inkling2_decode/experts.rs)
 reads the resident `BF16` gate and up matrices in the contraction. `direct_grouped` extends this through
 the down projection, where each selected slot has a separate activation vector. Both projections
 accumulate in `F32` and return `BF16`. For the measured down profiles the kernel returns its `F32` sum
@@ -234,8 +239,9 @@ command buffers disabled in both processes. A failed equality check disqualifies
 #### License
 
 <sup>
-Licensed under either <a href="../../LICENSE-APACHE">Apache License, Version 2.0</a>
-or <a href="../../LICENSE-MIT">MIT license</a> at your option.
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
 </sup>
 
 <br>
