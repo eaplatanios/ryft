@@ -253,8 +253,17 @@ call `binder.pack_into(&mut bytes, &samples, &offsets)?` with an exact-size slic
 For a group, allocate `KernelInputBuffers` for `group.batch()`. As each request arrives,
 `binder.prepare_inputs(&samples, &offsets)?` checks the arrays and borrows their bytes. When both requests are ready,
 `group.try_pack(&mut buffers, &[first, second])?` copies them into one slot or returns `None` if all slots are busy.
-In the staged program, `let [first, second] = group.unpack(&packed)?;` recovers two vectors of fields, each in the
-declared batch order. The caller chooses when to group work and which results to publish.
+In the staged program, `binder.unpack_group(&group, &packed)?` returns an array in lane order. Each element has the
+same type as the result of `binder.unpack`. For these two fields, destructure the result directly:
+
+```rust
+let [(samples_a, offsets_a), (samples_b, offsets_b)] = binder.unpack_group(&group, &packed)?;
+```
+
+To use the same staged program when only the first lane is ready, prepare an inert set of inputs as `padding` and call
+`group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?` on the host. Every lane still executes. Include
+lengths or masks in the batch if the kernel needs to suppress effects in vacant lanes. The caller chooses which results
+to publish.
 
 For independent requests, use `binder.try_submit(&mut pipeline, key, &samples, &offsets, submit)?` with a bounded
 `KernelPipeline`. The callback receives the packed bytes and returns a pending submission. Match completed results

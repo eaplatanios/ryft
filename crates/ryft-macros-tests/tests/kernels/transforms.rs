@@ -12,12 +12,13 @@ use pretty_assertions::assert_eq;
 use ryft::xla::{ArrayTracer, Operation, trace_with_context};
 use ryft::{Parameter, Parameterized};
 use ryft_core::{
-    Array, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ProgramError,
-    ReferenceCompletion, ReferenceCompletionBackend, Sharding, TiledLayout, TypeError, Typed, composite,
+    Array, ArrayIrType, ArrayIrValue, ArrayType, DataType, Execution, Layout, LogicalMesh, Memory, MeshAxis,
+    MeshAxisType, ParameterProjection, ProgramError, ReferenceCompletion, ReferenceCompletionBackend, Sharding,
+    TiledLayout, TracingContext, TypeError, Typed, composite,
 };
 use ryft_kernels::{
-    KernelCall, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelInputBuffers, KernelNumerics,
-    KernelPipeline, KernelRequest, KernelVariant,
+    KernelCall, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelInputBatch,
+    KernelInputBuffers, KernelNumerics, KernelOperation, KernelPipeline, KernelRequest, KernelTracer, KernelVariant,
 };
 use ryft_macros::kernel;
 
@@ -123,8 +124,8 @@ fn test_kernel_input_batch_group() {
     let packed = Array::new(group.batch().packed_type().clone(), bytes.to_vec()).unwrap();
 
     // Each prefetch belongs to its own request. The binder takes it first and places it last in the call.
-    let outputs = group.unpack(&packed).unwrap().map(|fields| {
-        let ((values, state, index), finish) = binder.bind(&fields[1], &fields[0], &initial).unwrap();
+    let outputs = binder.unpack_group(&group, &packed).unwrap().map(|(input, offset)| {
+        let ((values, state, index), finish) = binder.bind(&offset, &input, &initial).unwrap();
         finish(definition.interpret(vec![values, state, index], 1).unwrap()).unwrap()
     });
     assert_eq!(outputs[0], (Array::vector(vec![3.0f32, 4.0]).unwrap(), initial.clone()));
@@ -219,7 +220,10 @@ fn test_kernel_input_batch_unpack() {
 
     let input = Array::vector(vec![1i16, -3]).unwrap();
     let (_, binder) = identity::specialize::<i16>(&input.r#type()).unwrap();
-    assert_eq!(binder.unpack(&binder.pack(&input).unwrap()), Ok(input));
+    assert_eq!(binder.unpack(&binder.pack(&input).unwrap()), Ok(input.clone()));
+    let group = binder.group::<2>(1).unwrap();
+    let packed = group.batch().pack(&[&input, &input]).unwrap();
+    assert_eq!(binder.unpack_group(&group, &packed), Ok([input.clone(), input]));
 
     // A placed input is valid for an ordinary call even though it cannot be packed for transport.
     let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
@@ -234,6 +238,46 @@ fn test_kernel_input_batch_unpack() {
     );
     let (_, value, finish) = identity::prepare::<i16, _>(&input).unwrap();
     assert_eq!(finish(vec![value]), Ok(input));
+}
+
+#[test]
+fn test_kernel_input_batch_unpack_group() {
+    let input = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let initial = Array::vector(vec![0.0f32, 0.0]).unwrap();
+    let empty = Array::vector(vec![0.0f32; 4]).unwrap();
+    let zero = Array::scalar(0i32).unwrap();
+    let one = Array::scalar(1i32).unwrap();
+    let (_, binder) = update::specialize::<2>(&zero.r#type(), &input.r#type(), &initial.r#type()).unwrap();
+    let group = binder.group::<2>(4).unwrap();
+    let mut buffers = KernelInputBuffers::new(group.batch(), 1).unwrap();
+    let padding = binder.prepare_inputs(&empty, &zero).unwrap();
+    let lanes = [None, Some(binder.prepare_inputs(&input, &one).unwrap())];
+    let bytes = group.try_pack_partial(&mut buffers, &lanes, &padding).unwrap().unwrap();
+    let packed = Array::new(group.batch().packed_type().clone(), bytes.to_vec()).unwrap();
+
+    // Identical packet sizes do not establish that the fields are in the declared batch order.
+    let reversed = KernelInputBatch::new(vec![zero.r#type().into_owned(), input.r#type().into_owned()]).unwrap();
+    let other = reversed.group::<2>(4).unwrap();
+    assert_eq!(other.batch().packed_type(), group.batch().packed_type());
+    assert_eq!(
+        binder.unpack_group(&other, &packed),
+        Err(TypeError::invalid("input group has a different request batch").into()),
+    );
+
+    let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+        |inputs: Vec<KernelTracer>| {
+            let inputs = inputs.project_parameters::<ArrayType>()?;
+            let lanes = binder.unpack_group(&group, &inputs[0])?;
+            Ok(lanes
+                .into_iter()
+                .flat_map(|(input, offset)| [input.into_value(), offset.into_value()])
+                .collect::<Vec<_>>())
+        },
+        vec![ArrayIrType::Array(group.batch().packed_type().clone())],
+    )
+    .unwrap();
+    let expected = vec![empty, zero, input, one].into_iter().map(ArrayIrValue::Array).collect::<Vec<_>>();
+    assert_eq!(program.interpret(vec![ArrayIrValue::Array(packed)]), Ok(expected));
 }
 
 #[test]

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
   - Added `Binder::group` to pack a fixed number of prepared requests into one reusable transfer buffer and recover
     their typed inputs in request order.
+  - Added `Binder::unpack_group` to recover a fixed array of typed arguments in lane order, including any padding
+    supplied for inactive lanes.
   - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
     into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
     choose the number of buffers and `window` to trace a compact loop with a staged tile index.
