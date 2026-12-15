@@ -7,12 +7,13 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
-//! The `cuda` feature exposes the CUDA launcher through `ryft::cuda`. Disable default features to use the launcher
-//! without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir`, and `ryft::pjrt` and adds the XLA adapter
-//! when `cuda` is enabled.
+//! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
+//! features to use either launcher without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir` and
+//! `ryft::pjrt` and adds the XLA adapters for the enabled launchers.
 //!
 //! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
-//! The `cutile` feature enables `cuda` and `xla` and adds the cuTile compiler.
+//! The `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables
+//! `cuda` and `xla` and adds the cuTile compiler.
 
 pub use ryft_core as core;
 pub use ryft_kernels as kernels;
@@ -32,3 +33,6 @@ pub use ryft_xla as xla;
 
 #[cfg(feature = "cuda")]
 pub use ryft_cuda as cuda;
+
+#[cfg(feature = "rocm")]
+pub use ryft_rocm as rocm;

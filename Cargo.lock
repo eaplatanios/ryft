@@ -1739,6 +1739,7 @@ dependencies = [
  "ryft-macros",
  "ryft-mlir",
  "ryft-pjrt",
+ "ryft-rocm",
  "ryft-xla",
 ]
 
@@ -1855,6 +1856,24 @@ dependencies = [
  "pretty_assertions",
  "prost",
  "ryft-xla-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ryft-rocm"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "libloading 0.9.1",
+ "pretty_assertions",
+ "ryft-core",
+ "ryft-kernels",
+ "ryft-macros",
+ "ryft-pjrt",
+ "ryft-xla",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
