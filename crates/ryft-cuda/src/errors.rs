@@ -8,12 +8,6 @@ use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
 
-// TODO(eaplatanios): Review this module.
-
-// TODO(eaplatanios): Review this.
-
-// TODO(eaplatanios): Promote CUDA errors to dedicated `ryft_xla::Error` variants after
-//  this support leaves experimental status.
 /// Error produced while validating, loading, or launching a CUDA kernel artifact.
 ///
 /// Variants distinguish caller-side validation mistakes (i.e., [`Self::InvalidArgument`]), missing drivers, platforms,
@@ -107,9 +101,11 @@ impl Error {
         }
 
         let mut causes = Vec::new();
+
         for error in errors {
             collect(error, &mut causes);
         }
+
         match causes.len() {
             0 => None,
             1 => causes.pop(),
