@@ -1241,6 +1241,37 @@ A separate four-process comparison on that GPU put the BF16 shared pair at 21.56
 88.23 µs on the host. Ordinary XLA took 12.608 µs and 77.12 µs despite using two launches. The small
 product result does not generalize to the full grid.
 
+The follow-up kept the same full matrices and varied the width computed by each 128-thread block. Six
+processes alternated forward and reverse order. Each rotated all four implementations over 32 measured
+calls. A separate trace checked all 624 calls including warmup and validation. Each XLA row repeats the
+same ordinary computation. All medians below are in microseconds.
+
+| Columns | Blocks | Serial GPU | Shared GPU | Three producers GPU | XLA GPU | Shared host | XLA host |
+|--------:|-------:|-----------:|-----------:|--------------------:|--------:|------------:|---------:|
+|      32 |  1,024 |     22.688 |     21.600 |              21.232 |  12.208 |       91.04 |    78.84 |
+|      64 |    512 |     16.848 |     15.776 |              15.712 |  12.336 |       82.11 |    77.34 |
+|     128 |    256 |     13.632 |     12.944 |              12.992 |  12.224 |       80.23 |    77.73 |
+|     256 |    128 |     11.089 |     10.593 |              10.640 |  12.224 |       78.34 |    77.33 |
+
+The widest tile used 24,832 shared bytes per block. It reduced the shared-work device span by 13% against
+XLA. XLA still finished sooner on the host in five of six processes. Include tile width in tuning and
+retain ordinary XLA as a candidate.
+
+A separate comparison used the 256-column definition and the ordinary control. Each of six processes
+reused both reloaded executables across all policies. After six warmup rounds, 96 calls per combination
+rotated in balanced order. The table gives medians of per-process host medians and p95s in microseconds.
+Each path checked output readiness. Readback and input validation ran outside the measured interval.
+
+| Implementation | Ordinary median / p95 | Async blocking median / p95 | Async polling median / p95 |
+|----------------|----------------------:|----------------------------:|---------------------------:|
+| Shared copies  |         77.87 / 87.77 |               78.64 / 86.95 |              75.69 / 86.84 |
+| Ordinary XLA   |         76.71 / 84.68 |               76.49 / 85.33 |              74.97 / 82.99 |
+
+With a 1 ms polling budget, the shared program submitted in 24.33 µs and waited 48.83 µs. XLA submitted
+in 27.51 µs and waited 45.26 µs. The wait ends when the execution returns its outputs. Total time includes
+checking each output buffer. Both benefit from bounded polling, which can occupy a CPU core. Keep it
+optional. A lower device span alone does not justify switching the caller to the authored kernel.
+
 **Physical counters.** Nsight Compute replayed validation launches with cold caches and unmodified clocks.
 Use the separate unprofiled calls for timing. For page size 16 the two complete length cases gave the
 following ranges over two validations. DRAM writes count only writebacks during the profiled launch.

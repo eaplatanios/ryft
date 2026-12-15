@@ -22,7 +22,9 @@ AMD hardware remains unqualified.
 
 ## Launching a kernel
 
-Run `cargo add ryft --no-default-features --features rocm` to use the launcher through `ryft::rocm` without PJRT or XLA.
+Run `cargo add ryft-rocm` to use the launcher on its own. If you use Ryft through the `ryft` crate, run
+`cargo add ryft --no-default-features --features rocm` and replace `ryft_rocm` with `ryft::rocm` in the import below.
+Both options work without PJRT or XLA.
 
 The [packaged vector addition fixture][vector] takes two input pointers and one output pointer on `gfx942`. Pass its
 complete HSACO bytes as `image`. Its compiler selected a single block of 256 threads with no dynamic shared memory. This
@@ -31,14 +33,14 @@ example runs it once using a stream and allocations borrowed from the embedding 
 ```rust,no_run
 use std::sync::Arc;
 
-use ryft::rocm::{
+use ryft_rocm::{
     Error, RocmDevicePointer, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensions,
     RocmKernelLauncher, RocmStream,
 };
 
 /// # Safety
 ///
-/// Supply the trusted vector fixture and three distinct, aligned buffers of 256 F32 values on the stream's device.
+/// Supply the trusted vector fixture and three distinct, aligned buffers of 256 `F32` values on the stream's device.
 /// Use the same HIP runtime as the launcher. Make both inputs ready on the stream and keep resources live through
 /// completion, even on error. Exclude capture and device reset. All streams must be able to finish during cleanup.
 unsafe fn add_vectors(
@@ -131,7 +133,7 @@ offset and width against the [Rust declaration][ffi]. These checks run without l
 ## Artifact admission and fixtures
 
 The loader accepts the XLA subset of little-endian ELF64 AMD HSA code objects v5. Pass the base architecture
-(`gfx908`, `gfx90a` or `gfx942`) to the constructor. AMDGPU metadata version 1.2 must use the target prefix
+(i.e., `gfx908`, `gfx90a` or `gfx942`) to the constructor. AMDGPU metadata version 1.2 must use the target prefix
 `amdgcn-unknown-amdhsa-amdgiz-`. Explicit XNACK and SRAM ECC requirements must match the ELF flags and device.
 
 The metadata must describe one wave64 kernel with `.kind` absent or set to `normal`, an explicit

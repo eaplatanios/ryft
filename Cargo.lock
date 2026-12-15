@@ -2116,7 +2116,6 @@ dependencies = [
  "hex",
  "libloading 0.9.1",
  "pretty_assertions",
- "ryft",
  "ryft-core",
  "ryft-kernels",
  "ryft-macros",

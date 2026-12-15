@@ -31,6 +31,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
-# The README doctest uses the facade, which depends on this crate. Keep the reverse edge out of published manifests.
-ryft = { path = "../ryft", default-features = false, features = ["rocm"] }
 ryft-macros.workspace = true
