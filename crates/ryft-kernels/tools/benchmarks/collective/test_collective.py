@@ -66,7 +66,7 @@ class CollectiveTest(unittest.TestCase):
     def test_summarize(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            for backend in summarize.CASES:
+            for backend in ("xla", "native"):
                 for suffix in ("", "-reverse"):
                     row = trial(backend, reverse=bool(suffix))
                     (root / f"{backend}{suffix}.json").write_text(json.dumps(row))
@@ -84,6 +84,23 @@ class CollectiveTest(unittest.TestCase):
             self.assertEqual(profiled, report)
             self.assertEqual(profiles["native"]["cases"]["overlap"]["cross_stream_fraction"], 2 / 3)
             self.assertEqual(profiles["xla"]["cases"]["xla"]["cross_stream_fraction"], 0)
+
+            # The Pallas comparison uses the XLA product and requires matching JAX versions. Its two
+            # unprofiled runs can accompany either set of controls without requiring another trace.
+            for suffix in ("", "-reverse"):
+                row = trial("pallas", reverse=bool(suffix))
+                (root / f"pallas{suffix}.json").write_text(json.dumps(row))
+            comparison = summarize.summarize(root, True, include_pallas=True)
+            self.assertEqual(comparison["calls"]["pallas"], report["calls"]["xla"])
+            self.assertEqual(comparison["calls"]["pallas_split"], report["calls"]["xla_split"])
+            self.assertEqual(comparison["profiles"], profiles)
+            for suffix in ("", "-reverse"):
+                row = trial("pallas", reverse=bool(suffix))
+                row["details"]["jaxlib"] = "2"
+                (root / f"pallas{suffix}.json").write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "inconsistent libraries"):
+                summarize.summarize(root, False, include_pallas=True)
+            self.assertEqual(summarize.summarize(root, False), report)
 
             row = trial("native", reverse=True)
             row["input_sha256"][0] = "a" * 64
@@ -103,11 +120,14 @@ class CollectiveTest(unittest.TestCase):
                     provider.check_fabric(order)
 
     def test_measure(self):
-        with patch.dict("os.environ", RYFT_COLLECTIVE_TUNED="1"), patch("provider.subprocess.check_output") as run:
+        with (patch.dict("os.environ", RYFT_COLLECTIVE_TUNED="1", RYFT_COLLECTIVE_REUSE="1"),
+              patch("provider.subprocess.check_output") as run):
             run.return_value = "test result: ok. 1 passed\n"
-            for tuned in (False, True):
-                provider.measure("binary", "inputs", False, "local", tuned)
-                self.assertEqual(run.call_args.kwargs["env"]["RYFT_COLLECTIVE_TUNED"], "1" if tuned else "0")
+            for tuned, reuse in [(False, False), (True, False), (True, True)]:
+                provider.measure("binary", "inputs", False, "local", tuned, reuse)
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["RYFT_COLLECTIVE_TUNED"], "1" if tuned else "0")
+                self.assertEqual(env["RYFT_COLLECTIVE_REUSE"], "1" if reuse else "0")
 
     def test_provider(self):
         base = trial("xla")
@@ -182,6 +202,21 @@ class CollectiveTest(unittest.TestCase):
                 self.assertEqual(report["staged"]["unroll"], 1)
                 self.assertIs(report["staged"]["tma_stores"], not tuned)
                 self.assertIs(report["local"]["tma_stores"], True)
+            with self.assertRaisesRegex(ValueError, "incomplete or unexpected peer schedule"):
+                replay(tuned=True, reuse=False, peer=peer, staged=staged, local=local)
+            for row in peer_rows + staged_rows + local_rows:
+                row.update(row_group=1, pointer_loads=[])
+            report = replay(tuned=True, reuse=False, peer=peer, staged=staged, local=local)
+            self.assertEqual(report["local"]["row_group"], 1)
+            with self.assertRaisesRegex(ValueError, "incomplete or unexpected peer schedule"):
+                replay(tuned=True, peer=peer, staged=staged, local=local)
+
+            for row in local_rows:
+                row.update(row_group=2, pointer_loads=[1])
+            report = replay(tuned=True, reuse=True, peer=peer, staged=staged, local=local)
+            self.assertEqual(report["local"]["row_group"], 2)
+            self.assertEqual(report["local"]["pointer_loads"], [1])
+            self.assertEqual(report["staged"]["pointer_loads"], [])
             self.assertEqual(report["calls"]["ryft_local"][1], dict(reverse=True, median_ns=18.5, p95_ns=35))
             self.assertEqual(report["processes"]["local"]["compile_ns"], 14)
             self.assertEqual(report["local"]["resident_bytes_per_rank"], 224 * 1024**2)
@@ -192,9 +227,126 @@ class CollectiveTest(unittest.TestCase):
                 dict(local, trials=[local_rows[0], dict(local_rows[1], cubin_sha256="e" * 64)]),
                 dict(local, trials=[local_rows[0], dict(local_rows[1], tma_stores=1)]),
                 dict(local, trials=[local_rows[0], dict(local_rows[1], unroll=1)]),
+                dict(local, trials=[local_rows[0], dict(local_rows[1], row_group=1)]),
+                dict(local, trials=[dict(local_rows[0], pointer_loads=[True]), local_rows[1]]),
+                dict(local, trials=[local_rows[0], {k: v for k, v in local_rows[1].items() if k != "row_group"}]),
             ]:
                 with self.subTest(local=invalid), self.assertRaises(ValueError):
-                    replay(tuned=True, peer=peer, staged=staged, local=invalid)
+                    replay(tuned=True, reuse=True, peer=peer, staged=staged, local=invalid)
+
+            common = [{key: value for key, value in row.items() if key != "ryft_local"} for row in local_rows]
+            gather = dict(local, trials=[dict(row, cubin_sha256="e" * 64, ryft_gather=times) for row in common])
+            chunked_rows = [dict(row, cubin_sha256="f" * 64, ryft_chunked=times, staging_bytes=2 * extra,
+                                 chunk_elements=16384) for row in common]
+            chunked = dict(resident_bytes_per_rank=224 * 1024**2 + 8192, trials=chunked_rows)
+            controls = dict(tuned=True, reuse=True, peer=peer, staged=staged, local=local)
+            report = replay(**controls, gather=gather, chunked=chunked)
+            self.assertEqual(report["chunked"]["staging_bytes"], 2 * extra)
+            self.assertEqual(report["calls"]["ryft_gather"], report["calls"]["ryft_chunked"])
+            for change in [
+                dict(gather=gather), dict(chunked=chunked),
+                dict(gather=local, chunked=chunked),
+                dict(gather=gather, chunked=dict(chunked, resident_bytes_per_rank=224 * 1024**2)),
+                dict(gather=gather, chunked=dict(chunked, trials=[dict(row, staging_bytes=extra)
+                                                                   for row in chunked_rows])),
+                dict(gather=gather, chunked=dict(chunked, trials=[dict(row, cubin_sha256="e" * 64)
+                                                                   for row in chunked_rows])),
+            ]:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**controls, **change)
+
+            packed = dict(local, trials=[dict(row, cubin_sha256="7" * 64, ryft_packed_local=times, pack_ns=16)
+                                         for row in common])
+            panels = dict(local, trials=[dict(row, cubin_sha256="8" * 64, ryft_packed_gather=times, pack_ns=12)
+                                         for row in common])
+            controls.update(gather=gather, chunked=chunked)
+            report = replay(**controls, packed_local=packed, packed_gather=panels)
+            self.assertEqual(report["processes"]["packed_gather-reverse"]["pack_ns"], 12)
+            self.assertEqual(report["processes"]["packed_local"]["pack_ns"], 16)
+            for change in [
+                dict(packed_local=packed),
+                dict(packed_local=packed, packed_gather=dict(panels, resident_bytes_per_rank=1)),
+                dict(packed_local=packed, packed_gather=dict(panels, trials=[dict(row, pack_ns=True)
+                                                                             for row in panels["trials"]])),
+                dict(packed_local=packed, packed_gather=dict(panels, trials=[dict(row, cubin_sha256="7" * 64)
+                                                                             for row in panels["trials"]])),
+            ]:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**controls, **change)
+
+            panel_rows = [dict(row, unroll=1, occupancy=0, pointer_loads=[], pipeline_stages=3, block_threads=192,
+                               restore_ns=7) for row in common]
+            pipeline = dict(local, trials=[dict(row, cubin_sha256="9" * 64, ryft_panel_local=times, pack_ns=19)
+                                           for row in panel_rows])
+            with self.assertRaisesRegex(ValueError, "packed controls"):
+                replay(**controls, panel_local=pipeline)
+            controls.update(packed_local=packed, packed_gather=panels)
+            report = replay(**controls, panel_local=pipeline)
+            self.assertEqual(report["panel_local"]["pipeline_stages"], 3)
+            self.assertEqual(report["calls"]["ryft_panel_local"], report["calls"]["ryft_local"])
+            self.assertEqual(report["processes"]["panel_local"]["pack_ns"], 19)
+            self.assertEqual(report["processes"]["panel_local-reverse"]["restore_ns"], 7)
+            for change in [dict(pipeline_stages=2), dict(block_threads=1), dict(unroll=2),
+                           dict(pointer_loads=[1]), dict(restore_ns=0), dict(pack_ns=False)]:
+                first, second = pipeline["trials"]
+                invalid = dict(pipeline, trials=[first, dict(second, **change)])
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**controls, panel_local=invalid)
+
+            # Both launch orders must execute the same shard product and account for all three tensor maps.
+            storage = 224 * 1024**2 + 384
+            products = [dict(row, cubin_sha256="0" * 64, blocks_per_shard=1024) for row in panel_rows]
+            serial = dict(resident_bytes_per_rank=storage,
+                          trials=[dict(row, gather_overlap=False, ryft_panel_serial=times) for row in products])
+            overlap = dict(resident_bytes_per_rank=storage,
+                           trials=[dict(row, gather_overlap=True, ryft_panel_gather=times) for row in products])
+            with self.assertRaisesRegex(ValueError, "resident panel product"):
+                replay(**controls, panel_serial=serial, panel_gather=overlap)
+            controls.update(panel_local=pipeline)
+            report = replay(**controls, panel_serial=serial, panel_gather=overlap)
+            self.assertIs(report["panel_serial"]["gather_overlap"], False)
+            self.assertIs(report["panel_gather"]["gather_overlap"], True)
+            self.assertEqual(report["panel_gather"]["blocks_per_shard"], 1024)
+            self.assertEqual(report["calls"]["ryft_panel_gather"], report["calls"]["ryft_panel_serial"])
+            for change in [
+                dict(panel_serial=serial), dict(panel_gather=overlap),
+                dict(panel_serial=serial, panel_gather=dict(overlap, resident_bytes_per_rank=storage - 128)),
+            ]:
+                with self.subTest(fields=list(change)), self.assertRaises(ValueError):
+                    replay(**controls, **change)
+            for change in [dict(gather_overlap=False), dict(gather_overlap=1), dict(blocks_per_shard=2048),
+                           dict(cubin_sha256="1" * 64), dict(restore_ns=0), dict(pack_ns=19),
+                           dict(persistent_workers=148)]:
+                invalid = dict(overlap, trials=[dict(row, **change) for row in overlap["trials"]])
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**controls, panel_serial=serial, panel_gather=invalid)
+
+            workers = [dict(row, cubin_sha256="1" * 64, blocks_per_shard=148, persistent_workers=148)
+                       for row in panel_rows]
+            first = dict(resident_bytes_per_rank=storage,
+                         trials=[dict(row, gather_overlap=False, ryft_persistent_serial=times) for row in workers])
+            second = dict(resident_bytes_per_rank=storage,
+                          trials=[dict(row, gather_overlap=True, ryft_persistent_gather=times) for row in workers])
+            with self.assertRaisesRegex(ValueError, "both copy schedules"):
+                replay(**controls, persistent_serial=first, persistent_gather=second)
+            controls.update(panel_serial=serial, panel_gather=overlap)
+            report = replay(**controls, persistent_serial=first, persistent_gather=second)
+            self.assertEqual(report["persistent_serial"]["persistent_workers"], 148)
+            self.assertEqual(report["persistent_gather"]["blocks_per_shard"], 148)
+            self.assertEqual(report["calls"]["ryft_persistent_gather"], report["calls"]["ryft_panel_gather"])
+            with self.assertRaisesRegex(ValueError, "both copy schedules"):
+                replay(**controls, persistent_gather=second)
+            for change in [dict(persistent_workers=147), dict(persistent_workers=148.0), dict(blocks_per_shard=1024),
+                           dict(gather_overlap=False), dict(cubin_sha256="2" * 64), dict(pack_ns=19)]:
+                invalid = dict(second, trials=[dict(row, **change) for row in second["trials"]])
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    replay(**controls, persistent_serial=first, persistent_gather=invalid)
+
+            for case in (first, second):
+                for row in case["trials"]:
+                    row["cubin_sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "distinct cubins"):
+                replay(**controls, persistent_serial=first, persistent_gather=second)
 
     def test_validate(self):
         for fields in [dict(profile=True), dict(validated=False), dict(order=[]), dict(elapsed_ns={}),

@@ -35,7 +35,9 @@ def build(directory, peer):
                         "--test", "provider", "--no-run", "--message-format=json-render-diagnostics", cwd=workspace)
     binaries = [item["executable"] for item in map(json.loads, lines.splitlines()) if item.get("executable")]
     (binary,) = binaries
-    return Path(binary)
+    # Another build using the same Cargo target directory can replace the executable between process orders.
+    # Hash and run the private copy throughout the comparison.
+    return Path(shutil.copy2(binary, directory / Path(binary).name))
 
 
 def prepare(directory, settings):
@@ -71,10 +73,11 @@ def check_fabric(devices):
             raise ValueError("the cuTile measurement requires an NVLink pair")
 
 
-def measure(binary, directory, reverse, case, tuned):
+def measure(binary, directory, reverse, case, tuned, reuse):
     """Time complete submissions in Rust. Honor the test result before accepting any observations."""
-    env = dict(os.environ, RYFT_COLLECTIVE_INPUTS=str(directory), RYFT_COLLECTIVE_TUNED="1" if tuned else "0",
-               RYFT_COLLECTIVE_ORDER="reverse" if reverse else "forward")
+    env = dict(os.environ, RYFT_COLLECTIVE_INPUTS=str(directory),
+               RYFT_COLLECTIVE_ORDER="reverse" if reverse else "forward",
+               RYFT_COLLECTIVE_TUNED="1" if tuned else "0", RYFT_COLLECTIVE_REUSE="1" if reuse else "0")
     test = "test_provider" if case == "provider" else f"peer::test_{case}"
     output = subprocess.check_output([binary, "--nocapture", "--exact", test], text=True, env=env, timeout=600)
     if "test result: ok. 1 passed" not in output:
@@ -95,7 +98,25 @@ def main():
     parser.add_argument("--staged", action="store_true", help="compare direct and staged cuTile reads (implies --peer)")
     parser.add_argument("--local", action="store_true", help="add the resident product (implies --staged and --peer)")
     parser.add_argument("--tuned", action="store_true", help="use the tuned cuTile schedules (requires --local)")
+    parser.add_argument("--reuse", action="store_true", help="enable tile reuse (requires --local --tuned)")
+    parser.add_argument("--gather", action="store_true", help="compare gathers (implies --local --tuned --reuse)")
+    parser.add_argument("--packed", action="store_true", help="compare prepacked inputs (implies --gather)")
+    parser.add_argument("--panels", action="store_true", help="add the three-stage resident product (implies --packed)")
+    parser.add_argument("--overlap", action="store_true", help="compare copy schedules (implies --panels)")
+    parser.add_argument("--persistent", action="store_true", help="also use 148 persistent workers (implies --overlap)")
     args = parser.parse_args()
+    if args.persistent:
+        args.overlap = True
+    if args.overlap:
+        args.panels = True
+    if args.panels:
+        args.packed = True
+    if args.packed:
+        args.gather = True
+    if args.gather:
+        args.local = args.tuned = args.reuse = True
+    if args.reuse and not (args.local and args.tuned):
+        parser.error("--reuse requires --local --tuned")
     if args.tuned and not args.local:
         parser.error("--tuned requires --local")
     staged = args.staged or args.local
@@ -118,6 +139,7 @@ def main():
         cases = ["provider"]
         if peer:
             result["tuned"] = args.tuned
+            result["reuse"] = args.reuse
             result["peer"] = dict(trials=[], resident_bytes_per_rank=size + 4)
             cases.append("peer")
         if staged:
@@ -126,12 +148,33 @@ def main():
         if args.local:
             result["local"] = dict(trials=[], resident_bytes_per_rank=14 * elements)
             cases.append("local")
+        if args.gather:
+            result["chunked"] = dict(trials=[])
+            result["gather"] = dict(trials=[], resident_bytes_per_rank=14 * elements)
+            cases.extend(["chunked", "gather"])
+        if args.packed:
+            for case in ("packed_local", "packed_gather"):
+                result[case] = dict(trials=[], resident_bytes_per_rank=14 * elements)
+                cases.append(case)
+        if args.panels:
+            result["panel_local"] = dict(trials=[], resident_bytes_per_rank=14 * elements)
+            cases.append("panel_local")
+        if args.overlap:
+            # Each rank maps both shards of A and its own shard of B.
+            gathers = summarize.SHARD_GATHERS if args.persistent else summarize.PANEL_GATHERS
+            for case in gathers:
+                result[case] = dict(trials=[], resident_bytes_per_rank=14 * elements + 3 * 128)
+                cases.append(case)
         for reverse in (False, True):
             for case in reversed(cases) if reverse else cases:
                 record = result if case == "provider" else result[case]
-                record["trials"].append(measure(binary, directory, reverse, case, args.tuned))
+                record["trials"].append(measure(binary, directory, reverse, case, args.tuned, args.reuse))
         if staged:
             result["staged"]["resident_bytes_per_rank"] = size + 4 + result["staged"]["trials"][0]["staging_bytes"]
+        if args.gather:
+            # A occupies the staging allocation, leaving only B and the product outside it.
+            storage = result["chunked"]["trials"][0]["staging_bytes"]
+            result["chunked"]["resident_bytes_per_rank"] = 10 * elements + storage
     with destination.open("x") as stream:
         json.dump(result, stream, sort_keys=True, indent=2)
         stream.write("\n")
