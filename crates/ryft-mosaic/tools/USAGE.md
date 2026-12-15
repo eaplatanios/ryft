@@ -6,9 +6,9 @@ _Checking for Changes to Mosaic GPU in JAX and XLA_
 
 ---
 
-Use [`check_surface.py`](check_surface.py) to compare the pinned JAX and XLA sources before and after an upgrade.
-The tool runs locally, reads the sources without modifying them and checks that you recorded a decision for every
-changed file in scope.
+Use [`check_surface.py`](check_surface.py) to compare the pinned JAX and XLA sources before and after an upgrade. The
+tool runs locally, reads the sources without modifying them and checks that you recorded a decision for every changed
+file in scope.
 
 ## Review Scope
 
@@ -20,15 +20,15 @@ The tool hashes every tracked file in the following directories.
 - XLA `xla/ffi/api`: custom-call ABI used by the runtime.
 - XLA `xla/backends/gpu/runtime`: execution-side GPU integration.
 
-Even a comment change requires review. The tool ignores files outside these directories, so you still need to review
-the upstream releases, check LLVM and PTX compatibility and test the Ryft wrappers. The tool rejects snapshots with
-a different scope. Review the checker itself when changing the scope.
+Even a comment change requires review. The tool ignores files outside these directories, so you still need to review the
+upstream releases, check LLVM and PTX compatibility and test the Ryft wrappers. The tool rejects snapshots with a
+different scope. Review the checker itself when changing the scope.
 
 ## Compare Upstream Revisions
 
-Use clean upstream Git checkouts at the exact commits in `crates/ryft-xla-sys/MODULE.bazel`. For revisions that
-predate the Bazel module, read the pins from `WORKSPACE`. Archive the old pin file and snapshot before changing pins.
-Review and qualify local Ryft patches separately because the comparison requires clean upstream Git checkouts.
+Use clean upstream Git checkouts at the exact commits in `crates/ryft-xla-sys/MODULE.bazel`. For revisions that predate
+the Bazel module, read the pins from `WORKSPACE`. Archive the old pin file and snapshot before changing pins. Review and
+qualify local Ryft patches separately because the comparison requires clean upstream Git checkouts.
 
 ```sh
 python3 crates/ryft-mosaic/tools/check_surface.py snapshot \
@@ -46,8 +46,8 @@ Review each addition (`before: null`), removal (`after: null`) and content chang
 - `before_pins` copies the `pins` object from `before.json`.
 - `after_pins` copies the `pins` object from `after.json`.
 - `reason` explains the upgrade, even when all files in scope are unchanged.
-- `files` contains exactly the changed paths. For each path, copy the `before` and `after` values from the diff and
-  add a nonempty `reason` explaining the compatibility decision and any required wrapper, ABI or test changes.
+- `files` contains exactly the changed paths. For each path, copy the `before` and `after` values from the diff and add
+  a nonempty `reason` explaining the compatibility decision and any required wrapper, ABI or test changes.
 
 The tool checks your decisions without accessing the network, invoking a compiler or publishing results to CI.
 
@@ -57,6 +57,6 @@ timeout 300 python3 -m unittest discover -s crates/ryft-mosaic/tools -p 'check_s
 ```
 
 The checker rejects missing, extra, duplicate, stale or noncanonical paths and digests. It cannot authenticate the
-reviewer or establish ABI compatibility. Keep the snapshots and decisions with immutable source hashes and the
-existing native, serialization and sanitizer results. Rerun the affected wrapper tests, source round trips, target
-assembly and device qualification.
+reviewer or establish ABI compatibility. Keep the snapshots and decisions with immutable source hashes and the existing
+native, serialization and sanitizer results. Rerun the affected wrapper tests, source round trips, target assembly and
+device qualification.

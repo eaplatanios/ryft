@@ -44,6 +44,7 @@ const PREFETCH_ANNOTATION: Symbol = Symbol::new("prefetch");
 
 const DATA_TYPE_METADATA: Symbol = Symbol::new("data_type");
 const PEER_METADATA: Symbol = Symbol::new("peer");
+const CHUNK_ELEMENTS_METADATA: Symbol = Symbol::new("chunk_elements");
 const RANK_METADATA: Symbol = Symbol::new("rank");
 const SHAPE_METADATA: Symbol = Symbol::new("shape");
 const TILE_METADATA: Symbol = Symbol::new("tile");
@@ -299,8 +300,8 @@ impl KernelCodeGenerator {
             }
 
             fn visit_meta_list_mut(&mut self, list: &mut syn::MetaList) {
-                // Attribute arguments are opaque tokens. Loop bounds and pipeline options can all mention paths.
-                if (list.path.is_ident("bound") || list.path.is_ident("pipeline"))
+                // Loop bounds, unroll factors and pipeline options can use paths inside opaque attribute tokens.
+                if (list.path.is_ident("bound") || list.path.is_ident("unroll") || list.path.is_ident("pipeline"))
                     && let Ok(mut arguments) =
                         list.parse_args_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
                 {
@@ -925,17 +926,22 @@ impl KernelCodeGenerator {
             .filter(|attribute| self.definition_only() || attribute.path().is_ident("cfg"))
             .partition(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("doc"));
 
-        let peers = self
-            .parameters
-            .iter()
-            .enumerate()
-            .filter_map(|(index, parameter)| match parameter.peer? {
-                Peer::Input(source) => {
-                    Some(quote!(#kernels::PeerBinding::Input { parameter: #index, source: #source }))
+        let mut peers = Vec::new();
+        for (index, parameter) in self.parameters.iter().enumerate() {
+            let Some(peer) = &parameter.peer else { continue };
+            peers.push(match peer {
+                Peer::Input { source, chunk_elements: None } => {
+                    quote!(#kernels::PeerBinding::Input { parameter: #index, source: #source })
                 }
-                Peer::Output => Some(quote!(#kernels::PeerBinding::Output { parameter: #index })),
-            })
-            .collect::<Vec<_>>();
+                Peer::Input { source, chunk_elements: Some(elements) } => {
+                    let elements = self.generate_size(elements, None)?;
+                    quote!(#kernels::PeerBinding::StagedInput {
+                        parameter: #index, source: #source, chunk_elements: #elements,
+                    })
+                }
+                Peer::Output => quote!(#kernels::PeerBinding::Output { parameter: #index }),
+            });
+        }
 
         let (definition, bind_peers) = if peers.is_empty() {
             let extension = self.extension.as_ref().map(|path| quote!(<#path>));
@@ -994,8 +1000,8 @@ impl KernelCodeGenerator {
 
         let checks = self.arguments().map(|parameter| {
             let Parameter { name, access, data_type, shape, .. } = parameter;
-            if let Some(Peer::Input(source)) = parameter.peer {
-                let source = &self.parameters[source].name;
+            if let Some(Peer::Input { source, .. }) = &parameter.peer {
+                let source = &self.parameters[*source].name;
                 return quote!(let #name = #source;);
             }
             let ShapeAnnotation::Rank(rank) = shape else { unreachable!() };
@@ -1346,12 +1352,6 @@ impl KernelCodeGenerator {
             }
             syn::Expr::Assign(assignment) => {
                 return self.generate_assignment(&assignment.left, &assignment.right, scope);
-            }
-            syn::Expr::ForLoop(loop_expression) if !loop_expression.attrs.is_empty() => {
-                if loop_expression.attrs[0].path().is_ident("pipeline") {
-                    return self.generate_tile_pipeline(loop_expression, scope);
-                }
-                return self.generate_unrolled_loop(loop_expression, scope);
             }
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
             syn::Expr::While(loop_expression) => return self.generate_while_loop(loop_expression, scope),
@@ -2472,15 +2472,17 @@ impl KernelParser {
                                 self.error.get_or_insert(error);
                             }
                         }
-                    } else if attribute.path().is_ident("bound") {
+                    } else if matches!(attribute.meta, syn::Meta::List(_)) {
                         match attribute.parse_args::<syn::Expr>() {
                             Ok(expression) => self.visit_expr(&expression),
                             Err(_) => {
                                 self.error.get_or_insert_with(|| {
-                                    syn::Error::new_spanned(
-                                        attribute,
-                                        "kernel `#[bound(...)]` requires one static extent",
-                                    )
+                                    let message = if attribute.path().is_ident("unroll") {
+                                        "kernel `#[unroll(...)]` requires one static factor"
+                                    } else {
+                                        "kernel `#[bound(...)]` requires one static extent"
+                                    };
+                                    syn::Error::new_spanned(attribute, message)
                                 });
                             }
                         }
@@ -2492,7 +2494,7 @@ impl KernelParser {
                     let message = if attribute.path().is_ident("specialize") {
                         "use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`"
                     } else if attribute.path().is_ident("unroll") {
-                        "use a single `#[unroll]` on a `for` loop"
+                        "use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("pipeline") {
                         "use a single `#[pipeline(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("bound") {
@@ -2659,6 +2661,7 @@ impl KernelParser {
         let is_output = access == Access::Output;
         let mut data_type = Attribute::<syn::Expr>::new(DATA_TYPE_METADATA);
         let mut peer_input = Attribute::<syn::Expr>::new(PEER_METADATA);
+        let mut chunk_elements = Attribute::<syn::Expr>::new(CHUNK_ELEMENTS_METADATA);
         let mut peer_output = Attribute::<bool>::new(PEER_METADATA);
         let mut rank = Attribute::<syn::Expr>::new(RANK_METADATA);
         let mut shape = Attribute::<syn::Expr>::new(SHAPE_METADATA);
@@ -2670,6 +2673,7 @@ impl KernelParser {
         annotation.parse_nested_meta(|meta| match &meta.path {
             path if path == &DATA_TYPE_METADATA => data_type.set(&meta),
             path if path == &PEER_METADATA && access == Access::Input => peer_input.set(&meta),
+            path if path == &CHUNK_ELEMENTS_METADATA && access == Access::Input => chunk_elements.set(&meta),
             path if path == &PEER_METADATA && is_output => {
                 if meta.input.peek(syn::Token![=]) {
                     return Err(meta.error("output `peer` is a flag and takes no value"));
@@ -2698,7 +2702,7 @@ impl KernelParser {
                 } else if is_output {
                     "`data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
                 } else if peer_input.is_set() {
-                    "`block`, `index`, `start`, or `boundary`"
+                    "`chunk_elements`, `block`, `index`, `start`, or `boundary`"
                 } else if access == Access::Input && !data_type.is_set() && !rank.is_set() {
                     "`data_type`, `rank`, `peer`, `block`, `index`, `start`, or `boundary`"
                 } else {
@@ -2731,12 +2735,15 @@ impl KernelParser {
             return Ok(Parameter {
                 name,
                 access,
-                peer: Some(Peer::Input(source)),
+                peer: Some(Peer::Input { source, chunk_elements: chunk_elements.get().map(Box::new) }),
                 data_type: input.data_type.clone(),
                 generic_element: input.generic_element,
                 shape: ShapeAnnotation::Rank(rank),
                 window,
             });
+        }
+        if let Some(elements) = chunk_elements.get() {
+            return Err(syn::Error::new_spanned(elements, "`chunk_elements` requires a peer input"));
         }
         let data_type = data_type
             .get()
@@ -2993,10 +3000,9 @@ impl Parameter {
 }
 
 /// A `peer` annotation on a kernel [`Parameter`].
-#[derive(Copy, Clone)]
 enum Peer {
-    /// Physical index of the local input whose counterpart the parameter reads.
-    Input(usize),
+    /// Physical index of the local input whose counterpart the parameter reads, with an optional copy chunk size.
+    Input { source: usize, chunk_elements: Option<Box<syn::Expr>> },
 
     /// Write an output for the other device.
     Output,
@@ -5597,10 +5603,19 @@ mod tests {
         );
         assert_eq!(
             parameter_error(parse_quote!(#[input(peer = x, layout = row_major)] remote: &Array)),
-            "unsupported `input` metadata `layout` (expected `block`, `index`, `start`, or `boundary`)",
+            "unsupported `input` metadata `layout` (expected `chunk_elements`, `block`, `index`, `start`, or \
+             `boundary`)",
         );
 
         // Metadata values.
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(data_type = I32, rank = 1, chunk_elements = 4)] input: &Array)),
+            "`chunk_elements` requires a peer input",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(peer = x, chunk_elements = 1, chunk_elements = 2)] input: &Array)),
+            "duplicate ryft attribute `chunk_elements`",
+        );
         assert_eq!(
             parameter_error(parse_quote!(#[input(peer = x, rank = 1)] remote: &Array)),
             "a peer input inherits `data_type` and `rank` from its source",

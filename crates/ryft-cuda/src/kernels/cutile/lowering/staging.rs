@@ -231,5 +231,12 @@ mod tests {
                 "%139 = store_view_tko weak %129, %132[%135, %138] token = %131",
             ],
         );
+
+        let options = options.with_tma_stores(false);
+        let tuned = lower_with_peers(&kernel, Some(&peer), target, &options, &schedule).unwrap();
+        assert_eq!(tuned.text().matches("allow_tma = false").count(), 3);
+        for line in tuned.text().lines() {
+            assert_eq!(line.contains("allow_tma = false"), line.contains("store_view_tko weak"));
+        }
     }
 }

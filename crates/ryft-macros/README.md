@@ -384,6 +384,9 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
   limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
   plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
   depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
+- Use `#[unroll(2)]` on a staged `for` loop to expose pairs of consecutive iterations to the compiler. The index
+  remains an absolute `I64` scalar. For `1..6`, Ryft traces one body for the pairs and another for the last step,
+  so three steps count toward the limit. The factor can be any positive static size, including a const parameter.
 - Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
   read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
   two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.

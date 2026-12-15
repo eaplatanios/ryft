@@ -377,6 +377,10 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   - `#[input(data_type = D, rank = R, ...)]` on `&Array` declares a read-only argument.
 ///   - `#[input(peer = local, ...)]` on `&Array` reads the array that the other device of a pair supplies for an
 ///     earlier `input` named `local`. The peer inherits its full type from `local` and selects its own window.
+///     Add `chunk_elements = N` to one peer input to request a local copy in chunks of `N` consecutive elements.
+///     Each program checks once whether all chunks of its window are ready and otherwise reads directly from the
+///     peer. Use a nonempty parallel grid and aligned, in-bounds windows of complete rows that evenly divide the
+///     array. Both `N` and the number of chunks per window must be powers of two.
 ///   - `#[output(data_type = D, shape = S, ...)]` on `&mut Array` declares a write-only result. The kernel must
 ///     initialize every element. It can accumulate into a window after initializing it, as in `matmul` above.
 ///   - `#[output(peer, data_type = D, shape = S, ...)]` on `&mut Array` writes a complete result for the other
@@ -443,7 +447,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// `WIDTH` hides a module constant of that name, so `zeros::<f32>([WIDTH])` is invalid even though the constant is
 /// a `usize`. Write `zeros::<f32>([self::WIDTH])` to name the constant. These checks also apply inside arithmetic,
 /// view selections, scratch declarations and loop bounds. Launch annotations have their own scope, before any body
-/// bindings. Indices of unrolled loops are static. Indices of staged loops are arrays.
+/// bindings. Indices of fully unrolled loops are static. Indices of staged loops are arrays.
 ///
 /// In ranks, `argument.shape()[axis]` indices, axis lists and dimension arithmetic, integer literals can be unsuffixed
 /// or use a Rust integer suffix. For example, `rank = 2`, `rank = 0x2usize`, and `rank = 2_u8` declare the same rank.
@@ -466,7 +470,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     Mutable locals support assignment and compound assignments `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, and `^=`.
 ///     A [Rust helper](#rust-helpers) can return several arrays to a tuple declaration or assignment.
 ///   - A bounded `for index in start..end` loop stages a `while` loop with a signed 64-bit scalar index. A loop with
-///     zero iterations preserves the incoming values.
+///     zero iterations preserves the incoming values. Use `#[unroll(2)]` to group consecutive iterations in pairs
+///     while keeping the index staged.
 ///   - A [bounded `while` loop](#bounded-while-loops) tests a staged Boolean before each iteration, up to a static
 ///     maximum number of iterations.
 ///   - An `if` statement stages a condition on a Boolean scalar. Both branches receive the same inputs. A branch
@@ -608,10 +613,16 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// ```
 ///
 /// `total::<3, 0, _>(&samples, &bias)` still takes a bias argument. Its body contains three additions and no bias load.
-/// Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing unrolled loops. An unrolled
-/// index is a `usize`. Use it directly in static selections or materialize it with `scalar::<T>(i)` for array
+/// Both attributes accept [shape metadata](#shape-metadata), including indices of enclosing fully unrolled loops.
+/// A fully unrolled index is a `usize`. Use it in static selections or materialize it with `scalar::<T>(i)` for array
 /// arithmetic. A specialized initializer requires an `else` and an array result in each arm. Assignments to outer array
 /// locals persist. Keep scratch, views and copy tokens local to the branch or iteration that creates them.
+///
+/// Use `#[unroll(N)]` to trace up to `N` consecutive steps inside a staged loop. The factor must be a positive
+/// [static size](#shape-metadata), such as a `usize` const parameter. The index remains an absolute `I64` scalar array,
+/// including in a shorter final group. For example, `#[unroll(2)]` on `for i in 1..6` runs the pairs `(1, 2)` and
+/// `(3, 4)`, then a separate loop runs the final step with `i = 5`. Mutable locals carry across all steps in order.
+/// Only the steps traced for one full group and the final group count toward the unrolling limit.
 ///
 /// Use `#[pipeline(limit)]` to overlap copies of short sequences of fully valid tiles with their consumers. The source
 /// must be a read-only input or a static view of one. For example, to sum the rows of a matrix into a vector, use the
@@ -638,13 +649,14 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// positive static integers. Omit `window` to keep the static index, or `stages` to keep the default of two scratch
 /// buffers. Ryft uses at most one buffer per tile in a window.
 ///
-/// A definition allows up to 1,024 entered iterations across all unrolled loops, including nested loops, inline
-/// helpers, pipelines and both branches of staged conditions. An unselected static branch or an empty unrolled
-/// loop uses none of this budget. Use a plain `for` loop to keep a larger computation compact.
+/// A definition allows up to 1,024 traced steps across unrolled loops, including nested loops, inline helpers,
+/// pipelines and both branches of staged conditions. An unselected static branch or an empty `#[unroll]` loop uses none
+/// of this budget. An empty `#[unroll(N)]` loop traces one step without executing it. Use a plain `for` loop to keep a
+/// larger computation compact.
 ///
 /// Static code is checked even when it never runs. In a staged region, a binding used only by an unselected static
-/// branch or an empty unrolled loop adds no input to the region. For example, a scratch allocation can stay private to
-/// its program when only a disabled branch would have read it inside a loop. A read in either branch of a staged
+/// branch or an empty `#[unroll]` loop adds no input to the region. For example, a scratch allocation can stay private
+/// to its program when only a disabled branch would have read it inside a loop. A read in either branch of a staged
 /// condition still requires the reference.
 ///
 /// # Dot Products
@@ -866,9 +878,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// The macro reports independent signature and parameter errors together. It checks the grid against the parameters
 /// once the declarations are valid. Body bindings must be in scope. The macro checks built-in calls, and Rust resolves
 /// helper paths and checks their signatures. The supported body attributes are `#[specialize]`, `#[unroll]`,
-/// `#[pipeline(...)]` and `#[bound(...)]`. Closures, computed callees, unbounded loops and macro invocations inside
-/// the body, including those inside type arguments, are unsupported. Rust resolves paths to types and constants
-/// during compilation.
+/// `#[unroll(...)]`, `#[pipeline(...)]` and `#[bound(...)]`. Closures, computed callees, unbounded loops and macro
+/// invocations inside the body, including those inside type arguments, are unsupported. Rust resolves paths to
+/// types and constants during compilation.
 ///
 /// Pass an array as `helper(input.load())` or borrow the reference as `helper(&input)`. Use `&mut output` to let a
 /// helper initialize an output. The macro rejects writes through a known read-only view even inside a disabled

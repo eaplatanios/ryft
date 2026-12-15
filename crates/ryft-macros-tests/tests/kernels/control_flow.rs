@@ -13,6 +13,70 @@ use kernels_alias::{
 };
 use ryft::xla::{Constant, Operation as XlaOperation, trace_with_context};
 
+/// The attribute resolves this path from the generated definition module.
+const MATRIX_UNROLL: usize = 2;
+
+#[test]
+fn test_kernel_partially_unrolled_matmul() {
+    /// Start with the first product. The five remaining tiles form two pairs and a final half-full tile.
+    #[kernel(crate = "kernels_alias")]
+    fn matmul(
+        #[input(data_type = F32, rank = 2)] left: &Array,
+        #[input(data_type = F32, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+    ) {
+        let lhs = left.tiles([2, 2]).pad(0.0);
+        let rhs = right.tiles([2, 2]).pad(0.0);
+        let mut total = lhs.load([0, 0]).dot(rhs.load([0, 0]));
+        #[unroll(self::MATRIX_UNROLL)]
+        for k in 1..left.shape()[1].div_ceil(2) {
+            total += lhs.load([0, k]).dot(rhs.load([k, 0]));
+        }
+        output.store(total);
+    }
+
+    let values = (1..=11).map(|value| value as f32).collect::<Vec<_>>();
+    let left = Array::matrix(2, 11, [values.clone(), vec![1.0; 11]].concat()).unwrap();
+    let right = Array::matrix(11, 2, values.into_iter().flat_map(|value| [1.0, value]).collect()).unwrap();
+    let definition = matmul::definition(&left.r#type(), &right.r#type()).unwrap();
+    definition.verify().unwrap();
+    let loops = definition.body().instructions().iter().filter(|op| op.operation().name() == WHILE_OPERATION_NAME);
+    assert_eq!(loops.count(), 2);
+    assert_eq!(matmul(&left, &right), Ok(Array::matrix(2, 2, vec![66.0f32, 506.0, 11.0, 66.0]).unwrap()));
+}
+
+/// Append each index as a digit so that both the absolute index and the order of updates are observable.
+#[kernel(inline, crate = "kernels_alias")]
+fn append<const FACTOR: usize>(input: &Array) -> Array {
+    let mut value = input;
+    #[unroll(FACTOR)]
+    for digit in 2..7 {
+        value = value * 10i64 + digit;
+    }
+    value
+}
+
+#[test]
+fn test_kernel_partially_unrolled_inline() {
+    /// A factor supplied by the caller also specializes the staged loop inside the helper.
+    #[kernel(crate = "kernels_alias")]
+    fn digits<const FACTOR: usize>(#[inout(data_type = I64, rank = 0)] value: &mut Array) {
+        value.store(append::<FACTOR, _, _>(value.load()));
+        // A reference keeps its identity across the groups and the tail. Its writes still have to take effect.
+        #[unroll(FACTOR)]
+        for digit in 7..10 {
+            value.store(value.load() * 10i64 + digit);
+        }
+    }
+
+    let initial = Array::scalar(1i64).unwrap();
+    assert_eq!(digits::<2, _>(&initial), Ok(Array::scalar(123456789i64).unwrap()));
+    assert_eq!(
+        digits::definition::<0>(&initial.r#type()).unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid("kernel loop unroll factor must be positive"))),
+    );
+}
+
 /// Maximum number of rows in a weighted sum. The definition resolves this path from inside the attribute.
 const MAX_ROWS: usize = 8;
 

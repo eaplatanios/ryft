@@ -39,13 +39,21 @@ impl KernelCodeGenerator {
         Ok((index, start, end))
     }
 
-    /// Stages a bounded loop. The index and the captured bindings form the loop state. Only assignments in the body
-    /// change the enclosing scope, and an empty loop forwards the initial state unchanged.
+    /// Dispatches static loops and tile pipelines before staging a range. An explicit unroll factor keeps the
+    /// index and captures in the loop state, even for a final group with fewer iterations.
     pub(super) fn generate_loop(
         &self,
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
+        if let Some(attribute) = loop_expression.attrs.first() {
+            if attribute.path().is_ident("pipeline") {
+                return self.generate_tile_pipeline(loop_expression, scope);
+            }
+            if matches!(attribute.meta, syn::Meta::Path(_)) {
+                return self.generate_unrolled_loop(loop_expression, scope);
+            }
+        }
         let (index, start, end) = self.loop_range(loop_expression, scope)?;
         self.generate_staged_loop(loop_expression, scope, index, None, quote!(#start..#end))
     }
@@ -64,12 +72,15 @@ impl KernelCodeGenerator {
 
         let mut region = scope.region();
         region.bindings.push(Binding::local(index.clone(), false));
-        let (operation, parameter) = if let Some(tile) = tile {
+        let (operation, arguments, parameter) = if let Some(tile) = tile {
             let tile = region.validate_new_name(tile, "pipeline tiles", false)?;
             region.bindings.push(Binding::local(tile.clone(), false));
-            (quote!(tile_pipeline_loop), quote!(#[allow(unused_variables)] #tile,))
+            (quote!(tile_pipeline_loop), arguments, quote!(#[allow(unused_variables)] #tile,))
+        } else if let Some(attribute) = loop_expression.attrs.first() {
+            let factor = self.generate_size(&attribute.parse_args()?, Some(scope))?;
+            (quote!(unrolled_for_loop), quote!(#arguments, #factor), TokenStream::new())
         } else {
-            (quote!(for_loop), TokenStream::new())
+            (quote!(for_loop), arguments, TokenStream::new())
         };
 
         let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
@@ -103,7 +114,7 @@ impl KernelCodeGenerator {
 
     /// A window uses a staged index. Fully unrolled pipelines keep a static index usable in shape expressions.
     /// The context owns the scratch and copy tokens for the entire sequence.
-    pub(super) fn generate_tile_pipeline(
+    fn generate_tile_pipeline(
         &self,
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
@@ -511,6 +522,20 @@ mod tests {
         );
         assert_eq!(error(parse_quote!(for left in 0..1 {})), "kernel loop indices cannot shadow an existing binding");
         assert_eq!(error(parse_quote!(for mut depth in 0..1 {})), "kernel loop indices cannot be mutable");
+        for statement in [
+            parse_quote! {
+                #[unroll(accumulator + 1)]
+                for depth in 0..4 {}
+            },
+            parse_quote! {
+                #[unroll(2)]
+                for depth in 0..4 {
+                    let vector = zeros::<f32>([depth]);
+                }
+            },
+        ] {
+            assert_eq!(error(statement), "staged kernel binding cannot be used as static shape metadata");
+        }
     }
 
     #[test]

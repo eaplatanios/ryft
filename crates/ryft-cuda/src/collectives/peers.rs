@@ -606,7 +606,7 @@ mod tests {
     use ryft_kernels::{KernelPending, KernelSchedule, PeerKernel};
     use ryft_macros::kernel;
 
-    use crate::kernels::cutile::{Compiler, Target};
+    use crate::kernels::cutile::{Compiler, Options, Target};
 
     use super::*;
 
@@ -743,16 +743,17 @@ mod tests {
     #[ignore = "requires two NVLink-connected B200 GPUs and the CUDA 13.5 toolchain"]
     fn test_cuda_peer_kernel_submit_staged_matrix_gpu() {
         #[kernel(crate = "ryft_kernels", grid(row = 2))]
-        fn product(
+        fn product<const UNROLL: usize>(
             #[input(data_type = BF16, rank = 2)] local: &Array,
-            #[input(peer = local, chunk_elements = 2048, block = [16, 128], index = [row, 0])] remote: &Array,
+            #[input(peer = local, chunk_elements = 2048, block = [16, 256], index = [row, 0])] remote: &Array,
             #[input(data_type = BF16, rank = 2)] weights: &Array,
             #[output(data_type = F32, shape = [32, 16], block = [16, 16], index = [row, 0])] out: &mut Array,
         ) {
             let left = remote.tiles([16, 64]).pad(0.0);
             let right = weights.tiles([64, 16]).pad(0.0);
             let mut total = zeros::<f32>([16, 16]);
-            for step in 0..2 {
+            #[unroll(UNROLL)]
+            for step in 0..3 {
                 total += left.load([0, step]).dot::<f32>(right.load([step, 0]));
             }
             out.store(total);
@@ -761,39 +762,50 @@ mod tests {
         // In even columns, the second dot rounds away 1/8 before the two large terms cancel. Passing the
         // first dot into the second as its initial accumulator can retain that 1/8. Odd columns retain it
         // either way and identify the source rank and row.
-        let mut weights = vec![bf16::ZERO; 128 * 16];
+        let mut weights = vec![bf16::ZERO; 256 * 16];
         for column in 0..16 {
             if column % 2 == 0 {
                 weights[column] = bf16::from_f32(268435456.0);
                 weights[64 * 16 + column] = -weights[column];
             }
             weights[127 * 16 + column] = bf16::from_f32(0.125);
+            // The short final group must include the third tile and skip the fourth.
+            weights[191 * 16 + column] = bf16::from_f32(0.25);
+            weights[255 * 16 + column] = bf16::from_f32(16.0);
         }
-        let weights = Array::matrix(128, 16, weights).unwrap();
+        let weights = Array::matrix(256, 16, weights).unwrap();
         let inputs = [0.5f32, -0.25].map(|scale| {
-            let data = (0..32 * 128).map(|i| bf16::from_f32(scale * (i / 128 + 1) as f32)).collect();
-            [Array::matrix(32, 128, data).unwrap(), weights.clone()]
+            let data = (0..32 * 256).map(|i| bf16::from_f32(scale * (i / 256 + 1) as f32)).collect();
+            [Array::matrix(32, 256, data).unwrap(), weights.clone()]
         });
-        let staged = product::definition(
-            &ArrayType::new_static(DataType::BF16, [32, 128]),
-            &ArrayType::new_static(DataType::BF16, [128, 16]),
-        )
-        .unwrap();
-        let direct =
-            PeerKernel::new(staged.definition().clone(), vec![PeerBinding::Input { parameter: 1, source: 0 }]).unwrap();
-        let expected = staged.interpret([&inputs[0], &inputs[1]], 2).unwrap();
+        let left = ArrayType::new_static(DataType::BF16, [32, 256]);
+        let right = ArrayType::new_static(DataType::BF16, [256, 16]);
+        let ordinary = product::definition::<1>(&left, &right).unwrap();
+        let expected = ordinary.interpret([&inputs[0], &inputs[1]], 2).unwrap();
+        let grouped = product::definition::<2>(&left, &right).unwrap();
+        let tuned = Options::default().with_occupancy(Some(2)).unwrap().with_tma_stores(false);
         let compiler = Compiler::from_env();
-        for kernel in [direct, staged] {
-            let compiled =
-                compiler.compile_peer(&kernel, Target::new(10, 0).unwrap(), &KernelSchedule::default()).unwrap();
-            // SAFETY: The test owns the NVLink pair and trusts the local compiler.
-            let mut session = unsafe { CudaPeerKernel::new([0, 1], compiled) }.unwrap();
-            let generation = session.upload([&inputs[0], &inputs[1]]).unwrap();
-            session.submit(generation).unwrap().r#await().unwrap();
-            for (rank, outputs) in expected.iter().enumerate() {
-                assert_eq!(&session.download(generation, rank).unwrap(), outputs);
+        for (staged, options) in [(ordinary, Options::default()), (grouped, tuned)] {
+            let binding = PeerBinding::Input { parameter: 1, source: 0 };
+            let direct = PeerKernel::new(staged.definition().clone(), vec![binding]).unwrap();
+            for kernel in [direct, staged] {
+                let compiled = compiler
+                    .compile_peer_with_options(
+                        &kernel,
+                        Target::new(10, 0).unwrap(),
+                        &options,
+                        &KernelSchedule::default(),
+                    )
+                    .unwrap();
+                // SAFETY: The test owns the NVLink pair and trusts the local compiler.
+                let mut session = unsafe { CudaPeerKernel::new([0, 1], compiled) }.unwrap();
+                let generation = session.upload([&inputs[0], &inputs[1]]).unwrap();
+                session.submit(generation).unwrap().r#await().unwrap();
+                for (rank, outputs) in expected.iter().enumerate() {
+                    assert_eq!(&session.download(generation, rank).unwrap(), outputs);
+                }
+                session.shutdown().unwrap();
             }
-            session.shutdown().unwrap();
         }
     }
 }

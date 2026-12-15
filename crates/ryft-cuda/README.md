@@ -212,12 +212,13 @@ row. A consumer checks the 16 flags for its complete window once. It uses the lo
 Otherwise it reads the immutable peer input immediately. Each GPU needs an extra copy of the input and one four-byte
 flag per chunk. Both the copy tile and the group of flags checked together must fit in 64 KiB.
 
-Pass the local input types to the kernel's `definition` function. Call `Compiler::compile_peer` with that `PeerKernel`,
-then use `collectives::CudaPeerKernel` to upload both ranks' local arrays, submit work and download the results. Await
-completion before reading either rank's outputs. This launcher uses the CUDA driver directly. It requires 64-bit Linux,
-CUDA 13 and an NVLink pair with virtual memory support and matching compute capability 10.0 or 10.3. Check the fabric
-before calling the unsafe constructor and supply only trusted code. Keep both primary contexts free of resets and stream
-capture until shutdown.
+Pass the local input types to the kernel's `definition` function. Compile the resulting `PeerKernel` with
+`Compiler::compile_peer` for the default options or `Compiler::compile_peer_with_options` to supply the same cuTile
+settings for both ranks. Use `collectives::CudaPeerKernel` to upload both ranks' local arrays, submit work and download
+the results. Await completion before reading either rank's outputs. The launcher uses the CUDA driver directly and
+requires 64-bit Linux, CUDA 13 and an NVLink pair with virtual memory support and matching compute capability 10.0 or
+10.3. Check the fabric before calling the unsafe constructor and supply only trusted code. Keep both primary contexts
+free of resets and stream capture until shutdown.
 
 ### XLA Integration
 
@@ -407,6 +408,13 @@ Dense row-major storage has no internal element aliases. The lowering assumes on
 block dimensions `(1,1,1)` as required by CUDA Tile's launch convention. The compiler chooses the physical thread
 allocation, optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
 
+For matrix products, `#[unroll(2)]` on a reduction loop exposes two consecutive tile products per iteration and
+keeps their additions in order. An odd number of tiles leaves a final iteration with just one product. Try
+`Options::with_occupancy(Some(2))` to request two resident blocks per multiprocessor. If copying an output tile
+competes with the inputs for shared memory, `Options::with_tma_stores(false)` disables the Tensor Memory Accelerator
+for ordinary partition stores. Loads and publication flags are unaffected. Measure each combination on the target
+device. The compiler can choose a different occupancy, and larger groups can increase register pressure.
+
 `CompiledKernel::from_manifest` derives logical parameter types from the supplied verified kernel. It reconstructs its
 physical ABI, admission, and emitted bytecode, then checks the semantic identity, bytecode digest, producer metadata,
 launch grid, cubin size and digest, and ELF architecture against the manifest and image. The manifest is specific to
@@ -476,9 +484,11 @@ explicit scratch byte budgets because the compiler cannot certify its physical a
 
 Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
 bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds, a
-strict upper test and a safe unit increment. It can also account for an upper clamp. It rejects unproved conversions and
-standalone assertions because native code cannot reliably propagate failure. XLA preserves ordered assertion tokens even
-for proved conversions. These tokens do not consume CUDA kernel arguments.
+strict upper test and a safe unit increment. It also accepts `step * stride + offset` with constant `i64` coefficients
+when the product and sum both fit at each end of the range. The proof accounts for an optional upper clamp after the
+arithmetic. The compiler rejects unproved conversions and standalone assertions because native code cannot reliably
+propagate failure. XLA preserves ordered assertion tokens even for proved conversions. These tokens do not consume
+CUDA kernel arguments.
 
 Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
 and results to zero. Barriers, target extensions, and block-scaled dots remain outside this subset.

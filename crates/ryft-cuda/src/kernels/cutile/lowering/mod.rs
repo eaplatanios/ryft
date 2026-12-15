@@ -280,6 +280,7 @@ pub(super) fn lower_with_peers(
         globals.push(Global { pointer, extents: assumed, strides, view, data_type });
     }
 
+    let function = function.with_tma_stores(options.tma_stores());
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
 
     // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
@@ -294,6 +295,7 @@ pub(super) fn lower_with_peers(
         None
     };
 
+    let mut block = None;
     let producer = if let Some(layout) = staging {
         let (index, producer) = lowering.begin_staging(layout, &arguments[scratch..])?;
         block = Some(index);
@@ -303,7 +305,6 @@ pub(super) fn lower_with_peers(
     };
 
     let mut coordinates = vec![None; extents.len()];
-    let mut block = None;
     for axis in (0..extents.len()).rev() {
         if call.grid().axes()[axis].execution() == GridExecution::Parallel {
             if guard.is_some() {
@@ -630,9 +631,9 @@ impl<'r> ScalarFacts<'r> {
         Some(start..start.checked_add(i64::try_from(bound).ok()?)?.min(end))
     }
 
-    /// Checks a constant or both reachable extremes of the induction value, including the monotone clamp
-    /// `select(i < limit, i, limit)` inserted by tile indexing. Mixed-type comparisons require a separate proof of the
-    /// effects of promotion.
+    /// Checks a constant or both reachable extremes of a loop index, including the monotone clamp
+    /// `select(i < limit, i, limit)` inserted by tile indexing. Check all intermediate arithmetic before applying
+    /// the clamp. A wrapped index could otherwise address an earlier tile.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
         let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
             let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
@@ -655,13 +656,30 @@ impl<'r> ScalarFacts<'r> {
         }
 
         let Some(induction) = induction else { return false };
-        if self.region.input_ids().first() != Some(&index) {
-            return false;
-        }
+        let Some((stride, offset)) = self.induction_offsets(index) else { return false };
         induction.is_empty()
             || [induction.start, induction.end - 1].into_iter().all(|value| {
-                usize::try_from(i128::from(value).min(maximum)).is_ok_and(|extent| range.contains(&extent))
+                value
+                    .checked_mul(stride)
+                    .and_then(|product| product.checked_add(offset))
+                    .and_then(|index| usize::try_from(i128::from(index).min(maximum)).ok())
+                    .is_some_and(|extent| range.contains(&extent))
             })
+    }
+
+    /// Recognizes `step * stride + offset` from a partially unrolled range or windowed pipeline. Either operation may
+    /// be absent. The induction variable and both constants must have the same signed 64-bit scalar type, so the
+    /// multiply and add are monotone between the two endpoints whenever both intermediate results fit.
+    fn induction_offsets(&self, index: AtomId) -> Option<(i64, i64)> {
+        let (base, offset) = match self.array(index) {
+            Some((ArrayOperation::Add(_), [base, offset])) => (*base, self.constant(*offset)?),
+            _ => (index, 0),
+        };
+        let (step, stride) = match self.array(base) {
+            Some((ArrayOperation::Mul(_), [step, stride])) => (*step, self.constant(*stride)?),
+            _ => (base, 1),
+        };
+        (self.region.input_ids().first() == Some(&step)).then_some((stride, offset))
     }
 }
 
@@ -4471,6 +4489,7 @@ mod tests {
         enum Index {
             Counter,
             Other,
+            Affine { stride: i64, offset: i64 },
             Select { compare: i64, fallback: i64 },
         }
         let define = |start: Option<i64>, end: i64, step: i64, index: Index| {
@@ -4506,6 +4525,14 @@ mod tests {
                         let selected = match index {
                             Index::Counter => counter.clone(),
                             Index::Other => state[1].clone(),
+                            Index::Affine { stride, offset } => {
+                                let stride = context.lift(ArrayIrValue::Array(Array::scalar(stride)?))?;
+                                let offset = context.lift(ArrayIrValue::Array(Array::scalar(offset)?))?;
+                                let multiply = ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new()));
+                                let add = ArrayIrOperation::from(AddOperation::new());
+                                let base = context.bind(multiply, vec![], &[counter.clone(), stride])?.remove(0);
+                                context.bind(add, vec![], &[base, offset])?.remove(0)
+                            }
                             Index::Select { compare, fallback } => {
                                 let limit = context.lift(ArrayIrValue::Array(Array::scalar(compare)?))?;
                                 let predicate = context
@@ -4547,6 +4574,8 @@ mod tests {
             (3, 3, Index::Counter, 7i64),
             (2, 3, Index::Counter, 2),
             (0, 3, Index::Counter, 2),
+            (0, 2, Index::Affine { stride: 2, offset: 0 }, 2),
+            (0, 3, Index::Affine { stride: -1, offset: 2 }, 0),
             (0, 4, Index::Select { compare: 2, fallback: 2 }, 2),
         ] {
             let definition = define(Some(start), end, 1, index);
@@ -4561,6 +4590,12 @@ mod tests {
             define(None, 2, 1, Index::Counter),
             define(Some(0), 2, 1, Index::Other),
             define(Some(0), 2, 2, Index::Counter),
+            define(Some(0), 3, 1, Index::Affine { stride: 2, offset: 0 }),
+            define(Some(0), 2, 1, Index::Affine { stride: -1, offset: 3 }),
+            // A wrapped multiplication or addition could bring the final value back into the valid range.
+            define(Some(2), 3, 1, Index::Affine { stride: i64::MIN, offset: 1 }),
+            define(Some(-1), 0, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
+            define(Some(1), 2, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
             define(Some(0), 4, 1, Index::Select { compare: 2, fallback: 3 }),
             define(Some(0), 4, 1, Index::Select { compare: 4, fallback: 2 }),
             define(Some(0), 4, 1, Index::Select { compare: -1, fallback: -1 }),
@@ -4589,6 +4624,40 @@ mod tests {
         assert_eq!(product.text().matches(" = for ").count(), 1);
         assert_eq!(product.text().matches(" = if ").count(), 0);
         assert_eq!(product.text().matches(" = mmaf ").count(), 1);
+    }
+
+    #[test]
+    fn test_lower_dimension_decoding_unrolled_matmul() {
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [2, 2])] out: &mut Array,
+        ) {
+            let left_tiles = left.tiles([2, 2]).pad(0.0);
+            let right_tiles = right.tiles([2, 2]).pad(0.0);
+            let mut total = zeros::<f32>([2, 2]);
+            #[unroll(2)]
+            for step in 1..4 {
+                total += left_tiles.load([0, step]).dot(right_tiles.load([step, 0]));
+            }
+            out.store(total);
+        }
+
+        // The first two columns are skipped. The final group has one iteration even when its tile is complete.
+        for depth in [7, 8] {
+            let left = Array::matrix(2, depth, (1..=2 * depth).map(|i| i as f32).collect()).unwrap();
+            let right = Array::matrix(depth, 2, vec![1.0f32; depth * 2]).unwrap();
+            let definition = product::definition(&left.r#type(), &right.r#type()).unwrap();
+            let expected = if depth == 7 { vec![25.0f32, 25.0, 60.0, 60.0] } else { vec![33.0, 33.0, 81.0, 81.0] };
+            let output = Array::matrix(2, 2, expected).unwrap();
+            let module = lowered(&definition);
+            assert_eq!(definition.interpret(vec![left, right], 1), Ok(vec![output]));
+            assert_eq!(module.text().matches(" = for ").count(), 2);
+            assert_eq!(module.text().matches(" = mmaf ").count(), 3);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 8 { 6 } else { 0 });
+            assert_eq!(module.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 0 } else { 6 });
+        }
     }
 
     #[test]

@@ -221,9 +221,9 @@ impl Target {
 
 /// Code generation controls, bounded Tile IR construction limits, and subprocess supervision deadlines.
 ///
-/// [`Self::optimization_level`], [`Self::line_info`], [`Self::worker_warps`], and [`Self::occupancy`] affect generated
-/// Tile IR or cubin output and participate in the relocatable compiler configuration key. Construction budgets,
-/// timeouts, and byte limits govern host admission and subprocess execution only.
+/// [`Self::optimization_level`], [`Self::line_info`], [`Self::worker_warps`], [`Self::occupancy`] and
+/// [`Self::tma_stores`] affect generated Tile IR or cubin output and participate in the relocatable compiler
+/// configuration key. Construction budgets, timeouts and byte limits govern host admission and subprocess execution.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
     /// `tileiras` optimization level in `0..=3`.
@@ -237,6 +237,9 @@ pub struct Options {
 
     /// Optional CTA occupancy hint (i.e., `occupancy`).
     occupancy: Option<u32>,
+
+    /// Whether the assembler may use the Tensor Memory Accelerator for stores through partition views.
+    tma_stores: bool,
 
     /// Maximum admitted canonical instruction and literal element work.
     maximum_instructions: usize,
@@ -262,6 +265,7 @@ impl Options {
             line_info: false,
             worker_warps: None,
             occupancy: None,
+            tma_stores: true,
             maximum_instructions: 16_384,
             compiler_timeout: Duration::from_secs(120),
             process_timeout: Duration::from_secs(150),
@@ -320,6 +324,14 @@ impl Options {
         }
         self.occupancy = occupancy;
         Ok(self)
+    }
+
+    /// Controls whether the assembler may use the Tensor Memory Accelerator (TMA) for stores through partition
+    /// views. The default allows TMA. Disabling it can free shared memory for input tiles when a kernel also copies
+    /// large tiles to an output. Loads, pointer stores, atomics and publication flags keep their original lowering.
+    pub fn with_tma_stores(mut self, enabled: bool) -> Self {
+        self.tma_stores = enabled;
+        self
     }
 
     /// Bounds admitted instructions and literal expansion between `1` and `1_000_000`. A generated uniform zero or one
@@ -401,6 +413,11 @@ impl Options {
     /// Returns the optional CTA occupancy optimization hint.
     pub fn occupancy(&self) -> Option<u32> {
         self.occupancy
+    }
+
+    /// Returns whether partition stores may use the Tensor Memory Accelerator.
+    pub fn tma_stores(&self) -> bool {
+        self.tma_stores
     }
 
     /// Returns the Tile IR construction budget.
@@ -813,6 +830,9 @@ struct Configuration {
     /// Optional CTA occupancy hint (i.e., `occupancy`).
     occupancy: Option<u32>,
 
+    /// Whether the assembler may use the Tensor Memory Accelerator for partition stores.
+    tma_stores: bool,
+
     /// Explicit scratch resource bound from the canonical schedule.
     maximum_scratch_bytes: Option<usize>,
 }
@@ -830,6 +850,7 @@ impl Configuration {
             line_info: options.line_info(),
             worker_warps: options.worker_warps(),
             occupancy: options.occupancy(),
+            tma_stores: options.tma_stores(),
             maximum_scratch_bytes: schedule.maximum_scratch_bytes(),
         }
     }
@@ -842,6 +863,7 @@ impl Configuration {
             && self.line_info == options.line_info()
             && self.worker_warps == options.worker_warps()
             && self.occupancy == options.occupancy()
+            && self.tma_stores == options.tma_stores()
             && self.maximum_scratch_bytes == schedule.maximum_scratch_bytes()
     }
 
@@ -882,6 +904,7 @@ impl Configuration {
             line_info: self.line_info,
             worker_warps: self.worker_warps,
             occupancy: self.occupancy,
+            tma_stores: self.tma_stores,
             maximum_instructions: MAXIMUM_INSTRUCTIONS,
             ..Options::new()
         }
@@ -1611,6 +1634,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_options_with_tma_stores() {
+        assert!(Options::default().tma_stores());
+        let options = Options::default().with_tma_stores(false);
+        assert!(!options.tma_stores());
+        assert_eq!(options.with_tma_stores(true), Options::default());
+    }
+
+    #[test]
     fn test_options_with_maximum_instructions() {
         assert_eq!(Options::default().with_maximum_instructions(1).unwrap().maximum_instructions(), 1);
         assert_eq!(
@@ -2150,6 +2181,7 @@ pub(crate) mod tests {
         assert!(configuration.matches(target, &options, &schedule));
         assert!(!configuration.matches(Target::new(10, 0).unwrap(), &options, &schedule));
         assert!(!configuration.matches(target, &Options::default(), &schedule));
+        assert!(!configuration.matches(target, &options.clone().with_tma_stores(false), &schedule));
         assert!(!configuration.matches(target, &options, &KernelSchedule::default()));
     }
 

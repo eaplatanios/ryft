@@ -165,8 +165,26 @@ impl Compiler {
         target: Target,
         schedule: &KernelSchedule,
     ) -> Result<CompiledPeerKernel, Error> {
+        self.compile_peer_with_options(kernel, target, &Options::default(), schedule)
+    }
+
+    /// Compiles both ranks of a [paired kernel](PeerKernel) with explicit cuTile [options](Options). The target,
+    /// options and schedule apply to both ranks. Manifest restoration repeats lowering with the same code generation
+    /// settings, including the store policy for staged copies and outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::compile_peer`]. The supplied options also govern the instruction budget,
+    /// tool deadlines and artifact size limits.
+    pub fn compile_peer_with_options(
+        &self,
+        kernel: &PeerKernel,
+        target: Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<CompiledPeerKernel, Error> {
         let verified = kernel.definition().verify()?;
-        let compiled = self.compile_with_peers(&verified, Some(kernel), target, &Options::default(), schedule)?;
+        let compiled = self.compile_with_peers(&verified, Some(kernel), target, options, schedule)?;
         Ok(CompiledPeerKernel { definition: kernel.clone(), compiled })
     }
 
@@ -603,6 +621,10 @@ impl KernelCompiler for Compiler {
                 }
                 _ => None,
             });
+
+        if !options.tma_stores() {
+            report = report.with_setting("tma_stores", KernelSetting::Applied("false".into()));
+        }
 
         for (name, value) in [("worker_warps", options.worker_warps()), ("occupancy", options.occupancy())] {
             if let Some(value) = value {
@@ -1348,7 +1370,7 @@ mod tests {
         ));
         assert!(!root.join("received.tilebc").exists());
 
-        // Both matrix loads and stores reshape, broadcast and offset the base pointer.
+        // Both matrix loads and the store use complete partition views.
         script(&root.join("bin/ptxas"), "echo 'Cuda compilation tools, release 13.5, V13.5.1'");
         let compiler = Compiler::new(tileiras);
         let cubin = crate::tests::test_cubin(100, &[]);
@@ -1358,8 +1380,20 @@ mod tests {
         assert_eq!(&bytecode[8..12], &[13, 5, 0, 0]);
         assert_eq!(result.artifact().bytes(), cubin);
         assert_eq!(result.definition().peers(), &peers);
-        let restored = CompiledPeerKernel::from_manifest(&peer, result.manifest(), cubin).unwrap();
+        let restored = CompiledPeerKernel::from_manifest(&peer, result.manifest(), cubin.clone()).unwrap();
         assert_eq!(restored.compiled(), result.compiled());
+
+        // Restore the same program under an explicit store policy. The compiler and replay must agree on which
+        // stores carry the hint, including a remote destination.
+        let options = Options::default().with_tma_stores(false);
+        let tuned = compiler.compile_peer_with_options(&peer, target, &options, &schedule).unwrap();
+        assert_ne!(fs::read(root.join("received.tilebc")).unwrap(), bytecode);
+        assert_eq!(
+            compiler.report(&verified, &target, &options, &schedule).settings()["tma_stores"],
+            KernelSetting::Applied("false".into()),
+        );
+        let restored = CompiledPeerKernel::from_manifest(&peer, tuned.manifest(), cubin).unwrap();
+        assert_eq!(restored.compiled(), tuned.compiled());
     }
 
     #[test]
@@ -1876,6 +1910,8 @@ mod tests {
                 .unwrap(),
             key,
         );
+
+        assert_ne!(compiler.configuration_key(&target, &short.clone().with_tma_stores(false), &schedule).unwrap(), key);
 
         // `pipeline_stages` and `buffering_depth` are ignored by cuTile lowering and compilation, so schedules that
         // differ only in those hints produce identical configuration keys for `KernelTuner` deduplication, while an

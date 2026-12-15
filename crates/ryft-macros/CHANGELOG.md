@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Added `#[input(peer = local)]` to read an input on the other device of a pair and `#[output(peer, ...)]`
     to write a result for that device. The generated `definition` function takes only local input types and
     returns a `PeerKernel`.
+  - Added `#[input(peer = local, chunk_elements = N)]` to request a staged copy of an immutable peer input in chunks
+    of `N` elements, with a direct read when the copy is incomplete.
+  - Added `#[unroll(N)]` to group consecutive iterations of a staged `for` loop in kernels and inline helpers.
+    The index stays a scalar array through the final group. Bare `#[unroll]` still expands the whole range.
 
 ### Changed
 

@@ -886,8 +886,22 @@ the effect of buffering on the intended device.
 
 ### Carrying State Across Tile Windows
 
-For a long reduction, use `window` to trace a fixed number of tiles inside a bounded loop. For example, given a vector
-of row weights, the following loop accumulates a weighted sum:
+To group ordinary loads without allocating scratch buffers, use `#[unroll(N)]` on a bounded loop. For example, a matrix
+product can trace two consecutive products and their additions together. Given tile views of the two inputs and a static
+number of contraction tiles, the loop can accumulate into `total` as follows:
+
+```rust
+#[unroll(2)]
+for k in 0..DEPTH_TILES {
+    total += left_tiles.load([row, k]).dot::<f32>(right_tiles.load([k, column]));
+}
+```
+
+The index stays a staged `I64` scalar. A shorter final group runs only the remaining steps. Each addition still uses the
+previous total. The equivalent tracing method is `KernelContextExtension::unrolled_for_loop`.
+
+For a long reduction with explicit copies, use `window` to trace a fixed number of tiles inside a bounded loop.
+Given a vector of row weights, the following loop accumulates a weighted sum.
 
 ```rust
 let mut sums = zeros::<f32>([matrix.shape()[1]]);

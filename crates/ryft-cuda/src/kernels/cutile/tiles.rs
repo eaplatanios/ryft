@@ -95,6 +95,9 @@ pub(super) struct Function {
     /// Blocks under construction, from the entry block to the innermost nested one, which receives appended operations.
     blocks: Vec<Block>,
 
+    /// Whether ordinary partition stores may use shared memory for a TMA transfer.
+    tma_stores: bool,
+
     /// Number of operations recorded so far.
     operations: usize,
 }
@@ -104,7 +107,13 @@ impl Function {
     pub(super) fn new(inputs: Vec<Type>) -> (Self, Vec<Value>) {
         let arguments = (0..inputs.len()).map(Value).collect::<Vec<_>>();
         let entry = Block { arguments: arguments.clone(), operations: vec![] };
-        (Self { types: inputs, blocks: vec![entry], operations: 0 }, arguments)
+        (Self { types: inputs, blocks: vec![entry], tma_stores: true, operations: 0 }, arguments)
+    }
+
+    /// Selects the store policy before emitting the body. Publication flags always use a system release.
+    pub(super) fn with_tma_stores(mut self, enabled: bool) -> Self {
+        self.tma_stores = enabled;
+        self
     }
 
     /// Returns the type of `value`.
@@ -213,7 +222,14 @@ impl Function {
         if self.partition_tile(view, indices)? != *self.r#type(tile) {
             return Err(invalid("stores require a tile of the partition view"));
         }
-        let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
+        let mut attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
+        if !self.tma_stores {
+            let hints = vec![("allow_tma".into(), Attribute::Bool(false))];
+            attributes.push((
+                "optimization_hints",
+                Attribute::OptimizationHints(OptimizationHints { entries: vec![("default".into(), hints)] }),
+            ));
+        }
         self.append(Opcode::StoreViewTko, [&[tile, view], indices].concat(), vec![], attributes);
         Ok(())
     }
