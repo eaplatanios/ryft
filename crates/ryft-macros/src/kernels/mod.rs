@@ -6,6 +6,7 @@ use proc_macro2::{Literal, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
@@ -297,12 +298,15 @@ impl KernelCodeGenerator {
             }
 
             fn visit_meta_list_mut(&mut self, list: &mut syn::MetaList) {
-                // Attribute arguments are opaque tokens. A loop bound uses the same paths as a range endpoint.
-                if list.path.is_ident("bound")
-                    && let Ok(mut expression) = list.parse_args::<syn::Expr>()
+                // Attribute arguments are opaque tokens. Loop bounds and pipeline options can all mention paths.
+                if (list.path.is_ident("bound") || list.path.is_ident("pipeline"))
+                    && let Ok(mut arguments) =
+                        list.parse_args_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
                 {
-                    self.visit_expr_mut(&mut expression);
-                    list.tokens = expression.into_token_stream();
+                    for argument in &mut arguments {
+                        self.visit_expr_mut(argument);
+                    }
+                    list.tokens = arguments.into_token_stream();
                 }
             }
 
@@ -519,8 +523,7 @@ impl KernelCodeGenerator {
 
             // The ordinary `prepare` path never packs its inputs. Share the placed signature with `specialize` without
             // imposing batch constraints on values that will be passed individually.
-            let batch_methods = batched.then(|| {
-                let methods = self.generate_batch_methods();
+            let signature_method = batched.then(|| {
                 quote! {
                     /// Traces and checks the placed signature without requiring an input batch.
                     #[allow(clippy::too_many_arguments)]
@@ -536,10 +539,9 @@ impl KernelCodeGenerator {
                         #signature
                         ::core::result::Result::Ok((__kernel_definition, __kernel_signature))
                     }
-
-                    #methods
                 }
             });
+            let batch_methods = batched.then(|| self.generate_batch_methods());
 
             let (specialize, prepare) = if batched {
                 let trace = quote!(self::Binder::signature #specialization);
@@ -573,7 +575,25 @@ impl KernelCodeGenerator {
                 }
 
                 impl Binder {
-                    #batch_methods
+                    #signature_method
+
+                    /// Describes a named, versioned reference computation with this specialization's placed
+                    /// signature and in-place updates. Qualify each implementation against the reference before
+                    /// selecting it. Change the version when the reference semantics change.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Rejects an invalid contract or numerical policy, including approximate in-place updates.
+                    pub fn contract(
+                        &self,
+                        __kernel_name: impl ::core::convert::Into<::std::string::String>,
+                        __kernel_version: ::core::primitive::u64,
+                        __kernel_environment: #kernels::KernelEnvironment,
+                        __kernel_numerics: #kernels::KernelNumerics,
+                    ) -> ::core::result::Result<#kernels::KernelContract, #kernels::KernelContractError> {
+                        self.signature
+                            .contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
+                    }
 
                     /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
                     /// inputs in call order and an independent result checker, as in [`prepare`].
@@ -593,6 +613,8 @@ impl KernelCodeGenerator {
                         let __kernel_finish = self.signature.#bind;
                         ::core::result::Result::Ok((#input, __kernel_finish))
                     }
+
+                    #batch_methods
                 }
 
                 /// Traces the kernel for the placed argument types in declaration order and returns the physical
@@ -681,9 +703,11 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Generates the typed host and staging methods of a binder with a declared input batch.
+    /// Generates the binder methods that work with a declared input batch. Keep the `KernelInputBatch` methods
+    /// in declaration order, followed by the `KernelPipeline` methods for submitting independent requests.
     fn generate_batch_methods(&self) -> TokenStream {
         let Self { batch, kernels, core, .. } = self;
+        let count = batch.len();
         let fields = (0..batch.len()).map(|index| format_ident!("__kernel_field_{index}")).collect::<Vec<_>>();
         let packet = quote!(::std::sync::Arc<[::core::primitive::u8]>);
         let (result, results) = Self::result_tuple(&fields);
@@ -692,6 +716,20 @@ impl KernelCodeGenerator {
             /// Returns the batch in the order specified by `batch(...)`.
             pub fn batch(&self) -> &#kernels::KernelInputBatch {
                 &self.batch
+            }
+
+            /// Groups a fixed number of requests in one packet. Prepare each request with [`Self::prepare_inputs`]
+            /// and pass them to the group's `try_pack` function in the same order as the staged calls.
+            /// Pass the required field alignment in bytes. Use `1` for dense packing.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for zero requests, a non-power-of-two alignment or an oversized packet or signature.
+            pub fn group<const __KERNEL_LANES: ::core::primitive::usize>(
+                &self,
+                __kernel_alignment: ::core::primitive::usize,
+            ) -> ::core::result::Result<#kernels::KernelInputGroup<__KERNEL_LANES>, #core::ProgramError> {
+                self.batch.group(__kernel_alignment)
             }
 
             /// Packs the host arrays in batch order into one byte vector.
@@ -733,6 +771,41 @@ impl KernelCodeGenerator {
                 #(#batch: &#core::Array),*
             ) -> ::core::result::Result<::core::option::Option<#packet>, #core::ProgramError> {
                 self.batch.try_pack(__kernel_buffers, &[#(#batch),*])
+            }
+
+            /// Validates and borrows one arrived set of arrays in batch order. Pass the result to the pipeline's
+            /// `try_prepare` function to retry admission without checking each input again.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error for an input type or storage size that differs from the specialization.
+            #[allow(clippy::too_many_arguments)]
+            pub fn prepare_inputs<'__kernel_owner>(
+                &'__kernel_owner self,
+                #(#batch: &'__kernel_owner #core::Array),*
+            ) -> ::core::result::Result<
+                #kernels::KernelPreparedInputs<'__kernel_owner, #count>,
+                #core::ProgramError,
+            > {
+                self.batch.prepare_inputs([#(#batch),*])
+            }
+
+            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
+            /// Pass the recovered values to [`Self::bind`] in the kernel's argument order.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if the packed type differs or an array operation fails.
+            #[allow(clippy::type_complexity)]
+            pub fn unpack<__KernelValue>(&self, __kernel_packed: &__KernelValue)
+                -> ::core::result::Result<#result, #core::ProgramError>
+            where
+                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
+                    + #core::ConvertElementType,
+            {
+                let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
+                #unpack
+                ::core::result::Result::Ok(#results)
             }
 
             /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
@@ -790,23 +863,6 @@ impl KernelCodeGenerator {
                 __kernel_pipeline.try_dispatch(
                     __kernel_dispatcher, &self.batch, __kernel_key, &[#(#batch),*], __kernel_submit,
                 )
-            }
-
-            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
-            ///
-            /// # Errors
-            ///
-            /// Returns an error if the packed type differs or an array operation fails.
-            #[allow(clippy::type_complexity)]
-            pub fn unpack<__KernelValue>(&self, __kernel_packed: &__KernelValue)
-                -> ::core::result::Result<#result, #core::ProgramError>
-            where
-                __KernelValue: #core::Typed<Type = #core::ArrayType> + #core::Slice + #core::Reshape
-                    + #core::ConvertElementType,
-            {
-                let __kernel_outputs = self.batch.unpack(__kernel_packed)?;
-                #unpack
-                ::core::result::Result::Ok(#results)
             }
         }
     }
@@ -1174,6 +1230,9 @@ impl KernelCodeGenerator {
                 return self.generate_assignment(&assignment.left, &assignment.right, scope);
             }
             syn::Expr::ForLoop(loop_expression) if !loop_expression.attrs.is_empty() => {
+                if loop_expression.attrs[0].path().is_ident("pipeline") {
+                    return self.generate_tile_pipeline(loop_expression, scope);
+                }
                 return self.generate_unrolled_loop(loop_expression, scope);
             }
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
@@ -2257,7 +2316,19 @@ impl KernelParser {
         impl<'ast> Visit<'ast> for BodyValidator {
             fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
                 if std::mem::take(&mut self.directive) {
-                    if attribute.path().is_ident("bound") {
+                    if attribute.path().is_ident("pipeline") {
+                        match PipelineArguments::parse(attribute) {
+                            Ok(arguments) => {
+                                self.visit_expr(&arguments.bound);
+                                for option in arguments.window.iter().chain(&arguments.stages) {
+                                    self.visit_expr(option);
+                                }
+                            }
+                            Err(error) => {
+                                self.error.get_or_insert(error);
+                            }
+                        }
+                    } else if attribute.path().is_ident("bound") {
                         match attribute.parse_args::<syn::Expr>() {
                             Ok(expression) => self.visit_expr(&expression),
                             Err(_) => {
@@ -2278,6 +2349,8 @@ impl KernelParser {
                         "use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`"
                     } else if attribute.path().is_ident("unroll") {
                         "use a single `#[unroll]` on a `for` loop"
+                    } else if attribute.path().is_ident("pipeline") {
+                        "use a single `#[pipeline(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("bound") {
                         "use a single `#[bound(...)]` on a `while` loop"
                     } else {
@@ -2865,6 +2938,47 @@ impl GridExtent {
             return Ok(Self::Symbolic(name));
         }
         Ok(Self::Static(expression))
+    }
+}
+
+/// Static metadata in a `#[pipeline(...)]` directive.
+struct PipelineArguments {
+    /// Maximum number of tiles in the source.
+    bound: syn::Expr,
+
+    /// Number of tiles per staged iteration. Omitting it unrolls the entire sequence.
+    window: Option<syn::Expr>,
+
+    /// Maximum number of scratch slots, defaulting to two.
+    stages: Option<syn::Expr>,
+}
+
+impl PipelineArguments {
+    /// Parse a single positional bound followed by named options in either order.
+    fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
+        let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
+        attribute.parse_args_with(|input: syn::parse::ParseStream| {
+            let bound = input.parse().map_err(|_| invalid())?;
+            let mut arguments = Self { bound, window: None, stages: None };
+            while !input.is_empty() {
+                input.parse::<syn::Token![,]>().map_err(|_| invalid())?;
+                if input.is_empty() {
+                    break;
+                }
+                let name = input.parse::<syn::Ident>().map_err(|_| invalid())?;
+                let option = match name.unraw().to_string().as_str() {
+                    "window" => &mut arguments.window,
+                    "stages" => &mut arguments.stages,
+                    _ => return Err(syn::Error::new_spanned(name, "expected `window` or `stages` in kernel pipeline")),
+                };
+                if option.is_some() {
+                    return Err(syn::Error::new_spanned(&name, format!("duplicate kernel pipeline option `{name}`")));
+                }
+                input.parse::<syn::Token![=]>()?;
+                *option = Some(input.parse()?);
+            }
+            Ok(arguments)
+        })
     }
 }
 
@@ -3463,6 +3577,24 @@ mod tests {
                     }
 
                     impl Binder {
+                        /// Describes a named, versioned reference computation with this specialization's placed
+                        /// signature and in-place updates. Qualify each implementation against the reference before
+                        /// selecting it. Change the version when the reference semantics change.
+                        ///
+                        /// # Errors
+                        ///
+                        /// Rejects an invalid contract or numerical policy, including approximate in-place updates.
+                        pub fn contract(
+                            &self,
+                            __kernel_name: impl ::core::convert::Into<::std::string::String>,
+                            __kernel_version: ::core::primitive::u64,
+                            __kernel_environment: kernels::KernelEnvironment,
+                            __kernel_numerics: kernels::KernelNumerics,
+                        ) -> ::core::result::Result<kernels::KernelContract, kernels::KernelContractError> {
+                            self.signature
+                                .contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
+                        }
+
                         /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
                         /// inputs in call order and an independent result checker, as in [`prepare`].
                         ///
@@ -3721,6 +3853,8 @@ mod tests {
         let mut body = parse_quote!({
             output.store(zeros::<self::Element>([super::SIZE]));
             output.store(zeros::<<self::Marker as super::Types>::Element>([]));
+            #[pipeline(self::COUNT, stages = super::STAGES, window = self::WIDTH)]
+            for (_, tile) in input {}
         });
         generator.rebase_definition_paths(&mut body);
         assert_eq!(generator.kernels.to_compact_string(), "super::super::kernels");
@@ -3737,6 +3871,8 @@ mod tests {
         let expected: syn::Block = parse_quote!({
             output.store(zeros::<super::Element>([super::super::SIZE]));
             output.store(zeros::<<super::Marker as super::super::Types>::Element>([]));
+            #[pipeline(super::COUNT, stages = super::super::STAGES, window = super::WIDTH)]
+            for (_, tile) in input {}
         });
         assert_eq!(body.to_compact_string(), expected.to_compact_string());
     }
@@ -3891,6 +4027,45 @@ mod tests {
                 }
             }
             .to_string(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_callable_batched_binder() {
+        let function = function();
+        let generator = KernelParser::new(quote!(crate = "kernels", batch(indices, left)))
+            .extract_code_generator(&function)
+            .unwrap();
+        let companions = syn::parse2::<syn::File>(generator.generate_callable(&function, true)).unwrap();
+        let [syn::Item::Struct(_), syn::Item::Impl(binder), ..] = companions.items.as_slice() else {
+            panic!("expected the generated binder and its implementation");
+        };
+
+        // Keep the signature, input batch and pipeline methods together in the order of their underlying APIs.
+        let methods = binder
+            .items
+            .iter()
+            .map(|item| {
+                let syn::ImplItem::Fn(method) = item else { panic!("expected a binder method") };
+                method.sig.ident.to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                "signature",
+                "contract",
+                "bind",
+                "batch",
+                "group",
+                "pack",
+                "pack_into",
+                "try_pack",
+                "prepare_inputs",
+                "unpack",
+                "try_submit",
+                "try_dispatch",
+            ],
         );
     }
 

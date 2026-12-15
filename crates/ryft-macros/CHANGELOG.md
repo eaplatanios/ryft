@@ -11,13 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Enhanced the `#[kernel]` macro:
-  - Added `name::Binder::family` to check alternative implementations against a versioned reference using the
+  - Added `name::Binder::contract` to check alternative implementations against a versioned reference using the
     specialization's placed signature and `inout` aliases.
   - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
-  - Added `Binder::group` to pack a fixed number of prepared requests into one reusable transfer buffer and
-    recover their typed inputs in request order.
-  - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues
-    copies into alternating scratch buffers and waits for each tile before making it available to the body.
+  - Added `Binder::group` to pack a fixed number of prepared requests into one reusable transfer buffer and recover
+    their typed inputs in request order.
+  - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
+    into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
+    choose the number of buffers and `window` to trace a compact loop with a staged tile index.
+
+### Changed
+
+- The operation family of a kernel or inline helper must now implement `ryft_kernels::KernelExtension`. This applies
+  both to the family inferred by `#[kernel(inline)]` and to a family selected with `extension = E`.
 
 ## [0.0.3] - 2026-12-14
 

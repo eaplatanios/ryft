@@ -16,8 +16,8 @@ use ryft_core::{
     ReferenceCompletion, ReferenceCompletionBackend, Sharding, TiledLayout, TypeError, Typed, composite,
 };
 use ryft_kernels::{
-    KernelCall, KernelCatalog, KernelDefinition, KernelInputBuffers, KernelNumerics, KernelPipeline, KernelProfile,
-    KernelProfileTarget, KernelRequest, KernelVariant,
+    KernelCall, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelInputBuffers, KernelNumerics,
+    KernelPipeline, KernelRequest, KernelVariant,
 };
 use ryft_macros::kernel;
 
@@ -107,6 +107,32 @@ fn test_kernel_input_batch() {
 }
 
 #[test]
+fn test_kernel_input_batch_group() {
+    CALLS.set(0);
+    let first = Array::vector(vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+    let second = Array::vector(vec![5.0f32, 6.0, 7.0, 8.0]).unwrap();
+    let initial = Array::vector(vec![0.0f32, 0.0]).unwrap();
+    let zero = Array::scalar(0i32).unwrap();
+    let one = Array::scalar(1i32).unwrap();
+    let (definition, binder) = update::specialize::<2>(&zero.r#type(), &first.r#type(), &initial.r#type()).unwrap();
+    let group = binder.group::<2>(16).unwrap();
+    assert_eq!(group.batch().packed_type(), &ArrayType::new_static(DataType::U8, [52]));
+    let requests = [binder.prepare_inputs(&first, &one).unwrap(), binder.prepare_inputs(&second, &zero).unwrap()];
+    let mut buffers = KernelInputBuffers::new(group.batch(), 1).unwrap();
+    let bytes = group.try_pack(&mut buffers, &requests).unwrap().unwrap();
+    let packed = Array::new(group.batch().packed_type().clone(), bytes.to_vec()).unwrap();
+
+    // Each prefetch belongs to its own request. The binder takes it first and places it last in the call.
+    let outputs = group.unpack(&packed).unwrap().map(|fields| {
+        let ((values, state, index), finish) = binder.bind(&fields[1], &fields[0], &initial).unwrap();
+        finish(definition.interpret(vec![values, state, index], 1).unwrap()).unwrap()
+    });
+    assert_eq!(outputs[0], (Array::vector(vec![3.0f32, 4.0]).unwrap(), initial.clone()));
+    assert_eq!(outputs[1], (Array::vector(vec![5.0f32, 6.0]).unwrap(), initial));
+    assert_eq!(CALLS.get(), 1);
+}
+
+#[test]
 fn test_kernel_input_batch_pack_into() {
     let input = Array::vector(vec![1.0f32, -0.0]).unwrap();
     let offset = Array::scalar(0i32).unwrap();
@@ -164,6 +190,53 @@ fn test_kernel_input_batch_try_pack() {
 }
 
 #[test]
+fn test_kernel_input_batch_prepare_inputs() {
+    let input = Array::vector(vec![1.0f32, -0.0]).unwrap();
+    let offset = Array::scalar(0i32).unwrap();
+    let (_, binder) = update::specialize::<2>(&offset.r#type(), &input.r#type(), &input.r#type()).unwrap();
+    assert_eq!(
+        binder.prepare_inputs(&offset, &input).unwrap_err(),
+        ProgramError::Type(TypeError::invalid("kernel input batch expected input 0 of type `f32[2]` but got `i32[]`")),
+    );
+    let mut buffers = KernelInputBuffers::new(binder.batch(), 1).unwrap();
+    let prepared = binder.prepare_inputs(&input, &offset).unwrap();
+    let pending = prepared.try_pack(&mut buffers).unwrap().unwrap();
+    assert_eq!(prepared.try_pack(&mut buffers), Ok(None));
+    drop(pending);
+    let packet = prepared.try_pack(&mut buffers).unwrap().unwrap();
+    assert_eq!(&*packet, binder.pack(&input, &offset).unwrap().storage_bytes());
+}
+
+#[test]
+fn test_kernel_input_batch_unpack() {
+    #[kernel(crate = "kernels_alias", batch(x))]
+    fn identity<T: ryft_core::ArrayElement>(
+        #[input(data_type = T, rank = 1)] x: &Array,
+        #[output(data_type = T, shape = [x.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(x.load());
+    }
+
+    let input = Array::vector(vec![1i16, -3]).unwrap();
+    let (_, binder) = identity::specialize::<i16>(&input.r#type()).unwrap();
+    assert_eq!(binder.unpack(&binder.pack(&input).unwrap()), Ok(input));
+
+    // A placed input is valid for an ordinary call even though it cannot be packed for transport.
+    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+    let sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
+    let placed = ArrayType::new_static(DataType::I16, [2]).with_sharding(sharding).unwrap();
+    let input = Array::from_elements(placed.clone(), &[1i16, -3]).unwrap();
+    assert_eq!(
+        identity::specialize::<i16>(&placed).map(|_| ()),
+        Err(ProgramError::Type(TypeError::invalid(
+            "kernel input batch requires default memory and no layout or sharding for input 0",
+        ))),
+    );
+    let (_, value, finish) = identity::prepare::<i16, _>(&input).unwrap();
+    assert_eq!(finish(vec![value]), Ok(input));
+}
+
+#[test]
 fn test_kernel_input_batch_try_submit() {
     /// A request completes only when explicitly drained.
     struct Delayed(AtomicBool);
@@ -192,22 +265,23 @@ fn test_kernel_input_batch_try_submit() {
 
     let scalar = ArrayType::scalar(DataType::I32);
     let (definition, binder) = product::specialize(&scalar, &scalar, &scalar).unwrap();
-    let profile = KernelProfile::from_kernel(
+    let contract = KernelContract::from_kernel(
         &definition.verify().unwrap(),
-        KernelProfileTarget::Interpreter,
+        1,
+        KernelEnvironment::Interpreter,
         KernelNumerics::Exact,
         vec![scalar; 3],
     )
     .unwrap();
     let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
     let mut catalog = KernelCatalog::new(0);
-    catalog.publish(&profile, variant, definition).unwrap();
+    catalog.publish(&contract, variant, definition).unwrap();
     let mut pipeline = KernelPipeline::new(binder.batch(), 2).unwrap();
     let submit = |bytes: Arc<[u8]>, completion| -> Result<_, Box<ProgramError>> {
         let packed = Array::new(binder.batch().packed_type().clone(), bytes.to_vec())?;
         let (scale, right, left) = binder.unpack(&packed)?;
         let ((left, right, scale), finish) = binder.bind(&left, &right, &scale)?;
-        let selection = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+        let selection = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
         let pending = selection
             .submit(vec![left, right, scale], |program, inputs| {
                 let output = finish(program.interpret(inputs, 1).unwrap()).unwrap();
@@ -260,7 +334,7 @@ fn test_kernel_input_batch_try_submit() {
         }),
         Ok(true),
     );
-    assert_eq!(catalog.invalidate(&profile), 1);
+    assert_eq!(catalog.invalidate(&contract), 1);
     assert_eq!(pipeline.try_complete(), Some((2, Err("readback failed".into()))));
     assert_eq!(pipeline.complete(), Some((1, Ok(Array::scalar(14i32).unwrap()))));
     assert_eq!(delayed.is_ready(), Ok(true));
@@ -281,16 +355,17 @@ fn test_kernel_input_batch_try_dispatch() {
 
     let scalar = ArrayType::scalar(DataType::I32);
     let (definition, binder) = difference::specialize(&scalar, &scalar).unwrap();
-    let profile = KernelProfile::from_kernel(
+    let contract = KernelContract::from_kernel(
         &definition.verify().unwrap(),
-        KernelProfileTarget::Interpreter,
+        1,
+        KernelEnvironment::Interpreter,
         KernelNumerics::Exact,
         vec![scalar; 2],
     )
     .unwrap();
     let variant = KernelVariant::new("host", 1..=1, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
     let mut catalog = KernelCatalog::new(0);
-    catalog.publish(&profile, variant, definition).unwrap();
+    catalog.publish(&contract, variant, definition).unwrap();
     let caller = thread::current().id();
     let [two, seven] = [2i32, 7].map(|value| Array::scalar(value).unwrap());
     thread::scope(|scope| {
@@ -299,7 +374,7 @@ fn test_kernel_input_batch_try_dispatch() {
         let submit = |packet: Arc<[u8]>| {
             assert_ne!(thread::current().id(), caller);
             let (right, left) = binder.unpack(&Array::vector(packet.to_vec())?)?;
-            let selection = catalog.select(&profile, KernelRequest::new(0, 1)).unwrap();
+            let selection = catalog.select(&contract, KernelRequest::new(0, 1)).unwrap();
             Ok(selection
                 .submit(vec![left, right], |program, inputs| Execution::ready(program.interpret(inputs, 1)))
                 .unwrap())
@@ -320,36 +395,15 @@ fn test_kernel_input_batch_try_dispatch() {
         let fail = |_| Err(ProgramError::MalformedProgram("upload failed".to_string()));
         assert_eq!(binder.try_dispatch(&mut pipeline, &dispatcher, 1, &seven, &two, fail), Ok(true));
         assert_eq!(pipeline.complete(), Some((1, Err(ProgramError::MalformedProgram("upload failed".to_string())))));
+
+        // Prepared handoff keeps the same reversed binder order and rechecks keys on every admission.
+        let mut pipeline = KernelPipeline::prepared(binder.batch(), 1).unwrap();
+        let inputs = binder.prepare_inputs(&seven, &two).unwrap();
+        let packet = pipeline.try_prepare(1, &inputs).unwrap().unwrap();
+        assert_eq!(packet.try_dispatch(&dispatcher, submit), Ok(true));
+        assert!(pipeline.try_prepare(1, &inputs).unwrap().is_none());
+        assert_eq!(pipeline.complete(), Some((1, Ok(vec![Array::scalar(-5i32).unwrap()]))));
     });
-}
-
-#[test]
-fn test_kernel_single_input_batch() {
-    #[kernel(crate = "kernels_alias", batch(x))]
-    fn identity<T: ryft_core::ArrayElement>(
-        #[input(data_type = T, rank = 1)] x: &Array,
-        #[output(data_type = T, shape = [x.shape()[0]])] output: &mut Array,
-    ) {
-        output.store(x.load());
-    }
-
-    let input = Array::vector(vec![1i16, -3]).unwrap();
-    let (_, binder) = identity::specialize::<i16>(&input.r#type()).unwrap();
-    assert_eq!(binder.unpack(&binder.pack(&input).unwrap()), Ok(input));
-
-    // A placed input is valid for an ordinary call even though it cannot be packed for transport.
-    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-    let sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
-    let placed = ArrayType::new_static(DataType::I16, [2]).with_sharding(sharding).unwrap();
-    let input = Array::from_elements(placed.clone(), &[1i16, -3]).unwrap();
-    assert_eq!(
-        identity::specialize::<i16>(&placed).map(|_| ()),
-        Err(ProgramError::Type(TypeError::invalid(
-            "kernel input batch requires default memory and no layout or sharding for input 0",
-        ))),
-    );
-    let (_, value, finish) = identity::prepare::<i16, _>(&input).unwrap();
-    assert_eq!(finish(vec![value]), Ok(input));
 }
 
 #[test]

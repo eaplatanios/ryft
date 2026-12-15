@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::spanned::Spanned;
 
-use super::{Binding, GeneratedValue, KernelCodeGenerator, Scope, unparen};
+use super::{Binding, GeneratedValue, KernelCodeGenerator, PipelineArguments, Scope, unparen};
 
 impl KernelCodeGenerator {
     /// Validates a staged or unrolled range and generates its checked static bounds.
@@ -46,10 +46,32 @@ impl KernelCodeGenerator {
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
-        let kernels = &self.kernels;
         let (index, start, end) = self.loop_range(loop_expression, scope)?;
+        self.generate_staged_loop(loop_expression, scope, index, None, quote!(#start..#end))
+    }
+
+    /// Staged ranges and windowed pipelines use the same capture and carry rules. The context supplies the loop index
+    /// and, for a pipeline, the loaded tile. Neither belongs to the enclosing region's state.
+    fn generate_staged_loop(
+        &self,
+        loop_expression: &syn::ExprForLoop,
+        scope: &mut Scope,
+        index: syn::Ident,
+        tile: Option<&syn::PatIdent>,
+        arguments: TokenStream,
+    ) -> syn::Result<TokenStream> {
+        let kernels = &self.kernels;
+
         let mut region = scope.region();
         region.bindings.push(Binding::local(index.clone(), false));
+        let (operation, parameter) = if let Some(tile) = tile {
+            let tile = region.validate_new_name(tile, "pipeline tiles", false)?;
+            region.bindings.push(Binding::local(tile.clone(), false));
+            (quote!(tile_pipeline_loop), quote!(#[allow(unused_variables)] #tile,))
+        } else {
+            (quote!(for_loop), TokenStream::new())
+        };
+
         let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
         let inputs = scope.region_inputs(&region);
         let initialization = scope.generate_initialization(&inputs);
@@ -57,13 +79,14 @@ impl KernelCodeGenerator {
         let restoration = scope.generate_restoration(&inputs, &assigned);
         let names = inputs.iter().map(|&index| &scope.bindings[index].name).collect::<Vec<_>>();
         let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
+
         Ok(quote! {
             let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
-                #kernels::KernelContextExtension::for_loop(
+                #kernels::KernelContextExtension::#operation(
                     &__kernel_context,
-                    #start..#end,
+                    #arguments,
                     ::std::vec![#(#names.clone()),*],
-                    |#index, __kernel_values| {
+                    |#index, #parameter __kernel_values| {
                         let __kernel_context = #index.context().clone();
                         #initialization
                         #body
@@ -75,6 +98,85 @@ impl KernelCodeGenerator {
             // A loop-carried value can feed its next iteration without being read after the loop.
             #[allow(unused_assignments)]
             { #restoration }
+        })
+    }
+
+    /// A window uses a staged index. Fully unrolled pipelines keep a static index usable in shape expressions.
+    /// The context owns the scratch and copy tokens for the entire sequence.
+    pub(super) fn generate_tile_pipeline(
+        &self,
+        loop_expression: &syn::ExprForLoop,
+        scope: &mut Scope,
+    ) -> syn::Result<TokenStream> {
+        if let Some(label) = &loop_expression.label {
+            return Err(syn::Error::new_spanned(label, "kernel tile pipelines cannot have labels"));
+        }
+
+        let invalid_pattern = || {
+            syn::Error::new_spanned(
+                &loop_expression.pat,
+                "kernel tile pipelines require `(index, tile)` or `(_, tile)`",
+            )
+        };
+
+        let syn::Pat::Tuple(pattern) = loop_expression.pat.as_ref() else {
+            return Err(invalid_pattern());
+        };
+
+        if pattern.elems.len() != 2 {
+            return Err(invalid_pattern());
+        }
+
+        let index = match &pattern.elems[0] {
+            syn::Pat::Ident(index) => scope.validate_new_name(index, "pipeline indices", false)?.clone(),
+            syn::Pat::Wild(_) => syn::parse_quote!(__kernel_index),
+            _ => return Err(invalid_pattern()),
+        };
+
+        let syn::Pat::Ident(tile) = &pattern.elems[1] else {
+            return Err(invalid_pattern());
+        };
+
+        let arguments = PipelineArguments::parse(&loop_expression.attrs[0])?;
+        let bound = self.generate_size(&arguments.bound, Some(scope))?;
+        let stages = arguments.stages.as_ref().map(|extent| self.generate_size(extent, Some(scope))).transpose()?;
+        let source = self.generate_pipeline_source(&loop_expression.expr, scope)?;
+        if let Some(window) = arguments.window {
+            let window = self.generate_size(&window, Some(scope))?;
+            let stages = stages.unwrap_or_else(|| quote!(2));
+            let arguments = quote!(&(#source), #bound, #window, #stages);
+            return self.generate_staged_loop(loop_expression, scope, index, Some(tile), arguments);
+        }
+
+        let mut body_scope = scope.specialized();
+        body_scope.static_indices.push(index.clone());
+        let tile = body_scope.validate_new_name(tile, "pipeline tiles", false)?;
+        body_scope.bindings.push(Binding::local(tile.clone(), false));
+
+        let body = self.generate_statements(&loop_expression.body.stmts, &mut body_scope)?;
+        scope.merge_assignments(&body_scope, None);
+        let kernels = &self.kernels;
+        let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
+        let (operation, arguments) = if let Some(stages) = stages {
+            (quote!(tile_pipeline_with_stages), quote!(#bound, #stages))
+        } else {
+            (quote!(tile_pipeline), bound)
+        };
+
+        Ok(quote! {
+            __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                #kernels::KernelContextExtension::#operation(
+                    &__kernel_context,
+                    &(#source),
+                    #arguments,
+                    |#index, #tile| {
+                        let _ = #index;
+                        let _ = &#tile;
+                        #body
+                        ::core::result::Result::Ok(())
+                    },
+                )
+            })?;
         })
     }
 
@@ -409,6 +511,158 @@ mod tests {
         );
         assert_eq!(error(parse_quote!(for left in 0..1 {})), "kernel loop indices cannot shadow an existing binding");
         assert_eq!(error(parse_quote!(for mut depth in 0..1 {})), "kernel loop indices cannot be mutable");
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_tile_pipeline() {
+        let generator = generator();
+        let provenance = provenance();
+        for (options, operation, arguments) in [
+            (quote!(8), quote!(tile_pipeline), quote!(8)),
+            (quote!(8, stages = N), quote!(tile_pipeline_with_stages), quote!(8, N)),
+        ] {
+            let statement = parse_quote! {
+                #[pipeline(#options)]
+                for (row, tile) in left {}
+            };
+            assert_eq!(
+                generator.generate_statement(&statement, &mut scope()).unwrap().to_string(),
+                quote! {
+                    __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                        kernels::KernelContextExtension::#operation(
+                            &__kernel_context,
+                            &(left),
+                            #arguments,
+                            |row, tile| {
+                                let _ = row;
+                                let _ = &tile;
+                                ::core::result::Result::Ok(())
+                            },
+                        )
+                    })?;
+                }
+                .to_string(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_tile_pipeline_window() {
+        let generator = generator();
+        let provenance = provenance();
+        let tile = scoped(quote!(tile.clone()));
+        for (options, stages) in [
+            (quote!(window = W), quote!(2)),
+            (quote!(window = W, stages = N), quote!(N)),
+            (quote!(stages = N, window = W,), quote!(N)),
+        ] {
+            let statement = parse_quote! {
+                #[pipeline(8, #options)]
+                for (row, tile) in left {
+                    accumulator = tile;
+                }
+            };
+            assert_eq!(
+                generator.generate_statement(&statement, &mut scope()).unwrap().to_string(),
+                quote! {
+                    let __kernel_carried = __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                        kernels::KernelContextExtension::tile_pipeline_loop(
+                            &__kernel_context,
+                            &(left), 8, W, #stages,
+                            ::std::vec![accumulator.clone()],
+                            |row, #[allow(unused_variables)] tile, __kernel_values| {
+                                let __kernel_context = row.context().clone();
+                                #[allow(unused_variables, unused_mut)]
+                                let mut accumulator = __kernel_values[0usize].clone();
+                                accumulator = #tile;
+                                ::core::result::Result::Ok(::std::vec![accumulator.clone()])
+                            },
+                        )
+                    })?;
+                    #[allow(unused_assignments)]
+                    { accumulator = __kernel_carried[0usize].clone(); }
+                }
+                .to_string(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_tile_pipeline_validation() {
+        let generator = mapped_generator();
+        let error = |statement| generator.generate_statement(&statement, &mut mapped_scope()).unwrap_err().to_string();
+        for pattern in [quote!(tile), quote!((_, _)), quote!((j,)), quote!((j, x, y))] {
+            assert_eq!(
+                error(parse_quote! {
+                    #[pipeline(8)]
+                    for #pattern in left {}
+                }),
+                "kernel tile pipelines require `(index, tile)` or `(_, tile)`",
+            );
+        }
+        for source in [
+            quote!(state),
+            quote!(output),
+            quote!(state.slice([..])),
+            quote!(offset),
+            quote!(left.dynamic_index(0, offset)),
+        ] {
+            assert_eq!(
+                error(parse_quote! {
+                    #[pipeline(8)]
+                    for (_, tile) in #source {}
+                }),
+                "kernel tile pipelines require a read-only input or a static view of one",
+            );
+        }
+        assert_eq!(
+            error(parse_quote! {
+                #[pipeline(8)]
+                for (j, j) in left {}
+            }),
+            "kernel pipeline tiles cannot shadow an existing binding",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[pipeline(8)]
+                for (_, mut tile) in left {}
+            }),
+            "kernel pipeline tiles cannot be mutable",
+        );
+        for options in [quote!(offset), quote!(8, stages = offset), quote!(8, window = offset)] {
+            assert_eq!(
+                error(parse_quote! {
+                    #[pipeline(#options)]
+                    for (_, tile) in left {}
+                }),
+                "prefetched kernel value cannot be used as static shape metadata",
+            );
+        }
+        assert_eq!(
+            error(parse_quote! {
+                #[pipeline(8, stages = 3)]
+                for (row, tile) in left {
+                    output.store(row);
+                }
+            }),
+            "unrolled kernel indices require `scalar::<T>(index)` as staged values",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[pipeline(8, window = 4)]
+                for (row, tile) in left {
+                    output.index(0, row).store(tile);
+                }
+            }),
+            "staged kernel binding cannot be used as static shape metadata",
+        );
+        assert_eq!(
+            error(parse_quote! {
+                #[pipeline(8, window = 4)]
+                for (row, row) in left {}
+            }),
+            "kernel pipeline tiles cannot shadow an existing binding",
+        );
     }
 
     #[test]

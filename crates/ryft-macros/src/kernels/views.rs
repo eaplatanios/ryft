@@ -298,6 +298,25 @@ impl KernelCodeGenerator {
         self.generate_value(expression, scope)
     }
 
+    /// Validates a pipeline even in an inactive specialization. Every tile is selected from the same static
+    /// read-only view. A terminal tile selection would lose its padding and block shape in a plain copy.
+    pub(super) fn generate_pipeline_source(
+        &self,
+        expression: &syn::Expr,
+        scope: &Scope,
+    ) -> syn::Result<GeneratedValue> {
+        let (view, _) = self.extract_view(expression, scope)?;
+        if !matches!(view.kind, ValueKind::Parameter(index) if self.parameters[index].access == Access::Input)
+            || view.transforms.iter().any(|transform| matches!(transform, Transform::DynamicIndex { .. }))
+        {
+            return Err(syn::Error::new_spanned(
+                expression,
+                "kernel tile pipelines require a read-only input or a static view of one",
+            ));
+        }
+        self.generate_view_target(&view, scope)
+    }
+
     /// Rebuilds a single reference path at the access, using the innermost region's root and dynamic indices.
     fn generate_view_target(&self, view: &View, scope: &Scope) -> syn::Result<GeneratedValue> {
         // A named view may be reconstructed several regions below its declaration.

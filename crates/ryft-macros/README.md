@@ -219,7 +219,7 @@ same name.
 
 - `square_samples::definition` uses the input type to determine the output shape and trace the body into a Ryft program.
   Here one program reads and writes the entire vector. You can verify the definition and pass it to a kernel compiler
-  adapter without supplying the samples.
+  without supplying the samples.
 - `square_samples(&samples)` builds the definition from its argument's type and runs it with the reference interpreter
   for concrete arrays. The caller supplies only the input. The `#[output]` parameter becomes the return value on
   success.
@@ -230,8 +230,8 @@ same name.
 - `let (definition, binder) = square_samples::specialize(&samples.r#type())?;` traces once. For each new vector,
   `let (input, finish) = binder.bind(&samples)?;` checks the same type, layout, memory and sharding, and returns
   the input and result checker without tracing again. Keep the binder with its definition or compiled executable.
-- `binder.family("square", 1, target, numerics)?` describes a versioned reference computation with the binder's
-  signature and updates. [Check each implementation][kernel-families] against that reference before measuring it.
+- `binder.contract("square", 1, environment, numerics)?` describes a versioned reference computation with the binder's
+  signature and updates. [Check each implementation][kernel-contracts] against that reference before measuring it.
 
 Changing `-2` to `-5` changes the first result to `25` and leaves the definition unchanged. Adding another sample
 changes the input type and the output shape.
@@ -357,9 +357,12 @@ a Rust `usize`, and `square` contributes a multiplication at each visit. With `L
 while tracing. This time `square` contributes one multiplication over the whole vector. Both programs produce 14 for
 these inputs. For other floating-point values the order of summation can affect rounding.
 
-The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It has no
-independent launch. Use a helper when sharing work between kernels because verification rejects a nested kernel call.
-An ordinary Rust function can still call the two kernels in sequence.
+The inline helper takes one or more borrowed arrays and returns one array or a flat tuple of arrays. It infers the
+caller's operation family, which must implement `ryft::kernels::KernelExtension`. Use `#[kernel(inline, extension = E)]`
+to restrict the helper to one such family `E`.
+
+An inline helper has no independent launch. Use a helper when sharing work between kernels because verification rejects
+a nested kernel call. An ordinary Rust function can still call the two kernels in sequence.
 
 ### Choosing What to Specialize
 
@@ -370,12 +373,17 @@ An ordinary Rust function can still call the two kernels in sequence.
 - Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
   read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
   two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
+- Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
+  and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
+  window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.
+  The default is two buffers, including when you omit `window`.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
   `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
   The [attribute reference][kernel] lists the operations and their argument forms.
 - To defer the number of programs until after tracing, use a bounded [symbolic grid][grid]. To stage operations supplied
-  by a compiler adapter, use `#[kernel(extension = E)]`. Both forms generate only the definition module. Each adapter
-  checks which operations it can compile, including those in nested conditions and loops.
+  by a compiler, use `#[kernel(extension = E)]` with a type `E` that implements `ryft::kernels::KernelExtension`. Both
+  forms generate only the definition module. Each compiler checks which operations it can compile, including those in
+  nested conditions and loops.
 
 Static expressions respect local bindings. A view called `WIDTH` hides a constant of the same name in
 `zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
@@ -532,8 +540,8 @@ Comments and whitespace in the production code count toward the digest.
 - The [array operation families][families] show how `ArrayIrOperation` combines array and dimension operations.
   [`Dot`][dot] uses a capability projection for matrix multiplication.
 - The [kernel example][kernels] uses `#[kernel]` to square five samples in tiles of two and mask the final store.
-- [`PRIVATE_SCRATCH_SHA256`][scratch] uses `sources_sha256!` to track changes to the analysis that checks
-  whether a compiler can represent a scratch allocation as a local value.
+- [`KERNEL_ANALYSIS_SHA256`][kernel-analysis] uses `sources_sha256!` to track changes to the shared kernel analyses for
+  private scratch, counted loops and block mappings.
 - The [macro reference][index] documents all seven macros and their supported attributes and inputs.
 
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
@@ -542,7 +550,8 @@ Comments and whitespace in the production code count toward the digest.
 [grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
-[kernel-families]:
+[kernel-analysis]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
+[kernel-contracts]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#checking-alternative-implementations
 [kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [mermaid]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.mermaid.html
@@ -554,7 +563,6 @@ Comments and whitespace in the production code count toward the digest.
 [pipeline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#pipelining-a-few-tiles
 [rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
-[scratch]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
 
 #### License

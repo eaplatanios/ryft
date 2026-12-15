@@ -215,6 +215,9 @@ pub enum KernelEnvironment {
 /// variant. Catalog selection compares policies by equality, without inferring that one tolerance implies another.
 /// Each compiler records its own settings, including the rounding mode, in its configuration.
 ///
+/// Serialization preserves output order and the exact bits of each floating-point tolerance so that measurement caches
+/// can distinguish policies without rounding their bounds.
+///
 /// # Example
 ///
 /// A kernel updates keys and values and returns attention. Only the attention may differ from the reference.
@@ -262,6 +265,17 @@ impl KernelNumerics {
                 Err(KernelContractError::Invalid { message: "empty custom numerical policy" })
             }
             Self::Custom(_) => Ok(()),
+        }
+    }
+}
+
+impl Serialize for KernelNumerics {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Exact => serializer.serialize_str("exact"),
+            Self::Approximate(tolerance) => ("approximate", tolerance).serialize(serializer),
+            Self::PerOutput(policies) => ("outputs", policies.as_ref()).serialize(serializer),
+            Self::Custom(name) => ("custom", name.as_ref()).serialize(serializer),
         }
     }
 }
@@ -1400,6 +1414,24 @@ mod tests {
             serde_json::from_str::<KernelExecutionKey>("[]").unwrap_err().to_string(),
             "invalid kernel contract: empty execution key",
         );
+    }
+
+    #[test]
+    fn test_kernel_numerics_serialize() {
+        let tolerance = Tolerance::new(-0.0, 0.125, 2).unwrap();
+        let policy = PerOutput([Exact, Approximate(tolerance), Custom("application".into())].into());
+
+        // The measurement key hashes the serialized bytes, including the sign bit of a zero tolerance.
+        let expected = serde_json::json!(["outputs", [
+            "exact",
+            ["approximate", {
+                "absolute": (-0.0f64).to_bits(),
+                "relative": 0.125f64.to_bits(),
+                "units_of_least_precision": 2,
+            }],
+            ["custom", "application"],
+        ]]);
+        assert_eq!(serde_json::to_vec(&policy).unwrap(), serde_json::to_vec(&expected).unwrap());
     }
 
     #[test]

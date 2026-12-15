@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   window now uses the loop index without extra multiplication or addition.
 - Added `KernelContract` for qualification, tuning and catalog selection. The contract includes the reference version,
   placed array types, environment, permitted updates and numerical policy.
+- Added `Serialize` for `KernelNumerics` so measurement caches can include the complete numerical policy in their keys.
 - Added `KernelExecutionKey` to identify the runtime and device capabilities shared by a contract's implementations.
   It serializes as the original byte sequence and rejects empty sequences on deserialization.
 - Added `KernelContextExtension::tile_pipeline` to stage bounded sequences of tile copies, waits and consumers in

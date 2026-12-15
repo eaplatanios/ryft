@@ -3,8 +3,297 @@
 use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
-use core_alias::{Array, ArrayType, DataType, ProgramError};
-use kernels_alias::{KernelDefinition, KernelError, KernelInitializationError, KernelRead, WAIT_OPERATION_NAME};
+use core_alias::{
+    Array, ArrayElement, ArrayType, DataType, DifferentiationError, Operation, PartialEvaluationOutput, PartialValue,
+    ProgramError, StagingContext, TracingContext, TypeError, Typed, WHILE_OPERATION_NAME, bf16,
+};
+use kernels_alias::{
+    ASYNC_COPY_OPERATION_NAME, KernelDefinition, KernelError, KernelInitializationError, KernelMemoryError, KernelRead,
+    SCRATCH_OPERATION_NAME, WAIT_OPERATION_NAME,
+};
+use ryft::xla::{Constant, Operation as XlaOperation, trace_with_context};
+
+/// Maximum number of rows in a weighted sum. The definition resolves this path from inside the attribute.
+const MAX_ROWS: usize = 8;
+
+/// Accumulate with a different weight per row so that swapping tiles is observable.
+#[kernel(inline, crate = "kernels_alias")]
+fn accumulate(total: &Array, row: &Array, weight: &Array) -> Array {
+    total + (row as f32) * weight
+}
+
+/// Processes the same rows with direct reads, one scratch tile or two alternating tiles.
+#[kernel(crate = "kernels_alias")]
+fn weighted_sum<T: ArrayElement, const MODE: usize>(
+    #[input(data_type = T, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [input.shape()[1]])] output: &mut Array,
+) {
+    let mut total = zeros::<f32>([input.shape()[1]]);
+    #[specialize]
+    if MODE == 2 {
+        #[pipeline(self::MAX_ROWS)]
+        for (i, tile) in input {
+            total = accumulate(total, tile, scalar::<f32>(i + 1));
+        }
+    } else if MODE == 1 {
+        let slot = scratch_aligned::<T>([input.shape()[1]], 16);
+        #[unroll]
+        for i in 0..input.shape()[0] {
+            input.index(0, i).copy_to(slot).wait();
+            total = accumulate(total, slot.load(), scalar::<f32>(i + 1));
+        }
+    } else {
+        #[unroll]
+        for i in 0..input.shape()[0] {
+            total = accumulate(total, input.index(0, i).load(), scalar::<f32>(i + 1));
+        }
+    }
+    output.store(total);
+}
+
+#[test]
+fn test_kernel_tile_pipeline() {
+    /// Compare every buffering choice with the host result, then replay the restored pipeline.
+    fn check<T: ArrayElement>(input: Array, expected: &Array, rows: usize) {
+        let definition = weighted_sum::definition::<T, 2>(&input.r#type()).unwrap();
+        definition.verify().unwrap();
+        let count = |name| definition.body().instructions().iter().filter(|op| op.operation().name() == name).count();
+        assert_eq!(count(SCRATCH_OPERATION_NAME), rows.min(2));
+        assert_eq!(count(ASYNC_COPY_OPERATION_NAME), rows);
+        assert_eq!(count(WAIT_OPERATION_NAME), rows);
+        let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(weighted_sum::<T, 0, _>(&input).unwrap(), *expected);
+        assert_eq!(weighted_sum::<T, 1, _>(&input).unwrap(), *expected);
+        assert_eq!(weighted_sum::<T, 2, _>(&input).unwrap(), *expected);
+        assert_eq!(restored.interpret(vec![input], 1).unwrap(), std::slice::from_ref(expected));
+    }
+
+    for rows in [0, 1, 2, 3, 7, MAX_ROWS] {
+        let values = (0..rows * 4).map(|i| i as f32).collect::<Vec<_>>();
+        let mut expected = vec![0.0f32; 4];
+        for (i, row) in values.as_chunks::<4>().0.iter().enumerate() {
+            for (total, value) in expected.iter_mut().zip(row) {
+                *total += value * (i + 1) as f32;
+            }
+        }
+        let expected = Array::vector(expected).unwrap();
+        let narrow = values.iter().copied().map(bf16::from_f32).collect();
+        check::<f32>(Array::matrix(rows, 4, values).unwrap(), &expected, rows);
+        check::<bf16>(Array::matrix(rows, 4, narrow).unwrap(), &expected, rows);
+    }
+    let too_many = ArrayType::new_static(DataType::F32, [MAX_ROWS + 1, 4]);
+    assert_eq!(
+        weighted_sum::definition::<f32, 2>(&too_many).unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid(
+            "kernel tile pipeline requires 9 tiles but its bound is 8",
+        ))),
+    );
+}
+
+#[test]
+fn test_kernel_tile_pipeline_stages() {
+    /// A static index remains valid for selecting a second input at the same position.
+    #[kernel(crate = "kernels_alias")]
+    fn sum<const STAGES: usize>(
+        #[input(data_type = I32, rank = 1)] x: &Array,
+        #[output(data_type = I32, shape = [])] y: &mut Array,
+    ) {
+        let mut total = 0i32;
+        #[pipeline(8, stages = STAGES)]
+        for (i, value) in x {
+            total += value * scalar::<i32>(i + 1);
+        }
+        y.store(total);
+    }
+
+    fn check<const STAGES: usize>(input: &Array) {
+        let definition = sum::definition::<STAGES>(&input.r#type()).unwrap();
+        let allocations =
+            definition.body().instructions().iter().filter(|op| op.operation().name() == SCRATCH_OPERATION_NAME);
+        assert_eq!(allocations.count(), STAGES.min(7));
+        assert_eq!(sum::<STAGES, _>(input), Ok(Array::scalar(140i32).unwrap()));
+    }
+
+    let input = Array::vector((1i32..=7).collect()).unwrap();
+    check::<1>(&input);
+    check::<2>(&input);
+    check::<3>(&input);
+    check::<8>(&input);
+    assert_eq!(
+        sum::definition::<0>(&input.r#type()).unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid(
+            "kernel tile pipelines require a positive stage count",
+        ))),
+    );
+}
+
+/// Both accumulators must survive every window, including a shorter final one. The index is absolute.
+#[kernel(crate = "kernels_alias")]
+fn rolling_sum<const WINDOW: usize, const STAGES: usize>(
+    #[input(data_type = I32, rank = 1)] x: &Array,
+    #[output(data_type = I32, shape = [])] y: &mut Array,
+) {
+    let mut total = 3i32;
+    let mut weighted = 7i32;
+    #[pipeline(2048, stages = STAGES, window = WINDOW)]
+    for (i, value) in x {
+        total += value;
+        weighted += total * ((i as i32) + 1i32);
+    }
+    y.store(weighted);
+}
+
+#[test]
+fn test_kernel_tile_pipeline_loop() {
+    for count in [0, 1, 2, 4, 5, 6, 10, 13, 1025] {
+        let values = (0..count).map(|i| (i % 7) as i32 - 3).collect::<Vec<_>>();
+        let mut total = 3;
+        let mut weighted = 7;
+        for (i, value) in values.iter().enumerate() {
+            total += value;
+            weighted += total * (i as i32 + 1);
+        }
+        let input = Array::vector(values).unwrap();
+        let definition = rolling_sum::definition::<5, 3>(&input.r#type()).unwrap();
+        definition.verify().unwrap();
+        let operations = |name| {
+            definition
+                .body()
+                .regions()
+                .iter()
+                .flat_map(|region| region.instructions())
+                .filter(|op| op.operation().name() == name)
+                .count()
+        };
+        let full = usize::from(count >= 5);
+        assert_eq!(operations(WHILE_OPERATION_NAME), full + usize::from(count % 5 != 0));
+        assert_eq!(operations(ASYNC_COPY_OPERATION_NAME), 5 * full + count % 5);
+        assert_eq!(operations(WAIT_OPERATION_NAME), operations(ASYNC_COPY_OPERATION_NAME));
+        assert_eq!(operations(SCRATCH_OPERATION_NAME), 3 * full + (count % 5).min(3));
+        let restored = KernelDefinition::from_source(definition.to_source().unwrap()).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(restored.interpret(vec![input], 1), Ok(vec![Array::scalar(weighted).unwrap()]));
+    }
+}
+
+#[test]
+fn test_kernel_tile_pipeline_loop_bounds() {
+    let vector = ArrayType::new_static(DataType::I32, [2049]);
+    let error = |message| KernelError::Program(ProgramError::Type(TypeError::invalid(message)));
+    assert_eq!(
+        rolling_sum::definition::<5, 3>(&vector).unwrap_err(),
+        error("kernel tile pipeline requires 2049 tiles but its bound is 2048"),
+    );
+    assert_eq!(
+        rolling_sum::definition::<0, 2>(&vector).unwrap_err(),
+        error("kernel tile pipelines require a positive window size"),
+    );
+    let vector = ArrayType::new_static(DataType::I32, [2047]);
+    assert_eq!(
+        rolling_sum::definition::<1024, 1>(&vector).unwrap_err(),
+        error("kernel definition exceeds the limit of `1024` unrolled iterations"),
+    );
+    let first = rolling_sum::definition::<4, 2>(&vector).unwrap();
+    let second = rolling_sum::definition::<4, 3>(&vector).unwrap();
+    assert_ne!(first.semantic_key().unwrap(), second.semantic_key().unwrap());
+}
+
+#[test]
+fn test_kernel_tile_pipeline_loop_transforms() {
+    let vector = ArrayType::new_static(DataType::I32, [5]);
+    let definition = rolling_sum::definition::<2, 2>(&vector).unwrap();
+    let batched = definition.batched(2, &[Some(0), Some(0)], 2).unwrap();
+    let input = Array::matrix(2, 5, vec![1i32, 2, 3, 4, 5, -1, -2, -3, -4, -5]).unwrap();
+    assert_eq!(batched.interpret(vec![input], 2), Ok(vec![Array::vector(vec![192i32, -88]).unwrap()]));
+}
+
+#[test]
+fn test_kernel_tile_pipeline_transforms() {
+    let matrix = ArrayType::new_static(DataType::F32, [3, 2]);
+    let definition = weighted_sum::definition::<f32, 2>(&matrix).unwrap();
+    let batched = definition.batched(2, &[Some(0), Some(0)], 2).unwrap();
+    let input = Array::from_elements(
+        ArrayType::new_static(DataType::F32, [2, 3, 2]),
+        &(0..12).map(|i| i as f32).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let expected = Array::matrix(2, 2, vec![16.0f32, 22.0, 52.0, 58.0]).unwrap();
+    assert_eq!(batched.interpret(vec![input], 2), Ok(vec![expected]));
+
+    // Even a known input must retain the call and its private effects. The call has no implicit derivative.
+    let program = trace_with_context(|_, input| weighted_sum::<f32, 2, _>(&input), matrix.clone())
+        .unwrap()
+        .into_flat_program();
+    let outer = TracingContext::<Constant, XlaOperation>::new();
+    let known = outer.input(matrix.into());
+    let evaluation = program.partially_evaluate_in_context(&outer, &[PartialValue::Known(known)]).unwrap();
+    assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
+    assert_eq!(evaluation.program().to_string(), program.to_string());
+    assert_eq!(
+        program.jvp().unwrap_err(),
+        DifferentiationError::from(ProgramError::MalformedProgram(
+            "unselected kernel operation `kernel_call` has no differentiation rule".to_owned(),
+        )),
+    );
+}
+
+#[test]
+fn test_kernel_tile_pipeline_views() {
+    /// Only the taken branch accesses the rows. Each copy and its wait stay inside the branch.
+    #[kernel(crate = "kernels_alias", grid(block = 2))]
+    fn selected(
+        #[input(data_type = I32, rank = 3, block = [1, 3, 2], index = [block, 0, 0])] x: &Array,
+        #[input(data_type = Boolean, rank = 1, block = [1], index = [block])] active: &Array,
+        #[output(data_type = I32, shape = [2, 2], block = [1, 2], index = [block, 0])] y: &mut Array,
+    ) {
+        let mut sum = zeros::<i32>([2]);
+        if active.index(0, 0).load() {
+            #[pipeline(3)]
+            for (_, row) in x.index(0, 0) {
+                sum += row;
+            }
+        }
+        y.store(sum.reshape([1, 2]));
+    }
+
+    let x =
+        Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3, 2]), &(0i32..12).collect::<Vec<_>>()).unwrap();
+    let active = Array::vector(vec![false, true]).unwrap();
+    assert_eq!(selected(&x, &active), Ok(Array::matrix(2, 2, vec![0i32, 0, 24, 27]).unwrap()));
+}
+
+#[test]
+fn test_kernel_tile_pipeline_masked_tail() {
+    /// The window's last two positions can include padding. Read these separately with a zero fill.
+    #[kernel(crate = "kernels_alias")]
+    fn total<const END: usize>(
+        #[input(data_type = I32, rank = 1, block = [8], index = [0], boundary = masked)] x: &Array,
+        #[output(data_type = I32, shape = [])] y: &mut Array,
+    ) {
+        let mut sum = 0i32;
+        let prefix = x.slice([0..END]);
+        #[pipeline(8)]
+        for (_, tile) in prefix {
+            sum += tile;
+        }
+        #[specialize]
+        if END < 8 {
+            sum += x.slice([END..8]).load_or(0).sum([0]);
+        }
+        y.store(sum);
+    }
+
+    let input = Array::vector((1i32..=7).collect()).unwrap();
+    assert_eq!(total::<6, _>(&input), Ok(Array::scalar(28i32).unwrap()));
+    let padded = total::definition::<8>(&input.r#type()).unwrap();
+    assert_eq!(
+        padded.validate_for_staging(),
+        Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
+            operation: ASYNC_COPY_OPERATION_NAME,
+        })),
+    );
+}
 
 /// Reads the selected scalar through a borrowed view.
 fn read<V>(source: &impl KernelRead<V>) -> Result<V, ProgramError> {

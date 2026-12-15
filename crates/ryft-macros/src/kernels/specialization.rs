@@ -3,13 +3,16 @@ use quote::quote;
 
 use super::{GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
 
-/// Accepts a single bare `#[specialize]` or `#[unroll]`, or a parenthesized `#[bound(...)]` on a `while` loop.
+/// Accepts a single bare `#[specialize]` or `#[unroll]`, or a parenthesized `#[bound(...)]` or `#[pipeline(...)]`.
 /// The body validator rejects all subsequent attributes, including a duplicate of the first.
 pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
     let (attributes, expected) = match statement {
         syn::Stmt::Local(local) => (&local.attrs, "specialize"),
         syn::Stmt::Expr(syn::Expr::If(condition), _) => (&condition.attrs, "specialize"),
-        syn::Stmt::Expr(syn::Expr::ForLoop(loop_expression), _) => (&loop_expression.attrs, "unroll"),
+        syn::Stmt::Expr(syn::Expr::ForLoop(loop_expression), _) => {
+            let pipeline = loop_expression.attrs.first().is_some_and(|attribute| attribute.path().is_ident("pipeline"));
+            (&loop_expression.attrs, if pipeline { "pipeline" } else { "unroll" })
+        }
         syn::Stmt::Expr(syn::Expr::While(loop_expression), _) => (&loop_expression.attrs, "bound"),
         _ => return false,
     };
@@ -17,8 +20,10 @@ pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
         matches!(attribute.style, syn::AttrStyle::Outer)
             && attribute.path().is_ident(expected)
             && match &attribute.meta {
-                syn::Meta::Path(_) => expected != "bound",
-                syn::Meta::List(list) => expected == "bound" && matches!(list.delimiter, syn::MacroDelimiter::Paren(_)),
+                syn::Meta::Path(_) => matches!(expected, "specialize" | "unroll"),
+                syn::Meta::List(list) => {
+                    matches!(expected, "bound" | "pipeline") && matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
+                }
                 syn::Meta::NameValue(_) => false,
             }
     })
@@ -127,7 +132,7 @@ impl KernelCodeGenerator {
 
 impl Scope {
     /// A static block has independent local bindings and assignments but shares the surrounding region's captures.
-    fn specialized(&self) -> Self {
+    pub(super) fn specialized(&self) -> Self {
         let mut scope = Self { static_boundary: self.bindings.len(), ..self.clone() };
         for binding in &mut scope.bindings {
             binding.assigned = false;
@@ -160,6 +165,10 @@ mod tests {
                 for i in 0..2 {}
             ),
             parse_quote!(
+                #[pipeline(8)]
+                for (_, tile) in input {}
+            ),
+            parse_quote!(
                 #[bound(input.shape()[0])]
                 while running {}
             ),
@@ -176,6 +185,14 @@ mod tests {
             parse_quote!(
                 #[unroll(2)]
                 for i in 0..2 {}
+            ),
+            parse_quote!(
+                #[pipeline]
+                for (_, tile) in input {}
+            ),
+            parse_quote!(
+                #[pipeline(8)]
+                while running {}
             ),
             parse_quote!(
                 #[specialize]
@@ -201,6 +218,51 @@ mod tests {
 
         // A directive exempts only its own attribute. Nested expressions and later attributes are still validated.
         let error = |function| KernelParser::validate_body(&function).unwrap_err().to_string();
+        assert_eq!(
+            error(parse_quote!(
+                fn example() {
+                    #[pipeline(1, 2)]
+                    for (_, tile) in input {}
+                }
+            )),
+            "kernel `#[pipeline(...)]` requires one static extent",
+        );
+        for (options, expected) in [
+            (quote!(), "kernel `#[pipeline(...)]` requires one static extent"),
+            (quote!(4, depth = 2), "expected `window` or `stages` in kernel pipeline"),
+            (quote!(4, window = 2, window = 3), "duplicate kernel pipeline option `window`"),
+            (quote!(4, stages = 1, stages = 2), "duplicate kernel pipeline option `stages`"),
+            (quote!(4, window = size!()), "kernel body macros are unsupported"),
+            (quote!(4, stages = 1 + size!()), "kernel body macros are unsupported"),
+            (
+                quote!(
+                    4,
+                    stages = #[cfg(any())]
+                    2
+                ),
+                "kernel body attributes are unsupported",
+            ),
+        ] {
+            assert_eq!(
+                error(parse_quote!(
+                    fn example() {
+                        #[pipeline(#options)]
+                        for (_, tile) in input {}
+                    }
+                )),
+                expected,
+            );
+        }
+        assert_eq!(
+            error(parse_quote!(
+                fn example() {
+                    #[unroll]
+                    #[pipeline(8)]
+                    for (_, tile) in input {}
+                }
+            )),
+            "use a single `#[pipeline(...)]` on a `for` loop",
+        );
         assert_eq!(
             error(parse_quote!(
                 fn example() {

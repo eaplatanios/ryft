@@ -4,10 +4,13 @@ use indoc::indoc;
 use pretty_assertions::assert_eq;
 use ryft_core::{
     ADD_OPERATION_NAME, Array, ArrayElement, ArrayType, DIMENSION_FROM_SCALAR_OPERATION_NAME, DataType,
-    DimensionBounds, DimensionVariable, InstructionId, Operation, ProgramError, ReferenceRoot, Shape, TypeError, Typed,
-    bf16,
+    DimensionBounds, DimensionVariable, InstructionId, LogicalMesh, MeshAxis, MeshAxisType, Operation, ProgramError,
+    ReferenceRoot, Shape, Sharding, Tolerance, TypeError, Typed, bf16,
 };
-use ryft_kernels::{KernelDefinition, KernelError, KernelInitializationError, WAIT_OPERATION_NAME};
+use ryft_kernels::{
+    KernelContract, KernelContractError, KernelDefinition, KernelEnvironment, KernelError, KernelInitializationError,
+    KernelNumerics, WAIT_OPERATION_NAME,
+};
 use ryft_macros::kernel;
 
 use super::helpers::{CALLS, count};
@@ -111,6 +114,12 @@ mod nested {
     #[allow(non_upper_case_globals)]
     const specialize: usize = 1;
 
+    /// Computes an ordered difference independently of the caller's type parameters.
+    #[kernel(inline, crate = "kernels_alias")]
+    pub(super) fn difference(left: &Array, right: &Array) -> Array {
+        left - right
+    }
+
     /// Resolves all three constants in the launch metadata and the traced body.
     #[kernel(crate = "kernels_alias", grid(i = prepare))]
     pub(super) fn blocks(
@@ -187,6 +196,133 @@ fn test_kernel_specialized_matmul() {
     assert_eq!(generated.semantic_key().unwrap(), concrete.semantic_key().unwrap());
     generated.verify().unwrap();
     assert_eq!(matmul::<bf16, 2, bf16, _>(&left, &right), Ok(product.converted_to(DataType::BF16).unwrap()));
+}
+
+#[test]
+fn test_kernel_contract() {
+    /// Uses the same type for both operands, so exchanging them passes every type check.
+    #[kernel(crate = "kernels_alias")]
+    fn subtract<T: ArrayElement>(
+        #[input(data_type = T, rank = 0)] left: &Array,
+        #[input(data_type = T, rank = 0)] right: &Array,
+        #[output(data_type = T, shape = [])] output: &mut Array,
+    ) {
+        output.store(nested::difference(left.load(), right.load()));
+    }
+
+    /// Swaps the operands without changing their positions in the public signature.
+    #[kernel(crate = "kernels_alias")]
+    fn reversed(
+        #[input(data_type = I32, rank = 0)] left: &Array,
+        #[input(data_type = I32, rank = 0)] right: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        output.store(right.load() - left.load());
+    }
+
+    /// A single-element vector cannot replace a scalar.
+    #[kernel(crate = "kernels_alias")]
+    fn vector(
+        #[input(data_type = I32, rank = 0)] left: &Array,
+        #[input(data_type = I32, rank = 0)] right: &Array,
+        #[output(data_type = I32, shape = [1])] output: &mut Array,
+    ) {
+        output.store((left.load() - right.load()).reshape([1]));
+    }
+
+    let left = Array::scalar(5i32).unwrap();
+    let right = Array::scalar(3i32).unwrap();
+    let expected = [Array::scalar(5i32 - 3).unwrap()];
+    let (forward, binder) = subtract::specialize::<i32>(&left.r#type(), &right.r#type()).unwrap();
+    let contract = binder.contract("difference", 1, KernelEnvironment::Interpreter, KernelNumerics::Exact).unwrap();
+    let backward = reversed::definition(&left.r#type(), &right.r#type()).unwrap();
+    let incompatible = vector::definition(&left.r#type(), &right.r#type()).unwrap();
+    assert_ne!(forward.semantic_key().unwrap(), backward.semantic_key().unwrap());
+    assert_eq!(contract.validate_kernel(&forward.verify().unwrap()), Ok(()));
+    assert_eq!(contract.validate_kernel(&backward.verify().unwrap()), Ok(()));
+    assert_eq!(
+        contract.validate_kernel(&incompatible.verify().unwrap()),
+        Err(KernelContractError::OutputType {
+            index: 0,
+            expected: ArrayType::scalar(DataType::I32),
+            actual: ArrayType::new_static(DataType::I32, [1]),
+        }),
+    );
+
+    let ((first, second), finish) = binder.bind(&left, &right).unwrap();
+    let actual = forward.interpret(vec![first, second], 1).unwrap();
+    assert_eq!(contract.validate_outputs(&expected, &actual), Ok(()));
+    assert_eq!(finish(actual), Ok(expected[0].clone()));
+    let swapped = reversed(&left, &right).unwrap();
+    assert_eq!(
+        contract.validate_outputs(&expected, &[swapped]),
+        Err(KernelContractError::Mismatch { index: 0, element: 0 }),
+    );
+}
+
+#[test]
+fn test_kernel_contract_placed_state() {
+    /// Updates state in place and returns the value previously stored there.
+    #[kernel(crate = "kernels_alias")]
+    fn update(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[inout(data_type = F32, rank = 1)] state: &mut Array,
+        #[output(data_type = F32, shape = [state.shape()[0]])] previous: &mut Array,
+    ) {
+        previous.store(state.load());
+        state.store(input.load());
+    }
+
+    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+    let sharding = Sharding::replicated(mesh, 1).with_varying_manual_axes(["x"]).unwrap();
+    let placed = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding).unwrap();
+    let (definition, binder) = update::specialize(&placed, &placed).unwrap();
+    let tolerance = KernelNumerics::Approximate(Tolerance::new(0.0, 0.0, 1).unwrap());
+    let policy = KernelNumerics::PerOutput([KernelNumerics::Exact, tolerance.clone()].into());
+    let contract = binder.contract("update", 1, KernelEnvironment::Interpreter, policy).unwrap();
+    assert_eq!(contract.input_types(), &[placed.clone(), placed.clone()]);
+    assert_eq!(contract.output_types(), &[placed.clone(), placed]);
+    assert_eq!(contract.aliases(), &[(0, 1)]);
+    assert_eq!(contract.validate_kernel(&definition.verify().unwrap()), Ok(()));
+    let derived = KernelContract::from_kernel(
+        &definition.verify().unwrap(),
+        2,
+        KernelEnvironment::Interpreter,
+        contract.numerics().clone(),
+        contract.input_types().to_vec(),
+    )
+    .unwrap();
+    assert_eq!(derived.aliases(), contract.aliases());
+    assert_eq!(derived.version(), 2);
+    assert_eq!(
+        binder.contract(
+            definition.semantic_key().unwrap(),
+            2,
+            KernelEnvironment::Interpreter,
+            contract.numerics().clone()
+        ),
+        Ok(derived),
+    );
+    assert_eq!(
+        binder.contract("update", 1, KernelEnvironment::Interpreter, tolerance),
+        Err(KernelContractError::RequiresExact { index: 0 }),
+    );
+}
+
+#[test]
+fn test_kernel_contract_prefetch() {
+    let offset = ArrayType::scalar(DataType::I32);
+    let input = ArrayType::new_static(DataType::F32, [4]);
+    let state = ArrayType::new_static(DataType::F32, [2]);
+    let (definition, binder) = nested::gather::specialize::<f32, i32, 2>(&offset, &input, &state).unwrap();
+    let contract = binder.contract("gather", 2, KernelEnvironment::Interpreter, KernelNumerics::Exact).unwrap();
+    assert_eq!(contract.aliases(), &[(0, 1)]);
+    assert_eq!(contract.input_types(), &[input, state.clone(), offset]);
+    assert_eq!(contract.output_types(), &[state]);
+    assert_eq!(
+        definition.verify().unwrap_err(),
+        KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
+    );
 }
 
 #[test]
