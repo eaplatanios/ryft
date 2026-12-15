@@ -1,19 +1,27 @@
 //! Storage formats for the named arrays of a checkpointable.
 //!
-//! An [`ArrayFormat`] writes host [`Array`]s into a directory and opens it as a [`Checkpoint`] that reads the arrays on
-//! demand. The [`ParameterizedHandler`](crate::ParameterizedHandler) converts leaves to host arrays independently of
-//! the format and borrows the format that [`Context::array_format`](crate::Context::array_format) selects at runtime.
+//! An [`ArrayFormat`] writes named arrays into a directory and opens it as a [`Checkpoint`] that reads the arrays on
+//! demand. The [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format selected at runtime by
+//! [`Context::array_format`](crate::Context::array_format).
 //!
-//! The writer receives all names and types first so it can write a header. It then requests one array at a time,
-//! allowing the handler to release each converted leaf before producing the next. The default `safetensors` feature
-//! provides `SafetensorsFormat`, which writes a single file. The `zarr` feature provides `ZarrFormat`, which writes one
-//! Zarr version 3 group with an array per leaf.
+//! The writer receives all names and types first so it can write a header. [`ArrayFormat::write`] then requests one
+//! host [`Array`] at a time. [`ArrayFormat::write_from_checkpoint`] can stream ranges of an array assembled from
+//! shards. The default `safetensors` feature provides `SafetensorsFormat`, which writes a single file. The `zarr`
+//! feature provides `ZarrFormat`, which writes one Zarr version 3 group with an array per leaf.
 
 use std::borrow::Cow;
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use std::io::{Read, Write};
+#[cfg(any(feature = "safetensors", feature = "zarr", test))]
+use std::ops::Range;
 
 use ryft_core::Array;
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
-use crate::{ArraySpecification, Checkpoint, CheckpointError, CheckpointPath};
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+use crate::ArrayDescriptor;
+use crate::{ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions};
 
 // TODO(eaplatanios): Review this module.
 
@@ -24,6 +32,12 @@ pub trait ArrayFormat: Send + Sync {
     /// Returns the format name recorded in the [`ParameterizedMetadata`](crate::ParameterizedMetadata) of a saved
     /// parameter structure.
     fn name(&self) -> &'static str;
+
+    /// Returns a key that must agree across processes saving shards together. Formats with options that affect
+    /// how files are laid out or which process writes them must include those options in the key.
+    fn distributed_write_key(&self) -> String {
+        self.name().to_string()
+    }
 
     /// Writes the arrays that `specifications` describe into `directory`, in order. Implementations may use the names
     /// and types of all arrays before they produce any of them, and then call `produce` with the index of every entry
@@ -47,6 +61,37 @@ pub trait ArrayFormat: Send + Sync {
         produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
     ) -> Result<(), CheckpointError>;
 
+    /// Writes the arrays of `checkpoint` into `directory` using reads of at most `chunk_byte_size` bytes. Every
+    /// participating process calls this function with the same source. The format assigns each output file to one
+    /// writer. The default implementation delegates to [`Self::write`] on the primary process when each array fits
+    /// in one chunk. Formats that support larger arrays can stream them with [`Checkpoint::read_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::write`] and [`Checkpoint::read_bytes`], or [`CheckpointError::InvalidArgument`]
+    /// if the format cannot write the arrays within the specified limit.
+    fn write_from_checkpoint(
+        &self,
+        directory: &CheckpointPath,
+        checkpoint: &dyn Checkpoint,
+        chunk_byte_size: usize,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        if !multiprocessing.is_primary() {
+            return Ok(());
+        }
+        if checkpoint.arrays().iter().any(|array| array.byte_count() > chunk_byte_size as u64) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("the `{}` format cannot write arrays larger than one chunk", self.name()),
+            });
+        }
+
+        let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        self.write(directory, &specifications, &mut |index| {
+            checkpoint.read(specifications[index].name()).map(Cow::Owned)
+        })
+    }
+
     /// Opens the arrays that [`Self::write`] wrote into `directory`.
     ///
     /// # Errors
@@ -56,10 +101,52 @@ pub trait ArrayFormat: Send + Sync {
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError>;
 }
 
+/// Copies a logical byte range into a file, followed by `padding` zero bytes for a partial storage chunk.
+#[cfg(any(feature = "safetensors", feature = "zarr"))]
+pub(crate) fn write_array_range(
+    writer: &mut dyn Write,
+    checkpoint: &dyn Checkpoint,
+    array: &ArrayDescriptor,
+    byte_range: Range<u64>,
+    padding: u64,
+    chunk_byte_size: usize,
+) -> Result<(), CheckpointError> {
+    if chunk_byte_size == 0 {
+        return Err(CheckpointError::InvalidArgument { message: "chunk byte size must be positive".to_string() });
+    }
+
+    let name = array.name();
+    let io_error = |error: std::io::Error| CheckpointError::Io { path: name.to_string(), message: error.to_string() };
+    let mut start = byte_range.start;
+    while start < byte_range.end {
+        let end = start.saturating_add(chunk_byte_size as u64).min(byte_range.end);
+        let bytes = checkpoint.read_bytes(name, start..end)?;
+        if bytes.len() as u64 != end - start {
+            return Err(CheckpointError::InvalidArray {
+                name: name.to_string(),
+                message: format!("read {} bytes for range {start}..{end}", bytes.len()),
+            });
+        }
+
+        // Raw range reads bypass the element checks of `Checkpoint::read`. Only booleans and sub-byte types
+        // have invalid byte encodings, and each of their elements occupies a full byte in the checkpoint.
+        let data_type = array.data_type();
+        if data_type == DataType::Boolean || data_type.bit_width() < 8 {
+            let r#type = ArrayType::new_static(data_type, [bytes.len()]);
+            ArrayAddressing::new(r#type)?.validate_storage_bytes(&bytes)?;
+        }
+        writer.write_all(&bytes).map_err(io_error)?;
+        start = end;
+    }
+
+    if padding > 0 {
+        std::io::copy(&mut std::io::repeat(0).take(padding), writer).map_err(io_error)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::ops::Range;
-
     use ryft_core::Typed;
     use serde::{Deserialize, Serialize};
 

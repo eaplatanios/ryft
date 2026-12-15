@@ -1,15 +1,17 @@
-//! Saving and restoring parameter structures one leaf at a time.
+//! Saving and restoring parameter structures.
 //!
-//! A [`ParameterizedHandler`] uses a [`LeafHandler`] to convert the leaves of a [`Parameterized`] structure to host
-//! [`Array`]s. Each array takes its name from the displayed [`ParameterPath`] of the leaf (e.g., `$.layers[2].weight`).
-//! The [`ArrayFormat`] receives all names and types first so it can write a header, then requests one array at a time.
+//! A [`ParameterizedHandler`] uses a [`LeafHandler`] to store each leaf of a [`Parameterized`] structure as an array
+//! named after its displayed [`ParameterPath`] (e.g., `$.layers[2].weight`). By default, the [`ArrayFormat`]
+//! requests one host [`Array`] at a time. A handler for distributed arrays can instead supply their contents in
+//! bounded ranges from the shards that each process contributes (refer to [`LeafHandler::save_shards`]).
 //! Alongside the arrays, [`ParameterizedMetadata`] records the format and each leaf's path, data type, and shape.
 //!
 //! To load a structure, provide an abstract state with an [`ArrayType`] in place of each leaf. The handler checks all
 //! names, shapes, and data types before reading any array. Each leaf must have a unique path. By default, every stored
 //! array must be named and its data type must match. [`ParameterizedOptions`] can select a subset of the arrays, map
 //! distinct paths to the same stored array, and enable data type conversion. The saved bytes follow logical row-major
-//! order, so loading can materialize a different host layout for the same shape.
+//! order, so loading can materialize a different layout for the same shape. A handler can also read just the ranges
+//! that its devices need (refer to [`LeafHandler::restore`]).
 //!
 //! [`Context::parameterized_handler`](crate::contexts::Context::parameterized_handler) creates a handler that borrows
 //! the leaf handler, array format, and loading options from its [`Context`](crate::contexts::Context).
@@ -25,8 +27,8 @@ use ryft_core::{
 use crate::arrays::data_type_tag;
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::{
-    ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, LeafMetadata, MultiprocessingOptions,
-    ParameterizedMetadata, ParameterizedOptions,
+    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, LeafMetadata,
+    MultiprocessingOptions, ParameterizedMetadata, ParameterizedOptions,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -58,6 +60,62 @@ pub trait LeafHandler {
     ///
     /// Returns a [`CheckpointError`] if `array` cannot be converted.
     fn deserialize(&self, path: &ParameterPath, array: Array) -> Result<Self::Leaf, CheckpointError>;
+
+    /// Saves the shards of `leaves` to a shared checkpoint. Each entry pairs a leaf's metadata with this process's
+    /// value. All participants must return the same decision. Return `true` after writing the arrays, or `false`
+    /// without writing anything to have the primary process save complete leaves with [`Self::serialize`].
+    ///
+    /// [`ParameterizedHandler`] calls this function only when several processes share a primary. It writes the
+    /// parameter metadata on the primary in either case.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if converting, synchronizing, or writing the shards fails.
+    fn save_shards(
+        &self,
+        directory: &CheckpointPath,
+        format: &dyn ArrayFormat,
+        leaves: &[(LeafMetadata, &Self::Leaf)],
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<bool, CheckpointError> {
+        let _ = (directory, format, leaves, multiprocessing);
+        Ok(false)
+    }
+
+    /// Restores the leaf at `path` from the array named `name` in `checkpoint`. A direct call allows data type
+    /// conversion to the requested `type`, whose shape must match. [`ParameterizedHandler`] checks the conversion
+    /// policy for all leaves before restoring any of them.
+    ///
+    /// By default, this reads the whole array, converts its elements and layout, and calls [`Self::deserialize`].
+    /// Handlers for sharded arrays can use [`Checkpoint::read_bytes`] to read only their local shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if reading, converting, or placing the leaf fails.
+    fn restore(
+        &self,
+        path: &ParameterPath,
+        checkpoint: &dyn Checkpoint,
+        name: &str,
+        r#type: ArrayType,
+    ) -> Result<Self::Leaf, CheckpointError> {
+        leaf_descriptor(checkpoint, name, path, &r#type, true)?;
+        let mut array = checkpoint.read(name)?;
+        if array.r#type().data_type() != r#type.data_type() {
+            array = array.convert_element_type(r#type.data_type())?;
+        }
+
+        // Changing only placement leaves the dense storage valid.
+        if array.r#type().as_ref() != &r#type {
+            array = if r#type.layout().is_none() {
+                Array::new_unchecked(r#type, array.shared_storage_bytes().clone())
+            } else {
+                Array::from_logical_bytes(r#type, array.storage_bytes())?
+            };
+        }
+
+        self.deserialize(path, array)
+    }
 }
 
 /// [`LeafHandler`] for structures whose leaves are host [`Array`]s, for which both conversions are the identity.
@@ -147,17 +205,11 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
         checkpointable: &T,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
-        // Every process holds every leaf completely, so the primary process writes all of them.
-        if !multiprocessing.is_primary() {
-            return Ok(());
-        }
-
         // Resolve all names and types before converting any leaf so the format can write its header first.
         let parameters = checkpointable.named_parameters();
         let count = parameters.size_hint().0;
         let mut leaves = Vec::with_capacity(count);
         let mut specifications = Vec::with_capacity(count);
-        let mut leaf_metadata = Vec::with_capacity(count);
 
         for (path, leaf) in parameters {
             let name = path.to_string();
@@ -168,8 +220,7 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
             })?;
 
             let tag = data_type_tag(r#type.data_type()).map_or_else(|| r#type.data_type().to_string(), str::to_string);
-            leaves.push(leaf);
-            leaf_metadata.push(LeafMetadata::new(path, tag, shape));
+            leaves.push((LeafMetadata::new(path, tag, shape), leaf));
             specifications.push(ArraySpecification::new(name, r#type));
         }
 
@@ -183,11 +234,21 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
             }
         }
 
-        self.format.write(directory, &specifications, &mut |index| {
-            self.leaf_handler.serialize(leaf_metadata[index].path(), leaves[index])
-        })?;
+        let distributed = multiprocessing.process_count() > 1 && multiprocessing.primary_process().is_some();
+        let written = distributed && self.leaf_handler.save_shards(directory, self.format, &leaves, multiprocessing)?;
+        if !multiprocessing.is_primary() {
+            return Ok(());
+        }
 
-        ParameterizedMetadata::new(self.format.name(), leaf_metadata).write(directory)
+        if !written {
+            self.format.write(directory, &specifications, &mut |index| {
+                let (metadata, leaf) = &leaves[index];
+                self.leaf_handler.serialize(metadata.path(), leaf)
+            })?;
+        }
+
+        let metadata = leaves.into_iter().map(|(metadata, _)| metadata).collect();
+        ParameterizedMetadata::new(self.format.name(), metadata).write(directory)
     }
 }
 
@@ -208,29 +269,8 @@ where
 
         for (path, r#type) in parameters {
             let name = self.options.array_name(&path);
-            let Some(descriptor) = checkpoint.array(&name) else {
-                return Err(CheckpointError::InvalidArray {
-                    message: format!("leaf `{path}` is loaded from this array, which the checkpoint does not contain"),
-                    name,
-                });
-            };
-
-            let (stored, target) = (descriptor.data_type(), r#type.data_type());
-            let convertible = self.options.convert_data_types()
-                && !stored.is_token()
-                && !stored.is_zero()
-                && !target.is_token()
-                && !target.is_zero();
-            if r#type.static_dimensions().as_deref() != Some(descriptor.shape()) || (stored != target && !convertible) {
-                return Err(CheckpointError::InvalidArray {
-                    message: format!(
-                        "leaf `{path}` must have type `{type}` but the stored array has type `{}`",
-                        descriptor.array_type(),
-                    ),
-                    name,
-                });
-            }
-
+            let descriptor =
+                leaf_descriptor(checkpoint.as_ref(), &name, &path, r#type, self.options.convert_data_types())?;
             if r#type.layout().is_some() {
                 ArrayAddressing::new(r#type.clone())?;
             }
@@ -270,24 +310,37 @@ where
         let mut leaves = leaves.into_iter();
         abstract_checkpointable.try_map_parameters(|r#type| {
             let (path, name) = leaves.next().unwrap();
-            let mut array = checkpoint.read(name)?;
-
-            if array.r#type().data_type() != r#type.data_type() {
-                array = array.convert_element_type(r#type.data_type())?;
-            }
-
-            // Shape and element type now agree. Changing only placement leaves the dense storage valid.
-            if array.r#type().as_ref() != &r#type {
-                array = if r#type.layout().is_none() {
-                    Array::new_unchecked(r#type, array.shared_storage_bytes().clone())
-                } else {
-                    Array::from_logical_bytes(r#type, array.storage_bytes())?
-                };
-            }
-
-            self.leaf_handler.deserialize(&path, array)
+            self.leaf_handler.restore(&path, checkpoint.as_ref(), name, r#type)
         })
     }
+}
+
+/// Resolves a stored array and checks its type both during preflight and for direct calls to [`LeafHandler::restore`].
+pub(crate) fn leaf_descriptor<'o>(
+    checkpoint: &'o dyn Checkpoint,
+    name: &str,
+    path: &ParameterPath,
+    r#type: &ArrayType,
+    convert_data_types: bool,
+) -> Result<&'o ArrayDescriptor, CheckpointError> {
+    let descriptor = checkpoint.array(name).ok_or_else(|| CheckpointError::InvalidArray {
+        name: name.to_string(),
+        message: format!("leaf `{path}` is loaded from this array, which the checkpoint does not contain"),
+    })?;
+
+    let (stored, target) = (descriptor.data_type(), r#type.data_type());
+    let convertible =
+        convert_data_types && !stored.is_token() && !stored.is_zero() && !target.is_token() && !target.is_zero();
+    if r#type.static_dimensions().as_deref() != Some(descriptor.shape()) || (stored != target && !convertible) {
+        return Err(CheckpointError::InvalidArray {
+            name: name.to_string(),
+            message: format!(
+                "leaf `{path}` must have type `{type}` but the stored array has type `{}`",
+                descriptor.array_type(),
+            ),
+        });
+    }
+    Ok(descriptor)
 }
 
 #[cfg(test)]
@@ -300,7 +353,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{DataType, Layout, StridedLayout, bf16};
 
-    use crate::ArrayDescriptor;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::SafetensorsFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]

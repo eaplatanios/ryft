@@ -1,0 +1,656 @@
+//! Saving and restoring arrays on XLA devices with the `xla` feature.
+//!
+//! Pass an [`XlaLeafHandler`] to a [`Context`](crate::Context) to restore the leaves of a parameter structure on a
+//! device mesh. Each process reads only the ranges that its local shards need, using the same [`Checkpoint`] as a
+//! host restore. Processes saving together stage their local tiles in the checkpoint directory. The handler borrows
+//! its session, so it supports synchronous saves and loads only.
+//!
+//! [`XlaProcessBarrier`] synchronizes the processes of a distributed XLA runtime while they save one checkpoint
+//! together (refer to [`MultiprocessingOptions`]). It uses the key value store of the runtime's coordination service.
+//! Every process counts how often it has waited at each key, and the processes meet at equal counts. A save that
+//! fails in one process can leave the counts out of sync. End the job after a failed save (refer to the
+//! [`multiprocessing`](crate::multiprocessing) module).
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::{Debug, Formatter};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ryft_core::{
+    Array as HostArray, ArrayAddressing, ArrayType, ConvertElementType, DeviceMesh, ParameterPath, Sharding, Typed,
+    decode_logical_bytes,
+};
+use ryft_pjrt::KeyValueStore;
+use ryft_xla::{Array, DistributedRuntime, Session};
+
+use crate::arrays::convert_byte_order;
+use crate::handlers::parameterized::leaf_descriptor;
+use crate::{
+    ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, LeafHandler, LeafMetadata, MultiprocessingOptions,
+    ProcessBarrier,
+};
+
+mod shards;
+
+// TODO(eaplatanios): Review this module.
+
+/// [`LeafHandler`] for structures whose leaves are [`ryft_xla::Array`]s on the devices of one [`DeviceMesh`]. Loading
+/// uses [`Array::from_host_reader`] with the sharding selected by [`Self::with_shardings`]. Without a selection, XLA
+/// uses the sharding of the requested type or replicates the leaf if the type has none. Each process reads the
+/// elements of its addressable shards in logical row-major order, converting and uploading them in bounded chunks.
+/// A layout in the requested type is a device layout and must be supported by the backend.
+///
+/// When multiple processes share a primary, each distinct tile is written once to temporary shared storage. The
+/// primary streams the safetensors file, or all processes write disjoint Zarr chunks. This requires space for one
+/// extra copy of the payload until the files are complete. The sharding must describe one value per slice (refer to
+/// [`Sharding::holds_one_value_per_slice`]).
+///
+/// Independent saves use [`Array::copy_to_host`] for one complete leaf at a time. Both paths store the same dense
+/// logical arrays, so a checkpoint can be loaded onto another mesh or backend.
+pub struct XlaLeafHandler<'s> {
+    /// Session whose devices hold the leaves.
+    session: &'s Session,
+
+    /// Mesh that loaded leaves are placed on.
+    mesh: DeviceMesh,
+
+    /// Selector of the runtime sharding of every loaded leaf.
+    shardings: Box<ShardingSelector<'s>>,
+
+    /// Maximum number of bytes per chunk before and after data type conversion.
+    chunk_byte_size: usize,
+}
+
+impl<'s> XlaLeafHandler<'s> {
+    /// Creates a new [`XlaLeafHandler`] that replicates leaves without a sharding over `mesh`.
+    ///
+    /// # Parameters
+    ///
+    ///   - `session`: Session whose devices hold the leaves.
+    ///   - `mesh`: Mesh that loaded leaves are placed on.
+    #[inline]
+    pub fn new(session: &'s Session, mesh: DeviceMesh) -> Self {
+        Self { session, mesh, shardings: Box::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
+    }
+
+    /// Returns this handler with `shardings` selecting the runtime [`Sharding`] over the mesh of every loaded leaf from
+    /// its [`ParameterPath`] and requested type (e.g., to split the leading dimension of large projections across
+    /// devices). Returning [`None`] leaves placement to [`Array::from_host_reader`].
+    #[inline]
+    pub fn with_shardings<F: 's + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>>(mut self, shardings: F) -> Self {
+        self.shardings = Box::new(shardings);
+        self
+    }
+
+    /// Limits each transfer during a distributed save or a restore to `chunk_byte_size` bytes (64 MiB by default).
+    /// The limit must fit one element of both the stored and the requested data type. Gathering a strided shard or
+    /// converting elements may require several buffers of this size. The limit is independent of Zarr chunk sizes
+    /// and any buffering by the file system.
+    ///
+    /// A shard larger than the limit in either representation requires dense row-major device storage and a
+    /// backend that supports partial transfers in the requested direction.
+    #[inline]
+    pub fn with_chunk_byte_size(mut self, chunk_byte_size: usize) -> Self {
+        self.chunk_byte_size = chunk_byte_size;
+        self
+    }
+
+    /// Returns the session whose devices hold the leaves.
+    #[inline]
+    pub fn session(&self) -> &'s Session {
+        self.session
+    }
+
+    /// Returns the mesh that loaded leaves are placed on.
+    #[inline]
+    pub fn mesh(&self) -> &DeviceMesh {
+        &self.mesh
+    }
+
+    /// Returns the maximum number of bytes per transfer during distributed saves and restores.
+    #[inline]
+    pub fn chunk_byte_size(&self) -> usize {
+        self.chunk_byte_size
+    }
+}
+
+impl LeafHandler for XlaLeafHandler<'_> {
+    type Leaf = Array;
+
+    #[inline]
+    fn r#type(&self, path: &ParameterPath, leaf: &Array) -> Result<ArrayType, CheckpointError> {
+        let _ = path;
+        Ok(ArrayType::new(leaf.data_type(), leaf.shape().into()))
+    }
+
+    fn serialize<'o>(&self, path: &ParameterPath, leaf: &'o Array) -> Result<Cow<'o, HostArray>, CheckpointError> {
+        let array = leaf.copy_to_host().map_err(|error| leaf_error(path, error))?;
+        Ok(Cow::Owned(array))
+    }
+
+    fn deserialize(&self, path: &ParameterPath, array: HostArray) -> Result<Array, CheckpointError> {
+        let host_type = array.r#type();
+        let sharding = (self.shardings)(path, &host_type);
+
+        // The upload takes logical row-major bytes even when the requested layout has padding or strides.
+        let bytes = if host_type.has_contiguous_row_major_layout() {
+            Cow::Borrowed(array.storage_bytes())
+        } else {
+            Cow::Owned(decode_logical_bytes(&host_type, array.storage_bytes())?)
+        };
+        Array::from_host_buffer(self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes)
+            .map_err(|error| leaf_error(path, error))
+    }
+
+    fn save_shards(
+        &self,
+        directory: &CheckpointPath,
+        format: &dyn ArrayFormat,
+        leaves: &[(LeafMetadata, &Array)],
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<bool, CheckpointError> {
+        shards::save(directory, format, leaves, self.chunk_byte_size, multiprocessing)?;
+        Ok(true)
+    }
+
+    fn restore(
+        &self,
+        path: &ParameterPath,
+        checkpoint: &dyn Checkpoint,
+        name: &str,
+        r#type: ArrayType,
+    ) -> Result<Array, CheckpointError> {
+        let descriptor = leaf_descriptor(checkpoint, name, path, &r#type, true)?;
+        let sharding = (self.shardings)(path, &r#type);
+        let (stored, target) = (descriptor.data_type(), r#type.data_type());
+        let stored_width = ArrayAddressing::element_byte_width_for_data_type(stored);
+        let target_width = ArrayAddressing::element_byte_width_for_data_type(target);
+
+        // XLA requests ranges of target elements. Bound the stored bytes too when the conversion narrows them.
+        let width = stored_width.max(target_width).max(1);
+        if self.chunk_byte_size < width {
+            return Err(leaf_error(
+                path,
+                format!("restoring `{stored}` as `{target}` requires at least {width} bytes per chunk"),
+            ));
+        }
+        let chunk_elements = self.chunk_byte_size / width;
+        let read = |range: Range<usize>| -> Result<Vec<u8>, CheckpointError> {
+            let byte_range = range.start as u64 * stored_width as u64..range.end as u64 * stored_width as u64;
+            let bytes = convert_byte_order(checkpoint.read_bytes(name, byte_range)?, stored);
+            if stored == target {
+                return Ok(bytes);
+            }
+
+            let array = HostArray::new(ArrayType::new_static(stored, [range.len()]), bytes)?;
+            let bytes = array.convert_element_type(target)?.shared_storage_bytes().clone();
+            Ok(Arc::unwrap_or_clone(bytes))
+        };
+
+        Array::from_host_reader(
+            self.session,
+            r#type,
+            self.mesh.clone(),
+            sharding,
+            chunk_elements * target_width,
+            |range| read(range).map_err(ryft_xla::Error::custom),
+        )
+        .map_err(|error| error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| leaf_error(path, error)))
+    }
+}
+
+/// Timeout of an [`XlaProcessBarrier`] wait for which the caller provides none, because the key value store of the
+/// distributed runtime only waits for a bounded time.
+const DEFAULT_BARRIER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// [`ProcessBarrier`] across the processes of a [`DistributedRuntime`], which uses the key value store of the
+/// coordination service of that runtime. A process that reaches the barrier announces itself under a key that names the
+/// barrier, the round, and its process index, and then waits until every process of the runtime has announced itself
+/// for the same round. The store never overwrites a key, so every wait on the same barrier key is a new round, which
+/// this barrier counts per key. Processes therefore stay synchronized as long as each of them waits on the same keys
+/// the same number of times, which is the case for processes that save the same checkpoints.
+pub struct XlaProcessBarrier {
+    /// Runtime whose key value store the processes announce themselves in.
+    runtime: DistributedRuntime,
+
+    /// Number of completed waits per barrier key.
+    rounds: Mutex<HashMap<String, u64>>,
+}
+
+impl XlaProcessBarrier {
+    /// Creates a barrier for all processes of `runtime`.
+    #[inline]
+    pub fn new(runtime: DistributedRuntime) -> Self {
+        Self { runtime, rounds: Mutex::new(HashMap::new()) }
+    }
+
+    /// Returns the index of this process.
+    #[inline]
+    pub fn process_index(&self) -> usize {
+        self.runtime.process_index()
+    }
+
+    /// Returns the number of processes of the runtime.
+    #[inline]
+    pub fn process_count(&self) -> usize {
+        self.runtime.process_count()
+    }
+}
+
+impl Debug for XlaProcessBarrier {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("XlaProcessBarrier")
+            .field("process_index", &self.process_index())
+            .field("process_count", &self.process_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProcessBarrier for XlaProcessBarrier {
+    fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
+        let start = Instant::now();
+        let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
+        let barrier_error = |message: String| CheckpointError::Barrier { key: key.to_string(), message };
+
+        // Include the round in each key so an announcement from a previous wait cannot satisfy this one.
+        let round = {
+            let mut rounds =
+                self.rounds.lock().map_err(|_| barrier_error("the barrier lock was poisoned".to_string()))?;
+            let round = rounds.entry(key.to_string()).or_insert(0);
+            *round += 1;
+            *round
+        };
+
+        let store = self.runtime.key_value_store();
+        let announcement = |process_index: usize| format!("ryft-checkpoints/barrier/{key}/{round}/{process_index}");
+        store
+            .put(announcement(self.process_index()).as_bytes(), b"reached")
+            .map_err(|error| barrier_error(error.to_string()))?;
+
+        // All peer lookups share the same timeout. The local announcement has already succeeded.
+        for process_index in 0..self.process_count() {
+            if process_index == self.process_index() {
+                continue;
+            }
+
+            let peer = announcement(process_index);
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let result = if remaining.is_zero() {
+                store.try_get(peer.as_bytes())
+            } else {
+                store.get(peer.as_bytes(), remaining)
+            };
+            result.map_err(|error| {
+                barrier_error(format!("process {process_index} did not reach the barrier: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Function that selects the runtime [`Sharding`] of a loaded leaf from its [`ParameterPath`] and requested type, or
+/// [`None`] to use the placement that [`Array::from_host_reader`] infers from the type.
+type ShardingSelector<'s> = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + 's;
+
+/// Returns the [`CheckpointError`] for a failed conversion of the leaf at `path`.
+fn leaf_error<E: std::fmt::Display>(path: &ParameterPath, error: E) -> CheckpointError {
+    CheckpointError::Leaf { path: path.to_string(), message: error.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use pretty_assertions::assert_eq;
+    use ryft_core::{DataType, MeshAxis, MeshAxisType, Parameterized, ShardingDimension};
+    use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
+    use ryft_xla::Platform;
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use crate::ArrayLeafHandler;
+    use crate::formats::tests::TestFormat;
+    use crate::paths::temporary_path;
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    use crate::tests::RecordingFileSystem;
+    use crate::{ArraySpecification, Context, LocalProcessBarrier, SaveOptions, load, save};
+
+    use super::*;
+
+    /// Runs the two participants of a distributed CPU job on separate threads when loopback is available.
+    fn with_two_processes(test: impl Fn(usize, &DistributedRuntime) + Sync) {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let plugin = load_cpu_plugin().unwrap();
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let (plugin, address, test) = (&plugin, &address, &test);
+                scope.spawn(move || {
+                    let runtime = DistributedRuntime::initialize(plugin, address, 2, index).unwrap();
+                    test(index, &runtime);
+                    runtime.shutdown().unwrap();
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn test_xla_leaf_handler_with_chunk_byte_size() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaLeafHandler::new(&session, mesh).with_chunk_byte_size(3);
+        assert_eq!(handler.chunk_byte_size(), 3);
+
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let vector = HostArray::vector(vec![1i32, 2]).unwrap();
+        let r#type = vector.r#type().into_owned();
+        let specification = ArraySpecification::new("vector", r#type.clone());
+        TestFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&vector))).unwrap();
+        let checkpoint = TestFormat.open(&directory).unwrap();
+        let path = ParameterPath::root();
+        assert_eq!(
+            handler.restore(&path, checkpoint.as_ref(), "vector", r#type.clone()).map(|_| ()),
+            Err(CheckpointError::Leaf {
+                path: "$".to_string(),
+                message: "restoring `i32` as `i32` requires at least 4 bytes per chunk".to_string(),
+            }),
+        );
+
+        // A storage error after the first upload must reach the caller with its original path and message.
+        directory.join("array_0").write(&1i32.to_le_bytes()).unwrap();
+        let handler = handler.with_chunk_byte_size(4);
+        assert_eq!(
+            handler.restore(&path, checkpoint.as_ref(), "vector", r#type).map(|_| ()),
+            Err(checkpoint.read_bytes("vector", 4..8).unwrap_err()),
+        );
+    }
+
+    #[test]
+    fn test_xla_leaf_handler_deserialize() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let device_count = session.devices().unwrap().len().min(2);
+        let mesh = session.mesh([MeshAxis::new("device", device_count, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let matrix = HostArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let vector = HostArray::vector(vec![5i32, 6, 7]).unwrap();
+        let host = (matrix.clone(), vec![vector.clone()]);
+
+        // Shard the rows of the matrix along an explicit axis and let the vector use the replicated default.
+        let sharding = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::sharded(["device"]), ShardingDimension::replicated()],
+        )
+        .unwrap();
+        let leaf_handler = XlaLeafHandler::new(&session, mesh.clone()).with_shardings({
+            let sharding = sharding.clone();
+            move |path, r#type| (path.to_string() == "$.0" && r#type.rank() == 2).then(|| sharding.clone())
+        });
+        assert_eq!(leaf_handler.mesh(), &mesh);
+
+        let device = host.clone().try_map_named_parameters(|path, leaf| leaf_handler.deserialize(path, leaf)).unwrap();
+        assert_eq!(device.0.sharding(), &sharding);
+        assert_eq!(device.1[0].sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
+
+        let context = Context::new(leaf_handler, Arc::new(TestFormat));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint");
+        save(&path, &device, &SaveOptions::default(), &context).unwrap();
+
+        let abstract_state =
+            (ArrayType::new_static(DataType::F32, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
+        let loaded = load(&path, abstract_state, &context).unwrap();
+        assert_eq!(loaded.0.copy_to_host().unwrap(), matrix);
+        assert_eq!(loaded.1[0].copy_to_host().unwrap(), vector);
+        assert_eq!(loaded.0.sharding(), &sharding);
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    #[test]
+    fn test_xla_leaf_handler_save_shards() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        #[cfg(feature = "object-store")]
+        let storage = crate::filesystems::objects::tests::test_object_store_root();
+
+        with_two_processes(|index, runtime| {
+            let options = CpuClientOptions { device_count: Some(1), ..Default::default() };
+            let session = Session::builder()
+                .platform(Platform::Cpu)
+                .client_options(ClientOptions::CPU(options))
+                .distributed_runtime(runtime.clone())
+                .build()
+                .unwrap();
+            let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+            let sharding = Sharding::new(
+                mesh.logical_mesh().clone(),
+                vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
+            )
+            .unwrap();
+
+            // Each process supplies only its own columns. Both hold the scalar and the empty vector.
+            let columns: &[u8] = if index == 0 { &[0, 1, 2, 5, 6, 7, 10, 11, 12] } else { &[3, 4, 8, 9, 13, 14] };
+            let shard = [(session.addressable_devices().unwrap()[0].id(), columns)];
+            let matrix = ArrayType::new_static(DataType::U8, [3, 5]);
+            let scalar = ArrayType::scalar(DataType::U8);
+            let empty = ArrayType::new_static(DataType::U8, [0]);
+            let state = (
+                Array::from_host_shards(&session, matrix.clone(), mesh.clone(), Some(sharding), shard).unwrap(),
+                Array::from_host_buffer(&session, scalar.clone(), mesh.clone(), None, [42]).unwrap(),
+                Array::from_host_buffer(&session, empty.clone(), mesh.clone(), None, []).unwrap(),
+            );
+
+            let multiprocessing = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_primary_process(Some(1))
+                .unwrap()
+                .with_barrier(Arc::new(XlaProcessBarrier::new(runtime.clone())))
+                .with_barrier_timeout(Some(Duration::from_secs(10)));
+            let formats: &[Arc<dyn ArrayFormat>] = &[
+                #[cfg(feature = "safetensors")]
+                Arc::new(crate::SafetensorsFormat),
+                #[cfg(feature = "zarr")]
+                Arc::new(crate::ZarrFormat::new().with_chunk_byte_size(Some(10))),
+            ];
+            for format in formats {
+                let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
+                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(2);
+                let context =
+                    Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
+                assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
+
+                // The staged data contains one copy of each element.
+                if multiprocessing.is_primary() {
+                    let reads = filesystem.take_reads();
+                    assert!(reads.iter().all(|(_, range)| range.end - range.start <= 2));
+                    assert_eq!(reads.iter().map(|(_, range)| range.end - range.start).sum::<u64>(), 16);
+                }
+
+                // The published files need no device mesh, with either atomic renames or commit files.
+                let check = |path: &CheckpointPath| {
+                    assert_eq!(path.join("state/_shards").exists(), Ok(false));
+                    let host = Context::new(ArrayLeafHandler, format.clone());
+                    let types = (matrix.clone(), scalar.clone(), empty.clone());
+                    assert_eq!(
+                        load(path, types, &host),
+                        Ok((
+                            HostArray::matrix(3, 5, (0u8..15).collect()).unwrap(),
+                            HostArray::scalar(42u8).unwrap(),
+                            HostArray::vector(Vec::<u8>::new()).unwrap(),
+                        )),
+                    );
+                };
+                if multiprocessing.is_primary() {
+                    check(&CheckpointPath::local(path.path()));
+                }
+                #[cfg(feature = "object-store")]
+                {
+                    let path = storage.join(format.name());
+                    assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
+                    if multiprocessing.is_primary() {
+                        check(&path);
+                    }
+                }
+            }
+
+            // Different chunk layouts would assign different parts of the matrix to the two writers.
+            #[cfg(feature = "zarr")]
+            {
+                let path = directory.path().join("inconsistent");
+                let format = crate::ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
+                let context = Context::new(XlaLeafHandler::new(&session, mesh), Arc::new(format))
+                    .with_multiprocessing_options(multiprocessing.clone());
+                let error = save(&path, &state, &SaveOptions::default(), &context).unwrap_err();
+                if multiprocessing.is_primary() {
+                    assert!(matches!(
+                        error,
+                        CheckpointError::InvalidArgument { message } if message.contains("the same shards and layout")
+                    ));
+                    assert!(!path.exists());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_xla_leaf_handler_save_shards_varying_manual_axis() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let varying = replicated.clone().with_varying_manual_axes(["m"]).unwrap();
+
+        // Only the second process sees two different values for one slice. The primary must also fail, even
+        // though it has already staged a complete array.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint");
+        let barrier = Arc::new(LocalProcessBarrier::new(2));
+        let run = |index, sharding, value| {
+            let shards = [(devices[0].id(), &[1u8]), (devices[1].id(), &[value])];
+            let r#type = ArrayType::new_static(DataType::U8, [1]);
+            let array = Array::from_host_shards(&session, r#type, mesh.clone(), Some(sharding), shards).unwrap();
+            let processes = MultiprocessingOptions::new(index, 2)
+                .unwrap()
+                .with_barrier(barrier.clone())
+                .with_barrier_timeout(Some(Duration::from_secs(5)));
+            let handler = XlaLeafHandler::new(&session, mesh.clone());
+            let context = Context::new(handler, Arc::new(TestFormat)).with_multiprocessing_options(processes);
+            save(&path, &array, &SaveOptions::default(), &context)
+        };
+        thread::scope(|scope| {
+            let primary = scope.spawn(|| run(0, replicated, 1));
+            assert_eq!(
+                run(1, varying, 2),
+                Err(CheckpointError::Leaf {
+                    path: "$".to_string(),
+                    message: "distributed saving requires a single value per slice".to_string(),
+                }),
+            );
+            let staging = temporary_path(&CheckpointPath::local(&path)).join("state/_shards");
+            assert_eq!(
+                primary.join().unwrap(),
+                Err(CheckpointError::InvalidArgument {
+                    message: format!(
+                        "processes did not complete `staged` with the same shards and layout for `{staging}`"
+                    ),
+                }),
+            );
+            assert_eq!(staging.exists(), Ok(false));
+        });
+        assert!(!path.exists());
+    }
+
+    #[cfg(any(feature = "safetensors", feature = "zarr"))]
+    #[test]
+    fn test_xla_leaf_handler_restore() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        let matrix = HostArray::matrix(3, 7, (0..21).map(f64::from).collect::<Vec<_>>()).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [3, 7]).with_sharding(sharding.clone()).unwrap();
+
+        // The larger shard holds four columns, but the read limit fits only three stored elements, even though six
+        // converted elements would fit.
+        let handler = XlaLeafHandler::new(&session, mesh).with_chunk_byte_size(24);
+        let restore = |format: &dyn ArrayFormat| {
+            let directory = tempfile::tempdir().unwrap();
+            let filesystem = Arc::new(RecordingFileSystem::default());
+            let path = CheckpointPath::new(filesystem.clone(), directory.path());
+            let specification = ArraySpecification::new("matrix", matrix.r#type().into_owned());
+            format.write(&path, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
+            let checkpoint = format.open(&path).unwrap();
+            filesystem.take_reads();
+
+            let path = ParameterPath::root();
+            let wrong_shape = ArrayType::new_static(DataType::F32, [3, 2]);
+            assert_eq!(
+                handler.restore(&path, checkpoint.as_ref(), "matrix", wrong_shape).map(|_| ()),
+                Err(CheckpointError::InvalidArray {
+                    name: "matrix".to_string(),
+                    message: "leaf `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
+                        .to_string(),
+                }),
+            );
+            assert!(filesystem.take_reads().is_empty());
+
+            let restored = handler.restore(&path, checkpoint.as_ref(), "matrix", r#type.clone()).unwrap();
+            assert_eq!(restored.sharding(), &sharding);
+            assert_eq!(restored.copy_to_host().unwrap(), matrix.convert_element_type(DataType::F32).unwrap());
+
+            // Neither the other columns nor the padding of the last Zarr chunk should inflate the reads.
+            let reads = filesystem.take_reads();
+            assert!(reads.iter().all(|(_, range)| range.end - range.start <= 24));
+            assert_eq!(
+                reads.iter().map(|(_, range)| range.end - range.start).sum::<u64>(),
+                matrix.storage_bytes().len() as u64
+            );
+        };
+
+        #[cfg(feature = "safetensors")]
+        restore(&crate::SafetensorsFormat);
+        #[cfg(feature = "zarr")]
+        restore(&crate::ZarrFormat::new().with_chunk_byte_size(Some(112)));
+    }
+
+    #[test]
+    fn test_xla_process_barrier_wait() {
+        with_two_processes(|index, runtime| {
+            let barrier = XlaProcessBarrier::new(runtime.clone());
+            assert_eq!((barrier.process_index(), barrier.process_count()), (index, 2));
+
+            // Both participants must reach each successive round of the same key.
+            for _ in 0..2 {
+                assert_eq!(barrier.wait("save_start", Some(Duration::from_secs(10))), Ok(()));
+            }
+
+            // The second process never announces this key. A zero timeout makes the lookup return immediately.
+            if index == 0 {
+                assert!(matches!(
+                    barrier.wait("commit", Some(Duration::ZERO)),
+                    Err(CheckpointError::Barrier { key, message })
+                        if key == "commit" && message.starts_with("process 1 did not reach the barrier"),
+                ));
+            }
+        });
+    }
+}

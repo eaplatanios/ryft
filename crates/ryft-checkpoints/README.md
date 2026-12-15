@@ -27,13 +27,12 @@ dependency is `ryft-core`.
 
 - `safetensors` stores all arrays of a parameter structure in one file. Without this feature, pass an `ArrayFormat` to
   `Context::new` to select a format explicitly.
-- `xla` adds a dependency on [`ryft-xla`][ryft-xla]. Its leaf handler loads each array directly into XLA device buffers
-  with the requested sharding and reads it back for saving. A process barrier coordinates saves through the distributed
-  XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and
-  `mps`) is available under the same name and enables `xla`.
+- `xla` adds a dependency on [`ryft-xla`][ryft-xla]. Its leaf handler restores arrays onto a device mesh. A process
+  barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
+  `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
-  Azure Blob Storage, and other object stores. The writer buffers each file in host memory before uploading it and
-  publishes the checkpoint with a commit file because object stores cannot rename directories atomically. To use a cloud
+  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
+  A commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
   backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
 - `zarr` stores the arrays of each parameter structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with
   one array per leaf. Large arrays can be split into chunks along the leading dimension.
@@ -41,6 +40,47 @@ dependency is `ryft-core`.
 The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
 safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
 and `xla` also enables the XLA leaf handler and process barrier.
+
+## Restoring Sharded Arrays
+
+Pass `XlaLeafHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
+sharding on each requested `ArrayType` or select it by parameter path with `XlaLeafHandler::with_shardings`. Without a
+sharding, the handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
+
+Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
+matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
+each upload before reading the next chunk. `XlaLeafHandler::with_chunk_byte_size` limits each read and upload to 64 MiB
+by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers
+of that size. The whole parameter need not fit in host memory.
+
+If either the stored or converted shard exceeds the limit, loading requires dense row-major device storage and a PJRT
+plugin that supports partial uploads.
+
+## Saving Sharded Arrays
+
+To save one checkpoint across processes, use the same path on shared storage and call `save` on every process.
+Configure the context with the process index and count of the distributed XLA runtime and a shared barrier.
+
+```rust
+let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
+let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.process_count())?
+    .with_barrier(barrier)
+    .with_barrier_timeout(Some(Duration::from_secs(600)));
+let context = Context::new(XlaLeafHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
+    .with_multiprocessing_options(processes);
+save(&path, &state, &SaveOptions::default(), &context)?;
+```
+
+Use the same format, options, and global parameter structure on every process. Complete any pending reductions and
+resolve any manual variation within a slice before saving. One process writes each distinct tile to temporary shared
+storage, including just one copy of replicated values. The primary streams the tiles into a standard safetensors file.
+With `ZarrFormat`, the processes share the work of writing the final Zarr chunks. The checkpoint can be restored with
+a different mesh or on the host.
+
+Allow temporary storage for one extra copy of the payload. The writers remove it before publication. The same
+`with_chunk_byte_size` limit bounds device readbacks and reads of staged data. A larger shard needs dense row-major
+device storage and a PJRT plugin that supports partial readback. Streaming to an object store can also buffer one
+64 MiB upload part per writer. A single-process save still copies one whole leaf at a time.
 
 ## Example
 

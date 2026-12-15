@@ -43,9 +43,13 @@
 //! of threads that can write files in parallel, including the caller. This helps most when storage can batch writes
 //! (e.g., in the ext4 journal).
 //!
-//! The calling thread produces arrays one at a time in order. It hands small files directly to waiting workers and
-//! writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. This bounds the data held by workers and keeps
-//! large arrays out of the handoff between threads.
+//! In [`ArrayFormat::write`], the calling thread produces arrays one at a time in order. It hands small files directly
+//! to waiting workers and writes files larger than [`CONCURRENT_WRITE_BYTE_LIMIT`] itself. This bounds the data held
+//! by workers and keeps large arrays out of the handoff between threads.
+//!
+//! [`ArrayFormat::write_from_checkpoint`] assigns whole chunks to processes in round-robin order across all arrays.
+//! The primary process writes the metadata. Each process streams its own chunks one at a time, so a Zarr chunk may
+//! exceed the limit on the number of bytes per read.
 //!
 //! # Names
 //!
@@ -75,8 +79,12 @@ use serde_json::{Value, json};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
 use crate::filesystems::read_buffer;
+use crate::formats::write_array_range;
 use crate::metadata::read_json;
-use crate::{ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath};
+use crate::{
+    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath,
+    MultiprocessingOptions,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -149,28 +157,14 @@ impl ZarrFormat {
         }
         chunk_shape
     }
-}
 
-impl Default for ZarrFormat {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ArrayFormat for ZarrFormat {
-    #[inline]
-    fn name(&self) -> &'static str {
-        "zarr"
-    }
-
-    fn write<'o>(
+    /// Validates the specifications and computes every array layout. Only the primary writes the group document.
+    fn prepare_group(
         &self,
         directory: &CheckpointPath,
         specifications: &[ArraySpecification],
-        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
-    ) -> Result<(), CheckpointError> {
-        // Every specification is validated before anything is written.
+        primary: bool,
+    ) -> Result<Vec<ZarrArrayLayout>, CheckpointError> {
         let mut layouts = Vec::with_capacity(specifications.len());
         let mut node_names = HashSet::with_capacity(specifications.len());
         let mut offset = 0u64;
@@ -196,15 +190,45 @@ impl ArrayFormat for ZarrFormat {
                 .ok_or_else(|| invalid("array byte count overflows".to_string()))?;
             offset = offset.checked_add(byte_count).ok_or_else(|| invalid("array offset overflows".to_string()))?;
             let chunk_shape = self.chunk_shape(&shape, byte_count);
-            array_byte_count(r#type.data_type(), &chunk_shape)
+            let chunk_byte_count = array_byte_count(r#type.data_type(), &chunk_shape)
                 .ok_or_else(|| invalid("chunk byte count overflows".to_string()))?;
-            layouts.push(ZarrArrayLayout { data_type, node_name, shape, chunk_shape });
+            layouts.push(ZarrArrayLayout { data_type, node_name, shape, chunk_shape, chunk_byte_count });
         }
 
-        directory.create_directory()?;
-        let names = specifications.iter().map(ArraySpecification::name).collect::<Vec<_>>();
-        let group = json!({"zarr_format": 3, "node_type": "group", "attributes": {"ryft": {"arrays": names}}});
-        directory.join(ZARR_METADATA_FILE_NAME).write(&document_bytes(&group))?;
+        if primary {
+            directory.create_directory()?;
+            let names = specifications.iter().map(ArraySpecification::name).collect::<Vec<_>>();
+            let group = json!({"zarr_format": 3, "node_type": "group", "attributes": {"ryft": {"arrays": names}}});
+            directory.join(ZARR_METADATA_FILE_NAME).write(&document_bytes(&group))?;
+        }
+        Ok(layouts)
+    }
+}
+
+impl Default for ZarrFormat {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArrayFormat for ZarrFormat {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "zarr"
+    }
+
+    fn distributed_write_key(&self) -> String {
+        format!("{}:{:?}", self.name(), self.chunk_byte_size)
+    }
+
+    fn write<'o>(
+        &self,
+        directory: &CheckpointPath,
+        specifications: &[ArraySpecification],
+        produce: &mut dyn FnMut(usize) -> Result<Cow<'o, Array>, CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        let layouts = self.prepare_group(directory, specifications, true)?;
 
         // Reserve a slot for the calling thread, which can write a large file while workers write smaller ones.
         let worker_count = (self.write_concurrency - 1).min(specifications.len());
@@ -266,6 +290,56 @@ impl ArrayFormat for ZarrFormat {
 
         written?;
         failure.into_inner().map_or(Ok(()), Err)
+    }
+
+    fn write_from_checkpoint(
+        &self,
+        directory: &CheckpointPath,
+        checkpoint: &dyn Checkpoint,
+        chunk_byte_size: usize,
+        multiprocessing: &MultiprocessingOptions,
+    ) -> Result<(), CheckpointError> {
+        let primary = multiprocessing.is_primary();
+        let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
+        let layouts = self.prepare_group(directory, &specifications, primary)?;
+
+        // Keep distributing chunks across array boundaries so even arrays stored as one chunk share the work.
+        // Without a designated primary each process writes a complete checkpoint to its own directory.
+        let (process_index, process_count) = if multiprocessing.primary_process().is_some() {
+            (multiprocessing.process_index(), multiprocessing.process_count())
+        } else {
+            (0, 1)
+        };
+        let mut owners = (0..process_count).cycle();
+        for (array, layout) in checkpoint.arrays().iter().zip(layouts) {
+            let node = directory.join(&layout.node_name);
+            if primary {
+                node.create_directory()?;
+                node.join(ZARR_METADATA_FILE_NAME).write(&layout.document(array.name()))?;
+            }
+
+            let chunk_bytes = layout.chunk_byte_count;
+            let chunks = array.byte_count().div_ceil(chunk_bytes);
+            for (chunk, owner) in (0..chunks).zip(&mut owners) {
+                if owner != process_index {
+                    continue;
+                }
+
+                let start = chunk * chunk_bytes;
+                let length = chunk_bytes.min(array.byte_count() - start);
+                let mut writer = layout.chunk_path(&node, chunk)?.writer()?;
+                write_array_range(
+                    writer.as_mut(),
+                    checkpoint,
+                    array,
+                    start..start + length,
+                    chunk_bytes - length,
+                    chunk_byte_size,
+                )?;
+                writer.finish()?;
+            }
+        }
+        Ok(())
     }
 
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError> {
@@ -397,6 +471,42 @@ struct ZarrArrayLayout {
 
     /// Shape of every chunk of the array.
     chunk_shape: Vec<usize>,
+
+    /// Size of a chunk including any padding in the last chunk.
+    chunk_byte_count: u64,
+}
+
+impl ZarrArrayLayout {
+    /// Returns the metadata document of this array.
+    fn document(&self, name: &str) -> Vec<u8> {
+        let mut attributes = json!({"ryft": {"name": name}});
+        if let Some(tag) = self.data_type.tag {
+            attributes["ryft"]["data_type"] = json!(tag);
+        }
+
+        document_bytes(&json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": self.shape,
+            "data_type": self.data_type.name,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": self.chunk_shape}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": self.data_type.fill_value(),
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "attributes": attributes,
+        }))
+    }
+
+    /// Returns the path of a chunk and creates its parent directory, which another process may also be creating.
+    fn chunk_path(&self, node: &CheckpointPath, chunk: u64) -> Result<CheckpointPath, CheckpointError> {
+        let path = if self.shape.is_empty() {
+            node.join("c")
+        } else {
+            node.join(format!("c/{chunk}{}", "/0".repeat(self.shape.len() - 1)))
+        };
+        path.parent().unwrap().create_directory()?;
+        Ok(path)
+    }
 }
 
 /// Zarr data type of one array, together with the Ryft data type that it stores.
@@ -663,11 +773,9 @@ fn write_arrays<'o>(
     write: &mut dyn FnMut(CheckpointPath, Cow<'_, [u8]>) -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     for (index, (specification, layout)) in specifications.iter().zip(layouts).enumerate() {
-        let ZarrArrayLayout { data_type, node_name, shape, chunk_shape } = layout;
-        let node = directory.join(node_name);
+        let node = directory.join(&layout.node_name);
         node.create_directory()?;
-        let document = array_document(specification.name(), data_type, shape, chunk_shape);
-        write(node.join(ZARR_METADATA_FILE_NAME), Cow::Owned(document_bytes(&document)))?;
+        write(node.join(ZARR_METADATA_FILE_NAME), Cow::Owned(layout.document(specification.name())))?;
 
         let array = produce(index)?;
         if array.r#type().as_ref() != specification.r#type() {
@@ -682,27 +790,15 @@ fn write_arrays<'o>(
         }
 
         let bytes = little_endian_bytes(&array)?;
-        if shape.contains(&0) {
-            continue;
-        }
-        if shape.is_empty() {
-            write(node.join("c"), bytes)?;
+        if bytes.is_empty() {
             continue;
         }
 
-        let entry_byte_count = bytes.len() / shape[0];
-        let chunk_byte_count = chunk_shape[0] * entry_byte_count;
-        let chunk_path = |chunk: usize| -> Result<CheckpointPath, CheckpointError> {
-            let chunk_path = node.join(format!("c/{chunk}{}", "/0".repeat(shape.len() - 1)));
-            if let Some(parent) = chunk_path.parent() {
-                parent.create_directory()?;
-            }
-            Ok(chunk_path)
-        };
-
+        // A nonempty array contains a whole chunk, so its chunk size fits in a host buffer.
+        let chunk_byte_count = layout.chunk_byte_count as usize;
         if bytes.len() == chunk_byte_count {
             // Pass ownership through to the writer when a layout conversion already produced the entire chunk.
-            write(chunk_path(0)?, bytes)?;
+            write(layout.chunk_path(&node, 0)?, bytes)?;
             continue;
         }
 
@@ -716,29 +812,10 @@ fn write_arrays<'o>(
                 padded[..contents.len()].copy_from_slice(contents);
                 Cow::Owned(padded)
             };
-            write(chunk_path(chunk)?, contents)?;
+            write(layout.chunk_path(&node, chunk as u64)?, contents)?;
         }
     }
     Ok(())
-}
-
-/// Returns the metadata document of an array.
-fn array_document(name: &str, data_type: &ZarrDataType, shape: &[usize], chunk_shape: &[usize]) -> Value {
-    let mut attributes = json!({"ryft": {"name": name}});
-    if let Some(tag) = data_type.tag {
-        attributes["ryft"]["data_type"] = json!(tag);
-    }
-    json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": shape,
-        "data_type": data_type.name,
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape}},
-        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-        "fill_value": data_type.fill_value(),
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "attributes": attributes,
-    })
 }
 
 /// Returns `document` as pretty JSON.
@@ -783,8 +860,8 @@ mod tests {
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        ArrayLeafHandler, CheckpointableLoader, CheckpointableSaver, MultiprocessingOptions, ParameterizedHandler,
-        ParameterizedMetadata, ParameterizedOptions,
+        ArrayLeafHandler, CheckpointableLoader, CheckpointableSaver, ParameterizedHandler, ParameterizedMetadata,
+        ParameterizedOptions,
     };
 
     use super::*;
@@ -1093,6 +1170,35 @@ mod tests {
 
         let abstract_state = (ArrayType::new_static(DataType::F32, [3, 2]), vec![ArrayType::scalar(DataType::I32)]);
         assert_eq!(handler.load(&directory, abstract_state), Ok(state));
+    }
+
+    #[test]
+    fn test_zarr_format_write_from_checkpoint() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let source = CheckpointPath::new(filesystem.clone(), temporary.path().join("source"));
+        let step = Array::scalar(7u16).unwrap();
+        let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
+        write(ZarrFormat::new(), &source, &[("step", step.clone()), ("rows", rows.clone())]).unwrap();
+        let checkpoint = ZarrCheckpoint::open(&source).unwrap();
+        let directory = CheckpointPath::from(temporary.path().join("group"));
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
+
+        // Process zero writes the scalar and the padded final chunk before the primary creates any metadata.
+        let first = MultiprocessingOptions::new(0, 2).unwrap().with_primary_process(Some(1)).unwrap();
+        assert_eq!(format.write_from_checkpoint(&directory, &checkpoint, 2, &first), Ok(()));
+        assert!(!directory.join(ZARR_METADATA_FILE_NAME).exists().unwrap());
+        assert_eq!(directory.join("rows/c/1/0").read(), Ok(vec![5, 6, 0, 0]));
+        let chunk = source.path().join("rows/c/0/0");
+        assert_eq!(filesystem.take_reads(), vec![(source.path().join("step/c"), 0..2), (chunk.clone(), 4..6)]);
+
+        // The primary reads only the first chunk in two bounded pieces.
+        let primary = MultiprocessingOptions::new(1, 2).unwrap().with_primary_process(Some(1)).unwrap();
+        assert_eq!(format.write_from_checkpoint(&directory, &checkpoint, 2, &primary), Ok(()));
+        assert_eq!(filesystem.take_reads(), vec![(chunk.clone(), 0..2), (chunk, 2..4)]);
+        let restored = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(restored.read("step"), Ok(step));
+        assert_eq!(restored.read("rows"), Ok(rows));
     }
 
     #[test]

@@ -113,7 +113,7 @@ impl ArrayDescriptor {
     }
 
     /// Checks a range relative to this array and returns its length as a host buffer size.
-    #[cfg(any(feature = "safetensors", feature = "zarr", test))]
+    #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
     pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
         let Range { start, end } = *range;
         if start > end || end > self.byte_count() {
@@ -166,6 +166,13 @@ impl ArraySpecification {
     #[inline]
     pub fn r#type(&self) -> &ArrayType {
         &self.r#type
+    }
+}
+
+impl From<&ArrayDescriptor> for ArraySpecification {
+    #[inline]
+    fn from(descriptor: &ArrayDescriptor) -> Self {
+        Self::new(descriptor.name(), descriptor.array_type())
     }
 }
 
@@ -273,7 +280,7 @@ pub(crate) fn little_endian_bytes(array: &Array) -> Result<Cow<'_, [u8]>, Checkp
 }
 
 /// Converts between native and little-endian order in either direction.
-fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
+pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec<u8> {
     if cfg!(target_endian = "big") {
         // Complex elements consist of two components that are swapped separately.
         let width =

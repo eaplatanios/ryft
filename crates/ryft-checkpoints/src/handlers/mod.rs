@@ -60,9 +60,9 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// implementation must not record its path.
     ///
     /// Every process that saves the checkpoint calls this function with the same directory and its own
-    /// `multiprocessing` options. The handlers of this crate assume that every process holds the whole checkpointable,
-    /// so they write only in the primary process (i.e., when [`MultiprocessingOptions::is_primary`] holds). Refer to
-    /// the [`multiprocessing`](crate::multiprocessing) module for the phases of a save across processes.
+    /// `multiprocessing` options. By default, only the primary writes the checkpointable.
+    /// [`ParameterizedHandler`] also supports distributed arrays through [`LeafHandler::save_shards`]. Refer to the
+    /// [`multiprocessing`](crate::multiprocessing) module for the phases of a save across processes.
     ///
     /// # Errors
     ///

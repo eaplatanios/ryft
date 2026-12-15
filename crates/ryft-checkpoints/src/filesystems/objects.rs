@@ -10,6 +10,10 @@
 //! directory removes or copies every object below it. Renames are therefore not atomic, and checkpoints in object
 //! stores are finalized with commit files (see [`Atomicity::CommitFile`](crate::Atomicity::CommitFile)).
 //!
+//! A [`FileWriter`] buffers up to 64 MiB. It uploads smaller files in a single request and larger files through
+//! [`MultipartUpload`], waiting for each part before buffering the next one. Only [`FileWriter::finish`] publishes the
+//! object. Dropping an unfinished writer attempts to abort its upload.
+//!
 //! The `object_store` API is asynchronous, while the API of this crate is synchronous. Every file system owns a private
 //! single threaded [Tokio](https://tokio.rs) runtime that it runs each operation on to completion. A call made from
 //! within the asynchronous context of another Tokio runtime (where blocking that runtime would panic) runs the
@@ -25,7 +29,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use object_store::path::{Path as ObjectPath, PathPart};
-use object_store::{Error as ObjectStoreError, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{
+    Error as ObjectStoreError, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutPayloadMut,
+};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::CheckpointError;
@@ -312,6 +318,12 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
+        if bytes.len() > ObjectWriter::PART_BYTE_SIZE {
+            let mut writer = self.writer(path)?;
+            writer.write_all(bytes).map_err(|error| CheckpointError::from_io_error(path, error))?;
+            return writer.finish();
+        }
+
         let key = self.key(path)?;
         self.block_on(self.store.put(&key, PutPayload::from(bytes.to_vec())))
             .map_err(|error| self.error(path, error))?;
@@ -320,13 +332,19 @@ impl FileSystem for ObjectStoreFileSystem {
 
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError> {
         let key = self.key(path)?;
-        Ok(Box::new(ObjectWriter { filesystem: self.clone(), path: path.to_path_buf(), key, bytes: Vec::new() }))
+        Ok(Box::new(ObjectWriter {
+            filesystem: self.clone(),
+            path: path.to_path_buf(),
+            key,
+            bytes: PutPayloadMut::new(),
+            upload: None,
+            failure: None,
+        }))
     }
 }
 
-/// [`FileWriter`] of one object, which buffers the whole object in memory and uploads it with one request when it is
-/// finished. Streaming multipart uploads are not used yet, so writing a file needs as much host memory as the file is
-/// large.
+/// [`FileWriter`] of one object. A full part stays buffered until the next write so an object of exactly one part
+/// still takes a single request.
 struct ObjectWriter {
     /// File system that uploads the object.
     filesystem: ObjectStoreFileSystem,
@@ -337,14 +355,54 @@ struct ObjectWriter {
     /// Key of the object.
     key: ObjectPath,
 
-    /// Contents of the object written so far.
-    bytes: Vec<u8>,
+    /// Bytes of the next part, or of the whole object for a small file.
+    bytes: PutPayloadMut,
+
+    /// Multipart upload once the first part has been sent.
+    upload: Option<Box<dyn MultipartUpload>>,
+
+    /// First write failure, which prevents subsequent writes or publication of an incomplete object.
+    failure: Option<CheckpointError>,
+}
+
+impl ObjectWriter {
+    /// All parts except the last have the same size, above the 5 MiB minimum of many stores.
+    const PART_BYTE_SIZE: usize = 64 << 20;
+
+    /// Discards previously uploaded parts, including when producing the next part failed.
+    fn abort(&mut self) -> Result<(), CheckpointError> {
+        if let Some(mut upload) = self.upload.take() {
+            self.filesystem.block_on(upload.abort()).map_err(|error| self.filesystem.error(&self.path, error))?;
+        }
+        Ok(())
+    }
 }
 
 impl Write for ObjectWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
+        if let Some(error) = &self.failure {
+            return Err(std::io::Error::other(error.clone()));
+        }
+
+        // Complete the previous part before accepting any bytes of this write. Even a single large `write_all`
+        // only needs one part in memory at a time.
+        if !bytes.is_empty() && self.bytes.content_length() == Self::PART_BYTE_SIZE {
+            let result = self.filesystem.block_on(async {
+                if self.upload.is_none() {
+                    self.upload = Some(self.filesystem.store.put_multipart(&self.key).await?);
+                }
+                self.upload.as_mut().unwrap().put_part(std::mem::take(&mut self.bytes).into()).await
+            });
+            if let Err(error) = result {
+                let error = self.filesystem.error(&self.path, error).with_recovery(self.abort());
+                self.failure = Some(error.clone());
+                return Err(std::io::Error::other(error));
+            }
+        }
+
+        let count = bytes.len().min(Self::PART_BYTE_SIZE - self.bytes.content_length());
+        self.bytes.extend_from_slice(&bytes[..count]);
+        Ok(count)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -353,12 +411,33 @@ impl Write for ObjectWriter {
 }
 
 impl FileWriter for ObjectWriter {
-    fn finish(self: Box<Self>) -> Result<(), CheckpointError> {
-        let Self { filesystem, path, key, bytes } = *self;
-        filesystem
-            .block_on(filesystem.store.put(&key, PutPayload::from(bytes)))
-            .map_err(|error| filesystem.error(&path, error))?;
+    fn finish(mut self: Box<Self>) -> Result<(), CheckpointError> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+
+        let bytes = std::mem::take(&mut self.bytes).freeze();
+        let result = match &mut self.upload {
+            None => self.filesystem.block_on(self.filesystem.store.put(&self.key, bytes)),
+            Some(upload) => self.filesystem.block_on(async {
+                upload.put_part(bytes).await?;
+                upload.complete().await
+            }),
+        };
+        if let Err(error) = result {
+            return Err(self.filesystem.error(&self.path, error).with_recovery(self.abort()));
+        }
+        self.upload = None;
         Ok(())
+    }
+}
+
+impl Drop for ObjectWriter {
+    fn drop(&mut self) {
+        // A writer can be dropped while unwinding, so report a cleanup failure without panicking.
+        if let Err(error) = self.abort() {
+            eprintln!("failed to abort a multipart upload: {error}");
+        }
     }
 }
 
@@ -504,5 +583,24 @@ pub(crate) mod tests {
             assert_eq!(writer.finish(), Ok(()));
             assert_eq!(file.read(), Ok(b"abc".to_vec()));
         });
+    }
+
+    #[test]
+    fn test_object_store_file_system_writer_multipart() {
+        let file = test_object_store_root().join("streamed");
+        let size = ObjectWriter::PART_BYTE_SIZE;
+        let mut writer = file.writer().unwrap();
+        writer.write_all(b"a").unwrap();
+        assert_eq!(writer.write(&vec![b'b'; size]).unwrap(), size - 1);
+
+        // The next write sends the first part, but the file is only visible after completing the upload.
+        writer.write_all(b"cd").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(file.exists(), Ok(false));
+        assert_eq!(writer.finish(), Ok(()));
+        let end = size as u64 + 2;
+        assert_eq!(file.size(), Ok(end));
+        assert_eq!(file.read_range(0..2), Ok(b"ab".to_vec()));
+        assert_eq!(file.read_range(end - 3..end), Ok(b"bcd".to_vec()));
     }
 }

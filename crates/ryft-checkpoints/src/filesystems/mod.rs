@@ -15,8 +15,8 @@
 //!     [`Atomicity`](crate::Atomicity)). [`FileSystem::supports_atomic_rename`] selects the default.
 //!
 //! [`FileReader`] reads byte ranges on demand. A [`FileWriter`] accepts successive writes to a single file. The object
-//! store implementation buffers the entire file in host memory and uploads it in one request when
-//! [`FileWriter::finish`] is called. For safetensors this buffer holds all arrays of one checkpointable.
+//! store writer buffers up to 64 MiB. It uploads larger files one part at a time and completes the upload when
+//! [`FileWriter::finish`] is called.
 //!
 //! The crate provides [`LocalFileSystem`] and, with the `object-store` feature, `ObjectStoreFileSystem`, which stores
 //! checkpoints in any store of the [`object_store`](https://docs.rs/object_store) crate (e.g., S3, GCS, or Azure Blob

@@ -35,7 +35,7 @@
 //!     `write_safetensors`, `stream_safetensors`). It requires the `safetensors` feature, which is enabled by default.
 //!   - `zarr` stores the arrays of a checkpointable as a Zarr version 3 group (`ZarrFormat`, `ZarrCheckpoint`). It
 //!     requires the `zarr` feature.
-//!   - `xla` loads leaves directly into the buffers of XLA devices and reads them back for saving (`XlaLeafHandler`),
+//!   - `xla` restores local shards onto XLA devices, saves arrays split across processes (`XlaLeafHandler`),
 //!     and synchronizes the processes of a distributed XLA runtime that save one checkpoint together
 //!     (`XlaProcessBarrier`). It requires the `xla` feature, which adds a dependency on `ryft-xla`. The platform
 //!     features of `ryft-xla` (e.g., `cuda-13` and `mps`) are forwarded under the same names and enable `xla`.
@@ -110,13 +110,17 @@
 //! named value, pass its loader to [`load_checkpointable`]. For external safetensors files, use `SafetensorsCheckpoint`
 //! with the [`importers`] module.
 //!
+//! With `XlaLeafHandler`, each process reads only the ranges needed by the devices it addresses. The requested
+//! sharding determines those ranges for both safetensors and Zarr. Host buffers hold bounded chunks, even when one
+//! shard is larger than host memory, provided the device supports partial uploads into dense row-major storage.
+//!
 //! [`save_async`] moves the state to a background thread. Once started, the save runs to completion. Loading, deletion,
 //! and saving several named values together are synchronous. Training metrics live in [`StepMetadata`], where policies
 //! such as [`training::BestN`] can select a metric by name.
 //!
-//! When several processes save together, each must hold complete leaves and agree on the steps to save. The primary
-//! process does not broadcast its decisions. A failed save can leave the processes out of sync, so end the job after
-//! such a failure. See [`multiprocessing`] for the coordination protocol.
+//! Processes saving together must agree on the steps, global arrays and format options. With `XlaLeafHandler`, they
+//! can save their own shards through temporary files on shared storage. A failed save can leave the processes out
+//! of sync, so end the job after such a failure. See [`multiprocessing`] for the coordination protocol.
 //!
 //! [`Path`]: std::path::Path
 //! [`PathBuf`]: std::path::PathBuf
@@ -179,20 +183,17 @@ pub use zarr::{ZarrCheckpoint, ZarrFormat};
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
-    use std::path::Path;
-    #[cfg(feature = "zarr")]
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
 
     use super::*;
 
-    /// Local file system that can interrupt publication and deletion, and records Zarr chunk access.
+    /// Local file system that can interrupt publication and deletion, and records file access.
     #[derive(Debug, Default)]
     pub(crate) struct RecordingFileSystem {
         /// Reads of byte ranges, in issue order.
-        #[cfg(feature = "zarr")]
         reads: Mutex<Vec<(PathBuf, Range<u64>)>>,
 
         /// Whole-file writes and the threads that issued them.
@@ -220,7 +221,7 @@ mod tests {
         }
 
         /// Returns the byte ranges read since the last call.
-        #[cfg(feature = "zarr")]
+        #[cfg(any(feature = "zarr", all(feature = "xla", feature = "safetensors")))]
         pub(crate) fn take_reads(&self) -> Vec<(PathBuf, Range<u64>)> {
             std::mem::take(&mut *self.reads.lock().unwrap())
         }
@@ -277,7 +278,6 @@ mod tests {
         }
 
         fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-            #[cfg(feature = "zarr")]
             self.reads.lock().unwrap().push((path.to_path_buf(), range.clone()));
             LocalFileSystem.read_range(path, range)
         }
