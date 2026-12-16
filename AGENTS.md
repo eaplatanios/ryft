@@ -98,7 +98,9 @@ workflows; the shared references and scoped instructions still apply.
 
 - [`add-or-review-core-operation`](.agents/skills/add-or-review-core-operation/SKILL.md): core operations, value
   capabilities/providers, transform rules or replay, reference validation, array IR values, and backend integration,
-  including work outside `operations/`. Also consult its core input terminology when editing programs or instructions.
+  including work outside `operations/`. Consult its
+  [terminology](.agents/skills/add-or-review-core-operation/SKILL.md#terminology) when editing programs, instructions
+  or portable kernels in any backend.
 - [`add-mlir-dialect`](.agents/skills/add-mlir-dialect/SKILL.md): MLIR dialect wrappers, registration, passes, and
   custom dialect C API shims; owns dialect layout, typed APIs, documentation, coverage, and native shim conventions.
 - [`upgrade-xla`](.agents/skills/upgrade-xla/SKILL.md): OpenXLA dependency upgrades, native artifacts/build metadata,

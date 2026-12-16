@@ -4,8 +4,8 @@
 //! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. Native tensor
 //! memory operations require the entry region.
 //!
-//! Use [`nvfp4_matmul`] with packed inputs or [`tmem_matmul`] with `F16` or `BF16` matrices. To sum several products in
-//! a single tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits
+//! Use [`nvfp4_matmul`] with packed inputs or [`tmem_matmul`] with `F16` or `BF16` matrices. To sum several products
+//! in a single tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits
 //! inside [`with_tmem_accumulator`].
 
 use ryft_core::{
@@ -59,6 +59,7 @@ where
 ///
 /// Returns a [`ProgramError`] for incompatible input types or traces, or if any step of the allocation, product,
 /// completion, load or release fails.
+#[inline]
 pub fn tmem_matmul<C>(
     left: &ProjectedValue<ArrayType, Tracer<C>>,
     right: &ProjectedValue<ArrayType, Tracer<C>>,
@@ -118,8 +119,8 @@ where
 /// between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block barrier,
 /// including reads that do not qualify for prefetch.
 ///
-/// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example, the
-/// following helper computes the sum of two matrix products.
+/// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example,
+/// the following helper computes the sum of two matrix products:
 ///
 /// ```
 /// use ryft_core::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
@@ -163,6 +164,7 @@ where
     accumulator.wait()?;
     let result = allocation.load()?;
     allocation.release()?;
+
     Ok(result)
 }
 
@@ -238,8 +240,8 @@ where
     }
 
     /// Stages a wait for the current product, keeping its allocation available for further accumulation. Call this
-    /// before staging work that needs a block barrier. Repeated calls without an intervening [`Self::accumulate`] stage
-    /// just one wait, including the automatic wait at the end of the scope.
+    /// before staging work that needs a block barrier. Repeated calls without an intervening [`Self::accumulate`]
+    /// stage just one wait, including the automatic wait at the end of the scope.
     ///
     /// # Errors
     ///
@@ -310,6 +312,7 @@ fn matrix_extent(input: &ArrayType, axis: usize) -> Result<u16, TypeError> {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, TracingContext};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
@@ -335,38 +338,31 @@ mod tests {
         tmem_matmul(left, right)
     }
 
-    /// Tests relative paths and imported names in an inline helper specialized to [`GpuOperation`].
-    mod helpers {
-        use ryft_macros::kernel;
+    /// Stages the same product as [`product`] through an inline kernel helper.
+    #[kernel(inline, crate = "ryft_kernels", extension = self::GpuOperation)]
+    #[inline]
+    fn inline_product(left: &Array, right: &Array) -> Array {
+        tmem_matmul(left, right)
+    }
 
-        use super::{GpuOperation as Family, nvfp4_matmul, tmem_matmul as multiply};
+    /// Combines two tensor scales using portable arithmetic in the caller's operation family.
+    #[kernel(inline, crate = "ryft_kernels")]
+    fn scale(left: &Array, right: &Array) -> Array {
+        left * right
+    }
 
-        /// Portable arithmetic reached through a helper that selects the Mosaic family.
-        #[kernel(inline, crate = "ryft_kernels")]
-        fn scale(left: &Array, right: &Array) -> Array {
-            left * right
-        }
-
-        /// Combines two tensor scales before staging a native product.
-        #[kernel(inline, crate = "ryft_kernels", extension = self::Family)]
-        pub(super) fn scaled(
-            left: &Array,
-            right: &Array,
-            left_scales: &Array,
-            right_scales: &Array,
-            addend: &Array,
-            first: &Array,
-            second: &Array,
-        ) -> Array {
-            nvfp4_matmul(left, right, left_scales, right_scales, addend, scale(first, second))
-        }
-
-        /// The projection context is inferred independently at each call site.
-        #[kernel(inline, crate = "ryft_kernels", extension = self::Family)]
-        #[inline]
-        pub(super) fn product(left: &Array, right: &Array) -> Array {
-            multiply(left, right)
-        }
+    /// Calls a portable helper from an inline kernel specialized to [`GpuOperation`].
+    #[kernel(inline, crate = "ryft_kernels", extension = self::GpuOperation)]
+    fn scaled_product(
+        left: &Array,
+        right: &Array,
+        left_scales: &Array,
+        right_scales: &Array,
+        addend: &Array,
+        first: &Array,
+        second: &Array,
+    ) -> Array {
+        nvfp4_matmul(left, right, left_scales, right_scales, addend, scale(first, second))
     }
 
     /// Adds a product on behalf of the scope owner.
@@ -466,7 +462,7 @@ mod tests {
         ) {
             let mut result = accumulator.load();
             for i in 0..2 {
-                result = self::helpers::scaled(
+                result = scaled_product(
                     left.load(),
                     right.load(),
                     left_scales.load(),
@@ -549,7 +545,7 @@ mod tests {
             #[input(data_type = F16, rank = 2)] right: &Array,
             #[output(data_type = F32, shape = [128, 32])] output: &mut Array,
         ) {
-            output.store(self::helpers::product(left.load(), right.load()));
+            output.store(inline_product(left.load(), right.load()));
         }
 
         let left = ArrayType::new_static(DataType::F16, [128, 16]);

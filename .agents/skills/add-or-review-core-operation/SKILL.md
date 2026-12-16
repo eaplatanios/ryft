@@ -100,13 +100,21 @@ Interpolate operation names from their `*_OPERATION_NAME` constants in diagnosti
 
 ## Terminology
 
-In `ryft-core`, call the values that an operation or instruction consumes its "inputs" (e.g., in names, comments,
-diagnostics, and tests), following `Instruction::inputs`, `Operation::infer_output_types(.., input_types)`, and
-`InputRegionProvenance::Input`, rather than "operands". Write "region input", "instruction input", or "program
-input" wherever more than one kind appears nearby. Keep "operand" only where a specification uses it as the role
-name of one particular input or inside an attribute name (e.g., the `operand` of StableHLO `gather`, `scatter`, and
-`ragged_all_to_all`, and attributes such as `operand_batching_dims`), and in `ryft-xla` MLIR code. A specification
-that calls every input an operand (e.g., most StableHLO operations or XLA custom calls) is not a reason to keep it.
+Use "input" and "output" for values consumed and produced by Ryft operations, instructions, regions and programs,
+including portable kernels and their handling in backend crates. Follow `Instruction::inputs`, `Instruction::outputs`,
+`Operation::infer_output_types(.., input_types)` and `InputRegionProvenance::Input` in names, documentation, comments,
+diagnostics and tests. Qualify the boundary when several appear together (e.g., "instruction input" and "region
+input"). Use `input_ids` for identifiers when `inputs` holds the corresponding values.
+
+Distinguish a declared kernel parameter from the inputs and outputs of the call. A read-write parameter contributes
+both an input and an output. Use "buffer" for the storage and "slot" for a position in a particular calling convention.
+Name lists by what each entry represents (e.g., `parameter_types` for one type per parameter and `buffer_types` for
+one type per array buffer). Use "argument" for values passed to a function or native launch.
+
+Keep established terminology for MLIR block arguments, MLIR operation operands and results, and native instruction
+operands. Preserve specific roles and attributes defined by a specification (e.g., the `operand` input of StableHLO
+`gather`, `scatter` and `ragged_all_to_all`, and `operand_batching_dims`). When describing the Ryft operation, use
+"input" even if the underlying specification calls every input an operand. This includes XLA custom calls.
 
 ## Integration and Verification
 
