@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
-    Array as HostArray, ArrayOperation, CompilationCacheDomain, CompilationTracer, DeviceMesh, ExecutableFunction,
-    Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed,
+    Array as HostArray, ArrayOperation, ArrayType, CompilationCacheDomain, CompilationTracer, DeviceMesh,
+    ExecutableFunction, Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed, ValueProjection,
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
@@ -27,6 +27,7 @@ use ryft_kernels::{
 };
 
 use crate::arrays::host::dense_host_value_bytes;
+use crate::kernels::execution::BoundKernel;
 use crate::kernels::staging::{KernelExecutionFacts, definition_from_body};
 use crate::kernels::tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, MAXIMUM_IDENTITY_BYTES, MAXIMUM_RECORD_BYTES,
@@ -788,6 +789,24 @@ impl PreparedKernel {
             Ok(placed) => self.submit(placed),
             Err(error) => Execution::ready(Err(error)),
         }
+    }
+
+    /// Binds a fixed set of resident inputs for repeated calls to [`BoundKernel::submit`]. Captures and inputs
+    /// are placed once and never donated. Bind each new snapshot separately, or use [`Self::submit`] when the
+    /// inputs change on every call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, unavailable runtime resources or failed input placement.
+    pub fn bind(&self, inputs: Vec<Array>) -> Result<BoundKernel<'_>, Error> {
+        self.executable.validate_input_count(inputs.len())?;
+        let inputs = self.executable.inputs_with_captures(inputs.into_iter().map(Value::Array).collect());
+        let arrays = inputs
+            .into_iter()
+            .map(ValueProjection::<ArrayType>::into_projected)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
+        BoundKernel::new(&self.session, self.executable.compiled_program(), arrays)
     }
 
     /// Submits one execution without tracing, tuning, or retrying a failed write.
@@ -2090,6 +2109,18 @@ mod tests {
         let submission = selected.submit(fixture.seeds[1].clone(), PreparedKernel::submit_host).unwrap();
         let result = submission.r#await().unwrap();
         assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), Array::vector(vec![1f32, 2.0]).unwrap());
+    }
+
+    #[test]
+    fn test_prepared_kernel_bind() {
+        let inputs = [Array::vector(vec![1f32, 2.0]).unwrap()];
+        let program = identity(&inputs);
+        assert_eq!(
+            program.bind(Vec::new()).err(),
+            Some(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })),
+        );
+        let bound = program.bind(program.upload(&inputs).unwrap()).unwrap();
+        assert_eq!(bound.submit().r#await().unwrap()[0].copy_to_host().unwrap(), inputs[0]);
     }
 
     #[test]

@@ -301,6 +301,50 @@ impl Session {
         }
     }
 
+    /// Places the logical inputs of a stateless program once. Keep producer fences and disable donation so that
+    /// repeated submissions can read the same buffers, even when the compiler permits their reuse for outputs.
+    pub(crate) fn prepare_bound_arguments(
+        &self,
+        program: &CompiledProgram,
+        logical_inputs: Vec<Array>,
+    ) -> Result<PreparedArguments, Error> {
+        if program.requires_stateful_call() {
+            return Err(ExecutionError::StatefulInvocationRequired.into());
+        }
+
+        let types = program.invocation().logical_input_types();
+
+        check_count!("input", logical_inputs, types.len(), ProgramError);
+
+        for (declared, input) in types.iter().zip(&logical_inputs) {
+            validate_input_type(declared, &input.r#type())?;
+        }
+
+        // Admit the runtime before materializing any inputs. The resources themselves belong to one call and
+        // cannot be shared with a later or concurrent submission.
+        let _resources = self.prepare_execution_resources(program)?;
+
+        let mut prepared = self.prepare_execution(program, logical_inputs, &[])?;
+        prepared.executable_donation_flags.fill(false);
+        prepared.into_prepared_arguments()
+    }
+
+    /// Submits arguments prepared for this session and program. Each invocation acquires fresh reservations and
+    /// returns the whole execution fence, including when reconstruction of its outputs fails.
+    pub(crate) fn submit_bound_arguments(
+        &self,
+        program: &CompiledProgram,
+        arguments: &PreparedArguments,
+    ) -> Execution<Vec<Array>, Error> {
+        let (submission, _) = self.submit_with_profiler_using_arrays(
+            program,
+            ArrayInputs::Bound(arguments),
+            None::<fn(&Session) -> Option<()>>,
+            || {},
+        );
+        pending_execution(submission)
+    }
+
     /// Enqueues a stateless `program` and returns its possibly still pending flat outputs together with the fence of
     /// the whole execution, which also reports a failure of the producer of an input. Programs with external reference
     /// state must flow through [`Self::execute_async_with_profiler`] instead, which owns the reference transaction and
@@ -354,8 +398,12 @@ impl Session {
     where
         F: FnOnce(&Session) -> Option<P>,
     {
-        let (submission, profiler) =
-            self.submit_with_profiler_using_arrays(program, logical_inputs, start_profiler, after_submission);
+        let (submission, profiler) = self.submit_with_profiler_using_arrays(
+            program,
+            ArrayInputs::Logical(logical_inputs),
+            start_profiler,
+            after_submission,
+        );
         (drain_failed_submission(submission), profiler)
     }
 
@@ -407,17 +455,7 @@ impl Session {
             let (execution, profiler_state) =
                 self.submit_without_references_with_profiler(program, inputs, start_profiler.take(), after_submission);
 
-            let execution = match execution {
-                Ok(execution) => {
-                    let (outputs, fence) = execution.into_parts();
-                    Execution::pending(outputs, ReferenceCompletion::new(ExecutionCompletion { fence }), |reason| {
-                        Error::Execution(ExecutionError::AsynchronousFailure { reason })
-                    })
-                }
-                Err(error) => Execution::ready(Err(error)),
-            };
-
-            return (execution, profiler_state);
+            return (pending_execution(execution), profiler_state);
         }
 
         let mut profiler_state = None;
@@ -1295,7 +1333,7 @@ impl Session {
     fn submit_with_profiler_using_arrays<P, F>(
         &self,
         program: &CompiledProgram,
-        logical_inputs: Vec<Array>,
+        inputs: ArrayInputs<'_>,
         start_profiler: Option<F>,
         after_submission: impl FnOnce(),
     ) -> (Submission<Vec<Array>>, Option<P>)
@@ -1312,10 +1350,14 @@ impl Session {
         // on every path, so that the caller can stop a profiler that started before a failure.
         let result = (|| -> Submission<Vec<Array>> {
             let mut resources = self.prepare_execution_resources(program)?;
-            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
-            let output_commitment = prepared.output_commitment;
-            let input_fences = prepared.input_fences();
-            let (arguments, input_refinements) = prepared.into_arguments()?;
+
+            let PreparedArguments { arguments, input_fences, input_refinements, output_commitment } = match inputs {
+                ArrayInputs::Logical(inputs) => {
+                    self.prepare_execution(program, inputs, &[])?.into_prepared_arguments()?
+                }
+                ArrayInputs::Bound(inputs) => inputs.for_resubmission(),
+            };
+
             let submission = self.prepare_submission(program, input_fences, &[])?;
 
             if let Some(start_profiler) = start_profiler
@@ -1406,8 +1448,12 @@ impl Session {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
 
-            let (execution_result, started) =
-                self.submit_with_profiler_using_arrays(program, inputs, start_profiler, after_submission);
+            let (execution_result, started) = self.submit_with_profiler_using_arrays(
+                program,
+                ArrayInputs::Logical(inputs),
+                start_profiler,
+                after_submission,
+            );
 
             profiler_state = started;
             let (outputs, fence) = execution_result?.into_parts();
@@ -2397,6 +2443,61 @@ impl PreparedExecution {
         )?;
         Ok((arguments, self.input_refinements))
     }
+
+    /// Collects the producer fences before consuming the arrays into their per-device buffers.
+    fn into_prepared_arguments(self) -> Result<PreparedArguments, Error> {
+        let output_commitment = self.output_commitment;
+        let input_fences = self.input_fences();
+        let (arguments, input_refinements) = self.into_arguments()?;
+        Ok(PreparedArguments { arguments, input_fences, input_refinements, output_commitment })
+    }
+}
+
+/// Inputs to a stateless submission, before or after placement.
+enum ArrayInputs<'o> {
+    Logical(Vec<Array>),
+    Bound(&'o PreparedArguments),
+}
+
+/// An array invocation after placement and before reserving any session or effect work.
+pub(crate) struct PreparedArguments {
+    /// Input buffers grouped in executable device order.
+    arguments: ExecutionArguments,
+
+    /// Producer fences that could still fail when these arguments were assembled.
+    input_fences: Vec<ExecutionFence>,
+
+    /// Runtime refinements used to validate dynamic outputs.
+    input_refinements: <ArrayType as CoreType>::Refinements,
+
+    /// Output placement decisions from the original logical arrays.
+    output_commitment: OutputCommitment,
+}
+
+impl PreparedArguments {
+    /// Share the buffers without donating them. The new lists can receive hidden arguments specific to the call.
+    fn for_resubmission(&self) -> Self {
+        let inputs_by_device = self
+            .arguments
+            .inputs_by_device
+            .iter()
+            .map(|inputs| inputs.iter().map(|input| ExecutionInput::from(Arc::clone(&input.buffer))).collect())
+            .collect();
+        Self {
+            arguments: ExecutionArguments {
+                addressable_device_ids: Arc::clone(&self.arguments.addressable_device_ids),
+                inputs_by_device,
+            },
+            input_fences: self
+                .input_fences
+                .iter()
+                .filter(|fence| !matches!(fence.is_ready(), Ok(true)))
+                .cloned()
+                .collect(),
+            input_refinements: self.input_refinements.clone(),
+            output_commitment: self.output_commitment,
+        }
+    }
 }
 
 /// Reservations and dependencies for one invocation of an executable.
@@ -2481,6 +2582,19 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
 /// A rejection has no fence. After PJRT accepts a submission, even a failed reconstruction of its outputs carries the
 /// fence of the whole execution.
 type Submission<T> = Result<PjrtExecution<Result<T, Error>>, Error>;
+
+/// Preserves the fence of an accepted submission even if output reconstruction failed.
+fn pending_execution<T>(submission: Submission<T>) -> Execution<T, Error> {
+    match submission {
+        Ok(execution) => {
+            let (outputs, fence) = execution.into_parts();
+            Execution::pending(outputs, ReferenceCompletion::new(ExecutionCompletion { fence }), |reason| {
+                Error::Execution(ExecutionError::AsynchronousFailure { reason })
+            })
+        }
+        Err(error) => Execution::ready(Err(error)),
+    }
+}
 
 /// Returns the execution to a caller whose error cannot carry a fence. On a failure after submission, wait for all
 /// producers and devices. As when awaiting an [`Execution`], a completion failure takes precedence.
@@ -2840,7 +2954,7 @@ pub(crate) mod tests {
     }
 
     /// Stages, lowers, and compiles with `options` the function that doubles its input of type `input_type`.
-    fn compile_doubling_function(
+    pub(crate) fn compile_doubling_function(
         session: &Session,
         input_type: ArrayType,
         options: CompilationOptions,
@@ -3687,6 +3801,19 @@ pub(crate) mod tests {
             Some(input_error),
         );
         assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
+    }
+
+    #[test]
+    fn test_session_prepare_bound_arguments() {
+        let session = Session::builder().client(execution_client()).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_scalar(&session, &mesh, 7.0);
+        let options = CompilationOptions::new(mesh).with_donation_flags(true);
+        let compiled = compile_doubling_function(&session, input.r#type().into_owned(), options);
+
+        let arguments = session.prepare_bound_arguments(compiled.program(), vec![input]).unwrap();
+        assert!(!arguments.arguments.inputs_by_device()[0][0].donatable);
+        assert!(!arguments.for_resubmission().arguments.inputs_by_device()[0][0].donatable);
     }
 
     #[test]

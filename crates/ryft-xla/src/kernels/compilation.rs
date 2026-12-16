@@ -60,6 +60,7 @@ use ryft_core::{
 use ryft_kernels::{KernelCompilerReport, KernelDefinition, KernelExecutionKey, KernelInitializationError};
 use ryft_pjrt::Execution;
 
+use crate::kernels::execution::BoundKernel;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, kernel_program};
 use crate::kernels::{
     KernelCallError, validate_kernel_effects, validate_kernel_input_placements, validate_kernel_input_sharding,
@@ -706,6 +707,17 @@ impl LoadedKernel {
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         self.program.output_types()
+    }
+
+    /// Binds resident inputs for repeated calls to [`BoundKernel::submit`]. The binding retains the input buffers
+    /// and never donates them. Use [`Self::execute_async`] for calls with different inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompiledKernelError::Xla`] for invalid inputs, unavailable runtime resources or failed placement.
+    #[inline]
+    pub fn bind(&self, inputs: Vec<Array>) -> Result<BoundKernel<'_>, CompiledKernelError> {
+        Ok(BoundKernel::new(&self.session, &self.program, inputs)?)
     }
 
     /// Submits ordinary array inputs and blocks until the whole execution completes, returning its output arrays.
@@ -1912,6 +1924,22 @@ pub(super) mod tests {
     #[test]
     fn test_loaded_kernel_output_types() {
         assert_eq!(loaded_identity().output_types(), &[ArrayType::scalar(DataType::I32)]);
+    }
+
+    #[test]
+    fn test_loaded_kernel_bind() {
+        let loaded = loaded_identity();
+        let input = Array::from_host_buffer(
+            loaded.session(),
+            ArrayType::scalar(DataType::I32),
+            loaded.mesh().clone(),
+            None,
+            17i32.to_ne_bytes(),
+        )
+        .unwrap();
+        let bound = loaded.bind(vec![input]).unwrap();
+        let outputs = bound.submit().r#await().unwrap();
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![17]);
     }
 
     #[test]

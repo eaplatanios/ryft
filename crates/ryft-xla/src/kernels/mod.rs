@@ -104,6 +104,10 @@
 //! If compatibility changes, callers can explicitly recompile the retained definition. Only load compiled kernels from
 //! trusted sources because their checksums detect corruption and provide no producer authentication.
 //!
+//! To reuse the same inputs across calls, use [`LoadedKernel::bind`] or [`PreparedKernel::bind`] to create a
+//! [`BoundKernel`]. Each [submission](BoundKernel::submit) retains the original inputs and produces independent
+//! outputs. Bind a fresh snapshot when the inputs change.
+//!
 //! # Distributed Execution
 //!
 //! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
@@ -159,12 +163,14 @@ use crate::{CompilationOptions, FromPjrt, Type};
 
 pub mod compilation;
 pub mod distributed;
+pub mod execution;
 pub mod selection;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use execution::BoundKernel;
 pub use selection::{
     KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelSelectionReport, PreparedKernel,
 };
