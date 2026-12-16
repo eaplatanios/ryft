@@ -936,7 +936,7 @@ Reuse [`PreparedKernel::bind`][regions] or [`LoadedKernel::bind`][loaded] for re
 input snapshot. These bindings retain all inputs without donation. Changing tokens, lengths, page tables or
 weights require fresh inputs or another binding. Keep the compiled program reusable across compatible snapshots.
 
-For a trusted standalone cuTile kernel on one GPU, [`CuTileBinding`][resident] supports immutable inputs, separate
+For a trusted standalone cuTile kernel on one GPU, [`CuTileBinding`][cutile-execution] supports immutable inputs, separate
 outputs and one outstanding call per binding. It waits on its private stream before publishing fresh PJRT views.
 A retained view or alias can require a new allocation. The [single-request B200 measurement][completion] took
 about 17.5 µs per result including release, with about 13.3 µs spent waiting and publishing, including device work.
@@ -2570,7 +2570,7 @@ parameters depend on implementation evidence.
 [peers]: crates/ryft-kernels/src/peers.rs
 [regions]: crates/ryft-xla/src/kernels/selection.rs
 [loaded]: crates/ryft-xla/src/kernels/compilation.rs
-[resident]: crates/ryft-cuda/src/xla/resident.rs
+[cutile-execution]: crates/ryft-cuda/src/kernels/cutile/execution.rs
 [collectives]: crates/ryft-cuda/src/collectives/mod.rs
 [copies]: crates/ryft-cuda/src/collectives/peers.rs
 [decode]: crates/ryft-kernels/tools/benchmarks/kernels/boundary.rs

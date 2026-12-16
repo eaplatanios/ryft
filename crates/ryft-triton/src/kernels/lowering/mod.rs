@@ -144,11 +144,11 @@ use std::collections::{HashMap, HashSet};
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, CONDITION_OPERATION_NAME, ComparisonDirection,
-    DIMENSION_SIZE_OPERATION_NAME, DataType, Dimension, DimensionOperation, DimensionValue, EffectClass, InstructionId,
-    Operation as CoreOperation, ReferenceAccessOperation, RegionRef, Typed, WHILE_OPERATION_NAME, WhileType,
-    validated_reference_access_descriptors,
+    DIMENSION_SIZE_OPERATION_NAME, DataType, Dimension, DimensionOperation, DimensionType, DimensionValue, EffectClass,
+    InstructionId, Operation as CoreOperation, ReferenceAccessOperation, RegionRef, Typed, WHILE_OPERATION_NAME,
+    WhileType, validated_reference_access_descriptors,
 };
-use ryft_kernels::{GridExecution, KernelOperation, KernelSchedule, TileLoadWindowError, VerifiedKernel};
+use ryft_kernels::{BlockMapping, GridExecution, KernelOperation, KernelSchedule, TileLoadWindowError, VerifiedKernel};
 use ryft_mlir::dialects::triton::{tt, ttg};
 use ryft_mlir::dialects::{arith, scf};
 use ryft_mlir::{
@@ -466,7 +466,7 @@ impl<'c, 't> Lowering<'c, 't> {
     fn mapping(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
-        mapping: &ryft_kernels::BlockMapping,
+        mapping: &BlockMapping,
         inputs: &[Native<'c, 't>],
     ) -> Result<Vec<Native<'c, 't>>, Error> {
         let program = mapping.program();
@@ -1524,7 +1524,7 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
 }
 
 /// Bounds symbolic indexing so window-origin additions remain representable before masking.
-fn validate_dimension(r#type: &ryft_core::DimensionType) -> Result<(), Error> {
+fn validate_dimension(r#type: &DimensionType) -> Result<(), Error> {
     // Indirect tile indices can use the full `U32` range before clipping. All offsets and products are `I64`, with each
     // checked dimension result validated independently before it becomes another operand.
     if r#type.bounds().upper().is_none_or(|upper| upper as u64 > u64::from(u32::MAX) + 1) {
@@ -1539,13 +1539,17 @@ fn validate_dimension(r#type: &ryft_core::DimensionType) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use std::env::var;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     use std::num::NonZeroUsize;
+    #[cfg(feature = "cuda")]
+    use std::str::from_utf8;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, ArraySliceAxis, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
+        Add, ArraySliceAxis, AssertOperation, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
         DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable, DotAlgorithm,
         DotAlgorithmPreset, DotInputPrecision, DotOperation, DotPrecision, EffectClasses, MAX_DIMENSION_EXTENT,
         Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation,
@@ -1557,8 +1561,11 @@ mod tests {
         MaskedSwapOperation, ParameterWindow, TILE_LOAD_OPERATION_NAME, TileLoadOperation,
     };
     use ryft_macros::kernel;
-    use ryft_mlir::dialects::arith::CmpiOperation;
-    use ryft_mlir::dialects::triton::tt::{AtomicRmwOperation, DotOperation as TritonDotOperation, StoreOperation};
+    use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
+    use ryft_mlir::dialects::triton::tt::{
+        AtomicRmwOperation, AtomicRmwOperationRef, DotOperation as TritonDotOperation, DotOperationRef, InputPrecision,
+        MemSemantic, MemSyncScope, RmwOp, StoreOperation, StoreOperationRef,
+    };
     use ryft_mlir::{OpRef, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult};
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -1944,7 +1951,7 @@ mod tests {
     }
 
     /// The condition writes one and the body writes two. A bound of one must leave two in the output.
-    fn condition_write_definition() -> ryft_kernels::KernelDefinition {
+    fn condition_write_definition() -> KernelDefinition {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -2542,7 +2549,7 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_lower_private_scratch_and_arithmetic_native() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
 
@@ -2566,7 +2573,7 @@ mod tests {
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
                     Artifact::Cuda(artifact) => {
-                        let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
+                        let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(!ptx.contains(".extern .func"));
                         if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
                             assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
@@ -2591,8 +2598,8 @@ mod tests {
 
         let dots = operations(&lowered.module, "tt.dot");
         assert_eq!(dots.len(), 1);
-        let dot = unsafe { dots[0].cast::<tt::DotOperationRef>() }.unwrap();
-        assert_eq!(dot.input_precision().unwrap().value().unwrap(), tt::InputPrecision::Ieee);
+        let dot = unsafe { dots[0].cast::<DotOperationRef>() }.unwrap();
+        assert_eq!(dot.input_precision().unwrap().value().unwrap(), InputPrecision::Ieee);
         assert_eq!(dot.max_num_imprecise_acc().unwrap().signless_value(), 0);
         let tile = lowering(&context).r#type(DataType::F32, &[32, 32]).unwrap();
         for value in [dot.a().unwrap(), dot.b().unwrap(), dot.c().unwrap(), dot.d().unwrap().as_ref()] {
@@ -2732,7 +2739,7 @@ mod tests {
         // Only the final write remains. Its scalar mask includes the false grid activity flag.
         let stores = operations(&lowered.module, "tt.store");
         assert_eq!(stores.len(), 1);
-        let store = unsafe { stores[0].cast::<tt::StoreOperationRef>() }.unwrap();
+        let store = unsafe { stores[0].cast::<StoreOperationRef>() }.unwrap();
         let mask = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap().operation().unwrap();
         assert_eq!(mask.name().as_str().unwrap(), "arith.andi");
         let active = mask.operand_value(1).unwrap().cast::<OperationResultRef>().unwrap();
@@ -3192,10 +3199,10 @@ mod tests {
         let lowered = lower(&context, &verified, &Options::default(), &KernelSchedule::default()).unwrap();
         let atomics = operations(&lowered.module, "tt.atomic_rmw");
         assert_eq!(atomics.len(), 1);
-        let atomic = unsafe { atomics[0].cast::<tt::AtomicRmwOperationRef>() }.unwrap();
-        assert_eq!(atomic.atomic_rmw_op().unwrap().value().unwrap(), tt::RmwOp::FloatAdd);
-        assert_eq!(atomic.sem().unwrap().value().unwrap(), tt::MemSemantic::AcquireRelease);
-        assert_eq!(atomic.scope().unwrap().value().unwrap(), tt::MemSyncScope::Gpu);
+        let atomic = unsafe { atomics[0].cast::<AtomicRmwOperationRef>() }.unwrap();
+        assert_eq!(atomic.atomic_rmw_op().unwrap().value().unwrap(), RmwOp::FloatAdd);
+        assert_eq!(atomic.sem().unwrap().value().unwrap(), MemSemantic::AcquireRelease);
+        assert_eq!(atomic.scope().unwrap().value().unwrap(), MemSyncScope::Gpu);
         assert!(atomic.mask().unwrap().is_some());
         assert_eq!(atomic.val().unwrap().r#type().unwrap(), context.float32_type().as_ref());
         assert!(operations(&lowered.module, "tt.store").is_empty());
@@ -3354,7 +3361,7 @@ mod tests {
         let stores = operations(&lowered.module, "tt.store");
         assert_eq!(loops.len(), 1);
         assert_eq!(stores.len(), 1);
-        let store = unsafe { stores[0].cast::<tt::StoreOperationRef>() }.unwrap();
+        let store = unsafe { stores[0].cast::<StoreOperationRef>() }.unwrap();
         assert_eq!(store.value().unwrap(), loops[0].result(0).unwrap().as_ref());
         let mask = store.mask().unwrap().unwrap().cast::<OperationResultRef>().unwrap();
         assert_eq!(mask.operation().unwrap().name().as_str().unwrap(), "arith.andi");
@@ -4121,7 +4128,7 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_lower_read_written_slice_native() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
         let definition = read_written_slice::definition(&ArrayType::new_static(DataType::F32, [256])).unwrap();
@@ -4135,7 +4142,7 @@ mod tests {
                 match compiled.artifact() {
                     #[cfg(feature = "cuda")]
                     Artifact::Cuda(artifact) => {
-                        let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
+                        let ptx = from_utf8(artifact.bytes()).unwrap();
                         assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
                     }
                     #[cfg(feature = "rocm")]
@@ -5241,20 +5248,16 @@ mod tests {
     #[test]
     fn test_lowering_rejects_assertions() {
         for operation in [
-            ArrayIrOperation::Assert(ryft_core::AssertOperation::new("check")),
-            ArrayIrOperation::Array(ArrayOperation::Assert(ryft_core::AssertOperation::new("check"))),
+            ArrayIrOperation::Assert(AssertOperation::new("check")),
+            ArrayIrOperation::Array(ArrayOperation::Assert(AssertOperation::new("check"))),
         ] {
-            let mut builder = ryft_core::ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
             builder
                 .add_instruction(KernelOperation::Portable(operation), vec![], vec![predicate], None)
                 .unwrap();
             let program = builder
-                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                    vec![],
-                    vec![ryft_core::Placeholder],
-                    vec![],
-                )
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
                 .unwrap();
 
             let context = Context::new();
@@ -5313,9 +5316,9 @@ mod tests {
         // The allocation lower-bound comparison uses the fixed coordinate directly for each indexed scalar.
         let coordinates = operations(&lowered.module, "arith.cmpi")
             .into_iter()
-            .map(|operation| unsafe { operation.cast::<arith::CmpiOperationRef>() }.unwrap())
+            .map(|operation| unsafe { operation.cast::<CmpiOperationRef>() }.unwrap())
             .filter(|comparison| {
-                comparison.predicate().unwrap() == arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual
+                comparison.predicate().unwrap() == IntegerComparisonPredicate::SignedGreaterThanOrEqual
             })
             .map(|comparison| comparison.lhs().unwrap())
             .collect::<Vec<_>>();
@@ -5402,7 +5405,7 @@ mod tests {
         let comparisons = operations(&lowered.module, "arith.cmpi")
             .into_iter()
             .map(|operation| {
-                let comparison = unsafe { operation.cast::<arith::CmpiOperationRef>() }.unwrap();
+                let comparison = unsafe { operation.cast::<CmpiOperationRef>() }.unwrap();
                 let bound = comparison.rhs().unwrap().cast::<OperationResultRef>().unwrap();
                 (
                     comparison.predicate().unwrap(),
@@ -5413,8 +5416,8 @@ mod tests {
         assert_eq!(
             comparisons,
             [
-                (arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual, 2),
-                (arith::IntegerComparisonPredicate::SignedLessThanOrEqual, 4),
+                (IntegerComparisonPredicate::SignedGreaterThanOrEqual, 2),
+                (IntegerComparisonPredicate::SignedLessThanOrEqual, 4),
             ]
         );
         assert_eq!(operations(&lowered.module, "tt.assert").len(), 1);
@@ -5427,12 +5430,9 @@ mod tests {
 
     #[test]
     fn test_validate_dimension() {
-        let bounded = ryft_core::DimensionType::new(
-            "index",
-            ryft_core::DimensionBounds::non_negative(Some(u32::MAX as usize + 1)).unwrap(),
-        );
+        let bounded = DimensionType::new("index", DimensionBounds::non_negative(Some(u32::MAX as usize + 1)).unwrap());
         validate_dimension(&bounded).unwrap();
-        let unbounded = ryft_core::DimensionType::new("index", ryft_core::DimensionBounds::non_negative(None).unwrap());
+        let unbounded = DimensionType::new("index", DimensionBounds::non_negative(None).unwrap());
         assert!(matches!(validate_dimension(&unbounded), Err(Error::Unsupported { operation: "dimension", reason })
             if reason == "dimension bounds must fit the unsigned 32-bit indexing domain"));
     }

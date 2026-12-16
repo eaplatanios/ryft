@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::CustomCallOperation;
 use ryft_kernels::VerifiedKernel;
+use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
 #[cfg(feature = "cuda")]
@@ -119,7 +120,7 @@ impl KernelTarget for Target {
                 if self.validate().is_err()
                     || !facts.platform_name().eq_ignore_ascii_case("cuda")
                     || !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040")
-                    || facts.pjrt_version() != ryft_pjrt::VERSION
+                    || facts.pjrt_version() != PJRT_VERSION
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
@@ -140,7 +141,7 @@ impl KernelTarget for Target {
                 if self.validate().is_err()
                     || !facts.platform_name().eq_ignore_ascii_case("rocm")
                     || version.is_none_or(|version| !(71_700_000..71_800_000).contains(&version))
-                    || facts.pjrt_version() != ryft_pjrt::VERSION
+                    || facts.pjrt_version() != PJRT_VERSION
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
@@ -154,7 +155,7 @@ impl KernelTarget for Target {
 
         if !facts.devices().iter().all(|device| {
             let actual = device.attributes().get("compute_capability");
-            matches!(actual, Some(ryft_pjrt::Value::String(value)) if value == &capability)
+            matches!(actual, Some(PjrtValue::String(value)) if value == &capability)
         }) {
             return Err(KernelCallError::Invalid {
                 message: format!("Triton requires exact device compute capability `{capability}`"),
@@ -169,7 +170,13 @@ impl KernelTarget for Target {
 mod tests {
     use std::collections::BTreeMap;
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use std::env::var;
+
     use pretty_assertions::assert_eq;
+
+    #[cfg(feature = "cuda")]
+    use hex::encode;
 
     use ryft_xla::KernelDeviceFacts;
 
@@ -193,19 +200,22 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     mod barrier_execution {
+        use std::env::var;
         use std::num::NonZeroUsize;
 
         use pretty_assertions::assert_eq;
+
         use ryft_core::{
             ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
             StagedFunction,
         };
+        use ryft_cuda::xla::runtime_provider;
         use ryft_kernels::{KernelCallContext, KernelSchedule};
         use ryft_macros::kernel;
-        use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+        use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform, Value as PjrtValue};
         use ryft_xla::{
-            Array, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
-            Value,
+            Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions,
+            Session, Type, Value,
         };
 
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
@@ -214,9 +224,9 @@ mod tests {
         /// Writes a workgroup tile and copies a slice whose elements are assigned to different lanes.
         #[kernel(crate = "ryft_kernels", requires = input.shape()[0] == 256)]
         fn read_written_slice(
-            #[input(data_type = F32, rank = 1)] input: &ryft_core::Array,
-            #[output(data_type = F32, shape = [256])] intermediate: &mut ryft_core::Array,
-            #[output(data_type = F32, shape = [128])] output: &mut ryft_core::Array,
+            #[input(data_type = F32, rank = 1)] input: &Array,
+            #[output(data_type = F32, shape = [256])] intermediate: &mut Array,
+            #[output(data_type = F32, shape = [128])] output: &mut Array,
         ) {
             intermediate.store(input.load());
             output.store(intermediate.slice([64..192]).load());
@@ -224,8 +234,8 @@ mod tests {
 
         #[test]
         fn test_triton_custom_call_adapter_executes_read_written_slice() {
-            if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1")
-                || std::env::var("RYFT_TEST_EXECUTION_PLATFORM").ok().as_deref() != Some("cuda-13")
+            if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1")
+                || var("RYFT_TEST_EXECUTION_PLATFORM").ok().as_deref() != Some("cuda-13")
             {
                 return;
             }
@@ -238,7 +248,7 @@ mod tests {
                 })))
                 .unwrap();
             let device = client.addressable_devices().unwrap().remove(0);
-            let ryft_pjrt::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
+            let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else {
                 panic!("missing CUDA compute capability")
             };
             let (major, minor) = capability.split_once('.').unwrap();
@@ -251,7 +261,7 @@ mod tests {
 
             // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI. The
             // test owns the device context through teardown and never captures a CUDA graph.
-            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+            let provider = unsafe { runtime_provider() };
             let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
             let session = Session::builder()
                 .client(client)
@@ -263,7 +273,7 @@ mod tests {
             let r#type = ArrayType::new_static(DataType::F32, [256]);
             let definition = read_written_slice::definition(&r#type).unwrap();
             let values = (0..256).map(|value| value as f32).collect::<Vec<_>>();
-            let input = Array::from_host_buffer(
+            let input = XlaArray::from_host_buffer(
                 &session,
                 r#type.clone(),
                 None,
@@ -309,9 +319,9 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[kernel(crate = "ryft_kernels")]
     fn vector(
-        #[input(data_type = F32, rank = 1)] left: &ryft_core::Array,
-        #[input(data_type = F32, rank = 1)] right: &ryft_core::Array,
-        #[output(data_type = F32, shape = [left.shape()[0]])] output: &mut ryft_core::Array,
+        #[input(data_type = F32, rank = 1)] left: &Array,
+        #[input(data_type = F32, rank = 1)] right: &Array,
+        #[output(data_type = F32, shape = [left.shape()[0]])] output: &mut Array,
     ) {
         output.store(left.load() + right.load());
     }
@@ -343,7 +353,7 @@ mod tests {
                 ("ryft.triton.schema".to_owned(), CustomCallAttribute::I64(i64::from(COMPILER_SCHEMA_VERSION))),
                 (
                     "ryft.triton.configuration".to_owned(),
-                    CustomCallAttribute::String(hex::encode(Sha256::digest(compiled.configuration_key()))),
+                    CustomCallAttribute::String(encode(Sha256::digest(compiled.configuration_key()))),
                 ),
             ],
         );
@@ -368,7 +378,7 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_triton_custom_call_adapter_custom_call_native() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
 
@@ -400,16 +410,16 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_triton_custom_call_adapter_custom_call_typed_windows() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
 
         /// Only the selected row is overwritten. The cache must bind the same pointer as input and output.
         #[kernel(crate = "ryft_kernels")]
         fn update(
-            #[input(data_type = I32, rank = 0)] row: &ryft_core::Array,
-            #[input(data_type = I32, rank = 1)] values: &ryft_core::Array,
-            #[inout(data_type = I32, rank = 2)] cache: &mut ryft_core::Array,
+            #[input(data_type = I32, rank = 0)] row: &Array,
+            #[input(data_type = I32, rank = 1)] values: &Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut Array,
         ) {
             let destination = cache.dynamic_index(0, row.load()).tiles([4]);
             let source = values.tiles([4]).pad(0);
@@ -420,9 +430,9 @@ mod tests {
         /// The two `BF16` inputs and `F32` result must preserve their distinct logical types in physical order.
         #[kernel(crate = "ryft_kernels")]
         fn product(
-            #[input(data_type = BF16, rank = 2)] left: &ryft_core::Array,
-            #[input(data_type = BF16, rank = 2)] right: &ryft_core::Array,
-            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] result: &mut ryft_core::Array,
+            #[input(data_type = BF16, rank = 2)] left: &Array,
+            #[input(data_type = BF16, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] result: &mut Array,
         ) {
             result.store(left.load().dot::<f32>(right.load()));
         }
@@ -459,12 +469,12 @@ mod tests {
             KernelExecutionFacts::new(
                 "CUDA",
                 platform_version,
-                ryft_pjrt::VERSION,
+                PJRT_VERSION,
                 has_ffi_extension,
                 BTreeMap::new(),
                 vec![KernelDeviceFacts::new(
                     "NVIDIA GPU",
-                    BTreeMap::from([("compute_capability".into(), ryft_pjrt::Value::String(capability.into()))]),
+                    BTreeMap::from([("compute_capability".into(), PjrtValue::String(capability.into()))]),
                 )],
             )
         };
@@ -509,12 +519,12 @@ mod tests {
             KernelExecutionFacts::new(
                 "ROCM",
                 platform_version,
-                ryft_pjrt::VERSION,
+                PJRT_VERSION,
                 true,
                 BTreeMap::new(),
                 vec![KernelDeviceFacts::new(
                     "AMD Instinct MI300X",
-                    BTreeMap::from([("compute_capability".into(), ryft_pjrt::Value::String(architecture.into()))]),
+                    BTreeMap::from([("compute_capability".into(), PjrtValue::String(architecture.into()))]),
                 )],
             )
         };

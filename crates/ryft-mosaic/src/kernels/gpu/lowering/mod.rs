@@ -205,11 +205,22 @@ struct Reference<'c, 't> {
 /// Canonical value members retain their distinct physical representations during construction.
 #[derive(Clone)]
 enum Lowered<'c, 't> {
+    /// An immutable array backed by a buffer or a scalar expression evaluated on demand.
     Array(Buffer<'c, 't>),
+
+    /// An extent or grid coordinate represented by an MLIR `index` value.
     Dimension(KernelValue<'c, 't>),
+
+    /// A view into global or shared memory with the strides and bounds needed to access its elements.
     Reference(Reference<'c, 't>),
+
+    /// The copy group or transaction barrier that a wait uses to make copied data visible.
     Token(CopyToken<'c, 't>),
+
+    /// A tensor memory allocation for matrix accumulators or block scales.
     Tmem(Tmem<'c, 't>),
+
+    /// The completion barrier and commit state for a matrix multiplication or scale copy in tensor memory.
     TmemToken(TmemToken<'c, 't>),
 }
 
@@ -2733,8 +2744,8 @@ mod tests {
 
     #[test]
     fn test_module_loop_copies() {
-        // Verify the emitted source address depends on the clamped runtime index. No input selection
-        // computed solely for synchronization can replace this value.
+        /// Traces the source offset through additions and multiplications to the clamped runtime index. A static
+        /// selection used for synchronization must never replace that index in the source address.
         fn dynamic_offset(value: ValueRef<'_, '_, '_>) -> bool {
             let Some(result) = value.cast::<OperationResultRef>() else { return false };
             let operation = result.operation().unwrap();
@@ -3527,6 +3538,7 @@ mod tests {
 
     #[test]
     fn test_validate_dynamic_index_empty_axis() {
+        /// Attempts to read element zero of an empty input through a dynamic index.
         #[kernel(crate = "ryft_kernels")]
         fn read(
             #[input(data_type = I32, rank = 1)] input: &Array,
@@ -3535,7 +3547,7 @@ mod tests {
             output.store(input.dynamic_index(0, 0i32).load());
         }
 
-        // A mask resolves the same selection without reading storage. The slice makes the second axis empty.
+        /// Queries the mask without reading storage after slicing the second axis down to zero elements.
         #[kernel(crate = "ryft_kernels")]
         fn mask(
             #[input(data_type = I32, rank = 2)] input: &Array,
@@ -3713,10 +3725,13 @@ mod tests {
             )
         );
 
+        /// Uses an indexed element of a global parameter as the destination of an atomic addition.
         #[kernel(crate = "ryft_kernels")]
         fn indexed(#[inout(data_type = F32, rank = 1)] total: &mut Array) {
             total.index(0, 0).atomic_accumulate(1.0f32);
         }
+
+        /// Issues the atomic addition inside a conditional region.
         #[kernel(crate = "ryft_kernels")]
         fn nested(
             #[input(data_type = Boolean, rank = 0)] active: &Array,
@@ -3738,6 +3753,7 @@ mod tests {
             nested::definition(&ArrayType::scalar(DataType::Boolean), &ArrayType::scalar(DataType::F32)).unwrap();
         assert_eq!(rejection(&definition), invalid_destination);
 
+        /// Uses a scratch allocation as the destination of an atomic addition.
         #[kernel(crate = "ryft_kernels")]
         fn local(#[output(data_type = F32, shape = [])] output: &mut Array) {
             let total = scratch::<f32>([]);
@@ -3755,6 +3771,7 @@ mod tests {
         let definition = parallel_sum::definition(&input, &ArrayType::scalar(DataType::F32)).unwrap();
         assert_eq!(rejection(&definition), ("array", "requires untiled dense row-major arrays".to_owned()));
 
+        /// Masks the atomic addition directly with a scalar predicate.
         #[kernel(crate = "ryft_kernels")]
         fn masked(
             #[input(data_type = Boolean, rank = 0)] active: &Array,
@@ -4222,8 +4239,8 @@ mod tests {
 
     #[test]
     fn test_validate_async_copy_branch() {
-        // The second branch and a loop body both occupy region position one. Only the latter
-        // participates in the bounded loop's uniform issue and drain protocol.
+        /// Copies a dynamically selected row in the second branch. This branch occupies the same region position as
+        /// a loop body, but only a bounded loop can issue and drain copies uniformly.
         #[kernel(crate = "ryft_kernels")]
         fn branch(
             #[input(data_type = Boolean, rank = 0)] skip: &Array,

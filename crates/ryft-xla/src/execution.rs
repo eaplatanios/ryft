@@ -2455,7 +2455,10 @@ impl PreparedExecution {
 
 /// Inputs to a stateless submission, before or after placement.
 enum ArrayInputs<'o> {
+    /// Arrays to place for this submission, with captures followed by public inputs.
     Logical(Vec<Array>),
+
+    /// Arguments placed at bind time. Each submission reuses the input buffers without donating them.
     Bound(&'o PreparedArguments),
 }
 

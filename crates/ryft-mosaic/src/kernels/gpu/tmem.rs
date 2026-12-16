@@ -275,11 +275,13 @@ impl Operation for TmemOperation {
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
-        // Every variant declares one of a few fixed effect lists. Each list is built once, so that the per-input
-        // descriptor queries issued by layout validation and lowering do not allocate.
+        /// Declares only the reference effects of a tensor memory operation.
         fn declare(effects: Vec<ReferenceEffect>) -> Effects {
             Effects::new(EffectClasses::NONE, effects).unwrap()
         }
+
+        // Every variant declares one of a few fixed effect lists. Each list is built once, so that the per-input
+        // descriptor queries issued by layout validation and lowering do not allocate.
         static ALLOCATE: LazyLock<Effects> =
             LazyLock::new(|| declare(vec![ReferenceEffect::Allocate { output_index: 0 }]));
         static COPY_SCALES: LazyLock<Effects> = LazyLock::new(|| {

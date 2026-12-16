@@ -63,17 +63,10 @@ use crate::{
 
 pub mod pjrt;
 
-#[cfg(feature = "cutile")]
-pub mod cutile;
-#[cfg(feature = "cutile")]
-pub mod resident;
-
 pub use pjrt::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
 
 #[cfg(feature = "cutile")]
-pub use cutile::CuTileCustomCallAdapter;
-#[cfg(feature = "cutile")]
-pub use resident::{CuTileBinding, CuTileSubmission};
+pub use crate::kernels::cutile::{CuTileBinding, CuTileCustomCallAdapter, CuTileSubmission};
 
 /// Custom call target for the built-in CUDA artifact handler.
 pub const CUDA_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.cuda";
@@ -1351,7 +1344,7 @@ unsafe extern "C" fn cuda_kernel_handler<const STAGED: bool>(frame: *mut XLA_FFI
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
     use std::sync::{OnceLock, Weak};
 
@@ -1445,7 +1438,7 @@ mod tests {
 
     /// Returns the CUDA client selected by `RYFT_TEST_EXECUTION_PLATFORM` along with its expected CUDA major version.
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    pub(super) fn cuda_client() -> Result<Option<(u32, &'static Client<'static>)>, PjrtError> {
+    pub(crate) fn cuda_client() -> Result<Option<(u32, &'static Client<'static>)>, PjrtError> {
         let (major, plugin) = match env::var("RYFT_TEST_EXECUTION_PLATFORM").ok().as_deref() {
             #[cfg(feature = "cuda-12")]
             Some("cuda-12") => (12, load_cuda_12_plugin()?),
@@ -1542,6 +1535,11 @@ mod tests {
         CudaEnvelope::from_operation(operation).unwrap().0
     }
 
+    /// Returns the artifact as embedded in an XLA call before restoring any direct execution safeguards.
+    pub(crate) fn embedded_artifact(operation: &CustomCallOperation) -> CudaKernelArtifact {
+        CudaEnvelope::from_operation(operation).unwrap().1
+    }
+
     /// Copies the call boundary and the attributes that the selected test leaves unchanged.
     fn copy_call(original: &CustomCallOperation, keep: impl Fn(&str) -> bool) -> CustomCallOperation {
         let mut operation = CustomCallOperation::new(original.target_name(), original.output_types().to_vec())
@@ -1563,7 +1561,7 @@ mod tests {
 
     /// Replaces just the CUDA envelope and recomputes its digest, preserving the runtime and kernel annotations.
     fn with_envelope(original: &CustomCallOperation, envelope: &CudaEnvelope) -> CustomCallOperation {
-        let (_, artifact) = CudaEnvelope::from_operation(original).unwrap();
+        let artifact = embedded_artifact(original);
         let operation = copy_call(original, |name| !name.starts_with("ryft.cuda."));
         envelope.attach(operation, artifact.bytes()).unwrap()
     }

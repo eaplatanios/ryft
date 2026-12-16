@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn test_tmem_mapped_product() {
-        // The last column of the result can be clipped independently of either operand.
+        /// Multiplies mapped tiles and masks the last output tile when the result has fewer columns than the product.
         #[kernel(crate = "ryft_kernels", extension = GpuOperation, grid(row = 2, column = 3))]
         fn mapped<const ROWS: usize, const COLUMNS: usize>(
             #[input(data_type = F16, rank = 2, block = [ROWS, 16], index = [row, 0])] left: &Array,
@@ -1239,6 +1239,7 @@ mod tests {
             output.store(tmem_matmul(left.load(), right.load()));
         }
 
+        /// Checks that clipping adds one shared output tile and requires a gather only when two blocks share the tile.
         fn check<const ROWS: usize>() {
             let left = ArrayType::new_static(DataType::F16, [2 * ROWS, 16]);
             let right = ArrayType::new_static(DataType::F16, [16, 96]);

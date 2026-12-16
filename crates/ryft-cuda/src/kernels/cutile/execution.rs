@@ -16,7 +16,8 @@ use ryft_xla::{Array, ArrayTypeExtension, ToPjrt};
 
 use crate::drivers::{CudaDriver, CudaDriverApi, CudaKernelLoadError, CudaLoadedKernel, CudaUnloadError};
 use crate::ffi::{CUctx_st, CUstream_st, CollectiveApi};
-use crate::kernels::cutile::{CompiledKernel, CuTileExtension};
+use crate::kernels::cutile::CompiledKernel;
+use crate::kernels::cutile::intrinsics::CuTileExtension;
 use crate::launches::CudaLaunchParameters;
 use crate::xla::ClientExtension;
 use crate::{
@@ -33,8 +34,7 @@ use crate::{
 /// Keep both results or drop the first before submitting the second to permit storage reuse.
 ///
 /// ```no_run
-/// use ryft_cuda::kernels::cutile::CompiledKernel;
-/// use ryft_cuda::xla::CuTileBinding;
+/// use ryft_cuda::kernels::cutile::{CompiledKernel, CuTileBinding};
 /// use ryft_kernels::{KernelDefinition, KernelPending};
 /// use ryft_xla::Array;
 ///
@@ -86,11 +86,11 @@ impl CuTileBinding {
         let client = first.client();
         let driver = CudaDriver::load(CudaVersion::new(client.cuda_version()?.major(), 0)?)?;
         let device = client
-            .lookup_device(buffer(first)?.device().map_err(integration)?.id().map_err(integration)?)
-            .map_err(integration)?;
+            .lookup_device(buffer(first)?.device().map_err(Error::integration)?.id().map_err(Error::integration)?)
+            .map_err(Error::integration)?;
         let ordinal = device
             .local_hardware_id()
-            .map_err(integration)?
+            .map_err(Error::integration)?
             .and_then(|id| i32::try_from(id).ok())
             .ok_or_else(|| Error::invalid_argument("expected a local CUDA device"))?;
 
@@ -102,21 +102,21 @@ impl CuTileBinding {
         let slots = operation.parameter_slots().collect();
         let mut pinned = Vec::with_capacity(inputs.len());
         for input in inputs {
-            input.block_until_ready().map_err(integration)?;
+            input.block_until_ready().map_err(Error::integration)?;
             let storage = buffer(&input)?;
-            let spec = storage.specification().map_err(integration)?;
+            let spec = storage.specification().map_err(Error::integration)?;
             let expected = specification(&input.r#type());
 
             if !storage.is_owned_by(client)
-                || storage.device().map_err(integration)?.id().map_err(integration)?
-                    != device.id().map_err(integration)?
-                || storage.memory().map_err(integration)?.id().map_err(integration)?
-                    != device.default_memory().map_err(integration)?.id().map_err(integration)?
+                || storage.device().map_err(Error::integration)?.id().map_err(Error::integration)?
+                    != device.id().map_err(Error::integration)?
+                || storage.memory().map_err(Error::integration)?.id().map_err(Error::integration)?
+                    != device.default_memory().map_err(Error::integration)?.id().map_err(Error::integration)?
                 || spec.element_type != expected.element_type
                 || spec.dimensions != expected.dimensions
                 || spec.layout != expected.layout
-                || storage.on_device_size_in_bytes().map_err(integration)?
-                    < input.r#type().dense_size_in_bytes().map_err(integration)?
+                || storage.on_device_size_in_bytes().map_err(Error::integration)?
+                    < input.r#type().dense_size_in_bytes().map_err(Error::integration)?
             {
                 return Err(Error::invalid_argument("expected a dense resident input on the selected CUDA device"));
             }
@@ -481,11 +481,11 @@ impl Pinned {
     /// Holds the pin in a guard before querying the address so a failed query also releases it.
     fn new(array: Array) -> Result<Self, Error> {
         // SAFETY: Binding construction excludes concurrent reference changes. Output buffers are private.
-        unsafe { buffer(&array)?.increase_external_reference_count() }.map_err(integration)?;
+        unsafe { buffer(&array)?.increase_external_reference_count() }.map_err(Error::integration)?;
         let mut pinned = Self { array: Some(array), pointer: 0 };
 
         // SAFETY: The pin keeps the address stable. No device access precedes the input or allocation wait.
-        pinned.pointer = unsafe { buffer(pinned.array())?.as_ptr() }.map_err(integration)? as usize;
+        pinned.pointer = unsafe { buffer(pinned.array())?.as_ptr() }.map_err(Error::integration)? as usize;
         Ok(pinned)
     }
 
@@ -496,12 +496,14 @@ impl Pinned {
 
     /// Allocate only at bind time or when a previous result still owns the current slot.
     fn allocate(input: &Array, device: &Device<'static>, output: &ArrayType) -> Result<Arc<Self>, Error> {
-        let storage =
-            input.client().uninitialized_buffer(specification(output), device.clone()).map_err(integration)?;
-        storage.ready().map_err(integration)?.r#await().map_err(integration)?;
+        let storage = input
+            .client()
+            .uninitialized_buffer(specification(output), device.clone())
+            .map_err(Error::integration)?;
+        storage.ready().map_err(Error::integration)?.r#await().map_err(Error::integration)?;
         let array =
             Array::from_addressable_buffers(input.session(), output.clone(), input.mesh().clone(), None, vec![storage])
-                .map_err(integration)?;
+                .map_err(Error::integration)?;
         Ok(Arc::new(Self::new(array)?))
     }
 
@@ -522,9 +524,9 @@ impl Pinned {
                 None,
             )
         }
-        .map_err(integration)?;
+        .map_err(Error::integration)?;
 
-        array.with_addressable_buffers(vec![view]).map_err(integration)
+        array.with_addressable_buffers(vec![view]).map_err(Error::integration)
     }
 
     /// Returns the external reference before dropping the device allocation.
@@ -535,7 +537,7 @@ impl Pinned {
     /// Balances one successful external reference acquisition.
     fn unpin(array: &Array) -> Result<(), Error> {
         // SAFETY: Each owner releases once, after the last device use and any PJRT view deletion.
-        unsafe { buffer(array)?.decrease_external_reference_count() }.map_err(integration)
+        unsafe { buffer(array)?.decrease_external_reference_count() }.map_err(Error::integration)
     }
 }
 
@@ -583,7 +585,7 @@ fn validate<E: CuTileExtension>(
         return Err(Error::invalid_argument("expected a local cuTile kernel with separate inputs and outputs"));
     }
 
-    if compiled.semantic_key() != kernel.definition().semantic_key().map_err(integration)?
+    if compiled.semantic_key() != kernel.definition().semantic_key().map_err(Error::integration)?
         || operation
             .parameters()
             .iter()
@@ -597,11 +599,6 @@ fn validate<E: CuTileExtension>(
     Ok(())
 }
 
-/// Retains the underlying diagnostic when crossing the PJRT or XLA boundary.
-fn integration(error: impl std::fmt::Display) -> Error {
-    Error::integration(error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -609,57 +606,30 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use pretty_assertions::assert_ne;
 
-    use ryft_core::{ArrayType, DataType};
+    use ryft_core::DataType;
+
+    #[cfg(feature = "cuda-13")]
+    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    #[cfg(feature = "cuda-13")]
+    use ryft_xla::Session;
 
     use crate::kernels::cutile::tests::{fixture_output, fixture_output_for, split_copy};
     use crate::launches::tests::split_sum;
 
+    #[cfg(feature = "cuda-13")]
+    use crate::kernels::cutile::compiler::Compiler;
+    #[cfg(feature = "cuda-13")]
+    use crate::kernels::cutile::{Options, Target};
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::DeviceExtension;
+    #[cfg(feature = "cuda-13")]
+    use crate::xla::tests::cuda_client;
+
     use super::*;
-
-    #[test]
-    fn test_cu_tile_binding_new() {
-        let definition = split_copy(8);
-        let verified = definition.verify().unwrap();
-        let compiled = fixture_output_for(&verified);
-        let input = ArrayType::new_static(DataType::I64, [8]);
-        assert_eq!(validate(&verified, &compiled, [input].into_iter()), Ok(()));
-        let wrong = ArrayType::new_static(DataType::I64, [4, 2]);
-        assert!(matches!(validate(&verified, &compiled, [wrong].into_iter()), Err(Error::InvalidArgument { .. })));
-        assert!(matches!(validate(&verified, &compiled, std::iter::empty()), Err(Error::InvalidArgument { .. })));
-    }
-
-    #[test]
-    fn test_cu_tile_binding_new_rejects_aliases() {
-        let (definition, compiled) = fixture_output();
-        let inputs = definition.operation().parameter_input_types().cloned();
-        assert!(matches!(
-            validate(&definition.verify().unwrap(), &compiled, inputs),
-            Err(Error::InvalidArgument { message, .. }) if message.contains("separate inputs and outputs")
-        ));
-    }
-
-    #[test]
-    fn test_cu_tile_binding_new_rejects_different_body() {
-        let sum = split_sum(1 << 20, true);
-        let copy = split_sum(1 << 20, false);
-        let compiled = fixture_output_for(&sum.verify().unwrap());
-        let inputs = copy.operation().parameter_input_types().cloned();
-        assert!(matches!(
-            validate(&copy.verify().unwrap(), &compiled, inputs),
-            Err(Error::InvalidArgument { message, .. }) if message.contains("differ")
-        ));
-    }
 
     /// Use only the configured CUDA integration client and the local assembler.
     #[cfg(feature = "cuda-13")]
     fn binding() -> Option<CuTileBinding> {
-        use ryft_kernels::{KernelCompiler, KernelSchedule};
-        use ryft_xla::Session;
-
-        use crate::kernels::cutile::{Compiler, Options, Target};
-        use crate::xla::DeviceExtension;
-        use crate::xla::tests::cuda_client;
-
         if std::env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").as_deref() != Ok("1") {
             return None;
         }
@@ -679,6 +649,47 @@ mod tests {
         // SAFETY: The local compiler generated a complete copy. The test owns the only input and excludes capture,
         // donation and device resets throughout all submissions.
         Some(unsafe { CuTileBinding::new(&verified, compiled, vec![input]) }.unwrap())
+    }
+
+    #[test]
+    fn test_cu_tile_binding_new() {
+        let definition = split_copy(8);
+        let verified = definition.verify().unwrap();
+        let compiled = fixture_output_for(&verified);
+        let input = ArrayType::new_static(DataType::I64, [8]);
+        assert_eq!(validate(&verified, &compiled, [input].into_iter()), Ok(()));
+        let wrong = ArrayType::new_static(DataType::I64, [4, 2]);
+        for invalid in [vec![wrong], Vec::new()] {
+            assert!(matches!(
+                validate(&verified, &compiled, invalid.into_iter()),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == "cuTile definition, compiled parameter types or inputs differ",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_cu_tile_binding_new_rejects_aliases() {
+        let (definition, compiled) = fixture_output();
+        let inputs = definition.operation().parameter_input_types().cloned();
+        assert!(matches!(
+            validate(&definition.verify().unwrap(), &compiled, inputs),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "expected a local cuTile kernel with separate inputs and outputs",
+        ));
+    }
+
+    #[test]
+    fn test_cu_tile_binding_new_rejects_different_body() {
+        let sum = split_sum(1 << 20, true);
+        let copy = split_sum(1 << 20, false);
+        let compiled = fixture_output_for(&sum.verify().unwrap());
+        let inputs = copy.operation().parameter_input_types().cloned();
+        assert!(matches!(
+            validate(&copy.verify().unwrap(), &compiled, inputs),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "cuTile definition, compiled parameter types or inputs differ",
+        ));
     }
 
     #[cfg(feature = "cuda-13")]
@@ -705,7 +716,10 @@ mod tests {
     fn test_cu_tile_binding_shutdown() {
         let Some(mut binding) = binding() else { return };
         std::mem::forget(binding.submit().unwrap());
-        assert!(matches!(binding.submit(), Err(Error::Unavailable { .. })));
+        assert!(matches!(
+            binding.submit(),
+            Err(Error::Unavailable { message, .. }) if message == "a cuTile submission is still outstanding",
+        ));
         binding.shutdown().unwrap();
     }
 

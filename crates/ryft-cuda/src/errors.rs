@@ -4,6 +4,7 @@
 //! process-wide queue that callers can drain with [`Error::take_cleanup_errors`].
 
 use std::backtrace::Backtrace;
+use std::fmt::Display;
 use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
@@ -56,8 +57,8 @@ impl Error {
 
     /// Creates an integration error for a framework-owned CUDA resource.
     #[cfg(any(test, feature = "xla"))]
-    pub(crate) fn integration<M: Into<String>>(message: M) -> Self {
-        Self::Integration { message: message.into(), backtrace: Backtrace::capture().to_string() }
+    pub(crate) fn integration<M: Display>(message: M) -> Self {
+        Self::Integration { message: message.to_string(), backtrace: Backtrace::capture().to_string() }
     }
 
     /// Creates an error for a violated driver invariant.

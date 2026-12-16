@@ -218,51 +218,110 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_matrix_pipeline() {
+    fn test_ptx_kernel_matrix_pipeline() {
         let left = ArrayType::new_static(DataType::BF16, [256, 640]);
         let right = ArrayType::new_static(DataType::BF16, [640, 384]);
         let peer = product::definition::<2, 2, 3, 3>(&left, &right).unwrap();
-        let schedule = KernelSchedule::new().with_persistent_workers(NonZeroUsize::new(4).unwrap());
+        let three = NonZeroUsize::new(3).unwrap();
+        let schedule = KernelSchedule::new()
+            .with_persistent_workers(NonZeroUsize::new(4).unwrap())
+            .with_pipeline_stages(three)
+            .with_buffering_depth(three)
+            .with_producer_warps(NonZeroUsize::MIN);
         let binding = PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&peer, &schedule).unwrap();
+
         let launch = binding.artifact().launch_dimensions();
         assert_eq!(launch.grid(), [4, 1, 1]);
         assert_eq!(launch.block(), [192, 1, 1]);
-        assert_eq!(launch.dynamic_shared_memory_bytes(), 3 * 65536 + 80);
+        assert_eq!(launch.dynamic_shared_memory_bytes(), 3 * 65_536 + 80);
         assert_eq!(binding.tensor_maps(), [PtxTensorMap::new(2, [128, 64]), PtxTensorMap::new(1, [128, 64])]);
+
+        // The grid bound into the artifact must agree with the worker count at assembly time.
         let kernel = peer.definition().verify().unwrap();
         let target = Target::new(10, 0).unwrap();
         let options = Options::new().with_ptx(binding.clone());
         Assembly::new(&kernel, Some(&peer), target, &options, &schedule).unwrap();
-        assert!(Assembly::new(&kernel, Some(&peer), target, &options, &KernelSchedule::new()).is_err());
+        assert!(matches!(
+            Assembly::new(&kernel, Some(&peer), target, &options, &KernelSchedule::new()),
+            Err(Error::Invalid { message }) if message == "PTX grid differs from the verified launch grid",
+        ));
 
+        // Changing just the result depth separates the input and result completion barriers.
         let different = schedule.with_buffering_depth(NonZeroUsize::new(4).unwrap());
-        assert!(PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&peer, &different).is_err());
         let peer = product::definition::<2, 2, 3, 4>(&left, &right).unwrap();
         let other = PtxKernel::matrix_pipeline::<2, 2, 3, 4>(&peer, &different).unwrap();
         assert_ne!(binding.digest(), other.digest());
-        assert_eq!(other.artifact().launch_dimensions().dynamic_shared_memory_bytes(), 3 * 65536 + 120);
+        assert_eq!(other.artifact().launch_dimensions().dynamic_shared_memory_bytes(), 3 * 65_536 + 120);
     }
 
     #[test]
-    fn test_matrix_pipeline_validation() {
+    fn test_ptx_kernel_matrix_pipeline_contract() {
         let left = ArrayType::new_static(DataType::BF16, [256, 512]);
         let right = ArrayType::new_static(DataType::BF16, [512, 256]);
         let peer = product::definition::<2, 2, 2, 2>(&left, &right).unwrap();
         let schedule = KernelSchedule::new();
+        let binding = PtxKernel::matrix_pipeline::<2, 2, 2, 2>(&peer, &schedule).unwrap();
+        assert_eq!(binding.artifact().launch_dimensions().grid(), [4, 1, 1]);
+
+        assert!(matches!(
+            PtxKernel::matrix_pipeline::<4, 2, 2, 2>(&peer, &schedule),
+            Err(Error::Invalid { message })
+                if message == "expected a gathered left matrix followed by a matrix product",
+        ));
+        assert!(matches!(
+            PtxKernel::matrix_pipeline::<2, 3, 2, 2>(&peer, &schedule),
+            Err(Error::Invalid { message })
+                if message == "matrix pipelines require complete 128-element tiles and power-of-two row groups",
+        ));
+
+        // Each choice is valid by itself but differs from the staged program in one respect.
+        for result in [
+            PtxKernel::matrix_pipeline::<2, 1, 2, 2>(&peer, &schedule),
+            PtxKernel::matrix_pipeline::<2, 2, 3, 2>(&peer, &schedule),
+            PtxKernel::matrix_pipeline::<2, 2, 2, 3>(&peer, &schedule),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message })
+                    if message == "the verified program differs from the requested matrix pipeline",
+            ));
+        }
+    }
+
+    #[test]
+    fn test_ptx_kernel_matrix_pipeline_schedule() {
+        let left = ArrayType::new_static(DataType::BF16, [256, 512]);
+        let right = ArrayType::new_static(DataType::BF16, [512, 256]);
+        let peer = product::definition::<2, 2, 2, 2>(&left, &right).unwrap();
         let two = NonZeroUsize::new(2).unwrap();
         let five = NonZeroUsize::new(5).unwrap();
-        assert!(PtxKernel::matrix_pipeline::<2, 2, 2, 2>(&peer, &schedule).is_ok());
-        assert!(PtxKernel::matrix_pipeline::<2, 1, 2, 2>(&peer, &schedule).is_err());
-        assert!(PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&peer, &schedule).is_err());
-        assert!(PtxKernel::matrix_pipeline::<2, 2, 4, 4>(&peer, &schedule).is_err());
-        assert!(PtxKernel::matrix_pipeline::<4, 2, 2, 2>(&peer, &schedule).is_err());
+        let schedule = KernelSchedule::new().with_persistent_workers(five);
+        let binding = PtxKernel::matrix_pipeline::<2, 2, 2, 2>(&peer, &schedule).unwrap();
+        assert_eq!(binding.artifact().launch_dimensions().grid(), [4, 1, 1]);
+
+        for result in [
+            PtxKernel::matrix_pipeline::<2, 2, 0, 2>(&peer, &schedule),
+            PtxKernel::matrix_pipeline::<2, 2, 4, 2>(&peer, &schedule),
+            PtxKernel::matrix_pipeline::<2, 2, 2, 0>(&peer, &schedule),
+            PtxKernel::matrix_pipeline::<2, 2, 2, 5>(&peer, &schedule),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid { message }) if message == "unsupported Blackwell matrix pipeline schedule",
+            ));
+        }
+
+        // Even supported depths must match the requested pipeline.
         for invalid in [
-            KernelSchedule::new().with_pipeline_stages(five),
+            KernelSchedule::new().with_pipeline_stages(NonZeroUsize::MIN),
             KernelSchedule::new().with_producer_warps(two),
-            KernelSchedule::new().with_buffering_depth(five),
+            KernelSchedule::new().with_buffering_depth(NonZeroUsize::MIN),
             KernelSchedule::new().with_maximum_scratch_bytes(5),
         ] {
-            assert!(PtxKernel::matrix_pipeline::<2, 2, 2, 2>(&peer, &invalid).is_err());
+            assert!(matches!(
+                PtxKernel::matrix_pipeline::<2, 2, 2, 2>(&peer, &invalid),
+                Err(Error::Invalid { message }) if message == "unsupported Blackwell matrix pipeline schedule",
+            ));
         }
     }
 }

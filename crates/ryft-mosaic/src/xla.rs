@@ -288,8 +288,8 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_peer_exchange() {
-        // XLA supplies the remote input and routes the first result after the call. The adapter still has to
-        // permute interleaved references into the native input-then-output ABI.
+        /// Sends the local array and returns its difference from the remote array. XLA supplies the remote input
+        /// and routes the first result. The adapter must reorder the interleaved references so inputs precede outputs.
         #[kernel(crate = "ryft_kernels")]
         fn exchange(
             #[input(data_type = F32, rank = 1)] local: &Array,

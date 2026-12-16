@@ -88,9 +88,9 @@ pub trait ClientExtension {
 
 impl ClientExtension for Client<'_> {
     fn cuda_version(&self) -> Result<CudaVersion, Error> {
-        let platform_name = self
-            .platform_name()
-            .map_err(|error| Error::integration(format!("failed to query the PJRT client platform name: {error}")))?;
+        let platform_name = self.platform_name().map_err(|error| {
+            Error::integration(format_args!("failed to query the PJRT client platform name: {error}"))
+        })?;
 
         // Reject other platforms before querying or interpreting unrelated version metadata as a CUDA runtime version.
         if !platform_name.eq_ignore_ascii_case("cuda") {
@@ -101,8 +101,9 @@ impl ClientExtension for Client<'_> {
         }
 
         let platform_version = self.platform_version().map_err(|error| {
-            Error::integration(format!("failed to query the PJRT client platform version: {error}"))
+            Error::integration(format_args!("failed to query the PJRT client platform version: {error}"))
         })?;
+
         parse_cuda_version(&platform_version)
     }
 
@@ -139,7 +140,7 @@ impl DeviceExtension for Device<'_> {
             Ok(value) => Some(value),
             Err(PjrtError::NotFound { .. }) => None,
             Err(error) => {
-                return Err(Error::integration(format!(
+                return Err(Error::integration(format_args!(
                     "failed to query the PJRT device `compute_capability` attribute: {error}",
                 )));
             }
@@ -237,7 +238,7 @@ impl<'o> FfiExecutionContextExtension<'o> for FfiExecutionContext<'o> {
         // Use the invocation's stream so submission participates in the runtime's existing dependency ordering.
         let stream = self
             .stream()
-            .map_err(|error| Error::integration(format!("failed to get the XLA FFI CUDA stream: {error}")))?;
+            .map_err(|error| Error::integration(format_args!("failed to get the XLA FFI CUDA stream: {error}")))?;
 
         // SAFETY: The constructor rejects null and default handles. The caller keeps the stream live for `'o` or
         // confines a synthetic handle to a mock.
@@ -247,7 +248,7 @@ impl<'o> FfiExecutionContextExtension<'o> for FfiExecutionContext<'o> {
 }
 
 /// Parses the CUDA runtime version reported by the PJRT plugin in `platform_version`.
-pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, Error> {
+pub(crate) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, Error> {
     let trimmed = platform_version.trim();
     let digits = trimmed
         .get(..5)
@@ -259,7 +260,7 @@ pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, 
                 && version.bytes().all(|byte| byte.is_ascii_digit())
         })
         .ok_or_else(|| {
-            Error::integration(format!(
+            Error::integration(format_args!(
                 "invalid CUDA PJRT platform version `{platform_version}`, expected `CUDA <encoded-version>`",
             ))
         })?;
@@ -274,7 +275,7 @@ pub(super) fn parse_cuda_version(platform_version: &str) -> Result<CudaVersion, 
 fn parse_cuda_compute_capability(attribute: Option<&PjrtValue>) -> Result<CudaComputeCapability, Error> {
     match attribute {
         Some(PjrtValue::String(capability)) => CudaComputeCapability::from_str(capability),
-        Some(value) => Err(Error::integration(format!(
+        Some(value) => Err(Error::integration(format_args!(
             "invalid PJRT device `compute_capability` attribute {value}, expected a `<major>.<minor>` string",
         ))),
         None => Err(Error::invalid_argument("PJRT device does not report a CUDA `compute_capability` attribute")),

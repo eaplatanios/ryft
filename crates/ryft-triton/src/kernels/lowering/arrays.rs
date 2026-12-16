@@ -3,7 +3,7 @@
 use ryft_core::{
     ARG_MAX_OPERATION_NAME, Accuracy, Array, ArrayOperation, ArrayType, ComparisonDirection, DOT_OPERATION_NAME,
     DataType, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation, DotPrecision,
-    Operation as CoreOperation, ReduceOperation, ReductionKind,
+    Operation as CoreOperation, ProgramError, ReduceOperation, ReductionKind,
 };
 use ryft_mlir::dialects::triton::tt;
 use ryft_mlir::dialects::{arith, math};
@@ -422,8 +422,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.broadcast(block, operation, inputs[0], &types[0], broadcast.output_axes(), output)?
             }
             ArrayOperation::Transpose(operation) => {
-                let permutation =
-                    operation.permutation().normalize(output_shape.len()).map_err(ryft_core::ProgramError::from)?;
+                let permutation = operation.permutation().normalize(output_shape.len()).map_err(ProgramError::from)?;
 
                 // A scalar is represented by a native element. Only tensors can be operands of `tt.trans`.
                 if permutation.iter().copied().eq(0..output_shape.len()) {
@@ -700,6 +699,9 @@ fn float_comparison(direction: ComparisonDirection) -> arith::FloatingPointCompa
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda")]
+    use std::env::var;
+
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -709,7 +711,8 @@ mod tests {
     };
     use ryft_kernels::KernelSchedule;
     use ryft_macros::kernel;
-    use ryft_mlir::dialects::arith::CmpiOperation;
+    use ryft_mlir::dialects::arith::{CmpiOperation, CmpiOperationRef, IntegerComparisonPredicate};
+    use ryft_mlir::dialects::triton::tt::{END_ATTRIBUTE, START_ATTRIBUTE};
     use ryft_mlir::{Context, OpRef, OperationResultRef};
 
     #[cfg(feature = "cuda")]
@@ -795,8 +798,8 @@ mod tests {
             {
                 literals.push(attribute.signless_value());
             } else if name == "tt.make_range" {
-                literals.push(native.integer_attribute(tt::START_ATTRIBUTE)?.signless_value());
-                literals.push(native.integer_attribute(tt::END_ATTRIBUTE)?.signless_value());
+                literals.push(native.integer_attribute(START_ATTRIBUTE)?.signless_value());
+                literals.push(native.integer_attribute(END_ATTRIBUTE)?.signless_value());
             }
             names.push(name);
         }
@@ -885,8 +888,8 @@ mod tests {
 
         let operation = block.operations().unwrap().last().unwrap().unwrap();
         assert_eq!(operation.name().as_str().unwrap(), "arith.cmpi");
-        let comparison = unsafe { operation.cast::<arith::CmpiOperationRef>() }.unwrap();
-        assert_eq!(comparison.predicate().unwrap(), arith::IntegerComparisonPredicate::UnsignedLessThan);
+        let comparison = unsafe { operation.cast::<CmpiOperationRef>() }.unwrap();
+        assert_eq!(comparison.predicate().unwrap(), IntegerComparisonPredicate::UnsignedLessThan);
     }
 
     #[test]
@@ -1277,7 +1280,7 @@ mod tests {
             assert_eq!(lowered_module(&definition).matches("arith.maximumf").count(), 1);
 
             #[cfg(feature = "cuda")]
-            if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() == Some("1") {
+            if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() == Some("1") {
                 Compiler::new().compile(&kernel, &target, &options, &schedule).unwrap();
             }
         }
@@ -1399,7 +1402,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_lower_typed_arrays_native() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
 

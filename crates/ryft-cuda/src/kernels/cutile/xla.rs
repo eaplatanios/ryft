@@ -21,7 +21,8 @@ use ryft_kernels::VerifiedKernel;
 use ryft_pjrt::{VERSION, Value};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, CuTileExtension, Target};
+use crate::kernels::cutile::intrinsics::CuTileExtension;
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 use crate::xla::pjrt::parse_cuda_version;
 use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 
@@ -130,7 +131,7 @@ mod tests {
         cache_update, fixture_output, fixture_output_for, intrinsic_product, partial_matmul, split_copy,
     };
     use crate::launches::tests::split_sum;
-    use crate::xla::CudaEnvelope;
+    use crate::xla::tests::embedded_artifact;
 
     use super::*;
 
@@ -158,9 +159,10 @@ mod tests {
         assert_eq!(
             String::from_utf8(KernelCustomCallAdapter::<CompiledKernel>::configuration_key(&adapter).unwrap()).unwrap(),
             format!(
-                "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
+                "cuTile embedding 1; compiler schema {}; cutile_python_v2; \
                  CUDA envelope {} with binary image and effective input and output layouts; \
                  static i32 shapes and strides",
+                COMPILER_SCHEMA_VERSION,
                 CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             ),
         );
@@ -218,7 +220,7 @@ mod tests {
         let call = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
 
         // XLA provides functional buffers. Reconstructing the same call for direct use restores the span checks.
-        let (_, executable) = CudaEnvelope::from_operation(&call).unwrap();
+        let executable = embedded_artifact(&call);
         assert!(executable.input_snapshots().is_none());
         let (_, direct) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call).unwrap();
         assert!(direct.input_snapshots().is_some());

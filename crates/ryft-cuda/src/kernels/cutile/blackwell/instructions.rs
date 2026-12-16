@@ -471,3 +471,247 @@ fn advance(code: &mut String, count: u32) {
     )
     .unwrap();
 }
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    /// Five products per tile force the rings to carry their cursors across tile boundaries.
+    fn pipeline(inputs: u32, results: u32) -> MatrixPipeline {
+        MatrixPipeline { programs: 12, group: 4, columns: 3, steps: 5, inputs, results }
+    }
+
+    #[test]
+    fn test_matrix_pipeline_shared_bytes() {
+        // Two operand pairs occupy 128 KiB. Equal depths let one barrier signal both input and result completion.
+        let shared = pipeline(2, 2);
+        let Barriers { loaded, consumed, produced, released, allocation } = shared.barriers();
+        assert_eq!([loaded, consumed, produced, released, allocation], [131_072, 131_088, 131_088, 131_104, 131_120]);
+        assert_eq!(shared.shared_bytes(), 131_128);
+
+        let separate = pipeline(2, 3);
+        let Barriers { loaded, consumed, produced, released, allocation } = separate.barriers();
+        assert_eq!([loaded, consumed, produced, released, allocation], [131_072, 131_088, 131_104, 131_128, 131_152]);
+        assert_eq!(separate.shared_bytes(), 131_160);
+    }
+
+    #[test]
+    fn test_matrix_pipeline_coordinates() {
+        let coordinates = pipeline(2, 3).coordinates();
+        assert_eq!(
+            coordinates.lines().map(str::trim).collect::<Vec<_>>().join("\n"),
+            indoc! {"
+                shr.u32 tmp, index, 2;
+                rem.u32 col, tmp, 3;
+                div.u32 row, tmp, 3;
+                and.b32 tmp, index, 3;
+                mad.lo.u32 row, row, 4, tmp;"
+            },
+        );
+    }
+
+    #[test]
+    fn test_matrix_pipeline_source() {
+        // Allocate a power of two columns and release exactly the same allocation after the final block barrier.
+        for (results, columns) in [(1, 128), (2, 256), (3, 512), (4, 512)] {
+            let code = pipeline(2, results).source();
+            let allocation = code
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    line.starts_with("tcgen05.alloc.") || *line == "bar.sync 0;" || line.starts_with("tcgen05.dealloc.")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                allocation,
+                [
+                    format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [allocation], {columns};"),
+                    "bar.sync 0;".to_owned(),
+                    "bar.sync 0;".to_owned(),
+                    format!("tcgen05.dealloc.cta_group::1.sync.aligned.b32 tm, {columns};"),
+                ],
+            );
+        }
+
+        // Count this block's local steps before applying the shard offset to the program index.
+        let code = pipeline(2, 3).source();
+        let limits = code.lines().map(str::trim).skip_while(|line| !line.starts_with("sub.u32 tmp,")).take(5);
+        assert_eq!(
+            limits.collect::<Vec<_>>().join("\n"),
+            indoc! {"
+                sub.u32 tmp, 11, index;
+                div.u32 tmp, tmp, grid;
+                mad.lo.u32 limit, tmp, 5, 5;
+                ld.param.u32 tmp, [first_program];
+                add.u32 index, index, tmp;"
+            },
+        );
+    }
+
+    #[test]
+    fn test_matrix_pipeline_source_barriers() {
+        // Every result slot needs acknowledgements from all four consumer warps.
+        let shared = pipeline(2, 2).source();
+        let separate = pipeline(2, 3).source();
+        let initializers = |code: &str| {
+            code.lines()
+                .filter_map(|line| line.trim().strip_prefix("mbarrier.init.shared::cta.b64 "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert_eq!(
+            initializers(&shared),
+            indoc! {"
+                [tmp], 1;
+                [tmp+16], 1;
+                [tmp+32], 4;"
+            },
+        );
+        assert_eq!(
+            initializers(&separate),
+            indoc! {"
+                [ready+0], 1;
+                [ready+8], 1;
+                [done+0], 1;
+                [done+8], 1;
+                [result_ready+0], 1;
+                [result_ready+8], 1;
+                [result_ready+16], 1;
+                [ack+0], 4;
+                [ack+8], 4;
+                [ack+16], 4;"
+            },
+        );
+    }
+
+    #[test]
+    fn test_matrix_pipeline_copies() {
+        let mut code = String::new();
+        pipeline(2, 3).copies(&mut code);
+
+        // The left map advances along the contraction dimension and the right map along the column dimension.
+        let (_, transfers) = code.split_once("LOAD:").unwrap();
+        let (transfers, _) = transfers.split_once("add.u32 slot, slot, 1;").unwrap();
+        assert_eq!(
+            transfers.trim().lines().map(str::trim).collect::<Vec<_>>().join("\n"),
+            indoc! {"
+                mad.lo.u32 dst, slot, 65536, base;
+                mad.lo.u32 tmp, slot, 8, ready;
+                mbarrier.arrive.expect_tx.shared::cta.b64 _, [tmp], 65536;
+                mul.lo.u32 k, part, 128;
+                add.u32 k2, k, 64;
+                cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [a, {k, row}], [tmp];
+                add.u32 dst, dst, 16384;
+                cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [a, {k2, row}], [tmp];
+                add.u32 dst, dst, 16384;
+                cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [b, {col, k}], [tmp];
+                add.u32 dst, dst, 16384;
+                cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [dst], [b, {n2, k}], [tmp];"
+            },
+        );
+    }
+
+    #[test]
+    fn test_matrix_pipeline_products() {
+        // Each row gives the common period for one input depth and all four result depths.
+        for (inputs, periods) in [(1, [1, 2, 3, 4]), (2, [2, 2, 6, 4]), (3, [3, 6, 3, 12])] {
+            for (results, period) in (1..=4).zip(periods) {
+                let mut code = String::new();
+                pipeline(inputs, results).products(&mut code);
+
+                // Each product spans eight slices and crosses the swizzled half-tile boundary once. A block
+                // with a partial final period must be able to exit after any complete product.
+                assert_eq!(code.matches("tcgen05.mma.").count(), 8 * period);
+                assert_eq!(code.matches("add.u64 lhs, lhs, 1018; add.u64 rhs, rhs, 128;").count(), period);
+                assert_eq!(code.matches("@complete bra FINISH;").count(), period);
+
+                let shared = inputs == results;
+                assert_eq!(code.matches("tcgen05.commit.").count(), if shared { period } else { 2 * period });
+                assert_eq!(code.matches("xor.b32 phase, phase, 1;").count(), period / inputs as usize);
+                let flips = if shared { 0 } else { period / results as usize };
+                assert_eq!(code.matches("xor.b32 result_phase, result_phase, 1;").count(), flips);
+            }
+        }
+    }
+
+    #[test]
+    fn test_matrix_pipeline_products_independent_slots() {
+        let mut code = String::new();
+        pipeline(2, 3).products(&mut code);
+
+        // Reuse each operand pair only after its own completion. Check the result's previous generation before
+        // overwriting tensor memory and signal that same slot after issuing the product.
+        let mut steps = code.split("{ mov.u32 slot, ").skip(1);
+        for (input, result) in [(0, 0), (1, 1), (0, 2), (1, 0), (0, 1), (1, 2)] {
+            let step = steps.next().unwrap();
+            assert_eq!(step.lines().next().unwrap(), format!("{input};"));
+            let slots = step
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("mad.lo.u32 ") || line.starts_with("xor.b32 previous,"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                slots,
+                [
+                    "mad.lo.u32 tmp, slot, 8, ready;".to_owned(),
+                    format!("mad.lo.u32 tmp, {result}, 8, ack;"),
+                    "xor.b32 previous, result_phase, 1;".to_owned(),
+                    format!("mad.lo.u32 product, {result}, 128, tm;"),
+                    "mad.lo.u32 tmp, slot, 65536, base;".to_owned(),
+                    "mad.lo.u32 tmp, slot, 8, done;".to_owned(),
+                    format!("mad.lo.u32 tmp, {result}, 8, result_ready;"),
+                ],
+            );
+        }
+        assert_eq!(steps.next(), None);
+    }
+
+    #[test]
+    fn test_matrix_pipeline_reduction() {
+        let mut code = String::new();
+        pipeline(2, 3).reduction(&mut code);
+
+        // All four fragments must finish loading before the warp gives the slot back to the issuer.
+        let (reads, writes) = code.split_once("@leader mbarrier.arrive.shared::cta.b64 _, [tmp];").unwrap();
+        let fragments = reads.lines().filter_map(|line| line.split_once("[source+").map(|(_, offset)| offset));
+        assert_eq!(fragments.collect::<Vec<_>>(), ["0];", "64];", "1048576];", "1048640];"]);
+        assert_eq!(reads.matches("tcgen05.wait::ld.sync.aligned;").count(), 4);
+        assert_eq!(reads.matches("add.rn.f32x2 ").count(), 64);
+
+        // A lane owns two pairs of rows eight apart. Each column group advances by four pairs of `F32` values.
+        let (_, output) = writes.split_once("@more bra REDUCE;").unwrap();
+        let mut stores = output.lines().map(str::trim).filter(|line| line.starts_with("st.global."));
+        let mut register = 0;
+        for rows in [[0, 8], [16, 24]] {
+            for column in (0..512).step_by(32) {
+                for row in rows {
+                    let offset = row * 1536 + column;
+                    let expected = format!("st.global.cs.b64 [address+{offset}], total{register};");
+                    assert_eq!(stores.next().unwrap(), expected);
+                    register += 1;
+                }
+            }
+        }
+        assert_eq!(stores.next(), None);
+    }
+
+    #[test]
+    fn test_advance() {
+        let mut code = String::new();
+        advance(&mut code, 3);
+        assert_eq!(
+            code.lines().map(str::trim).collect::<Vec<_>>().join("\n"),
+            indoc! {"
+                add.u32 slot, slot, 1;
+                setp.eq.u32 wrap, slot, 3;
+                @wrap mov.u32 slot, 0;
+                @wrap xor.b32 phase, phase, 1;
+                add.u32 step, step, 1;"
+            },
+        );
+    }
+}

@@ -1520,11 +1520,21 @@ mod tests {
 
     #[test]
     fn test_plan_accumulators() {
+        /// How a loop body uses the incoming accumulator and returns its updated value.
         enum Update {
+            /// The addition consumes the accumulator once and returns the sum in the same position.
             Exclusive,
+
+            /// Both inputs to the addition are the incoming accumulator.
             RepeatedInput,
+
+            /// Two output positions receive the same sum.
             RepeatedOutput,
+
+            /// The body returns the original accumulator alongside the sum.
             Forwarded,
+
+            /// The sum and the other input trade output positions.
             Swapped,
         }
 
@@ -1563,12 +1573,24 @@ mod tests {
 
     #[test]
     fn test_scalar_views_dot() {
+        /// How the addition and the region outputs use the dot product.
         enum Consumer {
+            /// The product is the left-hand side input to the next addition.
             Left,
+
+            /// The product is the right-hand side input to the next addition.
             Right,
+
+            /// The addition uses the product for both inputs.
             Repeated,
+
+            /// The region returns the product alongside the sum.
             Escaping,
+
+            /// The addition broadcasts the single column of the product across three columns.
             Broadcast,
+
+            /// An exponential on the other input separates the dot product from the addition.
             Nonadjacent,
         }
 

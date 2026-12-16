@@ -14,6 +14,9 @@
 //! [`CudaKernelArtifact`] and [`CudaKernelLauncher`](crate::CudaKernelLauncher) retain responsibility for artifact
 //! loading and execution.
 //!
+//! With the `xla` feature, `CuTileCustomCallAdapter` embeds a compiled kernel in an XLA program. For repeated
+//! standalone launches, `CuTileBinding` pins resident XLA inputs and returns each result as a fresh XLA array.
+//!
 //! [Peer kernels](PeerKernel) use [unicast pointers] for immutable inputs and exclusive outputs on the other GPU.
 //! Compile them separately with [`Compiler::compile_peer`] on CUDA 13.5 or newer. Parameter positions count all inputs
 //! and outputs in declaration order. Restoring a [`CompiledPeerKernel`] checks every [`PeerBinding`], including the
@@ -168,9 +171,19 @@ pub mod lowering;
 pub mod ptx;
 pub mod tiles;
 
+#[cfg(feature = "xla")]
+pub mod execution;
+#[cfg(feature = "xla")]
+pub mod xla;
+
 pub use compiler::Compiler;
 pub use intrinsics::{CuTileExtension, TileIntrinsic, fma, mma};
 pub use ptx::{PtxKernel, PtxTensorMap};
+
+#[cfg(feature = "xla")]
+pub use execution::{CuTileBinding, CuTileSubmission};
+#[cfg(feature = "xla")]
+pub use xla::CuTileCustomCallAdapter;
 
 /// Compiler configuration, capability, subprocess, and artifact failures.
 #[derive(Debug, Error)]
@@ -1616,7 +1629,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Restores a structurally valid cuTile output for artifact and adapter tests.
-    pub(crate) fn fixture_output() -> (KernelDefinition, CompiledKernel) {
+    pub(super) fn fixture_output() -> (KernelDefinition, CompiledKernel) {
         let definition = definition(false);
         let verified = definition.verify().unwrap();
         let output = fixture_output_for(&verified);
@@ -1640,7 +1653,7 @@ pub(crate) mod tests {
     }
 
     /// The tiled product with partial rows, columns and contraction tiles from the experimental kernel suite.
-    pub(crate) fn partial_matmul() -> KernelDefinition {
+    pub(super) fn partial_matmul() -> KernelDefinition {
         #[kernel(crate = "ryft_kernels", requires = left.shape()[1] == right.shape()[0])]
         fn matmul(
             #[input(data_type = F32, rank = 2)] left: &ryft_core::Array,
@@ -1667,7 +1680,7 @@ pub(crate) mod tests {
     }
 
     /// A `BF16` product followed by an `F32` fused multiply-add, both staged as explicit cuTile intrinsics.
-    pub(crate) fn intrinsic_product() -> KernelDefinition<TileIntrinsic> {
+    pub(super) fn intrinsic_product() -> KernelDefinition<TileIntrinsic> {
         #[kernel(crate = "ryft_kernels", extension = TileIntrinsic)]
         fn multiply(
             #[input(data_type = BF16, rank = 2)] left: &Array,
@@ -1687,7 +1700,7 @@ pub(crate) mod tests {
     }
 
     /// Two clipped four-element tiles update only the selected six-element cache row.
-    pub(crate) fn cache_update() -> KernelDefinition {
+    pub(super) fn cache_update() -> KernelDefinition {
         #[kernel(crate = "ryft_kernels")]
         fn update_cache(
             #[input(data_type = I32, rank = 0)] row: &ryft_core::Array,

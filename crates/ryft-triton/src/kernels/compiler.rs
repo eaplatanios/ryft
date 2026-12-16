@@ -26,6 +26,7 @@ use ryft_xla_sys::triton::{
     RYFT_XLA_Triton_Compile, RYFT_XLA_Triton_Compile_Args, RYFT_XLA_Triton_Compile_Args_Destroy,
 };
 
+use crate::kernels::lowering::arrays::validate_dot;
 use crate::kernels::{
     COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
     lowering_sha256,
@@ -344,7 +345,7 @@ impl KernelCompiler for Compiler {
                         [instruction.inputs()[0], instruction.inputs()[1], instruction.outputs()[0]].map(|atom| {
                             <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().clone()
                         });
-                    Some(match lowering::validate_dot(dot, &[left, right], &output) {
+                    Some(match validate_dot(dot, &[left, right], &output) {
                         Ok(()) => KernelSetting::Applied("tt.dot".into()),
                         Err(error) => KernelSetting::Rejected { requested: "tt.dot".into(), reason: error.to_string() },
                     })
@@ -614,7 +615,10 @@ struct Metadata {
 
 /// Owns native compilation outputs through every error and cancellation path.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-struct NativeCompilation(RYFT_XLA_Triton_Compile_Args);
+struct NativeCompilation(
+    /// The borrowed input module and the owned buffers for diagnostics, the entry name, and the compiled artifact.
+    RYFT_XLA_Triton_Compile_Args,
+);
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 impl Drop for NativeCompilation {
@@ -625,7 +629,10 @@ impl Drop for NativeCompilation {
 }
 
 /// Owns the assembler version returned alongside process-lifetime source revision strings.
-struct NativeVersions(RYFT_XLA_Triton_Versions);
+struct NativeVersions(
+    /// Native version data. Only the assembler version buffer needs to be freed when the probe result is dropped.
+    RYFT_XLA_Triton_Versions,
+);
 
 impl Drop for NativeVersions {
     fn drop(&mut self) {
@@ -825,8 +832,14 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
 
 #[cfg(test)]
 mod tests {
+    use std::ptr::null;
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use std::env::var;
+
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+    use serde_json::to_vec;
 
     use ryft_core::{
         Array, ArrayIrType, ArrayIrValue, CustomCallOperation, DataType, DotAlgorithmPreset, InstructionId, Layout,
@@ -935,7 +948,7 @@ mod tests {
     #[test]
     fn test_compiler_from_configuration() {
         let configuration = recorded_configuration();
-        let bytes = serde_json::to_vec(&configuration).unwrap();
+        let bytes = to_vec(&configuration).unwrap();
         let restored = Compiler::from_configuration(&bytes).unwrap();
         assert!(matches!(restored.configuration, Configuration::Recorded(_)));
 
@@ -943,7 +956,7 @@ mod tests {
             let mut changed = configuration.clone();
             changed["versions"][field] = json!("unqualified");
             assert!(matches!(
-                Compiler::from_configuration(&serde_json::to_vec(&changed).unwrap()),
+                Compiler::from_configuration(&to_vec(&changed).unwrap()),
                 Err(Error::Invalid { message })
                     if message == "compiler installation differs from the qualified source and toolchain contract"
             ));
@@ -954,33 +967,33 @@ mod tests {
         {
             let mut changed = configuration.clone();
             changed[field] = value;
-            assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&changed).unwrap()),
+            assert!(matches!(Compiler::from_configuration(&to_vec(&changed).unwrap()),
                 Err(Error::Invalid { message }) if message == "invalid recorded compiler options"));
         }
 
         let mut invalid = configuration.clone();
         invalid["limits"]["maximum_tile_elements"] = json!(0);
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&invalid).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&invalid).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler options"));
 
         let mut cuda_12 = configuration.clone();
         cuda_12["versions"]["cuda_toolkit_version"] = json!(12090);
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&cuda_12).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&cuda_12).unwrap()),
             Err(Error::Invalid { message })
                 if message == "compiler installation differs from the qualified source and toolchain contract"));
         cuda_12["versions"]["assembler_version"] = json!("12.9.86");
-        assert!(Compiler::from_configuration(&serde_json::to_vec(&cuda_12).unwrap()).is_ok());
+        assert!(Compiler::from_configuration(&to_vec(&cuda_12).unwrap()).is_ok());
 
         let mut unknown = configuration.clone();
         unknown["schema"] = json!(COMPILER_SCHEMA_VERSION + 1);
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&unknown).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&unknown).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
 
         let mut rocm = configuration;
         rocm["target"] = json!(Target::Rocm { architecture: "gfx942".into() });
         rocm["versions"]["cuda_toolkit_version"] = json!(0);
         rocm["versions"]["assembler_version"] = json!("unavailable");
-        assert!(Compiler::from_configuration(&serde_json::to_vec(&rocm).unwrap()).is_ok());
+        assert!(Compiler::from_configuration(&to_vec(&rocm).unwrap()).is_ok());
 
         assert!(matches!(Compiler::from_configuration(&vec![b' '; 1024 * 1024 + 1]),
             Err(Error::Invalid { message }) if message == "compiler configuration exceeds 1 MiB"));
@@ -992,12 +1005,12 @@ mod tests {
     fn test_compiler_from_configuration_fields() {
         let mut configuration = recorded_configuration();
         configuration["unexpected"] = json!(true);
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
 
         // Replacing a required field preserves the field count.
         configuration.as_object_mut().unwrap().remove("maximum_scratch_bytes").unwrap();
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
     }
 
@@ -1005,11 +1018,11 @@ mod tests {
     fn test_compiler_from_configuration_lowering_digest() {
         let mut configuration = recorded_configuration();
         configuration.as_object_mut().unwrap().remove("lowering_sha256").unwrap();
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
 
         configuration["lowering_sha256"] = json!("0".repeat(64));
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
+        assert!(matches!(Compiler::from_configuration(&to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message })
                 if message == "recorded compiler configuration belongs to a different Triton lowering"));
     }
@@ -1054,7 +1067,7 @@ mod tests {
     #[test]
     fn test_compiler_configuration_key() {
         let configuration = recorded_configuration();
-        let bytes = serde_json::to_vec(&configuration).unwrap();
+        let bytes = to_vec(&configuration).unwrap();
         let compiler = Compiler::from_configuration(&bytes).unwrap();
         let target = Target::Cuda { major: 12, minor: 1 };
 
@@ -1417,7 +1430,7 @@ mod tests {
     #[test]
     fn test_compiler_compile() {
         let configuration = recorded_configuration();
-        let compiler = Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()).unwrap();
+        let compiler = Compiler::from_configuration(&to_vec(&configuration).unwrap()).unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let kernel = definition.verify().unwrap();
@@ -1495,7 +1508,7 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_compiler_compile_native() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
         let compiler = Compiler::new();
@@ -1554,7 +1567,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_compile_native_scratch_budget() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
         let compiler = Compiler::new();
@@ -1590,7 +1603,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_compile_native_output_limits() {
-        if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
+        if var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
         let compiler = Compiler::new();
@@ -1644,9 +1657,9 @@ mod tests {
     fn test_copy_native_bytes() {
         let bytes = [1, 2, 3];
         assert_eq!(unsafe { copy_native_bytes(bytes.as_ptr(), bytes.len(), 3) }.unwrap(), bytes);
-        assert_eq!(unsafe { copy_native_bytes(std::ptr::null(), 0, 3) }.unwrap(), Vec::<u8>::new());
+        assert_eq!(unsafe { copy_native_bytes(null(), 0, 3) }.unwrap(), Vec::<u8>::new());
 
-        for (pointer, size, maximum) in [(std::ptr::null(), 1, 3), (bytes.as_ptr(), 3, 2)] {
+        for (pointer, size, maximum) in [(null(), 1, 3), (bytes.as_ptr(), 3, 2)] {
             assert!(matches!(unsafe { copy_native_bytes(pointer, size, maximum) },
                 Err(Error::Artifact { message }) if message == "native output is null or exceeds its size limit"));
         }

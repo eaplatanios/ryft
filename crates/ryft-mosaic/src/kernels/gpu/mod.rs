@@ -1073,6 +1073,7 @@ mod tests {
 
     #[test]
     fn test_compiler_code_generation_key_ignored_wgmma() {
+        /// Reads and increments a tile when enabled and returns zeros otherwise.
         #[kernel(crate = "ryft_kernels")]
         fn conditional_tile(
             #[input(data_type = I32, rank = 1)] source: &Array,

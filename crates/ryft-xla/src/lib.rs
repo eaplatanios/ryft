@@ -97,11 +97,11 @@ pub use compilation::{
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
-pub use execution::{BoundKernel, ExecutionArguments, ExecutionError};
+pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
-    ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel,
-    DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
+    BoundKernel, ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension,
+    DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
     KernelCandidateReport, KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter,
     KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelSelectionOptions,
     KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget, KernelTuningError,
