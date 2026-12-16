@@ -2549,7 +2549,8 @@ impl KernelParser {
                         match PipelineArguments::parse(attribute) {
                             Ok(arguments) => {
                                 self.visit_expr(&arguments.bound);
-                                for option in arguments.window.iter().chain(&arguments.stages) {
+                                for option in arguments.window.iter().chain(&arguments.stages).chain(&arguments.results)
+                                {
                                     self.visit_expr(option);
                                 }
                             }
@@ -3335,15 +3336,18 @@ struct PipelineArguments {
 
     /// Maximum number of scratch slots, defaulting to two.
     stages: Option<syn::Expr>,
+
+    /// Maximum number of outstanding results when the first binding is a separate producer.
+    results: Option<syn::Expr>,
 }
 
 impl PipelineArguments {
-    /// Parse a single positional bound followed by named options in either order.
+    /// Parse a single positional bound followed by named options in any order.
     fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
         let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
         attribute.parse_args_with(|input: syn::parse::ParseStream| {
             let bound = input.parse().map_err(|_| invalid())?;
-            let mut arguments = Self { bound, window: None, stages: None };
+            let mut arguments = Self { bound, window: None, stages: None, results: None };
             while !input.is_empty() {
                 input.parse::<syn::Token![,]>().map_err(|_| invalid())?;
                 if input.is_empty() {
@@ -3353,7 +3357,13 @@ impl PipelineArguments {
                 let option = match name.unraw().to_string().as_str() {
                     "window" => &mut arguments.window,
                     "stages" => &mut arguments.stages,
-                    _ => return Err(syn::Error::new_spanned(name, "expected `window` or `stages` in kernel pipeline")),
+                    "results" => &mut arguments.results,
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            name,
+                            "expected `window`, `stages` or `results` in kernel pipeline",
+                        ));
+                    }
                 };
                 if option.is_some() {
                     return Err(syn::Error::new_spanned(&name, format!("duplicate kernel pipeline option `{name}`")));

@@ -93,8 +93,8 @@ the module in the last `use` statement and the values of `compiler` and `target`
 
 - **cuTile** requires the `cutile` feature of `ryft`. Set `RYFT_CUTILE_TILEIRAS` to the path of `tileiras` in a CUDA
   13.3 or newer installation with `ptxas` and `libnvvm`.
-- **Triton** requires the `triton` feature of `ryft` and a native archive with the CUDA compiler. On Linux, enable
-  `cuda-13` on `ryft` to select one for this target.
+- **Triton** requires the `triton` and `cuda` features of `ryft` and a native archive with the CUDA compiler for this
+  target. On Linux, `triton,cuda-13` enables both features and selects the CUDA 13 archive.
 
 Both compilers return a GPU artifact through `compiled.artifact()`. Replace the Mosaic assertion with
 `assert_eq!(compiled.parameter_types().len(), 2);` to check that the kernel takes one input and one output buffer. The
@@ -940,7 +940,7 @@ copy started in a loop body must finish in that body.
 
 For an explicit trace, [`KernelContextExtension::while_loop`][authoring] takes the bound, initial state and two
 closures. Ryft traces the predicate and body once each in separate contexts. Both receive the current state in the same
-order. Return a scalar `Boolean` from the predicate and the next state from the body. Each state slot keeps its type,
+order. Return a scalar Boolean from the predicate and the next state from the body. Each state slot keeps its type,
 and each reference must still identify the same allocation.
 
 ### Accumulating Matrix Products

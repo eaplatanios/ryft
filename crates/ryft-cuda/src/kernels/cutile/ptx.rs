@@ -417,7 +417,7 @@ mod tests {
             // Only read-only matrices can be mapped. Parameter 3 is the output and there is no parameter 4.
             (3, [128, 32]),
             (4, [128, 64]),
-            // BF16 rows must span a multiple of 16 bytes up to the 128-byte swizzle span.
+            // `BF16` rows must span a multiple of 16 bytes up to the 128-byte swizzle span.
             (2, [0, 64]),
             (2, [257, 64]),
             (2, [32, 0]),

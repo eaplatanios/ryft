@@ -1584,8 +1584,8 @@ mod tests {
 
     #[test]
     fn test_attention_configuration_lower_fused() {
-        // Qualifying causal BF16 attention uses the cuDNN fMHA ABI and preserves the causal mask, while the unmasked
-        // F16 form uses the same target with `NO_MASK`.
+        // Qualifying causal `BF16` attention uses the cuDNN fMHA ABI and preserves the causal mask, while the unmasked
+        // `F16` form uses the same target with `NO_MASK`.
         for (data_type, causal, mask_type, element_type) in
             [(DataType::BF16, true, "CAUSAL", "BF16"), (DataType::F16, false, "NO_MASK", "F16")]
         {
@@ -1819,7 +1819,7 @@ mod tests {
             .with_dropout_seed(i64::MAX);
         let module = lower(&training_program(configuration, input_structure, input_types), Some("cuda"))?;
 
-        // Both directions must receive the exact same seed, even when it exceeds the integer precision of f64.
+        // Both directions must receive the exact same seed, even when it exceeds the integer precision of `f64`.
         for target in ["__cudnn$fmhaSoftmaxDropout", "__cudnn$fmhaSoftmaxDropoutBackward"] {
             let custom_call = format!("stablehlo.custom_call @{target}(");
             let seed = format!("\\22seed\\22:\\22{}\\22", i64::MAX);

@@ -1,4 +1,4 @@
-//! Hopper WGMMA lowering with explicit F32 accumulation and 32-byte-swizzled shared-memory operands.
+//! Hopper WGMMA lowering with explicit `F32` accumulation and 32-byte-swizzled shared-memory operands.
 //!
 //! The [PTX instruction reference](https://docs.nvidia.com/cuda/parallel-thread-execution/#wgmma-mma) defines the
 //! operand shapes, descriptor encoding, asynchronous groups and accumulator register distribution. The compiler packs
@@ -19,7 +19,7 @@ use crate::kernels::gpu::{Error, WGMMA_GROUP_WIDTH};
 // TODO(eaplatanios): Review this module.
 
 /// Checks the WGMMA operand shapes and data types and returns the two flat shared buffer types. The operation must
-/// explicitly request F32 accumulation. The caller must provide one complete 128-thread warpgroup and align both
+/// explicitly request `F32` accumulation. The caller must provide one complete 128-thread warpgroup and align both
 /// allocations to 256 bytes.
 pub(super) fn requirements(
     operation: &DotOperation,
@@ -64,8 +64,8 @@ pub(super) fn requirements(
     ])
 }
 
-/// Checks scaled dot inference for BF16 operands and scales with explicit F32 accumulation. Packing into shared
-/// memory expands the scales and rounds each scaled operand to BF16.
+/// Checks scaled dot inference for `BF16` operands and scales with explicit `F32` accumulation. Packing into shared
+/// memory expands the scales and rounds each scaled operand to `BF16`.
 pub(super) fn scaled_requirements(
     operation: &ScaledDotOperation,
     inputs: &[ArrayType],
@@ -91,9 +91,9 @@ pub(super) fn scaled_requirements(
 }
 
 impl<'c, 't> Lowering<'c, 't> {
-    /// Packs operands into K-fastest 8-by-16 atoms, issues WGMMA groups and publishes the F32 accumulator after all
+    /// Packs operands into K-fastest 8-by-16 atoms, issues WGMMA groups and publishes the `F32` accumulator after all
     /// groups complete. `scratch` contains two 256-byte-aligned shared memrefs sized by [`requirements`]. `stages`
-    /// bounds outstanding committed groups and must be between one and eight. Packing expands each optional BF16
+    /// bounds outstanding committed groups and must be between one and eight. Packing expands each optional `BF16`
     /// scale along its operand's contracting dimension.
     pub(super) fn wgmma(
         &mut self,
@@ -139,7 +139,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     let scale_index = append(body, arith::addi(scale_start, scale_column, lowering.location)?)?;
                     let scale_value = lowering.load(body, scale, scale_index)?;
 
-                    // Multiply in F32 and round the scaled operand to BF16 before the matrix multiply.
+                    // Multiply in `F32` and round the scaled operand to `BF16` before the matrix multiply.
                     let float = lowering.context.float32_type();
                     let element = append(body, arith::extf(value, float, lowering.location)?)?;
                     let scale_value = append(body, arith::extf(scale_value, float, lowering.location)?)?;

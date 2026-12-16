@@ -5,10 +5,10 @@ use ryft::{
     Reshape, Sub, kernel,
 };
 
-/// Token offsets within each split and indices of splits and projection tiles must fit a U32 scalar.
+/// Token offsets within each split and indices of splits and projection tiles must fit a `U32` scalar.
 const MAX_INDEX: usize = u32::MAX as usize;
 
-/// Number of output channels one worker projects. Triton's BF16 dot requires at least sixteen columns.
+/// Number of output channels one worker projects. Triton's `BF16` dot requires at least sixteen columns.
 #[cfg(test)]
 pub(crate) const PROJECTION_TILE: usize = 16;
 
@@ -73,7 +73,7 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
     let key_pages = keys.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
     let value_pages = values.tiles([1, 1, keys.shape()[2], 128]).pad(0.0);
 
-    // The lowest finite f32 keeps the rescaling of an entirely empty split well-defined. Its two sums stay zero.
+    // The lowest finite `f32` keeps the rescaling of an entirely empty split well-defined. Its two sums stay zero.
     let mut maximum = full::<f32>([4, 1], -3.4028235e38);
     let mut normalizer = zeros::<f32>([4, 1]);
     let mut weighted = zeros::<f32>([4, 128]);
@@ -113,10 +113,10 @@ pub(crate) fn paged_decode<const BOUNDED: usize>(
     partials.store(weighted.reshape([1, 4, 1, 128]));
 }
 
-/// Processes all splits for four query heads in one program. Each worker owns its output until normalization.
-/// This avoids the three intermediate arrays and the second launch at the cost of less parallel work.
-/// The host validates live page numbers and lengths before submission, as for [`paged_decode`]. Empty splits
-/// contribute nothing. For more than two splits, the order of F32 additions can differ from [`merge`].
+/// Processes all splits for four query heads in one program. Each worker owns its output until normalization. This
+/// avoids the three intermediate arrays and the second launch at the cost of less parallel work. The host validates
+/// live page numbers and lengths before submission, as for [`paged_decode`]. Empty splits contribute nothing. For more
+/// than two splits, the order of `F32` additions can differ from [`merge`].
 ///
 /// # Parameters
 ///
@@ -197,9 +197,9 @@ pub(crate) fn fused_paged_decode(
 /// # Parameters
 ///
 ///   - `queries`, `keys`, `values`, `table`, `lengths`: The same inputs as [`fused_paged_decode`].
-///   - `weights`: BF16 output projection shaped `[hidden, 4 * groups * 128]`. Within each output channel
-///     the input channels are ordered by group, query head and then head channel.
-///   - `partials`: F32 contributions shaped `[batch, groups, hidden]`.
+///   - `weights`: `BF16` output projection shaped `[hidden, 4 * groups * 128]`. Within each output channel the input
+///     channels are ordered by group, query head and then head channel.
+///   - `partials`: `F32` contributions shaped `[batch, groups, hidden]`.
 #[cfg(test)]
 #[kernel(
     grid(row = queries.shape()[0], head = keys.shape()[0], tile = weights.shape()[0].div_ceil(PROJECTION_TILE)),
@@ -267,9 +267,9 @@ pub(crate) fn projected_paged_decode(
             merge_split(merged_maximum, merged_normalizer, merged_weighted, maximum, normalizer, weighted);
     }
 
-    // A full 512-channel weight tile and its transpose would exceed the shared memory budget on Mosaic.
-    // Select one query head at a time. Only that head contributes to the sum, so rounding its context to
-    // BF16 before the dot matches the standalone attention result.
+    // A full 512-channel weight tile and its transpose would exceed the shared memory budget on Mosaic. Select one
+    // query head at a time. Only that head contributes to the sum, so rounding its context to `BF16` before the dot
+    // matches the standalone attention result.
     let context = merged_weighted / merged_normalizer.max(1.0);
     let weight_tiles = weights.tiles([PROJECTION_TILE, 128]).pad(0.0);
     let mut projected = zeros::<f32>([1, PROJECTION_TILE]);
@@ -283,7 +283,7 @@ pub(crate) fn projected_paged_decode(
     partials.store(projected.reshape([1, 1, PROJECTION_TILE]));
 }
 
-/// Combines all group contributions in F32 before rounding the final [`projected_paged_decode`] result to BF16.
+/// Combines all group contributions in `F32` before rounding the final [`projected_paged_decode`] result to `BF16`.
 #[cfg(test)]
 #[kernel(
     grid(row = partials.shape()[0], tile = partials.shape()[2].div_ceil(PROJECTION_TILE)),
@@ -332,8 +332,8 @@ pub(crate) fn attend_page(
     (next, sum, partial)
 }
 
-/// Brings two contributions onto a common F32 scale only after their page dots. Using a previous split's
-/// maximum when rounding a page's weights to BF16 would change the result.
+/// Brings two contributions onto a common `F32` scale only after their page dots. Using a previous split's maximum when
+/// rounding a page's weights to `BF16` would change the result.
 #[kernel(inline)]
 fn merge_split(
     merged_maximum: &Array,
@@ -369,7 +369,7 @@ where
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;
 
-    // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
+    // `BF16` inputs let both matrix products use tensor cores. Keep their accumulators and the sums in `FP32`.
     let rescaled = weighted.mul(&scale)?;
     let contribution = weights.convert_element_type(DataType::BF16)?.dot_with_accumulation_type(
         valid_values,

@@ -50,8 +50,8 @@ enum Trial {
     Select { cuda: bool, reload: bool },
 }
 
-/// The decoder widens the grouped results and sums them over experts. Compiling just the
-/// widening can retain a BF16 round trip that XLA eliminates when it can see the reduction.
+/// The decoder widens the grouped results and sums them over experts. Compiling just the widening can retain a `BF16`
+/// round trip that XLA eliminates when it can see the reduction.
 #[derive(Copy, Clone)]
 enum Consumer {
     Standalone,
@@ -59,12 +59,12 @@ enum Consumer {
     Summed,
 }
 
-/// The ordinary GPU dot can round products to BF16 before reducing them. Keep every product
-/// representable even with that lowering. A prime period distinguishes successive matrix rows.
+/// The ordinary GPU dot can round products to `BF16` before reducing them. Keep every product representable even with
+/// that lowering. A prime period distinguishes successive matrix rows.
 const PERIOD: i32 = 61;
 
-/// Builds the full BF16 stack on the device from a runtime scalar. The largest fixture occupies 1.27 GiB.
-/// Only the contract selection test copies that stack to the host to supply an immutable tuning seed.
+/// Builds the full `BF16` stack on the device from a runtime scalar. The largest fixture occupies 1.27 GiB. Only the
+/// contract selection test copies that stack to the host to supply an immutable tuning seed.
 fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayCompilationTracer, ProgramError> {
     let indices = ArrayType::new_static(DataType::I32, [shape.iter().product()]);
     seed.domain()
@@ -76,10 +76,9 @@ fn weights(seed: &ArrayCompilationTracer, shape: [usize; 3]) -> Result<ArrayComp
         .reshape(shape)
 }
 
-/// Even rows have three terms whose sum depends on the order of F32 additions. Rotate their
-/// positions through columns whose activation is one. Vary the spacing in powers of two so that
-/// the three terms can fall in one, two or three accumulator lanes.
-/// Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
+/// Even rows have three terms whose sum depends on the order of `F32` additions. Rotate their positions through columns
+/// whose activation is one. Vary the spacing in powers of two so that the three terms can fall in one, two or three
+/// accumulator lanes. Odd rows have mixed signs, fractional products and a wider range of exponents on alternate pairs.
 fn rounding_weights(
     seed: &ArrayCompilationTracer,
     shape: [usize; 3],
@@ -172,8 +171,8 @@ fn rounding_differences(
     total
 }
 
-/// Checks the output against an independent contraction of the routed rows. Every partial sum fits
-/// exactly in F32 since 2,304 terms of magnitude at most 8 × 30 sum to less than 2²⁴ in any order.
+/// Checks the output against an independent contraction of the routed rows. Every partial sum fits exactly in `F32`
+/// since 2,304 terms of magnitude at most 8 × 30 sum to less than 2²⁴ in any order.
 fn check_output(
     output: &Array,
     input: &[bf16],
@@ -417,7 +416,7 @@ fn compare(
     Ok(mismatches)
 }
 
-/// The reference and direct programs receive the same three arguments and return only the final BF16 result.
+/// The reference and direct programs receive the same three arguments and return only the final `BF16` result.
 fn gate_up_region<'o>(
     name: &str,
     options: CompilationOptions,
@@ -431,9 +430,9 @@ fn gate_up_region<'o>(
     })
 }
 
-/// Register the two resident routes with identical activation and weight bytes. Qualify against the full
-/// ordinary BF16 output, including the cancellation triples and dense signed products. The coordinator
-/// receives immutable host seeds only during preparation. Repeated calls use the original device buffers.
+/// Register the two resident routes with identical activation and weight bytes. Qualify against the full ordinary
+/// `BF16` output, including the cancellation triples and dense signed products. The coordinator receives immutable host
+/// seeds only during preparation. Repeated calls use the original device buffers.
 fn select_gate_up(
     session: &Session,
     input: &Array,
@@ -604,7 +603,7 @@ fn test_append_on_cuda() -> Result<(), Box<dyn Error>> {
         options,
     )?
     .into_executable();
-    // Distinct raw patterns isolate the stores from upstream projections and BF16 rounding.
+    // Distinct raw patterns isolate the stores from upstream projections and `BF16` rounding.
     let pattern = |base: u16, count: u16| (0..count).flat_map(|i| (base + i).to_ne_bytes()).collect::<Vec<_>>();
     for (positions, mask) in [([0i32, 7], [true, true]), ([3, 2], [false, true]), ([-1, 8], [true, true])] {
         let sources = [

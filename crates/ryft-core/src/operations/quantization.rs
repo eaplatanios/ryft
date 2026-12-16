@@ -2,20 +2,20 @@
 //! [`BlockScaledDot`]. [`BlockQuantize`] represents a floating-point array as a [`BlockQuantizedValue`] with narrow
 //! elements, block scales, and an optional global scale. [`BlockDequantize`] reconstructs its values at a chosen
 //! precision, and [`ScaledDotOperation`] contracts such element and scale pairs as a generalized dot product of their
-//! dequantized values. Together they cover the NVFP4 format and the [Open Compute Project Microscaling Formats](
-//! https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
-//! (e.g., MXFP8) that low precision matrix units consume natively.
+//! dequantized values. Together they cover the `NVFP4` format and the [Open Compute Project Microscaling Formats](
+//! https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) (e.g., `MXFP8`) that low
+//! precision matrix units consume natively.
 //!
 //! [`BlockQuantize`] and [`BlockDequantize`] compose existing operations and inherit their transform rules.
 //! [`ScaledDotOperation`] supports eager arrays, staged programs, array IR projections, partial evaluation, and
-//! batching, and it intentionally has no differentiation rule. The XLA backend lowers it to cuDNN's block-scaled
-//! matrix product on CUDA where cuDNN supports the call and to the `xla.scaled_dot` composite otherwise.
-//! [`block_scaled_dot`] creates the differentiable training entry point, the analogue of `jax.nn.scaled_dot_general`,
-//! which quantizes unquantized inputs in its primal and implements both the JAX gradient policies and the NVFP4
-//! training recipe of NVIDIA (i.e., current global scaling, stochastic gradient rounding, random Hadamard transforms
-//! of the weight gradient inputs, and 16×16 weight scale tiles). It also covers recipes with one global scale per
-//! group of values (e.g., per row), with other [`BlockScaleRule`]s, and with backward passes that keep only the
-//! quantized forward inputs (refer to [`BlockScaledDotResidualPolicy`]).
+//! batching, and it intentionally has no differentiation rule. The XLA backend lowers it to cuDNN's block-scaled matrix
+//! product on CUDA where cuDNN supports the call and to the `xla.scaled_dot` composite otherwise. [`block_scaled_dot`]
+//! creates the differentiable training entry point, the analogue of `jax.nn.scaled_dot_general`, which quantizes
+//! unquantized inputs in its primal and implements both the JAX gradient policies and the `NVFP4` training recipe of
+//! NVIDIA (i.e., current global scaling, stochastic gradient rounding, random Hadamard transforms of the weight
+//! gradient inputs, and 16×16 weight scale tiles). It also covers recipes with one global scale per group of values
+//! (e.g., per row), with other [`BlockScaleRule`]s, and with backward passes that keep only the quantized forward
+//! inputs (refer to [`BlockScaledDotResidualPolicy`]).
 //!
 //! # Example
 //!
@@ -147,11 +147,11 @@ pub enum BlockScaleRule {
     /// The smallest power of two for which the largest magnitude of the block does not exceed the largest finite
     /// element (i.e., `max_abs(block) / element_max` rounded up to a power of two), so that no value of the block is
     /// clipped. It equals the [standard](Self::Standard) scale when the block maximum is at most `element_max` times
-    /// that scale, and twice the standard scale otherwise. This is the rule of the `quantize` helper of JAX and of
-    /// the MXFP8 weights of models that are released in that format. It requires `f8e8m0fnu` scales.
+    /// that scale, and twice the standard scale otherwise. This is the rule of the `quantize` helper of JAX and of the
+    /// `MXFP8` weights of models that are released in that format. It requires `f8e8m0fnu` scales.
     RoundUp,
 
-    /// The four-over-six rule of NVFP4. Every block also tries the scale `max_abs(block) / 4`, which maps its largest
+    /// The four-over-six rule of `NVFP4`. Every block also tries the scale `max_abs(block) / 4`, which maps its largest
     /// magnitude to the element `4` rather than to the largest finite element `6`, and thus spends the finer part of
     /// the element grid on the whole block. The block keeps that scale only when it reconstructs the block with a
     /// strictly smaller sum of absolute errors than the [standard](Self::Standard) scale does, both with rounding to
@@ -188,38 +188,38 @@ const BLOCK_QUANTIZE_NAME: &str = "block_quantize";
 /// [`ScaledDot::scaled_matmul`] does, while the default dimension numbers of [`ScaledDot::scaled_dot`] contract the
 /// penultimate dimension of the right-hand side input. [`BlockQuantize::block_quantize_with_options`] additionally
 /// places blocks along other axes, scales the input by a global scale first, and rounds stochastically. Its blocks may
-/// span several axes (e.g., the 16×16 weight tiles of the NVFP4 training recipe of NVIDIA), with one scale per tile.
+/// span several axes (e.g., the 16×16 weight tiles of the `NVFP4` training recipe of NVIDIA), with one scale per tile.
 ///
 /// The scale data type selects one of two standard microscaling recipes:
 ///
-///   - **`f8e4m3fn` Scales (i.e., the NVFP4 recipe of NVIDIA):** Set the scale of each block to `max_abs(block)
-///     / element_max`, where `element_max` is the largest finite magnitude of the element type (e.g., `6.0` for
+///   - **`f8e4m3fn` Scales (i.e., the `NVFP4` recipe of NVIDIA):** Set the scale of each block to `max_abs(block) /
+///     element_max`, where `element_max` is the largest finite magnitude of the element type (e.g., `6.0` for
 ///     `f4e2m1fn`), so that the largest element of each block quantizes to the top of the element grid. Scales are
-///     clamped to `[2^-9, 448]`, which spans the positive finite `f8e4m3fn` values, including subnormal ones. JAX
-///     does not clamp from below, so blocks whose scales round to zero there divide by zero, while here they use
-///     the smallest scale.
+///     clamped to `[2^-9, 448]`, which spans the positive finite `f8e4m3fn` values, including subnormal ones. JAX does
+///     not clamp from below, so blocks whose scales round to zero there divide by zero, while here they use the
+///     smallest scale.
 ///   - **`f8e8m0fnu` Scales (i.e., the [Open Compute Project (OCP) Microscaling (MX)](
-///     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) recipe; e.g., MXFP8 and
-///     MXFP4):** Set the shared scale of each block to the power of two `2^(floor(log2(max_abs(block))) - emax)`, where
-///     `emax` is the largest exponent of the element type (e.g., `2` for `f4e2m1fn`, `8` for `f8e4m3fn`, and `15` for
-///     `f8e5m2`), so that the largest element of each block lands in the top binade of the element type. Scales are
+///     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) recipe; e.g., `MXFP8` and
+///     `MXFP4`):** Set the shared scale of each block to the power of two `2^(floor(log2(max_abs(block))) - emax)`,
+///     where `emax` is the largest exponent of the element type (e.g., `2` for `f4e2m1fn`, `8` for `f8e4m3fn`, and `15`
+///     for `f8e5m2`), so that the largest element of each block lands in the top binade of the element type. Scales are
 ///     clamped to `[2^-126, 2^127]`. The upper bound is the largest `f8e8m0fnu` value, and the lower bound is the
-///     smallest normal `f32` value rather than the smallest `f8e8m0fnu` value `2^-127`, so that a backend that
-///     flushes subnormal values to zero cannot produce a zero scale, which `f8e8m0fnu` cannot represent.
+///     smallest normal `f32` value rather than the smallest `f8e8m0fnu` value `2^-127`, so that a backend that flushes
+///     subnormal values to zero cannot produce a zero scale, which `f8e8m0fnu` cannot represent.
 ///
 /// Both recipes divide each input value by the scale of its block after narrowing that scale to the scale type, which
 /// is exactly the scale that [`ScaledDotOperation`] dequantizes with. They then clamp the quotients to the finite range
-/// of the element type before converting them, so that dequantization reproduces the input up to the quantization
-/// error of the element type and no recipe relies on the overflow behavior of a floating-point conversion. The OCP MX
+/// of the element type before converting them, so that dequantization reproduces the input up to the quantization error
+/// of the element type and no recipe relies on the overflow behavior of a floating-point conversion. The OCP MX
 /// specification prescribes that clamp for the quotients between the largest finite magnitude and `2^(emax + 1)`, and
-/// in the NVFP4 recipe it absorbs the rounding of the scales. Blocks whose values are all zero (or tiny) and blocks
+/// in the `NVFP4` recipe it absorbs the rounding of the scales. Blocks whose values are all zero (or tiny) and blocks
 /// whose values are huge use the smallest and largest scale, respectively, instead of a zero or non-finite scale.
 /// Inputs must not contain NaN values, for which the results are unspecified and may differ across backends.
 ///
 /// The power of two `2^floor(log2(max_abs(block)))` of the MX recipe keeps only the exponent bits of the block maximum,
 /// so it is exact for every block maximum, including those just below a power of two. The `quantize` helper of JAX
 /// instead rounds `max_abs(block) / element_max` up to a power of two, which [`BlockScaleRule::RoundUp`] selects.
-/// [`BlockScaleRule::FourOverSix`] likewise selects a variant of the NVFP4 recipe.
+/// [`BlockScaleRule::FourOverSix`] likewise selects a variant of the `NVFP4` recipe.
 ///
 /// Both recipes round their scales and elements to the grids of the narrow types arithmetically (i.e., with exact
 /// power of two spacings derived from exponent bits) before converting them, so that every conversion is exact. This
@@ -263,7 +263,7 @@ pub trait BlockQuantize<T = <Self as Capability>::Universe>: Capability + Parame
     /// axis (e.g., two block axes form `block_size × block_size` tiles). `elements` has the shape of `self`, while
     /// `scales` has the shape of `self` with the extent of every block axis divided by `block_size`.
     ///
-    /// A `global_scale` divides `self` before the block scales are computed, as in the NVFP4 recipe, which scales
+    /// A `global_scale` divides `self` before the block scales are computed, as in the `NVFP4` recipe, which scales
     /// tensors both globally and per block, and as with the `global_scale` of the JAX `quantize` helper, so the
     /// dequantized value of an element is `element * scale * global_scale`. The returned representation retains this
     /// global scale so that [`BlockDequantize`] reconstructs the original magnitude. Uniform `rounding_noise` samples
@@ -813,8 +813,8 @@ where
     };
 
     let stored_scales = if scale_type == DataType::F8E4M3FN {
-        // NVFP4 linear scaling maps the block maximum to the largest finite magnitude of the element type,
-        // and the clamped scale rounds to the nearest `f8e4m3fn` value.
+        // `NVFP4` linear scaling maps the block maximum to the largest finite magnitude of the element type, and the
+        // clamped scale rounds to the nearest `f8e4m3fn` value.
         let scales = block_max.div(&fill(scale_value_type, element_format.max)?)?.clamp(
             &fill(&ArrayType::scalar(computation_type), smallest_scale)?,
             &fill(&ArrayType::scalar(computation_type), largest_scale)?,
@@ -2189,8 +2189,8 @@ const BLOCK_SCALED_DOT_NAME: &str = "block_scaled_dot";
 /// Element and scale formats of one input of a block-scaled matrix product, which [`BlockScaledDotConfiguration`]
 /// assigns to the left-hand side input, the right-hand side input, and/or the gradients. The scale data type selects
 /// the [`BlockQuantize`] recipe and the [`BlockScaleRule`] selects a variant of it. Formats with
-/// [`F8E4M3FN`](DataType::F8E4M3FN) scales (e.g., NVFP4) use a global scale in addition to their
-/// block scales. [`BlockScaledDot::call`] accepts or computes this global scale.
+/// [`F8E4M3FN`](DataType::F8E4M3FN) scales (e.g., `NVFP4`) use a global scale in addition to their block scales.
+/// [`BlockScaledDot::call`] accepts or computes this global scale.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockScaleFormat {
     /// Number of consecutive values along the contracting dimension that share one scale.
@@ -2215,21 +2215,21 @@ impl BlockScaleFormat {
         Self { block_size, element_type, scale_type, scale_rule: BlockScaleRule::Standard }
     }
 
-    /// Returns the NVFP4 format of NVIDIA, which has blocks of 16 [`F4E2M1FN`](DataType::F4E2M1FN) elements with
+    /// Returns the `NVFP4` format of NVIDIA, which has blocks of 16 [`F4E2M1FN`](DataType::F4E2M1FN) elements with
     /// [`F8E4M3FN`](DataType::F8E4M3FN) scales.
     #[inline]
     pub const fn nvfp4() -> Self {
         Self::new(16, DataType::F4E2M1FN, DataType::F8E4M3FN)
     }
 
-    /// Returns the OCP MXFP8 format, which has blocks of 32 [`F8E4M3FN`](DataType::F8E4M3FN) elements with
+    /// Returns the OCP `MXFP8` format, which has blocks of 32 [`F8E4M3FN`](DataType::F8E4M3FN) elements with
     /// [`F8E8M0FNU`](DataType::F8E8M0FNU) scales.
     #[inline]
     pub const fn mxfp8() -> Self {
         Self::new(32, DataType::F8E4M3FN, DataType::F8E8M0FNU)
     }
 
-    /// Returns the OCP MXFP4 format, which has blocks of 32 [`F4E2M1FN`](DataType::F4E2M1FN) elements wit
+    /// Returns the OCP `MXFP4` format, which has blocks of 32 [`F4E2M1FN`](DataType::F4E2M1FN) elements wit
     /// [`F8E8M0FNU`](DataType::F8E8M0FNU) scales.
     #[inline]
     pub const fn mxfp4() -> Self {
@@ -2269,7 +2269,7 @@ impl BlockScaleFormat {
     }
 
     /// Returns whether this format uses a global scale in addition to its block scales (i.e., whether it has
-    /// [`F8E4M3FN`](DataType::F8E4M3FN) scales), which corresponds to the NVFP4 format of NVIDIA.
+    /// [`F8E4M3FN`](DataType::F8E4M3FN) scales), which corresponds to the `NVFP4` format of NVIDIA.
     #[inline]
     pub fn has_global_scale(&self) -> bool {
         self.scale_type == DataType::F8E4M3FN
@@ -2287,19 +2287,19 @@ impl BlockScaleFormat {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlockScaledGlobalScaling {
     /// Global scales are optional inputs of [`BlockScaledDot::call`], and absent ones are `1`. This matches the
-    /// `global_scale` of the JAX `BlockScaleConfig`, whose default is `1`. Absent scales suit inputs whose block
-    /// maxima lie roughly within `[element_max · 2^-9, element_max · 448]` (e.g., `[6 · 2^-9, 6 · 448]` for NVFP4),
-    /// where `element_max` is the largest finite magnitude of the element type. In particular, quantized NVFP4
-    /// backward contractions usually need a gradient global scale (or [current](Self::Current) scaling), because
-    /// gradients are often much smaller and the smallest block scale flushes them to zero.
+    /// `global_scale` of the JAX `BlockScaleConfig`, whose default is `1`. Absent scales suit inputs whose block maxima
+    /// lie roughly within `[element_max · 2^-9, element_max · 448]` (e.g., `[6 · 2^-9, 6 · 448]` for `NVFP4`), where
+    /// `element_max` is the largest finite magnitude of the element type. In particular, quantized `NVFP4` backward
+    /// contractions usually need a gradient global scale (or [current](Self::Current) scaling), because gradients are
+    /// often much smaller and the smallest block scale flushes them to zero.
     #[default]
     Provided,
 
-    /// Every quantized tensor computes its global scale from its own current maximum magnitude `max_abs` as
-    /// `max_abs / (element_max · 448)`, so that the largest value maps to the largest finite element and scale
-    /// magnitudes. This is the default NVFP4 recipe of NVIDIA Transformer Engine, which never clips. The maximum is
-    /// local to each device shard inside manual regions, whereas Transformer Engine reduces it across the devices that
-    /// share a tensor (e.g., a tensor parallel group), so use provided scales where the shards must agree.
+    /// Every quantized tensor computes its global scale from its own current maximum magnitude `max_abs` as `max_abs /
+    /// (element_max · 448)`, so that the largest value maps to the largest finite element and scale magnitudes. This is
+    /// the default `NVFP4` recipe of NVIDIA Transformer Engine, which never clips. The maximum is local to each device
+    /// shard inside manual regions, whereas Transformer Engine reduces it across the devices that share a tensor (e.g.,
+    /// a tensor parallel group), so use provided scales where the shards must agree.
     Current,
 }
 
@@ -2325,7 +2325,7 @@ pub enum BlockScaledDotResidualPolicy {
 
 /// Value-independent semantics of a [`BlockScaledDot`], which [`block_scaled_dot`] creates. Unless overridden, the
 /// gradient format follows the left-hand side input format, and backward contractions are quantized when that format
-/// does not use global scales. [`Self::nvfp4_training`] selects the NVFP4 training recipe of NVIDIA.
+/// does not use global scales. [`Self::nvfp4_training`] selects the `NVFP4` training recipe of NVIDIA.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockScaledDotConfiguration {
     /// Contracting and batching dimension specification.
@@ -2391,11 +2391,11 @@ impl BlockScaledDotConfiguration {
         }
     }
 
-    /// Creates the NVFP4 training recipe of NVIDIA Transformer Engine, which uses NVFP4 for all three contractions with
-    /// [current](BlockScaledGlobalScaling::Current) global scaling, rounds gradients stochastically, applies the random
-    /// Hadamard transform to the weight gradient inputs, and uses 16×16 scale tiles for the right-hand side input,
-    /// which should be the weight (e.g., `y = x · Wᵀ` with `dimensions` contracting the last dimensions of `x` and
-    /// `W`). The gradient format is selected explicitly and is retained when the input formats change.
+    /// Creates the `NVFP4` training recipe of NVIDIA Transformer Engine, which uses `NVFP4` for all three contractions
+    /// with [current](BlockScaledGlobalScaling::Current) global scaling, rounds gradients stochastically, applies the
+    /// random Hadamard transform to the weight gradient inputs, and uses 16×16 scale tiles for the right-hand side
+    /// input, which should be the weight (e.g., `y = x · Wᵀ` with `dimensions` contracting the last dimensions of `x`
+    /// and `W`). The gradient format is selected explicitly and is retained when the input formats change.
     ///
     /// The recipe follows Transformer Engine in which tensors it quantizes and how, but not bit for bit. Global scales
     /// divide the input as in JAX, whereas Transformer Engine multiplies by reciprocals, so roundings can differ.
@@ -2416,8 +2416,8 @@ impl BlockScaledDotConfiguration {
 
     /// Returns this configuration with the provided output data type, which must be one of `bf16`, `f16`, `f32`, and
     /// `f64`. Forward contractions accumulate at it when it is `bf16`, `f32`, or `f64` and the left format has no
-    /// global scale. Otherwise, as for NVFP4, they accumulate at the computation type (i.e., `f64` when either input is
-    /// `f64`, and `f32` otherwise) and convert to it. JAX accumulates at the output type and rejects `f64` outputs.
+    /// global scale. Otherwise, as for `NVFP4`, they accumulate at the computation type (i.e., `f64` when either input
+    /// is `f64`, and `f32` otherwise) and convert to it. JAX accumulates at the output type and rejects `f64` outputs.
     #[inline]
     pub fn with_accumulation_type(mut self, accumulation_type: DataType) -> Self {
         self.accumulation_type = accumulation_type;
@@ -2535,8 +2535,8 @@ impl BlockScaledDotConfiguration {
     }
 
     /// Returns whether the backward contractions are quantized. Without an explicit override, gradient formats without
-    /// global scales (e.g., MXFP8 and MXFP4) select quantized backward contractions, and formats with global scales
-    /// (e.g., NVFP4) select unquantized backward contractions.
+    /// global scales (e.g., `MXFP8` and `MXFP4`) select quantized backward contractions, and formats with global scales
+    /// (e.g., `NVFP4`) select unquantized backward contractions.
     #[inline]
     pub fn quantized_backward(&self) -> bool {
         self.quantized_backward.unwrap_or(!self.gradient_format().has_global_scale())
@@ -2670,12 +2670,12 @@ pub struct BlockScaledDotResiduals<P: Parameter> {
     optional_inputs: [Vec<P>; 4],
 }
 
-/// Differentiable block-scaled generalized dot product, built by [`block_scaled_dot`]. It quantizes its
-/// unquantized inputs with [`BlockQuantize`] and contracts them with [`ScaledDot`] in its primal, and its reverse
-/// mode rule implements a quantization-aware gradient policy, which is how models train with block-scaled formats
-/// such as NVFP4 and MXFP8. It is the Ryft analogue of JAX's
-/// [`jax.nn.scaled_dot_general`](https://docs.jax.dev/en/latest/_autosummary/jax.nn.scaled_dot_general.html),
-/// and its rules are retained, so users only need to create it once and can then call it multiple times.
+/// Differentiable block-scaled generalized dot product, built by [`block_scaled_dot`]. It quantizes its unquantized
+/// inputs with [`BlockQuantize`] and contracts them with [`ScaledDot`] in its primal, and its reverse mode rule
+/// implements a quantization-aware gradient policy, which is how models train with block-scaled formats such as `NVFP4`
+/// and `MXFP8`. It is the Ryft analogue of JAX's
+/// [`jax.nn.scaled_dot_general`](https://docs.jax.dev/en/latest/_autosummary/jax.nn.scaled_dot_general.html), and its
+/// rules are retained, so users only need to create it once and can then call it multiple times.
 #[allow(clippy::type_complexity)]
 pub struct BlockScaledDot<D: Domain<Type = ArrayType>>
 where
@@ -2909,8 +2909,8 @@ where
 /// #     DotDimensionNumbers, EagerContext, Reduce, ReductionKind, Transpose, block_scaled_dot, differentiate_at,
 /// # };
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // NVFP4 with blocks of four values. Both contracting blocks below contain `6`, so their scales are `1`
-/// // and these grid values quantize exactly.
+/// // `NVFP4` with blocks of four values. Both contracting blocks below contain `6`, so their scales are `1` and these
+/// // grid values quantize exactly.
 /// let format = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
 /// let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), format);
 /// let function = block_scaled_dot::<EagerContext<Array, ArrayOperation<Array>>>(configuration)?;
@@ -2919,7 +2919,7 @@ where
 /// let output = function.call(lhs.clone(), rhs.clone(), None, None, None, None)?;
 /// assert_eq!(output.to_f64s(), vec![27.25]);
 ///
-/// // NVFP4 gradients use unquantized backward contractions by default.
+/// // `NVFP4` gradients use unquantized backward contractions by default.
 /// let (lhs_gradient, rhs_gradient) = differentiate_at((lhs.clone(), rhs.clone())).gradient(|(lhs, rhs)| {
 ///     function.call(lhs, rhs, None, None, None, None)?.reduce(&[0, 1], ReductionKind::Sum)
 /// })?;
@@ -3819,7 +3819,7 @@ impl<'o> BlockScaledDotRules<'o> {
     /// Sylvester Hadamard matrix `H` is the Kronecker product of four 2×2 Hadamard matrices, so the transform applies
     /// one 2×2 butterfly along each of the four bits of the position within a chunk. Every butterfly adds or subtracts
     /// two values, so the transform rounds identically on every backend, unlike a matrix product that may use reduced
-    /// precision (e.g., TF32 on GPUs).
+    /// precision (e.g., `TF32` on GPUs).
     fn hadamard_transform<V>(&self, value: &V, extent: usize) -> Result<V, ProgramError>
     where
         V: Value<Type = ArrayType> + Add + Broadcast + Div + Floor + Mul + Reduce + Rem + Reshape + Sub,
@@ -4128,9 +4128,9 @@ mod tests {
 
     #[test]
     fn test_block_quantize() {
-        // The NVFP4 recipe uses `f4e2m1fn` elements with `f8e4m3fn` scales `max_abs(block) / 6`. Every block below is a
-        // scaled copy of `f4e2m1fn` grid points whose scale is exactly representable in `f8e4m3fn`, so quantization is
-        // exact. The block whose values are all zero uses the smallest positive scale, `2^-9`.
+        // The `NVFP4` recipe uses `f4e2m1fn` elements with `f8e4m3fn` scales `max_abs(block) / 6`. Every block below is
+        // a scaled copy of `f4e2m1fn` grid points whose scale is exactly representable in `f8e4m3fn`, so quantization
+        // is exact. The block whose values are all zero uses the smallest positive scale, `2^-9`.
         let input = Array::matrix(
             2,
             8,
@@ -4201,8 +4201,9 @@ mod tests {
 
     #[test]
     fn test_block_quantize_saturation() {
-        // An NVFP4 block maximum above `6 · 448` would need a scale beyond the largest finite `f8e4m3fn` value, so the
-        // scale saturates at `448` and the quotients saturate at the largest element magnitude instead of becoming NaN.
+        // An `NVFP4` block maximum above `6 · 448` would need a scale beyond the largest finite `f8e4m3fn` value, so
+        // the scale saturates at `448` and the quotients saturate at the largest element magnitude instead of becoming
+        // NaN.
         let input = Array::vector(vec![6000.0f32, 3000.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
         let BlockQuantizedValue { elements, scales, .. } =
             input.block_quantize(4, DataType::F4E2M1FN, DataType::F8E4M3FN).unwrap();
@@ -5569,7 +5570,7 @@ mod tests {
         );
         assert_eq!(quantized.block_dequantize([-1], DataType::F32), Ok(input));
 
-        // The standard NVFP4 scale of the first block maps its maximum `4` to the element `6`, which leaves every
+        // The standard `NVFP4` scale of the first block maps its maximum `4` to the element `6`, which leaves every
         // other value off the element grid, while the scale `1` of the four-over-six rule reproduces the block. The
         // second block is exact only with its standard scale, and the third block is exact with both scales, so both
         // keep the standard scale, which the rule replaces only for a strictly smaller error.
@@ -8512,7 +8513,7 @@ mod tests {
         assert!(!overridden.quantized_backward());
         assert_eq!(overridden, configuration.with_lhs_format(mxfp8).with_gradient_format(nvfp4));
 
-        // The NVIDIA recipe sets its gradient format explicitly, so input format overrides keep NVFP4 gradients.
+        // The NVIDIA recipe sets its gradient format explicitly, so input format overrides keep `NVFP4` gradients.
         let recipe = BlockScaledDotConfiguration::nvfp4_training(dimensions)
             .with_lhs_format(mxfp8)
             .with_rhs_format(mxfp4);
@@ -8522,7 +8523,7 @@ mod tests {
 
     #[test]
     fn test_block_scaled_dot_configuration_nvfp4_training() {
-        // The NVIDIA recipe quantizes all three contractions with NVFP4 and current global scales, rounds gradients
+        // The NVIDIA recipe quantizes all three contractions with `NVFP4` and current global scales, rounds gradients
         // stochastically, transforms the weight gradient inputs, and tiles the scales of the weight.
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
         let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions.clone());
@@ -8540,7 +8541,7 @@ mod tests {
 
     #[test]
     fn test_block_scaled_dot() {
-        // Every block of four contracting values contains `6`, so NVFP4 scales are `1` and quantization is exact.
+        // Every block of four contracting values contains `6`, so `NVFP4` scales are `1` and quantization is exact.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
         let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4);
         let function = block_scaled_dot::<EagerArrayContext>(configuration.clone()).unwrap();
@@ -8577,7 +8578,7 @@ mod tests {
             Ok(expected.mul(&Array::matrix(2, 3, vec![2.0f32; 6]).unwrap()).unwrap()),
         );
 
-        // MXFP8 contractions accumulate at the output type directly, unless `ScaledDotOperation` cannot accumulate at
+        // `MXFP8` contractions accumulate at the output type directly, unless `ScaledDotOperation` cannot accumulate at
         // it, as for `f16`, where they accumulate at the computation type and convert afterwards.
         let mxfp8 = BlockScaleFormat::new(4, DataType::F8E4M3FN, DataType::F8E8M0FNU);
         let function = block_scaled_dot::<EagerArrayContext>(
@@ -8599,7 +8600,7 @@ mod tests {
             Ok(expected.convert_element_type(DataType::F16).unwrap()),
         );
 
-        // NVFP4 contractions accumulate at the computation type even without global scales and convert to the output
+        // `NVFP4` contractions accumulate at the computation type even without global scales and convert to the output
         // type afterwards, as in JAX (see `test_block_scaled_dot_staging`).
         let function = block_scaled_dot::<EagerArrayContext>(
             BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4)
@@ -8887,7 +8888,7 @@ mod tests {
         let configuration =
             BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4).with_lhs_format(mxfp8);
 
-        // Neither Hadamard input uses a global scale after the left format changes to MXFP8.
+        // Neither Hadamard input uses a global scale after the left format changes to `MXFP8`.
         assert_eq!(
             block_scaled_dot::<EagerArrayContext>(configuration.clone().with_hadamard_transform(true))
                 .map(|function| function.configuration().gradient_format()),
@@ -8909,7 +8910,7 @@ mod tests {
             )))),
         );
 
-        // An inherited NVFP4 gradient format accepts a provided gradient global scale.
+        // An inherited `NVFP4` gradient format accepts a provided gradient global scale.
         let function = block_scaled_dot::<EagerArrayContext>(
             BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), mxfp8)
                 .with_lhs_format(nvfp4)
@@ -9099,9 +9100,9 @@ mod tests {
     #[test]
     fn test_block_scaled_dot_grouped_global_scales() {
         // The second row of the left input and the second column of the right input exceed the largest value `6 · 448`
-        // that NVFP4 represents with a unit global scale, so they clip without global scales. A scale per row of the
-        // left input and per column of the right input brings every group into range, and all of the values are
-        // then exactly representable, so the output and the gradients equal those of the plain dot product.
+        // that `NVFP4` represents with a unit global scale, so they clip without global scales. A scale per row of the
+        // left input and per column of the right input brings every group into range, and all of the values are then
+        // exactly representable, so the output and the gradients equal those of the plain dot product.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
         let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4);
         let function = block_scaled_dot::<EagerArrayContext>(configuration).unwrap();
@@ -9148,7 +9149,7 @@ mod tests {
         let (lhs, rhs, seed) = (values(4, 8, 0.1), values(8, 4, 0.7), values(4, 4, 1.3));
 
         // The reference is built from the public quantization capabilities. The forward contraction and the residuals
-        // use the inputs quantized to NVFP4 along the contracting dimension.
+        // use the inputs quantized to `NVFP4` along the contracting dimension.
         let requantize = |value: &Array, axis: isize, noise: Option<&Array>| {
             value
                 .block_quantize_with_options(
@@ -9297,7 +9298,7 @@ mod tests {
 
     #[test]
     fn test_block_scaled_dot_differentiation_full_precision() {
-        // NVFP4 gradients default to unquantized backward contractions, which equal the gradients of the plain dot
+        // `NVFP4` gradients default to unquantized backward contractions, which equal the gradients of the plain dot
         // product, except that values that the forward quantization clipped receive zero gradients.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
         let configuration = BlockScaledDotConfiguration::new(DotDimensionNumbers::matmul(), nvfp4);
@@ -9339,7 +9340,7 @@ mod tests {
 
     #[test]
     fn test_block_scaled_dot_differentiation_full_precision_gradient_format() {
-        // Changing the left format to NVFP4 also selects its unquantized backward policy and clipping mask.
+        // Changing the left format to `NVFP4` also selects its unquantized backward policy and clipping mask.
         let mxfp8 = BlockScaleFormat::new(2, DataType::F8E4M3FN, DataType::F8E8M0FNU);
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
         let configuration =
@@ -9398,7 +9399,7 @@ mod tests {
 
     #[test]
     fn test_block_scaled_dot_differentiation_quantized_gradient_format() {
-        // The inherited MXFP8 gradient format uses blocks of two, including along the left free extent of two.
+        // The inherited `MXFP8` gradient format uses blocks of two, including along the left free extent of two.
         let nvfp4 = BlockScaleFormat::new(4, DataType::F4E2M1FN, DataType::F8E4M3FN);
         let mxfp8 = BlockScaleFormat::new(2, DataType::F8E4M3FN, DataType::F8E8M0FNU);
         let configuration =

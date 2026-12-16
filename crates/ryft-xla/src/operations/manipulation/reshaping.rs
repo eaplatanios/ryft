@@ -176,7 +176,7 @@ impl LowerableOperation for DynamicReshapeOperation {
         }
 
         if self.effects().classes().contains(EffectClass::OrderedAssertion) {
-            // Keep products on the checked host assertion path. Multiplying extents in i64 on the device could
+            // Keep products on the checked host assertion path. Multiplying extents in `i64` on the device could
             // overflow before the mismatch is diagnosed, or reject a valid empty shape with large other axes.
             let mut input_extents = Vec::with_capacity(input_type.rank());
             for (axis, dimension) in input_type.shape().dimensions().iter().enumerate() {
@@ -1189,7 +1189,7 @@ mod tests {
                 vec![(4, 4), (2, 2), (0, 0), (4, 3), (4, 0)]
             };
 
-            // Hidden i32 boundary extents describe the input's logical size separately from its four-element storage.
+            // Hidden `i32` boundary extents describe the input's logical size separately from its four-element storage.
             for (input_size, output_size) in cases {
                 let values = [i64::MAX, i64::MIN, 9_007_199_254_740_993, -9_007_199_254_740_993];
                 let inputs = vec![

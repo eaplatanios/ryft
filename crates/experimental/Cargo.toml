@@ -12,7 +12,7 @@ license.workspace = true
 
 [dependencies]
 ryft-cuda = { workspace = true, optional = true }
-ryft-triton = { workspace = true, optional = true }
+ryft-triton = { workspace = true, optional = true, features = ["cuda", "rocm", "xla"] }
 ryft-rocm = { workspace = true, optional = true }
 ryft-pjrt.workspace = true
 
@@ -32,7 +32,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [features]
-triton = ["dep:ryft-cuda", "dep:ryft-triton", "dep:ryft-rocm", "ryft-triton/xla"]
+triton = ["dep:ryft-cuda", "dep:ryft-triton", "dep:ryft-rocm"]
 cutile = ["dep:ryft-cuda", "ryft-cuda/cutile", "ryft-cuda/xla"]
 default = []
 cuda-12 = ["dep:ryft-cuda", "ryft-pjrt/cuda-12", "ryft-cuda/cuda-12"]

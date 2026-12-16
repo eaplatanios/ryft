@@ -1,4 +1,4 @@
-//! Warp-level NVFP4 fragments over explicit packed bytes and signed block scales.
+//! Warp-level `NVFP4` fragments over explicit packed bytes and signed block scales.
 
 use ryft_core::DataType;
 use ryft_mlir::dialects::{arith, llvm, scf};
@@ -9,9 +9,9 @@ use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape
 
 // TODO(eaplatanios): Review this module.
 
-/// Exact pinned LLVM intrinsic for the native 16-by-8-by-64 E2M1 / unsigned-E4M3 instruction. Mosaic's stable dialect
-/// decoder cannot reconstruct `mma.block_scale` attributes. The intrinsic retains the same typed operands and results
-/// without introducing an assembly interface or a second execution path.
+/// Exact pinned LLVM intrinsic for the native 16-by-8-by-64 `E2M1` / unsigned-`E4M3` instruction. Mosaic's stable
+/// dialect decoder cannot reconstruct `mma.block_scale` attributes. The intrinsic retains the same typed operands and
+/// results without introducing an assembly interface or a second execution path.
 const NVFP4_INTRINSIC: &str = "llvm.nvvm.mma.block.scale.m16n8k64.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
 
 /// Exact pinned ordered-metadata sparse intrinsic, with four packed A and B fragments and one metadata register.
@@ -20,7 +20,7 @@ const NVFP4_SPARSE_INTRINSIC: &str =
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Evaluates complete 16-by-8 tiles using one warp and 64-element contraction fragments. Admission checks source
-    /// types and shapes. Signed scale bits move into each matching FP4 block, while the instruction receives unsigned
+    /// types and shapes. Signed scale bits move into each matching `FP4` block, while the instruction receives unsigned
     /// scale magnitudes. Tensor scaling precedes the final accumulator add.
     pub(super) fn nvfp4(
         &mut self,
@@ -81,7 +81,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.nvfp4_product(block, inputs, output, tensor_scale, true)
     }
 
-    /// Shares fragment packing and final F32 scaling across the two explicitly selected native contracts.
+    /// Shares fragment packing and final `F32` scaling across the two explicitly selected native contracts.
     fn nvfp4_product(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -289,7 +289,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.barrier(block)
     }
 
-    /// Packs eight FP4 elements and folds their shared signed block-scale bit into the two nibbles of each byte.
+    /// Packs eight `FP4` elements and folds their shared signed block-scale bit into the two nibbles of each byte.
     fn nvfp4_fragment(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -327,7 +327,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(result)
     }
 
-    /// Packs four nonnegative E4M3 magnitudes in contraction-block order for the hardware scale operand.
+    /// Packs four nonnegative `E4M3` magnitudes in contraction-block order for the hardware scale operand.
     fn nvfp4_scales(
         &self,
         block: &mut DetachedBlock<'c, 't>,

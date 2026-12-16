@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sums or exchanges the arrays around an ordinary local kernel call and owns all intermediate buffers.
 - Added `Array::from_host_reader` to read only the elements needed by local shards and upload them in bounded chunks.
   `Array::from_host_chunk_reader` supplies the ranges of each upload together so readers can combine storage requests.
+- Added `Array::with_addressable_buffers` to import fresh buffers with an existing array's type and placement.
+- Added `PreparedKernel::bind` and `LoadedKernel::bind` to reuse placed input buffers across `BoundKernel::submit`
+  calls. A binding never donates an input. Each call tracks its own completion and producer failures.
 
 ### Changed
 

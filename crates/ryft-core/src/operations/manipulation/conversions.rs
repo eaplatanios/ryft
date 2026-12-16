@@ -3493,7 +3493,7 @@ mod tests {
 
     #[test]
     fn test_array_convert_element_type_low_precision() {
-        // Preserve low integer bits when rounding across a BF16 midpoint.
+        // Preserve low integer bits when rounding across a `BF16` midpoint.
         let value = (1u64 << 60) + (1u64 << 52) + 1;
         let rounded = Array::scalar(value).unwrap().convert_element_type(DataType::BF16).unwrap();
         assert_eq!(rounded.elements::<bf16>().unwrap()[0].to_bits(), 0x5d81);
@@ -3664,7 +3664,7 @@ mod tests {
 
     #[test]
     fn test_array_bitcast_element_type_sub_byte() {
-        // FP6 occupies padded host bytes, but only its six meaningful bits participate in reinterpretation.
+        // `FP6` occupies padded host bytes, but only its six meaningful bits participate in reinterpretation.
         let encodings = (0u8..64).collect::<Vec<_>>();
         for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
             let input = Array::from_logical_bytes(ArrayType::new_static(data_type, [64]), &encodings).unwrap();

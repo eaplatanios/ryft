@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(unreduced.cotangent(), Ok(reduced.clone()));
         assert_eq!(reduced.cotangent(), Ok(unreduced.clone()));
 
-        // E8M0 arrays use F32 cotangent elements while also transforming sharding and preserving other metadata.
+        // `E8M0` arrays use `F32` cotangent elements while also transforming sharding and preserving other metadata.
         let e8m0 = unreduced
             .with_data_type(F8E8M0FNU)
             .with_layout(Layout::Strided(StridedLayout::new(vec![1])))

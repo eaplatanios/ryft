@@ -1485,7 +1485,7 @@ mod tests {
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
         assert_eq!(format_print_buffer("p", None, &predicates, FfiBufferMemory::Host)?, "p: [false, true]");
 
-        // Hand-written FFI calls can contain f32 values that require rounding or saturation in the logical format.
+        // Hand-written FFI calls can contain `f32` values that require rounding or saturation in the logical format.
         let dimensions = [2, 2];
         let bytes = values_to_bytes(&[0.75f32, -0.0, f32::NAN, -10.0]);
         let floats = ffi_buffer(FfiBufferType::F32, &bytes, &dimensions);

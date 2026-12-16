@@ -29,10 +29,10 @@ impl CuTileExtension for NoKernelExtension {
 /// Arithmetic instructions available directly in a kernel or through a custom [extension](CuTileExtension).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TileIntrinsic {
-    /// Elementwise fused multiply-add on equally shaped F32 arrays, with a single rounding.
+    /// Elementwise fused multiply-add on equally shaped `F32` arrays, with a single rounding.
     Fma,
 
-    /// Matrix multiplication of F16 or BF16 tiles into an F32 accumulator, with native MMA rounding.
+    /// Matrix multiplication of `F16` or `BF16` tiles into an `F32` accumulator, with native MMA rounding.
     Mma,
 }
 

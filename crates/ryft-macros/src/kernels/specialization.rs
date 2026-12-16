@@ -238,10 +238,11 @@ mod tests {
         );
         for (options, expected) in [
             (quote!(), "kernel `#[pipeline(...)]` requires one static extent"),
-            (quote!(4, depth = 2), "expected `window` or `stages` in kernel pipeline"),
+            (quote!(4, depth = 2), "expected `window`, `stages` or `results` in kernel pipeline"),
             (quote!(4, window = 2, window = 3), "duplicate kernel pipeline option `window`"),
             (quote!(4, stages = 1, stages = 2), "duplicate kernel pipeline option `stages`"),
             (quote!(4, window = size!()), "kernel body macros are unsupported"),
+            (quote!(4, results = 1 + size!()), "kernel body macros are unsupported"),
             (quote!(4, stages = 1 + size!()), "kernel body macros are unsupported"),
             (
                 quote!(

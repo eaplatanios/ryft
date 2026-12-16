@@ -503,7 +503,7 @@ fn snapshot(cache: &Inkling2Cache<Array>) -> Result<Inkling2Cache<HostArray>, ry
     cache.clone().try_map_parameters(|array| array.copy_to_host())
 }
 
-/// Tests the BF16 histories and cache entries without converting the snapshot into another full cache.
+/// Tests the `BF16` histories and cache entries without converting the snapshot into another full cache.
 fn finite_state(cache: &Inkling2Cache<HostArray>) -> bool {
     cache.parameters().all(|array| {
         array.r#type().data_type() == DataType::I32
@@ -587,8 +587,8 @@ fn stage_step(
     }
 }
 
-/// Compile selection separately so consuming logits on the device cannot change the decoder's BF16 lowering.
-/// For greedy decoding the maximum log probability is exactly the selected token's model log probability.
+/// Compile selection separately so consuming logits on the device cannot change the decoder's `BF16` lowering. For
+/// greedy decoding the maximum log probability is exactly the selected token's model log probability.
 fn compile_greedy(
     session: &Session,
     decoder: Step,
@@ -1103,8 +1103,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if greedy_steps.is_some_and(|steps| steps == 0 || lengths.iter().any(|&length| steps > capacity - length)) {
         return Err("greedy steps must be positive and fit after every prefix".into());
     }
-    // The append comparison includes F32 attention contractions in both BF16 decoders. Preserve the original
-    // arithmetic for standalone BF16 and projection benchmarks unless the caller requests a matching control.
+    // The append comparison includes `F32` attention contractions in both `BF16` decoders. Preserve the original
+    // arithmetic for standalone `BF16` and projection benchmarks unless the caller requests a matching control.
     let precision = precision.unwrap_or(if compute_type == DataType::F32 || append_kernel {
         DotInputPrecision::Highest
     } else {

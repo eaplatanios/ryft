@@ -1,9 +1,9 @@
 //! Import and export of Inkling 2 decoder parameters in the array layout of Inkling 2 release checkpoints.
 //!
 //! A release checkpoint stores most arrays as `bf16` or `f32` arrays and the two projections of the experts of every
-//! layer in a packed block-scaled format, which is NVFP4 for the leading layers and MXFP8 for the remaining ones
+//! layer in a packed block-scaled format, which is `NVFP4` for the leading layers and `MXFP8` for the remaining ones
 //! (refer to the [`codecs`](ryft_checkpoints::codecs) module for both formats). A packed projection named `w` comes
-//! with the block scales `w_scale` and, for NVFP4, with the per expert largest magnitudes `w_amax` and the scalar
+//! with the block scales `w_scale` and, for `NVFP4`, with the per expert largest magnitudes `w_amax` and the scalar
 //! `w_outer_scale_denominator`, whose quotient is the outer scale of an expert. Packed projections have the layout
 //! `[experts, outputs, inputs]` with blocks along the input axis.
 //!
@@ -156,10 +156,10 @@ enum StorageFormat {
     /// Floating-point array with the shape of the leaf.
     Floating,
 
-    /// Packed NVFP4 projection with its block scales, per expert largest magnitudes, and outer scale denominator.
+    /// Packed `NVFP4` projection with its block scales, per expert largest magnitudes, and outer scale denominator.
     Nvfp4,
 
-    /// MXFP8 projection with its block scale exponents.
+    /// `MXFP8` projection with its block scale exponents.
     Mxfp8,
 }
 
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn test_inkling2_importer_import_packed_experts() {
-        // Packs the expert projections of one NVFP4 layer and of one MXFP8 layer the way a release stores them, and
+        // Packs the expert projections of one `NVFP4` layer and of one `MXFP8` layer the way a release stores them, and
         // checks that importing them yields exactly the values that the packed arrays represent.
         let configuration = test_configuration();
         let decoder = test_decoder(&configuration);

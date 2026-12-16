@@ -106,7 +106,7 @@ pub trait MmaSyncOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
             .collect()
     }
 
-    /// Returns whether TF32 execution is enabled.
+    /// Returns whether `TF32` execution is enabled.
     fn tf32_enabled(&self) -> bool {
         self.has_attribute(TF32_ENABLED_ATTRIBUTE)
     }
@@ -191,7 +191,7 @@ pub trait MmaSparseSyncOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         Ok(self.integer_attribute(SPARSITY_SELECTOR_ATTRIBUTE)?.signless_value())
     }
 
-    /// Returns whether TF32 execution is enabled.
+    /// Returns whether `TF32` execution is enabled.
     fn tf32_enabled(&self) -> bool {
         self.has_attribute(TF32_ENABLED_ATTRIBUTE)
     }

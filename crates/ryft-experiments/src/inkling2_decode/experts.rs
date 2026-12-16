@@ -1,6 +1,6 @@
-//! Single-token BF16 projections of selected experts. Routes remain device inputs and the full stack of
-//! weights stays in its original row-major layout. Each program produces a disjoint tile of one expert's
-//! output. It never writes the weights or allocates storage for a gathered matrix.
+//! Single-token `BF16` projections of selected experts. Routes remain device inputs and the full stack of weights stays
+//! in its original row-major layout. Each program produces a disjoint tile of one expert's output. It never writes the
+//! weights or allocates storage for a gathered matrix.
 
 use ryft_core::{
     ArrayElement, ArrayType, ConvertElementType, DataType, Memory, ProgramError, Reshape, Transpose, TypeError, Typed,
@@ -29,17 +29,16 @@ const DEFAULT_DEPTH: usize = 128;
 /// cuTile accepts signed 32-bit element counts, extents and strides.
 const MAX_ELEMENTS: usize = i32::MAX as usize;
 
-/// Directly contracts the selected gate and up projections during one-token decoding. Optionally also
-/// contracts the selected down projections, which receive a different activation vector for each slot.
-/// The caller supplies the model's sorted I32 routes and dense BF16 operands. Both projections accumulate
-/// in F32 and return BF16 results. The profiled down kernels round each product to BF16 before summing
-/// and expose the F32 sum to XLA so it can simplify the final conversion as in the ordinary step.
-/// The reductions follow the one-token Spark profiles. Other shapes, devices or library algorithms may
-/// round products or combine partial sums differently.
+/// Directly contracts the selected gate and up projections during one-token decoding. Optionally also contracts the
+/// selected down projections, which receive a different activation vector for each slot. The caller supplies the
+/// model's sorted `I32` routes and dense `BF16` operands. Both projections accumulate in `F32` and return `BF16`
+/// results. The profiled down kernels round each product to `BF16` before summing and expose the `F32` sum to XLA so it
+/// can simplify the final conversion as in the ordinary step. The reductions follow the one-token Spark profiles. Other
+/// shapes, devices or library algorithms may round products or combine partial sums differently.
 ///
-/// Use this projector with the [cuTile compiler binding](super::binding) on one CUDA device. Dense projections
-/// and the optional ordinary down projection use [`FloatingExpertProjector`] at BF16. Select that projector
-/// directly for other precisions, transformations, layouts and unsupported configurations.
+/// Use this projector with the [cuTile compiler binding](super::binding) on one CUDA device. Dense projections and the
+/// optional ordinary down projection use [`FloatingExpertProjector`] at `BF16`. Select that projector directly for
+/// other precisions, transformations, layouts and unsupported configurations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectExpertProjector {
     /// Computes projections outside the selected cuTile region.
@@ -179,9 +178,9 @@ fn stage(
     output.convert_element_type(DataType::BF16)?.transpose([1, 0, 2])
 }
 
-/// Match the XLA contraction for each measured Spark profile. Mini gate and up uses cuBLASLt.
-/// The remaining profiled contractions fuse a BF16 multiply with an F32 reduction. The vector
-/// width and the number of warps that contribute to each row determine the order of additions.
+/// Match the XLA contraction for each measured Spark profile. Mini gate and up uses cuBLASLt. The remaining profiled
+/// contractions fuse a `BF16` multiply with an `F32` reduction. The vector width and the number of warps that
+/// contribute to each row determine the order of additions.
 fn definition(
     input: &ArrayType,
     weights: &ArrayType,
@@ -200,12 +199,11 @@ fn definition(
     define(input, weights, indices)
 }
 
-/// Each block covers `ROWS` rows and loads `UNROLL` tiles of `DEPTH` columns per iteration.
-/// A nonzero `WARPS` reproduces the corresponding XLA reduction of BF16 products. It describes
-/// the logical addition order only. cuTile determines the physical thread mapping. With zero
-/// warps the contraction accumulates full-precision products in interleaved partial sums.
-/// The route selects the matrix, while the slot selects the activation when the vectors are grouped.
-/// Clip signed indices before converting to unsigned tile coordinates to match the ordinary gather.
+/// Each block covers `ROWS` rows and loads `UNROLL` tiles of `DEPTH` columns per iteration. A nonzero `WARPS`
+/// reproduces the corresponding XLA reduction of `BF16` products. It describes the logical addition order only. cuTile
+/// determines the physical thread mapping. With zero warps the contraction accumulates full-precision products in
+/// interleaved partial sums. The route selects the matrix, while the slot selects the activation when the vectors are
+/// grouped. Clip signed indices before converting to unsigned tile coordinates to match the ordinary gather.
 #[kernel(
     crate = "ryft_kernels",
     inline_helpers(reduce_lanes),
@@ -280,7 +278,7 @@ fn project<T: ArrayElement, const ROWS: usize, const DEPTH: usize, const UNROLL:
     output.store(sum.reshape([1, 1, ROWS]) as T);
 }
 
-/// Pair lanes at distances 16, 8, 4, 2 and 1. Each two-element reduction fixes one F32 addition.
+/// Pair lanes at distances 16, 8, 4, 2 and 1. Each two-element reduction fixes one `F32` addition.
 #[kernel(inline, crate = "ryft_kernels")]
 fn reduce_lanes<const ROWS: usize>(partials: &Array) -> Array {
     let a = partials.reshape([ROWS, 2, 16]).sum([1]);
@@ -408,9 +406,9 @@ mod tests {
         for (grouped, selected, rows, depth) in
             [(false, 2, 64, 32), (false, 8, 128, 128), (true, 2, 32, 32), (true, 8, 128, 64)]
         {
-            // The product in column 3 rounds to 130/128 in BF16. Accumulating the exact product instead
-            // would leave a residual of 1/16384. The next two rows distinguish adjacent additions.
-            // The last sum must stay in F32 until the model decides whether to round it to BF16.
+            // The product in column 3 rounds to 130/128 in `BF16`. Accumulating the exact product instead would leave a
+            // residual of 1/16384. The next two rows distinguish adjacent additions. The last sum must stay in `F32`
+            // until the model decides whether to round it to `BF16`.
             let mut vector = vec![bf16::ONE; depth];
             vector[3] = bf16::from_f32(129.0 / 128.0);
             let count = if grouped { selected } else { 1 };
@@ -470,8 +468,8 @@ mod tests {
 
     #[test]
     fn test_project_shared_reduction_order() {
-        // Adding one to either large term loses it in F32. It survives only if the two large terms
-        // meet before the one. Exercise the accumulation along a lane and each cross-lane pairing.
+        // Adding one to either large term loses it in `F32`. It survives only if the two large terms meet before the
+        // one. Exercise the accumulation along a lane and each cross-lane pairing.
         let depth = 2304;
         let input = Array::matrix(1, depth, vec![bf16::ONE; depth]).unwrap();
         let triples = [(0, 32, 2272), (0, 2272, 32), (0, 16, 8), (0, 8, 4), (0, 4, 2), (0, 2, 1), (0, 1, 16)];
@@ -532,8 +530,8 @@ mod tests {
 
     #[test]
     fn test_project_rounds_once() {
-        // Two half-ULPs in different depth tiles survive F32 accumulation. The following two rows end at
-        // exact midpoints and round to opposite neighbors with round-to-nearest, ties-to-even.
+        // Two half-ULPs in different depth tiles survive `F32` accumulation. The following two rows end at exact
+        // midpoints and round to opposite neighbors with round-to-nearest, ties-to-even.
         let depth = LANES + 1;
         let input = Array::matrix(1, depth, vec![bf16::ONE; depth]).unwrap();
         let mut values = vec![bf16::ZERO; 3 * depth];

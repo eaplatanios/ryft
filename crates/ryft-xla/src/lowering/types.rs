@@ -952,7 +952,7 @@ impl SplatValue {
         let context = block.context();
         let data_type = array_type.data_type();
 
-        // XLA aborts when compiling a computed empty FP6 array, including a splat introduced by reference discharge.
+        // XLA aborts when compiling a computed empty `FP6` array, including a splat introduced by reference discharge.
         if matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) && array_type.element_count()? == Some(0) {
             return Err(Error::Lowering(LoweringError::UnsupportedDataType {
                 data_type,
@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(lower(DataType::U8, 2.75).unwrap(), "dense<2> : tensor<ui8>");
         assert_eq!(lower(DataType::U1, 3.75).unwrap(), "dense<true> : tensor<i1>");
 
-        // Zero admits only a zero value, and complex values have no real splat.
+        // `DataType::Zero` admits only a zero value, and complex values have no real splat.
         for (data_type, value) in [(DataType::Zero, 1.0), (DataType::C64, 1.0)] {
             assert!(matches!(
                 lower(data_type, value),

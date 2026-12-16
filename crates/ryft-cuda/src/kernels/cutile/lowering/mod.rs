@@ -2,8 +2,8 @@
 //!
 //! Global windows use bounds-checked element loads, stores, and atomic updates, including completely empty edge
 //! windows. Tile values use power-of-two physical shapes. Reductions and prefix scans mask logical padding with the
-//! operator identity before combining elements. The F32 argmax returns an I32 index. It selects the lowest index among
-//! valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
+//! operator identity before combining elements. The `F32` argmax returns an `I32` index. It selects the lowest index
+//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
 //!
 //! The validity mask of a window excludes its logical tile padding, its elements beyond the enclosing window, and, for
 //! a window with [`BoundaryPolicy::Masked`], its elements beyond the end of the array. Reads, writes, and additive
@@ -280,7 +280,7 @@ pub(super) fn lower_with_peers<E: CuTileExtension>(
 
     let mut grid = launch_grid(kernel)?;
     let programs_per_shard = if options.per_shard {
-        // The full grid already fits in i32. Each range uses the original array bases and receives a linear offset.
+        // The full grid already fits in `i32`. Each range uses the original array bases and receives a linear offset.
         let count = peer.and_then(PeerKernel::programs_per_shard).ok_or_else(|| {
             unsupported(
                 KERNEL_CALL_OPERATION_NAME,
@@ -1364,7 +1364,7 @@ impl Lowering {
                             unsupported(operation.name(), "scratch requires whole private accesses in the entry region")
                         })?;
                         let r#type = slot.referent();
-                        if r#type.data_type() != DataType::F32
+                        if !matches!(r#type.data_type(), DataType::F16 | DataType::BF16 | DataType::F32)
                             || r#type.memory() != Memory::Device
                             || r#type.sharding().is_some()
                             || !r#type.has_contiguous_row_major_layout()
@@ -1372,8 +1372,8 @@ impl Lowering {
                         {
                             return Err(unsupported(
                                 operation.name(),
-                                "scratch requires dense unsharded row-major F32 device arrays with alignment \
-                                 at most 16",
+                                "scratch requires dense unsharded row-major F16, BF16 or F32 device arrays with \
+                                 alignment at most 16",
                             ));
                         }
                         validate_shape(operation.name(), r#type)?;
@@ -1618,7 +1618,7 @@ impl Lowering {
         }
 
         let predicate = if let Some((position, range)) = &counted {
-            // Only the trip count must fit in i32. Add the original lower bound after widening the counter.
+            // Only the trip count must fit in `i32`. Add the original lower bound after widening the counter.
             let mut index = self.function.extend(arguments[0], ScalarType::I64, Signedness::Signed)?;
             if range.start != 0 {
                 let offset = self.function.scalar(ScalarType::I64, range.start as u64)?;
@@ -3938,7 +3938,7 @@ mod tests {
                 if reason == "cooperative CTAs require compute capability 9.0 or newer",
         ));
 
-        // FP8 element types require `sm_90+`, so `validate_module` inside `lower` admits `sm_90` and rejects `sm_80`.
+        // `FP8` element types require `sm_90+`, so `validate_module` inside `lower` admits `sm_90` and rejects `sm_80`.
         let fp8 = ArrayType::scalar(DataType::F8E4M3FN);
         let fp8_to_f32 = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F32, false));
         assert_eq!(
@@ -4101,7 +4101,7 @@ mod tests {
     #[test]
     fn test_lower_sequential_grid_mapping_wider_than_i32() {
         // The last window starts at 2^31. Widen the counter before multiplying so the last mask stays false. A product
-        // that wrapped to a negative i32 would pass the signed comparison with its clipped limit.
+        // that wrapped to a negative `i32` would pass the signed comparison with its clipped limit.
         let window = ParameterWindow::ElementStarts {
             block_shape: vec![1],
             boundary: BoundaryPolicy::Masked,
@@ -5209,7 +5209,7 @@ mod tests {
             "},
         );
 
-        // FP8 storage lacks direct Tile IR addition, so additive updates require explicit widening.
+        // `FP8` storage lacks direct Tile IR addition, so additive updates require explicit widening.
         let fp8_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -6535,7 +6535,9 @@ mod tests {
                 rejection(&definition),
                 (
                     "scratch",
-                    "scratch requires dense unsharded row-major F32 device arrays with alignment at most 16".into()
+                    "scratch requires dense unsharded row-major F16, BF16 or F32 device arrays with \
+                     alignment at most 16"
+                        .into()
                 ),
             );
         }
@@ -7622,7 +7624,7 @@ mod tests {
                 if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
         ));
 
-        // Narrow integer and FP8 element types are rejected by both atomic addition carriers.
+        // Narrow integer and `FP8` element types are rejected by both atomic addition carriers.
         let atomic_reason =
             "atomic addition requires 32/64-bit integer or `f16`, `bf16`, `f32`, or `f64` elements".to_owned();
         for (data_type, scalar) in [
@@ -8210,7 +8212,7 @@ mod tests {
                 if reason == "non-uniform array literals are not yet supported",
         ));
 
-        // Floating-point fill values bitcast exact integer bits so signed zeros, NaN payloads, and FP8 bytes are
+        // Floating-point fill values bitcast exact integer bits so signed zeros, NaN payloads, and `FP8` bytes are
         // preserved verbatim.
         for (value, shape, expected) in [
             (
@@ -9067,7 +9069,7 @@ mod tests {
         let widened = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
         assert_eq!(array_body_on(widened.clone(), &inputs, hopper).unwrap(), product);
 
-        // Default precision rounds the same product back to FP8 and preserves the sign on overflow.
+        // Default precision rounds the same product back to `FP8` and preserves the sign on overflow.
         let rounding = indoc! {"
             %4 = ftof %3 : tile<2x2xf32> -> tile<2x2xf8e4m3fn>
             %5 = bitcast %4 : tile<2x2xf8e4m3fn> -> tile<2x2xi8>
@@ -9175,7 +9177,7 @@ mod tests {
     #[test]
     fn test_lowering_array_dot_paged_decode() {
         // A group of four query heads shares one key/value page. Both the score product and the weighted value product
-        // use BF16 operands, and neither product may narrow its F32 accumulator.
+        // use `BF16` operands, and neither product may narrow its `F32` accumulator.
         for page in [16, 32, 64] {
             for (contract, columns) in [(128, page), (page, 128)] {
                 let left = ArrayType::new_static(DataType::BF16, [4, contract]);

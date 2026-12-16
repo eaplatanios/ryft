@@ -211,7 +211,7 @@ fn source_axes(
         .ok_or_else(|| copy_error("native async copies require static source selections"))
 }
 
-/// Proves that a selected F16 or BF16 pair is adjacent and aligned in both arrays, including after translating the
+/// Proves that a selected `F16` or `BF16` pair is adjacent and aligned in both arrays, including after translating the
 /// source to any program in the grid. Checking stride parity avoids forming a potentially overflowing offset.
 pub(super) fn validate_group(
     source: &KernelParameter,
@@ -491,7 +491,7 @@ impl<'c, 't> Lowering<'c, 't> {
             return Err(copy_error("native async copies require a static scratch destination"));
         };
 
-        // Complete F16 and BF16 matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
+        // Complete `F16` and `BF16` matrix reads start on tile boundaries. The tile dimensions are multiples of eight,
         // so a physical row stride divisible by eight also aligns every program's origin to a 16-byte sector.
         let width = if !matches!(data_type, DataType::F16 | DataType::BF16) {
             1

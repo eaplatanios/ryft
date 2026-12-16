@@ -12,7 +12,7 @@
 //!   - [`Inkling2Cache`] carries the keys, values and short convolution histories between applications of
 //!     [`Inkling2Decoder::decode_step`]. Each active row advances independently within a fixed capacity.
 //!   - [`Inkling2Importer`] maps the checkpoint of a release to the parameters of a decoder, decoding its packed
-//!     NVFP4 and MXFP8 arrays, and [`export_inkling2_decoder`] writes parameters back under the release array
+//!     `NVFP4` and `MXFP8` arrays, and [`export_inkling2_decoder`] writes parameters back under the release array
 //!     names.
 //!
 //! The conversation format of these models is implemented by

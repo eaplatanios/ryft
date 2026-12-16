@@ -160,8 +160,10 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
 - **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
-- **`mosaic` and `triton`** enable XLA and expose the kernel compilers and their XLA integrations through
-  [`ryft::mosaic`][ryft-mosaic] and [`ryft::triton`][ryft-triton].
+- **`mosaic`** enables XLA and exposes the Mosaic compiler through [`ryft::mosaic`][ryft-mosaic].
+- **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
+  With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13
+  archive to compile for both target families without installing the ROCm PJRT plugin.
 
 To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For
 example, `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA

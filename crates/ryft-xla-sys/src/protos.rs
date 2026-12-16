@@ -1892,7 +1892,7 @@ pub struct DebugOptions {
     #[prost(int32, optional, tag = "318")]
     pub xla_gpu_cudnn_gemm_max_plans: Option<i32>,
 
-    /// If `true`, the dot precision algorithm `ALG_DOT_BF16_BF16_F32` will be used by default for f32 dot operations.
+    /// If `true`, the dot precision algorithm `ALG_DOT_BF16_BF16_F32` will be used by default for `f32` dot operations.
     #[prost(bool, optional, tag = "441")]
     pub xla_gpu_default_to_alg_dot_bf16_bf16_f32: Option<bool>,
 
@@ -1970,7 +1970,7 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "166")]
     pub xla_gpu_enable_cublaslt: Option<bool>,
 
-    /// If `true`, cuDNN int8x32 convolution reordering will be enabled.
+    /// If `true`, cuDNN `int8x32` convolution reordering will be enabled.
     #[prost(bool, optional, tag = "189")]
     pub xla_gpu_enable_cudnn_int8x32_convolution_reordering: Option<bool>,
 
@@ -2656,7 +2656,8 @@ pub struct DebugOptions {
     #[prost(bool, optional, tag = "174")]
     pub xla_cpu_use_acl: Option<bool>,
 
-    /// If `true`, fp16 dot and convolution operations will be performed in fp16 instead of being promoted to fp32.
+    /// If `true`, `fp16` dot and convolution operations will be performed in `fp16` instead of being promoted to
+    /// `fp32`.
     #[prost(bool, optional, tag = "175")]
     pub xla_cpu_strict_dot_conv_math: Option<bool>,
 
@@ -3207,7 +3208,7 @@ pub struct DebugOptions {
     #[prost(string, optional, tag = "588")]
     pub xla_gpu_compileiq_db_path: Option<String>,
 
-    /// Indicates whether the user explicitly supplied the default BF16 dot algorithm through XLA flags.
+    /// Indicates whether the user explicitly supplied the default `BF16` dot algorithm through XLA flags.
     #[prost(bool, optional, tag = "589")]
     pub xla_gpu_unsupported_explicit_bf16_default: Option<bool>,
 
@@ -3607,7 +3608,7 @@ pub struct AutoTuneGemmKey {
     #[prost(int64, tag = "2")]
     pub workspace_size_in_bytes: i64,
 
-    /// If `true`, run an FP8-output hipBLASLt operation with a wider output and convert it to FP8 in a loop fusion.
+    /// If `true`, run an `FP8`-output hipBLASLt operation with a wider output and convert it to `FP8` in a loop fusion.
     #[prost(bool, tag = "3")]
     pub unfuse_fp8_output: bool,
 

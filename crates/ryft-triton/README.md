@@ -116,7 +116,7 @@ configuration disabled has not been qualified.
 
 The portable subset uses static, unsharded, dense row-major `F16`, `BF16`, `F32`, `I32` and `U32` device parameters.
 Each logical parameter has a global pointer of the corresponding type. Tiles have at most four axes. AMD kernels admit
-one through 64 physical parameters. Intermediate values can also use `I64` and `Boolean` elements. The compiler supports
+one through 64 physical parameters. Intermediate values can also use `I64` and Boolean elements. The compiler supports
 static parallel and sequential grid axes, conditions and bounded loops with scalar [runtime predicates][loop]. Loops
 with a separate termination decision for each batch element are unsupported.
 

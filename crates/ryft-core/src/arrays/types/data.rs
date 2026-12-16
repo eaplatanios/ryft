@@ -931,10 +931,9 @@ pub enum DataType {
     /// arithmetic, the distinguished NaN encoding, and the absence of a sign bit.
     F8E8M0FNU,
 
-    /// [`DataType`] that represents 16-bit floating-point values. This is not a
-    /// standard type as defined by the IEEE 754 standard. Instead, it follows the
-    /// [bfloat16 format](https://en.wikipedia.org/wiki/Bfloat16_floating-point_format),
-    /// with the following characteristics:
+    /// [`DataType`] that represents 16-bit floating-point values. This is not a standard type as defined by the IEEE
+    /// 754 standard. Instead, it follows the [`bfloat16`
+    /// format](https://en.wikipedia.org/wiki/Bfloat16_floating-point_format), with the following characteristics:
     ///
     ///   - Bit Encoding: S1E8M7 (1 bit for the sign, 8 bits for the exponent, and 7 bits for the mantissa).
     ///   - Exponent Bias: 127.
@@ -2075,7 +2074,7 @@ mod tests {
         check_order!(u16, [0, u16::MAX]);
         check_order!(u32, [0, u32::MAX]);
         check_order!(u64, [0, (1u64 << 53), (1u64 << 53) + 1, u64::MAX - 1, u64::MAX]);
-        // These adjacent integers collide when converted to f64 but must retain distinct order keys.
+        // These adjacent integers collide when converted to `f64` but must retain distinct order keys.
         assert_eq!((1u64 << 53) as f64, ((1u64 << 53) + 1) as f64);
         for data_type in [DataType::C64, DataType::C128, DataType::Token, DataType::Zero] {
             assert_eq!(data_type.element_order_key(&[], false), None);

@@ -702,7 +702,7 @@ fn emit_scaled_dot_and_matmul() -> Result<DifferentialObservation, Box<dyn Error
 }
 
 /// Returns the shared `block_scaled_dot` inputs of the JAX registry, whose quantized arithmetic is exact in both
-/// frameworks. The NVFP4 left-hand side input clips at its global scale `2^-9`, and every MXFP8 block contains `4`,
+/// frameworks. The `NVFP4` left-hand side input clips at its global scale `2^-9`, and every `MXFP8` block contains `4`,
 /// whose power of two scale is the same under the OCP and JAX scale rounding.
 fn block_scaled_dot_inputs() -> Result<[CoreArray; 6], ProgramError> {
     let values = |shape: &[usize], value: &dyn Fn(usize) -> f64| {
@@ -727,8 +727,8 @@ fn block_scaled_dot_inputs() -> Result<[CoreArray; 6], ProgramError> {
     ])
 }
 
-/// Emits `block_scaled_dot` values and gradients for the default NVFP4 and MXFP8 configurations, which match
-/// `jax.nn.scaled_dot_general`, plus the StableHLO of the staged NVFP4 training step.
+/// Emits `block_scaled_dot` values and gradients for the default `NVFP4` and `MXFP8` configurations, which match
+/// `jax.nn.scaled_dot_general`, plus the StableHLO of the staged `NVFP4` training step.
 fn emit_block_scaled_dot() -> Result<DifferentialObservation, Box<dyn Error>> {
     let [nvfp4_left, nvfp4_right, nvfp4_seed, mxfp8_left, mxfp8_right, mxfp8_seed] = block_scaled_dot_inputs()?;
     let nvfp4_dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);

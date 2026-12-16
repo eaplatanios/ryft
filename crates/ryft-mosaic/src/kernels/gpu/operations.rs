@@ -24,32 +24,32 @@ pub enum GpuOperation {
     /// Explicit datacenter Blackwell tensor-memory allocation, asynchronous arithmetic, and lifetime operations.
     Tmem(TmemOperation),
 
-    /// Hopper warpgroup matrix multiplication of two rank-2 F16 or BF16 arrays, with F32 accumulation and result.
+    /// Hopper warpgroup matrix multiplication of two rank-2 `F16` or `BF16` arrays, with `F32` accumulation and result.
     /// The left-hand side input has shape `[64, K]` and the right-hand side input has shape `[K, N]`. Target admission
     /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one 128-thread
     /// warpgroup. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
     Wgmma,
 
-    /// Dense Blackwell NVFP4 multiplication with F32 accumulation, tensor scaling, and an F32 addend.
+    /// Dense Blackwell `NVFP4` multiplication with `F32` accumulation, tensor scaling, and an `F32` addend.
     ///
-    /// Inputs are packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, signed `F8E4M3FN` block scales
-    /// `[M, K / 16]` and `[N, K / 16]`, and an `F32` addend `[M, N]`. Each byte holds two E2M1 values,
-    /// with the earlier contraction element in the low nibble. The right-hand side input and its scales are stored
-    /// transposed. Every bit pattern in the packed arrays denotes an E2M1 value, including signed zero.
+    /// Inputs are packed `U8` arrays `[M, K / 2]` and `[N, K / 2]`, signed `F8E4M3FN` block scales `[M, K / 16]` and
+    /// `[N, K / 16]`, and an `F32` addend `[M, N]`. Each byte holds two `E2M1` values, with the earlier contraction
+    /// element in the low nibble. The right-hand side input and its scales are stored transposed. Every bit pattern in
+    /// the packed arrays denotes an `E2M1` value, including signed zero.
     ///
-    /// A scale applies to 16 consecutive contraction elements. Its sign is folded into those E2M1 values before
-    /// native unsigned-scale multiplication. NaN scales remain NaNs. The native product uses F32 accumulation.
-    /// The result is `tensor_scale * product + addend`, with separate F32 multiplication and addition after the
-    /// native product. Omitting the tensor scale means exactly `1.0f32`. Native accumulation order and rounding
-    /// apply. No input quantization, saturation, sparsity, or conversion of the result is implicit.
+    /// A scale applies to 16 consecutive contraction elements. Its sign is folded into those `E2M1` values before
+    /// native unsigned-scale multiplication. NaN scales remain NaNs. The native product uses `F32` accumulation. The
+    /// result is `tensor_scale * product + addend`, with separate `F32` multiplication and addition after the native
+    /// product. Omitting the tensor scale means exactly `1.0f32`. Native accumulation order and rounding apply. No
+    /// input quantization, saturation, sparsity, or conversion of the result is implicit.
     ///
     /// Target admission requires complete native instruction tiles and the exact block-scaled instruction feature.
     Nvfp4 {
-        /// Whether a sixth input supplies a scalar F32 tensor scale.
+        /// Whether a sixth input supplies a scalar `F32` tensor scale.
         tensor_scale: bool,
     },
 
-    /// Pairwise sparse Blackwell NVFP4 multiplication with explicit ordered pair metadata.
+    /// Pairwise sparse Blackwell `NVFP4` multiplication with explicit ordered pair metadata.
     ///
     /// Inputs are compressed packed `U8` A `[M, K / 4]`, transposed packed `U8` B `[N, K / 2]`, signed
     /// `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`, an `F32` addend `[M, N]`, and `U8` metadata
@@ -58,13 +58,13 @@ pub enum GpuOperation {
     /// two bits select the first pair and the next two bits select the second pair. Compressed values retain
     /// their original order, with earlier elements in the low nibble. Omitted pairs denote zero.
     ///
-    /// Each scale spans 32 logical contraction elements, including 16 retained A values. Signed scale handling,
-    /// F32 product accumulation, and final tensor multiplication/addition follow [`Self::Nvfp4`]. This scale
-    /// span differs from the dense operation's 16 logical elements. A seventh scalar `F32` input supplies the
-    /// optional tensor scale. Native admission requires complete 16-by-8-by-128 tiles on the exact supported
-    /// architecture. Invalid runtime metadata raises an ordered assertion before any native sparse instruction.
+    /// Each scale spans 32 logical contraction elements, including 16 retained A values. Signed scale handling, `F32`
+    /// product accumulation, and final tensor multiplication/addition follow [`Self::Nvfp4`]. This scale span differs
+    /// from the dense operation's 16 logical elements. A seventh scalar `F32` input supplies the optional tensor scale.
+    /// Native admission requires complete 16-by-8-by-128 tiles on the exact supported architecture. Invalid runtime
+    /// metadata raises an ordered assertion before any native sparse instruction.
     Nvfp4Sparse {
-        /// Whether a seventh input supplies a scalar F32 tensor scale.
+        /// Whether a seventh input supplies a scalar `F32` tensor scale.
         tensor_scale: bool,
     },
 }

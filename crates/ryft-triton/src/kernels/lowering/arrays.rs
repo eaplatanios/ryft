@@ -11,7 +11,7 @@ use ryft_mlir::{Block, DetachedBlock, Operation, Type, Value};
 
 use crate::kernels::Error;
 
-use super::{Lowering, Native, append, shape, unsupported};
+use super::{Lowering, Native, append, shape};
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Emits an exact typed zero or one and broadcasts it to the requested logical tile.
@@ -42,7 +42,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?,
             DataType::I64 => self.integer(block, i64::from(one))?,
             DataType::Boolean => self.boolean(block, one)?,
-            _ => return Err(unsupported("array", "unsupported constant type")),
+            _ => return Err(Error::Unsupported { operation: "array", reason: "unsupported constant type".into() }),
         };
         self.splat(block, scalar, data_type, shape)
     }
@@ -67,7 +67,10 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::F32 => {
                 append(block, arith::sitofp(coordinates, self.r#type(DataType::F32, &output_shape)?, self.location)?)
             }
-            _ => Err(unsupported(operation.name(), "iota requires an F32, I32, U32 or I64 element type")),
+            _ => Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "iota requires an F32, I32, U32 or I64 element type".into(),
+            }),
         }
     }
 
@@ -88,7 +91,10 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         if output_axes.windows(2).any(|axes| axes[0] >= axes[1]) {
-            return Err(unsupported(operation.name(), "broadcast axes must preserve source order"));
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "broadcast axes must preserve source order".into(),
+            });
         }
 
         let source = shape(input_type)?;
@@ -153,11 +159,17 @@ impl<'c, 't> Lowering<'c, 't> {
         let location = self.location;
         let input_shape = shape(input_type)?;
         if input_type.data_type() != DataType::F32 || output.data_type() != DataType::I32 {
-            return Err(unsupported(ARG_MAX_OPERATION_NAME, "requires F32 inputs and I32 indices"));
+            return Err(Error::Unsupported {
+                operation: ARG_MAX_OPERATION_NAME,
+                reason: "requires F32 inputs and I32 indices".into(),
+            });
         }
 
         if input_shape.get(axis).is_none_or(|&extent| extent == 0 || extent > i32::MAX as usize) {
-            return Err(unsupported(ARG_MAX_OPERATION_NAME, "requires a nonempty axis within signed 32-bit bounds"));
+            return Err(Error::Unsupported {
+                operation: ARG_MAX_OPERATION_NAME,
+                reason: "requires a nonempty axis within signed 32-bit bounds".into(),
+            });
         }
 
         // Only padding on the reduced axis can compete with valid candidates for an output index.
@@ -220,11 +232,14 @@ impl<'c, 't> Lowering<'c, 't> {
         let output_shape = shape(output)?;
 
         // Keep `F64` local to explicit widening, sum and narrowing. In particular, a new floating type must never reach
-        // the integer comparison or `Boolean` constant fallbacks below.
+        // the integer comparison or Boolean constant fallbacks below.
         if (output.data_type() == DataType::F64 || types.iter().any(|input| input.data_type() == DataType::F64))
             && !matches!(operation, ArrayOperation::ConvertElementType(_) | ArrayOperation::Reduce(_))
         {
-            return Err(unsupported(operation.name(), "F64 tiles support only conversions and sum reductions"));
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "F64 tiles support only conversions and sum reductions".into(),
+            });
         }
 
         let output_type = self.r#type(output.data_type(), &output_shape)?;
@@ -244,7 +259,7 @@ impl<'c, 't> Lowering<'c, 't> {
         ) {
             // Canonical inference broadcasts elementwise operands and promotes their element types, but the native
             // operations require operands of one type and shape. Splat scalars and expand singleton dimensions before
-            // arithmetic. The predicate of a select is `Boolean` by construction.
+            // arithmetic. The predicate of a select is Boolean by construction.
             for (value, r#type) in values.iter_mut().zip(types) {
                 if r#type.rank() == 0 && !output_shape.is_empty() {
                     *value = self.splat(block, *value, r#type.data_type(), &output_shape)?;
@@ -257,7 +272,10 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let data_types = if matches!(operation, ArrayOperation::Select(_)) { &types[1..] } else { types };
             if data_types.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
-                return Err(unsupported(operation.name(), "elementwise operands require equal element types"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "elementwise operands require equal element types".into(),
+                });
             }
         }
 
@@ -287,7 +305,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(block, arith::subf(values[0], values[1], location)?)?
             }
             ArrayOperation::SaturatingSub(_) => {
-                return Err(unsupported(operation.name(), "integer saturation has no portable Triton implementation"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "integer saturation has no portable Triton implementation".into(),
+                });
             }
             ArrayOperation::Mul(_) if output.data_type() == DataType::F32 => {
                 append(block, arith::mulf(values[0], values[1], location)?)?
@@ -323,7 +344,10 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayOperation::Exp(exp) if output.data_type() == DataType::F32 => {
                 if exp.accuracy() != Accuracy::Default {
-                    return Err(unsupported(operation.name(), "only default exponential accuracy is supported"));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "only default exponential accuracy is supported".into(),
+                    });
                 }
                 append(block, math::exp(inputs[0], location)?)?
             }
@@ -340,7 +364,12 @@ impl<'c, 't> Lowering<'c, 't> {
                         // Both use signless `i32` in TTIR. The consuming operation supplies the signedness.
                         inputs[0]
                     }
-                    _ => return Err(unsupported(operation.name(), "unsupported tile element conversion")),
+                    _ => {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "unsupported tile element conversion".into(),
+                        });
+                    }
                 }
             }
             ArrayOperation::Compare(operation) => {
@@ -372,7 +401,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 // the same linear position, even when another axis has a non-power-of-two extent.
                 let unpadded = input_shape.iter().chain(&output_shape).all(|extent| extent.is_power_of_two());
                 if !unpadded && input_shape.iter().filter(|&&n| n != 1).ne(output_shape.iter().filter(|&&n| n != 1)) {
-                    return Err(unsupported(operation.name(), "reshape would change the positions of padded lanes"));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "reshape would change the positions of padded lanes".into(),
+                    });
                 }
 
                 if types[0].rank() == 0 {
@@ -422,10 +454,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.dot(block, [inputs[0], inputs[1]], types, &output_shape)?
             }
             _ => {
-                return Err(unsupported(
-                    operation.name(),
-                    "array operation or shape is outside the portable Triton subset",
-                ));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "array operation or shape is outside the portable Triton subset".into(),
+                });
             }
         })
     }
@@ -538,10 +570,10 @@ impl<'c, 't> Lowering<'c, 't> {
         if element != DataType::F32 {
             let depth = self.physical(&shape(&types[0])?)?[1];
             if depth < 16 || columns < 16 {
-                return Err(unsupported(
-                    DOT_OPERATION_NAME,
-                    &format!("{element:?} products require physical depth and width of at least 16"),
-                ));
+                return Err(Error::Unsupported {
+                    operation: DOT_OPERATION_NAME,
+                    reason: format!("{element:?} products require physical depth and width of at least 16"),
+                });
             }
 
             if rows < 16 {
@@ -588,7 +620,10 @@ pub(in crate::kernels) fn validate_dot(
     output: &ArrayType,
 ) -> Result<(), Error> {
     if operation.dimensions() != &DotDimensionNumbers::matmul() || types.iter().any(|r#type| r#type.rank() != 2) {
-        return Err(unsupported(DOT_OPERATION_NAME, "only rank-2 matrix multiplications are supported"));
+        return Err(Error::Unsupported {
+            operation: DOT_OPERATION_NAME,
+            reason: "only rank-2 matrix multiplications are supported".into(),
+        });
     }
 
     let element = types[0].data_type();
@@ -597,10 +632,10 @@ pub(in crate::kernels) fn validate_dot(
         || output.data_type() != DataType::F32
         || operation.accumulation_type().is_some_and(|accumulation| accumulation != DataType::F32)
     {
-        return Err(unsupported(
-            DOT_OPERATION_NAME,
-            "requires matching F16, BF16 or F32 operands and F32 accumulation and results",
-        ));
+        return Err(Error::Unsupported {
+            operation: DOT_OPERATION_NAME,
+            reason: "requires matching F16, BF16 or F32 operands and F32 accumulation and results".into(),
+        });
     }
 
     let ieee = match operation.precision() {
@@ -617,14 +652,17 @@ pub(in crate::kernels) fn validate_dot(
     };
     if !ieee {
         let precision = operation.precision();
-        return Err(unsupported(
-            DOT_OPERATION_NAME,
-            &format!("precision `{precision}` requires conversions or accumulation other than an IEEE F32 dot"),
-        ));
+        return Err(Error::Unsupported {
+            operation: DOT_OPERATION_NAME,
+            reason: format!("precision `{precision}` requires conversions or accumulation other than an IEEE F32 dot"),
+        });
     }
 
     if operation.output_sharding().is_some() {
-        return Err(unsupported(DOT_OPERATION_NAME, "output shardings are unsupported"));
+        return Err(Error::Unsupported {
+            operation: DOT_OPERATION_NAME,
+            reason: "output shardings are unsupported".into(),
+        });
     }
 
     Ok(())
@@ -890,7 +928,7 @@ mod tests {
 
     #[test]
     fn test_lowering_array_mixed_element_types() {
-        // Canonical inference promotes a `Boolean` operand to `F32`, which the native comparison cannot express.
+        // Canonical inference promotes a Boolean operand to `F32`, which the native comparison cannot express.
         assert!(matches!(
             lowered_array(
                 ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),

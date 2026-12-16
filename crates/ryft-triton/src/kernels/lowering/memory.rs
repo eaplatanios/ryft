@@ -19,7 +19,7 @@ use ryft_mlir::{Block, DetachedBlock, Size, Type, Value};
 
 use crate::kernels::Error;
 
-use super::{Lowering, MemoryOrdering, Native, PromotedWindow, Promotion, Reference, append, shape, unsupported};
+use super::{Lowering, MemoryOrdering, Native, PromotedWindow, Promotion, Reference, append, shape};
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Proves that each allocation in the body can live entirely in a local SSA value. Charge the aligned logical
@@ -28,19 +28,23 @@ impl<'c, 't> Lowering<'c, 't> {
     pub(super) fn validate_scratch(&self, kernel: &VerifiedKernel<'_>, schedule: &KernelSchedule) -> Result<(), Error> {
         let mut total = 0usize;
         let mut validate = |id: InstructionId| {
-            let scratch = kernel.private_scratch(id).ok_or_else(|| {
-                unsupported(SCRATCH_OPERATION_NAME, "requires private, initialized whole windows in the entry region")
+            let scratch = kernel.private_scratch(id).ok_or_else(|| Error::Unsupported {
+                operation: SCRATCH_OPERATION_NAME,
+                reason: "requires private, initialized whole windows in the entry region".into(),
             })?;
 
             if scratch.alignment() > 16 {
-                return Err(unsupported(SCRATCH_OPERATION_NAME, "alignment exceeds 16 bytes"));
+                return Err(Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "alignment exceeds 16 bytes".into(),
+                });
             }
 
             if scratch.referent().data_type() != DataType::F32 {
-                return Err(unsupported(
-                    SCRATCH_OPERATION_NAME,
-                    "requires unsharded dense row-major F32 device arrays",
-                ));
+                return Err(Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "requires unsharded dense row-major F32 device arrays".into(),
+                });
             }
 
             let shape = device_shape(scratch.referent(), SCRATCH_OPERATION_NAME)?;
@@ -51,7 +55,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 .and_then(|bytes| bytes.checked_next_multiple_of(scratch.alignment()))
                 .and_then(|bytes| total.checked_add(bytes))
                 .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
-                .ok_or_else(|| unsupported(SCRATCH_OPERATION_NAME, "aligned allocations exceed the scratch budget"))?;
+                .ok_or_else(|| Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "aligned allocations exceed the scratch budget".into(),
+                })?;
 
             Ok(())
         };
@@ -146,7 +153,10 @@ impl<'c, 't> Lowering<'c, 't> {
             stride = stride
                 .checked_mul(reference.allocation[axis])
                 .filter(|value| *value <= i64::MAX as usize / bytes)
-                .ok_or_else(|| unsupported("reference", "allocation strides exceed signed 64-bit byte offsets"))?;
+                .ok_or_else(|| Error::Unsupported {
+                    operation: "reference",
+                    reason: "allocation strides exceed signed 64-bit byte offsets".into(),
+                })?;
         }
 
         // Invalid lanes use the root pointer, so even masked arithmetic cannot create an overflowing address.
@@ -205,7 +215,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.read(block, reference, None, zero)
     }
 
-    /// Writes only the valid elements of a global window that the optional `Boolean` tile `mask` selects.
+    /// Writes only the valid elements of a global window that the optional Boolean tile `mask` selects.
     pub(super) fn write(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -233,11 +243,14 @@ impl<'c, 't> Lowering<'c, 't> {
         r#type: &ArrayIrType,
     ) -> Result<Native<'c, 't>, Error> {
         let ArrayIrType::Array(r#type) = r#type else {
-            return Err(unsupported(operation, "expected an ordinary array update"));
+            return Err(Error::Unsupported { operation, reason: "expected an ordinary array update".into() });
         };
 
         if reference.data_type != DataType::F32 || r#type.data_type() != DataType::F32 {
-            return Err(unsupported(operation, "updates require the F32 element type of their reference"));
+            return Err(Error::Unsupported {
+                operation,
+                reason: "updates require the F32 element type of their reference".into(),
+            });
         }
 
         if r#type.rank() == 0 {
@@ -245,7 +258,10 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         if shape(r#type)? != reference.shape {
-            return Err(unsupported(operation, "updates require the shape of their window or a scalar shape"));
+            return Err(Error::Unsupported {
+                operation,
+                reason: "updates require the shape of their window or a scalar shape".into(),
+            });
         }
 
         Ok(value)
@@ -268,13 +284,17 @@ impl<'c, 't> Lowering<'c, 't> {
                 let index = match index {
                     ArrayReferenceTransformIndex::Static(index) => self.integer(block, *index as i64)?,
                     ArrayReferenceTransformIndex::Dynamic => {
-                        let (index, data_type) = binding.ok_or_else(|| {
-                            unsupported(operation, "dynamic reference transforms require a bound scalar")
+                        let (index, data_type) = binding.ok_or_else(|| Error::Unsupported {
+                            operation,
+                            reason: "dynamic reference transforms require a bound scalar".into(),
                         })?;
 
                         let extent = reference.shape[axis];
                         if extent == 0 {
-                            return Err(unsupported(operation, "cannot index an empty reference axis"));
+                            return Err(Error::Unsupported {
+                                operation,
+                                reason: "cannot index an empty reference axis".into(),
+                            });
                         }
 
                         // Resolve relative indices within the current view before applying its origin. Widen before
@@ -284,7 +304,12 @@ impl<'c, 't> Lowering<'c, 't> {
                             DataType::I32 => append(block, arith::extsi(index, wide, location)?)?,
                             DataType::U32 => append(block, arith::extui(index, wide, location)?)?,
                             DataType::I64 => index,
-                            _ => return Err(unsupported(operation, "requires an I32, U32 or I64 reference index")),
+                            _ => {
+                                return Err(Error::Unsupported {
+                                    operation,
+                                    reason: "requires an I32, U32 or I64 reference index".into(),
+                                });
+                            }
                         };
 
                         let zero = self.integer(block, 0)?;
@@ -323,7 +348,10 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             ArrayReferenceTransform::Slice { axes } => {
                 if axes.iter().any(|axis| axis.stride() != 1) {
-                    return Err(unsupported(operation, "strided reference transforms are unsupported"));
+                    return Err(Error::Unsupported {
+                        operation,
+                        reason: "strided reference transforms are unsupported".into(),
+                    });
                 }
 
                 for (axis, selection) in axes.iter().enumerate() {
@@ -427,7 +455,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.windows.iter().position(|window| window.pointer == reference.pointer)
     }
 
-    /// Restricts the `Boolean` tile `mask` to the valid elements of the global window `reference`.
+    /// Restricts the Boolean tile `mask` to the valid elements of the global window `reference`.
     pub(super) fn intersect_mask(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -531,16 +559,19 @@ fn validate_disjoint_tile_stores(
 
     // A union of two stores becomes inadmissible at the later one, irrespective of address order.
     let mut conflict = stores[1].0;
-    'axis: for axis in 0..stores[0].1.len() {
-        let mut intervals = Vec::with_capacity(stores.len());
-        for &(id, shape, starts) in &stores {
-            let interval = values[starts[axis].index()]
-                .and_then(|start| Some((start, start.checked_add(i64::try_from(shape[axis]).ok()?)?, id)));
-            let Some(interval) = interval else {
-                conflict = id;
-                continue 'axis;
-            };
-            intervals.push(interval);
+    let mut intervals = Vec::with_capacity(stores.len());
+    for axis in 0..stores[0].1.len() {
+        intervals.clear();
+        let result = stores.iter().try_for_each(|&(id, shape, starts)| {
+            let start = values[starts[axis].index()].ok_or(id)?;
+            let extent = i64::try_from(shape[axis]).map_err(|_| id)?;
+            let end = start.checked_add(extent).ok_or(id)?;
+            intervals.push((start, end, id));
+            Ok(())
+        });
+        if let Err(id) = result {
+            conflict = id;
+            continue;
         }
 
         intervals.sort_unstable();
@@ -643,7 +674,10 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             };
 
             if let Err(id) = result {
-                let error = unsupported(TILE_STORE_OPERATION_NAME, "requires disjoint direct stores to a common view");
+                let error = Error::Unsupported {
+                    operation: TILE_STORE_OPERATION_NAME,
+                    reason: "requires disjoint direct stores to a common view".into(),
+                };
                 return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
             }
 
@@ -663,7 +697,10 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         }
 
         if read_write_parameter && let Some((id, name)) = partial {
-            let error = unsupported(name, "read-write parameters must be accessed through their whole window");
+            let error = Error::Unsupported {
+                operation: name,
+                reason: "read-write parameters must be accessed through their whole window".into(),
+            };
             return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
         }
 
@@ -721,10 +758,10 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                 && !tiled_axes.contains(&Some(index))
         }) {
             if tiling.is_none() {
-                return Err(unsupported(
-                    KERNEL_CALL_OPERATION_NAME,
-                    "cannot prove a separable or mixed-radix tiling for sequential writes",
-                ));
+                return Err(Error::Unsupported {
+                    operation: KERNEL_CALL_OPERATION_NAME,
+                    reason: "cannot prove a separable or mixed-radix tiling for sequential writes".into(),
+                });
             }
             Some(unordered(KERNEL_CALL_OPERATION_NAME, "windows that repeat along a sequential grid axis"))
         } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
@@ -846,7 +883,8 @@ fn validate_read_write_values(
         let source = sources.next();
         if !instruction.regions().is_empty() {
             if source.is_some() {
-                return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
+                return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                    .at_instruction(id, instruction.provenance()));
             }
 
             for nested in instruction.regions() {
@@ -867,7 +905,8 @@ fn validate_read_write_values(
         // An elementwise expression may reuse the same input or combine several reads of the same window.
         let Some(root) = source else { continue };
         if sources.any(|other| other != root) {
-            return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
+            return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                .at_instruction(id, instruction.provenance()));
         }
 
         let elementwise = matches!(
@@ -908,13 +947,14 @@ fn validate_read_write_values(
         {
             barriers.insert(exchange);
         } else {
-            return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
+            return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                .at_instruction(id, instruction.provenance()));
         }
     }
 
     match owner {
         Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => {
-            Err(unsupported(owner, INVALID_FLOW))
+            Err(Error::Unsupported { operation: owner, reason: INVALID_FLOW.into() })
         }
         _ => Ok(()),
     }
@@ -927,17 +967,20 @@ pub(super) fn device_shape(r#type: &ArrayType, operation: &'static str) -> Resul
         || r#type.sharding().is_some()
         || !r#type.has_contiguous_row_major_layout()
     {
-        return Err(unsupported(
+        return Err(Error::Unsupported {
             operation,
-            "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays",
-        ));
+            reason: "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".into(),
+        });
     }
     shape(r#type)
 }
 
 /// Rejects `accesses` whose correctness depends on ordering between the threads of one program.
 fn unordered(operation: &'static str, accesses: &str) -> Error {
-    unsupported(operation, &format!("{accesses} need a CTA barrier outside the supported access pattern"))
+    Error::Unsupported {
+        operation,
+        reason: format!("{accesses} need a CTA barrier outside the supported access pattern"),
+    }
 }
 
 #[cfg(test)]

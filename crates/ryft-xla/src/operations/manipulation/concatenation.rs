@@ -829,9 +829,9 @@ mod tests {
 
     #[test]
     fn test_concatenate_operation_lower_refined_fp6_output_extent() -> Result<(), Error> {
-        // XLA aborts the whole process on any FP6 constant, so the storage padding of a refined FP6 concatenation must
-        // come from a conversion that XLA cannot fold. The concatenated axis is the minor one because the XLA CPU
-        // concatenation kernel rejects FP6 along the major axis.
+        // XLA aborts the whole process on any `FP6` constant, so the storage padding of a refined `FP6` concatenation
+        // must come from a conversion that XLA cannot fold. The concatenated axis is the minor one because the XLA CPU
+        // concatenation kernel rejects `FP6` along the major axis.
         let client = execution_client();
         let data_type = DataType::F6E2M3FN;
         let extent = DimensionValue::new(DimensionType::new("result", DimensionBounds::new(0, Some(11))?), 3)?;

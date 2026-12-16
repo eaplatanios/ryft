@@ -74,6 +74,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   two to eight devices. Addition wraps modulo 2³². Each device receives only the declared outputs.
 - Added `PeerBinding::MulticastOutput` and `PeerKernel::multicast_output` for writing one `I32` or `U32` shard per
   device. All participants receive the combined output in rank order after every writer completes successfully.
+- Added `KernelPipeline::resident` and `try_submit_resident` for bounded submission of independent calls on device
+  inputs. Resident calls can also share a pipeline with uploads.
 
 ### Changed
 

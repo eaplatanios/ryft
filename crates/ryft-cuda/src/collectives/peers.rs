@@ -507,8 +507,8 @@ impl Group {
                 if let [layout] = self.kernel.definition().staged_inputs()
                     && layout.is_gathered()
                 {
-                    // Mark every local chunk ready for this generation. The byte fill makes each i32 positive. Only the
-                    // peer's half is reset when the same inputs are submitted again.
+                    // Mark every local chunk ready for this generation. The byte fill makes each `i32` positive. Only
+                    // the peer's half is reset when the same inputs are submitted again.
                     let flags = rank.staged[0].flags + (index * layout.flag_bytes()) as u64;
 
                     // SAFETY: The owner's half is writable and idle. The upload stream completes before any launch.

@@ -1,5 +1,5 @@
-//! MXFP8 codec, which stores every value as an 8-bit `e4m3` element with one power of two scale per block of 32 values.
-//! Refer to the [module documentation](super) for the shared conventions.
+//! `MXFP8` codec, which stores every value as an 8-bit `e4m3` element with one power of two scale per block of 32
+//! values. Refer to the [module documentation](super) for the shared conventions.
 
 use ryft_core::f8e4m3fn;
 
@@ -7,10 +7,10 @@ use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 
 // TODO(eaplatanios): Review this module.
 
-/// Number of values that share one block scale in the MXFP8 format.
+/// Number of values that share one block scale in the `MXFP8` format.
 pub const MXFP8_BLOCK_SIZE: usize = 32;
 
-/// Decodes MXFP8 values into `f32` values. Every value is computed as `element · 2^(exponent − 127)` in `f32`.
+/// Decodes `MXFP8` values into `f32` values. Every value is computed as `element · 2^(exponent − 127)` in `f32`.
 ///
 /// # Parameters
 ///
@@ -54,10 +54,10 @@ pub fn decode_mxfp8(elements: &[u8], scale_exponents: &[u8]) -> Result<Vec<f32>,
     Ok(values)
 }
 
-/// Encodes `f32` values as MXFP8, returning the `e4m3` element bytes and the biased exponent bytes of the power of two
-/// block scales. The scale of a block is the smallest power of two that is at least `amax / 448`, where `amax` is the
-/// largest magnitude of the block, and it is clamped to `[2^-127, 2^127]`. Elements round to the nearest `e4m3` value
-/// with ties to even after being clamped to `±448`. The arithmetic mirrors the native reference kernels in `f32`.
+/// Encodes `f32` values as `MXFP8`, returning the `e4m3` element bytes and the biased exponent bytes of the power of
+/// two block scales. The scale of a block is the smallest power of two that is at least `amax / 448`, where `amax` is
+/// the largest magnitude of the block, and it is clamped to `[2^-127, 2^127]`. Elements round to the nearest `e4m3`
+/// value with ties to even after being clamped to `±448`. The arithmetic mirrors the native reference kernels in `f32`.
 ///
 /// # Errors
 ///
@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     /// Leading two blocks of the elements and scale exponents of one output row of both expert projections of layer 20,
-    /// expert 3, of the Inkling 2 Mini release, which are stored as MXFP8.
+    /// expert 3, of the Inkling 2 Mini release, which are stored as `MXFP8`.
     const MXFP8_W13_ROW: &[u8] = &[
         0xc0, 0x67, 0xee, 0x6d, 0x67, 0xdc, 0xe8, 0x70, 0x66, 0x6a, 0xea, 0xd8, 0x6c, 0x69, 0x6a, 0x67, 0x63, 0xf4,
         0x68, 0x66, 0x64, 0x7a, 0x70, 0xd3, 0x5d, 0xe8, 0xe4, 0x6d, 0xf4, 0x68, 0xf3, 0x52, 0xf7, 0x66, 0xe3, 0xec,

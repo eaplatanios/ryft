@@ -2024,11 +2024,11 @@ pub(crate) mod tests {
         ("model.llm.unembed.weight", 1.7488251, &[0.0017246037, 0.002532447, -0.0019391123]),
     ];
 
-    /// Returns a configuration that is small enough for the reference backend and still has every structural
-    /// feature of the release, computing in `f32`. It has 8 layers in blocks of two (a local layer followed by a
-    /// global one), a loop that applies layers `2..6` twice, two query heads per key and value head, a local window
-    /// of 4 positions, relative position entries for 6 distances, and routing to 2 of 4 experts. The first 6 layers
-    /// are the NVFP4 group.
+    /// Returns a configuration that is small enough for the reference backend and still has every structural feature of
+    /// the release, computing in `f32`. It has 8 layers in blocks of two (a local layer followed by a global one), a
+    /// loop that applies layers `2..6` twice, two query heads per key and value head, a local window of 4 positions,
+    /// relative position entries for 6 distances, and routing to 2 of 4 experts. The first 6 layers are the `NVFP4`
+    /// group.
     pub(crate) fn test_configuration() -> Inkling2Configuration {
         let json = r#"{"text_config": {
             "hidden_size": 32, "num_hidden_layers": 8, "vocab_size": 64, "unpadded_vocab_size": 60,
@@ -2183,8 +2183,8 @@ pub(crate) mod tests {
         assert!(leaves.iter().all(|(path, _)| !path.to_string().starts_with("$.layers[5].loop_gates.")));
         assert!(leaves.iter().all(|(path, _)| !path.to_string().starts_with("$.layers[0].attention_queries.")));
 
-        // The release stores 822 language model arrays, of which 128 are the scales of packed expert projections
-        // (i.e., three per NVFP4 projection of 20 layers and one per MXFP8 projection of 4 layers).
+        // The release stores 822 language model arrays, of which 128 are the scales of packed expert projections (i.e.,
+        // three per `NVFP4` projection of 20 layers and one per `MXFP8` projection of 4 layers).
         assert_eq!(leaves.len(), 822 - (20 * 2 * 3 + 4 * 2));
     }
 
@@ -2271,8 +2271,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_inkling2_decoder_logits_block_scaled_experts() {
-        // With block-scaled expert projections, the first 6 layers contract NVFP4 values and the last 2 contract
-        // MXFP8 values. The forward pass rounds to nearest, so it does not depend on the random generator state, and
+        // With block-scaled expert projections, the first 6 layers contract `NVFP4` values and the last 2 contract
+        // `MXFP8` values. The forward pass rounds to nearest, so it does not depend on the random generator state, and
         // its logits differ from the floating-point ones.
         let configuration = test_configuration();
         let decoder = test_decoder(&configuration);

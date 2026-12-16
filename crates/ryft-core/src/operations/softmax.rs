@@ -2150,7 +2150,7 @@ mod tests {
 
     #[test]
     fn test_log_softmax_narrow_inputs() {
-        // Expected values begin with exactly represented inputs and round the independent F32 result only once.
+        // Expected values begin with exactly represented inputs and round the independent `F32` result only once.
         let correction = (-8.0f32).exp().ln_1p();
         let output = Array::vector(vec![bf16::from_f32(4.0), bf16::from_f32(-4.0)]).unwrap().log_softmax(0).unwrap();
         assert_eq!(output.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2]));
@@ -4874,8 +4874,8 @@ mod tests {
             .unwrap()
             .to_f64s();
 
-        // Compute the oracle in f64 from the represented f32 inputs. This preserves the input rounding while leaving
-        // enough precision to resolve the probability differences that ordinary f32 subtraction loses.
+        // Compute the oracle in `f64` from the represented `f32` inputs. This preserves the input rounding while
+        // leaving enough precision to resolve the probability differences that ordinary `f32` subtraction loses.
         let student_denominator = student_values.iter().map(|&value| (f64::from(value) - 2.0).exp()).sum::<f64>();
         let teacher_denominator = 1.0 + (-1.0f64).exp() + (-2.0f64).exp();
         for (axis, (actual, &student)) in gradient.iter().zip(&student_values).enumerate() {

@@ -72,11 +72,11 @@ pub enum Inkling2ExpertPrecision {
     /// gradients (refer to [`FloatingExpertProjector`]).
     Floating,
 
-    /// Expert projections follow the mixed precision recipe of the Inkling 2 models. The forward pass contracts
-    /// NVFP4 values in the leading layers and MXFP8 values in the remaining ones, and the backward pass contracts
-    /// MXFP8 values that are quantized again with stochastic rounding (refer to [`BlockScaledExpertProjector`]). The
-    /// number of tokens of a batch must be a multiple of 32, and the backend must support the narrow element types of
-    /// both formats.
+    /// Expert projections follow the mixed precision recipe of the Inkling 2 models. The forward pass contracts `NVFP4`
+    /// values in the leading layers and `MXFP8` values in the remaining ones, and the backward pass contracts `MXFP8`
+    /// values that are quantized again with stochastic rounding (refer to [`BlockScaledExpertProjector`]). The number
+    /// of tokens of a batch must be a multiple of 32, and the backend must support the narrow element types of both
+    /// formats.
     BlockScaled,
 }
 

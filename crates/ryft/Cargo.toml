@@ -42,26 +42,34 @@ ryft-mosaic = { workspace = true, optional = true, features = ["xla"] }
 ryft-optimizers = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
-ryft-triton = { workspace = true, optional = true, features = ["xla"] }
+ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [features]
 default = ["xla"]
 
 # The `?` enables XLA support in optional crates only when their features are selected.
-xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-checkpoints?/xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
+xla = [
+    "ryft-mlir",
+    "ryft-pjrt",
+    "ryft-xla",
+    "ryft-checkpoints?/xla",
+    "ryft-cuda?/xla",
+    "ryft-rocm?/xla",
+    "ryft-triton?/xla",
+]
 
 checkpoints = ["dep:ryft-checkpoints"]
 object-store = ["checkpoints", "ryft-checkpoints/object-store"]
 zarr = ["checkpoints", "ryft-checkpoints/zarr"]
 optimizers = ["dep:ryft-optimizers"]
 
-cuda = ["dep:ryft-cuda"]
-rocm = ["dep:ryft-rocm"]
+cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]
+rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
 
-cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12"]
-cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13"]
-rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10"]
+cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12", "ryft-triton?/cuda-12"]
+cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13", "ryft-triton?/cuda-13"]
+rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10", "ryft-triton?/rocm-10"]
 
 tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
@@ -70,7 +78,7 @@ mps = ["xla", "ryft-xla/mps"]
 
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
 mosaic = ["xla", "dep:ryft-mosaic"]
-triton = ["xla", "dep:ryft-triton"]
+triton = ["dep:ryft-triton"]
 
 [[example]]
 name = "stable_hlo_matmul"

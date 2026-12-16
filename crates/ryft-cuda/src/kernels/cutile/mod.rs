@@ -63,6 +63,9 @@
 //! [matrix multiply-accumulate](mma) operation. A custom [extension family](CuTileExtension) can map its operations
 //! to these same typed instructions. Tile IR owns register allocation and synchronization.
 //!
+//! [`PtxKernel::matrix_pipeline`] generates an explicit Blackwell implementation for a coordinated pair of matrix
+//! streams. It checks the portable source before assigning the input and result slots to different hardware resources.
+//!
 //! To supply a complete native alternative, bind trusted PTX to the definition with [`PtxKernel::bind`] or
 //! [`PtxKernel::bind_peer`] and select [`Options::with_ptx`]. The default compiler always emits Tile IR.
 //! For example, the [PTX module](ptx) shows how to supply a complete kernel from a downstream crate.
@@ -158,6 +161,7 @@ use crate::{
     CudaKernelParameterBinding, CudaKernelParameterType, CudaScalarType, Error as CudaError,
 };
 
+pub mod blackwell;
 pub mod compiler;
 pub mod intrinsics;
 pub mod lowering;
@@ -265,6 +269,8 @@ pub fn lowering_sha256() -> String {
         include_str!("lowering/staging.rs"),
         include_str!("intrinsics.rs"),
         include_str!("ptx.rs"),
+        include_str!("blackwell/mod.rs"),
+        include_str!("blackwell/instructions.rs"),
         include_str!("tiles.rs"),
         include_str!("compiler.rs"),
     );
@@ -1660,7 +1666,7 @@ pub(crate) mod tests {
         matmul::definition(&left, &right).unwrap()
     }
 
-    /// A BF16 product followed by an F32 fused multiply-add, both staged as explicit cuTile intrinsics.
+    /// A `BF16` product followed by an `F32` fused multiply-add, both staged as explicit cuTile intrinsics.
     pub(crate) fn intrinsic_product() -> KernelDefinition<TileIntrinsic> {
         #[kernel(crate = "ryft_kernels", extension = TileIntrinsic)]
         fn multiply(
@@ -1901,7 +1907,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// Creates an unsharded product of two 32×32 F32 inputs that applies `operation`.
+    /// Creates an unsharded product of two 32×32 `F32` inputs that applies `operation`.
     pub(super) fn dot_definition(operation: DotOperation) -> KernelDefinition {
         let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
         let call = KernelCallOperation::new(
@@ -1996,6 +2002,8 @@ pub(crate) mod tests {
             include_str!("lowering/staging.rs"),
             include_str!("intrinsics.rs"),
             include_str!("ptx.rs"),
+            include_str!("blackwell/mod.rs"),
+            include_str!("blackwell/instructions.rs"),
             include_str!("tiles.rs"),
             include_str!("compiler.rs"),
         );

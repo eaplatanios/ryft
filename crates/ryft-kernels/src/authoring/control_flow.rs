@@ -14,7 +14,7 @@ use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayType, Context, FlatProgram, MulOperation, NestedTracingContext, ProgramError, ReferenceAccessMode,
     ReferenceIdentity, ReferenceRead, ReferenceReadOperation, ReferenceView, StagingContext, Tracer, TypeError, Typed,
-    WhileOperation,
+    Value, WhileOperation,
 };
 
 use crate::memory::{AsyncCopyOperation, ScratchOperation, WaitOperation};
@@ -23,6 +23,32 @@ use super::{
     KernelContextExtension, KernelReferenceTarget, StaticReference, bind_scratch, charge_unrolled_iterations,
     validate_kernel_tracer, validate_tile_shape,
 };
+
+/// One read-only stream in a coordinated tile pipeline. Each stream can have its own element type, rank and tile shape.
+/// All streams in a group must yield the same number of tiles.
+pub struct TileStream<'a, V: Value<Type = ArrayIrType>> {
+    /// An input or a static view of one. The context resolves the view before issuing any copies.
+    source: &'a dyn KernelReferenceTarget<V>,
+
+    /// An axis and a positive chunk size. Without this pair each tile drops the leading dimension.
+    chunk: Option<(usize, usize)>,
+}
+
+impl<'a, V: Value<Type = ArrayIrType>> TileStream<'a, V> {
+    /// Selects one tile per leading index. A source of shape `[K, M, N]` yields `K` tiles of shape `[M, N]`.
+    #[inline]
+    pub fn rows(source: &'a impl KernelReferenceTarget<V>) -> Self {
+        Self { source, chunk: None }
+    }
+
+    /// Splits `axis` into complete chunks of `width` elements without dropping the axis. For example, splitting
+    /// shape `[M, K]` along axis one yields `K / width` tiles of shape `[M, width]`. Staging checks the axis and
+    /// rejects zero widths and partial chunks.
+    #[inline]
+    pub fn chunks(source: &'a impl KernelReferenceTarget<V>, axis: usize, width: usize) -> Self {
+        Self { source, chunk: Some((axis, width)) }
+    }
+}
 
 /// Checks both endpoints before tracing a loop, even when grouping makes the loop counter itself smaller.
 pub(super) fn range_bounds(range: &Range<usize>) -> Result<(i64, i64), ProgramError> {
@@ -150,12 +176,12 @@ where
 }
 
 /// Stage a finite sequence of static selections in the enclosing region.
-pub(super) fn tile_pipeline<C: StagingContext<Type = ArrayIrType>>(
+pub(super) fn tile_pipeline<C: StagingContext<Type = ArrayIrType>, const N: usize>(
     context: &C,
-    source: &impl KernelReferenceTarget<C::Value>,
+    sources: [TileStream<'_, C::Value>; N],
     maximum_tiles: usize,
     stages: usize,
-    consume: impl FnMut(usize, C::Value) -> Result<(), ProgramError>,
+    consume: impl FnMut(usize, [C::Value; N]) -> Result<(), ProgramError>,
 ) -> Result<(), ProgramError>
 where
     C::Operation: From<ScratchOperation>
@@ -163,32 +189,37 @@ where
         + From<WaitOperation>
         + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
 {
-    let reference = pipeline_source(context, source, maximum_tiles, stages)?;
-    let count = reference.dimensions[0];
-    if count == 0 {
-        return Ok(());
-    }
-
+    let (references, tiles, count) = pipeline_sources(context, &sources, maximum_tiles, stages)?;
     charge_unrolled_iterations(count)?;
-
-    let tile = ArrayType::new_static(reference.referent.data_type(), reference.dimensions[1..].to_vec());
-    let source = reference.into_view()?;
-
+    let views = references.into_iter().map(StaticReference::into_view).collect::<Result<Vec<_>, _>>()?;
     pipeline_window(
         context,
-        tile,
+        &tiles,
         count,
         stages,
-        |index, slot| Ok((index, context.async_copy(&source.clone().index(0, index)?, slot)?)),
+        |index, slots| {
+            let mut tokens = Vec::with_capacity(N);
+            for (((stream, view), tile), slot) in sources.iter().zip(&views).zip(&tiles).zip(slots) {
+                let source = if let Some((axis, width)) = stream.chunk {
+                    let mut ranges = vec![None; tile.rank()];
+                    ranges[axis] = Some(index * width..(index + 1) * width);
+                    view.slice_ranges(&ranges)?
+                } else {
+                    view.clone().index(0, index)?
+                };
+                tokens.push(context.async_copy(&source, slot)?);
+            }
+            Ok((index, tokens))
+        },
         consume,
     )
 }
 
 /// A bounded loop carries only the user's state and the immutable source. The full-window loop and optional shorter
 /// last window have different bodies. Each drains before leaving its own region.
-pub(super) fn tile_pipeline_loop<C, F>(
+pub(super) fn tile_pipeline_loop<C, F, const N: usize>(
     context: &C,
-    source: &impl KernelReferenceTarget<C::Value>,
+    sources: [TileStream<'_, C::Value>; N],
     maximum_tiles: usize,
     window: usize,
     stages: usize,
@@ -204,7 +235,7 @@ where
         + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     F: FnMut(
         Tracer<NestedTracingContext<C>>,
-        Tracer<NestedTracingContext<C>>,
+        [Tracer<NestedTracingContext<C>>; N],
         Vec<Tracer<NestedTracingContext<C>>>,
     ) -> Result<Vec<Tracer<NestedTracingContext<C>>>, ProgramError>,
 {
@@ -212,51 +243,120 @@ where
         return Err(TypeError::invalid("kernel tile pipelines require a positive window size").into());
     }
 
-    let reference = pipeline_source(context, source, maximum_tiles, stages)?;
+    if sources.iter().any(|stream| stream.chunk.is_some()) {
+        return Err(TypeError::invalid("windowed kernel tile pipelines require leading tile axes").into());
+    }
+    let (references, tiles, count) = pipeline_sources(context, &sources, maximum_tiles, stages)?;
 
     for input in &inputs {
         validate_kernel_tracer(context, input)?;
     }
 
-    let count = reference.dimensions[0];
     if count == 0 {
         return Ok(inputs);
     }
 
-    let tile = ArrayType::new_static(reference.referent.data_type(), reference.dimensions[1..].to_vec());
-    inputs.push(reference.root.clone());
+    let carried = inputs.len();
+    inputs.extend(references.iter().map(|reference| reference.root.clone()));
     let mut outputs = grouped_loop(context, count, window, inputs, |base, length, mut state| {
         let nested = base.context();
-        let root = state.pop().unwrap();
+        let roots = state.split_off(carried);
         let signature = carry_signature(nested, &state)?;
-        let mut source = ReferenceView::new(root.clone())?;
-        for transform in &reference.transforms {
-            source = source.with_bound_transform(transform.clone(), vec![])?;
+        let mut views = Vec::with_capacity(N);
+        for (root, reference) in roots.iter().zip(&references) {
+            let mut source = ReferenceView::new(root.clone())?;
+            for transform in &reference.transforms {
+                source = source.with_bound_transform(transform.clone(), vec![])?;
+            }
+            views.push(source);
         }
-
         pipeline_window(
             nested,
-            tile.clone(),
+            &tiles,
             length,
             stages,
-            |offset, slot: &Tracer<NestedTracingContext<C>>| {
+            |offset, slots| {
                 let index = step_index(&base, offset)?;
-                let token = nested.async_copy(&source.clone().dynamic_index(0, &index)?, slot)?;
-                Ok((index, token))
+                let mut tokens = Vec::with_capacity(N);
+                for (source, slot) in views.iter().zip(slots) {
+                    tokens.push(nested.async_copy(&source.clone().dynamic_index(0, &index)?, slot)?);
+                }
+                Ok((index, tokens))
             },
-            |index, value| {
-                state = consume(index, value, std::mem::take(&mut state))?;
+            |index, values| {
+                state = consume(index, values, std::mem::take(&mut state))?;
                 validate_carries(nested, &state, &signature, "kernel tile pipeline")
             },
         )?;
-
-        state.push(root);
+        state.extend(roots);
         Ok(state)
     })?;
 
-    outputs.pop();
+    outputs.truncate(carried);
 
     Ok(outputs)
+}
+
+/// Resolve all streams before allocating scratch. The number of staged iterations counts groups, independent of
+/// the number of copies issued at each step.
+fn pipeline_sources<'a, C: StagingContext<Type = ArrayIrType>, const N: usize>(
+    context: &C,
+    sources: &[TileStream<'a, C::Value>; N],
+    maximum_tiles: usize,
+    stages: usize,
+) -> Result<(Vec<StaticReference<'a, C::Value>>, Vec<ArrayType>, usize), ProgramError> {
+    if stages == 0 {
+        return Err(TypeError::invalid("kernel tile pipelines require a positive stage count").into());
+    }
+
+    let mut references = Vec::with_capacity(N);
+    let mut tiles = Vec::with_capacity(N);
+    let mut count = None;
+    for stream in sources {
+        let reference = StaticReference::new(stream.source, ReferenceAccessMode::Read)?;
+
+        validate_kernel_tracer(context, reference.root)?;
+
+        if !reference.bindings.is_empty() {
+            return Err(TypeError::invalid("kernel tile pipelines require a static source view").into());
+        }
+
+        validate_tile_shape(&reference.referent)?;
+
+        let mut shape = reference.dimensions.clone();
+        let length = if let Some((axis, width)) = stream.chunk {
+            let extent = shape.get_mut(axis).ok_or_else(|| TypeError::invalid("invalid kernel tile pipeline axis"))?;
+            if width == 0 || !extent.is_multiple_of(width) {
+                return Err(TypeError::invalid("kernel tile pipelines require complete positive-width chunks").into());
+            }
+
+            let length = *extent / width;
+            *extent = width;
+            length
+        } else if !shape.is_empty() {
+            shape.remove(0)
+        } else {
+            return Err(TypeError::invalid("kernel tile pipelines require a leading tile axis").into());
+        };
+
+        if length > maximum_tiles {
+            return Err(TypeError::invalid(format!(
+                "kernel tile pipeline requires {length} tiles but its bound is {maximum_tiles}",
+            ))
+            .into());
+        }
+
+        if count.replace(length).is_some_and(|previous| previous != length) {
+            return Err(TypeError::invalid("kernel tile pipeline streams require equal tile counts").into());
+        }
+
+        tiles.push(ArrayType::new_static(reference.referent.data_type(), shape));
+        references.push(reference);
+    }
+
+    let count = count.ok_or_else(|| TypeError::invalid("kernel tile pipelines require at least one source"))?;
+
+    Ok((references, tiles, count))
 }
 
 /// Stages one loop for complete groups and optionally a single iteration for the tail. Both use absolute group
@@ -349,51 +449,16 @@ fn validate_carries<C: StagingContext<Type = ArrayIrType>>(
     Ok(())
 }
 
-/// Resolve and validate the source before charging the unroll budget or emitting any scratch allocation.
-fn pipeline_source<'o, C: StagingContext<Type = ArrayIrType>>(
-    context: &C,
-    source: &'o impl KernelReferenceTarget<C::Value>,
-    maximum_tiles: usize,
-    stages: usize,
-) -> Result<StaticReference<'o, C::Value>, ProgramError> {
-    if stages == 0 {
-        return Err(TypeError::invalid("kernel tile pipelines require a positive stage count").into());
-    }
-
-    let reference = StaticReference::new(source, ReferenceAccessMode::Read)?;
-
-    validate_kernel_tracer(context, reference.root)?;
-
-    if !reference.bindings.is_empty() {
-        return Err(TypeError::invalid("kernel tile pipelines require a static source view").into());
-    }
-
-    validate_tile_shape(&reference.referent)?;
-
-    let Some(&count) = reference.dimensions.first() else {
-        return Err(TypeError::invalid("kernel tile pipelines require a leading tile axis").into());
-    };
-
-    if count > maximum_tiles {
-        return Err(TypeError::invalid(format!(
-            "kernel tile pipeline requires {count} tiles but its bound is {maximum_tiles}",
-        ))
-        .into());
-    }
-
-    Ok(reference)
-}
-
 /// Allocate the private slots before issuing the first group of copies. Each slot holds exactly one pending generation.
 /// Only the oldest generation can be consumed, and only its slot can be reused after the consumer returns. The last
 /// iterations retire every remaining token without issuing another copy.
-fn pipeline_window<C: StagingContext<Type = ArrayIrType>, I>(
+fn pipeline_window<C: StagingContext<Type = ArrayIrType>, I, const N: usize>(
     context: &C,
-    tile: ArrayType,
+    tiles: &[ArrayType],
     count: usize,
     stages: usize,
-    mut issue: impl FnMut(usize, &C::Value) -> Result<(I, C::Value), ProgramError>,
-    mut consume: impl FnMut(I, C::Value) -> Result<(), ProgramError>,
+    mut issue: impl FnMut(usize, &[C::Value]) -> Result<(I, Vec<C::Value>), ProgramError>,
+    mut consume: impl FnMut(I, [C::Value; N]) -> Result<(), ProgramError>,
 ) -> Result<(), ProgramError>
 where
     C::Operation: From<ScratchOperation>
@@ -401,7 +466,9 @@ where
         + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
 {
     let depth = stages.min(count);
-    let slots = (0..depth).map(|_| bind_scratch(context, tile.clone(), 16)).collect::<Result<Vec<_>, _>>()?;
+    let slots = (0..depth)
+        .map(|_| tiles.iter().map(|tile| bind_scratch(context, tile.clone(), 16)).collect::<Result<Vec<_>, _>>())
+        .collect::<Result<Vec<_>, _>>()?;
     let mut pending = VecDeque::with_capacity(depth);
 
     for (index, slot) in slots.into_iter().enumerate() {
@@ -411,8 +478,11 @@ where
 
     let mut next = depth;
     while let Some((slot, position, token)) = pending.pop_front() {
-        context.wait(&token)?;
-        consume(position, slot.read()?)?;
+        for copy in token {
+            context.wait(&copy)?;
+        }
+        let values = slot.iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+        consume(position, values.try_into().unwrap_or_else(|_| unreachable!()))?;
         if next < count {
             let (position, token) = issue(next, &slot)?;
             pending.push_back((slot, position, token));
@@ -787,6 +857,20 @@ mod tests {
                 context.tile_pipeline_with_stages(&rows, 2, 0, consume),
                 Err(ProgramError::Type(TypeError::invalid("kernel tile pipelines require a positive stage count"))),
             );
+
+            for (axis, width, reason) in [
+                (2, 1, "invalid kernel tile pipeline axis"),
+                (0, 0, "kernel tile pipelines require complete positive-width chunks"),
+                (1, 2, "kernel tile pipelines require complete positive-width chunks"),
+                (1, 1, "kernel tile pipeline streams require equal tile counts"),
+            ] {
+                let streams = [TileStream::rows(&rows), TileStream::chunks(&rows, axis, width)];
+                assert_eq!(
+                    context.tile_pipeline_group(streams, 3, 2, |_, _| unreachable!()),
+                    Err(ProgramError::Type(TypeError::invalid(reason))),
+                );
+            }
+            assert!(context.tile_pipeline_group([], 3, 2, |_, _| unreachable!()).is_err());
 
             // One enclosing unrolled iteration leaves fewer than 1,024 slots. Fail before the first allocation.
             kernel_unroll_iteration().unwrap();

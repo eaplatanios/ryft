@@ -15,25 +15,25 @@
 //! calls. Use [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom
 //! work between them. Native tensor memory operations require the entry region.
 //!
-//! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an F32 scalar to a
-//! naturally aligned global F32 scalar. Declare `total` as an in-bounds read-write parameter and access it only
-//! through whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block
-//! cluster. The order of additions across programs can change floating-point rounding.
+//! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an `F32` scalar to a naturally
+//! aligned global `F32` scalar. Declare `total` as an in-bounds read-write parameter and access it only through
+//! whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block cluster. The
+//! order of additions across programs can change floating-point rounding.
 //!
 //! # Native instruction selection
 //!
 //! [`Options::with_mma`] selects [`Mma::Wgmma`] for compatible portable dot and scaled-dot operations. The latter
-//! requires BF16 operands and scales so packing can preserve the canonical BF16 multiplication rounding. Explicit
-//! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
-//! In particular, packed NVFP4 operands are not an alternative interpretation of portable scaled-dot operands.
+//! requires `BF16` operands and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
+//! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching. In
+//! particular, packed `NVFP4` operands are not an alternative interpretation of portable scaled-dot operands.
 //!
 //! Each instruction family has its own admission rules.
 //!
-//!   | Family            | Compute capability | Threads per block | Main operand contract       |
-//!   | ----------------- | ------------------ | ----------------- | --------------------------- |
-//!   | WGMMA             | 9.0                | 128               | F16/BF16, F32 accumulation  |
-//!   | NVFP4 warp MMA    | 12.0, 12.1         | 32                | Packed E2M1, E4M3 block16   |
-//!   | [`TmemOperation`] | 10.0, 10.1, 11.0   | 128               | One/two-CTA tensor memory   |
+//!   | Family            | Compute capability | Threads per block | Main operand contract             |
+//!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
+//!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, `F32` accumulation  |
+//!   | `NVFP4` warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` block16     |
+//!   | [`TmemOperation`] | 10.0, 10.1, 11.0   | 128               | One/two-CTA tensor memory         |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits
@@ -42,18 +42,17 @@
 //! descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on their tokens in
 //! either order. Each wait publishes only its own transfer.
 //!
-//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each
-//! thread to one through eight committed groups. The default is one. Issue two copies to distinct scratch
-//! allocations before the first wait and select depth two to overlap the second transfer with use of the
-//! first result. Each wait publishes its completed prefix to the block. The remaining copies still reserve
-//! their destinations. Static source windows support 4- and 8-byte elements, plus aligned F16 or BF16 pairs with
-//! scalar cleanup of a final unpaired element.
+//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to one
+//! through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
+//! first wait and select depth two to overlap the second transfer with use of the first result. Each wait publishes its
+//! completed prefix to the block. The remaining copies still reserve their destinations. Static source windows support
+//! 4- and 8-byte elements, plus aligned `F16` or `BF16` pairs with scalar cleanup of a final unpaired element.
 //!
-//! A bounded loop directly in the entry region can copy complete contiguous F32, F16 or BF16 tiles from a
-//! read-only input. After any static leading indices, one scalar I64 index selects the tile along the
-//! next leading axis. Each iteration copies into whole, 16-byte aligned scratch buffers allocated in
-//! the body and waits for all copies before reuse. This requires one block per cluster, a body without
-//! nested regions or extensions, and ordinary copies and scalar dot lowering.
+//! A bounded loop directly in the entry region can copy complete contiguous `F32`, `F16` or `BF16` tiles from a
+//! read-only input. After any static leading indices, one scalar `I64` index selects the tile along the next leading
+//! axis. Each iteration copies into whole, 16-byte aligned scratch buffers allocated in the body and waits for all
+//! copies before reuse. This requires one block per cluster, a body without nested regions or extensions, and ordinary
+//! copies and scalar dot lowering.
 //!
 //! Shared operand packing, barrier slots, and alignment gaps contribute to the conservative shared-memory bound.
 //! WGMMA uses [`KernelSchedule::pipeline_stages`] to bound the number of outstanding groups. Each group contracts
@@ -268,7 +267,7 @@ impl Target {
 /// Exact native matrix multiplication implementation selected for portable dot operations.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Mma {
-    /// Hopper warpgroup matrix multiplication with explicit F32 accumulation.
+    /// Hopper warpgroup matrix multiplication with explicit `F32` accumulation.
     Wgmma,
 }
 
@@ -796,7 +795,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Scalar I32 read/write source exercising the actual functional alias and native duplicate-buffer contract.
+    /// Scalar `I32` read/write source exercising the actual functional alias and native duplicate-buffer contract.
     fn scalar_definition() -> KernelDefinition {
         copy_definition(ArrayType::scalar(DataType::I32))
     }
@@ -1208,7 +1207,7 @@ mod tests {
 
     #[test]
     fn test_compiler_report_overlapping_copies() {
-        /// A single BF16 element has a token but does not occupy a copy group.
+        /// A single `BF16` element has a token but does not occupy a copy group.
         #[kernel(crate = "ryft_kernels")]
         fn double_buffer(
             #[input(data_type = F32, rank = 1)] input: &Array,
@@ -1309,7 +1308,7 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        // One U32 tile uses a single shared allocation. The first extra element rounds up to the next 16 bytes.
+        // One `U32` tile uses a single shared allocation. The first extra element rounds up to the next 16 bytes.
         let below = copy_definition(ArrayType::new_static(DataType::U32, [12_284]));
         let kernel = below.verify().unwrap();
         assert_eq!(Compiler.compile(&kernel, &target, &options, &schedule).unwrap().shared_memory_bytes(), 49_136);

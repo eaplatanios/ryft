@@ -609,7 +609,7 @@ mod tests {
         let gradient = Array::scalar(1f32).unwrap();
         let arguments = UpdateArguments::new();
 
-        // Start two steps from the boundary to distinguish the integer length from its rounded f32 value.
+        // Start two steps from the boundary to distinguish the integer length from its rounded `f32` value.
         let mut state = optimizer.initialize(&parameters).unwrap();
         state.mini_step = Array::scalar(16_777_215i32).unwrap();
         let (updates, state) = optimizer.update(gradient.clone(), state, &parameters, &arguments).unwrap();

@@ -193,7 +193,7 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let data_type = output_types[0].data_type();
         if data_type.is_unsigned() {
-            // Clamping the subtrahend first avoids unsigned wraparound, including for U64.
+            // Clamping the subtrahend first avoids unsigned wraparound, including for `U64`.
             let right = context.block().append_operation(stable_hlo::minimum(left, right, context.location())?)?;
             let difference = context.block().append_operation(stable_hlo::subtract(
                 left,
@@ -220,7 +220,7 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
 
         // Clamp the minuend to `[MIN + max(right, 0), MAX + min(right, 0)]` before subtracting. Each bound addition
         // stays in range, and the final difference cannot overflow. This also avoids assumptions about intermediate
-        // wrapping in native sub-byte arithmetic, while I64 needs no wider representation.
+        // wrapping in native sub-byte arithmetic, while `I64` needs no wider representation.
         let positive = block.append_operation(stable_hlo::maximum(right, zero, location)?)?;
         let negative = block.append_operation(stable_hlo::minimum(right, zero, location)?)?;
         let lower = block.append_operation(stable_hlo::add(minimum, positive.result(0)?.as_ref(), location)?)?;
@@ -410,7 +410,7 @@ impl IntegerDivisionResult {
     }
 }
 
-/// Returns the carrier for sign, negation and extrema. XLA's CPU backend needs an F32 input for these operations on
+/// Returns the carrier for sign, negation and extrema. XLA's CPU backend needs an `F32` input for these operations on
 /// `FP6`, which widens to `F32` exactly.
 pub(super) fn fp6_arithmetic_carrier_data_type(data_type: DataType) -> DataType {
     match data_type {
@@ -425,11 +425,11 @@ pub(super) fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
         DataType::I1 => DataType::I8,
         DataType::U1 => DataType::U8,
         DataType::BF16 => {
-            // An explicit conversion back to BF16 preserves its rounding before a fused F32 consumer.
+            // An explicit conversion back to `BF16` preserves its rounding before a fused `F32` consumer.
             DataType::F32
         }
         DataType::F8E8M0FNU => {
-            // The smallest exponent-only value is 2^-127, which can flush to zero during F32 arithmetic.
+            // The smallest exponent-only value is 2^-127, which can flush to zero during `F32` arithmetic.
             DataType::F64
         }
         _ => fp6_arithmetic_carrier_data_type(data_type),
@@ -573,8 +573,8 @@ fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     let mut inputs = [input_values[0], input_values[1]];
     for (input, input_type) in inputs.iter_mut().zip(input_types) {
         if input_type.data_type().is_integer() && promoted.is_floating_point() {
-            // Round to the promoted type before widening. An integer halfway between two BF16 values must already
-            // have its BF16 value when the F32 arithmetic consumes it.
+            // Round to the promoted type before widening. An integer halfway between two `BF16` values must already
+            // have its `BF16` value when the `F32` arithmetic consumes it.
             *input = ConvertElementTypeOperation::new(promoted, false).lower(
                 context,
                 &[*input],
@@ -596,9 +596,9 @@ fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     )
 }
 
-/// Rounds a floating-point carrier to the declared result type or restores wrapping one-bit arithmetic by retaining
-/// the low bit before converting to the predicate carrier. The compiled conversion saturates finite-only FP6 overflow
-/// and maps an unrepresentable NaN to the positive maximum. Exponent-only conversion maps zero to NaN.
+/// Rounds a floating-point carrier to the declared result type or restores wrapping one-bit arithmetic by retaining the
+/// low bit before converting to the predicate carrier. The compiled conversion saturates finite-only `FP6` overflow and
+/// maps an unrepresentable NaN to the positive maximum. Exponent-only conversion maps zero to NaN.
 fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     output: ValueRef<'b, 'c, 't>,
@@ -691,8 +691,8 @@ mod tests {
     use super::*;
 
     /// Executes saturating subtraction in the requested data types, broadcasting a single right-hand side value as a
-    /// scalar. The executable accepts and returns I64 values so sub-byte arrays stay on device. For U64, negative I64
-    /// values encode the unsigned value with the same bits.
+    /// scalar. The executable accepts and returns `I64` values so sub-byte arrays stay on device. For `U64`, negative
+    /// `I64` values encode the unsigned value with the same bits.
     fn execute_saturating_sub(
         session: &Session,
         data_types: [DataType; 2],
@@ -1065,8 +1065,8 @@ mod tests {
         assert_eq!(numerator.div(&denominator).err(), Some(error.clone()));
         assert_eq!(numerator.div(&float_denominator).err(), Some(error));
 
-        // 1 + 1 survives integer division by two only after the sum. 64 + 64 must wrap to -128 in I8 even when
-        // division then promotes it to F32.
+        // 1 + 1 survives integer division by two only after the sum. 64 + 64 must wrap to -128 in `I8` even when
+        // division then promotes it to `F32`.
         let numerator = numerator.to_placement(&session, Placement::new(mesh, reduced)?)?;
         assert_eq!(numerator.div(&denominator)?.copy_to_host()?.elements::<i8>()?, [1, -64]);
         assert_eq!(numerator.div(&float_denominator)?.copy_to_host()?.elements::<f32>()?, [1.0, -64.0]);
@@ -1116,7 +1116,7 @@ mod tests {
         let exponents =
             replicated_array(&session, &mesh, DataType::I64, &[1, 2], &values_to_bytes(&[-3i64, (1 << 24) + 1]));
 
-        // Convert the I64 exponent to F32 before power and broadcast the two axes independently.
+        // Convert the `I64` exponent to `F32` before power and broadcast the two axes independently.
         let result = bases.pow(&exponents)?.copy_to_host()?;
         assert_eq!(result.r#type().static_dimensions(), Some(vec![2, 2]));
         assert_eq!(result.elements::<f32>()?, [-1.0, 1.0, -0.125, f32::INFINITY]);
@@ -1268,7 +1268,7 @@ mod tests {
             CompilationOptions::new(mesh),
         )?;
 
-        // Each square root rounds to BF16 before the F32 consumer sees it.
+        // Each square root rounds to `BF16` before the `F32` consumer sees it.
         let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(roots, [1.4140625, 0.70703125]);
         Ok(())
@@ -1280,7 +1280,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The two FP6 encodings round sqrt(2) differently and encode one differently. Negation and sign are exact.
+        // The two `FP6` encodings round sqrt(2) differently and encode one differently. Negation and sign are exact.
         for (data_type, sqrt_two, one) in [(DataType::F6E2M3FN, 0x0b, 0x08), (DataType::F6E3M2FN, 0x0e, 0x0c)] {
             let two = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
             assert_eq!(two.sqrt_with_accuracy(Accuracy::Highest)?.copy_to_host_bytes()?, [sqrt_two]);
@@ -1302,7 +1302,7 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[0, 128, 255]);
         assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, [190, 126, 255]);
 
-        // A downstream F32 consumer must see the rounded root of 2 even when both operations are fused.
+        // A downstream `F32` consumer must see the rounded root of 2 even when both operations are fused.
         let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
             |_, _, input| Ok(input.sqrt()?.convert_element_type(DataType::F32)?),
             Vec::new(),
@@ -1395,7 +1395,7 @@ mod tests {
             assert!(reciprocal.to_bits().abs_diff(expected.to_bits()) <= 1, "{x:e}: {reciprocal:e}");
         }
 
-        // BF16 evaluates in F32, where its subnormal values are subnormal as well.
+        // `BF16` evaluates in `F32`, where its subnormal values are subnormal as well.
         let input = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&[1u16, 2, 4]));
         assert_eq!(input.sqrt()?.copy_to_host_bytes()?, values_to_bytes(&[0x1e35u16, 0x1e80, 0x1eb5]));
         assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, values_to_bytes(&[0x60b5u16, 0x6080, 0x6035]));
@@ -1541,7 +1541,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // A conversion through a nearest-even F32 midpoint loses the distinction between these three U64 values.
+        // A conversion through a nearest-even `F32` midpoint loses the distinction between these three `U64` values.
         let midpoint = (1u64 << 60) + (1u64 << 52);
         let integers = replicated_array(
             &session,
@@ -1553,7 +1553,7 @@ mod tests {
         let zeros = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&[0u16; 3]));
         assert_eq!(integers.add(&zeros)?.copy_to_host_bytes()?, values_to_bytes(&[0x5d80u16, 0x5d80, 0x5d81]));
 
-        // The promoted integer is 256 in BF16, so its difference from 256 must vanish in the F32 carrier.
+        // The promoted integer is 256 in `BF16`, so its difference from 256 must vanish in the `F32` carrier.
         let integer = replicated_array(&session, &mesh, DataType::I32, &[], &257i32.to_ne_bytes());
         let rounded = replicated_array(&session, &mesh, DataType::BF16, &[], &0x4380u16.to_ne_bytes());
         assert_eq!(integer.sub(&rounded)?.copy_to_host_bytes()?, 0u16.to_ne_bytes());
@@ -1638,7 +1638,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Doubling the largest magnitude overflows in both directions and saturates on conversion back to FP6.
+        // Doubling the largest magnitude overflows in both directions and saturates on conversion back to `FP6`.
         for (data_type, four) in [(DataType::F6E2M3FN, 0x18), (DataType::F6E3M2FN, 0x14)] {
             let two = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
             let input = replicated_array(&session, &mesh, data_type, &[3], &[0x10, 0x1f, 0x3f]);

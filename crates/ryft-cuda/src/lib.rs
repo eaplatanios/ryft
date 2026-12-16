@@ -11,7 +11,7 @@
 //! local kernel requires `tileiras` from CUDA 13.3 or newer. Kernels that read or write peer buffers on two NVLink
 //! devices use Tile IR 13.5 and the `collectives::CudaPeerKernel` launcher. Restoring a cubin needs no toolkit.
 //!
-//! On 64-bit Linux, `collectives` enables a two-device BF16 all-gather and matrix product. Both `cutile` and `xla`
+//! On 64-bit Linux, `collectives` enables a two-device `BF16` all-gather and matrix product. Both `cutile` and `xla`
 //! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.
 //!
 //! The `xla` feature adds the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session

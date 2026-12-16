@@ -1109,7 +1109,7 @@ mod tests {
                 if message == "`integer_minimum` does not support input data type `f32`",
         ));
 
-        // Signed and unsigned 64-bit inputs promote to f64, which cannot be dispatched as an integer result.
+        // Signed and unsigned 64-bit inputs promote to `f64`, which cannot be dispatched as an integer result.
         assert!(matches!(
             Array::scalar(1i64)?.integer_minimum(&Array::scalar(1u64)?),
             Err(ProgramError::Type(TypeError::Invalid { message }))

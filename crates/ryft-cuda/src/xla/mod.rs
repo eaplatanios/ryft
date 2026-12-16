@@ -1,11 +1,12 @@
 //! XLA integration of CUDA artifacts, including custom call construction, payload reconstruction, and execution.
 //!
-//! [`CudaKernelCustomCallAdapter`] turns a ready [`CudaKernelArtifact`] into an XLA custom call. The versioned payload
-//! carries the raw cubin, fatbin, or PTX image separately from its JSON launch metadata and array and scalar
+//! [`CudaKernelCustomCallAdapter`] turns a ready [`CudaKernelArtifact`] into an XLA custom call. The versioned
+//! payload carries the raw cubin, fatbin, or PTX image separately from its JSON launch metadata and array and scalar
 //! Application Binary Interface (ABI). Their SHA-256 digest covers both fields. Metadata is limited to 1 MiB and images
 //! to 64 MiB. [`CudaKernelCustomCallAdapter::from_custom_call`] reconstructs and validates that payload before native
 //! loading. Construction and validation are available on hosts without CUDA. The optional `cutile` feature adds
-//! `CuTileCustomCallAdapter`, which uses the same CUDA payload and launch path.
+//! `CuTileCustomCallAdapter`, which uses the same CUDA payload and launch path. It also adds `CuTileBinding` for
+//! callers that already have a standalone cuTile image and want to execute it directly on resident XLA arrays.
 //!
 //! Calls with the [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require the CUDA kernel runtime, which loads the system
 //! CUDA driver, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
@@ -64,11 +65,15 @@ pub mod pjrt;
 
 #[cfg(feature = "cutile")]
 pub mod cutile;
+#[cfg(feature = "cutile")]
+pub mod resident;
 
 pub use pjrt::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
 
 #[cfg(feature = "cutile")]
 pub use cutile::CuTileCustomCallAdapter;
+#[cfg(feature = "cutile")]
+pub use resident::{CuTileBinding, CuTileSubmission};
 
 /// Custom call target for the built-in CUDA artifact handler.
 pub const CUDA_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.cuda";

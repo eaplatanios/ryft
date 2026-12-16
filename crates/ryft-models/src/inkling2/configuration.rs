@@ -153,8 +153,8 @@ pub struct Inkling2Configuration {
     /// Loop over the core layers, or [`None`] for a decoder that applies every layer once.
     r#loop: Option<Inkling2LoopConfiguration>,
 
-    /// Number of leading layers whose expert projections are stored and trained in NVFP4. The remaining layers use
-    /// MXFP8.
+    /// Number of leading layers whose expert projections are stored and trained in `NVFP4`. The remaining layers use
+    /// `MXFP8`.
     nvfp4_layer_count: usize,
 
     /// Data type at which the decoder computes its projections and stores the residual stream between layers.
@@ -199,11 +199,11 @@ impl Inkling2Configuration {
     }
 
     /// Returns a reduced configuration with the layer layout of the release and small widths. It keeps 24 physical
-    /// layers in blocks of six with the last layer of every block global, the three pass loop over layers `6..18`
-    /// with all four loop gates, grouped query attention with three query heads per key and value head, relative
-    /// position features, routing to 8 experts, and 20 NVFP4 layers followed by 4 MXFP8 layers. The hidden size and
-    /// the expert size are multiples of 32, so both block-scaled formats apply to every expert projection. The local
-    /// window and the relative extent are small, so short sequences cross the window and extent boundaries.
+    /// layers in blocks of six with the last layer of every block global, the three pass loop over layers `6..18` with
+    /// all four loop gates, grouped query attention with three query heads per key and value head, relative position
+    /// features, routing to 8 experts, and 20 `NVFP4` layers followed by 4 `MXFP8` layers. The hidden size and the
+    /// expert size are multiples of 32, so both block-scaled formats apply to every expert projection. The local window
+    /// and the relative extent are small, so short sequences cross the window and extent boundaries.
     pub fn reduced() -> Self {
         Self {
             hidden_size: 128,
@@ -222,10 +222,10 @@ impl Inkling2Configuration {
         }
     }
 
-    /// Parses the configuration of an Inkling 2 release from the contents of its `config.json`, computing at
-    /// `bf16`. The number of NVFP4 layers is not part of that file (it is recorded in the
-    /// quantization manifest of a release), so it is set to the number of layers and
-    /// [`Self::with_nvfp4_layer_count`] selects the layout of a particular release.
+    /// Parses the configuration of an Inkling 2 release from the contents of its `config.json`, computing at `bf16`.
+    /// The number of `NVFP4` layers is not part of that file (it is recorded in the quantization manifest of a
+    /// release), so it is set to the number of layers and [`Self::with_nvfp4_layer_count`] selects the layout of a
+    /// particular release.
     ///
     /// # Errors
     ///
@@ -343,7 +343,7 @@ impl Inkling2Configuration {
         Ok(configuration)
     }
 
-    /// Returns this configuration with the provided number of leading layers whose expert projections use NVFP4.
+    /// Returns this configuration with the provided number of leading layers whose expert projections use `NVFP4`.
     #[inline]
     pub fn with_nvfp4_layer_count(mut self, nvfp4_layer_count: usize) -> Self {
         self.nvfp4_layer_count = nvfp4_layer_count;
@@ -517,8 +517,8 @@ impl Inkling2Configuration {
         self.r#loop.as_ref()
     }
 
-    /// Returns the number of leading layers whose expert projections are stored and trained in NVFP4. The remaining
-    /// layers use MXFP8. Block-scaled expert projectors (e.g.,
+    /// Returns the number of leading layers whose expert projections are stored and trained in `NVFP4`. The remaining
+    /// layers use `MXFP8`. Block-scaled expert projectors (e.g.,
     /// [`BlockScaledExpertProjector`](crate::experts::BlockScaledExpertProjector)) read it to select their formats.
     #[inline]
     pub fn nvfp4_layer_count(&self) -> usize {

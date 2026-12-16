@@ -6805,9 +6805,9 @@ mod tests {
 
     #[test]
     fn test_exported_call_operation_lower_with_hidden_inputs_of_narrow_types() -> Result<(), Error> {
-        // Hidden inputs on the shared `i1` carrier and FP6 hidden inputs reach the exported module as buffers, bit for
-        // bit, negative zeros included, which the negative zero input of the function keeps visible in the bits of the
-        // output. A call agrees with the original function, which receives the hidden input as a buffer as well.
+        // Hidden inputs on the shared `i1` carrier and `FP6` hidden inputs reach the exported module as buffers, bit
+        // for bit, negative zeros included, which the negative zero input of the function keeps visible in the bits of
+        // the output. A call agrees with the original function, which receives the hidden input as a buffer as well.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);

@@ -97,7 +97,7 @@ pub use compilation::{
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
-pub use execution::{ExecutionArguments, ExecutionError};
+pub use execution::{BoundKernel, ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
     ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel,

@@ -1313,7 +1313,7 @@ mod tests {
                 let mut envelope = RocmEnvelope::from_frame(frame)?;
                 let FfiInput::Buffer { buffer: left } = frame.input(0)?;
 
-                // For the F32 scalar only the dimensions differ. For I32 match the scalar shape first.
+                // For the `F32` scalar only the dimensions differ. For `I32` match the scalar shape first.
                 if left.element_type() == FfiBufferType::I32 {
                     envelope.parameter_types[0].1.clear();
                 }

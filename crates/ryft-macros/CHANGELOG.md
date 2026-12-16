@@ -21,7 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
     supplied for inactive lanes.
   - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
     into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
-    choose the number of buffers and `window` to trace a compact loop with a staged tile index.
+    choose the number of buffers and `window` to trace a compact loop with a staged tile index. Group inputs with a
+    tuple. Static pipelines can select `chunks(axis, width)` and buffer the first binding with `results`.
   - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`. Each
     element participates in the same alias checks as the other arguments.
   - Added `#[input(peer = local)]` to read an input on the other device of a pair and `#[output(peer, ...)]` to write a

@@ -688,6 +688,23 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// waiting for the current one and waits for every copy in the same region. The compiler determines whether copies and
 /// computation can run concurrently. Select only full tiles and use `load_or` for a masked tail.
 ///
+/// To process several inputs in lockstep, bind one tile per source. A plain source yields successive rows.
+/// `chunks(axis, width)` preserves rank and requires complete, equal-width slices. The sources can differ in type and
+/// shape but must yield the same number of tiles. Each group counts as one traced step.
+///
+/// ```rust,ignore
+/// #[pipeline(32, stages = 3, results = 2)]
+/// for (_, (a, b)) in (left.chunks(1, 128), right.chunks(0, 128)) {
+///     let product = a.dot::<f32>(b);
+///     total += product;
+/// }
+/// ```
+///
+/// Here `stages` bounds the number of input pairs and `results` bounds the number of outstanding products. With
+/// `results`, the first statement must bind an immutable array. Its initializer can use the current input tiles and
+/// static indices. Subsequent statements see the result and enclosing state and run in order. Omit `results` for direct
+/// access to the tiles throughout the body. Both explicit chunks and result buffering require a static loop.
+///
 /// For a longer sequence use `#[pipeline(4096, window = 4, stages = 2)]`. Ryft traces four tiles inside a
 /// bounded loop and a shorter final window if needed. The index is now an absolute staged `I64` scalar. For example,
 /// `weights.dynamic_index(0, i).load()` reads the corresponding weight. Accumulators carry across windows, but each

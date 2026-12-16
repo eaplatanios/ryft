@@ -5,7 +5,9 @@ explicitly authored alternative. Introduce outlining only when an author needs t
 program and maintaining separate implementations of the surrounding code has become a real problem.
 
 A full attention boundary qualified for one small resident workload on B200. Use the [measured conditions][boundary-run]
-when considering it. General-purpose kernel synthesis remains deferred. Inference work can proceed independently.
+when considering it. Steps 1 and 2 are complete for these workloads. Step 3 stopped at the caller review. No measured
+winner requires graph replacement. The remaining [hardware checks](#independent-qualification) are independent of
+outlining and inference work.
 
 ## Why the Scope Changed
 
@@ -35,6 +37,9 @@ or convert a layout. Time the whole caller before deciding where to put the boun
 - Use [`KernelContract`][contracts] to specify the computation, environment, types, state updates and numerical policy.
   Call `KernelTuner::prepare_contract` before serving requests. Inspect the measurements and rejection reasons.
   Use `KernelCatalog::select` to dispatch a warmed implementation. A failed preparation preserves the previous catalog.
+- When the same resident inputs are used repeatedly, call `PreparedKernel::bind` or `LoadedKernel::bind` once and
+  reuse the [binding][binding]. Use a [resident pipeline][pipeline] to bound the number of independent submissions.
+  Pass new inputs to the ordinary call when they change. A binding always reads its original snapshot.
 - Keep compiler-specific choices in the adapters. Give Triton and cuTile room to select physical layouts and map tile
   operations to hardware. Use explicit Mosaic GPU resources and synchronization where the implementation needs them.
   Keep portable semantics, reference checks and schedule requests in `ryft-kernels`.
@@ -116,10 +121,13 @@ on-chip storage. The trace cannot measure physical HBM traffic.
 - [x] For a demonstrated bottleneck, try one scheduling change at a time. Candidates include retaining a tile across
       operations, bounding scratch lifetimes, overlapping independent copies and arithmetic, or reusing a persistent
       worker across adjacent tiles. Compare with the best existing compiler schedule first.
-- [ ] Expose a portable control only when the author needs to express a reusable constraint. Define its semantics,
-      verifier checks and reference behavior. Have each adapter report whether it applied, adjusted or rejected the
-      request. Leave instruction scheduling and physical allocation to the compiler whenever it can decide them.
-- [ ] For peer work, specify ownership, participants, progress, synchronization bounds and completion explicitly.
+- [x] Measure submission, completion and output release. Test reuse of prepared arguments, a bounded number of
+      independent calls and a short polling budget. Charge the final drain and report request latency separately.
+- [x] Check whether an author lacks a portable scheduling control. The tested changes use existing loop, unroll,
+      pipeline, grid and schedule settings. Publication belongs to the runtime. Keep physical instruction choice,
+      packing and occupancy in the adapters. Revisit a portable constraint when multiple kernels need it, with a
+      verifier, reference behavior and reports of applied, adjusted or rejected requests.
+- [x] For peer work, specify ownership, participants, progress, synchronization bounds and completion explicitly.
       Compare against the best overlapping collective and local computation using the [collective controls][peers].
       Measure all participating devices through completion. The current region tuner admits a single device. Keep
       distributed qualification separate until a coordinated search can safely admit, cancel and drain every rank.
@@ -130,34 +138,155 @@ addressable slots and masks inactive lanes. It reduced cuTile device time from 4
 trace. Its median paired gain over the bounded loop was 3.15% on cuTile and 1.04% on Triton. Both ranges included
 losses. Retain the bounded loop. The unrolled cuTile search would need 133,496 calls to recover its cost against XLA.
 
-The traced cuTile loop spent about 12 µs between kernel completion and the host callback, 2 µs inside the callback
-and 46 µs from callback return to the next kernel start. These intervals include profiler overhead. Investigate
-completion and resubmission before extending the compiler. This single-device case supplies no evidence for
-a new portable scheduling constraint, peer protocol or subgraph replacement.
+#### Host Completion and Resubmission
 
-A successful specialization can remain an authored kernel. Stop here when callers can express it cleanly and reuse it
-through the existing selection and tuning APIs.
+The traced cuTile loop spent about 12 µs between kernel completion and the host callback, 2 µs inside the callback
+and 46 µs from callback return to the next kernel start. These intervals include profiler overhead. A callback can
+even complete before the launch API returns. Measure the whole stream through the final drain.
+
+The [resubmission experiment][resubmit] used the same two tuning snapshots and checked all three snapshots against
+the host reference outside timing. All six fresh processes on CPU 80 reloaded fused cuTile on one B200. Each
+measured eight cases on that same executable, with 32 warmups and 512 calls per case. Three reversed the order.
+Binding all three snapshots took 34.6 µs once. The table gives medians across processes, with no active polling.
+The last column compares elapsed time per result within each process against unbound serial submission.
+
+| Resident inputs | In flight | Submit µs | Elapsed µs/result | Request median µs | Request p95 µs | Paired gain |
+|---|---:|---:|---:|---:|---:|---:|
+| Unbound | 1 | 28.9 | 71.1 | 65.3 | 87.1 | — |
+| Bound | 1 | 25.0 | 68.7 | 61.2 | 84.8 | 4.9% |
+| Unbound | 2 | 30.4 | 53.3 | 105.5 | 124.7 | 25.0% |
+| Bound | 2 | 26.1 | 49.6 | 97.6 | 116.0 | 30.5% |
+| Unbound | 4 | 29.2 | 43.4 | 174.2 | 208.8 | 37.3% |
+| Bound | 4 | 24.6 | 37.0 | 146.3 | 185.7 | 45.0% |
+
+At fixed depths of one, two and four, binding reduced elapsed time per result by a paired median of 4.9%, 7.3%
+and 12.5%. Each comparison improved in all six processes. Serial collection still took about 35 µs with or without
+binding. Polling for up to 25 µs increased bound serial time per result by 12.8%. Keep blocking waits as the default.
+Four independent calls can hide much of the wait, at the cost of longer individual latency. Dependent steps cannot
+use this overlap.
+
+The serial wait varied substantially between processes. Compare within a process, separately from the earlier
+boundary timings. With CPUs 80 and 81 available, five of six additional processes selected fused cuTile and one
+selected ordinary XLA. The five fused runs showed a 4.9% paired serial gain and a 44.0% gain at depth four against
+unbound serial submission. These measurements supply no evidence for a new portable scheduling constraint, peer
+protocol or subgraph replacement.
+
+#### Single-Request Completion
+
+The [single-request experiment][completion] fixed the bounded fused cuTile definition and schedule. It compared
+`LoadedKernel::bind` through PJRT with `ryft_cuda::xla::CuTileBinding` on a private stream using the same resident
+XLA inputs. Both returned independent XLA arrays. For each of the three snapshots, the two paths produced identical
+bytes and passed the host check. One B200 ran 32 warmups and 512 timed calls per path in each fresh process, alternating
+path order between processes. Each request finished and released its output before the next one began.
+
+The table reports medians across processes. Waiting includes any remaining device execution and publishing results.
+Each latency percentile and elapsed time per result includes output release. The columns summarize the samples
+separately, so adding the medians need not give the median total.
+
+| CPU affinity | Path | Submit µs | Wait µs | Request median µs | Request p95 µs | Elapsed µs/result |
+|---|---|---:|---:|---:|---:|---:|
+| 80 | PJRT | 26.0 | 19.3 | 47.2 | 79.5 | 55.9 |
+| 80 | Direct | 3.6 | 14.4 | 18.4 | 19.6 | 18.8 |
+| 80–81 | PJRT | 24.7 | 50.2 | 76.3 | 84.3 | 77.1 |
+| 80–81 | Direct | 3.6 | 14.4 | 18.5 | 19.5 | 18.8 |
+
+Direct execution reduced elapsed time per result by a paired median of 66.3% across six one-CPU runs and 75.4%
+across four two-CPU runs. The earlier 35 µs wait varied with the process and CPU affinity. On one CPU most of
+the improvement came from submission. Binding all three snapshots cost 2.14 ms directly versus 41 µs through PJRT.
+The extra binding cost took about 57 calls to recover on one CPU, excluding compilation and upload.
+
+In a separate Nsight Systems run, the 511 intervals between timed launches contained 511 PJRT host callbacks and
+none on the direct path. Neither path copied data in those intervals. The direct path synchronized its private
+stream without a context-wide wait. Median traced kernel duration was 4.91 µs through PJRT and 5.36 µs directly.
+The gain came from host work. Treat the trace as a diagnostic and use the uninstrumented results for latency.
+
+The direct binding pins the inputs, loads a trusted standalone image and retains one allocation per output. Only
+after CUDA finishes does it publish a new PJRT view. If a previous view or alias is still live, the next submission
+allocates separate storage. These results apply to repeated, independent calls on one device with immutable inputs,
+local effects and separate outputs. Use whole-execution PJRT completion for surrounding XLA programs. The experiment
+does not establish the same gains for changing inputs, retained outputs or an end-to-end service.
+
+#### Publication of Completed Results
+
+The 14.4 µs column includes the remaining device work. Separate instrumentation on the bounded loop put the
+private stream wait at 11.5 µs and publication at 3.0 µs. Reusing placement metadata alone reduced publication
+to 2.2 µs. Active polling made elapsed time 1.5–2.2% worse. Unrolling alone saved 1.4–1.8% under direct execution.
+Neither change qualified. Keep the blocking stream wait and bounded loop.
+
+The direct binding now imports the completed view through [`Array::with_addressable_buffers`][arrays]. The
+allocation already has the correct type, mesh and shard descriptors. Buffer validation uses the placement's
+device index and compares dimensions with the shard extents directly. It constructs diagnostic types only on a
+mismatch. Each result still owns a fresh PJRT view with its own deletion callback. No input fence, cached placement
+or storage from a previous result is inherited. No preparation step, device launch or copy was added.
+
+The following [paired comparison][completion] used eight pairs of fresh processes per CPU setting, reversing both
+binary order and the order of the PJRT and direct paths independently. Each process used the same 32 warmups,
+512 complete calls and three reference checks as above. The endpoints are the range of paired elapsed gains.
+The wait includes publication. The other times include release.
+
+| CPU affinity | Wait µs before → after | Elapsed µs/result | Request p95 µs | Median gain | Range |
+|---|---:|---:|---:|---:|---:|
+| 80 | 14.28 → 13.33 | 18.87 → 17.54 | 19.58 → 18.21 | 7.00% | 5.04–14.86% |
+| 80–81 | 14.31 → 13.34 | 18.70 → 17.54 | 19.56 → 18.20 | 6.15% | 5.51–7.66% |
+
+Four more pairs per affinity with the final build gave 7.04% and 6.40% median gains, respectively. Every one
+of the 24 pairs improved. Binding three snapshots still took about 2.1–2.2 ms. In the first comparison the paired
+median setup differences were +1.2 µs and −0.03 µs. The positive difference takes one call to recover at the
+median saving.
+These are warm measurements of this resident program. The remaining wait includes GPU execution and the time
+between submitting work and observing completion. Do not extrapolate it to removable CPU work.
+
+#### Peer Ownership and Completion
+
+For the [gathered product][peers], each rank owns one immutable `BF16` input shard and one local weight shard.
+Each GPU contributes a 4,096 × 4,096 shard, receives every other shard into a distinct slice, and returns the
+complete gather and its own `F32` product. All ranks start local work before the [CUDA launcher][copies] submits
+copies. In a full group of `N` ranks, destination `r` receives from `(r + d) % N` in round `d` for `1 ≤ d < N`.
+Each consumer waits for its own incoming copy. No source needs to wait for a consumer. The [submission][collectives]
+owns all participants until every rank completes. Cancellation drains the same work. After a 30-second polling
+timeout or uncertain completion, retain the resources and discard the session. The timeout starts after enqueue.
+
+The separate [two-rank staged path][staging] gives each outgoing chunk one producer. Both ranks record their
+flag resets before either waits. A consumer checks each required flag once and uses the immutable source on a miss.
+The verifier rejects unsafe shard crossings and dependencies on a peer's progress. This protocol requires no
+simultaneous grid residency.
+
+Offline replay reproduced the timings and timelines of the two-rank controls and the transfer-order comparison.
+At two ranks the overlapping Ryft NCCL/cuBLAS provider took 251.87 µs through completion, standalone NCCL/cuBLAS
+253.85 µs and persistent PTX 240.96 µs. The 4.3% difference from the faster provider falls below the adoption
+screen. The reduction orders can also differ. Keep the provider available. The tested Tile IR schedules remained
+slower even after grouping and packing. The remaining matrix performance problem is specific to the backend.
+
+At eight ranks, rotating sources reduced median latency from 1,189.2 to 962.4 µs for PTX and from 1,674.8 to
+1,498.2 µs for tuned Tile IR. The corresponding p95s fell from 1,201.1 to 974.0 µs and 1,685.9 to 1,506.8 µs.
+At four ranks PTX improved 7.5%. Four-rank Tile IR and both two-rank paths changed by less than 1 µs.
+These compare transfer orders within each implementation. They do not establish an eight-rank provider win.
 
 ### 3. Consider Opt-In Subgraph Replacement
 
-Start this work only after an explicit alternative wins and multiple callers need to reuse it without duplicating
-surrounding code. First try factoring the shared computation into an ordinary function with an explicit implementation
-choice. If that solves the problem, no graph rewrite is needed.
+- [x] Check whether multiple callers must duplicate surrounding code to use a winning replacement. The [decode
+      comparison][callers] already shares gathering, masking, normalization and the value product through one
+      function that accepts the score calculation. Replacing scores alone regressed by 7.28% on cuTile and 7.53%
+      on Triton. The winning complete boundary is a reusable definition shared with the [cache benchmark][cache].
+      Keep the explicit calls. No graph rewrite or new public selection API is justified.
 
-- [ ] In `ryft-xla`, prototype one author-designated, pure, single-entry region with static array inputs and outputs
-      and a supplied replacement definition. Work on a fresh copy of the final staged program after transformations.
-      Leave the reference and unrelated compilations untouched. Do not search the graph for operation names.
-- [ ] Enumerate all incoming values and all results used outside the region. Preserve operand order, repeated values,
-      public results, precision, layouts and placement. Account for captures and hidden reference state in the enclosing
-      logical boundary. Initially reject crossings involving aliases, effects, nested control flow, unresolved
-      transformations or unsupported sharding. Explain every rejection before execution.
-- [ ] Reuse normal kernel verification and compiler admission. Compare the rewritten whole program with both the
-      untouched reference and the equivalent hand-composed region under the same budget. Include the complete caller,
-      replacement, boundary, compiler configuration and workload in cache validation. Never reuse a result by name.
-- [ ] Test shared intermediates, multiple results, invalid replacements, cache invalidation, cancellation and failed
-      publication. Verify transformation behavior and the unchanged public signature. Require a reduction in repeated
-      caller code and evidence that the rewrite preserves the performance of the hand-composed alternative before
-      exposing a public API.
+Reopen this step only for a winning subregion that multiple real callers cannot share through ordinary functions.
+If that happens, use the following acceptance criteria.
+
+- In `ryft-xla`, prototype one author-designated, pure, single-entry region with static array inputs and outputs
+  and a supplied replacement definition. Work on a fresh copy of the final staged program after transformations.
+  Leave the reference and unrelated compilations untouched. Do not search the graph for operation names.
+- Enumerate all incoming values and all results used outside the region. Preserve operand order, repeated values,
+  public results, precision, layouts and placement. Account for captures and hidden reference state in the enclosing
+  logical boundary. Initially reject crossings involving aliases, effects, nested control flow, unresolved
+  transformations or unsupported sharding. Explain every rejection before execution.
+- Reuse normal kernel verification and compiler admission. Compare the rewritten whole program with both the
+  untouched reference and the equivalent hand-composed region under the same budget. Include the complete caller,
+  replacement, boundary, compiler configuration and workload in cache validation. Never reuse a result by name.
+- Test shared intermediates, multiple results, invalid replacements, cache invalidation, cancellation and failed
+  publication. Verify transformation behavior and the unchanged public signature. Require a reduction in repeated
+  caller code and evidence that the rewrite preserves the performance of the hand-composed alternative before
+  exposing a public API.
 
 ## Deferred Compiler Work
 
@@ -192,10 +321,15 @@ once its interface and qualification cases are known. The previous estimate for 
 
 ## Independent Qualification
 
-- [ ] Run native WGMMA on compatible Hopper hardware and check numerical results.
-- [ ] Check Triton artifact loading, execution and reuse on a supported AMD GPU.
+- [x] Add [product artifact checks][artifacts] that compile, serialize, reload in a fresh session and reuse the
+      executable across three exact input pairs and a repeated first pair. Verify the Hopper lowering and interpreter
+      on the host. Verify the shared executable path using Triton on B200.
+- [ ] Run the native WGMMA check on a compute capability 9.0 Hopper GPU. The host check verified two WGMMA
+      instructions for the 64 × 64 product with contraction depth 32. It cannot validate execution.
+- [ ] Run the Triton artifact check with the ROCm 10 plugin and a supported `gfx90a` or `gfx942` GPU.
 - [ ] Quantify overlap of global-to-shared copies and arithmetic within the same execution scope on hardware with
-      suitable counters. Separate B200 activity counters cannot establish the number of overlapping cycles.
+      suitable counters. Rechecking the GB100 metric inventory with Nsight Compute 2026.1 found separate activity
+      counters. None identified cycles with both LDGSTS and arithmetic active. Follow the [counter protocol][overlap].
 
 The [inference plan][inference] owns checkpoint integration, realistic mixed precision workloads, continuous batching
 and serving policy. Its [service comparison][service] covers matched full-model traces, latency, goodput, memory and
@@ -203,6 +337,18 @@ quality against tuned serving baselines. Kernel-level results alone do not quali
 
 [boundary]: crates/ryft-kernels/tools/benchmarks/kernels/attention.rs
 [boundary-run]: crates/ryft-kernels/tools/benchmarks/USAGE.md#measure-the-paged-attention-boundary
+[resubmit]: crates/ryft-kernels/tools/benchmarks/USAGE.md#measure-resident-kernel-resubmission
+[completion]: crates/ryft-kernels/tools/benchmarks/USAGE.md#measure-single-request-completion
+[binding]: crates/ryft-xla/src/execution.rs
+[arrays]: crates/ryft-xla/src/arrays/mod.rs
+[callers]: crates/ryft-kernels/tools/benchmarks/kernels/boundary.rs
+[cache]: crates/ryft-kernels/tools/benchmarks/kernels/cache.rs
+[artifacts]: crates/ryft-kernels/tools/benchmarks/USAGE.md#check-matrix-artifacts-on-hopper-and-amd
+[overlap]: crates/ryft-kernels/tools/benchmarks/USAGE.md#worker-control
+[copies]: crates/ryft-cuda/src/collectives/peers.rs
+[collectives]: crates/ryft-cuda/src/collectives/mod.rs
+[staging]: crates/ryft-kernels/src/peers.rs
+[pipeline]: crates/ryft-kernels/src/pipeline.rs
 [benchmark]: crates/ryft-kernels/tools/benchmarks/USAGE.md#compare-explicit-kernels-with-ordinary-xla
 [selection]: crates/ryft-xla/src/kernels/selection.rs
 [tuning]: crates/ryft-xla/src/kernels/tuning.rs

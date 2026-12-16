@@ -41,8 +41,8 @@
 //!     features of `ryft-xla` (e.g., `cuda-13` and `mps`) are forwarded under the same names and enable `xla`.
 //!   - [`multiprocessing`] coordinates the processes that save one checkpoint together ([`MultiprocessingOptions`],
 //!     [`ProcessBarrier`]).
-//!   - [`codecs`] decodes and encodes the packed block-scaled formats that released checkpoints store (i.e., NVFP4 and
-//!     MXFP8).
+//!   - [`codecs`] decodes and encodes the packed block-scaled formats that released checkpoints store (i.e., `NVFP4`
+//!     and `MXFP8`).
 //!   - [`manifests`] pins the files and arrays of released checkpoints ([`Manifest`]).
 //!   - [`importers`] defines how model code maps a checkpoint that another system wrote to its parameters
 //!     ([`Importer`], [`import_arrays`]).

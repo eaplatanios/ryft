@@ -1048,7 +1048,7 @@ mod tests {
         )
         .unwrap();
 
-        // Validate logical axes before lifting them around the mapped axis; even usize::MAX must report an error.
+        // Validate logical axes before lifting them around the mapped axis; even `usize::MAX` must report an error.
         assert!(matches!(
             TransposeOperation::new([usize::MAX, 1]).batch(&context, &EmptyRegionDriver, std::slice::from_ref(&input)),
             Err(BatchingError::Program(ProgramError::Type(TypeError::Invalid { message })))

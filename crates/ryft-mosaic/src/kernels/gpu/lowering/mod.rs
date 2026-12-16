@@ -12,9 +12,9 @@
 //! [`WindowMaskOperation`](ryft_kernels::WindowMaskOperation) stores that same validity predicate for every element of
 //! an ordinary memory view without accessing the view.
 //!
-//! An atomic addition requires a whole, naturally aligned global F32 scalar with exclusive atomic access.
-//! Thread zero in the first block of each program issues the update once, even when two blocks execute the
-//! same program. The other threads participate in the barrier before the update's shared storage can be reused.
+//! An atomic addition requires a whole, naturally aligned global `F32` scalar with exclusive atomic access. Thread zero
+//! in the first block of each program issues the update once, even when two blocks execute the same program. The other
+//! threads participate in the barrier before the update's shared storage can be reused.
 //!
 //! A [`TileStoreOperation`](ryft_kernels::TileStoreOperation) clips each store to the valid part of its selected
 //! destination view. Admission requires both tile loads and stores to prove that their limits fit the canonical
@@ -166,7 +166,7 @@ enum Storage<'c, 't> {
 /// A uniform value or a deferred expression evaluated at the logical index requested by its consumer.
 /// Deferred expressions have one use in the same region, a bounded depth and no intervening writes.
 enum ScalarView<'c, 't> {
-    /// A uniform scalar I64 literal, counted induction variable or arithmetic on such values.
+    /// A uniform scalar `I64` literal, counted induction variable or arithmetic on such values.
     Index(KernelValue<'c, 't>),
 
     /// Read the selected element or its padding without touching an invalid address.
@@ -1284,10 +1284,10 @@ impl<'c, 't> Lowering<'c, 't> {
         )
     }
 
-    /// Issue independent global loads for a dynamically indexed BF16 matrix before consuming the
-    /// results. Bound the number of live values per lane. Only expand complete groups so each element
-    /// has the same owner as in the distributed loop. Keep the expansion out of statically unrolled
-    /// loads, where duplicating it for every tile would increase compilation cost.
+    /// Issue independent global loads for a dynamically indexed `BF16` matrix before consuming the results. Bound the
+    /// number of live values per lane. Only expand complete groups so each element has the same owner as in the
+    /// distributed loop. Keep the expansion out of statically unrolled loads, where duplicating it for every tile would
+    /// increase compilation cost.
     fn read_matrix(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -2033,8 +2033,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         if let Some((position, range)) = counted {
-            // An empty or truncated range still returns its final induction value. Every lane sees the
-            // same I64 argument. Neither the source predicate nor the unit increment needs a CTA barrier.
+            // An empty or truncated range still returns its final induction value. Every lane sees the same `I64`
+            // argument. Neither the source predicate nor the unit increment needs a CTA barrier.
             let lower = self.literal(block, DataType::I64, range.start as u64)?;
             let upper = self.literal(block, DataType::I64, range.end as u64)?;
             let step = self.literal(block, DataType::I64, 1)?;
@@ -3265,7 +3265,7 @@ mod tests {
 
     #[test]
     fn test_module_fused_tile_product() {
-        /// Multiplies four queries by a dynamically selected, masked BF16 page.
+        /// Multiplies four queries by a dynamically selected, masked `BF16` page.
         #[kernel(crate = "ryft_kernels")]
         fn product(
             #[input(data_type = BF16, rank = 2)] queries: &Array,
@@ -3288,7 +3288,7 @@ mod tests {
 
         let context = Context::new();
 
-        // A single BF16 page of 64 rows would consume the entire budget if materialized.
+        // A single `BF16` page of 64 rows would consume the entire budget if materialized.
         let target = Target::new(12, 1).unwrap().with_maximum_shared_memory_bytes(16_384).unwrap();
         for rows in [16, 32, 64] {
             let definition = product::definition(
@@ -3304,8 +3304,8 @@ mod tests {
                 module(&context, &kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             assert!(bytes < 16_384);
 
-            // One operand comes from the CTA's query storage. The other is a guarded page access with the
-            // per-row mask applied inside the contraction, before either BF16 operand is widened to F32.
+            // One operand comes from the CTA's query storage. The other is a guarded page access with the per-row mask
+            // applied inside the contraction, before either `BF16` operand is widened to `F32`.
             let mut operands = Vec::new();
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
                 if operation.name().as_str() == Ok("arith.extf") {
@@ -3644,7 +3644,7 @@ mod tests {
             let scalar_type = ArrayType::scalar(DataType::F32);
             let definition = parallel_sum::definition(&vector_type, &scalar_type).unwrap();
 
-            // These small integers and every partial sum are exactly representable in F32 in any order.
+            // These small integers and every partial sum are exactly representable in `F32` in any order.
             let elements = (0..programs * 128).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
             let expected = Array::scalar(10.0f32 + elements.iter().sum::<f32>()).unwrap();
             let inputs = vec![Array::vector(elements).unwrap(), Array::scalar(10.0f32).unwrap()];
@@ -3928,8 +3928,8 @@ mod tests {
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
 
-        // The load, loop result, predicate and sum each occupy one aligned slot. The unit increment
-        // is a uniform I64 literal and needs no shared slot.
+        // The load, loop result, predicate and sum each occupy one aligned slot. The unit increment is a uniform `I64`
+        // literal and needs no shared slot.
         assert_eq!(bytes, 4 * 16);
         let mut loop_signature = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
@@ -3981,8 +3981,8 @@ mod tests {
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
 
-        // The initial load and predicate, three carries and two snapshots occupy seven slots.
-        // The initial I64 literal can initialize its carry directly.
+        // The initial load and predicate, three carries and two snapshots occupy seven slots. The initial `I64` literal
+        // can initialize its carry directly.
         assert_eq!(bytes, 7 * 16);
         let mut copies = Vec::new();
         module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
@@ -4040,8 +4040,8 @@ mod tests {
             module(&context, &verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
                 .unwrap();
 
-        // Five reads, five carries, a predicate and one snapshot of the overwritten input.
-        // The three uses of the I64 literal need no shared slot.
+        // Five reads, five carries, a predicate and one snapshot of the overwritten input. The three uses of the `I64`
+        // literal need no shared slot.
         assert_eq!(bytes, 12 * 16);
         assert_serializes(&module);
     }
@@ -4444,7 +4444,7 @@ mod tests {
 
     #[test]
     fn test_validate_rejects_promoted_reference_add_updates() {
-        // Canonical inference promotes a U8 update to the F32 referent, but updates add in their own element type.
+        // Canonical inference promotes a `U8` update to the `F32` referent, but updates add in their own element type.
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![

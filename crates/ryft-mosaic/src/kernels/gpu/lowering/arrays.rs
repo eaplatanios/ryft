@@ -51,7 +51,7 @@ pub(super) fn validate(
         }
     }
 
-    // A scalar dot can consume BF16 storage by widening each input before multiplying. Keep all other half-precision
+    // A scalar dot can consume `BF16` storage by widening each input before multiplying. Keep all other half-precision
     // arithmetic out of the scalar path, including products that would need rounding at each accumulation step.
     let widened_dot = matches!(operation, ArrayOperation::Dot(dot) if dot.accumulation_type() == Some(DataType::F32))
         && matches!(inputs, [left, right] if left.data_type() == DataType::BF16 && right.data_type() == DataType::BF16);
@@ -494,7 +494,7 @@ impl<'c, 't> Lowering<'c, 't> {
         data_type: DataType,
         bits: u64,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        // Predicates occupy a byte in a host array but use i1 in the kernel.
+        // Predicates occupy a byte in a host array but use `i1` in the kernel.
         let width = if data_type == DataType::Boolean { 1 } else { data_type.bit_width() };
         let integer = self.integer(block, width, bits)?;
         if is_float(data_type) {
@@ -623,7 +623,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
     /// Scans exactly the logical extent of the reduced axis in increasing index order. Carrying both the largest
     /// element and its index avoids rereading the winning element. Type inference has established a non-empty axis
-    /// whose last index fits the I32 result.
+    /// whose last index fits the `I32` result.
     fn argmax(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -827,7 +827,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 } else if source_width > target_width {
                     append(block, arith::truncf(values[0], target_type, location)?)?
                 } else {
-                    // F16 and BF16 share a storage width but have different exponent and significand ranges.
+                    // `F16` and `BF16` share a storage width but have different exponent and significand ranges.
                     let widened = append(block, arith::extf(values[0], self.context.float32_type(), location)?)?;
                     append(block, arith::truncf(widened, target_type, location)?)?
                 }
@@ -1158,7 +1158,7 @@ mod tests {
 
     #[test]
     fn test_validate_dot_precision() {
-        // Keep the ordinary F32 path restricted to its established default precision and implicit accumulation.
+        // Keep the ordinary `F32` path restricted to its established default precision and implicit accumulation.
         let inputs = [ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::new_static(DataType::F32, [2, 2])];
         let output = ArrayType::new_static(DataType::F32, [2, 2]);
         assert!(validate(&ArrayOperation::Dot(DotOperation::matmul()), &inputs, &output).is_ok());
@@ -1487,7 +1487,7 @@ mod tests {
         assert_eq!(lowered_arithmetic(default, vec![input.clone()]), ["math.exp"]);
         assert_eq!(lowered_arithmetic(highest, vec![ArrayType::scalar(DataType::F64)]), ["math.exp"]);
 
-        // Even the closest F32 representation of exp(1) misses this relative tolerance.
+        // Even the closest `F32` representation of exp(1) misses this relative tolerance.
         let accuracy = Accuracy::Tolerance(Tolerance::new(0.0, 1e-8, 0).unwrap());
         let operation = ArrayOperation::Exp(ExpOperation::new().with_accuracy(accuracy));
         let definition = definition(operation, vec![input], 1);
@@ -1641,7 +1641,7 @@ mod tests {
 
     #[test]
     fn test_lowering_array_select_bf16() {
-        // The padding scalar is broadcast across the masked page without converting its BF16 representation.
+        // The padding scalar is broadcast across the masked page without converting its `BF16` representation.
         let mask = ArrayType::new_static(DataType::Boolean, [16, 128]);
         let page = ArrayType::new_static(DataType::BF16, [16, 128]);
         let scalar = ArrayType::scalar(DataType::BF16);

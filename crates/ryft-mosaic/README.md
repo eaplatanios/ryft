@@ -178,7 +178,7 @@ eight. Other shapes keep the strided loop.
 
 ### Array Operations and Control Flow
 
-Inputs require specialized shapes and dense row-major storage. The numerical subset supports `Boolean`, `I32`, `U32`,
+Inputs require specialized shapes and dense row-major storage. The numerical subset supports Boolean, `I32`, `U32`,
 `I64`, `U64`, `F32` and `F64` values, with operation-specific admission. Arithmetic operand element types must agree.
 `F16` and `BF16` storage supports bit-preserving array operations and numeric conversions. The [paged attention
 kernel][decoder] uses `BF16` matrix products with explicit `F32` accumulation. The scalar lowering widens each input

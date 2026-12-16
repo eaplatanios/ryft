@@ -5510,7 +5510,7 @@ mod tests {
 
     #[test]
     fn test_partitioned_program_with_residual_policy_keeps_computed_extent_for_a_capture() {
-        // Decoding u8 into [0, 256) needs no runtime assertion, so the policy could otherwise replay the conversion.
+        // Decoding `u8` into [0, 256) needs no runtime assertion, so the policy could otherwise replay the conversion.
         // Its result establishes the captured vector's extent at entry, even when it is also returned as data.
         let extent = DimensionType::new("n", DimensionBounds::non_negative(Some(256)).unwrap());
         let scalar = ArrayIrType::from(ArrayType::scalar(DataType::U8));

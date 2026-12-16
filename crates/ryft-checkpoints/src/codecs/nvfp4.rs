@@ -1,5 +1,5 @@
-//! NVFP4 codec, which stores every value as a 4-bit `e2m1` element with one `e4m3` scale per block of 16 values and one
-//! `f32` outer scale per group of blocks. Refer to the [module documentation](super) for the shared conventions.
+//! `NVFP4` codec, which stores every value as a 4-bit `e2m1` element with one `e4m3` scale per block of 16 values and
+//! one `f32` outer scale per group of blocks. Refer to the [module documentation](super) for the shared conventions.
 
 use std::sync::LazyLock;
 
@@ -9,13 +9,13 @@ use crate::codecs::{CodecError, E4M3_MAXIMUM, E4M3_VALUES};
 
 // TODO(eaplatanios): Review this module.
 
-/// Number of values that share one block scale in the NVFP4 format.
+/// Number of values that share one block scale in the `NVFP4` format.
 pub const NVFP4_BLOCK_SIZE: usize = 16;
 
-/// Rule that selects the block scale of an NVFP4 block from the largest magnitude of its values.
+/// Rule that selects the block scale of an `NVFP4` block from the largest magnitude of its values.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Nvfp4ScaleSelection {
-    /// The block scale maps the largest magnitude of the block to `6`, the largest element magnitude. Released NVFP4
+    /// The block scale maps the largest magnitude of the block to `6`, the largest element magnitude. Released `NVFP4`
     /// weights use this rule.
     Six,
 
@@ -26,9 +26,9 @@ pub enum Nvfp4ScaleSelection {
     FourOverSix,
 }
 
-/// Outer scale of one NVFP4 group of blocks (e.g., one expert or one token), together with the two derived factors that
-/// the encoder multiplies by. The three factors are kept separately because the reference kernels compute each of them
-/// with one rounded `f32` operation, and deriving one from another would round differently.
+/// Outer scale of one `NVFP4` group of blocks (e.g., one expert or one token), together with the two derived factors
+/// that the encoder multiplies by. The three factors are kept separately because the reference kernels compute each of
+/// them with one rounded `f32` operation, and deriving one from another would round differently.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Nvfp4OuterScale {
     /// Factor that decoded values are multiplied by.
@@ -90,13 +90,13 @@ impl Nvfp4OuterScale {
     }
 }
 
-/// Unpacks NVFP4 element bytes, which hold two 4-bit codes each with the first one in the low nibble, into one code per
-/// byte. The result is the host storage of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array.
+/// Unpacks `NVFP4` element bytes, which hold two 4-bit codes each with the first one in the low nibble, into one code
+/// per byte. The result is the host storage of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array.
 pub fn unpack_nvfp4_elements(packed: &[u8]) -> Vec<u8> {
     packed.iter().flat_map(|&byte| [byte & 0x0f, byte >> 4]).collect()
 }
 
-/// Packs 4-bit NVFP4 element codes, provided as one code per byte, into bytes that hold two codes each with the first
+/// Packs 4-bit `NVFP4` element codes, provided as one code per byte, into bytes that hold two codes each with the first
 /// one in the low nibble. This is the inverse of [`unpack_nvfp4_elements`].
 ///
 /// # Errors
@@ -115,9 +115,9 @@ pub fn pack_nvfp4_elements(codes: &[u8]) -> Result<Vec<u8>, CodecError> {
     Ok(codes.as_chunks::<2>().0.iter().map(|pair| pair[0] | (pair[1] << 4)).collect())
 }
 
-/// Decodes packed NVFP4 values that share one outer scale into `f32` values. Every value is computed as
-/// `(element · block_scale) · outer_scale` with `f32` arithmetic in that order, which is the order of the reference
-/// checkpoint adapter, so decoding is reproducible bit for bit.
+/// Decodes packed `NVFP4` values that share one outer scale into `f32` values. Every value is computed as `(element ·
+/// block_scale) · outer_scale` with `f32` arithmetic in that order, which is the order of the reference checkpoint
+/// adapter, so decoding is reproducible bit for bit.
 ///
 /// # Parameters
 ///
@@ -164,7 +164,7 @@ pub fn decode_nvfp4(packed: &[u8], block_scales: &[u8], outer_scale: f32) -> Res
     Ok(values)
 }
 
-/// Encodes `f32` values that share one outer scale as packed NVFP4, returning the packed element bytes and the `e4m3`
+/// Encodes `f32` values that share one outer scale as packed `NVFP4`, returning the packed element bytes and the `e4m3`
 /// block scale bytes. Elements round to the nearest `e2m1` value with ties to even and saturate at `±6`, and the sign
 /// of zero is kept. The arithmetic mirrors the native reference kernels in `f32` operation by operation, including the
 /// pairwise summation order of the reconstruction errors that [`Nvfp4ScaleSelection::FourOverSix`] compares.
@@ -255,7 +255,7 @@ mod tests {
     use super::*;
 
     /// Leading two blocks of the packed elements and block scales of one output row of the first expert projection of
-    /// layer 0, expert 3, of the Inkling 2 Mini release, which is stored as NVFP4.
+    /// layer 0, expert 3, of the Inkling 2 Mini release, which is stored as `NVFP4`.
     const NVFP4_W13_ROW: &[u8] =
         &[0xba, 0x02, 0x2e, 0x40, 0xf5, 0xbc, 0x4d, 0x54, 0x38, 0x1e, 0xd9, 0x64, 0xf8, 0x66, 0x6f, 0xb9];
     const NVFP4_W13_ROW_SCALES: &[u8] = &[0x72, 0x6f];

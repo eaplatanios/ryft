@@ -241,8 +241,8 @@ impl Function {
         Ok(self.append(Opcode::MakePartitionView, vec![view], vec![result], vec![])[0])
     }
 
-    /// Reads a complete tile. A multicast view represents the sum of immutable I32 or U32 inputs. The driver finishes
-    /// every upload before launching any consumer, so relaxed system ordering suffices for the sum.
+    /// Reads a complete tile. A multicast view represents the sum of immutable `I32` or `U32` inputs. The driver
+    /// finishes every upload before launching any consumer, so relaxed system ordering suffices for the sum.
     pub(super) fn load(&mut self, view: Value, indices: &[Value]) -> Result<Value, Error> {
         let tile = self.partition_tile(view, indices)?;
         let operands = [&[view], indices].concat();
@@ -1942,8 +1942,8 @@ fn is_arithmetic_float(element: ScalarType) -> bool {
     matches!(element, ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64)
 }
 
-/// Returns whether `element` is a supported floating-point scalar type, including FP8 and `tf32` storage and conversion
-/// types.
+/// Returns whether `element` is a supported floating-point scalar type, including `FP8` and `tf32` storage and
+/// conversion types.
 fn is_float(element: ScalarType) -> bool {
     matches!(
         element,

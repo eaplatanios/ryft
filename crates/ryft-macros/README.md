@@ -406,6 +406,9 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
 - Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
   read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
   two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
+- Bind `for (_, (a, b)) in (left, right)` to process equally long inputs together. In a static pipeline,
+  `left.chunks(1, 128)` selects complete groups of 128 columns. Add `results = 2` to buffer up to two results of the
+  first immutable `let` binding. Its initializer uses the current tiles. The rest of the body consumes results in order.
 - Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
   and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
   window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.

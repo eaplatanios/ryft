@@ -850,8 +850,8 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
     }
 }
 
-/// An I64 expression formed solely from literals and induction variables has the same value on
-/// every lane. Keep its arithmetic in SSA so that indexing needs no shared stores or barriers.
+/// An `I64` expression formed solely from literals and induction variables has the same value on every lane. Keep its
+/// arithmetic in SSA so that indexing needs no shared stores or barriers.
 fn uniform_indices<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     induction: Option<usize>,

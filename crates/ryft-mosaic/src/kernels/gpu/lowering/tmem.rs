@@ -353,7 +353,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         "llvm.nvvm.tcgen05.mma.shared.mxf8f6f4.block_scale.block32"
                     }
                 } else {
-                    // The F16 instruction kind also handles BF16, selected by the instruction descriptor.
+                    // The `F16` instruction kind also handles `BF16`, selected by the instruction descriptor.
                     arguments.push(lowering.integer(body, 32, 0)?);
                     "llvm.nvvm.tcgen05.mma.shared"
                 };
@@ -891,7 +891,7 @@ mod tests {
 
     use super::*;
 
-    /// Selects the element type at definition time while keeping the native F32 accumulation contract.
+    /// Selects the element type at definition time while keeping the native `F32` accumulation contract.
     #[kernel(crate = "ryft_kernels", extension = GpuOperation)]
     fn product<T: ArrayElement>(
         #[input(data_type = T, rank = 2)] left: &Array,

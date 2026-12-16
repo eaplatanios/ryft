@@ -31,18 +31,18 @@ pub enum TmemOperation {
     AllocateScales { rows: u16, blocks: u16, data_type: DataType },
 
     /// Copies an immutable scale array into the second input's allocation of the same type, returning a completion
-    /// token. Signed E4M3 scale signs are preserved separately from native magnitudes. The physical arrays include
+    /// token. Signed `E4M3` scale signs are preserved separately from native magnitudes. The physical arrays include
     /// zero padding outside the logical scale array. Both become initialized after [`Self::Commit`] and [`Self::Wait`].
     CopyScales,
 
-    /// Issues MXFP8 matrix multiplication using `F8E4M3FN` inputs of shapes `[M, K]` and `[K, N]`, `F8E8M0FNU` scales
+    /// Issues `MXFP8` matrix multiplication using `F8E4M3FN` inputs of shapes `[M, K]` and `[K, N]`, `F8E8M0FNU` scales
     /// of shapes `[M, K / 32]` and `[N, K / 32]`, and an `F32` destination of shape `[M, N]`. Each scale covers 32
     /// consecutive contraction elements. `M` is 128 or 256, `N` is a power of two from 32 through 256, and `K` is
     /// positive and divisible by 32. Native multiplication and `F32` accumulation define rounding, without prescaling
     /// to `BF16` or falling back to scalar arithmetic. With `accumulate`, the destination must already be initialized.
     MmaBlockScaled { accumulate: bool },
 
-    /// Multiplies packed E2M1 matrices using signed `F8E4M3FN` scales. The `U8` arrays have shapes `[M, K / 2]` and
+    /// Multiplies packed `E2M1` matrices using signed `F8E4M3FN` scales. The `U8` arrays have shapes `[M, K / 2]` and
     /// `[N, K / 2]`, the scale references have shapes `[M, K / 16]` and `[N, K / 16]`, and the `F32` destination has
     /// shape `[M, N]`. Each scale covers 16 contraction elements. `M` is 128 or 256, `N` is a power of two from 32
     /// through 256, and `K` is positive and divisible by 64.
@@ -53,14 +53,14 @@ pub enum TmemOperation {
     /// loading the result.
     MmaNvfp4 { accumulate: bool },
 
-    /// Allocates an uninitialized F32 tensor-memory matrix with 128 or 256 rows and a power-of-two column count in
+    /// Allocates an uninitialized `F32` tensor-memory matrix with 128 or 256 rows and a power-of-two column count in
     /// `32..=512`. Each participating CTA physically owns 128 rows.
     Allocate { rows: u16, columns: u16 },
 
-    /// Issues F16 or BF16 matrix multiplication into the third input's F32 tensor-memory reference. The first two
+    /// Issues `F16` or `BF16` matrix multiplication into the third input's `F32` tensor-memory reference. The first two
     /// inputs are immutable arrays shaped `[M, K]` and `[K, N]`, with `M` equal to 128 or 256. Returns a completion
-    /// token reference. With `accumulate`, the destination must already be initialized and its values are added to
-    /// the product.
+    /// token reference. With `accumulate`, the destination must already be initialized and its values are added to the
+    /// product.
     Mma { accumulate: bool },
 
     /// Associates a pending matrix product or scale copy with its completion barrier. [`Self::Wait`] publishes
@@ -70,7 +70,7 @@ pub enum TmemOperation {
     /// Waits for a committed matrix product or scale copy, publishes its writes, and consumes its completion token.
     Wait,
 
-    /// Loads the initialized tensor-memory reference into an ordinary F32 array, waiting for native loads to finish.
+    /// Loads the initialized tensor-memory reference into an ordinary `F32` array, waiting for native loads to finish.
     Load,
 
     /// Releases a tensor-memory allocation after all its outstanding operations have completed.
@@ -157,7 +157,7 @@ impl Operation for TmemOperation {
                 let scale_right = <&ReferenceType<ArrayType>>::try_from(&inputs[3])?.referent();
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[4])?.referent();
 
-                // Each instruction consumes 32 bytes per row. NVFP4 packs two values per byte and stores the
+                // Each instruction consumes 32 bytes per row. `NVFP4` packs two values per byte and stores the
                 // right-hand side input transposed. Its scales cover eight bytes instead of 32.
                 let packed = matches!(self, Self::MmaNvfp4 { .. });
                 let data_type = if packed { DataType::U8 } else { DataType::F8E4M3FN };

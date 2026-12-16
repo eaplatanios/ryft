@@ -163,12 +163,12 @@ impl<V: ArrayOperations> ExpertProjector<V> for FloatingExpertProjector {
 /// Block-scaled format of a projection of a [`BlockScaledExpertProjector`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockScaledFormat {
-    /// NVFP4 for both inputs of the forward contraction. Weights are quantized per expert, with the block scale
-    /// that maps the largest magnitude of a block to the largest element magnitude, and activations per token, with
-    /// the four-over-six rule.
+    /// `NVFP4` for both inputs of the forward contraction. Weights are quantized per expert, with the block scale that
+    /// maps the largest magnitude of a block to the largest element magnitude, and activations per token, with the
+    /// four-over-six rule.
     Nvfp4,
 
-    /// MXFP8 for both inputs of the forward contraction, with block scales that are rounded up to a power of two.
+    /// `MXFP8` for both inputs of the forward contraction, with block scales that are rounded up to a power of two.
     Mxfp8,
 }
 
@@ -201,10 +201,10 @@ pub struct BlockScaledProjections<D: Domain<Type = ArrayType>>
 where
     DomainTracingContext<D>: StagingContext<Type = ArrayType, Constant = D::Constant, Operation = D::Operation>,
 {
-    /// Projections of shared inputs, for NVFP4 and for MXFP8.
+    /// Projections of shared inputs, for `NVFP4` and for `MXFP8`.
     shared: [BlockScaledDot<D>; 2],
 
-    /// Projections of grouped inputs, for NVFP4 and for MXFP8.
+    /// Projections of grouped inputs, for `NVFP4` and for `MXFP8`.
     grouped: [BlockScaledDot<D>; 2],
 }
 
@@ -268,18 +268,18 @@ where
 ///
 /// # Forward
 ///
-/// Layers before the provided number of NVFP4 layers use [`BlockScaledFormat::Nvfp4`] and the remaining layers use
+/// Layers before the provided number of `NVFP4` layers use [`BlockScaledFormat::Nvfp4`] and the remaining layers use
 /// [`BlockScaledFormat::Mxfp8`]. Both inputs of a projection are quantized along the contracted dimension, the weights
-/// from their floating-point master values on every call and the activations from the values that the model
-/// computed, and the projection is the contraction of the quantized inputs, `y = x_q · w_qᵀ`, accumulated in `f32`.
+/// from their floating-point master values on every call and the activations from the values that the model computed,
+/// and the projection is the contraction of the quantized inputs, `y = x_q · w_qᵀ`, accumulated in `f32`.
 ///
-/// NVFP4 weights have one global scale per expert, `amax / 2688` for the largest magnitude `amax` of the expert, and
-/// block scales that map the largest magnitude of every block to the largest element. NVFP4 activations have one global
-/// scale per row, `amax / 1536`, and block scales that follow the four-over-six rule. MXFP8 block scales are rounded up
-/// to a power of two. These are the rules of the weights of the Inkling 2 Mini release and of its native reference
-/// kernels, which the host codecs of [`ryft_checkpoints::codecs`] reproduce byte for byte. The quantizers here compute
-/// the same rules with the arithmetic of `ryft-core`, which divides where the reference kernels multiply by
-/// reciprocals, so individual values can round differently.
+/// `NVFP4` weights have one global scale per expert, `amax / 2688` for the largest magnitude `amax` of the expert, and
+/// block scales that map the largest magnitude of every block to the largest element. `NVFP4` activations have one
+/// global scale per row, `amax / 1536`, and block scales that follow the four-over-six rule. `MXFP8` block scales are
+/// rounded up to a power of two. These are the rules of the weights of the Inkling 2 Mini release and of its native
+/// reference kernels, which the host codecs of [`ryft_checkpoints::codecs`] reproduce byte for byte. The quantizers
+/// here compute the same rules with the arithmetic of `ryft-core`, which divides where the reference kernels multiply
+/// by reciprocals, so individual values can round differently.
 ///
 /// # Backward
 ///
@@ -287,7 +287,7 @@ where
 /// their narrow formats (see [`BlockScaledDotResidualPolicy::Quantized`]). For an output cotangent `g`, the gradients
 /// are `dx = g · w_q` and `dw = gᵀ · x_q`. Each of the two contractions runs over a different dimension than the
 /// forward contraction, so its inputs are regrouped along that dimension (i.e., along the outputs for `dx` and along
-/// the tokens for `dw`) and quantized again to MXFP8 with stochastic rounding, as is the cotangent. Stochastic
+/// the tokens for `dw`) and quantized again to `MXFP8` with stochastic rounding, as is the cotangent. Stochastic
 /// rounding makes every such input equal to the quantized forward input in expectation. The gradients pass straight
 /// through the forward quantizers to the unquantized inputs, and the scales of the forward quantizers are treated as
 /// constants.
@@ -308,7 +308,7 @@ where
     /// Retained projection functions.
     projections: &'o BlockScaledProjections<D>,
 
-    /// Number of leading layers whose projections use NVFP4.
+    /// Number of leading layers whose projections use `NVFP4`.
     nvfp4_layer_count: usize,
 
     /// Data type of the results of the projections.
@@ -327,7 +327,7 @@ where
     /// # Parameters
     ///
     ///   - `projections`: Retained projection functions of the domain of the values that are projected.
-    ///   - `nvfp4_layer_count`: Number of leading layers whose projections use NVFP4.
+    ///   - `nvfp4_layer_count`: Number of leading layers whose projections use `NVFP4`.
     ///   - `output_type`: Data type that the results of the projections are converted to.
     ///   - `random_state`: Random generator state (refer to [`Random`]) that seeds stochastic rounding.
     #[inline]
@@ -413,8 +413,8 @@ where
         let input = input.convert_element_type(DataType::F32)?;
         let weights = weights.convert_element_type(DataType::F32)?;
 
-        // NVFP4 activations have one global scale per row (i.e., per token, and per expert for grouped inputs), and
-        // NVFP4 weights have one per expert. MXFP8 has no global scales.
+        // `NVFP4` activations have one global scale per row (i.e., per token, and per expert for grouped inputs), and
+        // `NVFP4` weights have one per expert. `MXFP8` has no global scales.
         let (input_scales, weights_scales) = match self.format(layer) {
             BlockScaledFormat::Nvfp4 => {
                 let input_rank = static_shape(&input)?.len();
@@ -431,10 +431,10 @@ where
     }
 }
 
-/// Returns the grouped NVFP4 global scales of `values`, which have the extent one along `axes` and hold, for every
+/// Returns the grouped `NVFP4` global scales of `values`, which have the extent one along `axes` and hold, for every
 /// group of values that share their indices along the other axes, the largest magnitude of the group divided by
-/// `denominator`. A group of zeros gets the smallest positive normal scale rather than zero, so that its values
-/// divide to zero.
+/// `denominator`. A group of zeros gets the smallest positive normal scale rather than zero, so that its values divide
+/// to zero.
 fn global_scales<V: ArrayOperations>(values: &V, axes: &[usize], denominator: f64) -> Result<V, ProgramError>
 where
     V::Type: ArrayMemberType,
@@ -477,7 +477,7 @@ mod tests {
     }
 
     /// Returns the values that the host codecs give for the forward quantization of `values` in `format`, with one
-    /// outer scale per `group_size` values for NVFP4 weights and one per trailing axis row for NVFP4 activations.
+    /// outer scale per `group_size` values for `NVFP4` weights and one per trailing axis row for `NVFP4` activations.
     fn host_quantized(
         format: BlockScaledFormat,
         values: &Array,
@@ -622,8 +622,8 @@ mod tests {
 
     #[test]
     fn test_block_scaled_expert_projector_project_shared() {
-        // The forward projection contracts exactly the values that the host codecs produce for both operands, for
-        // an NVFP4 layer (layer 0) and for an MXFP8 layer (layer 1).
+        // The forward projection contracts exactly the values that the host codecs produce for both operands, for an
+        // `NVFP4` layer (layer 0) and for an `MXFP8` layer (layer 1).
         let projections = BlockScaledProjections::<TestDomain>::new().unwrap();
         let input = random_array(&[32, 32], 1);
         let weights = random_array(&[2, 32, 32], 2);
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn test_block_scaled_expert_projector_differentiation() {
         // The gradients of the sum of a projection are close to the gradients through the quantized forward inputs
-        // (i.e., the sums over the other input), because the backward pass quantizes them again to MXFP8 without
+        // (i.e., the sums over the other input), because the backward pass quantizes them again to `MXFP8` without
         // bias. Every gradient value sums up to 64 stochastically rounded values, whose rounding noise the tolerance
         // covers.
         let projections = BlockScaledProjections::<TestDomain>::new().unwrap();

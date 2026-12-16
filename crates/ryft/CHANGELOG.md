@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added the `cuda` and `rocm` features to expose the launchers through `ryft::cuda` and `ryft::rocm` without requiring
   XLA. The `cuda` feature includes `ryft::cuda::collectives`. Enabling `xla` also exposes the custom call adapters.
-- Added the optional `mosaic` and `triton` features to expose the kernel compilers and their XLA integrations
-  through `ryft::mosaic` and `ryft::triton`.
+- Added the optional `mosaic` and `triton` features to expose the kernel compilers through `ryft::mosaic` and
+  `ryft::triton`. Triton follows the selected `cuda`, `rocm` and `xla` features, including versioned PJRT plugins.
 
 ### Changed
 

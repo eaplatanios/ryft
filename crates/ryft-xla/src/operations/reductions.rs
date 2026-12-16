@@ -1160,8 +1160,8 @@ mod tests {
             ],
         );
 
-        // A dynamic axis that is kept passes through the carriers, the saturation of FP4 results, and the division
-        // of a mean with its runtime extent, which every output reports after the arrays.
+        // A dynamic axis that is kept passes through the carriers, the saturation of `FP4` results, and the division of
+        // a mean with its runtime extent, which every output reports after the arrays.
         assert_eq!(
             reduce(
                 1,
@@ -1453,8 +1453,8 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build()?;
 
-        // Product retains the small growth of each factor, and the larger mean also needs a widened divisor.
-        // Read the F16 result directly so XLA cannot retain excess precision across a following conversion.
+        // Product retains the small growth of each factor, and the larger mean also needs a widened divisor. Read the
+        // `F16` result directly so XLA cannot retain excess precision across a following conversion.
         for (kind, count, input, expected) in [
             (ReductionKind::Sum, 4096, 1f32, 4096f32),
             (ReductionKind::Product, 4096, 1.000_976_6_f32, 54.5f32),
@@ -1480,9 +1480,9 @@ mod tests {
 
     #[test]
     fn test_reduce_operation_lower_fp4_and_fp6_match_reference_backend() -> Result<(), Error> {
-        // FP4 and FP6 formats have no infinities or NaNs, so sums and products that overflow saturate, and the NaN of
-        // an empty mean becomes the largest finite value. FP6 extrema compute in `f32`, because XLA's CPU compiler
-        // aborts on FP6 constants, including the one that it would fold an empty reduction into.
+        // `FP4` and `FP6` formats have no infinities or NaNs, so sums and products that overflow saturate, and the NaN
+        // of an empty mean becomes the largest finite value. `FP6` extrema compute in `f32`, because XLA's CPU compiler
+        // aborts on `FP6` constants, including the one that it would fold an empty reduction into.
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -3037,10 +3037,10 @@ mod tests {
 
     #[test]
     fn test_lower_narrow_float_output() -> Result<(), Error> {
-        // FP6 results saturate their overflow and NaNs before the conversion, and the result of an empty reduction
-        // passes through a barrier first, because XLA's CPU compiler aborts on the FP6 constant that it would otherwise
-        // fold the conversion into. Formats with infinities and NaNs convert directly. The operations are rendered
-        // outside any function, so their detached inputs print as unknown SSA values.
+        // `FP6` results saturate their overflow and NaNs before the conversion, and the result of an empty reduction
+        // passes through a barrier first, because XLA's CPU compiler aborts on the `FP6` constant that it would
+        // otherwise fold the conversion into. Formats with infinities and NaNs convert directly. The operations are
+        // rendered outside any function, so their detached inputs print as unknown SSA values.
         let context = MlirContext::new();
         let location = context.unknown_location();
         let input_type = ArrayType::scalar(DataType::F32).lower(&context, location)?;

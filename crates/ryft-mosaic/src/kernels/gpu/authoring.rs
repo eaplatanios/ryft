@@ -12,9 +12,9 @@ use ryft_kernels::{KernelOperation, KernelRead};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 
-/// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` accumulator. Pack the E2M1 inputs
-/// into `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Their `F8E4M3FN` scales have shapes `[M, K / 16]` and
-/// `[N, K / 16]`. Store the right-hand side input and its scales transposed.
+/// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` accumulator. Pack the `E2M1` inputs
+/// into `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Their `F8E4M3FN` scales have shapes `[M, K / 16]` and `[N,
+/// K / 16]`. Store the right-hand side input and its scales transposed.
 ///
 /// The operation scales the product by the `F32` scalar `tensor_scale`, then adds `accumulator` of shape `[M, N]`.
 /// Native execution requires complete 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
@@ -40,9 +40,9 @@ where
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
 }
 
-/// Multiplies F16 or BF16 matrices of shapes `[M, K]` and `[K, N]` into a fresh F32 array of shape `[M, N]`.
-/// The [`TmemOperation::Mma`] contract requires 128 or 256 rows, a positive multiple of 16 for `K`, and a power
-/// of two from 32 through 256 for `N`. Both inputs must have the same element type.
+/// Multiplies `F16` or `BF16` matrices of shapes `[M, K]` and `[K, N]` into a fresh `F32` array of shape `[M, N]`. The
+/// [`TmemOperation::Mma`] contract requires 128 or 256 rows, a positive multiple of 16 for `K`, and a power of two from
+/// 32 through 256 for `N`. Both inputs must have the same element type.
 ///
 /// The accumulator and its completion token are private to this call. The helper commits and waits for the
 /// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort
@@ -98,8 +98,8 @@ where
 }
 
 /// Stages the product of `left` and `right` and lends its [`TmemAccumulator`] to `function` for additional products.
-/// Each pair of matrices must satisfy the [`tmem_matmul`] contract and yield the same F32 shape. The contraction
-/// length and choice of F16 or BF16 can change between products.
+/// Each pair of matrices must satisfy the [`tmem_matmul`] contract and yield the same `F32` shape. The contraction
+/// length and choice of `F16` or `BF16` can change between products.
 ///
 /// The first multiplication initializes one private allocation. Each multiplication commits immediately.
 /// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the

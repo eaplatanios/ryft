@@ -881,7 +881,7 @@ impl ScaleByRadam {
         let mut length = Sub::sub(&step.fill_like(limit)?, &tail)?;
 
         // When β₂ is close to one, both terms in ρ are close to 2 / (1 - β₂). Expand their difference around a =
-        // -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below f32 precision.
+        // -ln(β₂) = 0. For t · a ≤ 1/4 the omitted term is at most t · (1/4)⁵ / 15120, below `f32` precision.
         if self.beta2 >= (-0.25f64).exp() {
             let a = -self.beta2.ln();
             let squared = Mul::mul(step, step)?;
@@ -891,7 +891,7 @@ impl ScaleByRadam {
             length = early.select(&Sub::sub(step, &gap)?, &length)?;
         }
 
-        // For t > 1 the length is strictly less than t, even if it rounds up to t in f32.
+        // For t > 1 the length is strictly less than t, even if it rounds up to t in `f32`.
         let threshold = step.fill_like(self.threshold)?;
         let rectified = length
             .compare(&four, ComparisonDirection::GreaterThan)?

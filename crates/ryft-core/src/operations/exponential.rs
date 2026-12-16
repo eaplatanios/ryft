@@ -327,7 +327,7 @@ define_elementwise_operation!(
     /// Output overflow still follows the element format's numerical conversion rules.
     ///
     /// Real inputs use `max(a, b) + ln_1p(exp(-abs(a - b)))`. Equal-sign infinities return that infinity, mixed
-    /// infinities return positive infinity, and NaNs propagate. BF16 uses `f64` intermediates to preserve subnormal
+    /// infinities return positive infinity, and NaNs propagate. `BF16` uses `f64` intermediates to preserve subnormal
     /// tails. Other formats narrower than `f32` use `f32` and round the final output back to their element type.
     ///
     /// Complex inputs factor out the input `p` with the larger real component, as `p + ln_1p(exp(q - p))`, to retain
@@ -396,7 +396,7 @@ impl_differentiable_operation! {
             };
 
             // The weights are invariant to a common real offset. Subtract the larger real component before computing
-            // the normalization so an input as large as 2^25 in F32 can still retain the ln(2) correction. When the
+            // the normalization so an input as large as 2^25 in `F32` can still retain the ln(2) correction. When the
             // difference is nonfinite, use the original inputs to preserve the exceptional-value conventions below.
             let left_real = real(&left_input)?;
             let right_real = real(&right_input)?;
@@ -453,8 +453,8 @@ impl_differentiable_operation! {
                 let weight = match &output_phase {
                     Some(phase) => weight.mul(phase)?,
                     None => {
-                        // Finite-only float8 formats encode a negative overflow in the subtraction as NaN.
-                        // Its exponential rounds to zero. Unordered inputs still propagate an actual NaN.
+                        // Finite-only `float8` formats encode a negative overflow in the subtraction as NaN. Its
+                        // exponential rounds to zero. Unordered inputs still propagate an actual NaN.
                         let negative = input.compare(&output_exponent, ComparisonDirection::LessThan)?;
                         let overflow = weight.compare(&weight, ComparisonDirection::NotEqual)?.and(&negative)?;
                         overflow.select(&zero, &weight)?
@@ -1697,7 +1697,7 @@ mod tests {
             Ok((left, right)),
         );
 
-        // The difference of opposite extrema overflows to NaN in F8E4M3FN, but their weights round to zero and one.
+        // The difference of opposite extrema overflows to NaN in `F8E4M3FN`, but their weights round to zero and one.
         assert_eq!(
             differentiate_at((Array::scalar(f8e4m3fn::MIN)?, Array::scalar(f8e4m3fn::MAX)?))
                 .gradient(|(left, right)| left.log_add_exp(&right)),

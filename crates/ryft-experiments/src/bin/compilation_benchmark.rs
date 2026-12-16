@@ -15,7 +15,7 @@
 //!     compilation cache records and the remaining frontend time, for a short and a long callee, so that the frontend
 //!     cost that grows with the callee is visible.
 //!   - **`attention`**: Measures the staging, lowering, and compilation times and the synchronized execution time and
-//!     throughput of bf16 scaled dot-product attention, on the CPU or, with the `cuda-13` feature and
+//!     throughput of `bf16` scaled dot-product attention, on the CPU or, with the `cuda-13` feature and
 //!     `RYFT_BENCHMARK_PLATFORM=cuda-13`, on a CUDA GPU, where it lowers to cuDNN's fused attention kernel.
 //!
 //! Run it with `cargo run --release -p ryft-experiments --features performance-benchmarking --bin compilation_benchmark`, and
@@ -637,7 +637,7 @@ fn attention(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let compiled: CoreCompiledFunction<Session, Vec<Type>, Vec<Type>> = lowered.compile(&session)?;
     let compilation_nanoseconds = duration_nanoseconds(start);
 
-    // Every input element is the bf16 encoding of one.
+    // Every input element is the `bf16` encoding of one.
     let element_count = dimensions.iter().product::<usize>();
     let bytes = 0x3f80u16.to_ne_bytes().repeat(element_count);
     let input = Array::from_host_buffer(&session, r#type, mesh, None, bytes.as_slice())?;

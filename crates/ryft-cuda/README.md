@@ -300,6 +300,13 @@ Building the crate, validating manifests, and loading or launching precompiled k
 new cubin, use a [compatible assembler installation](#installation-and-identity) on Linux or 64-bit Windows. For
 standalone compilation without XLA, use `cargo add ryft-cuda --features cutile` and import `ryft_cuda::kernels::cutile`.
 
+On `sm_100a`, `PtxKernel::matrix_pipeline::<RANKS, GROUP, STAGES, RESULTS>` generates an alternative for a verified
+dense `BF16` gather and matrix product. Pass its binding to `Options::with_ptx`. The rank count, power-of-two row
+group and both buffering depths must match the kernel. Each block has one warp copying inputs, one issuing matrix
+instructions and four adding the independently rounded `F32` partial products. It can keep one to three input pairs
+in shared memory and one to four results in tensor memory. The compiler checks the entire portable definition and
+the independence of each rank's launch range. Without the explicit binding the same definition uses Tile IR.
+
 For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.
 
@@ -548,12 +555,12 @@ The second store skips its last two lanes. A transformed view's `window_mask()` 
 window.
 
 The compiler promotes statically shaped, unaliased private scratch in the entry region to local tiles. It accepts whole
-reads and writes of dense row-major `f32` device arrays without sharding, with alignment up to 16 bytes and the same
-tile limits as other arrays. A copy from a whole, in-bounds, read-only parameter window takes its snapshot at issue and
-makes the destination available at the matching wait. Selecting index zero along one or more singleton axes of a mapped
-source window preserves the whole window and its strides. The compiler masks padding and makes no guarantee of hardware
-overlap. It declines promotion for scratch views, nested uses or effects beyond structured reference state. It rejects
-explicit scratch byte budgets because the compiler cannot certify its physical allocation.
+reads and writes of dense row-major `F16`, `BF16` and `F32` device arrays without sharding, with alignment up to 16
+bytes and the same tile limits as other arrays. A copy from an in-bounds read-only parameter window can select static
+indices or unit-stride slices. The compiler applies the selections with the original strides at issue and publishes
+the snapshot at the matching wait. It masks padding and makes no guarantee of hardware overlap. It declines promotion
+for scratch views, nested uses or effects beyond structured reference state. It rejects explicit scratch byte budgets
+because the compiler cannot certify its physical allocation.
 
 Tile coordinates use checked scalar dimension conversion. The compiler must prove that every input fits the declared
 bounds. It checks the element type, recognizes a constant or uses a signed `i64` loop counter with constant bounds, a
@@ -568,7 +575,7 @@ and results to zero. Barriers, target extensions, and block-scaled dots remain o
 
 On December 13, 2026, the DGX Spark (`sm_121`) ran the experimental cuTile suite with `tileiras` 13.3.36 and the CUDA 13
 PJRT plugin. Device readback matched the host oracles, including the `FP8` overflow conversions, special values of
-`Pow`, `Logistic`, `I32` to `Boolean` conversion and atomic `F32` parallel sum. The three `F32` dot probes retained the
+`Pow`, `Logistic`, `I32` to Boolean conversion and atomic `F32` parallel sum. The three `F32` dot probes retained the
 `FP32` product at every position. The suite also covered partial tiles, read-write aliases, repeated inputs, a local
 manual shard map and execution after reloading a serialized program. Other admitted targets still need device
 qualification.
