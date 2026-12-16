@@ -21,8 +21,6 @@ use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, WGMMA_GROUP_WIDTH};
 
-// TODO(eaplatanios): Review this module.
-
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
@@ -45,6 +43,7 @@ pub(super) fn requirements(
             reason: "`wgmma` requires ordinary `F16` or `BF16` matmul with explicit `F32` accumulation".to_owned(),
         });
     }
+
     if operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output) {
         return Err(Error::Unsupported {
             operation: operation.name(),
@@ -78,6 +77,7 @@ pub(super) fn requirements(
             reason: "`wgmma` shared memory stride exceeds the descriptor encoding".to_owned(),
         });
     }
+
     Ok([
         ArrayType::new_static(inputs[0].data_type(), [64 * left[1]]),
         ArrayType::new_static(inputs[1].data_type(), [left[1] * right[1]]),
@@ -101,12 +101,14 @@ pub(super) fn scaled_requirements(
                 .to_owned(),
         });
     }
+
     if operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output) {
         return Err(Error::Unsupported {
             operation: operation.name(),
             reason: "`wgmma` output type differs from canonical `scaled_dot` inference".to_owned(),
         });
     }
+
     requirements(&DotOperation::matmul().with_accumulation_type(DataType::F32), &inputs[..2], output)
 }
 
@@ -178,6 +180,7 @@ impl<'c, 't> Lowering<'c, 't> {
             ("layoutA", self.mlir_context.nvvm_mma_layout_attribute(nvvm::MmaLayout::Row)?.as_ref()),
             ("layoutB", self.mlir_context.nvvm_mma_layout_attribute(nvvm::MmaLayout::Col)?.as_ref()),
         ];
+
         let groups = contraction / WGMMA_GROUP_WIDTH;
         for group in 0..groups {
             // Consecutive `K` atoms are 256 bytes apart. The descriptor encodes addresses in units of 16 bytes.
@@ -207,6 +210,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     ArrayReferenceTransform::Slice { axes: vec![reduction, ArraySliceAxis::new(0, columns, 1)] },
                 ),
             })?;
+
             block.append_operation(nvvm::wgmma_commit_group_sync_aligned(&[], &[], &[], false, self.location)?)?;
             self.record_uniform_synchronization(SynchronizationEvent::WgmmaCommit)?;
 
@@ -215,6 +219,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.wgmma_wait(block, self.mma_stages - 1)?;
             }
         }
+
         self.wgmma_wait(block, 0)?;
 
         // In each 16-row warp tile a lane owns adjacent pairs in two rows eight apart. This follows PTX 8.8
@@ -248,6 +253,7 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             self.store(block, output, index, value)?;
         }
+
         self.barrier(block)
     }
 
@@ -356,10 +362,13 @@ impl<'c, 't> Lowering<'c, 't> {
                         arith::truncf(product, lowering.mlir_context.bfloat16_type(), lowering.location)?,
                     )?;
                 }
+
                 body.append_operation(memref::store(value, scratch, &[swizzled], false, None, lowering.location)?)?;
+
                 Ok(())
             })?;
         }
+
         Ok(())
     }
 
@@ -386,6 +395,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{ArrayIrOperation, ArrayOperation, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,
