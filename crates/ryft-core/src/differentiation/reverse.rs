@@ -7923,8 +7923,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_program_transpose_cotangent_representation() {
-        // A primal representation may use a different cotangent representation. E8M0 cannot represent zero or
-        // negative values, so both pullback boundaries use F32 while the source program remains E8M0-typed.
+        // A primal representation may use a different cotangent representation. `E8M0` cannot represent zero or
+        // negative values, so both pullback boundaries use `F32` while the source program remains `E8M0`-typed.
         let mut builder = ProgramBuilder::<Array, TestLinearOperation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F8E8M0FNU));
         let output = builder.add_instruction(TestLinearOperation::Identity, Vec::new(), vec![input], None).unwrap()[0];
@@ -10751,7 +10751,7 @@ pub(crate) mod tests {
 
         // Auxiliary cotangent seeds use each auxiliary leaf's cotangent type. This matters both for non-differentiable
         // leaves, whose cotangent type is the first-class zero space, and for differentiable storage representations
-        // such as E8M0, whose cotangent type is widened to F32 and can represent zero.
+        // such as `E8M0`, whose cotangent type is widened to `F32` and can represent zero.
         let ((value, aux), gradient): ((Array, (Array, Array)), Array) = differentiate_at(Array::scalar(2.0).unwrap())
             .with_auxiliary_output()
             .value_and_gradient(|x| {

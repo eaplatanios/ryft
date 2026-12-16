@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::captures::{CaptureConstant, CapturePlacement};
+use crate::compilation::caching::{DiskCache, LocalCompilation};
 use crate::compilation::functions::{
     CompilationTracer, CompiledFunctionDispatcher, ExecutableFunction, Execution, StagedFunction, StagedProgram,
 };
@@ -299,8 +301,9 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
 /// In-memory caching and coordination of concurrent compilations for the same key require only
 /// [`Self::compilation_key`]. Persistent caching and artifact exchange additionally use the optional
 /// [`Self::persistent_cache_key`] and serialization hooks (i.e., [`Self::serialize_program`] and
-/// [`Self::deserialize_program`]). Their availability may depend on the active runtime plugin or the
-/// particular compiled program, so implementing this trait does not guarantee serialization support.
+/// [`Self::deserialize_program`]). Domains that authenticate local compilations can wrap the serialized bytes in
+/// [`Self::encode_disk_entry`], verify them in [`Self::deserialize_disk_entry`], and limit which programs are shared
+/// with peers through [`Self::supports_artifact_exchange`].
 pub trait CompilationCacheDomain: CompilationDomain {
     /// Exact structural cache key for reusable compiled programs.
     type CacheKey: Clone + Eq + Hash + Send + Sync + 'static;
@@ -341,6 +344,15 @@ pub trait CompilationCacheDomain: CompilationDomain {
     fn persistent_cache_key(&self, program: &Self::LoweredProgram) -> Result<Option<Vec<u8>>, Self::Error> {
         let _ = program;
         Ok(None)
+    }
+
+    /// Returns whether peers can exchange the serialized executable for `program`. All participating processes must
+    /// agree. Returning `false` keeps local disk caching available and follows the configured fallback policy when
+    /// an exchange is active. The default allows exchange for every program with a persistent key.
+    #[inline]
+    fn supports_artifact_exchange(&self, program: &Self::LoweredProgram) -> bool {
+        let _ = program;
+        true
     }
 
     /// Returns the index of the exchange leader of `program` (i.e., of the process that compiles it and publishes its
@@ -398,6 +410,33 @@ pub trait CompilationCacheDomain: CompilationDomain {
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
         let _ = (program, bytes);
         Ok(None)
+    }
+
+    /// Encodes a fresh local compilation for disk storage after it meets the write thresholds. The default stores
+    /// the serialized program unchanged. A domain can authenticate the bytes together with [`LocalCompilation::key`]
+    /// or return [`None`] to skip the disk write. The exchange always uses the original serialization.
+    #[inline]
+    fn encode_disk_entry<'o>(&self, entry: LocalCompilation<'o, Self>) -> Option<Cow<'o, [u8]>> {
+        Some(Cow::Borrowed(entry.bytes()))
+    }
+
+    /// Restores a disk entry for `program` and returns the serialized program an exchange leader can publish. The
+    /// default passes the whole entry to [`Self::deserialize_program`]. Domains that authenticate entries must verify
+    /// the payload against the persistent key of `program` before deserialization and return `Ok(None)` on failure.
+    /// The cache treats an incompatible entry as a miss and checks the result with [`Self::reuse_cached_program`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if deserialization fails.
+    #[inline]
+    fn deserialize_disk_entry<'o>(
+        &self,
+        program: &Self::LoweredProgram,
+        cache: &DiskCache,
+        bytes: &'o [u8],
+    ) -> Result<Option<(Self::CompiledProgram, &'o [u8])>, Self::Error> {
+        let _ = cache;
+        Ok(self.deserialize_program(program, bytes)?.map(|compiled| (compiled, bytes)))
     }
 }
 

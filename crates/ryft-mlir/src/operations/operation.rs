@@ -451,8 +451,8 @@ pub trait Operation<'o, 'c: 'o, 't: 'c>: Sized {
 
     /// Returns a named dense 32-bit integer array attribute element as a `usize`.
     ///
-    /// This is primarily useful for operation segment-size attributes, whose MLIR representation is a dense i32
-    /// array but whose values are naturally used as Rust indices and counts.
+    /// This is primarily useful for operation segment-size attributes, whose MLIR representation is a dense `i32` array
+    /// but whose values are naturally used as Rust indices and counts.
     ///
     /// # Parameters
     ///
@@ -485,7 +485,7 @@ pub trait Operation<'o, 'c: 'o, 't: 'c>: Sized {
     ///
     /// This helper interprets the named [`DenseInteger32ArrayAttributeRef`] as an MLIR segment-size attribute, such as
     /// `operandSegmentSizes` or `operand_segment_sizes`. In that convention, operations store multiple variadic operand
-    /// or result groups as one flat list, and the dense i32 array stores the length of each consecutive group.
+    /// or result groups as one flat list, and the dense `i32` array stores the length of each consecutive group.
     ///
     /// For example, a segment-size attribute with values `[2, 3, 1]` describes three consecutive groups
     /// in the flat list:

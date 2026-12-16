@@ -39,13 +39,21 @@ impl KernelCodeGenerator {
         Ok((index, start, end))
     }
 
-    /// Stages a bounded loop. The index and the captured bindings form the loop state. Only assignments in the body
-    /// change the enclosing scope, and an empty loop forwards the initial state unchanged.
+    /// Dispatches static loops and tile pipelines before staging a range. An explicit unroll factor keeps the
+    /// index and captures in the loop state, even for a final group with fewer iterations.
     pub(super) fn generate_loop(
         &self,
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
     ) -> syn::Result<TokenStream> {
+        if let Some(attribute) = loop_expression.attrs.first() {
+            if attribute.path().is_ident("pipeline") {
+                return self.generate_tile_pipeline(loop_expression, scope);
+            }
+            if matches!(attribute.meta, syn::Meta::Path(_)) {
+                return self.generate_unrolled_loop(loop_expression, scope);
+            }
+        }
         let (index, start, end) = self.loop_range(loop_expression, scope)?;
         self.generate_staged_loop(loop_expression, scope, index, None, quote!(#start..#end))
     }
@@ -57,19 +65,23 @@ impl KernelCodeGenerator {
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
         index: syn::Ident,
-        tile: Option<&syn::PatIdent>,
+        tiles: Option<&[&syn::PatIdent]>,
         arguments: TokenStream,
     ) -> syn::Result<TokenStream> {
         let kernels = &self.kernels;
 
         let mut region = scope.region();
         region.bindings.push(Binding::local(index.clone(), false));
-        let (operation, parameter) = if let Some(tile) = tile {
-            let tile = region.validate_new_name(tile, "pipeline tiles", false)?;
-            region.bindings.push(Binding::local(tile.clone(), false));
-            (quote!(tile_pipeline_loop), quote!(#[allow(unused_variables)] #tile,))
+        let (operation, arguments, parameter) = if let Some(tiles) = tiles {
+            let bindings = region.bind_pipeline_tiles(tiles)?;
+            let operation =
+                if tiles.len() == 1 { quote!(tile_pipeline_loop) } else { quote!(tile_pipeline_group_loop) };
+            (operation, arguments, quote!(#[allow(unused_variables)] #bindings,))
+        } else if let Some(attribute) = loop_expression.attrs.first() {
+            let factor = self.generate_size(&attribute.parse_args()?, Some(scope))?;
+            (quote!(unrolled_for_loop), quote!(#arguments, #factor), TokenStream::new())
         } else {
-            (quote!(for_loop), TokenStream::new())
+            (quote!(for_loop), arguments, TokenStream::new())
         };
 
         let body = self.generate_statements(&loop_expression.body.stmts, &mut region)?;
@@ -103,7 +115,7 @@ impl KernelCodeGenerator {
 
     /// A window uses a staged index. Fully unrolled pipelines keep a static index usable in shape expressions.
     /// The context owns the scratch and copy tokens for the entire sequence.
-    pub(super) fn generate_tile_pipeline(
+    fn generate_tile_pipeline(
         &self,
         loop_expression: &syn::ExprForLoop,
         scope: &mut Scope,
@@ -133,31 +145,153 @@ impl KernelCodeGenerator {
             _ => return Err(invalid_pattern()),
         };
 
-        let syn::Pat::Ident(tile) = &pattern.elems[1] else {
-            return Err(invalid_pattern());
-        };
-
         let arguments = PipelineArguments::parse(&loop_expression.attrs[0])?;
         let bound = self.generate_size(&arguments.bound, Some(scope))?;
         let stages = arguments.stages.as_ref().map(|extent| self.generate_size(extent, Some(scope))).transpose()?;
-        let source = self.generate_pipeline_source(&loop_expression.expr, scope)?;
+        let kernels = &self.kernels;
+        let (tiles, sources) = match (&pattern.elems[1], unparen(&loop_expression.expr)) {
+            (syn::Pat::Ident(tile), expression) => (vec![tile], vec![expression]),
+            (syn::Pat::Tuple(tiles), syn::Expr::Tuple(sources)) => {
+                if tiles.elems.len() < 2 || sources.elems.len() != tiles.elems.len() {
+                    return Err(syn::Error::new_spanned(
+                        tiles,
+                        "kernel pipeline groups require one binding per source and at least two sources",
+                    ));
+                }
+                let tiles = tiles
+                    .elems
+                    .iter()
+                    .map(|tile| match tile {
+                        syn::Pat::Ident(tile) => Ok(tile),
+                        _ => Err(syn::Error::new_spanned(tile, "kernel pipeline tiles require named bindings")),
+                    })
+                    .collect::<syn::Result<Vec<_>>>()?;
+                (tiles, sources.elems.iter().map(unparen).collect())
+            }
+            _ => return Err(invalid_pattern()),
+        };
+
+        let mut streams = Vec::with_capacity(tiles.len());
+        let mut grouped = tiles.len() > 1 || arguments.results.is_some();
+        for source in sources {
+            if let syn::Expr::MethodCall(call) = source
+                && call.method == "chunks"
+            {
+                if arguments.window.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        call,
+                        "windowed kernel tile pipelines require leading tile axes",
+                    ));
+                }
+                if call.args.len() != 2 || call.turbofish.is_some() {
+                    return Err(syn::Error::new_spanned(call, "use `chunks(axis, width)` in a kernel pipeline"));
+                }
+                let value = self.generate_pipeline_source(&call.receiver, scope)?;
+                let axis = self.generate_size(&call.args[0], Some(scope))?;
+                let width = self.generate_size(&call.args[1], Some(scope))?;
+                streams.push(quote!(#kernels::TileStream::chunks(&(#value), #axis, #width)));
+                grouped = true;
+            } else {
+                let value = self.generate_pipeline_source(source, scope)?;
+                streams.push(if grouped { quote!(#kernels::TileStream::rows(&(#value))) } else { quote!(&(#value)) });
+            }
+        }
+
+        let source = if grouped { quote!([#(#streams),*]) } else { streams.pop().unwrap() };
+        if let Some(results) = &arguments.results {
+            if arguments.window.is_some() {
+                return Err(syn::Error::new_spanned(
+                    results,
+                    "kernel pipeline result buffering requires a static loop",
+                ));
+            }
+
+            let results = self.generate_size(results, Some(scope))?;
+            let stages = stages.unwrap_or_else(|| quote!(2));
+            let invalid = || {
+                syn::Error::new_spanned(
+                    &loop_expression.body,
+                    "buffered kernel pipelines must start with an immutable `let` binding for the result",
+                )
+            };
+
+            let [syn::Stmt::Local(local), consumer @ ..] = loop_expression.body.stmts.as_slice() else {
+                return Err(invalid());
+            };
+
+            let (syn::Pat::Ident(result), Some(initializer)) = (&local.pat, &local.init) else {
+                return Err(invalid());
+            };
+
+            if !local.attrs.is_empty() || initializer.diverge.is_some() {
+                return Err(invalid());
+            }
+
+            // The producer can run ahead of the consumer. Its only staged inputs are immutable snapshots.
+            // Conversely, the consumer receives the result after the input slots have been released.
+            let mut body_scope = scope.specialized();
+
+            body_scope.static_indices.push(index.clone());
+            body_scope.bind_pipeline_tiles(&tiles)?;
+
+            let name = body_scope.validate_new_name(result, "pipeline results", false)?.clone();
+
+            let mut producer = Scope::new(tiles.iter().map(|tile| Binding::local(tile.ident.clone(), false)).collect());
+            producer.static_indices = body_scope.static_indices.clone();
+            producer.needs_context_import = scope.needs_context_import.clone();
+
+            let value = self.generate_value(&initializer.expr, &producer)?;
+            if value.kind != super::ValueKind::Other {
+                return Err(syn::Error::new_spanned(&initializer.expr, "kernel pipeline producers must yield arrays"));
+            }
+
+            body_scope.bindings.truncate(scope.bindings.len());
+            body_scope.bindings.push(Binding::local(name.clone(), false));
+
+            let body = self.generate_statements(consumer, &mut body_scope)?;
+            scope.merge_assignments(&body_scope, None);
+
+            let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
+
+            return Ok(quote! {
+                __kernel_context.invoke_with_provenance_scope(#provenance, || {
+                    #kernels::KernelContextExtension::tile_pipeline_map(
+                        &__kernel_context, #source, #bound, #stages, #results,
+                        |#index, [#(#tiles),*]| {
+                            let _ = #index;
+                            #(let _ = &#tiles;)*
+                            ::core::result::Result::Ok(#value)
+                        },
+                        |#index, #name| {
+                            let _ = (#index, &#name);
+                            #body
+                            ::core::result::Result::Ok(())
+                        },
+                    )
+                })?;
+            });
+        }
+
         if let Some(window) = arguments.window {
             let window = self.generate_size(&window, Some(scope))?;
             let stages = stages.unwrap_or_else(|| quote!(2));
-            let arguments = quote!(&(#source), #bound, #window, #stages);
-            return self.generate_staged_loop(loop_expression, scope, index, Some(tile), arguments);
+            let arguments = quote!(#source, #bound, #window, #stages);
+            return self.generate_staged_loop(loop_expression, scope, index, Some(&tiles), arguments);
         }
 
         let mut body_scope = scope.specialized();
         body_scope.static_indices.push(index.clone());
-        let tile = body_scope.validate_new_name(tile, "pipeline tiles", false)?;
-        body_scope.bindings.push(Binding::local(tile.clone(), false));
+        let bindings = body_scope.bind_pipeline_tiles(&tiles)?;
+        let bindings = if grouped && tiles.len() == 1 { quote!([#bindings]) } else { bindings };
 
         let body = self.generate_statements(&loop_expression.body.stmts, &mut body_scope)?;
         scope.merge_assignments(&body_scope, None);
-        let kernels = &self.kernels;
         let provenance = self.generate_provenance_scope(loop_expression.span(), scope);
-        let (operation, arguments) = if let Some(stages) = stages {
+
+        let (operation, arguments) = if grouped {
+            let stages = stages.unwrap_or_else(|| quote!(2));
+            (quote!(tile_pipeline_group), quote!(#bound, #stages))
+        } else if let Some(stages) = stages {
             (quote!(tile_pipeline_with_stages), quote!(#bound, #stages))
         } else {
             (quote!(tile_pipeline), bound)
@@ -167,11 +301,11 @@ impl KernelCodeGenerator {
             __kernel_context.invoke_with_provenance_scope(#provenance, || {
                 #kernels::KernelContextExtension::#operation(
                     &__kernel_context,
-                    &(#source),
+                    #source,
                     #arguments,
-                    |#index, #tile| {
+                    |#index, #bindings| {
                         let _ = #index;
-                        let _ = &#tile;
+                        #(let _ = &#tiles;)*
                         #body
                         ::core::result::Result::Ok(())
                     },
@@ -377,6 +511,15 @@ impl KernelCodeGenerator {
 }
 
 impl Scope {
+    /// Add bindings in source order so a repeated name is diagnosed on the second occurrence.
+    fn bind_pipeline_tiles(&mut self, tiles: &[&syn::PatIdent]) -> syn::Result<TokenStream> {
+        for tile in tiles {
+            let name = self.validate_new_name(tile, "pipeline tiles", false)?;
+            self.bindings.push(Binding::local(name.clone(), false));
+        }
+        Ok(if let [tile] = tiles { quote!(#tile) } else { quote!([#(#tiles),*]) })
+    }
+
     /// Collects a nested region's inputs in declaration order. Using an enclosing binding in a child region also makes
     /// it an input of its parent unless it was declared there.
     fn region_inputs(&self, region: &Self) -> Vec<usize> {
@@ -511,6 +654,20 @@ mod tests {
         );
         assert_eq!(error(parse_quote!(for left in 0..1 {})), "kernel loop indices cannot shadow an existing binding");
         assert_eq!(error(parse_quote!(for mut depth in 0..1 {})), "kernel loop indices cannot be mutable");
+        for statement in [
+            parse_quote! {
+                #[unroll(accumulator + 1)]
+                for depth in 0..4 {}
+            },
+            parse_quote! {
+                #[unroll(2)]
+                for depth in 0..4 {
+                    let vector = zeros::<f32>([depth]);
+                }
+            },
+        ] {
+            assert_eq!(error(statement), "staged kernel binding cannot be used as static shape metadata");
+        }
     }
 
     #[test]
@@ -599,6 +756,85 @@ mod tests {
                 }),
                 "kernel tile pipelines require `(index, tile)` or `(_, tile)`",
             );
+        }
+        for (statement, message) in [
+            (
+                parse_quote!(
+                    #[pipeline(8, results = 2)]
+                    for (_, row) in left {}
+                ),
+                "buffered kernel pipelines must start with an immutable `let` binding for the result",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8, window = 4, results = 2)]
+                    for (_, row) in left {}
+                ),
+                "kernel pipeline result buffering requires a static loop",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8, results = 2)]
+                    for (_, row) in left {
+                        let x = offset;
+                    }
+                ),
+                "unknown kernel binding `offset`",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8, results = 2)]
+                    for (_, row) in left {
+                        let x = row;
+                        output.store(row);
+                    }
+                ),
+                "unknown kernel binding `row`",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8)]
+                    for (_, (a, b)) in (left, left, left) {}
+                ),
+                "kernel pipeline groups require one binding per source and at least two sources",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8)]
+                    for (_, (a, _)) in (left, left) {}
+                ),
+                "kernel pipeline tiles require named bindings",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8)]
+                    for (_, (a, a)) in (left, left) {}
+                ),
+                "kernel pipeline tiles cannot shadow an existing binding",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8)]
+                    for (_, (a, b)) in (left, output) {}
+                ),
+                "kernel tile pipelines require a read-only input or a static view of one",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8)]
+                    for (_, (a, b)) in (left.chunks(2), left) {}
+                ),
+                "use `chunks(axis, width)` in a kernel pipeline",
+            ),
+            (
+                parse_quote!(
+                    #[pipeline(8, window = 4)]
+                    for (_, (a, b)) in (left, left.chunks(0, 2)) {}
+                ),
+                "windowed kernel tile pipelines require leading tile axes",
+            ),
+        ] {
+            assert_eq!(error(statement), message);
         }
         for source in [
             quote!(state),

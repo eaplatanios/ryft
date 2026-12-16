@@ -83,6 +83,26 @@
 //! function takes the logical types of the inputs, checks them against the input annotations and the `requires`
 //! constraint, and returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
+//! A kernel with [peer bindings](peers) generates only a definition module. Its `definition` function takes the types
+//! of the local inputs and returns a [`PeerKernel`]. All devices run the same body. Use `#[input(gather = local)]` to
+//! read the inputs in rank order and receive the combined array as the first result on each device. By default, a
+//! gather copies each remote input before the first program that needs it. Independent local work can overlap the copy.
+//! The group defaults to two devices. Set `ranks` on the gathered input to use up to eight devices.
+//!
+//! Use `#[input(sum = local, ranks = 4)]` to read the elementwise sum across four devices. Each load includes the local
+//! contribution and wraps modulo 2³² for both `I32` and `U32`. The sum has the same shape as `local`. It must be the
+//! only peer binding and adds no output to the kernel.
+//!
+//! Use `#[output(multicast, ranks = 4, ...)]` to write one shard of an [output](PeerKernel::multicast_output) received
+//! by all four devices. The declared shape describes one shard. Every device gets all the rows in rank order after all
+//! devices finish. A multicast output must be the only peer binding.
+//!
+//! A pair of devices can also use `#[input(peer = local)]` to read the other device's `local` array directly. Add
+//! `chunk_elements` to one or more peer inputs or to a single gather to request [bounded staging](PeerStaging) during
+//! execution. The program reads the copies only when all of its staged windows are ready. An `#[output(peer, ...)]`
+//! reference writes a complete result for the other device in a pair. Neither body may read that result during the
+//! call.
+//!
 //! The `prepare` function takes the same arguments as the ordinary callable. It returns the definition, the owned
 //! inputs in binding order and a function for checking and packing the results. This allows a caller to choose how to
 //! execute a definition while retaining its signature checks.
@@ -244,9 +264,14 @@
 //!
 //! ## Declaring a Grid
 //!
-//! A `grid(...)` argument declares the grid explicitly. An ordinary axis is parallel by default. Use
-//! `sequential(extent)` to run its programs in order or `cyclic(workers, rounds)` to distribute independent tasks over
-//! parallel workers in sequential rounds. Each parameter then declares its window with `block` and either `index`,
+//! A `grid(...)` argument declares the grid explicitly. An ordinary axis is parallel by default. For example,
+//! `grid(row = grouped(6, 3), column = 4)` places three neighboring rows of a column next to each other in the physical
+//! grid. For each coordinate `[group, column, offset]` in the parallel grid of shape `[2, 4, 3]`, the mappings and the
+//! body use `row = group * 3 + offset`. Grouping requires an exact division of the static extent by a positive group
+//! size. A group size of one preserves the ordinary grid.
+//!
+//! Use `sequential(extent)` to run programs in order or `cyclic(workers, rounds)` to distribute independent tasks
+//! over parallel workers in sequential rounds. Each parameter declares its window with `block` and either `index`,
 //! whose entries are block indices over the grid axes, or `start`, whose entries are element starts, and optionally
 //! with `boundary = masked`. Inside the body, the axis names are the grid coordinates of the current program. The
 //! programs along a sequential axis run in order and may carry a write-only output window from one step to the next, so
@@ -502,6 +527,7 @@ pub mod mappings;
 pub mod memory;
 pub mod operations;
 pub mod pages;
+pub mod peers;
 pub mod pipeline;
 pub mod readback;
 pub mod scheduling;
@@ -511,7 +537,7 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow,
+    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
@@ -550,6 +576,7 @@ pub use operations::{
     KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use pages::{KernelPageAccess, KernelPageError, KernelPagePool, KernelPageSubmission, KernelPageUpdate};
+pub use peers::{PeerBinding, PeerKernel, PeerStaging};
 pub use pipeline::{KernelDispatch, KernelDispatcher, KernelPacket, KernelPending, KernelPipeline};
 pub use readback::{KernelReadback, KernelReadbackBuffer, KernelReadbackBuffers};
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
@@ -572,14 +599,15 @@ pub use validation::{
 /// [`kernel_unroll_iteration`](authoring::kernel_unroll_iteration) to enforce the definition's tracing budget.
 /// [`trace_kernel`](calls::trace_kernel) removes unused region inputs after static decisions have been made.
 /// [`KernelSignature`](authoring::KernelSignature) checks new bindings against a kernel specialization.
-/// [`CyclicAxis`](authoring::CyclicAxis) computes the same task index in block mappings and the kernel body.
+/// [`CyclicAxis`](authoring::CyclicAxis) and [`GroupedAxis`](authoring::GroupedAxis) compute the same logical
+/// index in block mappings and the kernel body.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
     pub use crate::authoring::references::KernelReference;
     pub use crate::authoring::{
-        CyclicAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output,
+        CyclicAxis, GroupedAxis, KernelSignature, KernelStatementResult, ScalarLiteral, kernel_input, kernel_output,
         kernel_unroll_iteration,
     };
     pub use crate::calls::trace_kernel;

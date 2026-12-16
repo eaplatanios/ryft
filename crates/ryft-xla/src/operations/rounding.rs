@@ -218,7 +218,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
-            // Include every encoding. Rounding ±7.5 away from zero in E2M3 must saturate on conversion back to FP6.
+            // Include every encoding. Rounding ±7.5 away from zero in `E2M3` must saturate on conversion back to `FP6`.
             let bytes = (0u8..64).collect::<Vec<_>>();
             let input = replicated_array(&session, &mesh, data_type, &[64], &bytes);
             let reference = CoreArray::new(ArrayType::new_static(data_type, [64]), bytes)?;
@@ -239,7 +239,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Minimum, 0.25, 0.5, 1, 2 and NaN. A result of zero has to become E8M0 NaN before widening to F32.
+        // Minimum, 0.25, 0.5, 1, 2 and NaN. A result of zero has to become `E8M0` NaN before widening to `F32`.
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[0, 125, 126, 127, 128, 255]);
         let compiled = CompiledFunction::<ArrayType, Vec<ArrayType>>::compile(
             |_, _, input| {
@@ -304,7 +304,7 @@ mod tests {
             }
         }
 
-        // The F64 intervals end at the largest subnormal of either sign and exclude the first normal values.
+        // The `F64` intervals end at the largest subnormal of either sign and exclude the first normal values.
         let encodings = [
             0x8000_0000_0000_0000u64,
             0,
@@ -367,7 +367,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
-            // Include every encoding. Each rounds in F32 and converts back to its FP6 format.
+            // Include every encoding. Each rounds in `F32` and converts back to its `FP6` format.
             let bytes = (0u8..64).collect::<Vec<_>>();
             let input = replicated_array(&session, &mesh, data_type, &[64], &bytes);
             let reference = CoreArray::new(ArrayType::new_static(data_type, [64]), bytes)?;
@@ -383,7 +383,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Minimum, 0.25, 0.5, 1, 2 and NaN. A floor of zero has to become E8M0 NaN before widening to F32.
+        // Minimum, 0.25, 0.5, 1, 2 and NaN. A floor of zero has to become `E8M0` NaN before widening to `F32`.
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[0, 125, 126, 127, 128, 255]);
         let compiled = CompiledFunction::<ArrayType, Vec<ArrayType>>::compile(
             |_, _, input| {

@@ -12,7 +12,7 @@ use crate::{
     mlir_subtype_trait_impls,
 };
 
-/// Triton type containing two E2M1 floating-point values in one byte. The low nibble holds the first value.
+/// Triton type containing two `E2M1` floating-point values in one byte. The low nibble holds the first value.
 #[derive(Copy, Clone)]
 pub struct PackedFloat4E2M1TypeRef<'c, 't> {
     /// Handle that represents this type in the MLIR C API.
@@ -162,7 +162,7 @@ impl<'c, 't> Type<'c, 't> for TensorDescTypeRef<'c, 't> {
 mlir_subtype_trait_impls!(TensorDescTypeRef<'c, 't> as Type, mlir_type = Type);
 
 impl<'t> Context<'t> {
-    /// Creates the Triton type for a pair of packed E2M1 floating-point values.
+    /// Creates the Triton type for a pair of packed `E2M1` floating-point values.
     pub fn triton_tt_packed_float4_e2m1_type(&self) -> Result<PackedFloat4E2M1TypeRef<'_, 't>, Error> {
         self.load_dialect(DialectHandle::triton_tt()?)?;
         unsafe {

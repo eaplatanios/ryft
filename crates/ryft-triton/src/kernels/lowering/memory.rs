@@ -1,0 +1,1320 @@
+//! Program-private storage, transformed global windows and cross-thread memory ordering.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use ryft_core::{
+    Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
+    ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DataType, Dimension,
+    DimensionOperation, EffectClass, Instruction, InstructionId, Memory, Operation as CoreOperation, ReferenceAccess,
+    ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionRef, Typed,
+};
+use ryft_kernels::{
+    ASYNC_COPY_OPERATION_NAME, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelOperation,
+    KernelParameter, KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering,
+    SCRATCH_OPERATION_NAME, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, VerifiedKernel,
+};
+use ryft_mlir::dialects::arith;
+use ryft_mlir::dialects::triton::tt;
+use ryft_mlir::{Block, DetachedBlock, Size, Type, Value};
+
+use crate::kernels::Error;
+
+use super::{Lowering, MemoryOrdering, Native, PromotedWindow, Promotion, Reference, append, shape};
+
+impl<'c, 't> Lowering<'c, 't> {
+    /// Proves that each allocation in the body can live entirely in a local SSA value. Charge the aligned logical
+    /// allocations against the scratch budget even though no pointer escapes. The native compiler separately reports
+    /// its shared memory use, which must also fit that budget.
+    pub(super) fn validate_scratch(&self, kernel: &VerifiedKernel<'_>, schedule: &KernelSchedule) -> Result<(), Error> {
+        let mut total = 0usize;
+        let mut validate = |id: InstructionId| {
+            let scratch = kernel.private_scratch(id).ok_or_else(|| Error::Unsupported {
+                operation: SCRATCH_OPERATION_NAME,
+                reason: "requires private, initialized whole windows in the entry region".into(),
+            })?;
+
+            if scratch.alignment() > 16 {
+                return Err(Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "alignment exceeds 16 bytes".into(),
+                });
+            }
+
+            if scratch.referent().data_type() != DataType::F32 {
+                return Err(Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "requires unsharded dense row-major F32 device arrays".into(),
+                });
+            }
+
+            let shape = device_shape(scratch.referent(), SCRATCH_OPERATION_NAME)?;
+            self.physical(&shape)?;
+            total = shape
+                .iter()
+                .try_fold(size_of::<f32>(), |bytes, extent| bytes.checked_mul(*extent))
+                .and_then(|bytes| bytes.checked_next_multiple_of(scratch.alignment()))
+                .and_then(|bytes| total.checked_add(bytes))
+                .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
+                .ok_or_else(|| Error::Unsupported {
+                    operation: SCRATCH_OPERATION_NAME,
+                    reason: "aligned allocations exceed the scratch budget".into(),
+                })?;
+
+            Ok(())
+        };
+
+        for (id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
+            if matches!(instruction.operation(), KernelOperation::Scratch(_)) {
+                validate(id).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Computes the validity mask of a global window, intersecting root, enclosing window, and physical padding bounds,
+    /// together with the global coordinate of each element along every allocation axis, paired with whether that
+    /// coordinate lies inside its allocation axis. The mask is exactly the canonical window validity on the logical
+    /// elements and false on the physical padding.
+    pub(super) fn validity(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+    ) -> Result<(Vec<(Native<'c, 't>, Native<'c, 't>)>, Native<'c, 't>), Error> {
+        let (indices, mut mask) = self.indices(block, &reference.shape)?;
+        let valid = self.splat(block, reference.valid, DataType::Boolean, &reference.shape)?;
+
+        mask = append(block, arith::andi(mask, valid, self.location)?)?;
+
+        let zero = self.integer(block, 0)?;
+        let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
+
+        let mut coordinates = Vec::new();
+        for axis in 0..reference.allocation.len() {
+            let coordinate = if let Some(coordinate) = reference.fixed[axis] {
+                self.splat(block, coordinate, DataType::I64, &reference.shape)?
+            } else {
+                let position = reference.axes.iter().position(|value| *value == axis).unwrap();
+                let start = self.splat(block, reference.starts[position], DataType::I64, &reference.shape)?;
+                let coordinate = append(block, arith::addi(start, indices[position], self.location)?)?;
+                let limit = self.splat(block, reference.limits[position], DataType::I64, &reference.shape)?;
+                let valid = append(
+                    block,
+                    arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, self.location)?,
+                )?;
+                mask = append(block, arith::andi(mask, valid, self.location)?)?;
+                coordinate
+            };
+
+            let limit = self.integer(block, reference.allocation[axis] as i64)?;
+            let limit = self.splat(block, limit, DataType::I64, &reference.shape)?;
+            let non_negative = append(
+                block,
+                arith::cmpi(
+                    coordinate,
+                    zero,
+                    arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual,
+                    self.location,
+                )?,
+            )?;
+
+            let below = append(
+                block,
+                arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, self.location)?,
+            )?;
+
+            let inside = append(block, arith::andi(non_negative, below, self.location)?)?;
+            mask = append(block, arith::andi(mask, inside, self.location)?)?;
+            coordinates.push((coordinate, inside));
+        }
+
+        Ok((coordinates, mask))
+    }
+
+    /// Creates valid pointer tensors and their validity mask, which [`Self::validity`] computes.
+    pub(super) fn pointers(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+    ) -> Result<(Native<'c, 't>, Native<'c, 't>), Error> {
+        let (coordinates, mask) = self.validity(block, reference)?;
+        let zero = self.integer(block, 0)?;
+        let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
+
+        let mut offset = zero;
+        let mut stride = 1usize;
+        let bytes = ArrayAddressing::element_byte_width_for_data_type(reference.data_type);
+        for (axis, (coordinate, inside)) in coordinates.into_iter().enumerate().rev() {
+            let coordinate = append(block, arith::select(inside, coordinate, zero, self.location)?)?;
+            let stride_value = self.integer(block, stride as i64)?;
+            let stride_value = self.splat(block, stride_value, DataType::I64, &reference.shape)?;
+            let contribution = append(block, arith::muli(coordinate, stride_value, self.location)?)?;
+            offset = append(block, arith::addi(offset, contribution, self.location)?)?;
+            stride = stride
+                .checked_mul(reference.allocation[axis])
+                .filter(|value| *value <= i64::MAX as usize / bytes)
+                .ok_or_else(|| Error::Unsupported {
+                    operation: "reference",
+                    reason: "allocation strides exceed signed 64-bit byte offsets".into(),
+                })?;
+        }
+
+        // Invalid lanes use the root pointer, so even masked arithmetic cannot create an overflowing address.
+        offset = append(block, arith::select(mask, offset, zero, self.location)?)?;
+        let pointer = if reference.shape.is_empty() {
+            reference.pointer
+        } else {
+            let r#type = self.context.tensor_type(
+                reference.pointer.r#type()?,
+                &self.physical(&reference.shape)?.into_iter().map(Size::Static).collect::<Vec<_>>(),
+                None,
+                self.location,
+            )?;
+            append(block, tt::splat(reference.pointer, r#type.as_ref(), self.location)?)?
+        };
+
+        let pointers = append(block, tt::addptr(pointer, offset, pointer.r#type()?, self.location)?)?;
+
+        Ok((pointers, mask))
+    }
+
+    /// Loads the valid elements of a clipped window selected by `mask`, taking `other` everywhere else.
+    pub(super) fn read(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        mask: Option<Native<'c, 't>>,
+        other: Native<'c, 't>,
+    ) -> Result<Native<'c, 't>, Error> {
+        let (pointer, valid) = self.pointers(block, reference)?;
+        let mask = match mask {
+            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
+            None => valid,
+        };
+        append(
+            block,
+            tt::load(
+                pointer,
+                Some(mask),
+                Some(other),
+                None,
+                false,
+                self.r#type(reference.data_type, &reference.shape)?,
+                self.location,
+            )?,
+        )
+    }
+
+    /// Reads the entire global window with zero padding, including when issuing a copy into private scratch.
+    pub(super) fn read_whole(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+    ) -> Result<Native<'c, 't>, Error> {
+        let zero = self.zero_or_one(block, reference.data_type, &reference.shape, false)?;
+        self.read(block, reference, None, zero)
+    }
+
+    /// Writes only the valid elements of a global window that the optional Boolean tile `mask` selects.
+    pub(super) fn write(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        value: Native<'c, 't>,
+        mask: Option<Native<'c, 't>>,
+    ) -> Result<(), Error> {
+        let (pointer, valid) = self.pointers(block, reference)?;
+        let mask = match mask {
+            Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
+            None => valid,
+        };
+        block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
+        Ok(())
+    }
+
+    /// Prepares the `F32` `value` of type `r#type` for an additive update of `reference`, broadcasting a scalar to the
+    /// window shape.
+    pub(super) fn update(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        operation: &'static str,
+        reference: &Reference<'c, 't>,
+        value: Native<'c, 't>,
+        r#type: &ArrayIrType,
+    ) -> Result<Native<'c, 't>, Error> {
+        let ArrayIrType::Array(r#type) = r#type else {
+            return Err(Error::Unsupported { operation, reason: "expected an ordinary array update".into() });
+        };
+
+        if reference.data_type != DataType::F32 || r#type.data_type() != DataType::F32 {
+            return Err(Error::Unsupported {
+                operation,
+                reason: "updates require the F32 element type of their reference".into(),
+            });
+        }
+
+        if r#type.rank() == 0 {
+            return self.splat(block, value, DataType::F32, &reference.shape);
+        }
+
+        if shape(r#type)? != reference.shape {
+            return Err(Error::Unsupported {
+                operation,
+                reason: "updates require the shape of their window or a scalar shape".into(),
+            });
+        }
+
+        Ok(value)
+    }
+
+    /// Applies one supported reference transform while retaining physical coordinates and enclosing validity.
+    pub(super) fn apply_transform(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &mut Reference<'c, 't>,
+        transform: &ArrayReferenceTransform,
+        binding: Option<(Native<'c, 't>, DataType)>,
+        operation: &'static str,
+    ) -> Result<(), Error> {
+        self.charge(1)?;
+        let location = self.location;
+        match transform {
+            ArrayReferenceTransform::Index { axis, index } => {
+                let axis = *axis;
+                let index = match index {
+                    ArrayReferenceTransformIndex::Static(index) => self.integer(block, *index as i64)?,
+                    ArrayReferenceTransformIndex::Dynamic => {
+                        let (index, data_type) = binding.ok_or_else(|| Error::Unsupported {
+                            operation,
+                            reason: "dynamic reference transforms require a bound scalar".into(),
+                        })?;
+
+                        let extent = reference.shape[axis];
+                        if extent == 0 {
+                            return Err(Error::Unsupported {
+                                operation,
+                                reason: "cannot index an empty reference axis".into(),
+                            });
+                        }
+
+                        // Resolve relative indices within the current view before applying its origin. Widen before
+                        // adding the extent, and add it only for negative values so even `i64::MAX` cannot overflow.
+                        let wide = self.context.signless_integer_type(64);
+                        let index = match data_type {
+                            DataType::I32 => append(block, arith::extsi(index, wide, location)?)?,
+                            DataType::U32 => append(block, arith::extui(index, wide, location)?)?,
+                            DataType::I64 => index,
+                            _ => {
+                                return Err(Error::Unsupported {
+                                    operation,
+                                    reason: "requires an I32, U32 or I64 reference index".into(),
+                                });
+                            }
+                        };
+
+                        let zero = self.integer(block, 0)?;
+                        let extent_value = self.integer(block, extent as i64)?;
+                        let negative = append(
+                            block,
+                            arith::cmpi(index, zero, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
+                        )?;
+                        let shift = append(block, arith::select(negative, extent_value, zero, location)?)?;
+                        let index = append(block, arith::addi(index, shift, location)?)?;
+                        let index = append(block, arith::maxsi(index, zero, location)?)?;
+                        let last = self.integer(block, (extent - 1) as i64)?;
+
+                        append(block, arith::minsi(index, last, location)?)?
+                    }
+                };
+
+                let coordinate = append(block, arith::addi(reference.starts[axis], index, location)?)?;
+                let valid = append(
+                    block,
+                    arith::cmpi(
+                        coordinate,
+                        reference.limits[axis],
+                        arith::IntegerComparisonPredicate::SignedLessThan,
+                        location,
+                    )?,
+                )?;
+
+                reference.valid = append(block, arith::andi(reference.valid, valid, location)?)?;
+
+                // Keep the coordinate for address calculation after removing the axis from the view.
+                reference.fixed[reference.axes.remove(axis)] = Some(coordinate);
+                reference.starts.remove(axis);
+                reference.limits.remove(axis);
+                reference.shape.remove(axis);
+            }
+            ArrayReferenceTransform::Slice { axes } => {
+                if axes.iter().any(|axis| axis.stride() != 1) {
+                    return Err(Error::Unsupported {
+                        operation,
+                        reason: "strided reference transforms are unsupported".into(),
+                    });
+                }
+
+                for (axis, selection) in axes.iter().enumerate() {
+                    let offset = self.integer(block, selection.start() as i64)?;
+                    let size = self.integer(block, selection.size() as i64)?;
+                    let start = append(block, arith::addi(reference.starts[axis], offset, location)?)?;
+                    let limit = append(block, arith::addi(start, size, location)?)?;
+                    reference.starts[axis] = start;
+                    reference.limits[axis] = append(block, arith::minsi(reference.limits[axis], limit, location)?)?;
+                    reference.shape[axis] = selection.size();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Starts the SSA values of the promoted windows whose scope begins at grid axis `axis` and returns their windows,
+    /// which [`Self::grid`] stores when the scope ends. Every sequential axis from `axis` onward leaves these windows
+    /// unchanged, so they are evaluated with the coordinates of those axes, which are not bound yet, set to zero. A
+    /// read-write window starts from one load of its contents. A write-only window starts from zeros, which no read
+    /// observes because the verifier proves that every read follows a definite write, and which equal the zeroed
+    /// storage that the host interpreter gives write-only parameters.
+    pub(super) fn open_windows(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        call: &KernelCallOperation,
+        pointers: &[Native<'c, 't>],
+        coordinates: &[Native<'c, 't>],
+        active: Native<'c, 't>,
+        axis: usize,
+    ) -> Result<Vec<Reference<'c, 't>>, Error> {
+        let promoted = self
+            .promotions
+            .iter()
+            .filter(|promotion| promotion.axis == axis)
+            .map(|promotion| promotion.parameter)
+            .collect::<Vec<_>>();
+        if promoted.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut coordinates = coordinates.to_vec();
+        let zero = self.integer(block, 0)?;
+        for (position, grid_axis) in call.grid().axes().iter().enumerate().skip(axis) {
+            if grid_axis.execution() != GridExecution::Parallel {
+                coordinates[position] = zero;
+            }
+        }
+
+        let mut opened = Vec::with_capacity(promoted.len());
+        for index in promoted {
+            let parameter = &call.parameters()[index];
+            let reference = self.window(block, parameter, pointers[index], &coordinates, active)?;
+            let zero = self.zero_or_one(block, reference.data_type, &reference.shape, false)?;
+            let value = match parameter.access() {
+                KernelParameterAccess::ReadWrite => self.read(block, &reference, None, zero)?,
+                _ => zero,
+            };
+            self.windows.push(PromotedWindow { pointer: reference.pointer, value });
+            opened.push(reference);
+        }
+
+        Ok(opened)
+    }
+
+    /// Evaluates the window of `parameter` at the grid point `coordinates` as a global reference through `pointer`,
+    /// which is valid only where `active` holds.
+    pub(super) fn window(
+        &mut self,
+        block: &mut DetachedBlock<'c, 't>,
+        parameter: &KernelParameter,
+        pointer: Native<'c, 't>,
+        coordinates: &[Native<'c, 't>],
+        active: Native<'c, 't>,
+    ) -> Result<Reference<'c, 't>, Error> {
+        let starts = self.mapping(block, parameter.mapping(), coordinates)?;
+        let tile = parameter.mapping().block_shape().to_vec();
+        let mut limits = Vec::new();
+        for (start, extent) in starts.iter().zip(&tile) {
+            let extent = self.integer(block, *extent as i64)?;
+            limits.push(append(block, arith::addi(*start, extent, self.location)?)?);
+        }
+        let allocation = shape(&parameter.r#type())?;
+        Ok(Reference {
+            data_type: parameter.r#type().data_type(),
+            pointer,
+            axes: (0..tile.len()).collect(),
+            fixed: vec![None; allocation.len()],
+            allocation,
+            starts,
+            limits,
+            shape: tile,
+            valid: active,
+        })
+    }
+
+    /// Returns the position in [`Self::windows`] of the promoted window that `reference` addresses, if any. Promoted
+    /// windows are accessed only through their whole window, so their references are never transformed.
+    pub(super) fn promoted(&self, reference: &Reference<'c, 't>) -> Option<usize> {
+        self.windows.iter().position(|window| window.pointer == reference.pointer)
+    }
+
+    /// Restricts the Boolean tile `mask` to the valid elements of the global window `reference`.
+    pub(super) fn intersect_mask(
+        &self,
+        block: &mut DetachedBlock<'c, 't>,
+        reference: &Reference<'c, 't>,
+        mask: Native<'c, 't>,
+    ) -> Result<Native<'c, 't>, Error> {
+        let (_, valid) = self.validity(block, reference)?;
+        append(block, arith::andi(valid, mask, self.location)?)
+    }
+}
+
+/// Follows scalar constants through checked tile coordinates. Unknown inputs and unsuccessful bounds checks never
+/// produce facts. In particular, a clipped reference index does not prove that an unrelated tile coordinate is valid.
+pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>) -> Vec<Option<i64>> {
+    let mut values = region
+        .atoms()
+        .iter()
+        .map(|atom| match atom {
+            Atom::Constant(ArrayIrValue::Dimension(value)) => i64::try_from(value.extent()).ok(),
+            Atom::Constant(ArrayIrValue::Array(value)) if value.r#type().rank() == 0 => {
+                let bytes = value.logical_bytes();
+                match value.r#type().data_type() {
+                    DataType::I32 => Some(i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))),
+                    DataType::U32 => Some(i64::from(u32::from_le_bytes(bytes.try_into().unwrap()))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    for instruction in region.instructions() {
+        let [output] = instruction.outputs() else { continue };
+        values[output.index()] = known_scalar(region, instruction, &values);
+    }
+
+    values
+}
+
+/// Propagates a scalar fact through one instruction. Returns `None` if the operation or its inputs leave the result
+/// unknown, including when a conversion could fail its bounds check.
+fn known_scalar(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    instruction: &Instruction<KernelOperation>,
+    values: &[Option<i64>],
+) -> Option<i64> {
+    let KernelOperation::Portable(operation) = instruction.operation() else { return None };
+    let inputs = instruction.inputs();
+    match operation {
+        ArrayIrOperation::Array(ArrayOperation::Compare(compare))
+            if compare.direction() == ComparisonDirection::LessThan =>
+        {
+            Some(i64::from(values[inputs[0].index()]? < values[inputs[1].index()]?))
+        }
+        ArrayIrOperation::Array(ArrayOperation::Select(_)) => {
+            let selected = if values[inputs[0].index()]? != 0 { inputs[1] } else { inputs[2] };
+            values[selected.index()]
+        }
+        ArrayIrOperation::DimensionFromScalar(conversion) => {
+            let r#type = region.atoms()[inputs[0].index()].r#type();
+            let ArrayIrType::Array(r#type) = r#type.as_ref() else { return None };
+            let value = values[inputs[0].index()]?;
+            let range = conversion.input_extent_range(r#type.data_type())?;
+            range.contains(&usize::try_from(value).ok()?).then_some(value)
+        }
+        ArrayIrOperation::Dimension(DimensionOperation::Mul(_)) => {
+            values[inputs[0].index()]?.checked_mul(values[inputs[1].index()]?)
+        }
+        _ => None,
+    }
+}
+
+/// The verifier separates writable program windows. Within one program, direct stores into a common view require no
+/// cross-thread ordering if their intervals on at least one axis are disjoint. Use the entire logical tile, including
+/// masked lanes, so the proof is independent of the runtime row and the number of valid tail lanes.
+fn validate_disjoint_tile_stores(
+    body: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    accesses: &[(InstructionId, ReferenceAccess)],
+    values: &[Option<i64>],
+) -> Result<(), InstructionId> {
+    let mut stores = Vec::new();
+    let mut view = None;
+    for (id, _) in accesses {
+        if id.region() != body.id() {
+            return Err(*id);
+        }
+
+        let instruction = &body.instructions()[id.index()];
+        let KernelOperation::TileStore(store) = instruction.operation() else { return Err(*id) };
+        let key = (store.transforms(), &instruction.inputs()[store.base_input_count()..]);
+        if view.replace(key).is_some_and(|previous| previous != key) {
+            return Err(*id);
+        }
+
+        stores.push((*id, store.block_shape(), &instruction.inputs()[1..store.base_input_count() - 1]));
+    }
+
+    if stores.len() <= 1 {
+        return Ok(());
+    }
+
+    // A union of two stores becomes inadmissible at the later one, irrespective of address order.
+    let mut conflict = stores[1].0;
+    let mut intervals = Vec::with_capacity(stores.len());
+    for axis in 0..stores[0].1.len() {
+        intervals.clear();
+        let result = stores.iter().try_for_each(|&(id, shape, starts)| {
+            let start = values[starts[axis].index()].ok_or(id)?;
+            let extent = i64::try_from(shape[axis]).map_err(|_| id)?;
+            let end = start.checked_add(extent).ok_or(id)?;
+            intervals.push((start, end, id));
+            Ok(())
+        });
+        if let Err(id) = result {
+            conflict = id;
+            continue;
+        }
+
+        intervals.sort_unstable();
+
+        let Some(pair) = intervals.windows(2).find(|pair| pair[0].1 > pair[1].0) else {
+            return Ok(());
+        };
+
+        conflict = pair[0].2.max(pair[1].2);
+    }
+
+    Err(conflict)
+}
+
+/// Selects the windows to promote to SSA values and the accesses that need workgroup barriers. Rejects the kernel when
+/// neither mechanism can order dependent accesses across threads of one program.
+pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
+    let call = kernel.definition().operation();
+    let program = kernel.definition().body();
+    let body = program.entry_region_ref();
+    let references = kernel.definition().references();
+    let analysis = references.analysis().analysis();
+
+    // A zero extent leaves no active grid points. The launch either skips the loop body or masks every memory access,
+    // so no window needs ordering or promotion.
+    if call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0))) {
+        return Ok(MemoryOrdering::default());
+    }
+
+    // Direct accesses by instruction, in program order within each region, together with the roots of the body that
+    // they reach. Roots of nested region inputs resolve through the bindings of their attachments.
+    let mut bindings = HashMap::<ReferenceRoot, Vec<ReferenceRoot>>::new();
+    for binding in analysis.region_input_bindings() {
+        // Bound inputs are reference-typed inputs of the attached region, which the analysis resolved.
+        bindings.entry(analysis.root_of(binding.input()).unwrap()).or_default().push(binding.root());
+    }
+
+    let mut accesses = BTreeMap::<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>::new();
+    for access in analysis.access_modes() {
+        let mut roots = vec![access.root()];
+        while let Some(root) = roots.pop() {
+            match bindings.get(&root) {
+                Some(bound) => roots.extend(bound),
+                None => accesses.entry(access.instruction()).or_default().push((*access, root)),
+            }
+        }
+    }
+
+    // Every access comes from this verified body's reference analysis, including accesses in child regions.
+    let conflict = |id, reason| {
+        let instruction = program.instruction(id).unwrap();
+        unordered(instruction.operation().name(), reason).at_instruction(id, instruction.provenance())
+    };
+
+    let mut ordering = MemoryOrdering::default();
+    let straight_line_parallel = !program.effects().classes().contains(EffectClass::OrderedAssertion)
+        && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
+        && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
+    let mut read_write = HashSet::new();
+    let mut scalar_values = None;
+
+    for (index, (parameter, summary)) in call.parameters().iter().zip(references.parameters()).enumerate() {
+        let Some(summary) = summary else { continue };
+
+        // The verifier permits overlapping windows when the body never writes a parameter. Promoting a read-write
+        // parameter in that case would introduce competing stores at scope exit.
+        if !summary.is_mutated() {
+            continue;
+        }
+
+        let root = summary.root();
+        let modes = summary.modes();
+        if modes.contains(&ReferenceAccessMode::AtomicAccumulate) {
+            if modes.len() > 1 {
+                return Err(unordered(KERNEL_CALL_OPERATION_NAME, "atomic and other accesses of one parameter"));
+            }
+            continue;
+        }
+
+        let read_write_parameter = parameter.access() == KernelParameterAccess::ReadWrite;
+        let parameter_accesses = accesses
+            .iter()
+            .flat_map(|(instruction, accesses)| {
+                accesses.iter().filter(|(_, accessed)| *accessed == root).map(|(access, _)| (*instruction, *access))
+            })
+            .collect::<Vec<_>>();
+
+        if let Some((id, _)) = parameter_accesses
+            .iter()
+            .find(|(id, _)| matches!(program.instruction(*id).unwrap().operation(), KernelOperation::TileStore(_)))
+        {
+            let result = if call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel) {
+                validate_disjoint_tile_stores(
+                    body,
+                    &parameter_accesses,
+                    scalar_values.get_or_insert_with(|| known_scalars(body)),
+                )
+            } else {
+                Err(*id)
+            };
+
+            if let Err(id) = result {
+                let error = Error::Unsupported {
+                    operation: TILE_STORE_OPERATION_NAME,
+                    reason: "requires disjoint direct stores to a common view".into(),
+                };
+                return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
+            }
+
+            continue;
+        }
+
+        // Only reference reads, writes, swaps, and add updates and masked loads, stores, and swaps access a promoted
+        // window, which they all do through their whole window.
+        let mut partial = None;
+        for (instruction, access) in &parameter_accesses {
+            let whole = references.path(*instruction, access.input_index()).is_some_and(|path| path.is_root());
+            let name = program.instruction(*instruction).unwrap().operation().name();
+            if !whole || [TILE_LOAD_OPERATION_NAME, ASYNC_COPY_OPERATION_NAME].contains(&name) {
+                partial = Some((*instruction, name));
+                break;
+            }
+        }
+
+        if read_write_parameter && let Some((id, name)) = partial {
+            let error = Error::Unsupported {
+                operation: name,
+                reason: "read-write parameters must be accessed through their whole window".into(),
+            };
+            return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
+        }
+
+        // A straight-line workgroup executes both accesses. An assertion could end a thread before the barrier.
+        if straight_line_parallel
+            && !read_write_parameter
+            && let [(write, write_access), (read, read_access)] = parameter_accesses.as_slice()
+            && write.region() == body.id()
+            && read.region() == body.id()
+            && write.index() < read.index()
+            && matches!(
+                body.instructions()[write.index()].operation(),
+                KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
+            )
+            && matches!(
+                body.instructions()[read.index()].operation(),
+                KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
+            )
+            && references.path(*write, write_access.input_index()).is_some_and(|path| path.is_root())
+            && references.path(*read, read_access.input_index()).is_some_and(|path| {
+                let mut transforms = path.transforms();
+                matches!(transforms.next(), Some(ArrayReferenceTransform::Slice { .. })) && transforms.next().is_none()
+            })
+        {
+            ordering.barriers_before.insert(*read);
+            continue;
+        }
+
+        // A separable tiling identifies the axes along which this window changes. A mixed-radix tiling uses every
+        // varying grid coordinate, so no two steps can address the same window, even when several coordinates
+        // contribute to a single block index.
+        let tiling = parameter.mapping().tiling_axes();
+        let mixed_radix = tiling.is_none() && parameter.mapping().has_mixed_radix_tiling(call.grid());
+        let tiled_axes = tiling.as_deref().unwrap_or_default();
+
+        // The first reason, if any, why accessing the window through memory would need ordering.
+        let reason = if let Some((instruction, _)) = parameter_accesses
+            .iter()
+            .find(|(instruction, _)| references.swap_lowering(*instruction) == Some(KernelSwapLowering::Exchange))
+        {
+            Some(conflict(*instruction, "swaps whose old value is used"))
+        } else if !read_write_parameter
+            && modes
+                .iter()
+                .any(|mode| !matches!(mode, ReferenceAccessMode::Write | ReferenceAccessMode::ReadWrite))
+        {
+            Some(unordered(KERNEL_CALL_OPERATION_NAME, "reads after writes of one parameter"))
+        } else if !read_write_parameter && parameter.mapping().block_shape().is_empty() {
+            // Only the first thread of a program stores a scalar, in program order.
+            continue;
+        } else if call.grid().axes().iter().enumerate().any(|(index, axis)| {
+            axis.execution() != GridExecution::Parallel
+                && !matches!(axis.extent(), Dimension::Static(1))
+                && !mixed_radix
+                && !tiled_axes.contains(&Some(index))
+        }) {
+            if tiling.is_none() {
+                return Err(Error::Unsupported {
+                    operation: KERNEL_CALL_OPERATION_NAME,
+                    reason: "cannot prove a separable or mixed-radix tiling for sequential writes".into(),
+                });
+            }
+            Some(unordered(KERNEL_CALL_OPERATION_NAME, "windows that repeat along a sequential grid axis"))
+        } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
+            (!instruction.regions().is_empty()
+                && analysis
+                    .transitive_access(InstructionId::new(body.id(), index))
+                    .is_some_and(|access| access.roots().any(|accessed| accessed == root)))
+            .then_some(InstructionId::new(body.id(), index))
+        }) {
+            Some(conflict(instruction, "accesses of a mutable window inside control flow"))
+        } else {
+            let mut written = false;
+            let mut reason = None;
+            for (instruction, access) in &parameter_accesses {
+                match access.mode() {
+                    ReferenceAccessMode::Read | ReferenceAccessMode::Accumulate if written => {
+                        reason = Some(conflict(*instruction, "reads after writes of one parameter"));
+                    }
+                    ReferenceAccessMode::Read => continue,
+                    _ if written => reason = Some(conflict(*instruction, "repeated writes of one window")),
+                    _ => {
+                        written = true;
+                        continue;
+                    }
+                }
+                break;
+            }
+            reason
+        };
+
+        match reason {
+            None => {}
+            Some(reason) if partial.is_some() || (tiling.is_none() && !mixed_radix) => return Err(reason),
+            Some(reason) => {
+                // One SSA value can hold the window across all sequential axes after the last one that tiles it. If an
+                // outer axis repeats the window and an inner axis tiles it, the window changes within the outer loop
+                // and promotion cannot resolve the ordering conflict.
+                let mut axis = 0;
+                let mut repeats = false;
+                for (position, grid_axis) in call.grid().axes().iter().enumerate() {
+                    if grid_axis.execution() == GridExecution::Parallel
+                        || matches!(grid_axis.extent(), Dimension::Static(1))
+                    {
+                        continue;
+                    }
+                    if !mixed_radix && !tiled_axes.contains(&Some(position)) {
+                        repeats = true;
+                    } else if repeats {
+                        return Err(reason);
+                    } else {
+                        axis = position + 1;
+                    }
+                }
+                ordering.promotions.push(Promotion { parameter: index, axis });
+            }
+        }
+
+        if read_write_parameter {
+            read_write.insert(root);
+        }
+    }
+
+    if !read_write.is_empty() {
+        validate_read_write_values(
+            body,
+            None,
+            &accesses,
+            references,
+            &read_write,
+            straight_line_parallel.then_some(&mut ordering.barriers_before),
+        )?;
+    }
+
+    Ok(ordering)
+}
+
+/// Restricts reads of a read-write parameter to elementwise updates of the same parameter. Only a direct store of the
+/// old value of a promoted masked exchange to a distinct output can use a workgroup barrier instead. Such values may
+/// not enter or leave a region, so `owner` names the operation attaching a nested region that cannot return them.
+fn validate_read_write_values(
+    region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+    owner: Option<&'static str>,
+    accesses: &BTreeMap<InstructionId, Vec<(ReferenceAccess, ReferenceRoot)>>,
+    references: &KernelReferenceSummary,
+    read_write: &HashSet<ReferenceRoot>,
+    mut barriers_before: Option<&mut HashSet<InstructionId>>,
+) -> Result<(), Error> {
+    const INVALID_FLOW: &str =
+        "values read from a read-write parameter may reach memory only elementwise through its own write";
+
+    // Values computed elementwise from reads of read-write parameters, with the root of the parameter read.
+    let mut read = HashMap::<AtomId, ReferenceRoot>::new();
+    let mut exchanges = HashMap::new();
+    for (index, instruction) in region.instructions().iter().enumerate() {
+        let operation = instruction.operation();
+        let id = InstructionId::new(region.id(), index);
+        let mut target = None;
+        for (access, root) in accesses.get(&id).into_iter().flatten() {
+            if !read_write.contains(root) {
+                continue;
+            }
+
+            match access.mode() {
+                ReferenceAccessMode::Read => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
+                ReferenceAccessMode::ReadWrite
+                    if references.swap_lowering(id) == Some(KernelSwapLowering::Exchange) =>
+                {
+                    read.extend(instruction.outputs().iter().map(|output| (*output, *root)));
+                    if matches!(operation, KernelOperation::MaskedSwap(_)) {
+                        exchanges.insert(instruction.outputs()[0], id);
+                    }
+                    target = Some(*root);
+                }
+                _ => target = Some(*root),
+            }
+        }
+
+        let mut sources = instruction.inputs().iter().filter_map(|input| read.get(input).copied());
+        let source = sources.next();
+        if !instruction.regions().is_empty() {
+            if source.is_some() {
+                return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                    .at_instruction(id, instruction.provenance()));
+            }
+
+            for nested in instruction.regions() {
+                validate_read_write_values(
+                    region.with_id(*nested)?,
+                    Some(operation.name()),
+                    accesses,
+                    references,
+                    read_write,
+                    None,
+                )
+                .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+            }
+
+            continue;
+        }
+
+        // An elementwise expression may reuse the same input or combine several reads of the same window.
+        let Some(root) = source else { continue };
+        if sources.any(|other| other != root) {
+            return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                .at_instruction(id, instruction.provenance()));
+        }
+
+        let elementwise = matches!(
+            operation,
+            KernelOperation::Portable(
+                ArrayIrOperation::Compare(_)
+                    | ArrayIrOperation::Array(
+                        ArrayOperation::Add(_)
+                            | ArrayOperation::Sub(_)
+                            | ArrayOperation::Mul(_)
+                            | ArrayOperation::Neg(_)
+                            | ArrayOperation::Compare(_)
+                            | ArrayOperation::Select(_)
+                    ),
+            ),
+        );
+
+        if elementwise {
+            read.extend(instruction.outputs().iter().map(|output| (*output, root)));
+            continue;
+        }
+
+        if target == Some(root) {
+            continue;
+        }
+
+        // A used exchange forces whole-window promotion above. Every thread loads the promoted value at entry and
+        // reaches the barrier before any thread can store the final value. The verifier proves that the two parameters
+        // have disjoint storage and that parallel programs write disjoint windows of each.
+        if let Some(barriers) = barriers_before.as_deref_mut()
+            && matches!(operation, KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)))
+            && let Some(&exchange) = exchanges.get(&instruction.inputs()[1])
+            && references.path(id, 0).is_some_and(|path| path.is_root())
+            && let Some([(_, ReferenceRoot::RegionInput { input_index, .. })]) = accesses.get(&id).map(Vec::as_slice)
+            && references.parameter(*input_index).is_some_and(|parameter| {
+                parameter.access() == KernelParameterAccess::WriteOnly && parameter.root() != root
+            })
+        {
+            barriers.insert(exchange);
+        } else {
+            return Err(Error::Unsupported { operation: operation.name(), reason: INVALID_FLOW.into() }
+                .at_instruction(id, instruction.provenance()));
+        }
+    }
+
+    match owner {
+        Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => {
+            Err(Error::Unsupported { operation: owner, reason: INVALID_FLOW.into() })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks the common device storage contract for global parameters and private scratch windows.
+pub(super) fn device_shape(r#type: &ArrayType, operation: &'static str) -> Result<Vec<usize>, Error> {
+    if !matches!(r#type.data_type(), DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32)
+        || r#type.memory() != Memory::Device
+        || r#type.sharding().is_some()
+        || !r#type.has_contiguous_row_major_layout()
+    {
+        return Err(Error::Unsupported {
+            operation,
+            reason: "requires unsharded dense row-major F16, BF16, F32, I32 or U32 device arrays".into(),
+        });
+    }
+    shape(r#type)
+}
+
+/// Rejects `accesses` whose correctness depends on ordering between the threads of one program.
+fn unordered(operation: &'static str, accesses: &str) -> Error {
+    Error::Unsupported {
+        operation,
+        reason: format!("{accesses} need a CTA barrier outside the supported access pattern"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{Add, ArraySliceAxis, REFERENCE_READ_OPERATION_NAME, ReferenceRead, ReferenceWrite};
+    use ryft_kernels::{
+        BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression, ParameterWindow,
+    };
+    use ryft_macros::kernel;
+    use ryft_mlir::{Context, DialectHandle, Operation, WalkOrder, WalkResult};
+
+    use crate::kernels::Options;
+
+    use super::super::tests::{lower, lowered_module, lowering, rejection};
+    use super::*;
+
+    /// Replaces six columns of one row, leaving the other rows unchanged.
+    #[kernel(crate = "ryft_kernels")]
+    fn update_cache(
+        #[input(data_type = I32, rank = 0)] row: &Array,
+        #[input(data_type = I32, rank = 1)] values: &Array,
+        #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+    ) {
+        let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+        let source = values.tiles([4]).pad(0);
+        destination.store([0i32], source.load([0i32]));
+        destination.store([1i32], source.load([1i32]));
+    }
+
+    /// Copies a flat array in rounds of 128 workers, including any partial block and idle workers in the last round.
+    #[kernel(
+        crate = "ryft_kernels",
+        grid(worker = 128, step = sequential(input.shape()[0].div_ceil(32).div_ceil(128))),
+    )]
+    fn copy_flat(
+        #[input(data_type = U32, rank = 1, block = [32], index = [worker + 128 * step], boundary = masked)]
+        input: &Array,
+        #[output(
+            data_type = U32,
+            shape = [input.shape()[0]],
+            block = [32],
+            index = [worker + 128 * step],
+            boundary = masked,
+        )]
+        output: &mut Array,
+    ) {
+        output.store(input.load_or(0u32));
+    }
+
+    /// Doubles the same read-write window twice at each grid point. The second read needs the first write, so lowering
+    /// must either promote the window or reject the mapping.
+    fn flat_updates(axes: Vec<GridAxis>, stride: usize) -> KernelDefinition {
+        let worker = MappingExpression::GridCoordinate(0);
+        let step = MappingExpression::GridCoordinate(1);
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![2],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![worker + MappingExpression::Constant(stride) * step],
+        };
+        let call = KernelCallOperation::from_windows(
+            Grid::new(axes).unwrap(),
+            vec![(ArrayType::new_static(DataType::F32, [10]), KernelParameterAccess::ReadWrite, window)],
+            vec![],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            references[0].write(&value.add(&value)?)?;
+            let value = references[0].read()?;
+            references[0].write(&value.add(&value)?)
+        })
+        .unwrap()
+    }
+
+    /// Returns the launch grid and the memory accesses in loop order. The number of inputs distinguishes masked
+    /// accesses from unmasked accesses and loops with carried values from those without.
+    fn loop_accesses(kernel: &VerifiedKernel<'_>) -> ([u32; 3], Vec<String>) {
+        let context = Context::new();
+        let lowered = lower(&context, kernel, &Options::default(), &KernelSchedule::default()).unwrap();
+        let mut operations = Vec::new();
+        lowered.module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "scf.for" | "tt.load" | "tt.store" | "scf.yield") {
+                operations.push(format!("{name}({})", operation.operand_count()));
+            }
+            WalkResult::Advance
+        });
+        (lowered.grid, operations)
+    }
+
+    #[test]
+    fn test_lowering_apply_transform() {
+        let context = Context::new();
+        context.load_dialect(DialectHandle::arith().unwrap()).unwrap();
+        let mut lowering = lowering(&context);
+        let pointer = context.triton_tt_pointer_type(context.float32_type(), 1).unwrap();
+        let mut block = context.block(&[(pointer, context.unknown_location())]);
+        let original = Reference {
+            data_type: DataType::F32,
+            pointer: block.argument(0).unwrap().as_ref(),
+            allocation: vec![4],
+            axes: vec![0],
+            fixed: vec![None],
+            starts: vec![lowering.integer(&mut block, 0).unwrap()],
+            limits: vec![lowering.integer(&mut block, 4).unwrap()],
+            shape: vec![4],
+            valid: lowering.boolean(&mut block, true).unwrap(),
+        };
+
+        let mut reference = original.clone();
+        lowering
+            .apply_transform(
+                &mut block,
+                &mut reference,
+                &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            )
+            .unwrap();
+        assert_eq!(reference.shape, [2]);
+
+        lowering
+            .apply_transform(
+                &mut block,
+                &mut reference,
+                &ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) },
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            )
+            .unwrap();
+        assert_eq!(
+            (reference.axes.len(), reference.starts.len(), reference.limits.len(), reference.shape.len()),
+            (0, 0, 0, 0)
+        );
+        assert!(reference.fixed[0].is_some());
+
+        for (transform, expected) in [
+            (
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                "dynamic reference transforms require a bound scalar",
+            ),
+            (
+                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 2)] },
+                "strided reference transforms are unsupported",
+            ),
+        ] {
+            let result = lowering.apply_transform(
+                &mut block,
+                &mut original.clone(),
+                &transform,
+                None,
+                REFERENCE_READ_OPERATION_NAME,
+            );
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported { operation: REFERENCE_READ_OPERATION_NAME, reason }) if reason == expected,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_unmodified_read_write_parameters() {
+        // Both programs share the two scalars. The body reads only the first and never writes either one.
+        let call = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)]).unwrap(),
+            vec![(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, ParameterWindow::WholeArray); 2],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let _ = references[0].read()?;
+            Ok(())
+        })
+        .unwrap();
+
+        let verified = definition.verify().unwrap();
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "scf.yield(0)"]);
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_flat_workers() {
+        // 10,001 logical blocks exceed the enumeration budget. Only lane zero of block 10,000 is active, and the
+        // remaining workers in the final round have no elements to access.
+        let definition = copy_flat::definition(&ArrayType::new_static(DataType::U32, [320_001])).unwrap();
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert!(ordering.promotions.is_empty());
+        assert!(ordering.barriers_before.is_empty());
+
+        // The loop has only its three bounds and both accesses retain their masks.
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [128, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "tt.store(3)", "scf.yield(0)"]);
+
+        // A proof of disjointness does not relax Triton's signed indexing limit.
+        let oversized = copy_flat::definition(&ArrayType::new_static(DataType::U32, [i32::MAX as usize + 1])).unwrap();
+        assert_eq!(rejection(&oversized), ("array", "array extents exceed signed 32-bit indexing".to_owned()));
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_promotes_each_flat_step() {
+        let definition = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)], 2);
+        let verified = definition.verify().unwrap();
+        let ordering = validate_memory_ordering(&verified).unwrap();
+        assert_eq!(ordering.promotions, [Promotion { parameter: 0, axis: 2 }]);
+        assert!(ordering.barriers_before.is_empty());
+
+        // Each step loads and stores only once. The two final elements are outside the four assigned blocks.
+        let input = Array::vector(vec![1.0f32; 10]).unwrap();
+        let expected = Array::vector(vec![4.0f32, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 1.0, 1.0]).unwrap();
+        assert_eq!(definition.interpret(vec![input], 1), Ok(vec![expected]));
+
+        let (grid, accesses) = loop_accesses(&verified);
+        assert_eq!(grid, [2, 1, 1]);
+        assert_eq!(accesses, ["scf.for(3)", "tt.load(3)", "tt.store(3)", "scf.yield(0)"]);
+
+        // An empty grid launches one inactive program and must never store a promoted value at loop exit.
+        let empty = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(0usize)], 2);
+        let verified = empty.verify().unwrap();
+        assert!(validate_memory_ordering(&verified).unwrap().promotions.is_empty());
+        assert_eq!(loop_accesses(&verified).0, [1, 1, 1]);
+        let input = Array::vector(vec![1.0f32; 10]).unwrap();
+        assert_eq!(empty.interpret(vec![input.clone()], 1), Ok(vec![input]));
+    }
+
+    #[test]
+    fn test_validate_memory_ordering_rejects_unproven_flat_steps() {
+        // Coordinates (1, 0) and (0, 1) are incomparable even when both axes are sequential.
+        let colliding = flat_updates(vec![GridAxis::sequential(2usize), GridAxis::sequential(2usize)], 1);
+        assert_eq!(colliding.verify().err(), Some(KernelInitializationError::OverlappingWindows { parameter: 0 }));
+
+        // Portable execution can enumerate these small read-write mappings. Neither a hole in the strides nor an
+        // unaccounted repetition qualifies for promotion through the mixed-radix proof.
+        let gapped = flat_updates(vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize)], 3);
+        let repeated = flat_updates(
+            vec![GridAxis::parallel(2usize), GridAxis::sequential(2usize), GridAxis::sequential(2usize)],
+            2,
+        );
+        for definition in [&gapped, &repeated] {
+            assert_eq!(
+                rejection(definition),
+                ("kernel_call", "cannot prove a separable or mixed-radix tiling for sequential writes".to_owned()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_lower_dynamic_row_stores() {
+        let row = ArrayType::new_static(DataType::I32, []);
+        let values = Array::vector(vec![-10i32, -11, -12, -13, -14, -15]).unwrap();
+        let original = (0..18).collect::<Vec<i32>>();
+        let cache = Array::matrix(3, 6, original.clone()).unwrap();
+        let definition = update_cache::definition(&row, &values.r#type(), &cache.r#type()).unwrap();
+
+        for (index, target) in [(1, 1), (-1, 2), (-3, 0), (-100, 0), (100, 2), (i32::MIN, 0), (i32::MAX, 2)] {
+            let index = Array::scalar(index).unwrap();
+            let mut expected = original.clone();
+            expected[6 * target..6 * (target + 1)].copy_from_slice(&[-10, -11, -12, -13, -14, -15]);
+            assert_eq!(
+                definition.interpret(vec![index, values.clone(), cache.clone()], 1),
+                Ok(vec![Array::matrix(3, 6, expected).unwrap()]),
+            );
+        }
+
+        let batched = definition.batched(2, &[Some(0), Some(0), Some(0)], 10).unwrap();
+        for definition in [&definition, &batched] {
+            let module = lowered_module(definition);
+            assert_eq!(module.matches("tt.load").count(), 3);
+            assert_eq!(module.matches("tt.store").count(), 2);
+            assert_eq!(module.matches("arith.maxsi").count(), 1);
+            assert!(module.contains("arith.extsi"));
+            assert!(module.contains("arith.minsi"));
+            assert!(module.contains("tensor<4xi32>"));
+            assert!(!module.contains("tt.assert"));
+        }
+    }
+
+    #[test]
+    fn test_lower_tile_store_ordering() {
+        /// Reuses a destination tile while changing the value to be stored.
+        #[kernel(crate = "ryft_kernels")]
+        fn overwrite(
+            #[input(data_type = I32, rank = 0)] row: &Array,
+            #[input(data_type = I32, rank = 1)] values: &Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+        ) {
+            let destination = cache.dynamic_index(0, row.load()).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([0i32], source.load([0i32]));
+            destination.store([0i32], source.load([1i32]));
+        }
+
+        /// The selected row permits negative indices, but its checked tile coordinate must still be nonnegative.
+        #[kernel(crate = "ryft_kernels")]
+        fn checked(
+            #[input(data_type = I32, rank = 0)] row: &Array,
+            #[input(data_type = I32, rank = 1)] values: &Array,
+            #[inout(data_type = I32, rank = 2)] cache: &mut Array,
+        ) {
+            let index = row.load();
+            let destination = cache.dynamic_index(0, index).tiles([4]);
+            let source = values.tiles([4]).pad(0);
+            destination.store([index], source.load([0i32]));
+        }
+
+        let row = ArrayType::new_static(DataType::I32, []);
+        let values = ArrayType::new_static(DataType::I32, [6]);
+        let cache = ArrayType::new_static(DataType::I32, [3, 6]);
+
+        let overlapping = overwrite::definition(&row, &values, &cache).unwrap();
+        let body = overlapping.body().entry_region_ref();
+        let stores = body
+            .instructions_in_closure()
+            .filter(|(_, instruction)| matches!(instruction.operation(), KernelOperation::TileStore(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(stores.len(), 2);
+        assert_ne!(stores[0].1.provenance(), stores[1].1.provenance());
+        let error = validate_memory_ordering(&overlapping.verify().unwrap()).err().unwrap();
+        let Error::Instruction { location, .. } = error else { panic!("{error:?}") };
+        assert_eq!(location.instruction(), stores[1].0);
+        assert_eq!(location.provenance(), stores[1].1.provenance());
+        assert_eq!(
+            rejection(&overlapping),
+            (TILE_STORE_OPERATION_NAME, "requires disjoint direct stores to a common view".to_owned()),
+        );
+
+        let checked = checked::definition(&row, &values, &cache).unwrap();
+        assert_eq!(lowered_module(&checked).matches("tt.assert").count(), 1);
+        let empty = checked.batched(0, &[None, None, Some(0)], 10).unwrap();
+        assert!(!lowered_module(&empty).contains("tt.assert"));
+    }
+}

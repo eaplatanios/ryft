@@ -8,7 +8,11 @@
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
 //! does not depend on PJRT or XLA, and default features require neither a CUDA toolkit nor compiler dependencies.
 //! Enable `cutile` for lowering, ahead-of-time compilation, and artifact validation in `kernels::cutile`. Compiling a
-//! new cubin requires `tileiras` from CUDA 13.3 or newer. Restoring an artifact needs no toolkit.
+//! local kernel requires `tileiras` from CUDA 13.3 or newer. Kernels that read or write peer buffers on two NVLink
+//! devices use Tile IR 13.5 and the `collectives::CudaPeerKernel` launcher. Restoring a cubin needs no toolkit.
+//!
+//! On 64-bit Linux, `collectives` enables a two-device `BF16` all-gather and matrix product. Both `cutile` and `xla`
+//! include `collectives`. The provider owns its storage and streams and loads NCCL 2 and cuBLAS 13 on first use.
 //!
 //! The `xla` feature adds the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session
 //! runtime, and adapts PJRT clients and XLA FFI resources to [`CudaKernelLauncher`]. The `cuda-12` and `cuda-13`
@@ -36,9 +40,10 @@
 //!   scalar values are fixed for its lifetime. The integration retains the context, stream and original device
 //!   allocations through graph teardown.
 //!
-//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll` on
-//! 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
-//! operational entry points through `cuGetProcAddress_v2` at the CUDA 12.0 ABI.
+//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` on 64-bit Linux or `nvcuda.dll`
+//! on 64-bit Windows). Each launcher retains its required CUDA version and rejects an older driver before resolving
+//! operational entry points through `cuGetProcAddress_v2`. The optional multicast API uses the CUDA 12.3 ABI.
+//! Other driver calls use the CUDA 12.0 ABI.
 //!
 //! # Supported Launches
 //!
@@ -115,6 +120,9 @@ pub mod kernels;
 pub mod launchers;
 pub mod launches;
 pub mod versions;
+
+#[cfg(feature = "collectives")]
+pub mod collectives;
 
 #[cfg(feature = "xla")]
 pub mod xla;

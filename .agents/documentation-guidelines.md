@@ -3,6 +3,10 @@
 Read this reference when adding, changing, or reviewing documentation, including module/API rustdoc and explanatory
 code comments. Preserve the documented contract, technical rationale, and links when improving prose.
 
+- Use title case for Markdown headings, including those in plans, guides, and READMEs (e.g., "Check a Routed Kernel
+  on the Host"). Preserve the spelling and capitalization of identifiers, crate names, acronyms, and product names.
+- Keep Markdown files within 120 columns, including README and USAGE files. Reflow each edited paragraph to use the
+  available width, preserving deliberate breaks, indentation, and code examples. Use reference links for long URLs.
 - Every struct, enum, trait, module, and function should have a documentation string. Enum variants should have
   documentation unless their name is self-explanatory. If an enum variant requires a documentation string, then you must
   add documentation for all variants in that enum. Test functions and `tests` modules are exceptions. Omit `//!`
@@ -105,7 +109,10 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - In documentation strings, refer to binary input roles as "left-hand side input" and "right-hand side input".
 - In prose, write array ranks with plain numerals (e.g., "rank-0" and "rank-3"), without backticks or spelled-out
   numbers.
-- In `README.md` and `USAGE.md` prose and tables, put each data type name in backticks (e.g., `F16` and `BF16`).
+- Put data type names (e.g., `F16` and `BF16`) in backticks in documentation strings, code comments, and the prose
+  and tables of `README.md` and `USAGE.md`. Leave Boolean, Token and Zero unquoted in prose, including their plurals.
+  Keep explicit references to these variants in backticks (e.g., `DataType::Boolean`, `DataType::Token`, and
+  `DataType::Zero`).
 - For arrays and types, use "shape" for an array's shape, "extent" for the size of a dimension (static or runtime), and
   "dimension" for the dimension itself. Do not introduce "geometry" or other new umbrella nouns for these concepts.
   GPU backend crates keep "geometry" only in its standard CUDA meaning (e.g., launch/grid or descriptor geometry).

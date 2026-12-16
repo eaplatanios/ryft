@@ -33,26 +33,34 @@ pre-release-replacements = [
 
 [dependencies]
 ryft-core.workspace = true
-ryft-cuda = { workspace = true, optional = true }
+ryft-cuda = { workspace = true, optional = true, features = ["collectives"] }
 ryft-kernels.workspace = true
 ryft-macros.workspace = true
 ryft-mlir = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm = { workspace = true, optional = true }
+ryft-triton = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 
 [features]
 default = ["xla"]
 
-# The `?` enables the XLA adapter for each selected launcher without pulling either launcher into the default build.
-xla = ["ryft-mlir", "ryft-pjrt", "ryft-xla", "ryft-cuda?/xla", "ryft-rocm?/xla"]
+# The `?` enables XLA support in optional crates only when their features are selected.
+xla = [
+    "ryft-mlir",
+    "ryft-pjrt",
+    "ryft-xla",
+    "ryft-cuda?/xla",
+    "ryft-rocm?/xla",
+    "ryft-triton?/xla",
+]
 
-cuda = ["dep:ryft-cuda"]
-rocm = ["dep:ryft-rocm"]
+cuda = ["dep:ryft-cuda", "ryft-triton?/cuda"]
+rocm = ["dep:ryft-rocm", "ryft-triton?/rocm"]
 
-cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12"]
-cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13"]
-rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10"]
+cuda-12 = ["cuda", "xla", "ryft-cuda/cuda-12", "ryft-triton?/cuda-12"]
+cuda-13 = ["cuda", "xla", "ryft-cuda/cuda-13", "ryft-triton?/cuda-13"]
+rocm-10 = ["rocm", "xla", "ryft-rocm/rocm-10", "ryft-triton?/rocm-10"]
 
 tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
@@ -60,6 +68,7 @@ metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
 
 cutile = ["cuda", "xla", "ryft-cuda/cutile"]
+triton = ["dep:ryft-triton"]
 
 [[example]]
 name = "stable_hlo_matmul"

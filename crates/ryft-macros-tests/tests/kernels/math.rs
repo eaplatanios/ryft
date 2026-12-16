@@ -284,7 +284,7 @@ fn test_kernel_dot_batched() {
         ));
     }
 
-    // The first sum, 257, rounds to 256 if the product is accumulated in BF16 and only widened afterwards.
+    // The first sum, 257, rounds to 256 if the product is accumulated in `BF16` and only widened afterwards.
     let left = Array::from_elements(
         ArrayType::new_static(DataType::BF16, [2, 1, 2]),
         &[256.0, 1.0, -2.0, 3.0].map(bf16::from_f32),
@@ -390,7 +390,7 @@ fn test_kernel_dot_invalid_configuration() {
         output.store(input.load().dot(input.load(), batch = ([1], [1])));
     }
 
-    /// An algorithm for 8-bit floating-point inputs cannot operate on these F32 arrays.
+    /// An algorithm for 8-bit floating-point inputs cannot operate on these `F32` arrays.
     #[ryft_macros::kernel(crate = "kernels_alias")]
     fn invalid_algorithm(
         #[input(data_type = F32, rank = 2)] input: &Array,

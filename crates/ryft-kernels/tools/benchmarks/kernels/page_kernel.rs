@@ -3,13 +3,13 @@
 //! discard the explicit outputs while readers retain both original pages.
 
 use ryft::kernels::KernelDefinition;
-use ryft::{Array, ArrayType, DataType, Reshape, Slice, kernel};
+use ryft::{Array, ArrayType, DataType, Reshape, Slice, bf16, kernel};
 
 use super::attention::attend_page;
 
 /// One worker owns a complete key/value head and its four query heads. The selected row is static so both row
 /// specializations can read the same token, weighted query and length arrays.
-#[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2)]
+#[kernel(batch(key, value, queries, lengths), grid(head = 8), requires = ROW < 2, inline_helpers(attend_page))]
 pub(super) fn append_and_attend<const ROW: usize>(
     #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_keys: &Array,
     #[input(data_type = BF16, rank = 3, block = [1, 16, 128], index = [head, 0, 0])] prefix_values: &Array,
@@ -39,8 +39,9 @@ pub(super) fn append_and_attend<const ROW: usize>(
         let value_page = prefix_values.tiles([1, 16, 128]).pad(0.0);
         let prefix_key = key_page.load([0u32, 0u32, 0u32]).reshape([16, 128]);
         let prefix_value = value_page.load([0u32, 0u32, 0u32]).reshape([16, 128]);
+        let live = positions < length;
         (maximum, normalizer, weighted) =
-            attend_page(query, prefix_key, prefix_value, positions < length, scale, maximum, normalizer, weighted);
+            attend_page::<bf16>(query, prefix_key, prefix_value, live, scale, maximum, normalizer, weighted);
     }
 
     let mut next_keys = (0.0f32 as bf16).broadcast([16, 128], []);
@@ -61,8 +62,9 @@ pub(super) fn append_and_attend<const ROW: usize>(
         next_keys = select(append, new_key, key_page.load([0u32, 0u32, 0u32]).reshape([16, 128]));
         next_values = select(append, new_value, value_page.load([0u32, 0u32, 0u32]).reshape([16, 128]));
 
+        let live = tail_lengths <= length;
         let (_, sum, result) =
-            attend_page(query, next_keys, next_values, tail_lengths <= length, scale, maximum, normalizer, weighted);
+            attend_page::<bf16>(query, next_keys, next_values, live, scale, maximum, normalizer, weighted);
 
         normalizer = sum;
         weighted = result;

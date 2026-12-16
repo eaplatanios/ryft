@@ -70,7 +70,7 @@ error: kernel `input` and `prefetch` parameters must use `&Array`, and kernel `o
 48 |     #[prefetch(data_type = I32)] offset: &mut Array,
    |                                          ^^^^^^^^^^
 
-error: unsupported `input` metadata `ranks` (expected `data_type`, `rank`, `block`, `index`, `start`, or `boundary`)
+error: `ranks` requires `gather` or `sum`
   --> tests/kernels/error_signatures.rs:55:30
    |
 55 |     #[input(data_type = F32, ranks = 1)] input: &Array,

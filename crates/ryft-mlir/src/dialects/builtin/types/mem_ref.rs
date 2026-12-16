@@ -128,7 +128,7 @@ use super::{ShapedType, Size};
 /// // 2D dynamic shaped memref that also has a dynamically sized tiled layout. The memref index space is of size
 /// // %M x %N, while %B1 and %B2 bind to the symbols s0, s1 respectively of the layout map #tiled_dynamic.
 /// // Data tiles of size %B1 x %B2 in the logical space will be stored contiguously in memory. The allocation size
-/// // will be (%M ceildiv %B1) * %B1 * (%N ceildiv %B2) * %B2 f32 elements.
+/// // will be (%M ceildiv %B1) * %B1 * (%N ceildiv %B2) * %B2 `f32` elements.
 /// %T = alloc(%M, %N) [%B1, %B2] : memref<?x?xf32, #tiled_dynamic>
 ///
 /// // Memory reference that has a two-element padding at either end. The allocation size will fit 16 * 64 float

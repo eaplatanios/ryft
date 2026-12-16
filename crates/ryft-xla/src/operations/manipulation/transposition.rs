@@ -115,7 +115,7 @@ mod tests {
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))?;
         let device = executable.addressable_devices()?.remove(0);
 
-        // Integers beyond exact f64 precision detect accidental numeric conversion. Negative imaginary parts and
+        // Integers beyond exact `f64` precision detect accidental numeric conversion. Negative imaginary parts and
         // signed zeros detect unintended conjugation or loss of exact complex storage.
         let integers = [i64::MAX, i64::MIN, 9_007_199_254_740_993, -9_007_199_254_740_993, 5, 6, 7, 8];
         let complex_components =

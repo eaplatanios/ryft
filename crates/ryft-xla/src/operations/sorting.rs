@@ -153,7 +153,7 @@ impl LowerableOperation for SortOperation {
 /// Canonicalizes one scalar floating-point sort key `value` of `data_type` inside a sort comparator for
 /// [`SortOrdering::Canonical`]. Negative zero becomes positive zero and every NaN becomes the same positive quiet NaN,
 /// so that the subsequent `TOTALORDER` comparisons treat signed zeros as equal and all NaNs as equal and greater than
-/// `+∞`. The `fnuz` and unsigned float8 formats each have a single NaN encoding and no negative zero. The `f4` and
+/// `+∞`. The `fnuz` and unsigned `float8` formats each have a single NaN encoding and no negative zero. The `f4` and
 /// `f6` formats have no NaN encoding.
 fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
     value: ValueRef<'b, 'c, 't>,

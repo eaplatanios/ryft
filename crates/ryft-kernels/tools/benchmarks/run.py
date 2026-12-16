@@ -39,8 +39,8 @@ def revision(name):
     return command("git", "rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
 
 
-def snapshot(directory, baseline, exported):
-    """Freeze a shared workspace and two sets of sources without changing the checkout or its index."""
+def copy_workspace(directory):
+    """Copy only the Ryft workspace members and build inputs into a private directory."""
     workspace = directory / "workspace"
     workspace.mkdir()
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
@@ -57,6 +57,12 @@ def snapshot(directory, baseline, exported):
     for member in members:
         shutil.copytree(ROOT / member, workspace / member, ignore=IGNORE, copy_function=shutil.copy)
 
+    return workspace
+
+
+def snapshot(directory, baseline, exported):
+    """Freeze a shared workspace and two sets of sources without changing the checkout or its index."""
+    workspace = copy_workspace(directory)
     # Register an integration target only here. It can use every accelerator without changing feature resolution,
     # package contents or development dependencies in the user's checkout.
     package = workspace / "crates/ryft-kernels"
@@ -95,6 +101,16 @@ def snapshot(directory, baseline, exported):
                 sources={label: analyze.tree_digest(directory / label) for label in "AB"})
 
 
+def resolve_workspace(workspace, package):
+    """Allow changed local edges in a private workspace while preserving external versions and checksums."""
+    lock = workspace / "Cargo.lock"
+    original = tomllib.loads(lock.read_text())["package"]
+    command("cargo", "tree", "-p", package, "--depth", "0", cwd=workspace)
+    for dependency in tomllib.loads(lock.read_text())["package"]:
+        if "source" in dependency and dependency not in original:
+            raise ValueError(f"changed external dependency {dependency['name']}")
+
+
 def build(directory, label, check, features):
     """Build in the same workspace with the same lockfile. Save A before Cargo can replace its binary."""
     workspace = directory / "workspace"
@@ -107,13 +123,7 @@ def build(directory, label, check, features):
     if features:
         args.extend(["--features", features])
     if label == "A":
-        # Resolve only the new local edges. Reject any newly selected version or checksum before building.
-        lock = workspace / "Cargo.lock"
-        original = tomllib.loads(lock.read_text())["package"]
-        command("cargo", "tree", "-p", "ryft-kernels", "--depth", "0", cwd=workspace)
-        for package in tomllib.loads(lock.read_text())["package"]:
-            if "source" in package and package not in original:
-                raise ValueError(f"changed external dependency {package['name']}")
+        resolve_workspace(workspace, "ryft-kernels")
     if check:
         subprocess.run(args, cwd=workspace, check=True, timeout=600)
     else:
@@ -274,18 +284,27 @@ def main():
         inputs["resolved_lock"] = analyze.digest(directory / "workspace/Cargo.lock")
         if args.check:
             return
+
+        # Keep host qualification and repeated device buffer reuse outside both timing traces.
+        checks = []
+        if {"pages", "transfers"}.intersection(args.workloads):
+            checks.append(("kernels::profile::test_routed_profile", None))
+
         if "tensor_memory" in args.workloads:
-            # Check repeated buffer reuse separately so these kernels cannot enter either timing trace.
-            test = "kernels::tensor_memory::test_tensor_memory_reuse_on_cuda"
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=device["uuid"], XLA_FLAGS=workloads.FLAGS,
                        RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS="1")
+            checks.append(("kernels::tensor_memory::test_tensor_memory_reuse_on_cuda", env))
+
+        for test, env in checks:
             for label in "AB":
-                result = subprocess.run([directory / f"test-{label}", "--ignored", "--exact", test], env=env,
+                result = subprocess.run([directory / f"test-{label}", "--include-ignored", "--exact", test], env=env,
                                         cwd=directory / "workspace", stdout=subprocess.PIPE, text=True, timeout=600)
                 if result.returncode or f"test {test} ... ok" not in result.stdout:
-                    raise ValueError(f"tensor memory reuse failed on build {label}\n{result.stdout}")
+                    raise ValueError(f"{test} failed on build {label}\n{result.stdout}")
+
         metadata = dict(schema=2, inputs=inputs, device=dict(device, features=features), tools=analyze.tool_digests(),
                         binaries={label: analyze.digest(directory / f"test-{label}") for label in "AB"})
+
         measure(directory, metadata, selection)
         if args.profile:
             measure(directory, metadata, dict(selection, profile=True))

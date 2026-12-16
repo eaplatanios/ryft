@@ -220,8 +220,8 @@ impl LowerableOperation for GatherOperation {
                 let fill = self.options().resolved_fill_value(data_type)?;
                 let scalar_type = ArrayType::scalar(data_type).lower(mlir_context, location)?;
                 let fill = if matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) {
-                    // XLA's CPU compiler aborts on FP6 constants, including folded ones, so the fill value is an exact
-                    // `f32` constant that converts behind an optimization barrier.
+                    // XLA's CPU compiler aborts on `FP6` constants, including folded ones, so the fill value is an
+                    // exact `f32` constant that converts behind an optimization barrier.
                     let fill = fill.convert_element_type(DataType::F32)?;
                     let float_type = ArrayType::scalar(DataType::F32).lower(mlir_context, location)?;
                     let fill = block.append_operation(stable_hlo::constant(
@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn test_gather_operation_lower_fill_fp6() -> Result<(), Error> {
-        // XLA's CPU compiler aborts on FP6 constants, so FP6 fill values must not reach it as constants. The input
+        // XLA's CPU compiler aborts on `FP6` constants, so `FP6` fill values must not reach it as constants. The input
         // holds the smallest subnormal, negative zero, and the largest finite value of each format.
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
@@ -595,9 +595,9 @@ mod tests {
 
     #[test]
     fn test_gather_operation_lower_fp6_dynamic_extents() -> Result<(), Error> {
-        // Exposing the physical allocation of a dynamic FP6 result must not pad it with an FP6 constant, which XLA's CPU
-        // compiler aborts on. Fill mode exposes its gathered windows, and clipping against a dynamic input exposes its
-        // second gather. Three of the four allocated queries and three of the five allocated rows are live.
+        // Exposing the physical allocation of a dynamic `FP6` result must not pad it with an `FP6` constant, which
+        // XLA's CPU compiler aborts on. Fill mode exposes its gathered windows, and clipping against a dynamic input
+        // exposes its second gather. Three of the four allocated queries and three of the five allocated rows are live.
         let client = execution_client();
         let input_bytes = [0x01u8, 0x20, 0x1f, 0x08, 0x3f];
         let index_values = [2i64, -1, 1, 7];

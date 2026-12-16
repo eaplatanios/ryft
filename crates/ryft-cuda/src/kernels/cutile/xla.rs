@@ -4,41 +4,43 @@
 //! [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the [`VerifiedKernel`]
 //! boundary and delegates custom call construction and payload persistence to [`CudaKernelCustomCallAdapter`].
 //! A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the [`Target`] against live
-//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. When embedding
-//! an artifact directly, use [`KernelTarget::admit_execution`] to check those facts before execution. The
-//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
+//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. The binding
+//! supplies a private CUDA launcher for locally compiled kernels. When embedding an artifact directly,
+//! use [`KernelTarget::admit_execution`] to check those facts before execution. The
+//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`]
 //! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
 //! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration and
-//! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR bytecode matches the recorded source digest.
+//! lowers the [`VerifiedKernel`] again to verify that the emitted Tile IR or PTX matches the recorded source digest.
 //! Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler
 //! and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
 
+use std::any::TypeId;
 use std::borrow::Cow;
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_kernels::VerifiedKernel;
+use ryft_kernels::{NoKernelExtension, VerifiedKernel};
 use ryft_pjrt::{VERSION, Value};
-use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
+use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelRuntime, KernelTarget};
 
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use crate::kernels::cutile::intrinsics::CuTileExtension;
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Compiler, Target, TileIntrinsic};
 use crate::xla::pjrt::parse_cuda_version;
-use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter, runtime_provider};
 
 /// Adapts a validated cuTile [`CompiledKernel`] into a [`CustomCallOperation`] via [`CudaKernelCustomCallAdapter`]
 /// targeting [`CUDA_KERNEL_CUSTOM_CALL_TARGET`], which launches through the session's
-/// [`CudaKernelLauncher`](crate::CudaKernelLauncher) when the CUDA kernel runtime of
-/// [`runtime_provider`](crate::xla::runtime_provider) is installed.
+/// [`CudaKernelLauncher`](crate::CudaKernelLauncher). The cuTile compiler binding supplies
+/// the runtime for locally compiled portable kernels and [`TileIntrinsic`] kernels.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CuTileCustomCallAdapter;
 
-impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
+impl<E: CuTileExtension> KernelCustomCallAdapter<CompiledKernel, E> for CuTileCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
-            "cuTile embedding 1; compiler schema {}; cutile_python_v2; \
-             cuda envelope 1 with {}; static i32 shapes and strides",
-            COMPILER_SCHEMA_VERSION,
+            "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cutile_python_v2; \
+             CUDA envelope {} with {}; static i32 shapes and strides",
+            CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
         )
         .into_bytes())
@@ -46,7 +48,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
 
     fn custom_call(
         &self,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         output: &CompiledKernel,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
@@ -71,6 +73,12 @@ impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
             .with_row_major_layouts(true)
             .with_assertions(assertions)
             .custom_call(kernel, output.artifact())
+    }
+
+    #[inline]
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, E>, call: &CustomCallOperation) -> bool {
+        call.target_name() == CUDA_KERNEL_CUSTOM_CALL_TARGET
+            && CudaKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok()
     }
 }
 
@@ -110,6 +118,17 @@ impl KernelTarget for Target {
 
         Ok(())
     }
+
+    fn runtime(&self, extension: TypeId) -> Option<KernelRuntime> {
+        if extension != TypeId::of::<NoKernelExtension>() && extension != TypeId::of::<TileIntrinsic>() {
+            return None;
+        }
+
+        // SAFETY: The cuTile compiler owns the image and physical parameter expansion. Native overrides require
+        // a trusted PTX binding. XLA keeps this provider private to locally selected calls, excludes graph capture
+        // and retains the launch resources through device completion.
+        Some(unsafe { KernelRuntime::new::<Compiler, CuTileCustomCallAdapter>(runtime_provider()) })
+    }
 }
 
 #[cfg(test)]
@@ -127,9 +146,11 @@ mod tests {
     use ryft_pjrt::Version;
     use ryft_xla::{KernelCustomCall, KernelDeviceFacts, RUNTIME_REQUIREMENTS_ATTRIBUTE};
 
-    use crate::kernels::cutile::tests::{cache_update, fixture_output, fixture_output_for, partial_matmul, split_copy};
+    use crate::kernels::cutile::tests::{
+        cache_update, fixture_output, fixture_output_for, intrinsic_product, partial_matmul, split_copy,
+    };
     use crate::launches::tests::split_sum;
-    use crate::xla::CudaEnvelope;
+    use crate::xla::tests::embedded_artifact;
 
     use super::*;
 
@@ -153,12 +174,15 @@ mod tests {
         assert_eq!(format!("{adapter:?}"), "CuTileCustomCallAdapter");
         let adapters = HashMap::from([(adapter, "cutile")]);
         assert_eq!(adapters.get(&CuTileCustomCallAdapter), Some(&"cutile"));
+
         assert_eq!(
-            String::from_utf8(adapter.configuration_key().unwrap()).unwrap(),
-            concat!(
-                "cuTile embedding 1; compiler schema 1; cutile_python_v2; ",
-                "cuda envelope 1 with binary image and effective input and output layouts; ",
-                "static i32 shapes and strides",
+            String::from_utf8(KernelCustomCallAdapter::<CompiledKernel>::configuration_key(&adapter).unwrap()).unwrap(),
+            format!(
+                "cuTile embedding 1; compiler schema {}; cutile_python_v2; \
+                 CUDA envelope {} with binary image and effective input and output layouts; \
+                 static i32 shapes and strides",
+                COMPILER_SCHEMA_VERSION,
+                CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
             ),
         );
     }
@@ -186,10 +210,26 @@ mod tests {
         let custom_call =
             KernelCustomCall::from_output(&verified, output.configuration_key(), &output, &CuTileCustomCallAdapter)
                 .unwrap();
+        assert!(CuTileCustomCallAdapter.accepts_cached_call(&verified, custom_call.operation()));
         assert_eq!(
             CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,
         );
+    }
+
+    #[test]
+    fn test_cu_tile_custom_call_adapter_custom_call_intrinsics() {
+        let definition = intrinsic_product();
+        let kernel = definition.verify().unwrap();
+        let output = fixture_output_for(&kernel);
+        let call = CuTileCustomCallAdapter.custom_call(&kernel, &output).unwrap();
+        assert_eq!(call.effect_class(), None);
+        assert_eq!(call.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
+        assert!(call.input_output_aliases().is_empty());
+
+        let (adapter, artifact) = CudaKernelCustomCallAdapter::from_custom_call(&kernel, &call).unwrap();
+        assert_eq!(adapter.parameters(), output.arguments());
+        assert_eq!(&artifact, output.artifact());
     }
 
     #[test]
@@ -200,7 +240,7 @@ mod tests {
         let call = CuTileCustomCallAdapter.custom_call(&verified, &output).unwrap();
 
         // XLA provides functional buffers. Reconstructing the same call for direct use restores the span checks.
-        let (_, executable) = CudaEnvelope::from_operation(&call).unwrap();
+        let executable = embedded_artifact(&call);
         assert!(executable.input_snapshots().is_none());
         let (_, direct) = CudaKernelCustomCallAdapter::from_custom_call(&verified, &call).unwrap();
         assert!(direct.input_snapshots().is_some());
@@ -370,6 +410,14 @@ mod tests {
         assert!(decoded.assertions());
         assert_eq!(decoded.parameters(), output.arguments());
         assert_eq!(&artifact, output.artifact());
+    }
+
+    #[test]
+    fn test_target_runtime() {
+        let target = Target::new(12, 1).unwrap();
+        assert!(target.runtime(TypeId::of::<NoKernelExtension>()).is_some());
+        assert!(target.runtime(TypeId::of::<TileIntrinsic>()).is_some());
+        assert!(target.runtime(TypeId::of::<()>()).is_none());
     }
 
     #[test]

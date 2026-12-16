@@ -104,7 +104,7 @@ fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
     output.index(0, 0).store(total);
 }
 
-/// Small signed integers keep every partial product and sum exact in F32. The second sample changes both operands and
+/// Small signed integers keep every partial product and sum exact in `F32`. The second sample changes both operands and
 /// pads the last five contracting positions with zeroes in the left matrix only.
 fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
     let seed = usize::from(tail);

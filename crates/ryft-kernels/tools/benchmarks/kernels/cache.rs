@@ -136,8 +136,8 @@ impl Step {
     }
 
     /// Only channel zero contributes to each score. The shared prefix has zero keys and the appends have strictly
-    /// negative keys, so the maximum is zero. Round the weights to BF16 before the value product and accumulate the
-    /// normalization factor in F32.
+    /// negative keys, so the maximum is zero. Round the weights to `BF16` before the value product and accumulate the
+    /// normalization factor in `F32`.
     fn attention(&self, queries: &[bf16], state: &[Vec<bf16>; 2]) -> Array {
         let mut output = vec![bf16::ZERO; 2 * 32 * 128];
         for (row, &length) in self.lengths.iter().enumerate() {
@@ -224,7 +224,7 @@ pub(super) fn definitions() -> (KernelDefinition, KernelDefinition) {
     let token = ArrayType::new_static(DataType::BF16, [2, 8, 128]);
     let pages = ArrayType::new_static(DataType::U32, [4]);
     let append = append::definition(&cache, &cache, &token, &token, &pages, &pages).unwrap();
-    let attention = fused_paged_decode::definition(
+    let attention = fused_paged_decode::definition::<0, bf16, bf16>(
         &ArrayType::new_static(DataType::BF16, [2, 32, 128]),
         &cache,
         &cache,

@@ -1738,7 +1738,7 @@ impl_element_divide_by_count_for_unsigned_integer!(u16);
 impl_element_divide_by_count_for_unsigned_integer!(u32);
 impl_element_divide_by_count_for_unsigned_integer!(u64);
 
-/// Implements arithmetic for a low-precision floating-point format through its exact f64 conversion contract.
+/// Implements arithmetic for a low-precision floating-point format through its exact `f64` conversion contract.
 macro_rules! impl_element_divide_by_count_for_low_precision_float {
     ($type:ty) => {
         impl ElementDivideByCount for $type {
@@ -4230,7 +4230,7 @@ mod tests {
 
     #[test]
     fn test_array_reduce_half_precision_accumulation() {
-        // Accumulate and divide before converting back to the output format, including counts too large for f16.
+        // Accumulate and divide before converting back to the output format, including counts too large for `f16`.
         let ones = Array::vector(vec![f16::ONE; 4096]).unwrap();
         assert_eq!(ones.reduce(&[0], ReductionKind::Sum).unwrap().elements::<f16>(), Ok(vec![f16::from_f32(4096.0)]));
         assert_eq!(ones.reduce(&[0], ReductionKind::Mean).unwrap().elements::<f16>(), Ok(vec![f16::ONE]));

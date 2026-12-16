@@ -13,7 +13,6 @@ use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::lower_type_relationship_checks;
 use crate::operations::broadcast_scalar_like;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
@@ -216,7 +215,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     &[input_type.rank() - 1],
                     shifted.result(0)?.as_ref(),
                     &physical_output_type.clone().with_data_type(DataType::U8),
-                    FloatExtremumForm::TotalOrder,
+                    None,
                     block,
                     mlir_context,
                     location,
@@ -376,7 +375,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     &[bit_axis],
                     shifted.result(0)?.as_ref(),
                     &groups_type,
-                    FloatExtremumForm::TotalOrder,
+                    None,
                     block,
                     mlir_context,
                     location,
@@ -467,7 +466,7 @@ impl LowerableOperation for CastOperation<Type> {
 }
 
 /// Converts a lowered array to a different element type while preserving its logical shape. The input and output types
-/// must describe the same shape at the conversion boundary. Uses exact BF16 widening and a round-to-odd intermediate
+/// must describe the same shape at the conversion boundary. Uses exact `BF16` widening and a round-to-odd intermediate
 /// where the backend conversion could lose subnormal values or round twice.
 pub(crate) fn lower_convert_element_type<'b, 'c: 'b, 't: 'c>(
     mut input: ValueRef<'b, 'c, 't>,
@@ -652,7 +651,7 @@ pub(crate) fn lower_convert_element_type<'b, 'c: 'b, 't: 'c>(
     Ok(result.result(0)?.as_ref())
 }
 
-/// Widens BF16 to F64 exactly, including subnormals that a native conversion through F32 can flush to zero.
+/// Widens `BF16` to `F64` exactly, including subnormals that a native conversion through `F32` can flush to zero.
 pub(crate) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
     input_type: &ArrayType,
@@ -666,8 +665,8 @@ pub(crate) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
     let output_tensor = output_type.lower(mlir_context, location)?;
     let native = block.append_operation(stable_hlo::convert(input, output_tensor, location)?)?.result(0)?.as_ref();
 
-    // A BF16 subnormal has magnitude equal to its seven fraction bits times 2^-133. Read the bits as integers
-    // before any floating-point arithmetic, and reapply the sign to preserve negative subnormals and negative zero.
+    // A `BF16` subnormal has magnitude equal to its seven fraction bits times 2^-133. Read the bits as integers before
+    // any floating-point arithmetic, and reapply the sign to preserve negative subnormals and negative zero.
     let bits = block
         .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
         .result(0)?
@@ -1275,8 +1274,8 @@ mod tests {
             }
         }
 
-        // Splitting and joining a bounded dynamic FP6 array keeps its runtime extent. Its padding must not need an
-        // FP6 constant, which XLA cannot materialize.
+        // Splitting and joining a bounded dynamic `FP6` array keeps its runtime extent. Its padding must not need an
+        // `FP6` constant, which XLA cannot materialize.
         let n = DimensionType::new("n", DimensionBounds::non_negative(Some(4))?);
         let input_type: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
         let input = MixedValue::Array(vec![1.5, -7.5, 0.25], vec![3]);
@@ -1382,7 +1381,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let encodings = (0u8..64).collect::<Vec<_>>();
 
-        // Every FP6 encoding is finite. Exact F32 bytes distinguish both zeros and cover the boundary between
+        // Every `FP6` encoding is finite. Exact `F32` bytes distinguish both zeros and cover the boundary between
         // subnormal and normal values and the largest exponent, which must not be mistaken for an infinity or NaN.
         for (data_type, magnitudes) in [
             (
@@ -1406,9 +1405,9 @@ mod tests {
             assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&expected), "{data_type}");
         }
 
-        // Native conversions saturate the largest FP4 and FP6 encodings to the integer limits, and turn negative zero
-        // into the NaN encoding of formats without negative zero. Every encoding must instead convert like its exact
-        // value, including the destinations that keep the native conversion.
+        // Native conversions saturate the largest `FP4` and `FP6` encodings to the integer limits, and turn negative
+        // zero into the NaN encoding of formats without negative zero. Every encoding must instead convert like its
+        // exact value, including the destinations that keep the native conversion.
         for (data_type, count) in [(DataType::F4E2M1FN, 16), (DataType::F6E2M3FN, 64), (DataType::F6E3M2FN, 64)] {
             let encodings = (0..count).collect::<Vec<u8>>();
             let device_input = replicated_array(&session, &mesh, data_type, &[encodings.len()], &encodings);
@@ -1456,7 +1455,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The same physical bit represents -1 for I1 and +1 for U1 and Boolean.
+        // The same physical bit represents -1 for `I1` and +1 for `U1` and Boolean.
         for (data_type, expected) in
             [(DataType::I1, vec![0f32, -1.0]), (DataType::U1, vec![0f32, 1.0]), (DataType::Boolean, vec![0f32, 1.0])]
         {
@@ -1529,7 +1528,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
 
         // Formats without infinities or NaNs saturate infinities and finite overflow, and NaNs select the positive
-        // maximum. Unsigned F8E8M0FNU has a NaN but no zero or sign, so zeros, negative values, infinities, and NaNs
+        // maximum. Unsigned `F8E8M0FNU` has a NaN but no zero or sign, so zeros, negative values, infinities, and NaNs
         // all map to its NaN encoding.
         let values = [0f32, -0.0, 1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0, -100.0];
         let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
@@ -1551,8 +1550,8 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The lowest midpoint lies in the F32 subnormal range. F64 inputs one step to either side of it must
-        // retain their rounding direction through the intermediate narrowing to F32.
+        // The lowest midpoint lies in the `F32` subnormal range. `F64` inputs one step to either side of it must retain
+        // their rounding direction through the intermediate narrowing to `F32`.
         let minimum = 2f64.powi(-127);
         let midpoint = 1.5 * minimum;
         let normal_midpoint = 3.0f64;
@@ -4608,7 +4607,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Integer precision above a BF16 rounding midpoint must survive the conversion.
+        // Integer precision above a `BF16` rounding midpoint must survive the conversion.
         let midpoint = (1u64 << 60) + (1u64 << 52);
         let values = [midpoint - 1, midpoint, midpoint + 1, u64::MAX];
         let input = replicated_array(&session, &mesh, DataType::U64, &[values.len()], &values_to_bytes(&values));

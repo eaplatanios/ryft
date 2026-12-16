@@ -154,7 +154,7 @@ mod tests {
         let expected = CoreArray::vector(inputs.to_vec())?.erf()?.elements::<f32>()?;
         assert_eq!(actual, expected);
 
-        // The native F32 approximation decreases between the first two inputs and exceeds one at the third.
+        // The native `F32` approximation decreases between the first two inputs and exceeds one at the third.
         let inputs = [2.982421875f32, 2.9833984375, 3.828125];
         let input = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&inputs));
         let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
@@ -168,7 +168,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // These formats require a wider carrier. Check every encoding, including E8M0's minimum and NaN.
+        // These formats require a wider carrier. Check every encoding, including `E8M0`'s minimum and NaN.
         for (data_type, maximum_encoding) in
             [(DataType::F6E2M3FN, 63), (DataType::F6E3M2FN, 63), (DataType::F8E8M0FNU, 255)]
         {
@@ -188,7 +188,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Rounding the F32 approximation at this magnitude selects the wrong F16 neighbor on both signs.
+        // Rounding the `F32` approximation at this magnitude selects the wrong `F16` neighbor on both signs.
         let bytes = values_to_bytes(&[0x2a6cu16, 0xaa6c]);
         let input = replicated_array(&session, &mesh, DataType::F16, &[2], &bytes);
         let result = input.erf()?.copy_to_host()?.elements::<f16>()?;
@@ -211,7 +211,7 @@ mod tests {
             CompilationOptions::new(mesh),
         )?;
 
-        // A fused F32 consumer observes the rounded BF16 values, including the subnormal result and negative zero.
+        // A fused `F32` consumer observes the rounded `BF16` values, including the subnormal result and negative zero.
         let result = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(
             result.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
@@ -236,7 +236,7 @@ mod tests {
             MixedValue::Array(vec![2.0, 1.0, -1.0, -1e300, f64::NAN], vec![5]),
         ];
 
-        // The last Gaussian underflows in F64, so its tangent is zero.
+        // The last Gaussian underflows in `F64`, so its tangent is zero.
         assert_eq!(
             execute_mixed_program(execution_client(), &derivative, &inputs, &[4, 4], None)?,
             [

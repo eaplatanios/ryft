@@ -248,7 +248,7 @@ pub(super) fn types(arrays: &[DeviceArray]) -> Vec<ArrayType> {
     arrays.iter().map(|array| array.r#type().into_owned()).collect()
 }
 
-/// Check replacement bytes exactly and apply the BF16 tolerance only to the last output, attention. Every input stays
+/// Check replacement bytes exactly and apply the `BF16` tolerance only to the last output, attention. Every input stays
 /// live through the call, so the contract declares no output aliases.
 pub(super) fn attention_contract(
     name: impl Into<String>,

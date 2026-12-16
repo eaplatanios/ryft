@@ -11,6 +11,11 @@ use syn::punctuated::Punctuated;
 /// Expands an ordered sequence of sources into a digest and the file dependencies that produced it.
 pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> syn::Result<TokenStream> {
     let sources = Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(input)?;
+    let mut sources = sources.into_iter().peekable();
+    let rust = sources.next_if(
+        |source| matches!(source, syn::Expr::Path(path) if path.attrs.is_empty() && path.path.is_ident("rust")),
+    );
+
     let mut paths = Vec::new();
     let mut hasher = Sha256::new();
     for source in sources {
@@ -37,9 +42,18 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
         };
 
         let normalized = source.replace("\r\n", "\n");
-        let prefix = production_prefix(&normalized);
-        hasher.update((prefix.len() as u64).to_le_bytes());
-        hasher.update(prefix.as_bytes());
+        if rust.is_some() {
+            // Each token is nonempty, so a zero length unambiguously ends this input.
+            for token in production_tokens(&normalized) {
+                hasher.update((token.len() as u64).to_le_bytes());
+                hasher.update(token.as_bytes());
+            }
+            hasher.update(0u64.to_le_bytes());
+        } else {
+            let prefix = production_prefix(&normalized);
+            hasher.update((prefix.len() as u64).to_le_bytes());
+            hasher.update(prefix.as_bytes());
+        }
     }
 
     // Reading a file in a procedural macro does not register it with rustc. Anonymous constants keep the dependency
@@ -49,6 +63,67 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
         #(const _: &str = ::core::include_str!(#paths);)*
         #digest
     }))
+}
+
+/// Collects the original spellings of Rust tokens up to the first top-level test module.
+fn production_tokens(source: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut attribute = 0;
+    let mut before_test = None;
+    let mut start = 0;
+    let mut end = 0;
+    for token in tokenize(source, FrontmatterAllowed::No) {
+        end += token.len as usize;
+        if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. })
+        {
+            start = end;
+            continue;
+        }
+
+        // The lexer splits compound punctuation into single characters. Keep adjacent operators such as `&&` distinct
+        // from `& &`. The overlapping pairs also cover `<<=`, `>>=`, `...` and `..=`.
+        if token.len == 1
+            && let Some(pair) = source.get(end - 1..=end)
+            && (matches!(pair, "&&" | "||" | "<<" | ">>" | "->" | "=>" | ".." | ".=" | "::")
+                || matches!(pair, "==" | "!=" | "<=" | ">=")
+                || matches!(pair, "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|="))
+        {
+            continue;
+        }
+
+        // Inspect attributes only at file scope. A test-only helper must not hide production items after it.
+        let spelling = &source[start..end];
+        match spelling {
+            "#" if depth == 0 => attribute = tokens.len(),
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && spelling == "]"
+                    && matches!(
+                        &tokens[attribute..],
+                        ["#", "[", "cfg", "(", "test", ")"] | ["#", "[", "cfg", "(", "all", "(", "test", ",", ..]
+                    )
+                {
+                    before_test.get_or_insert(attribute);
+                }
+            }
+            "mod"
+                if depth == 0
+                    && let Some(prefix) = before_test =>
+            {
+                tokens.truncate(prefix);
+                break;
+            }
+            "pub" => {}
+            _ if depth == 0 => before_test = None,
+            _ => {}
+        }
+        tokens.push(spelling);
+        start = end;
+    }
+    tokens
 }
 
 /// Returns the normalized source up to the first test module, retaining the original whitespace and comments.
@@ -82,8 +157,8 @@ fn production_prefix(source: &str) -> &str {
                 continue;
             }
 
-            // Match the supported visibility prefixes for both inline and external modules of any name.
-            // Stop at the saved attribute so the digest excludes the entire test module declaration.
+            // Match the supported visibility prefixes for both inline and external modules of any name. Stop at the
+            // saved attribute so the digest excludes the entire test module declaration.
             if ["mod ", "pub mod ", "pub(crate) mod ", "pub(super) mod "]
                 .iter()
                 .any(|visibility| remaining.starts_with(visibility))
@@ -105,8 +180,8 @@ fn production_prefix(source: &str) -> &str {
             continue;
         }
 
-        // An intervening attribute must occupy a single line. Count nested brackets so a helper following the
-        // outer bracket on the same line cannot make an unrelated module look like the test module.
+        // An intervening attribute must occupy a single line. Count nested brackets so a helper following the outer
+        // bracket on the same line cannot make an unrelated module look like the test module.
         let end = start + line.len();
         let mut depth = 0;
         for token in tokens.by_ref() {
@@ -203,6 +278,40 @@ mod tests {
     }
 
     #[test]
+    fn test_sources_sha256_rust() {
+        let source = r##"fn name() -> &'static str { r#"a  // b"# }"##;
+        let formatted = indoc! {r##"
+            //! Module documentation.
+            /// Function documentation.
+            fn /* nested /* comment */ */ name() -> &'static str {
+                r#"a  // b"# // Keep the literal intact.
+            }
+
+            # [ cfg( test ) ] // Still the test boundary.
+            /* Comment. */ pub(crate) mod tests {}
+        "##};
+        let expected = "050507c19662a2723e0c20db1d7dab613c4299027dc206f47dca4fc3428b4276";
+        for input in [source, formatted] {
+            let expansion = sources_sha256(quote!(rust, #input), None).unwrap();
+            assert_eq!(expansion.to_string(), quote!({ #expected }).to_string());
+        }
+
+        // Whitespace inside a literal, a token boundary, and the order and boundaries of files all matter.
+        for (left, right) in [
+            (quote!(rust, #source), quote!(rust, r##"fn name() -> &'static str { r#"a // b"# }"##)),
+            (quote!(rust, "a b"), quote!(rust, "ab")),
+            (quote!(rust, "a && b"), quote!(rust, "a & &b")),
+            (quote!(rust, "a", "b"), quote!(rust, "b", "a")),
+            (quote!(rust, "a", "b"), quote!(rust, "a b")),
+        ] {
+            assert_ne!(
+                sources_sha256(left, None).unwrap().to_string(),
+                sources_sha256(right, None).unwrap().to_string(),
+            );
+        }
+    }
+
+    #[test]
     fn test_sources_sha256_errors() {
         for (input, message) in [
             (quote!(42), "expected a string literal or `include_str!(\"path\")`"),
@@ -216,6 +325,19 @@ mod tests {
         let error = sources_sha256(quote!(include_str!("missing.rs")), Some(Path::new("src/lib.rs")));
         let cause = fs::read_to_string("src/missing.rs").unwrap_err();
         assert_eq!(error.unwrap_err().to_string(), format!("cannot read source `missing.rs`: {cause}"));
+    }
+
+    #[test]
+    fn test_production_tokens() {
+        let source = indoc! {"
+            #[cfg(test)] fn helper() {}
+            mod nested { #[cfg(test)] mod checks {} }
+            fn run() {}
+        "};
+        let tests = "#[cfg(all(test, unix))] #[allow(dead_code)] pub(super) mod checks;";
+        let tokens = production_tokens(source);
+        assert!(tokens.ends_with(&["fn", "run", "(", ")", "{", "}"]));
+        assert_eq!(production_tokens(&format!("{source}{tests}")), tokens);
     }
 
     #[test]
@@ -237,8 +359,8 @@ mod tests {
 
     #[test]
     fn test_production_prefix_attribute_brackets() {
-        // Brackets inside literals and comments do not close the attribute. A multibyte character before the
-        // attribute makes the byte offset differ from the character count.
+        // Brackets inside literals and comments do not close the attribute. A multibyte character before the attribute
+        // makes the byte offset differ from the character count.
         let source = indoc! {r#"
             const PI: char = 'π';
             #[cfg(test)]

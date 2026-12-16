@@ -4618,8 +4618,8 @@ mod tests {
             .unwrap();
         assert_eq!(gradient.to_f64s(), vec![1e100]);
 
-        // The zero-less exponent-only format uses F32 tangents. Both retained factors and the touched mask
-        // must use that wider representation; the primal remains encoded in its original element format.
+        // The zero-less exponent-only format uses `F32` tangents. Both retained factors and the touched mask must use
+        // that wider representation; the primal remains encoded in its original element format.
         let operation =
             ScatterOperation::new(ScatterDimensionNumbers::new(vec![], vec![0], vec![0]), ScatterReductionKind::Mul)
                 .with_unique_indices(true);

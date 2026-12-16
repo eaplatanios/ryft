@@ -51,7 +51,7 @@ def samples(products):
 
 
 def ordinary(*inputs):
-    """Use the same BF16 operands and F32 accumulation as the ordinary Ryft control."""
+    """Use the same `BF16` operands and `F32` accumulation as the ordinary Ryft control."""
     def dot(a, b):
         return jnp.matmul(a, b, preferred_element_type=jnp.float32)
 
@@ -61,7 +61,7 @@ def ordinary(*inputs):
 
 def pallas(products, mode):
     """Keep each pair of operands resident until the last MMA completes in this single warpgroup."""
-    # Both transforms use 32-byte swizzles since one BF16 K tile is 16 elements.
+    # Both transforms use 32-byte swizzles since one `BF16` K tile is 16 elements.
     layout = (gpu.TilingTransform((8, 16)), gpu.SwizzleTransform(32))
 
     def body(*refs, left, right, acc, ready, done):

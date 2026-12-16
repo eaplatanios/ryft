@@ -1534,15 +1534,15 @@ where
 
     /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
     /// They keep the options that select how programs lower and compile (i.e., the mesh, the PJRT compilation option
-    /// overrides, the kernel compiler binding, the default F32 dot precision, the ragged dot lowering strategy, and
+    /// overrides, the kernel compiler binding, the default `F32` dot precision, the ragged dot lowering strategy, and
     /// whether unused inputs are kept). They drop this function's PJRT compilation options template, donation flags,
     /// input extent bucketing, and feedback-directed profile because these describe only its own executable.
-    /// `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
-    /// derived function, which carries the overrides of this function for the inputs and outputs that it shares with
-    /// it, so that its executable receives each such input where an execution of this function does, rather than
-    /// gathering it at its entry to split it again at the call of this function. A derived function also keeps the
-    /// profile-guided optimization policy of this function, with which it follows a lifecycle of its own, because the
-    /// policy says how a function optimizes itself and not what the profiles of this function are.
+    /// `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the derived
+    /// function, which carries the overrides of this function for the inputs and outputs that it shares with it, so
+    /// that its executable receives each such input where an execution of this function does, rather than gathering it
+    /// at its entry to split it again at the call of this function. A derived function also keeps the profile-guided
+    /// optimization policy of this function, with which it follows a lifecycle of its own, because the policy says how
+    /// a function optimizes itself and not what the profiles of this function are.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
@@ -5315,7 +5315,7 @@ mod tests {
         assert_eq!(after.memory_hits, before.memory_hits + 1);
         let bytes = session.serialize_program(program).unwrap().unwrap();
         let restored = session.deserialize_program(lowered, &bytes).unwrap().unwrap();
-        let standalone = session.load_compiled_program(&bytes).unwrap().unwrap();
+        let standalone = session.load_compiled_program(&bytes, None).unwrap().unwrap();
         assert!(standalone.matches_stateless_signature(&inputs, &outputs));
 
         let rebind = |program| session.replace_executable_program(&executable, program).unwrap();

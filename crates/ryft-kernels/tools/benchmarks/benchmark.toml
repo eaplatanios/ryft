@@ -5,6 +5,7 @@ path = "tools/benchmarks/main.rs"
 
 [features]
 benchmark-cuda = ["ryft/cuda-13"]
+benchmark-rocm = ["ryft/rocm-10"]
 benchmark-tensor-memory = []
 
 [dev-dependencies]

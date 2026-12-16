@@ -211,7 +211,7 @@ pub trait ScanType:
             &body_input_types[..carry_count],
             &body_output_types[..carry_count],
         )?;
-        if carry_types != &body_input_types[..carry_count] {
+        if carry_types != body_input_types[..carry_count] {
             check_types!(@same, format!("`{SCAN_OPERATION_NAME}` body carry"), [
                 &body_input_types[..carry_count],
                 &body_output_types[..carry_count],
@@ -7181,7 +7181,8 @@ mod tests {
         let replacement = builder.add_constant(Array::scalar(1.0f64).unwrap());
         let body: TestProgram = builder.build(vec![replacement], vec![Placeholder; 2], vec![Placeholder]).unwrap();
         assert_eq!(
-            TestScanOperation::new(1, 3).infer_output_types(&[placed_type.clone()], &[body.interface().clone()]),
+            TestScanOperation::new(1, 3)
+                .infer_output_types(std::slice::from_ref(&placed_type), std::slice::from_ref(body.interface())),
             Err(TypeError::invalid(format!(
                 "`scan` body carry type signature mismatch: expected [{placed_type}] but got [f64[]]",
             ))),

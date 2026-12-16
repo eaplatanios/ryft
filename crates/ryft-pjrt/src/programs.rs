@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Poll, Waker};
 
 use prost::Message;
@@ -1389,9 +1389,6 @@ struct ExecutionFenceCompletion {
     /// First observed asynchronous execution or callback-registration failure.
     error: Option<Error>,
 
-    /// Terminal result, set exactly once when `remaining` reaches zero.
-    result: Option<Result<(), Error>>,
-
     /// Consumers awaiting asynchronous notification.
     callbacks: Vec<ExecutionFenceCallback>,
 }
@@ -1404,26 +1401,23 @@ struct ExecutionFenceState {
     /// Events retained for the complete lifetime of their native callback registrations.
     events: Mutex<Vec<Event<()>>>,
 
-    /// Joined terminal state.
+    /// Dependency accounting and callbacks waiting for publication.
     completion: Mutex<ExecutionFenceCompletion>,
 
-    /// Notification for blocking waiters.
-    ready: Condvar,
+    /// Immutable result shared by polling and blocking waiters, published after native cleanup.
+    result: OnceLock<Result<(), Error>>,
 }
 
 impl ExecutionFenceState {
     /// Creates shared completion state for `remaining` dependencies.
     fn new(remaining: usize, keepalive: Option<Box<dyn Send>>) -> Self {
+        // Empty joins and completed launches return a fence without shared state.
+        debug_assert!(remaining > 0);
         Self {
             keepalive: Mutex::new(keepalive),
             events: Mutex::new(Vec::new()),
-            completion: Mutex::new(ExecutionFenceCompletion {
-                remaining,
-                error: None,
-                result: (remaining == 0).then_some(Ok(())),
-                callbacks: Vec::new(),
-            }),
-            ready: Condvar::new(),
+            completion: Mutex::new(ExecutionFenceCompletion { remaining, error: None, callbacks: Vec::new() }),
+            result: OnceLock::new(),
         }
     }
 
@@ -1444,7 +1438,7 @@ impl ExecutionFenceState {
                 completion.error = error;
             }
             completion.remaining -= 1;
-            (completion.remaining == 0).then(|| completion.error.clone().map_or(Ok(()), Err))
+            (completion.remaining == 0).then(|| completion.error.take().map_or(Ok(()), Err))
         };
         if let Some(result) = result {
             // The owner locks protect ownership transfers. Recover their contents so cleanup can finish after poison.
@@ -1464,12 +1458,14 @@ impl ExecutionFenceState {
             let events = std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner));
             drop(events);
 
-            let callbacks = {
+            // Only the last dependency publishes. Serialize publication with callback registration so a racing
+            // callback is either queued here or observes the terminal result and runs inline.
+            let (result, callbacks) = {
                 let mut completion = self.lock_completion();
-                completion.result = Some(result.clone());
-                std::mem::take(&mut completion.callbacks)
+                let result = self.result.get_or_init(|| result);
+                (result, std::mem::take(&mut completion.callbacks))
             };
-            self.ready.notify_all();
+
             for callback in callbacks {
                 // Catch each panic before it can skip later callbacks or reach PJRT's native callback boundary.
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(result.clone())))
@@ -1579,17 +1575,16 @@ impl ExecutionFence {
         Self { state: Some(state) }
     }
 
-    /// Returns `true` once every participating [`Event`] is completed, while preserving any asynchronous execution
-    /// error for [`Self::block_until_ready`]. This function only polls and never waits on execution completion:
-    /// blocking waiters release the completion lock while parked on the condition variable, so this lock acquisition
-    /// only ever contends with short state transitions.
+    /// Returns `Ok(false)` while any dependency or native cleanup is pending, then `Ok(true)` on success or the
+    /// first observed error. Polling reads the same immutable result as [`Self::block_until_ready`] without taking
+    /// the callback registration lock.
     #[inline]
     pub fn is_ready(&self) -> Result<bool, Error> {
         let Some(state) = &self.state else {
             return Ok(true);
         };
 
-        state.lock_completion().result.clone().map_or(Ok(false), |result| result.map(|_| true))
+        state.result.get().map_or(Ok(false), |result| result.clone().map(|_| true))
     }
 
     /// Blocks until every dependency completes and returns the first observed error, if any.
@@ -1598,31 +1593,33 @@ impl ExecutionFence {
             return Ok(());
         };
 
-        let mut completion = state.lock_completion();
-        while completion.result.is_none() {
-            completion = state.ready.wait(completion).unwrap_or_else(PoisonError::into_inner);
-        }
-        completion.result.clone().unwrap()
+        state.result.wait().clone()
     }
 
     /// Waits asynchronously until every dependency completes and returns the first observed error, if any. A
     /// pending fence suspends the task and wakes it from the thread that completes the last dependency (refer to
     /// [`Self::on_ready`]). A fence can stay pending while another process is preparing to receive a transfer.
     pub async fn ready(&self) -> Result<(), Error> {
-        // The completion callback wakes the most recent waker of the task, which each pending poll replaces.
-        let waker = Arc::new(Mutex::new(None::<Waker>));
-        let mut registered = false;
+        // Allocate a shared waker only if the first poll needs to suspend the task.
+        let mut registered = None::<Arc<Mutex<Option<Waker>>>>;
         poll_fn(|context| match self.is_ready() {
             Ok(true) => Poll::Ready(Ok(())),
             Err(error) => Poll::Ready(Err(error)),
             Ok(false) => {
                 let task_waker = context.waker().clone();
-                let previous = waker.lock().unwrap_or_else(PoisonError::into_inner).replace(task_waker);
-                // A waker's destructor can run executor code. Drop it after releasing the slot mutex.
-                drop(previous);
-                if !registered {
-                    registered = true;
-                    let waker = Arc::clone(&waker);
+                if let Some(waker) = &registered {
+                    let previous = waker.lock().unwrap_or_else(PoisonError::into_inner).replace(task_waker);
+                    if previous.is_none() {
+                        // Completion took the old waker after the poll. It has already published the result,
+                        // so return it immediately in case the old waker targets a different task.
+                        return Poll::Ready(self.block_until_ready());
+                    }
+
+                    // A waker's destructor can run executor code. Drop it after releasing the slot mutex.
+                    drop(previous);
+                } else {
+                    let waker = Arc::new(Mutex::new(Some(task_waker)));
+                    registered = Some(Arc::clone(&waker));
 
                     // A fence that completed since the readiness check runs this callback inline, which wakes the
                     // task so that it is polled again and observes the terminal result.
@@ -1655,19 +1652,19 @@ impl ExecutionFence {
             return callback(Ok(()));
         };
 
-        let callback = {
+        let result = if let Some(result) = state.result.get() {
+            result
+        } else {
+            // Recheck under the lock in case the last dependency published while we were acquiring it.
             let mut completion = state.lock_completion();
-            if let Some(result) = &completion.result {
-                Some((Box::new(callback) as ExecutionFenceCallback, result.clone()))
-            } else {
+            let Some(result) = state.result.get() else {
                 completion.callbacks.push(Box::new(callback));
-                None
-            }
+                return;
+            };
+            result
         };
 
-        if let Some((callback, result)) = callback {
-            callback(result);
-        }
+        callback(result.clone());
     }
 }
 
@@ -4723,6 +4720,31 @@ mod tests {
     }
 
     #[test]
+    fn test_execution_fence_is_ready_during_callback_registration() {
+        let client = test_cpu_client();
+        let (event, promise) = client.event(()).unwrap();
+        let fence = ExecutionFence::new(vec![event]);
+        let state = fence.state.as_ref().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::scope(|threads| {
+            // Simulate a registrar holding the lock. Both pending and completed probes must make progress.
+            let registration = state.lock_completion();
+            threads.spawn(|| sender.send(fence.is_ready()).unwrap());
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(Ok(false)));
+            drop(registration);
+
+            promise.set(Some(Error::aborted("execution failed"))).unwrap();
+            assert!(matches!(fence.block_until_ready(), Err(Error::Aborted { .. })));
+            let _registration = state.lock_completion();
+            threads.spawn(|| sender.send(fence.is_ready()).unwrap());
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(5)),
+                Ok(Err(Error::Aborted { message, .. })) if message == "execution failed",
+            ));
+        });
+    }
+
+    #[test]
     fn test_execution_fence_observes_completion_with_a_poisoned_mutex() {
         let client = test_cpu_client();
         let (event, promise) = client.event(()).unwrap();
@@ -4838,11 +4860,14 @@ mod tests {
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
         let mut ready = pin!(fence.ready());
-        assert_eq!(ready.as_mut().poll(&mut context), Poll::Pending);
+        let first = Arc::new(RecordingWaker(AtomicBool::new(false)));
+        let first_waker = Waker::from(Arc::clone(&first));
+        assert_eq!(ready.as_mut().poll(&mut Context::from_waker(&first_waker)), Poll::Pending);
         assert_eq!(ready.as_mut().poll(&mut context), Poll::Pending);
         assert!(!recorder.0.load(Ordering::SeqCst));
         promise.set(None).unwrap();
         fence.block_until_ready().unwrap();
+        assert!(!first.0.load(Ordering::SeqCst));
         assert!(recorder.0.load(Ordering::SeqCst));
         assert_eq!(ready.as_mut().poll(&mut context), Poll::Ready(Ok(())));
 

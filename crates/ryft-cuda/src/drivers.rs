@@ -572,6 +572,25 @@ impl CudaDriver {
         Ok(CudaContext::new(current_context, id, device))
     }
 
+    /// Restores the calling thread's context even if a library changes it internally.
+    #[cfg(feature = "collectives")]
+    pub(super) fn with_saved_context<T>(&self, operation: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let mut previous = std::ptr::null_mut();
+
+        // SAFETY: The output slot is live and the operation keeps the calling context alive.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_current())(&mut previous) }, "cuCtxGetCurrent")?;
+
+        let guard = CudaCurrentContextGuard { driver: self, previous, restore: true };
+        let result = operation();
+
+        match (result, guard.finish()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(restore)) => Err(Error::Multiple { errors: vec![error, restore] }),
+        }
+    }
+
     /// Selects a context while retaining the previous context for restoration.
     fn make_context_current(&self, context: *mut ffi::CUctx_st) -> Result<CudaCurrentContextGuard<'_>, Error> {
         let mut previous = std::ptr::null_mut();
@@ -1398,10 +1417,13 @@ pub(super) mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
+    use crate::graphs::tests::resolve as resolve_graph;
     use crate::launches::tests::test_stream;
     use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
     use crate::{CudaKernelAbi, CudaKernelLaunch};
 
+    #[cfg(feature = "cutile")]
+    use crate::collectives::storage::tests::resolve as resolve_storage;
     #[cfg(feature = "cutile")]
     use crate::kernels::cutile::tests::{fixture_output_for, split_copy};
     #[cfg(feature = "cutile")]
@@ -1572,7 +1594,7 @@ pub(super) mod tests {
     }
 
     /// Provides the function table stubs for the native adapter, while launcher tests mock the driver trait directly.
-    fn test_driver() -> CudaDriver {
+    pub(crate) fn test_driver() -> CudaDriver {
         STATE.with_borrow_mut(|state| *state = TestDriverState::default());
         CudaDriver { api: ffi::tests::stub_api(get_error_name, get_error_string) }
     }
@@ -1615,12 +1637,14 @@ pub(super) mod tests {
         flags: u64,
         status: *mut i32,
     ) -> i32 {
-        if version != 12_000 || flags != 0 {
+        // SAFETY: The bootstrap resolver supplies a NUL-terminated name.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let expected = if name.starts_with(b"cuMulticast") { 12_030 } else { 12_000 };
+        if version != expected || flags != 0 {
             return 1;
         }
 
-        // SAFETY: The bootstrap resolver supplies a NUL-terminated name.
-        let pointer = match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        let pointer = match name {
             b"cuDeviceGetAttribute" => device_get_attribute as ffi::CuDeviceGetAttribute as *mut c_void,
             b"cuCtxGetCurrent" => context_get_current as ffi::CuCtxGetCurrent as *mut c_void,
             b"cuCtxGetId" => context_get_id as ffi::CuCtxGetId as *mut c_void,
@@ -1657,10 +1681,13 @@ pub(super) mod tests {
             b"cuGraphExecKernelNodeSetParams" => {
                 graph_update_kernel as ffi::CuGraphExecKernelNodeSetParams as *mut c_void
             }
-            name => match crate::graphs::tests::resolve(name) {
-                Some(pointer) => pointer,
-                None => return 1,
-            },
+            name => {
+                let pointer = resolve_graph(name);
+                #[cfg(feature = "cutile")]
+                let pointer = pointer.or_else(|| resolve_storage(name));
+                let Some(pointer) = pointer else { return 1 };
+                pointer
+            }
         };
 
         // SAFETY: The bootstrap resolver supplies both output slots and the signatures above match the symbols.
@@ -1747,6 +1774,10 @@ pub(super) mod tests {
                     ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => state.capability[0],
                     ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => state.capability[1],
                     ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => state.shared_memory[1],
+                    #[cfg(feature = "cutile")]
+                    ffi::DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED => 1,
+                    #[cfg(feature = "cutile")]
+                    ffi::DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED => i32::from(device != 3),
                     _ => -1,
                 };
             }

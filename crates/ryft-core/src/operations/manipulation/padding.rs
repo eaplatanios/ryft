@@ -893,7 +893,7 @@ impl_differentiable_operation! {
                         starts.push(usize::try_from(edge + first * stride).unwrap());
                         limits.push(Dimension::Static(usize::try_from(edge + (end - 1) * stride + 1).unwrap()));
 
-                        // With one surviving element, the stride is irrelevant and need not fit usize.
+                        // With one surviving element, the stride is irrelevant and need not fit `usize`.
                         strides.push(if end - first == 1 { 1 } else { usize::try_from(stride).unwrap() });
                         low.push(i64::try_from(first).map_err(|_| {
                             TypeError::invalid(format!(
@@ -6170,7 +6170,7 @@ mod tests {
             <ArrayIrValue<Array> as ValueProjection<ArrayType>>::projected(&input).unwrap().storage_bytes()
         );
 
-        // F8E8M0FNU has no numeric zero, but padding requires only copying its bytes.
+        // `F8E8M0FNU` has no numeric zero, but padding requires only copying its bytes.
         let input =
             ArrayIrValue::Array(Array::new(ArrayType::new_static(DataType::F8E8M0FNU, [2]), vec![127, 128]).unwrap());
         let fill = ArrayIrValue::Array(Array::new(ArrayType::scalar(DataType::F8E8M0FNU), vec![255]).unwrap());

@@ -1701,7 +1701,7 @@ mod tests {
         let executable = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))?;
         let device = executable.addressable_devices()?.remove(0);
-        // Integers beyond exact f64 precision detect accidental numeric conversion. Negative imaginary parts and
+        // Integers beyond exact `f64` precision detect accidental numeric conversion. Negative imaginary parts and
         // signed zeros detect unintended conjugation or loss of exact complex storage.
         let integers = [i64::MAX, -9_007_199_254_740_993, 5, 6];
         let complex_components = [1f32, -2.0, -0.0, 0.0, 3.0, -4.0, 5.0, -6.0];
@@ -2016,8 +2016,8 @@ mod tests {
 
     #[test]
     fn test_lower_broadcast_storage() -> Result<(), Error> {
-        // Every bounded broadcast form exposes the physical allocation of its input. FP6 storage is exposed without
-        // a padding constant, which would abort XLA, and the live elements are still exact.
+        // Every bounded broadcast form exposes the physical allocation of its input. `FP6` storage is exposed without a
+        // padding constant, which would abort XLA, and the live elements are still exact.
         let client = execution_client();
         let data_type = DataType::F6E2M3FN;
         let rows = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(5))?);

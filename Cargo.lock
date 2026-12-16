@@ -1740,6 +1740,7 @@ dependencies = [
  "ryft-mlir",
  "ryft-pjrt",
  "ryft-rocm",
+ "ryft-triton",
  "ryft-xla",
 ]
 
@@ -1878,12 +1879,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryft-triton"
+version = "0.0.1"
+dependencies = [
+ "hex",
+ "indoc",
+ "pretty_assertions",
+ "ryft-core",
+ "ryft-cuda",
+ "ryft-kernels",
+ "ryft-macros",
+ "ryft-mlir",
+ "ryft-pjrt",
+ "ryft-rocm",
+ "ryft-xla",
+ "ryft-xla-sys",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ryft-xla"
 version = "0.0.2"
 dependencies = [
+ "getrandom 0.4.1",
  "half",
  "hex",
+ "hmac",
  "indoc",
+ "libc",
  "libloading 0.9.1",
  "num-complex",
  "pretty_assertions",

@@ -4,13 +4,13 @@ error: use a single `#[specialize]` on an `if` statement or a `let` initialized 
 6 |     #[specialize]
   |     ^^^^^^^^^^^^^
 
-error: use a single `#[unroll]` on a `for` loop
+error: kernel `#[unroll(...)]` requires one static factor
   --> tests/kernels/error_specialization.rs:14:5
    |
-14 |     #[unroll(2)]
-   |     ^^^^^^^^^^^^
+14 |     #[unroll(2, 3)]
+   |     ^^^^^^^^^^^^^^^
 
-error: use a single `#[unroll]` on a `for` loop
+error: use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop
   --> tests/kernels/error_specialization.rs:22:5
    |
 22 |     #[unroll]

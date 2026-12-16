@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
-    Array as HostArray, ArrayOperation, CompilationCacheDomain, CompilationTracer, DeviceMesh, ExecutableFunction,
-    Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed,
+    Array as HostArray, ArrayOperation, ArrayType, CompilationCacheDomain, CompilationTracer, DeviceMesh,
+    ExecutableFunction, Execution, LoweredFunction, ProgramError, RegionKey, StagedFunction, Typed, ValueProjection,
 };
 use ryft_kernels::{
     KernelCallContext, KernelCatalog, KernelCompilerReport, KernelContract, KernelDefinition, KernelEnvironment,
@@ -27,6 +27,7 @@ use ryft_kernels::{
 };
 
 use crate::arrays::host::dense_host_value_bytes;
+use crate::kernels::execution::BoundKernel;
 use crate::kernels::staging::{KernelExecutionFacts, definition_from_body};
 use crate::kernels::tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, MAXIMUM_IDENTITY_BYTES, MAXIMUM_RECORD_BYTES,
@@ -164,10 +165,10 @@ impl KernelTuner {
             admitted: Vec::new(),
         };
 
-        // Keep a slot for each rejected region so report indices also identify lowerings on a cache hit. Index
-        // zero supplies the reference outputs and wins an exact tie.
-        let mut candidates = Vec::<KernelCandidateReport>::new();
-        let mut lowerings = Vec::new();
+        // Keep a slot for each rejected region so the reports and lowerings line up on cache hits. The ordinary
+        // reference comes first and wins exact ties. Alternatives compete in declaration order.
+        let mut candidates = Vec::<KernelCandidateReport>::with_capacity(alternatives.len() + 1);
+        let mut lowerings = Vec::with_capacity(alternatives.len() + 1);
         for region in std::iter::once(reference).chain(alternatives) {
             if region.name.trim().is_empty() || candidates.iter().any(|candidate| candidate.name == region.name) {
                 return Err(KernelTuningError::Invalid {
@@ -176,7 +177,6 @@ impl KernelTuner {
             }
 
             search.check()?;
-
             let (report, lowering) = search.stage(region, &candidates)?;
             if lowering.is_some() && candidates.iter().any(|candidate| candidate.identity == report.identity) {
                 return Err(KernelTuningError::Invalid {
@@ -241,6 +241,38 @@ impl KernelTuner {
 type Trace<'o> =
     Box<dyn FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError> + 'o>;
 
+/// Verify a direct kernel call against its contract before exposing it to the staging context.
+fn kernel_trace<'o>(
+    contract: &KernelContract,
+    definition: &'o KernelDefinition,
+) -> Result<Trace<'o>, KernelTuningError> {
+    let verified = definition.verify().map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+    contract
+        .validate_kernel(&verified)
+        .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
+    Ok(Box::new(move |inputs| {
+        let context = inputs
+            .first()
+            .ok_or_else(|| ProgramError::InvalidArgument {
+                message: "a nullary kernel requires an explicit tracing context".into(),
+            })?
+            .context();
+        context.call_kernel(definition, &inputs)
+    }))
+}
+
+/// How to stage a region under the tuner gate.
+enum Implementation<'o> {
+    /// Traces the caller's function once on the contract inputs using the supplied compilation options.
+    Function(CompilationOptions, Trace<'o>),
+
+    /// Stages a single call to the caller's portable kernel with the contract inputs in signature order.
+    Kernel(CompilationOptions, &'o KernelDefinition),
+
+    /// Records why the tuner should exclude this region without tracing it.
+    Unsupported(String),
+}
+
 /// A proposed implementation of a contract. The first region of a search is always the ordinary reference.
 /// Other regions may use a different number of kernels or none at all. Every visible update must be returned
 /// as an array and identified by [`Self::with_aliases`].
@@ -254,11 +286,8 @@ pub struct KernelRegion<'o> {
     /// Public state updates as pairs of output and input indices. Each output replaces the corresponding input.
     aliases: Vec<(usize, usize)>,
 
-    /// Definition supplied to [`Self::kernel`] for validation against the contract before tracing.
-    definition: Option<&'o KernelDefinition>,
-
-    /// Compilation options and a trace consumed once during preparation, or the reason to exclude this region.
-    implementation: Result<(CompilationOptions, Trace<'o>), String>,
+    /// Consumed once under the tuner gate.
+    implementation: Implementation<'o>,
 }
 
 impl<'o> KernelRegion<'o> {
@@ -274,28 +303,19 @@ impl<'o> KernelRegion<'o> {
             name: name.into(),
             location: Location::caller(),
             aliases: Vec::new(),
-            definition: None,
-            implementation: Ok((options, Box::new(function))),
+            implementation: Implementation::Function(options, Box::new(function)),
         }
     }
 
     /// Stages a single portable definition and takes its output-to-input alias map from the call itself.
     #[track_caller]
     pub fn kernel(name: impl Into<String>, options: CompilationOptions, definition: &'o KernelDefinition) -> Self {
-        // A trace receives only the arguments. With no argument to supply a context, the caller must provide
-        // one through a custom tracing closure.
-        let mut region = Self::new(name, options, |inputs| {
-            let context = inputs
-                .first()
-                .ok_or_else(|| ProgramError::InvalidArgument {
-                    message: "a nullary kernel requires an explicit tracing context".into(),
-                })?
-                .context();
-            context.call_kernel(definition, &inputs)
-        })
-        .with_aliases(definition.operation().aliases());
-        region.definition = Some(definition);
-        region
+        Self {
+            name: name.into(),
+            location: Location::caller(),
+            aliases: definition.operation().aliases(),
+            implementation: Implementation::Kernel(options, definition),
+        }
     }
 
     /// Records a known exclusion, such as an unavailable compiler, without running a tracing closure.
@@ -305,8 +325,7 @@ impl<'o> KernelRegion<'o> {
             name: name.into(),
             location: Location::caller(),
             aliases: Vec::new(),
-            definition: None,
-            implementation: Err(reason.into()),
+            implementation: Implementation::Unsupported(reason.into()),
         }
     }
 
@@ -772,6 +791,24 @@ impl PreparedKernel {
         }
     }
 
+    /// Binds a fixed set of resident inputs for repeated calls to [`BoundKernel::submit`]. Captures and inputs
+    /// are placed once and never donated. Bind each new snapshot separately, or use [`Self::submit`] when the
+    /// inputs change on every call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, unavailable runtime resources or failed input placement.
+    pub fn bind(&self, inputs: Vec<Array>) -> Result<BoundKernel<'_>, Error> {
+        self.executable.validate_input_count(inputs.len())?;
+        let inputs = self.executable.inputs_with_captures(inputs.into_iter().map(Value::Array).collect());
+        let arrays = inputs
+            .into_iter()
+            .map(ValueProjection::<ArrayType>::into_projected)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
+        BoundKernel::new(&self.session, self.executable.compiled_program(), arrays)
+    }
+
     /// Submits one execution without tracing, tuning, or retrying a failed write.
     #[inline]
     pub fn submit(&self, inputs: Vec<Array>) -> Execution<Vec<Value>, Error> {
@@ -840,6 +877,7 @@ impl Search<'_> {
     ) -> Result<(KernelCandidateReport, Option<LoweredFunction<Session, Vec<Type>, Vec<Type>>>), KernelTuningError>
     {
         let reference = candidates.is_empty();
+        let direct = matches!(region.implementation, Implementation::Kernel(..));
         let start = Instant::now();
         let mut report = KernelCandidateReport {
             name: region.name,
@@ -858,22 +896,18 @@ impl Search<'_> {
         // Preserve the evidence gathered up to a failed check. A failed alternative gets a report, while a
         // failed reference leaves no basis for comparing the other proposals.
         let result = (|| {
-            let (options, trace) = region.implementation.map_err(|message| KernelTuningError::Invalid { message })?;
+            let contract = self.contract;
+            let (options, trace) = match region.implementation {
+                Implementation::Function(options, trace) => (options, trace),
+                Implementation::Kernel(options, definition) => (options, kernel_trace(contract, definition)?),
+                Implementation::Unsupported(message) => return Err(KernelTuningError::Invalid { message }),
+            };
 
             // A background replacement could change the executable between qualification and timing.
             if options.profile_guided_optimization().is_some() {
                 return Err(KernelTuningError::Invalid {
                     message: "contract execution requires a fixed executable without background optimization".into(),
                 });
-            }
-
-            let contract = self.contract;
-            if let Some(definition) = region.definition {
-                let verified =
-                    definition.verify().map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
-                contract
-                    .validate_kernel(&verified)
-                    .map_err(|error| KernelTuningError::Invalid { message: error.to_string() })?;
             }
 
             if options.mesh() != self.session.device_mesh().map_err(KernelTuningError::from_execution_error)? {
@@ -991,6 +1025,7 @@ impl Search<'_> {
 
             let admission = Admission {
                 region: program.entry_region_ref().key(),
+                direct_kernel: direct.then(|| report.identity.clone()),
                 environment: self.session.compute_kernel_tuning_environment(
                     options,
                     contract.input_types(),
@@ -1027,7 +1062,7 @@ impl Search<'_> {
         // An identical request is a duplicate. Distinct requests may share a trial only when every call
         // supplied a tuning key. Two missing keys give no evidence of equivalent code generation.
         for (other, index) in &self.admitted {
-            if *other != admission {
+            if !other.equivalent(&admission) {
                 continue;
             }
 
@@ -1047,11 +1082,13 @@ impl Search<'_> {
 
         // Lowering can invoke the native compiler once per call. Charge these separately from the enclosing
         // executable request, which is made only for regions that proceed to execution.
-        self.admitted.push((admission, candidates.len()));
         self.charge(keys.len())?;
 
-        let lowered = staged.lower(&self.session).map_err(KernelTuningError::from_compilation_error)?;
+        let lowered = staged.lower(&self.session);
         self.check()?;
+        let lowered = lowered.map_err(KernelTuningError::from_compilation_error)?;
+
+        self.admitted.push((admission, candidates.len()));
 
         // A session constant could change the computation without changing any of the supplied seeds.
         if !lowered.lowered_program().session_constants().is_empty() {
@@ -1239,10 +1276,10 @@ impl Search<'_> {
 
             let report = &mut record.candidates[index];
             let start = Instant::now();
-            let compiled = lowering.compile(&self.session).map_err(KernelTuningError::from_compilation_error)?;
+            let compiled = lowering.compile(&self.session);
             let compile_time = start.elapsed();
-
             self.check()?;
+            let compiled = compiled.map_err(KernelTuningError::from_compilation_error)?;
 
             // Even a hit in the executable cache consumes artifact space. Count the serialized program before
             // any further checks can disqualify it.
@@ -1382,10 +1419,13 @@ impl Search<'_> {
 
 /// Compare structural keys in memory before invoking a native compiler. The disk identity separately includes the
 /// complete lowering key, whose compiler configuration can differ even for ignored schedule requests.
-#[derive(PartialEq, Eq)]
 struct Admission {
     /// Structural identity of the staged entry region, including its nested computations.
     region: RegionKey<Constant, Operation>,
+
+    /// Digest of the portable semantic key for a region that is exactly one kernel with its arguments in order.
+    /// This omits diagnostic identities, including those of independently traced grid axes.
+    direct_kernel: Option<String>,
 
     /// Encoding of the effective XLA options, mesh, input types and caller-supplied workload identity.
     environment: Vec<u8>,
@@ -1395,6 +1435,18 @@ struct Admission {
 
     /// Tuning keys in call order. A missing key for any call prevents merging distinct proposals.
     tuning_keys: Option<Vec<KernelTuningKey>>,
+}
+
+impl Admission {
+    /// Separately traced kernel mappings can have different local identities. Only a direct call can use the
+    /// portable definition as the identity of the entire region. A closure can permute operands or add other work.
+    fn equivalent(&self, other: &Self) -> bool {
+        self.environment == other.environment
+            && self.donation == other.donation
+            && self.tuning_keys == other.tuning_keys
+            && (self.region == other.region
+                || self.direct_kernel.is_some() && self.direct_kernel == other.direct_kernel)
+    }
 }
 
 #[cfg(test)]
@@ -1415,6 +1467,7 @@ mod tests {
         KernelCallContext, KernelCatalog, KernelContract, KernelDefinition, KernelEnvironment, KernelExecutionKey,
         KernelNumerics, KernelRequest, KernelSchedule,
     };
+    use ryft_macros::kernel;
 
     use crate::kernels::compilation::tests::add_one_definition;
     use crate::kernels::staging::KernelExecutionFacts;
@@ -1925,6 +1978,36 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_region_kernel_independent_traces() {
+        // Tracing the same mapping twice gives the grid axes distinct local identities.
+        #[kernel(crate = "ryft_kernels", grid(i = 2))]
+        fn add_two(
+            #[input(data_type = F32, rank = 1, block = [1], index = [i])] input: &Array,
+            #[output(data_type = F32, shape = [2], block = [1], index = [i])] output: &mut Array,
+        ) {
+            output.store(input.load() + 2f32);
+        }
+
+        let mut fixture = Fixture::new();
+        let input = &fixture.contract.input_types()[0];
+        let first = add_two::definition(input).unwrap();
+        let second = add_two::definition(input).unwrap();
+        let binding = cpu_binding(b"duplicate", "unused", 1024);
+        let options = fixture.compilation.clone().with_kernel_compiler_binding(binding);
+        let proposals = vec![
+            KernelRegion::kernel("first", options.clone(), &first),
+            KernelRegion::kernel("second", options, &second),
+        ];
+
+        // Detect the duplicate before charging a second compilation or submitting the fixture handler.
+        fixture.options = fixture.options.with_compilation_limit(1);
+        assert_eq!(
+            fixture.prepare(&KernelTuner::new(None), proposals, &mut KernelCatalog::new(0)),
+            Err(KernelTuningError::Invalid { message: "duplicate contract implementation identity".into() }),
+        );
+    }
+
+    #[test]
     fn test_record_best() {
         let mut fixture = Fixture::new();
         let mut record = fixture.prepare(&KernelTuner::new(None), vec![], &mut KernelCatalog::new(0)).unwrap().record;
@@ -2026,6 +2109,18 @@ mod tests {
         let submission = selected.submit(fixture.seeds[1].clone(), PreparedKernel::submit_host).unwrap();
         let result = submission.r#await().unwrap();
         assert_eq!(result[0].as_array().unwrap().copy_to_host().unwrap(), Array::vector(vec![1f32, 2.0]).unwrap());
+    }
+
+    #[test]
+    fn test_prepared_kernel_bind() {
+        let inputs = [Array::vector(vec![1f32, 2.0]).unwrap()];
+        let program = identity(&inputs);
+        assert_eq!(
+            program.bind(Vec::new()).err(),
+            Some(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })),
+        );
+        let bound = program.bind(program.upload(&inputs).unwrap()).unwrap();
+        assert_eq!(bound.submit().r#await().unwrap()[0].copy_to_host().unwrap(), inputs[0]);
     }
 
     #[test]

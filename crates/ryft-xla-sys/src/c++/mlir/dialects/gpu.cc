@@ -202,12 +202,14 @@ MlirAttribute mlirGpuSelectObjectAttrGetWithPriority(MlirContext context, MlirAt
   if (selector && selector.getContext() != ctx) {
     return {nullptr};
   }
-  // The upstream verifier calls IntegerAttr::getInt(), which requires a signless integer or index that fits in i64.
+
+  // The upstream verifier calls IntegerAttr::getInt(), which requires a signless integer or index that fits in `i64`.
   if (auto index = llvm::dyn_cast_if_present<mlir::IntegerAttr>(selector)) {
     if (!index.getType().isSignlessIntOrIndex() || !index.getValue().isSignedIntN(64)) {
       return {nullptr};
     }
   }
+
   return wrap(mlir::gpu::SelectObjectAttr::getChecked(mlir::UnknownLoc::get(ctx), ctx, selector, priority));
 }
 

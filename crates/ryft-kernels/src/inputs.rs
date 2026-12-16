@@ -793,7 +793,7 @@ mod tests {
         let tag = Array::scalar(-2i8).unwrap();
         let indices = Array::vector(vec![0x12345678u32, 9]).unwrap();
 
-        // The U32 values start at an odd byte offset. Preserve the sign bit of the trailing zero.
+        // The `U32` values start at an odd byte offset. Preserve the sign bit of the trailing zero.
         for bits in [0x8000, 0x7fc1] {
             let scalar = Array::scalar(bf16::from_bits(bits)).unwrap();
             let packed = batch.pack(&[&tag, &indices, &scalar]).unwrap();

@@ -199,7 +199,7 @@ impl LowerableOperation for ScatterOperation {
             && output_types[0].data_type() == DataType::C128
             && self.kind() == ScatterReductionKind::Add
         {
-            // GPU scatter with addition lacks a native complex128 atomic update. Accumulate its independent real
+            // GPU scatter with addition lacks a native `complex128` atomic update. Accumulate its independent real
             // components using floating-point atomics, then reconstruct the complex result.
             let mut components = Vec::with_capacity(2);
             for imaginary in [false, true] {
@@ -342,11 +342,11 @@ fn lower_index_broadcast<'b, 'c: 'b, 't: 'c>(
 }
 
 /// Builds the scalar combiner region of a `stablehlo.scatter` for the given [`ScatterReductionKind`], modeled on
-/// [`build_reduce_body_region`]. The region's block takes the existing operand scalar and the update scalar and
-/// returns the combined value. [`ScatterReductionKind::Overwrite`] returns the update directly without a combining
-/// operation, arithmetic kinds apply the matching elementwise StableHLO operation, and extrema use [`lower_extremum`].
-/// One-bit integers use bitwise operations, and FP6 and exponent-only values combine in a wider floating-point carrier
-/// and round back after every update.
+/// [`build_reduce_body_region`]. The region's block takes the existing operand scalar and the update scalar and returns
+/// the combined value. [`ScatterReductionKind::Overwrite`] returns the update directly without a combining operation,
+/// arithmetic kinds apply the matching elementwise StableHLO operation, and extrema use [`lower_extremum`]. One-bit
+/// integers use bitwise operations, and `FP6` and exponent-only values combine in a wider floating-point carrier and
+/// round back after every update.
 fn build_scatter_combiner_region<'c, 't>(
     kind: ScatterReductionKind,
     element_type: DataType,
@@ -379,8 +379,8 @@ fn build_scatter_combiner_region<'c, 't>(
     let body_value = if element_type == DataType::Zero {
         left
     } else if matches!(element_type, DataType::I1 | DataType::U1) {
-        // Predicate carriers need bitwise arithmetic modulo two. Signed I1 reverses the extrema order because its
-        // set bit denotes -1, whereas U1's set bit denotes +1.
+        // Predicate carriers need bitwise arithmetic modulo two. Signed `I1` reverses the extrema order because its set
+        // bit denotes -1, whereas `U1`'s set bit denotes +1.
         match kind {
             ScatterReductionKind::Overwrite => right,
             ScatterReductionKind::Add => {
@@ -1561,10 +1561,10 @@ mod tests {
             }
         }
 
-        // FP6 formats combine in `f32`, where sums and products that overflow saturate. The FP6 inputs hold the largest
-        // finite value, its negation, one, and negative zero. The exponent-only format adds and multiplies in `f64`,
-        // which keeps its smallest value 2^-127, products that underflow it, and the products 2^-127 and 2^-126 of
-        // one with its two smallest values. Each update meets one input.
+        // `FP6` formats combine in `f32`, where sums and products that overflow saturate. The `FP6` inputs hold the
+        // largest finite value, its negation, one, and negative zero. The exponent-only format adds and multiplies in
+        // `f64`, which keeps its smallest value 2^-127, products that underflow it, and the products 2^-127 and 2^-126
+        // of one with its two smallest values. Each update meets one input.
         let index_values = [0i32, 1, 2, 3];
         let indices = replicated_array(&session, &mesh, DataType::I32, &[4, 1], &values_to_bytes(&index_values));
         let reference_indices = CoreArray::from_elements(ArrayType::new_static(DataType::I32, [4, 1]), &index_values)?;

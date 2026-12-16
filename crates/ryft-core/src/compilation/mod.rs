@@ -184,7 +184,7 @@ pub mod functions;
 pub use caching::{
     CompilationCache, CompilationCacheStatistics, CompilationCacheTier, CompilationEvent, CompilationLookupOutcome,
     CompilationMissReason, CompilationSkipReason, CompilationStep, CompilationStepError, CompilationStepOutcome,
-    DiskCache,
+    DiskCache, LocalCompilation,
 };
 pub use domains::{
     AnalyzableCompilationDomain, CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs,

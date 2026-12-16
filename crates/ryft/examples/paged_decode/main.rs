@@ -164,8 +164,7 @@ pub(crate) mod cuda {
     use ryft::kernels::{KernelCallContext, KernelSchedule};
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session,
-        Type, Value,
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
     };
     use ryft::{
         Array, CompilationTracer, Device, DeviceMesh, ExecutableFunction, LogicalMesh, MeshAxis, MeshAxisType,
@@ -181,11 +180,7 @@ pub(crate) mod cuda {
     pub(crate) fn compile(inputs: &[Array; 5], fused: bool) -> Result<(Session, Decode), Box<dyn Error>> {
         let client = Platform::Cuda.client(None)?;
 
-        // SAFETY: This session runs only the local cuTile compiler's paged decode program. The example controls its
-        // inputs and device context through session teardown and never starts graph capture.
-        let provider = unsafe { ryft::cuda::xla::runtime_provider() };
-        let extensions = RuntimeExtensions::new().with_provider(provider)?;
-        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+        let session = Session::builder().client(client).build()?;
 
         // The kernel runs on the first GPU, which the program refers to through a mesh of one device.
         let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable CUDA device")?;
@@ -444,7 +439,7 @@ mod tests {
         let pool = ArrayType::new_static(DataType::BF16, [8, 3, 64, 128]);
         let lengths = ArrayType::new_static(DataType::U32, [1, 1]);
         let table = |slots| ArrayType::new_static(DataType::U32, [1, 1, slots]);
-        // Check the metadata alone. The final page would wrap around to token zero with U32 arithmetic.
+        // Check the metadata alone. The final page would wrap around to token zero with `U32` arithmetic.
         let oversized = table(u32::MAX as usize / 64 + 2);
         let expected = Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied")));
         assert_eq!(paged_decode::definition::<0>(&query, &pool, &pool, &oversized, &lengths).map(|_| ()), expected);
@@ -530,7 +525,7 @@ mod tests {
             assert_eq!(definition.map(|_| ()), expected);
         }
 
-        // The second weight tile coordinate is the U32 query head index, including the head within its group.
+        // The second weight tile coordinate is the `U32` query head index, including the head within its group.
         let groups = u32::MAX as usize / 4 + 2;
         let queries = ArrayType::new_static(DataType::BF16, [1, 4 * groups, 128]);
         let pool = ArrayType::new_static(DataType::BF16, [groups, 1, 16, 128]);
@@ -541,7 +536,7 @@ mod tests {
 
     #[test]
     fn test_merge_projection() {
-        // Prematurely rounding each group to BF16 would give zero after cancellation.
+        // Prematurely rounding each group to `BF16` would give zero after cancellation.
         let shape = ArrayType::new_static(DataType::F32, [1, 2, 1]);
         let partials = Array::from_elements(shape, &[1.001f32, -1.0]).unwrap();
         let output = Array::matrix(1, 1, vec![bf16::from_f32(1.001f32 - 1.0)]).unwrap();

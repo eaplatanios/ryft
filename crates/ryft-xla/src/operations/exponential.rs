@@ -1255,13 +1255,13 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )?;
 
-        // The fused consumer must still see exp(1) and exp(2) rounded to BF16.
+        // The fused consumer must still see exp(1) and exp(2) rounded to `BF16`.
         assert_eq!(
             compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?,
             [2.71875, 7.375],
         );
 
-        // These negative arguments have positive BF16 subnormal exponentials.
+        // These negative arguments have positive `BF16` subnormal exponentials.
         let values = [-88.0, -90.0, -92.0].map(bf16::from_f32);
         let input = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&values));
         let result = input.exp()?.copy_to_host()?.elements::<bf16>()?;
@@ -1365,7 +1365,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // E8M0 cannot encode the zero logarithm of one. log(2) rounds to 1/2 and log(4) rounds to 1.
+        // `E8M0` cannot encode the zero logarithm of one. log(2) rounds to 1/2 and log(4) rounds to 1.
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[127, 128, 129]);
         assert_eq!(input.log()?.copy_to_host_bytes()?, [255, 126, 127]);
         Ok(())
@@ -1505,8 +1505,8 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The derivative logistic(x) · logistic(-x) retains both tails after the positive primal has rounded
-        // to one. These finite tails are normal in F64, and infinite inputs have zero derivative.
+        // The derivative logistic(x) · logistic(-x) retains both tails after the positive primal has rounded to one.
+        // These finite tails are normal in `F64`, and infinite inputs have zero derivative.
         let expected = (-700f64).exp();
         let input = replicated_array(
             &session,
@@ -1550,7 +1550,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // These negative arguments have positive BF16 subnormal sigmoids, which an F32 exponential would flush.
+        // These negative arguments have positive `BF16` subnormal sigmoids, which an `F32` exponential would flush.
         let values = [-88.0, -90.0, -92.0].map(bf16::from_f32);
         let input = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&values));
         assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&[0x0042u16, 0x0009, 0x0001]));
@@ -1563,24 +1563,24 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Both FP6 formats can represent the input 4. Its exponential saturates to their largest positive value.
+        // Both `FP6` formats can represent the input 4. Its exponential saturates to their largest positive value.
         for (data_type, four) in [(DataType::F6E2M3FN, 0x18), (DataType::F6E3M2FN, 0x14)] {
             let input = replicated_array(&session, &mesh, data_type, &[1], &[four]);
             assert_eq!(input.exp()?.copy_to_host_bytes()?, [0x1f]);
         }
 
-        // Native E3M4 evaluation misses the nearest result by one ULP for these three inputs.
+        // Native `E3M4` evaluation misses the nearest result by one ULP for these three inputs.
         let input = |byte| replicated_array(&session, &mesh, DataType::F8E3M4, &[1], &[byte]);
         assert_eq!(input(0x3d).exp()?.copy_to_host_bytes()?, [0x59]);
         assert_eq!(input(0x30).exp_m1()?.copy_to_host_bytes()?, [0x3b]);
         assert_eq!(input(0x4d).ln_1p()?.copy_to_host_bytes()?, [0x39]);
 
-        // The compiled FP4 conversion maps an unrepresentable NaN to the largest finite encoding.
+        // The compiled `FP4` conversion maps an unrepresentable NaN to the largest finite encoding.
         let input = replicated_array(&session, &mesh, DataType::F4E2M1FN, &[1], &[0x0c]);
         assert_eq!(input.log()?.copy_to_host_bytes()?, [0x07]);
         assert_eq!(input.ln_1p()?.copy_to_host_bytes()?, [0x07]);
 
-        // The smallest E8M0 input, 2^-127, is also the correctly rounded log(1 + 2^-127).
+        // The smallest `E8M0` input, 2^-127, is also the correctly rounded log(1 + 2^-127).
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[1], &[0]);
         assert_eq!(input.ln_1p()?.copy_to_host_bytes()?, [0]);
         Ok(())
@@ -1946,7 +1946,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The exponent-only format cannot encode the negative intermediate, and FP6 saturates at its maximum.
+        // The exponent-only format cannot encode the negative intermediate, and `FP6` saturates at its maximum.
         let left = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[1], &[127]);
         let right = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[1], &[126]);
         assert_eq!(left.log_add_exp(&right)?.copy_to_host_bytes()?, [127]);
@@ -1966,7 +1966,7 @@ mod tests {
             [f16::from_f32(1.473_632_8), f16::from_f32(-4.308_593_8)],
         );
 
-        // Both a subnormal correction and a subnormal input survive BF16 computation and promotion to F64.
+        // Both a subnormal correction and a subnormal input survive `BF16` computation and promotion to `F64`.
         let zero = replicated_array(&session, &mesh, DataType::BF16, &[], &values_to_bytes(&[0u16]));
         let negative =
             replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[bf16::from_f32(-88.0)]));

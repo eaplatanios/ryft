@@ -2,8 +2,8 @@
 //!
 //! Global windows use bounds-checked element loads, stores, and atomic updates, including completely empty edge
 //! windows. Tile values use power-of-two physical shapes. Reductions and prefix scans mask logical padding with the
-//! operator identity before combining elements. The F32 argmax returns an I32 index. It selects the lowest index among
-//! valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
+//! operator identity before combining elements. The `F32` argmax returns an `I32` index. It selects the lowest index
+//! among valid NaNs, otherwise the lowest index of the maximum, treating signed zeros as equal.
 //!
 //! The validity mask of a window excludes its logical tile padding, its elements beyond the enclosing window, and, for
 //! a window with [`BoundaryPolicy::Masked`], its elements beyond the end of the array. Reads, writes, and additive
@@ -49,30 +49,36 @@
 //! arguments and states what the static extents imply. Each extent is assumed to be a multiple of the largest power of
 //! two that divides its static value, and to be non-negative. All divisibility assumptions come first, and each
 //! parameter then repeats the divisibility of its extents after their bounds and builds its tensor view. The strides
-//! are static in the view types.
+//! are static in the view types. With [static shapes](Options::with_static_shapes), both the extents and the
+//! strides are constants in the view and the ABI stays the same.
 //!
 //! The launch grid has one physical axis that enumerates the parallel grid coordinates in row-major order. The decoding
 //! takes the block index as a signed `i64` and peels the coordinates off from the last axis to the first with a floor
 //! division and a remainder that has the sign of the divisor. A sequential axis with more than one iteration becomes a
 //! loop inside the kernel. A grid with a zero extent launches one physical block. A guard requiring a negative block
-//! index keeps that block from executing the body.
+//! index keeps that block from executing the body. [Persistent workers](KernelSchedule::with_persistent_workers)
+//! advance by the physical grid width before decoding each logical index.
+//! A [per-shard entry](Options::with_per_shard_launches) adds its starting
+//! index after the loop bounds check and before decoding the coordinates.
 //!
 //! When there are no logical grid axes, the lowering can distribute large whole-array maps across multiple physical
 //! blocks. Each block applies the same instructions to disjoint windows. The parameter shapes, strides and reference
 //! identities stay unchanged.
 //!
-//! An access to a window computes one pointer per element from the global element indices and the strides, and loads,
-//! stores, or atomically accumulates under the intersection of the validity mask with the elements whose indices lie
-//! inside the runtime extents. A rank-0 parameter has one physical element, which whole window reads and writes access
-//! as the only tile of a partition view with one element per tile.
+//! Reads and writes of complete, aligned matrix tiles use partition views when the grid and index bounds prove that
+//! every lane is valid, unless [`Options::with_pointer_loads`] selects an input for element addressing. Whole reads
+//! and writes of a rank-0 parameter access the only tile of a partition view with one element per tile. Other accesses
+//! compute one pointer per element and load, store or atomically accumulate under the intersection of the validity mask
+//! with the elements whose indices lie inside the runtime extents.
 //!
 //! # Loops and Conditions
 //!
-//! A bounded `while` is a loop over its iteration bound that carries a Boolean activity flag after its ordinary values.
-//! An iteration evaluates the predicate only while the flag holds, and it runs the body and updates the carried values
-//! only when the predicate holds, so every iteration after the first false predicate changes nothing. A `condition` is
-//! one Tile IR condition whose results are the array and dimension results of the selected branch while unchanged
-//! reference views pass through statically.
+//! An exact counted loop uses the native loop counter and the trip count proved by [`VerifiedKernel::counted_loop`].
+//! Other bounded loops carry a Boolean activity flag after their ordinary values. An iteration evaluates the predicate
+//! only while the flag holds, and it runs the body and updates the carried values only when the predicate holds, so
+//! every iteration after the first false predicate changes nothing. A `condition` is one Tile IR condition whose
+//! results are the array and dimension results of the selected branch while unchanged reference views pass through
+//! statically.
 //!
 //! # Correspondence with the cuTile Python Frontend
 //!
@@ -91,7 +97,7 @@ use std::cmp::Ordering;
 use std::iter::repeat_n;
 use std::ops::{Range, RangeInclusive};
 
-use cutile_ir::ir::{ScalarType, Signedness};
+use cutile_ir::ir::{PointerAttribute, ScalarType, Signedness};
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atom,
@@ -101,18 +107,22 @@ use ryft_core::{
     validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelOperation, KernelSchedule,
-    KernelSwapLowering, NoKernelExtension, TileLoadWindowError, VerifiedKernel,
+    BlockMapping, BoundaryPolicy, GridExecution, KERNEL_CALL_OPERATION_NAME, KernelExtensionMemorySemantics,
+    KernelOperation, KernelSchedule, KernelSwapLowering, PeerBinding, PeerKernel, TileLoadWindowError, VerifiedKernel,
 };
 
 use crate::kernels::CUTILE_BLOCK_ELEMENTS;
+use crate::kernels::cutile::intrinsics::{CuTileExtension, TileIntrinsic};
 use crate::kernels::cutile::tiles::{
     Function, Value as TileValue, bytecode, element_type, pointer, scalar_bits, tile, validate_module,
 };
-use crate::kernels::cutile::{Error, Options, Parameter, Target, launch_grid, validate_local_sharding};
+use crate::kernels::cutile::{
+    Error, Options, PEER_PARAMETER_ALIGNMENT, Parameter, Target, bytecode_version, launch_grid, validate_local_sharding,
+};
 
 pub mod memory;
 pub mod reductions;
+pub mod staging;
 
 /// Checked Tile IR and the exact logical parameter ABI of its entry function.
 #[derive(Debug)]
@@ -127,6 +137,9 @@ pub(super) struct TileIr {
     /// Physical launch grid, including any subdivision of a whole-array map. Sequential axes stay in the kernel.
     grid: [u32; 3],
 
+    /// Number of consecutive programs per physical launch when splitting the grid by rank.
+    programs_per_shard: Option<u32>,
+
     /// Array constraints in canonical body reference order.
     parameters: Vec<Parameter>,
 }
@@ -140,6 +153,11 @@ impl TileIr {
     /// Returns the physical parallel launch grid.
     pub(super) fn grid(&self) -> [u32; 3] {
         self.grid
+    }
+
+    /// Returns the number of logical programs per shard, or `None` when a single launch covers the full grid.
+    pub(super) fn programs_per_shard(&self) -> Option<u32> {
+        self.programs_per_shard
     }
 
     /// Returns the constraints of the array parameters.
@@ -167,8 +185,22 @@ impl TileIr {
 /// module invariant, [`Error::Unsupported`] when the kernel, schedule, or `target` uses capabilities outside the
 /// admitted cuTile subset, and [`Error::Program`] or [`Error::Type`] when canonical program or type queries fail.
 /// Failures while lowering an instruction are wrapped in [`Error::Instruction`] with its source location.
-pub(super) fn lower(
-    kernel: &VerifiedKernel<'_, NoKernelExtension>,
+#[cfg(test)]
+pub(super) fn lower<E: CuTileExtension>(
+    kernel: &VerifiedKernel<'_, E>,
+    target: Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> Result<TileIr, Error> {
+    lower_with_peers(kernel, None, target, options, schedule)
+}
+
+/// Classifies the inputs and outputs selected by a [peer definition](ryft_kernels::PeerKernel) for unicast or multicast
+/// access. Peer outputs have already been checked for exclusive stores, excluding device-scoped atomics and reads after
+/// initialization. The launcher resolves all addresses before any rank starts.
+pub(super) fn lower_with_peers<E: CuTileExtension>(
+    kernel: &VerifiedKernel<'_, E>,
+    peer: Option<&PeerKernel>,
     target: Target,
     options: &Options,
     schedule: &KernelSchedule,
@@ -179,12 +211,40 @@ pub(super) fn lower(
             "cuTile does not expose a validated compiler scratch-memory bound",
         ));
     }
+
+    if options.cluster_size.is_some_and(|size| size > 1) && target.compute_capability().0 < 9 {
+        return Err(unsupported(
+            KERNEL_CALL_OPERATION_NAME,
+            "cooperative CTAs require compute capability 9.0 or newer",
+        ));
+    }
+
+    options.validate_pointer_loads(kernel)?;
+
     let call = kernel.definition().operation();
     if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(unsupported(
             KERNEL_CALL_OPERATION_NAME,
             "runtime checks in grid or block mappings require native failure propagation",
         ));
+    }
+
+    let peers = peer.map_or(&[][..], PeerKernel::peers);
+    let staging = peer.map_or(&[][..], PeerKernel::staged_inputs);
+    let gather = peer.and_then(PeerKernel::gathered_input);
+    let output = peer.and_then(PeerKernel::multicast_output).map(|(parameter, _)| parameter);
+    let multicast = peer.and_then(PeerKernel::summed_input).map(|(parameter, _)| parameter).or(output);
+    if let Some(shard) = gather.map(|(_, source)| source).or(output) {
+        // Each rank binds its own shard within the larger allocation as an aligned array base.
+        let array = call.parameters()[shard].r#type();
+        let bytes = ArrayAddressing::new(array.into_owned())?.storage_byte_len();
+        if !(bytes as u64).is_multiple_of(PEER_PARAMETER_ALIGNMENT) {
+            let kind = if gather.is_some() { "gathered" } else { "multicast output" };
+            return Err(unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                &format!("each {kind} shard must occupy a multiple of {PEER_PARAMETER_ALIGNMENT} bytes"),
+            ));
+        }
     }
 
     let mut remaining = options.maximum_instructions();
@@ -195,36 +255,68 @@ pub(super) fn lower(
     let mut data_types = Vec::new();
     let mut inputs = Vec::new();
 
-    for parameter in call.parameters() {
+    for (index, parameter) in call.parameters().iter().enumerate() {
         let r#type = parameter.r#type();
         charge(&mut remaining, r#type.rank())?;
         data_types.push(r#type.data_type());
         let parameter = Parameter::from_type(&r#type)?;
 
         // Every data type that a parameter admits has an element type.
-        inputs.push(pointer(element_type(r#type.data_type()).unwrap()));
+        let mut base = pointer(element_type(r#type.data_type()).unwrap());
+
+        // A completed gather lives entirely on this device. A chunked one retains a remote fallback.
+        let local = staging.is_empty() && gather.is_some_and(|(parameter, _)| parameter == index);
+
+        if multicast == Some(index) {
+            base = base.with_pointer_attribute(PointerAttribute::Multicast);
+        } else if !local && peers.binary_search_by_key(&index, PeerBinding::parameter).is_ok() {
+            base = base.with_pointer_attribute(PointerAttribute::Unicast);
+        }
+
+        inputs.push(base);
         inputs.extend(repeat_n(tile(&[], ScalarType::I32), 2 * parameter.shape.len()));
         parameters.push(parameter);
     }
 
     let mut grid = launch_grid(kernel)?;
+    let programs_per_shard = if options.per_shard {
+        // The full grid already fits in `i32`. Each range uses the original array bases and receives a linear offset.
+        let count = peer.and_then(PeerKernel::programs_per_shard).ok_or_else(|| {
+            unsupported(
+                KERNEL_CALL_OPERATION_NAME,
+                "per-shard launches require independent rank-ordered gather windows",
+            )
+        })?;
+        grid[0] = count as u32;
+        inputs.push(tile(&[], ScalarType::I32));
+        Some(grid[0])
+    } else {
+        None
+    };
+
+    let scratch = inputs.len();
+    staging::prepare(staging, &data_types, &mut grid, &mut inputs)?;
 
     // A verified kernel has a grid with static extents.
     let extents = call.grid().static_extents().unwrap();
 
     // Every parameter contributes its pointer, its extents, and its strides to the arguments, in that order.
     let (mut function, arguments) = Function::new(inputs);
+
     let mut bases = Vec::new();
     let mut divisible = Vec::new();
     let mut argument = 0;
 
     for parameter in &parameters {
         bases.push(argument);
-        for (axis, extent) in parameter.shape.iter().enumerate() {
-            let value = arguments[argument + 1 + axis];
-            let divisor = 1u64 << extent.trailing_zeros();
-            divisible.push(if divisor > 1 { function.assume_divisible_by(value, divisor)? } else { value });
+        if !options.static_shapes {
+            for (axis, extent) in parameter.shape.iter().enumerate() {
+                let value = arguments[argument + 1 + axis];
+                let divisor = 1u64 << extent.trailing_zeros();
+                divisible.push(if divisor > 1 { function.assume_divisible_by(value, divisor)? } else { value });
+            }
         }
+
         argument += 1 + 2 * parameter.shape.len();
     }
 
@@ -232,17 +324,35 @@ pub(super) fn lower(
     let mut globals = Vec::new();
     for ((parameter, base), data_type) in parameters.iter().zip(bases).zip(data_types) {
         let mut assumed = Vec::new();
-        for extent in &parameter.shape {
-            let bounded = function.assume_non_negative(divisible.next().unwrap())?;
-            let divisor = 1u64 << extent.trailing_zeros();
-            assumed.push(if divisor > 1 { function.assume_divisible_by(bounded, divisor)? } else { bounded });
+        for &extent in &parameter.shape {
+            if options.static_shapes {
+                assumed.push(function.scalar(ScalarType::I32, extent as u64)?);
+            } else {
+                let bounded = function.assume_non_negative(divisible.next().unwrap())?;
+                let divisor = 1u64 << extent.trailing_zeros();
+                assumed.push(if divisor > 1 { function.assume_divisible_by(bounded, divisor)? } else { bounded });
+            }
         }
 
         let strides = parameter.strides.iter().map(|&stride| stride as i64).collect::<Vec<_>>();
-        let view = function.tensor_view(arguments[base], &assumed, &strides)?;
-        globals.push(Global { pointer: arguments[base], extents: assumed, strides, view, data_type });
+
+        // The peer launcher owns and checks every allocation. Local callers may supply unaligned subviews.
+        let pointer = if peers.is_empty() {
+            arguments[base]
+        } else {
+            function.assume_divisible_by(arguments[base], PEER_PARAMETER_ALIGNMENT)?
+        };
+
+        let view = if options.static_shapes {
+            function.static_tensor_view(pointer, &parameter.shape, &strides)?
+        } else {
+            function.tensor_view(pointer, &assumed, &strides)?
+        };
+
+        globals.push(Global { pointer, extents: assumed, strides, view, data_type });
     }
 
+    let function = function.with_tma_stores(options.tma_stores()).with_cluster_size(options.cluster_size);
     let mut lowering = Lowering { function, globals, target, remaining, depth: 1 };
 
     // A zero extent still launches one block. Validate the body under an always-false guard and omit empty loops.
@@ -257,8 +367,51 @@ pub(super) fn lower(
         None
     };
 
-    let mut coordinates = vec![None; extents.len()];
     let mut block = None;
+    let mut producers = Vec::with_capacity(staging.len());
+    if !staging.is_empty() {
+        let [mut index, _, _] = lowering.function.block_index();
+        for (layout, addresses) in staging.iter().zip(arguments[scratch..].as_chunks::<4>().0) {
+            let (next, producer) = lowering.begin_staging(index, layout, addresses)?;
+            producers.push(producer);
+            index = next;
+        }
+        block = Some(lowering.function.extend(index, ScalarType::I64, Signedness::Signed)?);
+    }
+
+    let mut loops = Vec::new();
+    if let Some(workers) = schedule.persistent_workers() {
+        if !staging.is_empty() || extents.is_empty() || guard.is_some() {
+            return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "persistent workers require a nonempty unstaged grid"));
+        }
+
+        let programs = grid[0];
+        grid[0] = workers.get().min(programs as usize) as u32;
+        if grid[0] < programs {
+            if programs - 1 > i32::MAX as u32 - grid[0] {
+                return Err(unsupported(KERNEL_CALL_OPERATION_NAME, "persistent worker increment exceeds signed i32"));
+            }
+
+            // Each block walks a cyclic subset of the original flattened grid. Decoding the logical coordinate
+            // inside this loop keeps grouped mappings and sequential inner axes unchanged, even on a short last wave.
+            let [start, _, _] = lowering.function.block_index();
+            let end = lowering.function.scalar(ScalarType::I32, programs.into())?;
+            let step = lowering.function.scalar(ScalarType::I32, grid[0].into())?;
+            loops.push([start, end, step]);
+            let index = lowering.function.begin(&[tile(&[], ScalarType::I32)])[0];
+
+            lowering.enter(KERNEL_CALL_OPERATION_NAME)?;
+            block = Some(lowering.function.extend(index, ScalarType::I64, Signedness::Signed)?);
+        }
+    }
+
+    if programs_per_shard.is_some() {
+        let index = lowering.block_index(block)?;
+        let offset = lowering.function.extend(arguments[scratch - 1], ScalarType::I64, Signedness::Signed)?;
+        block = Some(lowering.function.add(index, offset)?);
+    }
+
+    let mut coordinates = vec![None; extents.len()];
     for axis in (0..extents.len()).rev() {
         if call.grid().axes()[axis].execution() == GridExecution::Parallel {
             if guard.is_some() {
@@ -274,7 +427,6 @@ pub(super) fn lower(
         }
     }
 
-    let mut loops = Vec::new();
     for axis in 0..extents.len() {
         if call.grid().axes()[axis].execution() == GridExecution::Sequential {
             let extent = extents[axis];
@@ -322,17 +474,31 @@ pub(super) fn lower(
 
         let axes = (0..shape.len()).collect();
         let fixed = vec![None; shape.len()];
-        inputs.push(Value::Reference { parameter, starts, shape, limits, axes, fixed, validity: vec![] });
+        let dimensions = &parameters[parameter].shape;
+        let partition = (dimensions.len() == 2 || multicast == Some(parameter))
+            && options.pointer_loads().binary_search(&parameter).is_err()
+            && declaration
+                .mapping()
+                .has_complete_tiles(call.grid(), &dimensions.iter().map(|&extent| extent as usize).collect::<Vec<_>>());
+
+        inputs.push(Value::Reference { parameter, starts, shape, limits, axes, fixed, validity: vec![], partition });
     }
 
     // An explicit grid fixes the partition, even when it specifies just one invocation.
     let entry = kernel.definition().body().entry_region_ref();
-    if extents.is_empty() {
+
+    // Multicast loads and stores require complete partitions. Subdivision produces masked element pointers.
+    if extents.is_empty() && multicast.is_none() {
         grid[0] = lowering.split_elementwise(entry, &parameters, &mut inputs)?;
     }
 
     inputs.extend(coordinates.into_iter().map(Value::Expression));
-    lowering.region(ScalarFacts::new(entry), &inputs, kernel, None)?;
+    if producers.is_empty() {
+        lowering.region(ScalarFacts::new(entry), &inputs, kernel, None)?;
+    } else {
+        lowering.end_staging(producers, kernel, &inputs)?;
+    }
+
     for [start, end, step] in loops.into_iter().rev() {
         lowering.function.continue_with(&[]);
         let body = lowering.function.end();
@@ -358,12 +524,15 @@ pub(super) fn lower(
             .function
             .finish_with_hints("ryft_cutile_kernel", options.worker_warps(), options.occupancy())?;
 
-    validate_module(&module, &target.architecture())?;
-    let bytecode = bytecode(&module)?;
+    let version = bytecode_version(peers);
+    validate_module(&module, &target.architecture(), version)?;
+    let bytecode = bytecode(&module, version)?;
+
     Ok(TileIr {
         #[cfg(test)]
         text: module.to_mlir_text(),
         bytecode,
+        programs_per_shard,
         grid,
         parameters,
     })
@@ -456,6 +625,9 @@ enum Value {
 
         /// Validity constraints retained for indexed axes.
         validity: Vec<Expression>,
+
+        /// Every window starts on a multiple of its shape and fits inside the parameter and enclosing view.
+        partition: bool,
     },
 }
 
@@ -497,17 +669,17 @@ struct Global {
 }
 
 /// Region-local definitions used to prove that a checked dimension conversion cannot fail.
-struct ScalarFacts<'r> {
+struct ScalarFacts<'r, E: CuTileExtension> {
     /// Region whose atom identifiers the proof uses.
-    region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation>,
+    region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation<E>>,
 
     /// Defining instruction of each result, absent for inputs and literal constants.
-    producers: Vec<Option<&'r Instruction<KernelOperation>>>,
+    producers: Vec<Option<&'r Instruction<KernelOperation<E>>>>,
 }
 
-impl<'r> ScalarFacts<'r> {
+impl<'r, E: CuTileExtension> ScalarFacts<'r, E> {
     /// Indexes each result once so that checking a conversion takes constant time.
-    fn new(region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation>) -> Self {
+    fn new(region: RegionRef<'r, ArrayIrValue<Array>, KernelOperation<E>>) -> Self {
         let mut producers = vec![None; region.atoms().len()];
         for instruction in region.instructions() {
             for output in instruction.outputs() {
@@ -570,9 +742,9 @@ impl<'r> ScalarFacts<'r> {
         Some(start..start.checked_add(i64::try_from(bound).ok()?)?.min(end))
     }
 
-    /// Checks a constant or both reachable extremes of the induction value, including the monotone clamp
-    /// `select(i < limit, i, limit)` inserted by tile indexing. Mixed-type comparisons require a separate proof of the
-    /// effects of promotion.
+    /// Checks a constant or both reachable extremes of a loop index, including the monotone clamp
+    /// `select(i < limit, i, limit)` inserted by tile indexing. Check all intermediate arithmetic before applying the
+    /// clamp. A wrapped index could otherwise address an earlier tile.
     fn proves_extent(&self, input: AtomId, induction: Option<&Range<i64>>, range: &RangeInclusive<usize>) -> bool {
         let (index, maximum) = if let Some((ArrayOperation::Select(_), [predicate, left, right])) = self.array(input) {
             let Some((ArrayOperation::Compare(compare), operands)) = self.array(*predicate) else {
@@ -594,14 +766,61 @@ impl<'r> ScalarFacts<'r> {
             return usize::try_from(value.min(maximum)).is_ok_and(|extent| range.contains(&extent));
         }
 
+        // Partial unrolling contributes a scale and an offset. Allow the author a second scale and offset to group
+        // loads within each iteration. Bound the walk independently of the region's instruction count.
         let Some(induction) = induction else { return false };
-        if self.region.input_ids().first() != Some(&index) {
-            return false;
+
+        // A flattened loop often uses the quotient as the output tile and the remainder as the contraction
+        // index. Remainders can wrap between the endpoints, so check their full range for a positive divisor.
+        if let Some((ArrayOperation::Rem(_), [input, divisor])) = self.array(index)
+            && let Some(divisor) = self.constant(*divisor)
+            && divisor > 0
+            && self.region.input_ids().first() == Some(input)
+            && induction.start >= 0
+        {
+            return [0, divisor - 1].into_iter().all(|value| {
+                usize::try_from(i128::from(value).min(maximum)).is_ok_and(|extent| range.contains(&extent))
+            });
         }
+
         induction.is_empty()
             || [induction.start, induction.end - 1].into_iter().all(|value| {
-                usize::try_from(i128::from(value).min(maximum)).is_ok_and(|extent| range.contains(&extent))
+                self.induction_value(index, value, 4)
+                    .and_then(|index| usize::try_from(i128::from(index).min(maximum)).ok())
+                    .is_some_and(|extent| range.contains(&extent))
             })
+    }
+
+    /// Evaluates a monotone chain of signed 64-bit operations at one endpoint of a counted range. Each operation
+    /// has a constant operand. Division also requires that the constant be a positive divisor. Check each
+    /// intermediate in program order before accepting the final value.
+    fn induction_value(&self, index: AtomId, value: i64, remaining: usize) -> Option<i64> {
+        if self.region.input_ids().first() == Some(&index) {
+            return Some(value);
+        }
+
+        let remaining = remaining.checked_sub(1)?;
+        let (operation, [left, right]) = self.array(index)? else { return None };
+        if matches!(operation, ArrayOperation::Div(_)) {
+            let divisor = self.constant(*right)?;
+            if divisor <= 0 {
+                return None;
+            }
+            return Some(self.induction_value(*left, value, remaining)? / divisor);
+        }
+
+        let (left, right) = if let Some(right) = self.constant(*right) {
+            (self.induction_value(*left, value, remaining)?, right)
+        } else {
+            (self.constant(*left)?, self.induction_value(*right, value, remaining)?)
+        };
+
+        match operation {
+            ArrayOperation::Add(_) => left.checked_add(right),
+            ArrayOperation::Sub(_) => left.checked_sub(right),
+            ArrayOperation::Mul(_) => left.checked_mul(right),
+            _ => None,
+        }
     }
 }
 
@@ -773,9 +992,9 @@ impl Lowering {
 
     /// Splits a whole-array map with no logical grid axes into independent blocks and returns the block count. Returns
     /// one and leaves the windows unchanged when the body needs the ordinary lowering.
-    fn split_elementwise(
+    fn split_elementwise<E: CuTileExtension>(
         &mut self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<E>>,
         parameters: &[Parameter],
         inputs: &mut [Value],
     ) -> Result<u32, Error> {
@@ -858,7 +1077,8 @@ impl Lowering {
             let start = self.function.multiply(coordinate, stride)?;
 
             for input in inputs.iter_mut() {
-                let Value::Reference { shape, starts, .. } = input else { unreachable!() };
+                let Value::Reference { shape, starts, partition, .. } = input else { unreachable!() };
+                *partition = false;
                 shape[axis] = width;
                 starts[axis] = Expression::Tile(start);
             }
@@ -867,11 +1087,11 @@ impl Lowering {
     }
 
     /// Replays a canonical [`RegionRef`] as Tile IR without executing or unrolling dynamic control flow.
-    fn region(
+    fn region<E: CuTileExtension>(
         &mut self,
-        facts: ScalarFacts<'_>,
+        facts: ScalarFacts<'_, E>,
         inputs: &[Value],
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
         induction: Option<Range<i64>>,
     ) -> Result<Vec<Value>, Error> {
         let region = facts.region;
@@ -932,10 +1152,44 @@ impl Lowering {
                         TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
                     })?;
                     let [base, offsets @ .., value] = inputs.as_slice() else { unreachable!() };
-                    Ok::<_, Error>((base.offset_window(shape, offsets)?, value.expression()?))
+                    let positions = &instruction.inputs()[1..1 + offsets.len()];
+                    let partition = facts.partition_tile(base, shape, positions, induction.as_ref());
+                    Ok::<_, Error>((base.offset_window(shape, offsets, partition)?, value.expression()?))
                 };
 
                 Ok(match operation {
+                    KernelOperation::Extension(extension) => {
+                        let intrinsic = extension.intrinsic();
+                        if !instruction.regions().is_empty()
+                            || descriptors.iter().any(Option::is_some)
+                            || !extension.effects().classes().is_empty()
+                            || !matches!(extension.memory_semantics()?, KernelExtensionMemorySemantics::Synchronous)
+                        {
+                            return Err(unsupported(
+                                operation.name(),
+                                "cuTile intrinsics require pure array operations",
+                            ));
+                        }
+
+                        let expected = intrinsic.infer_output_types(&types, &[])?;
+                        let [result] = instruction.outputs() else {
+                            return Err(unsupported(operation.name(), "cuTile intrinsics require exactly one result"));
+                        };
+
+                        if region.atoms()[result.index()].r#type().as_ref() != &expected[0] {
+                            return Err(unsupported(operation.name(), "incorrect cuTile intrinsic result type"));
+                        }
+
+                        let left = self.emit(inputs[0].expression()?)?;
+                        let right = self.emit(inputs[1].expression()?)?;
+                        let accumulator = self.emit(inputs[2].expression()?)?;
+                        let result = match intrinsic {
+                            TileIntrinsic::Fma => self.function.fused_multiply_add(left, right, accumulator)?,
+                            TileIntrinsic::Mma => self.function.multiply_matrices(left, right, accumulator)?,
+                        };
+
+                        vec![Value::computed(result)]
+                    }
                     // Match the zero-output assertion before array operations with one output.
                     KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(operation))) => {
                         return Err(unsupported(
@@ -1097,7 +1351,7 @@ impl Lowering {
                     }
                     KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
                         // Kernel verification rejects unbounded loops, including loops in nested regions.
-                        self.while_loop(&facts, instruction, inputs, operation.iteration_bound().unwrap(), kernel)?
+                        self.while_loop(&facts, id, inputs, operation.iteration_bound().unwrap(), kernel)?
                     }
                     KernelOperation::Portable(ArrayIrOperation::Assert(operation)) => {
                         return Err(unsupported(
@@ -1110,7 +1364,7 @@ impl Lowering {
                             unsupported(operation.name(), "scratch requires whole private accesses in the entry region")
                         })?;
                         let r#type = slot.referent();
-                        if r#type.data_type() != DataType::F32
+                        if !matches!(r#type.data_type(), DataType::F16 | DataType::BF16 | DataType::F32)
                             || r#type.memory() != Memory::Device
                             || r#type.sharding().is_some()
                             || !r#type.has_contiguous_row_major_layout()
@@ -1118,8 +1372,8 @@ impl Lowering {
                         {
                             return Err(unsupported(
                                 operation.name(),
-                                "scratch requires dense unsharded row-major F32 device arrays with alignment \
-                                 at most 16",
+                                "scratch requires dense unsharded row-major F16, BF16 or F32 device arrays with \
+                                 alignment at most 16",
                             ));
                         }
                         validate_shape(operation.name(), r#type)?;
@@ -1241,12 +1495,12 @@ impl Lowering {
 
     /// Lowers the selected branch's array and dimension results. References pass through unchanged when both branches
     /// select the same window.
-    fn condition(
+    fn condition<E: CuTileExtension>(
         &mut self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-        instruction: &Instruction<KernelOperation>,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<E>>,
+        instruction: &Instruction<KernelOperation<E>>,
         inputs: &[Value],
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
     ) -> Result<Vec<Value>, Error> {
         let operation = instruction.operation().name();
         let [then, otherwise] = instruction.regions() else {
@@ -1293,16 +1547,18 @@ impl Lowering {
         Ok(outputs)
     }
 
-    /// Emits a bounded loop over its ordinary carries and an activity flag. Reference windows stay fixed, and the first
-    /// false predicate disables all later predicate and body evaluations.
-    fn while_loop(
+    /// Emits a [counted loop](VerifiedKernel::counted_loop) over its exact trip count or a bounded loop with an
+    /// activity flag. Only the latter evaluates the predicate, stopping after the first false result. Reference windows
+    /// stay fixed in both cases.
+    fn while_loop<E: CuTileExtension>(
         &mut self,
-        facts: &ScalarFacts<'_>,
-        instruction: &Instruction<KernelOperation>,
+        facts: &ScalarFacts<'_, E>,
+        id: InstructionId,
         mut carries: Vec<Value>,
         bound: usize,
-        kernel: &VerifiedKernel<'_>,
+        kernel: &VerifiedKernel<'_, E>,
     ) -> Result<Vec<Value>, Error> {
+        let instruction = &facts.region.instructions()[id.index()];
         let operation = instruction.operation().name();
         if bound > i32::MAX as usize {
             return Err(unsupported(operation, "iteration bound exceeds signed 32-bit indexing"));
@@ -1314,10 +1570,27 @@ impl Lowering {
 
         let body = ScalarFacts::new(facts.region.with_id(instruction.regions()[1])?);
         let induction = facts.induction(instruction.inputs(), &condition, &body, bound);
+        let counted = kernel.counted_loop(id);
+
+        // Capture invariant coordinates directly. Retain floating-point block arguments so a product formed before the
+        // loop cannot contract with an addition inside it and change where the product rounds.
+        let mut positions = Vec::new();
         let mut initial = Vec::new();
-        for carry in &carries {
+        for (position, carry) in carries.iter().enumerate() {
             match carry {
-                Value::Expression(value) => initial.push(self.emit(value)?),
+                Value::Expression(value) => {
+                    let input = body.region.input_ids()[position];
+                    let floating = matches!(
+                        body.region.atoms()[input.index()].r#type().as_ref(),
+                        ArrayIrType::Array(array) if array.data_type().is_floating_point()
+                    );
+                    if (floating || input != body.region.output_ids()[position])
+                        && counted.as_ref().is_none_or(|(counter, _)| position != *counter)
+                    {
+                        positions.push(position);
+                        initial.push(self.emit(value)?);
+                    }
+                }
                 Value::Reference { .. } => {}
                 Value::Scratch(_) | Value::PendingCopy { .. } => {
                     return Err(unsupported(operation, "private scratch cannot cross loop regions"));
@@ -1325,35 +1598,50 @@ impl Lowering {
             }
         }
 
-        let count = initial.len();
-        initial.push(self.function.scalar(ScalarType::I1, 1)?);
-        let [start, end, step] = self.range(bound)?;
+        let trips = if let Some((_, range)) = &counted {
+            // The proof consumed the comparison and its scalar limit even though no predicate is emitted.
+            self.charge(condition.region.instructions().len() + 1)?;
+            range.len()
+        } else {
+            initial.push(self.function.scalar(ScalarType::I1, 1)?);
+            bound
+        };
+
+        let [start, end, step] = self.range(trips)?;
         let mut types = vec![tile(&[], ScalarType::I32)];
         types.extend(initial.iter().map(|value| self.function.r#type(*value).clone()));
         let arguments = self.function.begin(&types);
         self.enter(operation)?;
 
-        let (current, active) = (&arguments[1..=count], arguments[count + 1]);
-        let mut next = current.iter();
-        for carry in &mut carries {
-            if let Value::Expression(_) = carry {
-                *carry = Value::computed(*next.next().unwrap());
-            }
+        for (&position, &argument) in positions.iter().zip(&arguments[1..]) {
+            carries[position] = Value::computed(argument);
         }
 
-        // An active iteration evaluates the predicate, which becomes the activity flag.
-        self.function.begin(&[]);
-        self.enter(operation)?;
-        let predicate = self.region(condition, &carries, kernel, None)?;
-        let predicate = self.emit(predicate[0].expression()?)?;
+        let predicate = if let Some((position, range)) = &counted {
+            // Only the trip count must fit in `i32`. Add the original lower bound after widening the counter.
+            let mut index = self.function.extend(arguments[0], ScalarType::I64, Signedness::Signed)?;
+            if range.start != 0 {
+                let offset = self.function.scalar(ScalarType::I64, range.start as u64)?;
+                index = self.function.add(index, offset)?;
+            }
+            carries[*position] = Value::computed(index);
+            None
+        } else {
+            // An active iteration evaluates the predicate, which becomes the activity flag.
+            self.function.begin(&[]);
+            self.enter(operation)?;
+            let predicate = self.region(condition, &carries, kernel, None)?;
+            let predicate = self.emit(predicate[0].expression()?)?;
 
-        self.function.begin(&[]);
-        self.enter(operation)?;
+            self.function.begin(&[]);
+            self.enter(operation)?;
+            Some(predicate)
+        };
+
         let next = self.region(body, &carries, kernel, induction)?;
-        let mut updated = Vec::new();
         for (carry, next) in carries.iter().zip(&next) {
             match (carry, next) {
-                (Value::Expression(_), Value::Expression(next)) => updated.push(next),
+                (Value::Expression(_), Value::Expression(_)) => {}
                 (Value::Reference { .. }, Value::Reference { .. }) if carry == next => {}
                 _ => {
                     return Err(unsupported(operation, "loop-carried reference windows must remain unchanged"));
@@ -1361,40 +1649,44 @@ impl Lowering {
             }
         }
 
-        let updated = self.emit_all(updated)?;
-        self.function.yield_with(&updated);
-        let body = self.function.end();
-        self.depth -= 1;
+        let mut updated = self.emit_all(positions.iter().map(|&position| next[position].expression().unwrap()))?;
+        if let Some(predicate) = predicate {
+            self.function.yield_with(&updated);
+            let body = self.function.end();
+            self.depth -= 1;
 
-        self.function.begin(&[]);
-        self.enter(operation)?;
-        self.function.yield_with(current);
-        let skipped = self.function.end();
-        self.depth -= 1;
+            self.function.begin(&[]);
+            self.enter(operation)?;
+            self.function.yield_with(&arguments[1..=positions.len()]);
+            let skipped = self.function.end();
+            self.depth -= 1;
 
-        let mut updated = self.function.branch(predicate, body, skipped, &types[1..=count])?;
-        updated.push(predicate);
-        self.function.yield_with(&updated);
-        let evaluated = self.function.end();
-        self.depth -= 1;
+            updated = self.function.branch(predicate, body, skipped, &types[1..=positions.len()])?;
+            updated.push(predicate);
+            self.function.yield_with(&updated);
+            let evaluated = self.function.end();
+            self.depth -= 1;
 
-        self.function.begin(&[]);
-        self.enter(operation)?;
-        self.function.yield_with(&arguments[1..]);
-        let inactive = self.function.end();
-        self.depth -= 1;
+            self.function.begin(&[]);
+            self.enter(operation)?;
+            self.function.yield_with(&arguments[1..]);
+            let inactive = self.function.end();
+            self.depth -= 1;
 
-        let updated = self.function.branch(active, evaluated, inactive, &types[1..])?;
+            let active = arguments[positions.len() + 1];
+            updated = self.function.branch(active, evaluated, inactive, &types[1..])?;
+        }
+
         self.function.continue_with(&updated);
         let iteration = self.function.end();
         self.depth -= 1;
 
         let results = self.function.repeat(start, end, step, &initial, iteration)?;
-        let mut results = results.into_iter();
-        for carry in &mut carries {
-            if let Value::Expression(_) = carry {
-                *carry = Value::computed(results.next().unwrap());
-            }
+        for (position, result) in positions.into_iter().zip(results) {
+            carries[position] = Value::computed(result);
+        }
+        if let Some((position, range)) = counted {
+            carries[position] = Value::Expression(Expression::dimension(range.end));
         }
 
         Ok(carries)
@@ -2176,23 +2468,25 @@ impl Lowering {
         let (operand_data_type, mma_input_scalar, mma_accumulator_scalar, post_accumulation_data_type) =
             dot_precision(dot, sources, data_type)?;
 
-        // Mask logical padding to zero before contracting so padded lanes contribute nothing to inner products.
-        let left_mask = self.shape_mask(&left_shape)?;
-        let right_mask = self.shape_mask(&right_shape)?;
-        let mut operand = |index: usize, mask: &Expression| {
-            let valid = self.emit(mask)?;
-            let value = self.converted(operation, inputs[index], sources[index], operand_data_type)?;
-            let zero = self.function.scalar(element(operation, operand_data_type)?, 0)?;
-            let masked = self.function.select(valid, value, zero)?;
+        // Only physical padding needs a mask. A full tile already contains the author's chosen values for any
+        // out-of-bounds loads. Preserve them and keep the contraction and accumulator precision unchanged.
+        let mut operand = |index: usize, shape: &[usize]| {
+            let mut value = self.converted(operation, inputs[index], sources[index], operand_data_type)?;
+            if shape.iter().any(|extent| !extent.is_power_of_two()) {
+                let mask = self.shape_mask(shape)?;
+                let valid = self.emit(&mask)?;
+                let zero = self.function.scalar(element(operation, operand_data_type)?, 0)?;
+                value = self.function.select(valid, value, zero)?;
+            }
             if mma_input_scalar == ScalarType::TF32 {
-                self.function.float_to_float(masked, ScalarType::TF32)
+                self.function.float_to_float(value, ScalarType::TF32)
             } else {
-                Ok(masked)
+                Ok(value)
             }
         };
 
-        let left = operand(0, &left_mask)?;
-        let right = operand(1, &right_mask)?;
+        let left = operand(0, &left_shape)?;
+        let right = operand(1, &right_shape)?;
 
         let [batch_extent, rows, contracting_extent, columns] = groups.map(|(axes, shape)| {
             axes.iter().map(|&axis| shape[axis].max(1).next_power_of_two() as i64).product::<i64>()
@@ -2520,12 +2814,14 @@ mod tests {
     use ryft_kernels::{
         Grid, GridAxis, KernelCallOperation, KernelCompilationError, KernelContextExtension, KernelDefinition,
         KernelParameter, KernelParameterAccess, MappingExpression, MaskedAtomicAddUpdateOperation, ParameterWindow,
-        TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
+        PeerKernel, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
         WindowMaskOperation,
     };
     use ryft_macros::kernel;
 
-    use crate::kernels::cutile::tests::{cache_update, partial_matmul, private_copy};
+    use crate::kernels::cutile::tests::{
+        cache_update, intrinsic_product, multicast_output, partial_matmul, peer_copy, private_copy, summed_input,
+    };
 
     use super::*;
 
@@ -2716,6 +3012,7 @@ mod tests {
             axes: vec![],
             fixed: vec![],
             validity: vec![],
+            partition: false,
         }
     }
 
@@ -2835,10 +3132,11 @@ mod tests {
     fn slice_body(text: &str, output_rank: usize) -> String {
         let lines = text.lines().collect::<Vec<_>>();
         let entry_lines = &lines[2..lines.len() - 3];
+        let scalar_load = |line: &str| line.contains(" = load_view_tko ") && line.contains("tile=(1),");
         let last_join =
             entry_lines.iter().rposition(|line| line.starts_with("    %") && line.contains(" = join_tokens "));
         let start = match last_join {
-            Some(index) if entry_lines[index - 1].contains(" = load_view_tko ") => index + 2,
+            Some(index) if scalar_load(entry_lines[index - 1]) => index + 2,
             Some(index) => index + 1,
             None => entry_lines
                 .iter()
@@ -2854,9 +3152,12 @@ mod tests {
             entry_lines.len() - 4
         } else {
             let store = entry_lines[entry_lines.len() - 1];
-            let after_weak = store.split_once("store_ptr_tko weak ").unwrap().1;
-            let after_pointers = after_weak.split_once(", ").unwrap().1;
-            let result_value = after_pointers.split_once(", ").unwrap().0;
+            let values = if let Some((_, arguments)) = store.split_once("store_ptr_tko weak ") {
+                arguments.split_once(", ").unwrap().1
+            } else {
+                store.split_once("store_view_tko weak ").unwrap().1
+            };
+            let result_value = values.split_once(", ").unwrap().0;
             let assign_prefix = format!("    {result_value} = ");
             let tuple_prefix = format!("    {result_value}, ");
             let defined_at = entry_lines
@@ -2880,13 +3181,13 @@ mod tests {
         let mut mapping = HashMap::new();
         for (index, line) in entry_lines[..start].iter().enumerate() {
             if let Some(prefix) = line.strip_prefix("    ") {
-                if prefix.contains(" = load_ptr_tko ") {
-                    let next_id = mapping.len();
-                    mapping.insert(prefix.split_once(',').unwrap().0.to_owned(), next_id);
-                } else if prefix.contains(" = load_view_tko ") {
+                if scalar_load(prefix) {
                     let reshape_line = entry_lines[index + 2].strip_prefix("    ").unwrap();
                     let next_id = mapping.len();
                     mapping.insert(reshape_line.split_once(" = ").unwrap().0.to_owned(), next_id);
+                } else if prefix.contains(" = load_ptr_tko ") || prefix.contains(" = load_view_tko ") {
+                    let next_id = mapping.len();
+                    mapping.insert(prefix.split_once(',').unwrap().0.to_owned(), next_id);
                 }
             }
         }
@@ -3238,6 +3539,165 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_with_peers() {
+        let definition = PeerKernel::new(
+            peer_copy(0).definition().clone(),
+            vec![PeerBinding::Input { parameter: 3, source: 0 }, PeerBinding::Output { parameter: 1 }],
+        )
+        .unwrap();
+        let kernel = definition.definition().verify().unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::new();
+        let target = Target::new(10, 0).unwrap();
+        let lowered = lower_with_peers(&kernel, Some(&definition), target, &options, &schedule).unwrap();
+        assert_eq!(&lowered.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(
+            lowered.text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, \
+                      %3: tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>, \
+                      %4: tile<i32>, %5: tile<i32>, %6: tile<ptr<f32>>, %7: tile<i32>, %8: tile<i32>, \
+                      %9: tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>, %10: tile<i32>, %11: tile<i32>) {
+                    %12 = make_token : token
+                    %13 = assume bounded<0, ?>, %4 : tile<i32>
+                    %14 = assume div_by<16>, %3 : tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>
+                    %15 = make_tensor_view %14, shape = [%13], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                        strides=[1], #cuda_tile.ptr_attr<unicast>>
+                    %16 = assume bounded<0, ?>, %10 : tile<i32>
+                    %17 = assume div_by<16>, %9 : tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>
+                    %18 = make_tensor_view %17, shape = [%16], strides = [1] : tile<i32> -> tensor_view<?xf32, \
+                        strides=[1], #cuda_tile.ptr_attr<unicast>>
+                    %19 = constant <i32: 0> : tile<i32>
+                    %20 = make_partition_view %18 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                        #cuda_tile.ptr_attr<unicast>>>
+                    %21, %22 = load_view_tko weak %20[%19] token = %12 : partition_view<tile=(1), \
+                        tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, tile<i32> -> tile<1xf32>, token
+                    %23 = join_tokens %12, %22 : token
+                    %24 = reshape %21 : tile<1xf32> -> tile<f32>
+                    %25 = constant <i32: 0> : tile<i32>
+                    %26 = reshape %24 : tile<f32> -> tile<1xf32>
+                    %27 = make_partition_view %15 : partition_view<tile=(1), tensor_view<?xf32, strides=[1], \
+                        #cuda_tile.ptr_attr<unicast>>>
+                    %28 = store_view_tko weak %26, %27[%25] token = %23 : tile<1xf32>, \
+                        partition_view<tile=(1), tensor_view<?xf32, strides=[1], #cuda_tile.ptr_attr<unicast>>>, \
+                        tile<i32> -> token
+                    return
+                  }
+                }
+            "},
+        );
+
+        // The same physical program remains a valid local kernel when all arguments are supplied directly.
+        let local = lower(&kernel, target, &options, &schedule).unwrap();
+        assert_eq!(&local.bytecode()[8..12], &[13, 3, 0, 0]);
+    }
+
+    #[test]
+    fn test_lower_with_peers_summed_input() {
+        let peer = summed_input::<4, 8>();
+        let kernel = peer.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let module = lower_with_peers(&kernel, Some(&peer), target, &Options::default(), &schedule).unwrap();
+        assert_eq!(module.text().matches("multimem_load_reduce_view_tko").count(), 1);
+        assert_eq!(module.text().matches(" = load_ptr_tko ").count(), 0);
+
+        // Neither an explicitly requested pointer load nor a padded tile may read a multicast mapping.
+        let padded = summed_input::<4, 6>();
+        for (definition, options) in [(&peer, Options::new().with_pointer_loads([1])), (&padded, Options::default())] {
+            let kernel = definition.definition().verify().unwrap();
+            let error = lower_with_peers(&kernel, Some(definition), target, &options, &schedule).unwrap_err();
+            assert!(matches!(error.into_cause(), Error::Unsupported { reason, .. }
+                if reason == "multicast access requires complete aligned power-of-two tiles and partition views"));
+        }
+    }
+
+    #[test]
+    fn test_lower_with_peers_multicast_output() {
+        let peer = multicast_output::<4, 8>();
+        let kernel = peer.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::default();
+        let options = Options::default().with_tma_stores(false);
+        let module = lower_with_peers(&kernel, Some(&peer), target, &options, &schedule).unwrap();
+        assert_eq!(&module.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(
+            module.text(),
+            indoc! {"
+                cuda_tile.module @ryft {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<i32, #cuda_tile.ptr_attr<multicast>>>, %1: tile<i32>, \
+                      %2: tile<i32>) {
+                    %3 = make_token : token
+                    %4 = assume div_by<8>, %1 : tile<i32>
+                    %5 = assume bounded<0, ?>, %4 : tile<i32>
+                    %6 = assume div_by<8>, %5 : tile<i32>
+                    %7 = assume div_by<16>, %0 : tile<ptr<i32, #cuda_tile.ptr_attr<multicast>>>
+                    %8 = make_tensor_view %7, shape = [%6], strides = [1] : tile<i32> -> tensor_view<?xi32, \
+                        strides=[1], #cuda_tile.ptr_attr<multicast>>
+                    %9 = constant <i32: 0> : tile<8xi32>
+                    %10 = make_partition_view %8 : partition_view<tile=(8), tensor_view<?xi32, strides=[1], \
+                        #cuda_tile.ptr_attr<multicast>>>
+                    %11 = constant <i64: 0> : tile<i64>
+                    %12 = trunci %11 : tile<i64> -> tile<i32>
+                    %13 = constant <i32: 8> : tile<i32>
+                    %14 = divi %12, %13 unsigned : tile<i32>
+                    %15 = multimem_store_view_tko %10, %9, %14, %3 {memory_ordering_semantics = 1, \
+                        memory_scope = 2, inbounds = [true]} : (partition_view<tile=(8), tensor_view<?xi32, \
+                        strides=[1], #cuda_tile.ptr_attr<multicast>>>, tile<8xi32>, tile<i32>, token) -> (token)
+                    return
+                  }
+                }
+            "},
+        );
+
+        // A 12-element shard preserves alignment but would require element stores to mask its padding.
+        let padded = multicast_output::<4, 12>();
+        let kernel = padded.definition().verify().unwrap();
+        let error = lower_with_peers(&kernel, Some(&padded), target, &options, &schedule).unwrap_err();
+        assert!(matches!(error.into_cause(), Error::Unsupported { reason, .. }
+            if reason == "multicast access requires complete aligned power-of-two tiles and partition views"));
+
+        // A two-element tile would fit a partition but misalign the second rank's base.
+        let unaligned = multicast_output::<4, 2>();
+        let kernel = unaligned.definition().verify().unwrap();
+        let error = lower_with_peers(&kernel, Some(&unaligned), target, &options, &schedule).unwrap_err();
+        assert!(matches!(error, Error::Unsupported { reason, .. }
+            if reason == "each multicast output shard must occupy a multiple of 16 bytes"));
+    }
+
+    #[test]
+    fn test_lower_with_peers_masked_output() {
+        // Only the destination of this tiled product is remote. Its partial edge tiles use masked pointer stores, which
+        // must retain the classification through the address calculation.
+        let definition = PeerKernel::new(partial_matmul(), vec![PeerBinding::Output { parameter: 2 }]).unwrap();
+        let kernel = definition.definition().verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let lowered =
+            lower_with_peers(&kernel, Some(&definition), target, &Options::default(), &KernelSchedule::new()).unwrap();
+        assert_eq!(&lowered.bytecode()[8..12], &[13, 5, 0, 0]);
+        assert_eq!(lowered.grid(), [4, 1, 1]);
+        let signatures = lowered
+            .text()
+            .lines()
+            .filter_map(|line| line.split_once(" : "))
+            .filter_map(|(_, signature)| signature.contains("ptr_attr<unicast>").then_some(signature))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            signatures,
+            [
+                "tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<ptr<f32, #cuda_tile.ptr_attr<unicast>>> -> tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<1x1xptr<f32, #cuda_tile.ptr_attr<unicast>>> -> \
+                 tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>, tile<32x32xi64> -> \
+                 tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>",
+                "tile<32x32xptr<f32, #cuda_tile.ptr_attr<unicast>>>, tile<32x32xf32>, tile<32x32xi1> -> token",
+            ],
+        );
+    }
+
+    #[test]
     fn test_lower_whole_array_map() {
         let operation = ArrayOperation::Not(NotOperation::new());
         let vector = ArrayType::new_static(DataType::I64, [4096]);
@@ -3381,136 +3841,66 @@ mod tests {
             lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
-                      %4: tile<i32>, %5: tile<ptr<f32>>, %6: tile<i32>, %7: tile<i32>, %8: tile<i32>, %9: tile<i32>) {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, %4: \
+                      tile<i32>, %5: tile<ptr<f32>>, %6: tile<i32>, %7: tile<i32>, %8: tile<i32>, %9: tile<i32>) {
                     %10 = make_token : token
                     %11 = assume div_by<2>, %1 : tile<i32>
                     %12 = assume div_by<2>, %6 : tile<i32>
                     %13 = assume bounded<0, ?>, %11 : tile<i32>
                     %14 = assume div_by<2>, %13 : tile<i32>
                     %15 = assume bounded<0, ?>, %2 : tile<i32>
-                    %16 = assume bounded<0, ?>, %12 : tile<i32>
-                    %17 = assume div_by<2>, %16 : tile<i32>
-                    %18 = assume bounded<0, ?>, %7 : tile<i32>
-                    %19, %20, %21 = get_tile_block_id : tile<i32>
-                    %22 = exti %19 signed : tile<i32> -> tile<i64>
-                    %23 = constant <i64: 3> : tile<i64>
-                    %24 = remi %22, %23 signed : tile<i64>
-                    %25 = constant <i64: 0> : tile<i64>
-                    %26 = cmpi less_than %24, %25, signed : tile<i64> -> tile<i1>
-                    %27 = constant <i1: 0> : tile<i1>
-                    %28 = xori %26, %27 : tile<i1>
-                    %29 = cmpi not_equal %24, %25, signed : tile<i64> -> tile<i1>
-                    %30 = andi %28, %29 : tile<i1>
-                    %31 = addi %24, %23 : tile<i64>
-                    %32 = select %30, %31, %24 : tile<i1>, tile<i64>
-                    %33, %34, %35 = get_tile_block_id : tile<i32>
-                    %36 = exti %33 signed : tile<i32> -> tile<i64>
-                    %37 = constant <i64: 3> : tile<i64>
-                    %38 = divi %36, %37 signed rounding negative_inf : tile<i64>
-                    %39 = constant <i64: 2> : tile<i64>
-                    %40 = remi %38, %39 signed : tile<i64>
-                    %41 = constant <i64: 0> : tile<i64>
-                    %42 = cmpi less_than %40, %41, signed : tile<i64> -> tile<i1>
-                    %43 = constant <i1: 0> : tile<i1>
-                    %44 = xori %42, %43 : tile<i1>
-                    %45 = cmpi not_equal %40, %41, signed : tile<i64> -> tile<i1>
-                    %46 = andi %44, %45 : tile<i1>
-                    %47 = addi %40, %39 : tile<i64>
-                    %48 = select %46, %47, %40 : tile<i1>, tile<i64>
-                    %49 = constant <i64: 1> : tile<i64>
-                    %50 = muli %48, %49 : tile<i64>
+                    %16 = make_tensor_view %0, shape = [%14, %15], strides = [3, 1] : tile<i32> -> \
+                        tensor_view<?x?xf32, strides=[3,1]>
+                    %17 = assume bounded<0, ?>, %12 : tile<i32>
+                    %18 = assume div_by<2>, %17 : tile<i32>
+                    %19 = assume bounded<0, ?>, %7 : tile<i32>
+                    %20 = make_tensor_view %5, shape = [%18, %19], strides = [3, 1] : tile<i32> -> \
+                        tensor_view<?x?xf32, strides=[3,1]>
+                    %21, %22, %23 = get_tile_block_id : tile<i32>
+                    %24 = exti %21 signed : tile<i32> -> tile<i64>
+                    %25 = constant <i64: 3> : tile<i64>
+                    %26 = remi %24, %25 signed : tile<i64>
+                    %27 = constant <i64: 0> : tile<i64>
+                    %28 = cmpi less_than %26, %27, signed : tile<i64> -> tile<i1>
+                    %29 = constant <i1: 0> : tile<i1>
+                    %30 = xori %28, %29 : tile<i1>
+                    %31 = cmpi not_equal %26, %27, signed : tile<i64> -> tile<i1>
+                    %32 = andi %30, %31 : tile<i1>
+                    %33 = addi %26, %25 : tile<i64>
+                    %34 = select %32, %33, %26 : tile<i1>, tile<i64>
+                    %35, %36, %37 = get_tile_block_id : tile<i32>
+                    %38 = exti %35 signed : tile<i32> -> tile<i64>
+                    %39 = constant <i64: 3> : tile<i64>
+                    %40 = divi %38, %39 signed rounding negative_inf : tile<i64>
+                    %41 = constant <i64: 2> : tile<i64>
+                    %42 = remi %40, %41 signed : tile<i64>
+                    %43 = constant <i64: 0> : tile<i64>
+                    %44 = cmpi less_than %42, %43, signed : tile<i64> -> tile<i1>
+                    %45 = constant <i1: 0> : tile<i1>
+                    %46 = xori %44, %45 : tile<i1>
+                    %47 = cmpi not_equal %42, %43, signed : tile<i64> -> tile<i1>
+                    %48 = andi %46, %47 : tile<i1>
+                    %49 = addi %42, %41 : tile<i64>
+                    %50 = select %48, %49, %42 : tile<i1>, tile<i64>
                     %51 = constant <i64: 1> : tile<i64>
-                    %52 = muli %32, %51 : tile<i64>
+                    %52 = muli %50, %51 : tile<i64>
                     %53 = constant <i64: 1> : tile<i64>
-                    %54 = muli %48, %53 : tile<i64>
+                    %54 = muli %34, %53 : tile<i64>
                     %55 = constant <i64: 1> : tile<i64>
-                    %56 = muli %32, %55 : tile<i64>
-                    %57 = iota : tile<1xi64>
-                    %58 = reshape %57 : tile<1xi64> -> tile<1x1xi64>
-                    %59 = reshape %50 : tile<i64> -> tile<1x1xi64>
-                    %60 = addi %59, %58 : tile<1x1xi64>
-                    %61 = iota : tile<1xi64>
-                    %62 = reshape %61 : tile<1xi64> -> tile<1x1xi64>
-                    %63 = reshape %52 : tile<i64> -> tile<1x1xi64>
-                    %64 = addi %63, %62 : tile<1x1xi64>
-                    %65 = constant <i64: 1> : tile<i64>
-                    %66 = reshape %65 : tile<i64> -> tile<1x1xi64>
-                    %67 = cmpi less_than %58, %66, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %68 = constant <i64: 1> : tile<i64>
-                    %69 = addi %50, %68 : tile<i64>
-                    %70 = reshape %69 : tile<i64> -> tile<1x1xi64>
-                    %71 = cmpi less_than %60, %70, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %72 = andi %67, %71 : tile<1x1xi1>
-                    %73 = constant <i64: 1> : tile<i64>
-                    %74 = reshape %73 : tile<i64> -> tile<1x1xi64>
-                    %75 = cmpi less_than %62, %74, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %76 = constant <i64: 1> : tile<i64>
-                    %77 = addi %52, %76 : tile<i64>
-                    %78 = reshape %77 : tile<i64> -> tile<1x1xi64>
-                    %79 = cmpi less_than %64, %78, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %80 = andi %75, %79 : tile<1x1xi1>
-                    %81 = andi %72, %80 : tile<1x1xi1>
-                    %82 = exti %14 signed : tile<i32> -> tile<i64>
-                    %83 = reshape %82 : tile<i64> -> tile<1x1xi64>
-                    %84 = cmpi less_than %60, %83, unsigned : tile<1x1xi64> -> tile<1x1xi1>
-                    %85 = constant <i64: 3> : tile<i64>
-                    %86 = reshape %85 : tile<i64> -> tile<1x1xi64>
-                    %87 = muli %60, %86 : tile<1x1xi64>
-                    %88 = exti %15 signed : tile<i32> -> tile<i64>
-                    %89 = reshape %88 : tile<i64> -> tile<1x1xi64>
-                    %90 = cmpi less_than %64, %89, unsigned : tile<1x1xi64> -> tile<1x1xi1>
-                    %91 = andi %84, %90 : tile<1x1xi1>
-                    %92 = addi %87, %64 : tile<1x1xi64>
-                    %93 = reshape %0 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                    %94 = offset %93, %92 : tile<1x1xptr<f32>>, tile<1x1xi64> -> tile<1x1xptr<f32>>
-                    %95 = andi %91, %81 : tile<1x1xi1>
-                    %96 = constant <f32: 0.0> : tile<f32>
-                    %97 = reshape %96 : tile<f32> -> tile<1x1xf32>
-                    %98, %99 = load_ptr_tko weak %94, %95, %97 token=%10 : \
-                        tile<1x1xptr<f32>>, tile<1x1xi1>, tile<1x1xf32> -> tile<1x1xf32>, token
-                    %100 = join_tokens %10, %99 : token
-                    %101 = iota : tile<1xi64>
-                    %102 = reshape %101 : tile<1xi64> -> tile<1x1xi64>
-                    %103 = reshape %54 : tile<i64> -> tile<1x1xi64>
-                    %104 = addi %103, %102 : tile<1x1xi64>
-                    %105 = iota : tile<1xi64>
-                    %106 = reshape %105 : tile<1xi64> -> tile<1x1xi64>
-                    %107 = reshape %56 : tile<i64> -> tile<1x1xi64>
-                    %108 = addi %107, %106 : tile<1x1xi64>
-                    %109 = constant <i64: 1> : tile<i64>
-                    %110 = reshape %109 : tile<i64> -> tile<1x1xi64>
-                    %111 = cmpi less_than %102, %110, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %112 = constant <i64: 1> : tile<i64>
-                    %113 = addi %54, %112 : tile<i64>
-                    %114 = reshape %113 : tile<i64> -> tile<1x1xi64>
-                    %115 = cmpi less_than %104, %114, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %116 = andi %111, %115 : tile<1x1xi1>
-                    %117 = constant <i64: 1> : tile<i64>
-                    %118 = reshape %117 : tile<i64> -> tile<1x1xi64>
-                    %119 = cmpi less_than %106, %118, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %120 = constant <i64: 1> : tile<i64>
-                    %121 = addi %56, %120 : tile<i64>
-                    %122 = reshape %121 : tile<i64> -> tile<1x1xi64>
-                    %123 = cmpi less_than %108, %122, signed : tile<1x1xi64> -> tile<1x1xi1>
-                    %124 = andi %119, %123 : tile<1x1xi1>
-                    %125 = andi %116, %124 : tile<1x1xi1>
-                    %126 = exti %17 signed : tile<i32> -> tile<i64>
-                    %127 = reshape %126 : tile<i64> -> tile<1x1xi64>
-                    %128 = cmpi less_than %104, %127, unsigned : tile<1x1xi64> -> tile<1x1xi1>
-                    %129 = constant <i64: 3> : tile<i64>
-                    %130 = reshape %129 : tile<i64> -> tile<1x1xi64>
-                    %131 = muli %104, %130 : tile<1x1xi64>
-                    %132 = exti %18 signed : tile<i32> -> tile<i64>
-                    %133 = reshape %132 : tile<i64> -> tile<1x1xi64>
-                    %134 = cmpi less_than %108, %133, unsigned : tile<1x1xi64> -> tile<1x1xi1>
-                    %135 = andi %128, %134 : tile<1x1xi1>
-                    %136 = addi %131, %108 : tile<1x1xi64>
-                    %137 = reshape %5 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                    %138 = offset %137, %136 : tile<1x1xptr<f32>>, tile<1x1xi64> -> tile<1x1xptr<f32>>
-                    %139 = andi %135, %125 : tile<1x1xi1>
-                    %140 = store_ptr_tko weak %138, %98, %139 token=%100 : \
-                        tile<1x1xptr<f32>>, tile<1x1xf32>, tile<1x1xi1> -> token
+                    %56 = muli %50, %55 : tile<i64>
+                    %57 = constant <i64: 1> : tile<i64>
+                    %58 = muli %34, %57 : tile<i64>
+                    %59 = make_partition_view %16 : partition_view<tile=(1x1), tensor_view<?x?xf32, strides=[3,1]>>
+                    %60 = trunci %52 : tile<i64> -> tile<i32>
+                    %61 = trunci %54 : tile<i64> -> tile<i32>
+                    %62, %63 = load_view_tko weak %59[%60, %61] token = %10 : partition_view<tile=(1x1), \
+                        tensor_view<?x?xf32, strides=[3,1]>>, tile<i32> -> tile<1x1xf32>, token
+                    %64 = join_tokens %10, %63 : token
+                    %65 = make_partition_view %20 : partition_view<tile=(1x1), tensor_view<?x?xf32, strides=[3,1]>>
+                    %66 = trunci %56 : tile<i64> -> tile<i32>
+                    %67 = trunci %58 : tile<i64> -> tile<i32>
+                    %68 = store_view_tko weak %62, %65[%66, %67] token = %64 : tile<1x1xf32>, \
+                        partition_view<tile=(1x1), tensor_view<?x?xf32, strides=[3,1]>>, tile<i32> -> token
                     return
                   }
                 }
@@ -3522,21 +3912,33 @@ mod tests {
     fn test_lower_options_and_target_capabilities() {
         let empty_definition = empty_grid_kernel(vec![]);
         let empty = empty_definition.verify().unwrap();
-        let options = Options::default().with_worker_warps(Some(8)).unwrap().with_occupancy(Some(2)).unwrap();
+        let options = Options::default()
+            .with_worker_warps(Some(8))
+            .unwrap()
+            .with_occupancy(Some(2))
+            .unwrap()
+            .with_cluster_size(Some(2))
+            .unwrap();
         let hinted = lower(&empty, default_target(), &options, &KernelSchedule::default()).unwrap();
         assert_eq!(
             hinted.text(),
             indoc! {"
                 cuda_tile.module @ryft {
                   entry @ryft_cutile_kernel() optimization_hints = #cuda_tile.optimization_hints<\
-                      default = {num_worker_warps_per_cta = 8, occupancy = 2}> {
+                      default = {num_cta_in_cga = 2, num_worker_warps_per_cta = 8, occupancy = 2}> {
                     return
                   }
                 }
             "},
         );
 
-        // FP8 element types require `sm_90+`, so `validate_module` inside `lower` admits `sm_90` and rejects `sm_80`.
+        assert!(matches!(
+            lower(&empty, Target::new(8, 0).unwrap(), &options, &KernelSchedule::default()),
+            Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason })
+                if reason == "cooperative CTAs require compute capability 9.0 or newer",
+        ));
+
+        // `FP8` element types require `sm_90+`, so `validate_module` inside `lower` admits `sm_90` and rejects `sm_80`.
         let fp8 = ArrayType::scalar(DataType::F8E4M3FN);
         let fp8_to_f32 = ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F32, false));
         assert_eq!(
@@ -3699,7 +4101,7 @@ mod tests {
     #[test]
     fn test_lower_sequential_grid_mapping_wider_than_i32() {
         // The last window starts at 2^31. Widen the counter before multiplying so the last mask stays false. A product
-        // that wrapped to a negative i32 would pass the signed comparison with its clipped limit.
+        // that wrapped to a negative `i32` would pass the signed comparison with its clipped limit.
         let window = ParameterWindow::ElementStarts {
             block_shape: vec![1],
             boundary: BoundaryPolicy::Masked,
@@ -3820,9 +4222,9 @@ mod tests {
             lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, \
-                      %4: tile<i32>, %5: tile<ptr<f32>>, %6: tile<i32>, %7: tile<i32>, %8: tile<i32>, %9: tile<i32>, \
-                      %10: tile<ptr<f32>>, %11: tile<i32>, %12: tile<i32>, %13: tile<i32>, %14: tile<i32>) {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<i32>, %4: \
+                      tile<i32>, %5: tile<ptr<f32>>, %6: tile<i32>, %7: tile<i32>, %8: tile<i32>, %9: tile<i32>, %10: \
+                      tile<ptr<f32>>, %11: tile<i32>, %12: tile<i32>, %13: tile<i32>, %14: tile<i32>) {
                     %15 = make_token : token
                     %16 = assume div_by<2>, %1 : tile<i32>
                     %17 = assume div_by<4>, %2 : tile<i32>
@@ -3834,342 +4236,166 @@ mod tests {
                     %23 = assume div_by<2>, %22 : tile<i32>
                     %24 = assume bounded<0, ?>, %17 : tile<i32>
                     %25 = assume div_by<4>, %24 : tile<i32>
-                    %26 = assume bounded<0, ?>, %18 : tile<i32>
-                    %27 = assume div_by<4>, %26 : tile<i32>
-                    %28 = assume bounded<0, ?>, %19 : tile<i32>
-                    %29 = assume div_by<2>, %28 : tile<i32>
-                    %30 = assume bounded<0, ?>, %20 : tile<i32>
-                    %31 = assume div_by<2>, %30 : tile<i32>
-                    %32 = assume bounded<0, ?>, %21 : tile<i32>
+                    %26 = make_tensor_view %0, shape = [%23, %25], strides = [4, 1] : tile<i32> -> \
+                        tensor_view<?x?xf32, strides=[4,1]>
+                    %27 = assume bounded<0, ?>, %18 : tile<i32>
+                    %28 = assume div_by<4>, %27 : tile<i32>
+                    %29 = assume bounded<0, ?>, %19 : tile<i32>
+                    %30 = assume div_by<2>, %29 : tile<i32>
+                    %31 = make_tensor_view %5, shape = [%28, %30], strides = [2, 1] : tile<i32> -> \
+                        tensor_view<?x?xf32, strides=[2,1]>
+                    %32 = assume bounded<0, ?>, %20 : tile<i32>
                     %33 = assume div_by<2>, %32 : tile<i32>
-                    %34, %35, %36 = get_tile_block_id : tile<i32>
-                    %37 = exti %34 signed : tile<i32> -> tile<i64>
-                    %38 = constant <i64: 1> : tile<i64>
-                    %39 = remi %37, %38 signed : tile<i64>
-                    %40 = constant <i64: 0> : tile<i64>
-                    %41 = cmpi less_than %39, %40, signed : tile<i64> -> tile<i1>
-                    %42 = constant <i1: 0> : tile<i1>
-                    %43 = xori %41, %42 : tile<i1>
-                    %44 = cmpi not_equal %39, %40, signed : tile<i64> -> tile<i1>
-                    %45 = andi %43, %44 : tile<i1>
-                    %46 = addi %39, %38 : tile<i64>
-                    %47 = select %45, %46, %39 : tile<i1>, tile<i64>
-                    %48, %49, %50 = get_tile_block_id : tile<i32>
-                    %51 = exti %48 signed : tile<i32> -> tile<i64>
-                    %52 = constant <i64: 1> : tile<i64>
-                    %53 = divi %51, %52 signed rounding negative_inf : tile<i64>
-                    %54 = constant <i64: 1> : tile<i64>
-                    %55 = remi %53, %54 signed : tile<i64>
-                    %56 = constant <i64: 0> : tile<i64>
-                    %57 = cmpi less_than %55, %56, signed : tile<i64> -> tile<i1>
-                    %58 = constant <i1: 0> : tile<i1>
-                    %59 = xori %57, %58 : tile<i1>
-                    %60 = cmpi not_equal %55, %56, signed : tile<i64> -> tile<i1>
-                    %61 = andi %59, %60 : tile<i1>
-                    %62 = addi %55, %54 : tile<i64>
-                    %63 = select %61, %62, %55 : tile<i1>, tile<i64>
-                    %64 = constant <i32: 2> : tile<i32>
-                    %65 = constant <i32: 0> : tile<i32>
-                    %66 = constant <i32: 1> : tile<i32>
-                    %67 = constant <i64: 2> : tile<i64>
-                    %68 = muli %63, %67 : tile<i64>
-                    %69 = constant <i64: 2> : tile<i64>
+                    %34 = assume bounded<0, ?>, %21 : tile<i32>
+                    %35 = assume div_by<2>, %34 : tile<i32>
+                    %36 = make_tensor_view %10, shape = [%33, %35], strides = [2, 1] : tile<i32> -> \
+                        tensor_view<?x?xf32, strides=[2,1]>
+                    %37, %38, %39 = get_tile_block_id : tile<i32>
+                    %40 = exti %37 signed : tile<i32> -> tile<i64>
+                    %41 = constant <i64: 1> : tile<i64>
+                    %42 = remi %40, %41 signed : tile<i64>
+                    %43 = constant <i64: 0> : tile<i64>
+                    %44 = cmpi less_than %42, %43, signed : tile<i64> -> tile<i1>
+                    %45 = constant <i1: 0> : tile<i1>
+                    %46 = xori %44, %45 : tile<i1>
+                    %47 = cmpi not_equal %42, %43, signed : tile<i64> -> tile<i1>
+                    %48 = andi %46, %47 : tile<i1>
+                    %49 = addi %42, %41 : tile<i64>
+                    %50 = select %48, %49, %42 : tile<i1>, tile<i64>
+                    %51, %52, %53 = get_tile_block_id : tile<i32>
+                    %54 = exti %51 signed : tile<i32> -> tile<i64>
+                    %55 = constant <i64: 1> : tile<i64>
+                    %56 = divi %54, %55 signed rounding negative_inf : tile<i64>
+                    %57 = constant <i64: 1> : tile<i64>
+                    %58 = remi %56, %57 signed : tile<i64>
+                    %59 = constant <i64: 0> : tile<i64>
+                    %60 = cmpi less_than %58, %59, signed : tile<i64> -> tile<i1>
+                    %61 = constant <i1: 0> : tile<i1>
+                    %62 = xori %60, %61 : tile<i1>
+                    %63 = cmpi not_equal %58, %59, signed : tile<i64> -> tile<i1>
+                    %64 = andi %62, %63 : tile<i1>
+                    %65 = addi %58, %57 : tile<i64>
+                    %66 = select %64, %65, %58 : tile<i1>, tile<i64>
+                    %67 = constant <i32: 2> : tile<i32>
+                    %68 = constant <i32: 0> : tile<i32>
+                    %69 = constant <i32: 1> : tile<i32>
                     %70 = constant <i64: 2> : tile<i64>
-                    %71 = constant <i64: 2> : tile<i64>
-                    %72 = muli %47, %71 : tile<i64>
+                    %71 = muli %66, %70 : tile<i64>
+                    %72 = constant <i64: 2> : tile<i64>
                     %73 = constant <i64: 2> : tile<i64>
-                    %74 = muli %63, %73 : tile<i64>
-                    %75 = constant <i64: 2> : tile<i64>
-                    %76 = muli %47, %75 : tile<i64>
-                    %77 = constant <i64: 0> : tile<i64>
-                    %78 = iota : tile<2xi64>
-                    %79 = reshape %78 : tile<2xi64> -> tile<2x1xi64>
-                    %80 = reshape %68 : tile<i64> -> tile<1x1xi64>
-                    %81 = broadcast %80 : tile<1x1xi64> -> tile<2x1xi64>
-                    %82 = addi %81, %79 : tile<2x1xi64>
-                    %83 = iota : tile<2xi64>
-                    %84 = reshape %83 : tile<2xi64> -> tile<1x2xi64>
-                    %85 = constant <i64: 2> : tile<i64>
-                    %86 = reshape %85 : tile<i64> -> tile<1x1xi64>
-                    %87 = broadcast %86 : tile<1x1xi64> -> tile<2x1xi64>
-                    %88 = cmpi less_than %79, %87, signed : tile<2x1xi64> -> tile<2x1xi1>
-                    %89 = constant <i64: 2> : tile<i64>
-                    %90 = addi %68, %89 : tile<i64>
-                    %91 = reshape %90 : tile<i64> -> tile<1x1xi64>
-                    %92 = broadcast %91 : tile<1x1xi64> -> tile<2x1xi64>
-                    %93 = cmpi less_than %82, %92, signed : tile<2x1xi64> -> tile<2x1xi1>
-                    %94 = andi %88, %93 : tile<2x1xi1>
-                    %95 = constant <i64: 2> : tile<i64>
-                    %96 = reshape %95 : tile<i64> -> tile<1x1xi64>
-                    %97 = broadcast %96 : tile<1x1xi64> -> tile<1x2xi64>
-                    %98 = cmpi less_than %84, %97, signed : tile<1x2xi64> -> tile<1x2xi1>
-                    %99 = constant <i64: 2> : tile<i64>
-                    %100 = broadcast %94 : tile<2x1xi1> -> tile<2x2xi1>
-                    %101 = broadcast %82 : tile<2x1xi64> -> tile<2x2xi64>
-                    %102 = exti %23 signed : tile<i32> -> tile<i64>
+                    %74 = constant <i64: 2> : tile<i64>
+                    %75 = muli %50, %74 : tile<i64>
+                    %76 = constant <i64: 2> : tile<i64>
+                    %77 = muli %66, %76 : tile<i64>
+                    %78 = constant <i64: 2> : tile<i64>
+                    %79 = muli %50, %78 : tile<i64>
+                    %80 = constant <i64: 0> : tile<i64>
+                    %81 = make_partition_view %26 : partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[4,1]>>
+                    %82 = trunci %71 : tile<i64> -> tile<i32>
+                    %83 = constant <i32: 2> : tile<i32>
+                    %84 = divi %82, %83 unsigned : tile<i32>
+                    %85 = constant <i32: 2> : tile<i32>
+                    %86 = make_partition_view %31 : partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[2,1]>>
+                    %87 = constant <i32: 2> : tile<i32>
+                    %88 = trunci %75 : tile<i64> -> tile<i32>
+                    %89 = constant <i32: 2> : tile<i32>
+                    %90 = divi %88, %89 unsigned : tile<i32>
+                    %91 = constant <f32: 0.0> : tile<2x2xf32>
+                    %92 = iota : tile<2xi64>
+                    %93 = reshape %92 : tile<2xi64> -> tile<2x1xi64>
+                    %94 = reshape %77 : tile<i64> -> tile<1x1xi64>
+                    %95 = broadcast %94 : tile<1x1xi64> -> tile<2x1xi64>
+                    %96 = addi %95, %93 : tile<2x1xi64>
+                    %97 = iota : tile<2xi64>
+                    %98 = reshape %97 : tile<2xi64> -> tile<1x2xi64>
+                    %99 = reshape %79 : tile<i64> -> tile<1x1xi64>
+                    %100 = broadcast %99 : tile<1x1xi64> -> tile<1x2xi64>
+                    %101 = addi %100, %98 : tile<1x2xi64>
+                    %102 = constant <i64: 2> : tile<i64>
                     %103 = reshape %102 : tile<i64> -> tile<1x1xi64>
-                    %104 = broadcast %103 : tile<1x1xi64> -> tile<2x2xi64>
-                    %105 = cmpi less_than %101, %104, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                    %106 = constant <i64: 4> : tile<i64>
-                    %107 = reshape %106 : tile<i64> -> tile<1x1xi64>
-                    %108 = broadcast %107 : tile<1x1xi64> -> tile<2x2xi64>
-                    %109 = muli %101, %108 : tile<2x2xi64>
-                    %110 = exti %25 signed : tile<i32> -> tile<i64>
-                    %111 = reshape %110 : tile<i64> -> tile<1x1xi64>
-                    %112 = broadcast %111 : tile<1x1xi64> -> tile<2x2xi64>
-                    %113 = reshape %0 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                    %114 = broadcast %113 : tile<1x1xptr<f32>> -> tile<2x2xptr<f32>>
-                    %115 = constant <f32: 0.0> : tile<f32>
-                    %116 = reshape %115 : tile<f32> -> tile<1x1xf32>
-                    %117 = broadcast %116 : tile<1x1xf32> -> tile<2x2xf32>
-                    %118 = iota : tile<2xi64>
-                    %119 = reshape %118 : tile<2xi64> -> tile<2x1xi64>
-                    %120 = iota : tile<2xi64>
-                    %121 = reshape %120 : tile<2xi64> -> tile<1x2xi64>
-                    %122 = reshape %72 : tile<i64> -> tile<1x1xi64>
-                    %123 = broadcast %122 : tile<1x1xi64> -> tile<1x2xi64>
-                    %124 = addi %123, %121 : tile<1x2xi64>
-                    %125 = constant <i64: 2> : tile<i64>
-                    %126 = reshape %125 : tile<i64> -> tile<1x1xi64>
-                    %127 = broadcast %126 : tile<1x1xi64> -> tile<2x1xi64>
-                    %128 = cmpi less_than %119, %127, signed : tile<2x1xi64> -> tile<2x1xi1>
-                    %129 = constant <i64: 2> : tile<i64>
+                    %104 = broadcast %103 : tile<1x1xi64> -> tile<2x1xi64>
+                    %105 = cmpi less_than %93, %104, signed : tile<2x1xi64> -> tile<2x1xi1>
+                    %106 = constant <i64: 2> : tile<i64>
+                    %107 = addi %77, %106 : tile<i64>
+                    %108 = reshape %107 : tile<i64> -> tile<1x1xi64>
+                    %109 = broadcast %108 : tile<1x1xi64> -> tile<2x1xi64>
+                    %110 = cmpi less_than %96, %109, signed : tile<2x1xi64> -> tile<2x1xi1>
+                    %111 = andi %105, %110 : tile<2x1xi1>
+                    %112 = constant <i64: 2> : tile<i64>
+                    %113 = reshape %112 : tile<i64> -> tile<1x1xi64>
+                    %114 = broadcast %113 : tile<1x1xi64> -> tile<1x2xi64>
+                    %115 = cmpi less_than %98, %114, signed : tile<1x2xi64> -> tile<1x2xi1>
+                    %116 = constant <i64: 2> : tile<i64>
+                    %117 = addi %79, %116 : tile<i64>
+                    %118 = reshape %117 : tile<i64> -> tile<1x1xi64>
+                    %119 = broadcast %118 : tile<1x1xi64> -> tile<1x2xi64>
+                    %120 = cmpi less_than %101, %119, signed : tile<1x2xi64> -> tile<1x2xi1>
+                    %121 = andi %115, %120 : tile<1x2xi1>
+                    %122 = broadcast %111 : tile<2x1xi1> -> tile<2x2xi1>
+                    %123 = broadcast %121 : tile<1x2xi1> -> tile<2x2xi1>
+                    %124 = andi %122, %123 : tile<2x2xi1>
+                    %125 = broadcast %96 : tile<2x1xi64> -> tile<2x2xi64>
+                    %126 = exti %33 signed : tile<i32> -> tile<i64>
+                    %127 = reshape %126 : tile<i64> -> tile<1x1xi64>
+                    %128 = broadcast %127 : tile<1x1xi64> -> tile<2x2xi64>
+                    %129 = cmpi less_than %125, %128, unsigned : tile<2x2xi64> -> tile<2x2xi1>
                     %130 = constant <i64: 2> : tile<i64>
                     %131 = reshape %130 : tile<i64> -> tile<1x1xi64>
-                    %132 = broadcast %131 : tile<1x1xi64> -> tile<1x2xi64>
-                    %133 = cmpi less_than %121, %132, signed : tile<1x2xi64> -> tile<1x2xi1>
-                    %134 = constant <i64: 2> : tile<i64>
-                    %135 = addi %72, %134 : tile<i64>
+                    %132 = broadcast %131 : tile<1x1xi64> -> tile<2x2xi64>
+                    %133 = muli %125, %132 : tile<2x2xi64>
+                    %134 = broadcast %101 : tile<1x2xi64> -> tile<2x2xi64>
+                    %135 = exti %35 signed : tile<i32> -> tile<i64>
                     %136 = reshape %135 : tile<i64> -> tile<1x1xi64>
-                    %137 = broadcast %136 : tile<1x1xi64> -> tile<1x2xi64>
-                    %138 = cmpi less_than %124, %137, signed : tile<1x2xi64> -> tile<1x2xi1>
-                    %139 = andi %133, %138 : tile<1x2xi1>
-                    %140 = broadcast %139 : tile<1x2xi1> -> tile<2x2xi1>
-                    %141 = exti %27 signed : tile<i32> -> tile<i64>
-                    %142 = reshape %141 : tile<i64> -> tile<1x1xi64>
-                    %143 = broadcast %142 : tile<1x1xi64> -> tile<2x2xi64>
-                    %144 = constant <i64: 2> : tile<i64>
-                    %145 = reshape %144 : tile<i64> -> tile<1x1xi64>
-                    %146 = broadcast %145 : tile<1x1xi64> -> tile<2x2xi64>
-                    %147 = broadcast %124 : tile<1x2xi64> -> tile<2x2xi64>
-                    %148 = exti %29 signed : tile<i32> -> tile<i64>
-                    %149 = reshape %148 : tile<i64> -> tile<1x1xi64>
-                    %150 = broadcast %149 : tile<1x1xi64> -> tile<2x2xi64>
-                    %151 = cmpi less_than %147, %150, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                    %152 = reshape %5 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                    %153 = broadcast %152 : tile<1x1xptr<f32>> -> tile<2x2xptr<f32>>
-                    %154 = constant <f32: 0.0> : tile<f32>
-                    %155 = reshape %154 : tile<f32> -> tile<1x1xf32>
-                    %156 = broadcast %155 : tile<1x1xf32> -> tile<2x2xf32>
-                    %157 = iota : tile<2xi32>
-                    %158 = reshape %157 : tile<2xi32> -> tile<2x1xi32>
-                    %159 = iota : tile<2xi32>
-                    %160 = reshape %159 : tile<2xi32> -> tile<1x2xi32>
-                    %161 = iota : tile<2xi32>
-                    %162 = reshape %161 : tile<2xi32> -> tile<2x1xi32>
-                    %163 = iota : tile<2xi32>
-                    %164 = reshape %163 : tile<2xi32> -> tile<1x2xi32>
-                    %165 = constant <i32: 2> : tile<i32>
-                    %166 = reshape %165 : tile<i32> -> tile<1x1xi32>
-                    %167 = broadcast %166 : tile<1x1xi32> -> tile<2x1xi32>
-                    %168 = cmpi less_than %158, %167, signed : tile<2x1xi32> -> tile<2x1xi1>
-                    %169 = constant <i32: 2> : tile<i32>
-                    %170 = reshape %169 : tile<i32> -> tile<1x1xi32>
-                    %171 = broadcast %170 : tile<1x1xi32> -> tile<1x2xi32>
-                    %172 = cmpi less_than %160, %171, signed : tile<1x2xi32> -> tile<1x2xi1>
-                    %173 = broadcast %168 : tile<2x1xi1> -> tile<2x2xi1>
-                    %174 = broadcast %172 : tile<1x2xi1> -> tile<2x2xi1>
-                    %175 = andi %173, %174 : tile<2x2xi1>
-                    %176 = constant <f32: 0.0> : tile<f32>
-                    %177 = reshape %176 : tile<f32> -> tile<1x1xf32>
-                    %178 = broadcast %177 : tile<1x1xf32> -> tile<2x2xf32>
-                    %179 = constant <i32: 2> : tile<i32>
-                    %180 = reshape %179 : tile<i32> -> tile<1x1xi32>
-                    %181 = broadcast %180 : tile<1x1xi32> -> tile<2x1xi32>
-                    %182 = cmpi less_than %162, %181, signed : tile<2x1xi32> -> tile<2x1xi1>
-                    %183 = constant <i32: 2> : tile<i32>
-                    %184 = reshape %183 : tile<i32> -> tile<1x1xi32>
-                    %185 = broadcast %184 : tile<1x1xi32> -> tile<1x2xi32>
-                    %186 = cmpi less_than %164, %185, signed : tile<1x2xi32> -> tile<1x2xi1>
-                    %187 = broadcast %182 : tile<2x1xi1> -> tile<2x2xi1>
-                    %188 = broadcast %186 : tile<1x2xi1> -> tile<2x2xi1>
-                    %189 = andi %187, %188 : tile<2x2xi1>
-                    %190 = constant <f32: 0.0> : tile<f32>
-                    %191 = reshape %190 : tile<f32> -> tile<1x1xf32>
-                    %192 = broadcast %191 : tile<1x1xf32> -> tile<2x2xf32>
-                    %193 = constant <f32: 0.0> : tile<2x2xf32>
-                    %194 = iota : tile<2xi64>
-                    %195 = reshape %194 : tile<2xi64> -> tile<2x1xi64>
-                    %196 = reshape %74 : tile<i64> -> tile<1x1xi64>
-                    %197 = broadcast %196 : tile<1x1xi64> -> tile<2x1xi64>
-                    %198 = addi %197, %195 : tile<2x1xi64>
-                    %199 = iota : tile<2xi64>
-                    %200 = reshape %199 : tile<2xi64> -> tile<1x2xi64>
-                    %201 = reshape %76 : tile<i64> -> tile<1x1xi64>
-                    %202 = broadcast %201 : tile<1x1xi64> -> tile<1x2xi64>
-                    %203 = addi %202, %200 : tile<1x2xi64>
-                    %204 = constant <i64: 2> : tile<i64>
-                    %205 = reshape %204 : tile<i64> -> tile<1x1xi64>
-                    %206 = broadcast %205 : tile<1x1xi64> -> tile<2x1xi64>
-                    %207 = cmpi less_than %195, %206, signed : tile<2x1xi64> -> tile<2x1xi1>
-                    %208 = constant <i64: 2> : tile<i64>
-                    %209 = addi %74, %208 : tile<i64>
-                    %210 = reshape %209 : tile<i64> -> tile<1x1xi64>
-                    %211 = broadcast %210 : tile<1x1xi64> -> tile<2x1xi64>
-                    %212 = cmpi less_than %198, %211, signed : tile<2x1xi64> -> tile<2x1xi1>
-                    %213 = andi %207, %212 : tile<2x1xi1>
-                    %214 = constant <i64: 2> : tile<i64>
-                    %215 = reshape %214 : tile<i64> -> tile<1x1xi64>
-                    %216 = broadcast %215 : tile<1x1xi64> -> tile<1x2xi64>
-                    %217 = cmpi less_than %200, %216, signed : tile<1x2xi64> -> tile<1x2xi1>
-                    %218 = constant <i64: 2> : tile<i64>
-                    %219 = addi %76, %218 : tile<i64>
-                    %220 = reshape %219 : tile<i64> -> tile<1x1xi64>
-                    %221 = broadcast %220 : tile<1x1xi64> -> tile<1x2xi64>
-                    %222 = cmpi less_than %203, %221, signed : tile<1x2xi64> -> tile<1x2xi1>
-                    %223 = andi %217, %222 : tile<1x2xi1>
-                    %224 = broadcast %213 : tile<2x1xi1> -> tile<2x2xi1>
-                    %225 = broadcast %223 : tile<1x2xi1> -> tile<2x2xi1>
-                    %226 = andi %224, %225 : tile<2x2xi1>
-                    %227 = broadcast %198 : tile<2x1xi64> -> tile<2x2xi64>
-                    %228 = exti %31 signed : tile<i32> -> tile<i64>
-                    %229 = reshape %228 : tile<i64> -> tile<1x1xi64>
-                    %230 = broadcast %229 : tile<1x1xi64> -> tile<2x2xi64>
-                    %231 = cmpi less_than %227, %230, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                    %232 = constant <i64: 2> : tile<i64>
-                    %233 = reshape %232 : tile<i64> -> tile<1x1xi64>
-                    %234 = broadcast %233 : tile<1x1xi64> -> tile<2x2xi64>
-                    %235 = muli %227, %234 : tile<2x2xi64>
-                    %236 = broadcast %203 : tile<1x2xi64> -> tile<2x2xi64>
-                    %237 = exti %33 signed : tile<i32> -> tile<i64>
-                    %238 = reshape %237 : tile<i64> -> tile<1x1xi64>
-                    %239 = broadcast %238 : tile<1x1xi64> -> tile<2x2xi64>
-                    %240 = cmpi less_than %236, %239, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                    %241 = andi %231, %240 : tile<2x2xi1>
-                    %242 = addi %235, %236 : tile<2x2xi64>
-                    %243 = reshape %10 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                    %244 = broadcast %243 : tile<1x1xptr<f32>> -> tile<2x2xptr<f32>>
-                    %245 = offset %244, %242 : tile<2x2xptr<f32>>, tile<2x2xi64> -> tile<2x2xptr<f32>>
-                    %246 = andi %241, %226 : tile<2x2xi1>
-                    %247 = constant <f32: 0.0> : tile<f32>
-                    %248 = reshape %247 : tile<f32> -> tile<1x1xf32>
-                    %249 = broadcast %248 : tile<1x1xf32> -> tile<2x2xf32>
-                    %361, %362 = for %250 in (%65 to %64, step %66) : \
-                        tile<i32> iter_values(%251 = %15, %252 = %15) -> (token, token) {
-                      %253 = exti %250 signed : tile<i32> -> tile<i64>
-                      %254 = muli %253, %69 : tile<i64>
-                      %255 = muli %253, %70 : tile<i64>
-                      %256 = cmpi equal %253, %77, signed : tile<i64> -> tile<i1>
-                      %312, %313 = if %256 -> (token, token) {
-                        %257 = constant <f32: 0.0> : tile<2x2xf32>
-                        %258 = iota : tile<2xi64>
-                        %259 = reshape %258 : tile<2xi64> -> tile<2x1xi64>
-                        %260 = reshape %74 : tile<i64> -> tile<1x1xi64>
-                        %261 = broadcast %260 : tile<1x1xi64> -> tile<2x1xi64>
-                        %262 = addi %261, %259 : tile<2x1xi64>
-                        %263 = iota : tile<2xi64>
-                        %264 = reshape %263 : tile<2xi64> -> tile<1x2xi64>
-                        %265 = reshape %76 : tile<i64> -> tile<1x1xi64>
-                        %266 = broadcast %265 : tile<1x1xi64> -> tile<1x2xi64>
-                        %267 = addi %266, %264 : tile<1x2xi64>
-                        %268 = constant <i64: 2> : tile<i64>
-                        %269 = reshape %268 : tile<i64> -> tile<1x1xi64>
-                        %270 = broadcast %269 : tile<1x1xi64> -> tile<2x1xi64>
-                        %271 = cmpi less_than %259, %270, signed : tile<2x1xi64> -> tile<2x1xi1>
-                        %272 = constant <i64: 2> : tile<i64>
-                        %273 = addi %74, %272 : tile<i64>
-                        %274 = reshape %273 : tile<i64> -> tile<1x1xi64>
-                        %275 = broadcast %274 : tile<1x1xi64> -> tile<2x1xi64>
-                        %276 = cmpi less_than %262, %275, signed : tile<2x1xi64> -> tile<2x1xi1>
-                        %277 = andi %271, %276 : tile<2x1xi1>
-                        %278 = constant <i64: 2> : tile<i64>
-                        %279 = reshape %278 : tile<i64> -> tile<1x1xi64>
-                        %280 = broadcast %279 : tile<1x1xi64> -> tile<1x2xi64>
-                        %281 = cmpi less_than %264, %280, signed : tile<1x2xi64> -> tile<1x2xi1>
-                        %282 = constant <i64: 2> : tile<i64>
-                        %283 = addi %76, %282 : tile<i64>
-                        %284 = reshape %283 : tile<i64> -> tile<1x1xi64>
-                        %285 = broadcast %284 : tile<1x1xi64> -> tile<1x2xi64>
-                        %286 = cmpi less_than %267, %285, signed : tile<1x2xi64> -> tile<1x2xi1>
-                        %287 = andi %281, %286 : tile<1x2xi1>
-                        %288 = broadcast %277 : tile<2x1xi1> -> tile<2x2xi1>
-                        %289 = broadcast %287 : tile<1x2xi1> -> tile<2x2xi1>
-                        %290 = andi %288, %289 : tile<2x2xi1>
-                        %291 = broadcast %262 : tile<2x1xi64> -> tile<2x2xi64>
-                        %292 = exti %31 signed : tile<i32> -> tile<i64>
-                        %293 = reshape %292 : tile<i64> -> tile<1x1xi64>
-                        %294 = broadcast %293 : tile<1x1xi64> -> tile<2x2xi64>
-                        %295 = cmpi less_than %291, %294, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                        %296 = constant <i64: 2> : tile<i64>
-                        %297 = reshape %296 : tile<i64> -> tile<1x1xi64>
-                        %298 = broadcast %297 : tile<1x1xi64> -> tile<2x2xi64>
-                        %299 = muli %291, %298 : tile<2x2xi64>
-                        %300 = broadcast %267 : tile<1x2xi64> -> tile<2x2xi64>
-                        %301 = exti %33 signed : tile<i32> -> tile<i64>
-                        %302 = reshape %301 : tile<i64> -> tile<1x1xi64>
-                        %303 = broadcast %302 : tile<1x1xi64> -> tile<2x2xi64>
-                        %304 = cmpi less_than %300, %303, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                        %305 = andi %295, %304 : tile<2x2xi1>
-                        %306 = addi %299, %300 : tile<2x2xi64>
-                        %307 = reshape %10 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
-                        %308 = broadcast %307 : tile<1x1xptr<f32>> -> tile<2x2xptr<f32>>
-                        %309 = offset %308, %306 : tile<2x2xptr<f32>>, tile<2x2xi64> -> tile<2x2xptr<f32>>
-                        %310 = andi %305, %290 : tile<2x2xi1>
-                        %311 = store_ptr_tko weak %309, %257, %310 token=%251 : \
-                            tile<2x2xptr<f32>>, tile<2x2xf32>, tile<2x2xi1> -> token
-                        yield %311, %311 : token, token
+                    %137 = broadcast %136 : tile<1x1xi64> -> tile<2x2xi64>
+                    %138 = cmpi less_than %134, %137, unsigned : tile<2x2xi64> -> tile<2x2xi1>
+                    %139 = andi %129, %138 : tile<2x2xi1>
+                    %140 = addi %133, %134 : tile<2x2xi64>
+                    %141 = reshape %10 : tile<ptr<f32>> -> tile<1x1xptr<f32>>
+                    %142 = broadcast %141 : tile<1x1xptr<f32>> -> tile<2x2xptr<f32>>
+                    %143 = offset %142, %140 : tile<2x2xptr<f32>>, tile<2x2xi64> -> tile<2x2xptr<f32>>
+                    %144 = andi %139, %124 : tile<2x2xi1>
+                    %145 = constant <f32: 0.0> : tile<f32>
+                    %146 = reshape %145 : tile<f32> -> tile<1x1xf32>
+                    %147 = broadcast %146 : tile<1x1xf32> -> tile<2x2xf32>
+                    %182, %183 = for %148 in (%68 to %67, step %69) : tile<i32> iter_values(%149 = %15, %150 = %15) -> \
+                        (token, token) {
+                      %151 = exti %148 signed : tile<i32> -> tile<i64>
+                      %152 = muli %151, %72 : tile<i64>
+                      %153 = muli %151, %73 : tile<i64>
+                      %154 = cmpi equal %151, %80, signed : tile<i64> -> tile<i1>
+                      %164, %165 = if %154 -> (token, token) {
+                        %155 = constant <f32: 0.0> : tile<2x2xf32>
+                        %156 = make_partition_view %36 : partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[2,1]>>
+                        %157 = trunci %77 : tile<i64> -> tile<i32>
+                        %158 = constant <i32: 2> : tile<i32>
+                        %159 = divi %157, %158 unsigned : tile<i32>
+                        %160 = trunci %79 : tile<i64> -> tile<i32>
+                        %161 = constant <i32: 2> : tile<i32>
+                        %162 = divi %160, %161 unsigned : tile<i32>
+                        %163 = store_view_tko weak %155, %156[%159, %162] token = %149 : tile<2x2xf32>, \
+                            partition_view<tile=(2x2), tensor_view<?x?xf32, strides=[2,1]>>, tile<i32> -> token
+                        yield %163, %163 : token, token
                       } else {
-                        yield %251, %252 : token, token
+                        yield %149, %150 : token, token
                       }
-                      %314 = reshape %254 : tile<i64> -> tile<1x1xi64>
-                      %315 = broadcast %314 : tile<1x1xi64> -> tile<1x2xi64>
-                      %316 = addi %315, %84 : tile<1x2xi64>
-                      %317 = addi %254, %99 : tile<i64>
-                      %318 = reshape %317 : tile<i64> -> tile<1x1xi64>
-                      %319 = broadcast %318 : tile<1x1xi64> -> tile<1x2xi64>
-                      %320 = cmpi less_than %316, %319, signed : tile<1x2xi64> -> tile<1x2xi1>
-                      %321 = andi %98, %320 : tile<1x2xi1>
-                      %322 = broadcast %321 : tile<1x2xi1> -> tile<2x2xi1>
-                      %323 = andi %100, %322 : tile<2x2xi1>
-                      %324 = broadcast %316 : tile<1x2xi64> -> tile<2x2xi64>
-                      %325 = cmpi less_than %324, %112, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                      %326 = andi %105, %325 : tile<2x2xi1>
-                      %327 = addi %109, %324 : tile<2x2xi64>
-                      %328 = offset %114, %327 : tile<2x2xptr<f32>>, tile<2x2xi64> -> tile<2x2xptr<f32>>
-                      %329 = andi %326, %323 : tile<2x2xi1>
-                      %330, %331 = load_ptr_tko weak %328, %329, %117 token=%313 : \
-                          tile<2x2xptr<f32>>, tile<2x2xi1>, tile<2x2xf32> -> tile<2x2xf32>, token
-                      %332 = join_tokens %312, %331 : token
-                      %333 = reshape %255 : tile<i64> -> tile<1x1xi64>
-                      %334 = broadcast %333 : tile<1x1xi64> -> tile<2x1xi64>
-                      %335 = addi %334, %119 : tile<2x1xi64>
-                      %336 = addi %255, %129 : tile<i64>
-                      %337 = reshape %336 : tile<i64> -> tile<1x1xi64>
-                      %338 = broadcast %337 : tile<1x1xi64> -> tile<2x1xi64>
-                      %339 = cmpi less_than %335, %338, signed : tile<2x1xi64> -> tile<2x1xi1>
-                      %340 = andi %128, %339 : tile<2x1xi1>
-                      %341 = broadcast %340 : tile<2x1xi1> -> tile<2x2xi1>
-                      %342 = andi %341, %140 : tile<2x2xi1>
-                      %343 = broadcast %335 : tile<2x1xi64> -> tile<2x2xi64>
-                      %344 = cmpi less_than %343, %143, unsigned : tile<2x2xi64> -> tile<2x2xi1>
-                      %345 = muli %343, %146 : tile<2x2xi64>
-                      %346 = andi %344, %151 : tile<2x2xi1>
-                      %347 = addi %345, %147 : tile<2x2xi64>
-                      %348 = offset %153, %347 : tile<2x2xptr<f32>>, tile<2x2xi64> -> tile<2x2xptr<f32>>
-                      %349 = andi %346, %342 : tile<2x2xi1>
-                      %350, %351 = load_ptr_tko weak %348, %349, %156 token=%313 : \
-                          tile<2x2xptr<f32>>, tile<2x2xi1>, tile<2x2xf32> -> tile<2x2xf32>, token
-                      %352 = join_tokens %332, %351 : token
-                      %353 = select %175, %330, %178 : tile<2x2xi1>, tile<2x2xf32>
-                      %354 = select %189, %350, %192 : tile<2x2xi1>, tile<2x2xf32>
-                      %355 = mmaf %353, %354, %193 : tile<2x2xf32>, tile<2x2xf32>, tile<2x2xf32>
-                      %356, %357 = load_ptr_tko weak %245, %246, %249 token=%313 : \
-                          tile<2x2xptr<f32>>, tile<2x2xi1>, tile<2x2xf32> -> tile<2x2xf32>, token
-                      %358 = join_tokens %352, %357 : token
-                      %359 = addf %356, %355 : tile<2x2xf32>
-                      %360 = store_ptr_tko weak %245, %359, %246 token=%358 : \
-                          tile<2x2xptr<f32>>, tile<2x2xf32>, tile<2x2xi1> -> token
-                      continue %360, %360 : token, token
+                      %166 = trunci %152 : tile<i64> -> tile<i32>
+                      %167 = divi %166, %85 unsigned : tile<i32>
+                      %168, %169 = load_view_tko weak %81[%84, %167] token = %165 : partition_view<tile=(2x2), \
+                          tensor_view<?x?xf32, strides=[4,1]>>, tile<i32> -> tile<2x2xf32>, token
+                      %170 = join_tokens %164, %169 : token
+                      %171 = trunci %153 : tile<i64> -> tile<i32>
+                      %172 = divi %171, %87 unsigned : tile<i32>
+                      %173, %174 = load_view_tko weak %86[%172, %90] token = %165 : partition_view<tile=(2x2), \
+                          tensor_view<?x?xf32, strides=[2,1]>>, tile<i32> -> tile<2x2xf32>, token
+                      %175 = join_tokens %170, %174 : token
+                      %176 = mmaf %168, %173, %91 : tile<2x2xf32>, tile<2x2xf32>, tile<2x2xf32>
+                      %177, %178 = load_ptr_tko weak %143, %144, %147 token=%165 : tile<2x2xptr<f32>>, tile<2x2xi1>, \
+                          tile<2x2xf32> -> tile<2x2xf32>, token
+                      %179 = join_tokens %175, %178 : token
+                      %180 = addf %177, %176 : tile<2x2xf32>
+                      %181 = store_ptr_tko weak %143, %180, %144 token=%179 : tile<2x2xptr<f32>>, tile<2x2xf32>, \
+                          tile<2x2xi1> -> token
+                      continue %181, %181 : token, token
                     }
                     return
                   }
@@ -4214,13 +4440,34 @@ mod tests {
         )
         .unwrap();
 
-        let boundary_assertion = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
+        let boundary_assertion: KernelDefinition = KernelDefinition::trace(unchecked_mapping, |_| Ok(())).unwrap();
         let verified = boundary_assertion.verify().unwrap();
         assert!(matches!(
             lower(&verified, default_target(), &Options::default(), &KernelSchedule::default()),
             Err(Error::Unsupported { operation: "kernel_call", reason })
                 if reason == "runtime checks in grid or block mappings require native failure propagation",
         ));
+    }
+
+    #[test]
+    fn test_lower_intrinsics() {
+        let definition = intrinsic_product();
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        let schedule = KernelSchedule::new();
+        let ordinary = lower(&kernel, target, &Options::new(), &schedule).unwrap();
+        let options = Options::new().with_static_shapes(true);
+        let specialized = lower(&kernel, target, &options, &schedule).unwrap();
+        assert_ne!(ordinary.bytecode(), specialized.bytecode());
+        for module in [ordinary, specialized] {
+            assert_eq!(
+                slice_body(module.text(), 2),
+                indoc! {"
+                    %3 = mmaf %1, %2, %0 : tile<64x32xbf16>, tile<32x128xbf16>, tile<64x128xf32>
+                    %4 = fma %3, %0, %0 : tile<64x128xf32>
+                "},
+            );
+        }
     }
 
     #[test]
@@ -4523,6 +4770,10 @@ mod tests {
         enum Index {
             Counter,
             Other,
+            Quotient(i64),
+            Remainder(i64),
+            Affine { stride: i64, offset: i64 },
+            Reversed { last: i64, scale: i64 },
             Select { compare: i64, fallback: i64 },
         }
         let define = |start: Option<i64>, end: i64, step: i64, index: Index| {
@@ -4558,6 +4809,33 @@ mod tests {
                         let selected = match index {
                             Index::Counter => counter.clone(),
                             Index::Other => state[1].clone(),
+                            Index::Quotient(divisor) | Index::Remainder(divisor) => {
+                                let value = context.lift(ArrayIrValue::Array(Array::scalar(divisor)?))?;
+                                let operation = if matches!(index, Index::Quotient(_)) {
+                                    ArrayOperation::Div(DivOperation::new())
+                                } else {
+                                    ArrayOperation::Rem(RemOperation::new())
+                                };
+                                context
+                                    .bind(ArrayIrOperation::from(operation), vec![], &[counter.clone(), value])?
+                                    .remove(0)
+                            }
+                            Index::Affine { stride, offset } => {
+                                let stride = context.lift(ArrayIrValue::Array(Array::scalar(stride)?))?;
+                                let offset = context.lift(ArrayIrValue::Array(Array::scalar(offset)?))?;
+                                let multiply = ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new()));
+                                let add = ArrayIrOperation::from(AddOperation::new());
+                                let base = context.bind(multiply, vec![], &[counter.clone(), stride])?.remove(0);
+                                context.bind(add, vec![], &[base, offset])?.remove(0)
+                            }
+                            Index::Reversed { last, scale } => {
+                                let last = context.lift(ArrayIrValue::Array(Array::scalar(last)?))?;
+                                let scale = context.lift(ArrayIrValue::Array(Array::scalar(scale)?))?;
+                                let subtract = ArrayIrOperation::from(ArrayOperation::Sub(SubOperation::new()));
+                                let multiply = ArrayIrOperation::from(ArrayOperation::Mul(MulOperation::new()));
+                                let base = context.bind(subtract, vec![], &[last, counter.clone()])?.remove(0);
+                                context.bind(multiply, vec![], &[base, scale])?.remove(0)
+                            }
                             Index::Select { compare, fallback } => {
                                 let limit = context.lift(ArrayIrValue::Array(Array::scalar(compare)?))?;
                                 let predicate = context
@@ -4599,6 +4877,11 @@ mod tests {
             (3, 3, Index::Counter, 7i64),
             (2, 3, Index::Counter, 2),
             (0, 3, Index::Counter, 2),
+            (2, 6, Index::Quotient(2), 2),
+            (1, 5, Index::Remainder(3), 1),
+            (0, 2, Index::Affine { stride: 2, offset: 0 }, 2),
+            (0, 3, Index::Affine { stride: -1, offset: 2 }, 0),
+            (1, 4, Index::Reversed { last: 3, scale: 1 }, 0),
             (0, 4, Index::Select { compare: 2, fallback: 2 }, 2),
         ] {
             let definition = define(Some(start), end, 1, index);
@@ -4610,9 +4893,21 @@ mod tests {
         for definition in [
             define(Some(-1), 2, 1, Index::Counter),
             define(Some(0), 4, 1, Index::Counter),
+            define(Some(3), 7, 1, Index::Quotient(2)),
+            define(Some(0), 3, 1, Index::Quotient(0)),
+            // Both endpoints are valid, but the interior iteration at 3 is outside the declared bounds.
+            define(Some(2), 6, 1, Index::Remainder(4)),
+            define(Some(-1), 2, 1, Index::Remainder(3)),
             define(None, 2, 1, Index::Counter),
             define(Some(0), 2, 1, Index::Other),
             define(Some(0), 2, 2, Index::Counter),
+            define(Some(0), 3, 1, Index::Affine { stride: 2, offset: 0 }),
+            define(Some(0), 2, 1, Index::Affine { stride: -1, offset: 3 }),
+            // A wrapped multiplication or addition could bring the final value back into the valid range.
+            define(Some(-1), 0, 1, Index::Reversed { last: i64::MAX, scale: 0 }),
+            define(Some(2), 3, 1, Index::Affine { stride: i64::MIN, offset: 1 }),
+            define(Some(-1), 0, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
+            define(Some(1), 2, 1, Index::Affine { stride: i64::MIN, offset: i64::MIN }),
             define(Some(0), 4, 1, Index::Select { compare: 2, fallback: 3 }),
             define(Some(0), 4, 1, Index::Select { compare: 4, fallback: 2 }),
             define(Some(0), 4, 1, Index::Select { compare: -1, fallback: -1 }),
@@ -4639,7 +4934,106 @@ mod tests {
         let product = lowered(&definition);
         assert_eq!(product.grid(), [4, 1, 1]);
         assert_eq!(product.text().matches(" = for ").count(), 1);
+        assert_eq!(product.text().matches(" = if ").count(), 0);
         assert_eq!(product.text().matches(" = mmaf ").count(), 1);
+    }
+
+    #[test]
+    fn test_lower_dimension_decoding_unrolled_matmul() {
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [2, 2])] out: &mut Array,
+        ) {
+            let left_tiles = left.tiles([2, 2]).pad(0.0);
+            let right_tiles = right.tiles([2, 2]).pad(0.0);
+            let mut total = zeros::<f32>([2, 2]);
+            #[unroll(2)]
+            for step in 1..4 {
+                total += left_tiles.load([0, step]).dot(right_tiles.load([step, 0]));
+            }
+            out.store(total);
+        }
+
+        // The first two columns are skipped. The final group has one iteration even when its tile is complete.
+        for depth in [7, 8] {
+            let left = Array::matrix(2, depth, (1..=2 * depth).map(|i| i as f32).collect()).unwrap();
+            let right = Array::matrix(depth, 2, vec![1.0f32; depth * 2]).unwrap();
+            let definition = product::definition(&left.r#type(), &right.r#type()).unwrap();
+            let expected = if depth == 7 { vec![25.0f32, 25.0, 60.0, 60.0] } else { vec![33.0, 33.0, 81.0, 81.0] };
+            let output = Array::matrix(2, 2, expected).unwrap();
+            let module = lowered(&definition);
+            assert_eq!(definition.interpret(vec![left, right], 1), Ok(vec![output]));
+            assert_eq!(module.text().matches(" = for ").count(), 2);
+            assert_eq!(module.text().matches(" = mmaf ").count(), 3);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 8 { 6 } else { 0 });
+            assert_eq!(module.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 0 } else { 6 });
+
+            // The right operand uses pointers. An incomplete left tile must keep its mask too. Independent loads across
+            // the two products in the first group all depend on the same preceding store token.
+            let options = Options::default().with_pointer_loads([1]);
+            let verified = definition.verify().unwrap();
+            let mixed = lower(&verified, Target::new(10, 0).unwrap(), &options, &KernelSchedule::default()).unwrap();
+            assert_eq!(mixed.text().matches(" = load_view_tko ").count(), if depth == 8 { 3 } else { 0 });
+            assert_eq!(mixed.text().matches(" = load_ptr_tko ").count(), if depth == 8 { 3 } else { 6 });
+            assert_eq!(mixed.text().matches(" = store_view_tko ").count(), 1);
+            let tokens = mixed
+                .text()
+                .lines()
+                .filter(|line| line.contains(" = load_"))
+                .map(|line| line.split_once("token").unwrap().1.split_once(" : ").unwrap().0.replace(' ', ""))
+                .collect::<Vec<_>>();
+            assert_eq!(tokens.len(), 6);
+            assert!(tokens[..4].iter().all(|token| token == &tokens[0]));
+        }
+    }
+
+    #[test]
+    fn test_lower_dimension_decoding_grouped_products() {
+        #[kernel(crate = "ryft_kernels")]
+        fn product(
+            #[input(data_type = F32, rank = 2)] left: &Array,
+            #[input(data_type = F32, rank = 2)] right: &Array,
+            #[output(data_type = F32, shape = [2, 2])] out: &mut Array,
+        ) {
+            let a = left.tiles([2, 2]).pad(0.0);
+            let b = right.tiles([2, 2]).pad(0.0);
+            let mut total = zeros::<f32>([2, 2]);
+            #[unroll(2)]
+            for step in 0..4 {
+                let first = a.load([0, 2 * step]).dot(b.load([2 * step, 0]));
+                let second = a.load([0, 1 + 2 * step]).dot(b.load([1 + 2 * step, 0]));
+                total += first;
+                total += second;
+            }
+            out.store(total);
+        }
+
+        // The unroll factor and the two explicit products both contribute a scale and an offset. Only the second
+        // product of the second iteration can reach tile seven.
+        for depth in [14, 16] {
+            let left = ArrayType::new_static(DataType::F32, [2, depth]);
+            let right = ArrayType::new_static(DataType::F32, [depth, 2]);
+            let definition = product::definition(&left, &right).unwrap();
+            let module = lowered(&definition);
+            assert_eq!(module.text().matches(" = mmaf ").count(), 4);
+            assert_eq!(module.text().matches(" = load_view_tko ").count(), if depth == 16 { 8 } else { 6 });
+        }
+    }
+
+    #[test]
+    fn test_lower_pointer_loads_invalid_parameter() {
+        // A scalar, a vector, a mutable matrix and a missing parameter.
+        let kernel = cache_update();
+        let verified = kernel.verify().unwrap();
+        let target = Target::new(10, 0).unwrap();
+        for index in 0..4 {
+            let options = Options::default().with_pointer_loads([index]);
+            let error = lower(&verified, target, &options, &KernelSchedule::default()).unwrap_err();
+            assert!(matches!(error, Error::Invalid { message }
+                if message == format!("pointer loads require a read-only matrix at parameter {index}")));
+        }
     }
 
     #[test]
@@ -4815,7 +5209,7 @@ mod tests {
             "},
         );
 
-        // FP8 storage lacks direct Tile IR addition, so additive updates require explicit widening.
+        // `FP8` storage lacks direct Tile IR addition, so additive updates require explicit widening.
         let fp8_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -5483,7 +5877,7 @@ mod tests {
     fn test_lower_while() {
         // Three iterations multiply the carried value by the scale and add the offset, which becomes one fused
         // operation, then store the result and carry what a load of it returns. The offset and the scale are read once
-        // before the loop, and the loop carries the value and both memory tokens.
+        // before the loop, which carries the three arrays and the memory token.
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let parameters = vec![
             whole(&r#type, KernelParameterAccess::ReadOnly),
@@ -5524,8 +5918,8 @@ mod tests {
             lowered(&definition).text(),
             indoc! {"
                 cuda_tile.module @ryft {
-                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, \
-                      %4: tile<i32>, %5: tile<i32>, %6: tile<ptr<f32>>, %7: tile<i32>, %8: tile<i32>) {
+                  entry @ryft_cutile_kernel(%0: tile<ptr<f32>>, %1: tile<i32>, %2: tile<i32>, %3: tile<ptr<f32>>, %4: \
+                      tile<i32>, %5: tile<i32>, %6: tile<ptr<f32>>, %7: tile<i32>, %8: tile<i32>) {
                     %9 = make_token : token
                     %10 = assume div_by<4>, %1 : tile<i32>
                     %11 = assume div_by<4>, %4 : tile<i32>
@@ -5536,187 +5930,275 @@ mod tests {
                     %16 = assume div_by<4>, %15 : tile<i32>
                     %17 = assume bounded<0, ?>, %12 : tile<i32>
                     %18 = assume div_by<4>, %17 : tile<i32>
-                    %19 = constant <i64: 0> : tile<i64>
-                    %20 = iota : tile<4xi64>
-                    %21 = constant <i64: 0> : tile<i64>
-                    %22 = reshape %21 : tile<i64> -> tile<1xi64>
-                    %23 = broadcast %22 : tile<1xi64> -> tile<4xi64>
-                    %24 = addi %23, %20 : tile<4xi64>
-                    %25 = constant <i64: 4> : tile<i64>
-                    %26 = reshape %25 : tile<i64> -> tile<1xi64>
-                    %27 = broadcast %26 : tile<1xi64> -> tile<4xi64>
-                    %28 = cmpi less_than %20, %27, signed : tile<4xi64> -> tile<4xi1>
-                    %29 = constant <i64: 0> : tile<i64>
-                    %30 = constant <i64: 4> : tile<i64>
-                    %31 = addi %29, %30 : tile<i64>
-                    %32 = reshape %31 : tile<i64> -> tile<1xi64>
-                    %33 = broadcast %32 : tile<1xi64> -> tile<4xi64>
-                    %34 = cmpi less_than %24, %33, signed : tile<4xi64> -> tile<4xi1>
-                    %35 = andi %28, %34 : tile<4xi1>
-                    %36 = exti %18 signed : tile<i32> -> tile<i64>
-                    %37 = reshape %36 : tile<i64> -> tile<1xi64>
-                    %38 = broadcast %37 : tile<1xi64> -> tile<4xi64>
-                    %39 = cmpi less_than %24, %38, unsigned : tile<4xi64> -> tile<4xi1>
-                    %40 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                    %41 = broadcast %40 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                    %42 = offset %41, %24 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                    %43 = andi %39, %35 : tile<4xi1>
-                    %44 = constant <f32: 0.0> : tile<f32>
-                    %45 = reshape %44 : tile<f32> -> tile<1xf32>
-                    %46 = broadcast %45 : tile<1xf32> -> tile<4xf32>
-                    %47, %48 = load_ptr_tko weak %42, %43, %46 token=%9 : \
+                    %19 = iota : tile<4xi64>
+                    %20 = constant <i64: 0> : tile<i64>
+                    %21 = reshape %20 : tile<i64> -> tile<1xi64>
+                    %22 = broadcast %21 : tile<1xi64> -> tile<4xi64>
+                    %23 = addi %22, %19 : tile<4xi64>
+                    %24 = constant <i64: 4> : tile<i64>
+                    %25 = reshape %24 : tile<i64> -> tile<1xi64>
+                    %26 = broadcast %25 : tile<1xi64> -> tile<4xi64>
+                    %27 = cmpi less_than %19, %26, signed : tile<4xi64> -> tile<4xi1>
+                    %28 = constant <i64: 0> : tile<i64>
+                    %29 = constant <i64: 4> : tile<i64>
+                    %30 = addi %28, %29 : tile<i64>
+                    %31 = reshape %30 : tile<i64> -> tile<1xi64>
+                    %32 = broadcast %31 : tile<1xi64> -> tile<4xi64>
+                    %33 = cmpi less_than %23, %32, signed : tile<4xi64> -> tile<4xi1>
+                    %34 = andi %27, %33 : tile<4xi1>
+                    %35 = exti %18 signed : tile<i32> -> tile<i64>
+                    %36 = reshape %35 : tile<i64> -> tile<1xi64>
+                    %37 = broadcast %36 : tile<1xi64> -> tile<4xi64>
+                    %38 = cmpi less_than %23, %37, unsigned : tile<4xi64> -> tile<4xi1>
+                    %39 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
+                    %40 = broadcast %39 : tile<1xptr<f32>> -> tile<4xptr<f32>>
+                    %41 = offset %40, %23 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                    %42 = andi %38, %34 : tile<4xi1>
+                    %43 = constant <f32: 0.0> : tile<f32>
+                    %44 = reshape %43 : tile<f32> -> tile<1xf32>
+                    %45 = broadcast %44 : tile<1xf32> -> tile<4xf32>
+                    %46, %47 = load_ptr_tko weak %41, %42, %45 token=%9 : \
                         tile<4xptr<f32>>, tile<4xi1>, tile<4xf32> -> tile<4xf32>, token
-                    %49 = join_tokens %9, %48 : token
-                    %50 = iota : tile<4xi64>
-                    %51 = constant <i64: 0> : tile<i64>
-                    %52 = reshape %51 : tile<i64> -> tile<1xi64>
-                    %53 = broadcast %52 : tile<1xi64> -> tile<4xi64>
-                    %54 = addi %53, %50 : tile<4xi64>
-                    %55 = constant <i64: 4> : tile<i64>
-                    %56 = reshape %55 : tile<i64> -> tile<1xi64>
-                    %57 = broadcast %56 : tile<1xi64> -> tile<4xi64>
-                    %58 = cmpi less_than %50, %57, signed : tile<4xi64> -> tile<4xi1>
-                    %59 = constant <i64: 0> : tile<i64>
-                    %60 = constant <i64: 4> : tile<i64>
-                    %61 = addi %59, %60 : tile<i64>
-                    %62 = reshape %61 : tile<i64> -> tile<1xi64>
-                    %63 = broadcast %62 : tile<1xi64> -> tile<4xi64>
-                    %64 = cmpi less_than %54, %63, signed : tile<4xi64> -> tile<4xi1>
-                    %65 = andi %58, %64 : tile<4xi1>
-                    %66 = exti %14 signed : tile<i32> -> tile<i64>
-                    %67 = reshape %66 : tile<i64> -> tile<1xi64>
-                    %68 = broadcast %67 : tile<1xi64> -> tile<4xi64>
-                    %69 = cmpi less_than %54, %68, unsigned : tile<4xi64> -> tile<4xi1>
-                    %70 = reshape %0 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                    %71 = broadcast %70 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                    %72 = offset %71, %54 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                    %73 = andi %69, %65 : tile<4xi1>
-                    %74 = constant <f32: 0.0> : tile<f32>
-                    %75 = reshape %74 : tile<f32> -> tile<1xf32>
-                    %76 = broadcast %75 : tile<1xf32> -> tile<4xf32>
-                    %77, %78 = load_ptr_tko weak %72, %73, %76 token=%9 : \
+                    %48 = join_tokens %9, %47 : token
+                    %49 = iota : tile<4xi64>
+                    %50 = constant <i64: 0> : tile<i64>
+                    %51 = reshape %50 : tile<i64> -> tile<1xi64>
+                    %52 = broadcast %51 : tile<1xi64> -> tile<4xi64>
+                    %53 = addi %52, %49 : tile<4xi64>
+                    %54 = constant <i64: 4> : tile<i64>
+                    %55 = reshape %54 : tile<i64> -> tile<1xi64>
+                    %56 = broadcast %55 : tile<1xi64> -> tile<4xi64>
+                    %57 = cmpi less_than %49, %56, signed : tile<4xi64> -> tile<4xi1>
+                    %58 = constant <i64: 0> : tile<i64>
+                    %59 = constant <i64: 4> : tile<i64>
+                    %60 = addi %58, %59 : tile<i64>
+                    %61 = reshape %60 : tile<i64> -> tile<1xi64>
+                    %62 = broadcast %61 : tile<1xi64> -> tile<4xi64>
+                    %63 = cmpi less_than %53, %62, signed : tile<4xi64> -> tile<4xi1>
+                    %64 = andi %57, %63 : tile<4xi1>
+                    %65 = exti %14 signed : tile<i32> -> tile<i64>
+                    %66 = reshape %65 : tile<i64> -> tile<1xi64>
+                    %67 = broadcast %66 : tile<1xi64> -> tile<4xi64>
+                    %68 = cmpi less_than %53, %67, unsigned : tile<4xi64> -> tile<4xi1>
+                    %69 = reshape %0 : tile<ptr<f32>> -> tile<1xptr<f32>>
+                    %70 = broadcast %69 : tile<1xptr<f32>> -> tile<4xptr<f32>>
+                    %71 = offset %70, %53 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                    %72 = andi %68, %64 : tile<4xi1>
+                    %73 = constant <f32: 0.0> : tile<f32>
+                    %74 = reshape %73 : tile<f32> -> tile<1xf32>
+                    %75 = broadcast %74 : tile<1xf32> -> tile<4xf32>
+                    %76, %77 = load_ptr_tko weak %71, %72, %75 token=%9 : \
                         tile<4xptr<f32>>, tile<4xi1>, tile<4xf32> -> tile<4xf32>, token
-                    %79 = join_tokens %49, %78 : token
-                    %80 = iota : tile<4xi64>
-                    %81 = constant <i64: 0> : tile<i64>
-                    %82 = reshape %81 : tile<i64> -> tile<1xi64>
-                    %83 = broadcast %82 : tile<1xi64> -> tile<4xi64>
-                    %84 = addi %83, %80 : tile<4xi64>
-                    %85 = constant <i64: 4> : tile<i64>
-                    %86 = reshape %85 : tile<i64> -> tile<1xi64>
-                    %87 = broadcast %86 : tile<1xi64> -> tile<4xi64>
-                    %88 = cmpi less_than %80, %87, signed : tile<4xi64> -> tile<4xi1>
-                    %89 = constant <i64: 0> : tile<i64>
-                    %90 = constant <i64: 4> : tile<i64>
-                    %91 = addi %89, %90 : tile<i64>
-                    %92 = reshape %91 : tile<i64> -> tile<1xi64>
-                    %93 = broadcast %92 : tile<1xi64> -> tile<4xi64>
-                    %94 = cmpi less_than %84, %93, signed : tile<4xi64> -> tile<4xi1>
-                    %95 = andi %88, %94 : tile<4xi1>
-                    %96 = exti %16 signed : tile<i32> -> tile<i64>
-                    %97 = reshape %96 : tile<i64> -> tile<1xi64>
-                    %98 = broadcast %97 : tile<1xi64> -> tile<4xi64>
-                    %99 = cmpi less_than %84, %98, unsigned : tile<4xi64> -> tile<4xi1>
-                    %100 = reshape %3 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                    %101 = broadcast %100 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                    %102 = offset %101, %84 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                    %103 = andi %99, %95 : tile<4xi1>
-                    %104 = constant <f32: 0.0> : tile<f32>
-                    %105 = reshape %104 : tile<f32> -> tile<1xf32>
-                    %106 = broadcast %105 : tile<1xf32> -> tile<4xf32>
-                    %107, %108 = load_ptr_tko weak %102, %103, %106 token=%9 : \
+                    %78 = join_tokens %48, %77 : token
+                    %79 = iota : tile<4xi64>
+                    %80 = constant <i64: 0> : tile<i64>
+                    %81 = reshape %80 : tile<i64> -> tile<1xi64>
+                    %82 = broadcast %81 : tile<1xi64> -> tile<4xi64>
+                    %83 = addi %82, %79 : tile<4xi64>
+                    %84 = constant <i64: 4> : tile<i64>
+                    %85 = reshape %84 : tile<i64> -> tile<1xi64>
+                    %86 = broadcast %85 : tile<1xi64> -> tile<4xi64>
+                    %87 = cmpi less_than %79, %86, signed : tile<4xi64> -> tile<4xi1>
+                    %88 = constant <i64: 0> : tile<i64>
+                    %89 = constant <i64: 4> : tile<i64>
+                    %90 = addi %88, %89 : tile<i64>
+                    %91 = reshape %90 : tile<i64> -> tile<1xi64>
+                    %92 = broadcast %91 : tile<1xi64> -> tile<4xi64>
+                    %93 = cmpi less_than %83, %92, signed : tile<4xi64> -> tile<4xi1>
+                    %94 = andi %87, %93 : tile<4xi1>
+                    %95 = exti %16 signed : tile<i32> -> tile<i64>
+                    %96 = reshape %95 : tile<i64> -> tile<1xi64>
+                    %97 = broadcast %96 : tile<1xi64> -> tile<4xi64>
+                    %98 = cmpi less_than %83, %97, unsigned : tile<4xi64> -> tile<4xi1>
+                    %99 = reshape %3 : tile<ptr<f32>> -> tile<1xptr<f32>>
+                    %100 = broadcast %99 : tile<1xptr<f32>> -> tile<4xptr<f32>>
+                    %101 = offset %100, %83 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                    %102 = andi %98, %94 : tile<4xi1>
+                    %103 = constant <f32: 0.0> : tile<f32>
+                    %104 = reshape %103 : tile<f32> -> tile<1xf32>
+                    %105 = broadcast %104 : tile<1xf32> -> tile<4xf32>
+                    %106, %107 = load_ptr_tko weak %101, %102, %105 token=%9 : \
                         tile<4xptr<f32>>, tile<4xi1>, tile<4xf32> -> tile<4xf32>, token
-                    %109 = join_tokens %79, %108 : token
-                    %110 = constant <i1: 1> : tile<i1>
-                    %111 = constant <i32: 3> : tile<i32>
-                    %112 = constant <i32: 0> : tile<i32>
-                    %113 = constant <i32: 1> : tile<i32>
-                    %192, %193, %194, %195, %196, %197 = for %114 in (%112 to %111, step %113) : \
-                        tile<i32> iter_values(%115 = %19, %116 = %47, %117 = %77, %118 = %107, %119 = %110, \
-                        %120 = %109) -> (tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, tile<i1>, token) {
-                      %186, %187, %188, %189, %190, %191 = if %119 -> \
-                          (tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, tile<i1>, token) {
-                        %121 = constant <i64: 3> : tile<i64>
-                        %122 = cmpi less_than %115, %121, signed : tile<i64> -> tile<i1>
-                        %181, %182, %183, %184, %185 = if %122 -> \
-                            (tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, token) {
-                          %123 = constant <i64: 1> : tile<i64>
-                          %124 = fma %116, %117, %118 : tile<4xf32>
-                          %125 = iota : tile<4xi64>
-                          %126 = constant <i64: 0> : tile<i64>
-                          %127 = reshape %126 : tile<i64> -> tile<1xi64>
-                          %128 = broadcast %127 : tile<1xi64> -> tile<4xi64>
-                          %129 = addi %128, %125 : tile<4xi64>
-                          %130 = constant <i64: 4> : tile<i64>
-                          %131 = reshape %130 : tile<i64> -> tile<1xi64>
-                          %132 = broadcast %131 : tile<1xi64> -> tile<4xi64>
-                          %133 = cmpi less_than %125, %132, signed : tile<4xi64> -> tile<4xi1>
-                          %134 = constant <i64: 0> : tile<i64>
-                          %135 = constant <i64: 4> : tile<i64>
-                          %136 = addi %134, %135 : tile<i64>
-                          %137 = reshape %136 : tile<i64> -> tile<1xi64>
-                          %138 = broadcast %137 : tile<1xi64> -> tile<4xi64>
-                          %139 = cmpi less_than %129, %138, signed : tile<4xi64> -> tile<4xi1>
-                          %140 = andi %133, %139 : tile<4xi1>
-                          %141 = exti %18 signed : tile<i32> -> tile<i64>
-                          %142 = reshape %141 : tile<i64> -> tile<1xi64>
-                          %143 = broadcast %142 : tile<1xi64> -> tile<4xi64>
-                          %144 = cmpi less_than %129, %143, unsigned : tile<4xi64> -> tile<4xi1>
-                          %145 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                          %146 = broadcast %145 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                          %147 = offset %146, %129 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                          %148 = andi %144, %140 : tile<4xi1>
-                          %149 = store_ptr_tko weak %147, %124, %148 token=%120 : \
-                              tile<4xptr<f32>>, tile<4xf32>, tile<4xi1> -> token
-                          %150 = iota : tile<4xi64>
-                          %151 = constant <i64: 0> : tile<i64>
-                          %152 = reshape %151 : tile<i64> -> tile<1xi64>
-                          %153 = broadcast %152 : tile<1xi64> -> tile<4xi64>
-                          %154 = addi %153, %150 : tile<4xi64>
-                          %155 = constant <i64: 4> : tile<i64>
-                          %156 = reshape %155 : tile<i64> -> tile<1xi64>
-                          %157 = broadcast %156 : tile<1xi64> -> tile<4xi64>
-                          %158 = cmpi less_than %150, %157, signed : tile<4xi64> -> tile<4xi1>
-                          %159 = constant <i64: 0> : tile<i64>
-                          %160 = constant <i64: 4> : tile<i64>
-                          %161 = addi %159, %160 : tile<i64>
-                          %162 = reshape %161 : tile<i64> -> tile<1xi64>
-                          %163 = broadcast %162 : tile<1xi64> -> tile<4xi64>
-                          %164 = cmpi less_than %154, %163, signed : tile<4xi64> -> tile<4xi1>
-                          %165 = andi %158, %164 : tile<4xi1>
-                          %166 = exti %18 signed : tile<i32> -> tile<i64>
-                          %167 = reshape %166 : tile<i64> -> tile<1xi64>
-                          %168 = broadcast %167 : tile<1xi64> -> tile<4xi64>
-                          %169 = cmpi less_than %154, %168, unsigned : tile<4xi64> -> tile<4xi1>
-                          %170 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
-                          %171 = broadcast %170 : tile<1xptr<f32>> -> tile<4xptr<f32>>
-                          %172 = offset %171, %154 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
-                          %173 = andi %169, %165 : tile<4xi1>
-                          %174 = constant <f32: 0.0> : tile<f32>
-                          %175 = reshape %174 : tile<f32> -> tile<1xf32>
-                          %176 = broadcast %175 : tile<1xf32> -> tile<4xf32>
-                          %177, %178 = load_ptr_tko weak %172, %173, %176 token=%149 : \
-                              tile<4xptr<f32>>, tile<4xi1>, tile<4xf32> -> tile<4xf32>, token
-                          %179 = join_tokens %149, %178 : token
-                          %180 = addi %115, %123 : tile<i64>
-                          yield %180, %177, %117, %118, %179 : tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, token
-                        } else {
-                          yield %115, %116, %117, %118, %120 : tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, token
-                        }
-                        yield %181, %182, %183, %184, %122, %185 : \
-                            tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, tile<i1>, token
-                      } else {
-                        yield %115, %116, %117, %118, %119, %120 : \
-                            tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, tile<i1>, token
-                      }
-                      continue %186, %187, %188, %189, %190, %191 : \
-                          tile<i64>, tile<4xf32>, tile<4xf32>, tile<4xf32>, tile<i1>, token
+                    %108 = join_tokens %78, %107 : token
+                    %109 = constant <i32: 3> : tile<i32>
+                    %110 = constant <i32: 0> : tile<i32>
+                    %111 = constant <i32: 1> : tile<i32>
+                    %112 = iota : tile<4xi64>
+                    %113 = constant <i64: 0> : tile<i64>
+                    %114 = reshape %113 : tile<i64> -> tile<1xi64>
+                    %115 = broadcast %114 : tile<1xi64> -> tile<4xi64>
+                    %116 = addi %115, %112 : tile<4xi64>
+                    %117 = constant <i64: 4> : tile<i64>
+                    %118 = reshape %117 : tile<i64> -> tile<1xi64>
+                    %119 = broadcast %118 : tile<1xi64> -> tile<4xi64>
+                    %120 = cmpi less_than %112, %119, signed : tile<4xi64> -> tile<4xi1>
+                    %121 = constant <i64: 0> : tile<i64>
+                    %122 = constant <i64: 4> : tile<i64>
+                    %123 = addi %121, %122 : tile<i64>
+                    %124 = reshape %123 : tile<i64> -> tile<1xi64>
+                    %125 = broadcast %124 : tile<1xi64> -> tile<4xi64>
+                    %126 = cmpi less_than %116, %125, signed : tile<4xi64> -> tile<4xi1>
+                    %127 = andi %120, %126 : tile<4xi1>
+                    %128 = exti %18 signed : tile<i32> -> tile<i64>
+                    %129 = reshape %128 : tile<i64> -> tile<1xi64>
+                    %130 = broadcast %129 : tile<1xi64> -> tile<4xi64>
+                    %131 = cmpi less_than %116, %130, unsigned : tile<4xi64> -> tile<4xi1>
+                    %132 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
+                    %133 = broadcast %132 : tile<1xptr<f32>> -> tile<4xptr<f32>>
+                    %134 = offset %133, %116 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                    %135 = andi %131, %127 : tile<4xi1>
+                    %136 = iota : tile<4xi64>
+                    %137 = constant <i64: 0> : tile<i64>
+                    %138 = reshape %137 : tile<i64> -> tile<1xi64>
+                    %139 = broadcast %138 : tile<1xi64> -> tile<4xi64>
+                    %140 = addi %139, %136 : tile<4xi64>
+                    %141 = constant <i64: 4> : tile<i64>
+                    %142 = reshape %141 : tile<i64> -> tile<1xi64>
+                    %143 = broadcast %142 : tile<1xi64> -> tile<4xi64>
+                    %144 = cmpi less_than %136, %143, signed : tile<4xi64> -> tile<4xi1>
+                    %145 = constant <i64: 0> : tile<i64>
+                    %146 = constant <i64: 4> : tile<i64>
+                    %147 = addi %145, %146 : tile<i64>
+                    %148 = reshape %147 : tile<i64> -> tile<1xi64>
+                    %149 = broadcast %148 : tile<1xi64> -> tile<4xi64>
+                    %150 = cmpi less_than %140, %149, signed : tile<4xi64> -> tile<4xi1>
+                    %151 = andi %144, %150 : tile<4xi1>
+                    %152 = exti %18 signed : tile<i32> -> tile<i64>
+                    %153 = reshape %152 : tile<i64> -> tile<1xi64>
+                    %154 = broadcast %153 : tile<1xi64> -> tile<4xi64>
+                    %155 = cmpi less_than %140, %154, unsigned : tile<4xi64> -> tile<4xi1>
+                    %156 = reshape %6 : tile<ptr<f32>> -> tile<1xptr<f32>>
+                    %157 = broadcast %156 : tile<1xptr<f32>> -> tile<4xptr<f32>>
+                    %158 = offset %157, %140 : tile<4xptr<f32>>, tile<4xi64> -> tile<4xptr<f32>>
+                    %159 = andi %155, %151 : tile<4xi1>
+                    %160 = constant <f32: 0.0> : tile<f32>
+                    %161 = reshape %160 : tile<f32> -> tile<1xf32>
+                    %162 = broadcast %161 : tile<1xf32> -> tile<4xf32>
+                    %173, %174, %175, %176 = for %163 in (%110 to %109, step %111) : tile<i32> \
+                        iter_values(%164 = %46, %165 = %76, %166 = %106, %167 = %108) -> \
+                        (tile<4xf32>, tile<4xf32>, tile<4xf32>, token) {
+                      %168 = fma %164, %165, %166 : tile<4xf32>
+                      %169 = store_ptr_tko weak %134, %168, %135 token=%167 : \
+                          tile<4xptr<f32>>, tile<4xf32>, tile<4xi1> -> token
+                      %170, %171 = load_ptr_tko weak %158, %159, %162 token=%169 : \
+                          tile<4xptr<f32>>, tile<4xi1>, tile<4xf32> -> tile<4xf32>, token
+                      %172 = join_tokens %169, %171 : token
+                      continue %170, %165, %166, %172 : tile<4xf32>, tile<4xf32>, tile<4xf32>, token
                     }
                     return
                   }
                 }
             "},
         );
+    }
+
+    #[test]
+    fn test_lower_while_induction() {
+        let define = |start: Option<i64>, end: i64, checked: bool| {
+            let scalar = ArrayType::scalar(DataType::I64);
+            let parameters =
+                vec![whole(&scalar, KernelParameterAccess::ReadOnly), whole(&scalar, KernelParameterAccess::WriteOnly)];
+            let call = KernelCallOperation::from_windows(Grid::empty(), parameters, vec![]).unwrap();
+            KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let input = references[0].read()?;
+                let index = match start {
+                    Some(start) => context.lift(ArrayIrValue::Array(Array::scalar(start)?))?,
+                    None => input.clone(),
+                };
+                let outputs = context.while_loop(
+                    2,
+                    vec![input, index],
+                    |condition, state| {
+                        let end = condition.lift(ArrayIrValue::Array(Array::scalar(end)?))?;
+                        let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
+                        let predicate =
+                            condition.bind(ArrayIrOperation::from(compare), vec![], &[state[1].clone(), end])?;
+                        if checked {
+                            condition.bind(AssertOperation::<ArrayIrType>::new("index"), vec![], &predicate)?;
+                        }
+                        Ok(predicate[0].clone())
+                    },
+                    |body, state| {
+                        let total = body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &state)?;
+                        let one = body.lift(ArrayIrValue::Array(Array::scalar(1i64)?))?;
+                        let next =
+                            body.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &[state[1].clone(), one])?;
+                        Ok(vec![total[0].clone(), next[0].clone()])
+                    },
+                )?;
+
+                // Consume both the total and the final index, which need not equal the condition's upper bound.
+                let result = context.bind(ArrayIrOperation::from(AddOperation::new()), vec![], &outputs)?;
+                references[1].write(&result[0])
+            })
+            .unwrap()
+        };
+
+        let input = Array::scalar(7i64).unwrap();
+
+        // Truncating the loop at two steps and starting beyond its upper bound both change the final index.
+        for (limit, trips, end, result) in [(9, 2, 5, 19i64), (1, 0, 3, 10)] {
+            let definition = define(Some(3), limit, false);
+            assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![Array::scalar(result).unwrap()]));
+            assert_eq!(
+                slice_body(lowered(&definition).text(), 0),
+                format!(
+                    indoc! {"
+                        %1 = constant <i32: {}> : tile<i32>
+                        %2 = constant <i32: 0> : tile<i32>
+                        %3 = constant <i32: 1> : tile<i32>
+                        %4 = constant <i64: 3> : tile<i64>
+                        %5 = for %6 in (%2 to %1, step %3) : tile<i32> iter_values(%7 = %0) -> (tile<i64>) {{
+                          %8 = exti %6 signed : tile<i32> -> tile<i64>
+                          %9 = addi %8, %4 : tile<i64>
+                          %10 = addi %7, %9 : tile<i64>
+                          continue %10 : tile<i64>
+                        }}
+                        %11 = constant <i64: {}> : tile<i64>
+                        %12 = addi %5, %11 : tile<i64>
+                    "},
+                    trips, end,
+                ),
+            );
+        }
+
+        let dynamic = define(None, 8, false);
+        assert_eq!(dynamic.interpret(vec![input], 1), Ok(vec![Array::scalar(22i64).unwrap()]));
+        assert_eq!(lowered(&dynamic).text().matches(" = if ").count(), 2);
+
+        // An additional predicate effect must still reach normal admission even for a static trip count.
+        let checked = define(Some(3), 9, true);
+        assert_eq!(rejection(&checked), ("assert", "runtime assertions require native failure propagation".into()));
+    }
+
+    #[test]
+    fn test_lower_while_invariant_product() {
+        #[kernel(crate = "ryft_kernels")]
+        fn sum(
+            #[input(data_type = F32, rank = 0)] left: &Array,
+            #[input(data_type = F32, rank = 0)] right: &Array,
+            #[input(data_type = F32, rank = 0)] initial: &Array,
+            #[output(data_type = F32, shape = [])] result: &mut Array,
+        ) {
+            let product = left.load() * right.load();
+            let mut total = initial.load();
+            for _step in 0..1 {
+                total += product;
+            }
+            result.store(total);
+        }
+
+        // The product overflows before the first iteration. Contraction could make the first sum finite.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let definition = sum::definition(&scalar, &scalar, &scalar).unwrap();
+        let inputs = [f32::MAX, 2.0, -f32::MAX].map(|value| Array::scalar(value).unwrap());
+        assert_eq!(definition.interpret(inputs.into(), 1), Ok(vec![Array::scalar(f32::INFINITY).unwrap()]));
+
+        let module = lowered(&definition);
+        assert_eq!(module.text().matches(" = mulf ").count(), 1);
+        assert_eq!(module.text().matches(" = addf ").count(), 1);
+        assert_eq!(module.text().matches(" = fma ").count(), 0);
     }
 
     #[test]
@@ -6053,7 +6535,9 @@ mod tests {
                 rejection(&definition),
                 (
                     "scratch",
-                    "scratch requires dense unsharded row-major F32 device arrays with alignment at most 16".into()
+                    "scratch requires dense unsharded row-major F16, BF16 or F32 device arrays with \
+                     alignment at most 16"
+                        .into()
                 ),
             );
         }
@@ -7140,7 +7624,7 @@ mod tests {
                 if reason == "`bf16` atomic addition requires CUDA target `sm_90` or newer",
         ));
 
-        // Narrow integer and FP8 element types are rejected by both atomic addition carriers.
+        // Narrow integer and `FP8` element types are rejected by both atomic addition carriers.
         let atomic_reason =
             "atomic addition requires 32/64-bit integer or `f16`, `bf16`, `f32`, or `f64` elements".to_owned();
         for (data_type, scalar) in [
@@ -7728,7 +8212,7 @@ mod tests {
                 if reason == "non-uniform array literals are not yet supported",
         ));
 
-        // Floating-point fill values bitcast exact integer bits so signed zeros, NaN payloads, and FP8 bytes are
+        // Floating-point fill values bitcast exact integer bits so signed zeros, NaN payloads, and `FP8` bytes are
         // preserved verbatim.
         for (value, shape, expected) in [
             (
@@ -8426,43 +8910,44 @@ mod tests {
             )
             .unwrap(),
             indoc! {"
-                %2 = iota : tile<1xi32>
-                %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-                %4 = iota : tile<2xi32>
-                %5 = reshape %4 : tile<2xi32> -> tile<1x2xi32>
-                %6 = iota : tile<2xi32>
-                %7 = reshape %6 : tile<2xi32> -> tile<2x1xi32>
-                %8 = iota : tile<1xi32>
-                %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-                %10 = constant <i32: 1> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %13 = constant <i32: 2> : tile<i32>
-                %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-                %15 = broadcast %14 : tile<1x1xi32> -> tile<1x2xi32>
-                %16 = cmpi less_than %5, %15, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %17 = broadcast %12 : tile<1x1xi1> -> tile<1x2xi1>
-                %18 = andi %17, %16 : tile<1x2xi1>
-                %19 = constant <f16: 0.0> : tile<f16>
-                %20 = reshape %19 : tile<f16> -> tile<1x1xf16>
-                %21 = broadcast %20 : tile<1x1xf16> -> tile<1x2xf16>
-                %22 = select %18, %0, %21 : tile<1x2xi1>, tile<1x2xf16>
-                %23 = constant <i32: 2> : tile<i32>
-                %24 = reshape %23 : tile<i32> -> tile<1x1xi32>
-                %25 = broadcast %24 : tile<1x1xi32> -> tile<2x1xi32>
-                %26 = cmpi less_than %7, %25, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %27 = constant <i32: 1> : tile<i32>
-                %28 = reshape %27 : tile<i32> -> tile<1x1xi32>
-                %29 = cmpi less_than %9, %28, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %30 = broadcast %29 : tile<1x1xi1> -> tile<2x1xi1>
-                %31 = andi %26, %30 : tile<2x1xi1>
-                %32 = constant <f16: 0.0> : tile<f16>
-                %33 = reshape %32 : tile<f16> -> tile<1x1xf16>
-                %34 = broadcast %33 : tile<1x1xf16> -> tile<2x1xf16>
-                %35 = select %31, %1, %34 : tile<2x1xi1>, tile<2x1xf16>
-                %36 = constant <f32: 0.0> : tile<1x1xf32>
-                %37 = mmaf %22, %35, %36 : tile<1x2xf16>, tile<2x1xf16>, tile<1x1xf32>
-                %38 = ftof %37 : tile<1x1xf32> -> tile<1x1xf16>
+                %2 = constant <f32: 0.0> : tile<1x1xf32>
+                %3 = mmaf %0, %1, %2 : tile<1x2xf16>, tile<2x1xf16>, tile<1x1xf32>
+                %4 = ftof %3 : tile<1x1xf32> -> tile<1x1xf16>
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lowering_array_dot_padding() {
+        // Both physical vectors have a fourth lane. Preserve the zero fill on the contraction axis.
+        let vector = ArrayType::new_static(DataType::F32, [3]);
+        let inner = DotOperation::new(DotDimensionNumbers::inner_product());
+        assert_eq!(
+            array_body(ArrayOperation::Dot(inner), &[vector.clone(), vector]).unwrap(),
+            indoc! {"
+                %2 = iota : tile<4xi32>
+                %3 = constant <i32: 3> : tile<i32>
+                %4 = reshape %3 : tile<i32> -> tile<1xi32>
+                %5 = broadcast %4 : tile<1xi32> -> tile<4xi32>
+                %6 = cmpi less_than %2, %5, signed : tile<4xi32> -> tile<4xi1>
+                %7 = constant <f32: 0.0> : tile<f32>
+                %8 = reshape %7 : tile<f32> -> tile<1xf32>
+                %9 = broadcast %8 : tile<1xf32> -> tile<4xf32>
+                %10 = select %6, %0, %9 : tile<4xi1>, tile<4xf32>
+                %11 = iota : tile<4xi32>
+                %12 = constant <i32: 3> : tile<i32>
+                %13 = reshape %12 : tile<i32> -> tile<1xi32>
+                %14 = broadcast %13 : tile<1xi32> -> tile<4xi32>
+                %15 = cmpi less_than %11, %14, signed : tile<4xi32> -> tile<4xi1>
+                %16 = constant <f32: 0.0> : tile<f32>
+                %17 = reshape %16 : tile<f32> -> tile<1xf32>
+                %18 = broadcast %17 : tile<1xf32> -> tile<4xf32>
+                %19 = select %15, %1, %18 : tile<4xi1>, tile<4xf32>
+                %20 = reshape %10 : tile<4xf32> -> tile<1x4xf32>
+                %21 = reshape %19 : tile<4xf32> -> tile<4x1xf32>
+                %22 = constant <f32: 0.0> : tile<1x1xf32>
+                %23 = mmaf %20, %21, %22 : tile<1x4xf32>, tile<4x1xf32>, tile<1x1xf32>
+                %24 = reshape %23 : tile<1x1xf32> -> tile<f32>
             "},
         );
     }
@@ -8477,38 +8962,10 @@ mod tests {
             )
             .unwrap(),
             indoc! {"
-                %2 = iota : tile<1xi32>
-                %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-                %4 = iota : tile<1xi32>
-                %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-                %6 = iota : tile<1xi32>
-                %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-                %8 = iota : tile<1xi32>
-                %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-                %10 = constant <i32: 1> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %13 = constant <i32: 1> : tile<i32>
-                %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-                %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %16 = andi %12, %15 : tile<1x1xi1>
-                %17 = constant <f32: 0.0> : tile<f32>
-                %18 = reshape %17 : tile<f32> -> tile<1x1xf32>
-                %19 = select %16, %0, %18 : tile<1x1xi1>, tile<1x1xf32>
-                %20 = ftof %19 : tile<1x1xf32> -> tile<1x1xtf32>
-                %21 = constant <i32: 1> : tile<i32>
-                %22 = reshape %21 : tile<i32> -> tile<1x1xi32>
-                %23 = cmpi less_than %7, %22, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %24 = constant <i32: 1> : tile<i32>
-                %25 = reshape %24 : tile<i32> -> tile<1x1xi32>
-                %26 = cmpi less_than %9, %25, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %27 = andi %23, %26 : tile<1x1xi1>
-                %28 = constant <f32: 0.0> : tile<f32>
-                %29 = reshape %28 : tile<f32> -> tile<1x1xf32>
-                %30 = select %27, %1, %29 : tile<1x1xi1>, tile<1x1xf32>
-                %31 = ftof %30 : tile<1x1xf32> -> tile<1x1xtf32>
-                %32 = constant <f32: 0.0> : tile<1x1xf32>
-                %33 = mmaf %20, %31, %32 : tile<1x1xtf32>, tile<1x1xtf32>, tile<1x1xf32>
+                %2 = ftof %0 : tile<1x1xf32> -> tile<1x1xtf32>
+                %3 = ftof %1 : tile<1x1xf32> -> tile<1x1xtf32>
+                %4 = constant <f32: 0.0> : tile<1x1xf32>
+                %5 = mmaf %2, %3, %4 : tile<1x1xtf32>, tile<1x1xtf32>, tile<1x1xf32>
             "},
         );
 
@@ -8520,38 +8977,10 @@ mod tests {
             let dot = ArrayOperation::Dot(DotOperation::matmul().with_precision(precision));
             let expected = format!(
                 indoc! {"
-                    %2 = iota : tile<1xi32>
-                    %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-                    %4 = iota : tile<1xi32>
-                    %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-                    %6 = iota : tile<1xi32>
-                    %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-                    %8 = iota : tile<1xi32>
-                    %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-                    %10 = constant <i32: 1> : tile<i32>
-                    %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                    %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-                    %13 = constant <i32: 1> : tile<i32>
-                    %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-                    %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
-                    %16 = andi %12, %15 : tile<1x1xi1>
-                    %17 = ftof %0 : tile<1x1xf32> -> tile<1x1x{element}>
-                    %18 = constant <{element}: 0.0> : tile<{element}>
-                    %19 = reshape %18 : tile<{element}> -> tile<1x1x{element}>
-                    %20 = select %16, %17, %19 : tile<1x1xi1>, tile<1x1x{element}>
-                    %21 = constant <i32: 1> : tile<i32>
-                    %22 = reshape %21 : tile<i32> -> tile<1x1xi32>
-                    %23 = cmpi less_than %7, %22, signed : tile<1x1xi32> -> tile<1x1xi1>
-                    %24 = constant <i32: 1> : tile<i32>
-                    %25 = reshape %24 : tile<i32> -> tile<1x1xi32>
-                    %26 = cmpi less_than %9, %25, signed : tile<1x1xi32> -> tile<1x1xi1>
-                    %27 = andi %23, %26 : tile<1x1xi1>
-                    %28 = ftof %1 : tile<1x1xf32> -> tile<1x1x{element}>
-                    %29 = constant <{element}: 0.0> : tile<{element}>
-                    %30 = reshape %29 : tile<{element}> -> tile<1x1x{element}>
-                    %31 = select %27, %28, %30 : tile<1x1xi1>, tile<1x1x{element}>
-                    %32 = constant <f32: 0.0> : tile<1x1xf32>
-                    %33 = mmaf %20, %31, %32 : tile<1x1x{element}>, tile<1x1x{element}>, tile<1x1xf32>
+                    %2 = ftof %0 : tile<1x1xf32> -> tile<1x1x{element}>
+                    %3 = ftof %1 : tile<1x1xf32> -> tile<1x1x{element}>
+                    %4 = constant <f32: 0.0> : tile<1x1xf32>
+                    %5 = mmaf %2, %3, %4 : tile<1x1x{element}>, tile<1x1x{element}>, tile<1x1xf32>
                 "},
                 element = element,
             );
@@ -8567,37 +8996,9 @@ mod tests {
             )
             .unwrap(),
             indoc! {"
-                %2 = iota : tile<1xi32>
-                %3 = reshape %2 : tile<1xi32> -> tile<1x1xi32>
-                %4 = iota : tile<1xi32>
-                %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-                %6 = iota : tile<1xi32>
-                %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-                %8 = iota : tile<1xi32>
-                %9 = reshape %8 : tile<1xi32> -> tile<1x1xi32>
-                %10 = constant <i32: 1> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = cmpi less_than %3, %11, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %13 = constant <i32: 1> : tile<i32>
-                %14 = reshape %13 : tile<i32> -> tile<1x1xi32>
-                %15 = cmpi less_than %5, %14, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %16 = andi %12, %15 : tile<1x1xi1>
-                %17 = constant <bf16: 0.0> : tile<bf16>
-                %18 = reshape %17 : tile<bf16> -> tile<1x1xbf16>
-                %19 = select %16, %0, %18 : tile<1x1xi1>, tile<1x1xbf16>
-                %20 = constant <i32: 1> : tile<i32>
-                %21 = reshape %20 : tile<i32> -> tile<1x1xi32>
-                %22 = cmpi less_than %7, %21, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %23 = constant <i32: 1> : tile<i32>
-                %24 = reshape %23 : tile<i32> -> tile<1x1xi32>
-                %25 = cmpi less_than %9, %24, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %26 = andi %22, %25 : tile<1x1xi1>
-                %27 = constant <bf16: 0.0> : tile<bf16>
-                %28 = reshape %27 : tile<bf16> -> tile<1x1xbf16>
-                %29 = select %26, %1, %28 : tile<1x1xi1>, tile<1x1xbf16>
-                %30 = constant <f32: 0.0> : tile<1x1xf32>
-                %31 = mmaf %19, %29, %30 : tile<1x1xbf16>, tile<1x1xbf16>, tile<1x1xf32>
-                %32 = ftof %31 : tile<1x1xf32> -> tile<1x1xbf16>
+                %2 = constant <f32: 0.0> : tile<1x1xf32>
+                %3 = mmaf %0, %1, %2 : tile<1x1xbf16>, tile<1x1xbf16>, tile<1x1xf32>
+                %4 = ftof %3 : tile<1x1xf32> -> tile<1x1xbf16>
             "},
         );
     }
@@ -8609,65 +9010,9 @@ mod tests {
         assert_eq!(
             array_body(ArrayOperation::Dot(DotOperation::new(batched)), &[bf16_batched.clone(), bf16_batched]).unwrap(),
             indoc! {"
-                %2 = iota : tile<2xi32>
-                %3 = reshape %2 : tile<2xi32> -> tile<2x1x1xi32>
-                %4 = iota : tile<2xi32>
-                %5 = reshape %4 : tile<2xi32> -> tile<1x2x1xi32>
-                %6 = iota : tile<2xi32>
-                %7 = reshape %6 : tile<2xi32> -> tile<1x1x2xi32>
-                %8 = iota : tile<2xi32>
-                %9 = reshape %8 : tile<2xi32> -> tile<2x1x1xi32>
-                %10 = iota : tile<2xi32>
-                %11 = reshape %10 : tile<2xi32> -> tile<1x2x1xi32>
-                %12 = iota : tile<2xi32>
-                %13 = reshape %12 : tile<2xi32> -> tile<1x1x2xi32>
-                %14 = constant <i32: 2> : tile<i32>
-                %15 = reshape %14 : tile<i32> -> tile<1x1x1xi32>
-                %16 = broadcast %15 : tile<1x1x1xi32> -> tile<2x1x1xi32>
-                %17 = cmpi less_than %3, %16, signed : tile<2x1x1xi32> -> tile<2x1x1xi1>
-                %18 = constant <i32: 2> : tile<i32>
-                %19 = reshape %18 : tile<i32> -> tile<1x1x1xi32>
-                %20 = broadcast %19 : tile<1x1x1xi32> -> tile<1x2x1xi32>
-                %21 = cmpi less_than %5, %20, signed : tile<1x2x1xi32> -> tile<1x2x1xi1>
-                %22 = broadcast %17 : tile<2x1x1xi1> -> tile<2x2x1xi1>
-                %23 = broadcast %21 : tile<1x2x1xi1> -> tile<2x2x1xi1>
-                %24 = andi %22, %23 : tile<2x2x1xi1>
-                %25 = constant <i32: 2> : tile<i32>
-                %26 = reshape %25 : tile<i32> -> tile<1x1x1xi32>
-                %27 = broadcast %26 : tile<1x1x1xi32> -> tile<1x1x2xi32>
-                %28 = cmpi less_than %7, %27, signed : tile<1x1x2xi32> -> tile<1x1x2xi1>
-                %29 = broadcast %24 : tile<2x2x1xi1> -> tile<2x2x2xi1>
-                %30 = broadcast %28 : tile<1x1x2xi1> -> tile<2x2x2xi1>
-                %31 = andi %29, %30 : tile<2x2x2xi1>
-                %32 = constant <bf16: 0.0> : tile<bf16>
-                %33 = reshape %32 : tile<bf16> -> tile<1x1x1xbf16>
-                %34 = broadcast %33 : tile<1x1x1xbf16> -> tile<2x2x2xbf16>
-                %35 = select %31, %0, %34 : tile<2x2x2xi1>, tile<2x2x2xbf16>
-                %36 = constant <i32: 2> : tile<i32>
-                %37 = reshape %36 : tile<i32> -> tile<1x1x1xi32>
-                %38 = broadcast %37 : tile<1x1x1xi32> -> tile<2x1x1xi32>
-                %39 = cmpi less_than %9, %38, signed : tile<2x1x1xi32> -> tile<2x1x1xi1>
-                %40 = constant <i32: 2> : tile<i32>
-                %41 = reshape %40 : tile<i32> -> tile<1x1x1xi32>
-                %42 = broadcast %41 : tile<1x1x1xi32> -> tile<1x2x1xi32>
-                %43 = cmpi less_than %11, %42, signed : tile<1x2x1xi32> -> tile<1x2x1xi1>
-                %44 = broadcast %39 : tile<2x1x1xi1> -> tile<2x2x1xi1>
-                %45 = broadcast %43 : tile<1x2x1xi1> -> tile<2x2x1xi1>
-                %46 = andi %44, %45 : tile<2x2x1xi1>
-                %47 = constant <i32: 2> : tile<i32>
-                %48 = reshape %47 : tile<i32> -> tile<1x1x1xi32>
-                %49 = broadcast %48 : tile<1x1x1xi32> -> tile<1x1x2xi32>
-                %50 = cmpi less_than %13, %49, signed : tile<1x1x2xi32> -> tile<1x1x2xi1>
-                %51 = broadcast %46 : tile<2x2x1xi1> -> tile<2x2x2xi1>
-                %52 = broadcast %50 : tile<1x1x2xi1> -> tile<2x2x2xi1>
-                %53 = andi %51, %52 : tile<2x2x2xi1>
-                %54 = constant <bf16: 0.0> : tile<bf16>
-                %55 = reshape %54 : tile<bf16> -> tile<1x1x1xbf16>
-                %56 = broadcast %55 : tile<1x1x1xbf16> -> tile<2x2x2xbf16>
-                %57 = select %53, %1, %56 : tile<2x2x2xi1>, tile<2x2x2xbf16>
-                %58 = constant <f32: 0.0> : tile<2x2x2xf32>
-                %59 = mmaf %35, %57, %58 : tile<2x2x2xbf16>, tile<2x2x2xbf16>, tile<2x2x2xf32>
-                %60 = ftof %59 : tile<2x2x2xf32> -> tile<2x2x2xbf16>
+                %2 = constant <f32: 0.0> : tile<2x2x2xf32>
+                %3 = mmaf %0, %1, %2 : tile<2x2x2xbf16>, tile<2x2x2xbf16>, tile<2x2x2xf32>
+                %4 = ftof %3 : tile<2x2x2xf32> -> tile<2x2x2xbf16>
             "},
         );
 
@@ -8679,44 +9024,10 @@ mod tests {
             )
             .unwrap(),
             indoc! {"
-                %2 = iota : tile<2xi32>
-                %3 = reshape %2 : tile<2xi32> -> tile<2x1xi32>
-                %4 = iota : tile<1xi32>
-                %5 = reshape %4 : tile<1xi32> -> tile<1x1xi32>
-                %6 = iota : tile<1xi32>
-                %7 = reshape %6 : tile<1xi32> -> tile<1x1xi32>
-                %8 = iota : tile<2xi32>
-                %9 = reshape %8 : tile<2xi32> -> tile<1x2xi32>
-                %10 = constant <i32: 2> : tile<i32>
-                %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-                %12 = broadcast %11 : tile<1x1xi32> -> tile<2x1xi32>
-                %13 = cmpi less_than %3, %12, signed : tile<2x1xi32> -> tile<2x1xi1>
-                %14 = constant <i32: 1> : tile<i32>
-                %15 = reshape %14 : tile<i32> -> tile<1x1xi32>
-                %16 = cmpi less_than %5, %15, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %17 = broadcast %16 : tile<1x1xi1> -> tile<2x1xi1>
-                %18 = andi %13, %17 : tile<2x1xi1>
-                %19 = constant <f32: 0.0> : tile<f32>
-                %20 = reshape %19 : tile<f32> -> tile<1x1xf32>
-                %21 = broadcast %20 : tile<1x1xf32> -> tile<2x1xf32>
-                %22 = select %18, %0, %21 : tile<2x1xi1>, tile<2x1xf32>
-                %23 = constant <i32: 1> : tile<i32>
-                %24 = reshape %23 : tile<i32> -> tile<1x1xi32>
-                %25 = cmpi less_than %7, %24, signed : tile<1x1xi32> -> tile<1x1xi1>
-                %26 = constant <i32: 2> : tile<i32>
-                %27 = reshape %26 : tile<i32> -> tile<1x1xi32>
-                %28 = broadcast %27 : tile<1x1xi32> -> tile<1x2xi32>
-                %29 = cmpi less_than %9, %28, signed : tile<1x2xi32> -> tile<1x2xi1>
-                %30 = broadcast %25 : tile<1x1xi1> -> tile<1x2xi1>
-                %31 = andi %30, %29 : tile<1x2xi1>
-                %32 = constant <f32: 0.0> : tile<f32>
-                %33 = reshape %32 : tile<f32> -> tile<1x1xf32>
-                %34 = broadcast %33 : tile<1x1xf32> -> tile<1x2xf32>
-                %35 = select %31, %1, %34 : tile<1x2xi1>, tile<1x2xf32>
-                %36 = permute %22 [1, 0] : tile<2x1xf32> -> tile<1x2xf32>
-                %37 = permute %35 [1, 0] : tile<1x2xf32> -> tile<2x1xf32>
-                %38 = constant <f32: 0.0> : tile<1x1xf32>
-                %39 = mmaf %36, %37, %38 : tile<1x2xf32>, tile<2x1xf32>, tile<1x1xf32>
+                %2 = permute %0 [1, 0] : tile<2x1xf32> -> tile<1x2xf32>
+                %3 = permute %1 [1, 0] : tile<1x2xf32> -> tile<2x1xf32>
+                %4 = constant <f32: 0.0> : tile<1x1xf32>
+                %5 = mmaf %2, %3, %4 : tile<1x2xf32>, tile<2x1xf32>, tile<1x1xf32>
             "},
         );
 
@@ -8725,29 +9036,11 @@ mod tests {
         assert_eq!(
             array_body(ArrayOperation::Dot(DotOperation::new(inner)), &[f32_vector.clone(), f32_vector]).unwrap(),
             indoc! {"
-                %2 = iota : tile<4xi32>
-                %3 = iota : tile<4xi32>
-                %4 = constant <i32: 4> : tile<i32>
-                %5 = reshape %4 : tile<i32> -> tile<1xi32>
-                %6 = broadcast %5 : tile<1xi32> -> tile<4xi32>
-                %7 = cmpi less_than %2, %6, signed : tile<4xi32> -> tile<4xi1>
-                %8 = constant <f32: 0.0> : tile<f32>
-                %9 = reshape %8 : tile<f32> -> tile<1xf32>
-                %10 = broadcast %9 : tile<1xf32> -> tile<4xf32>
-                %11 = select %7, %0, %10 : tile<4xi1>, tile<4xf32>
-                %12 = constant <i32: 4> : tile<i32>
-                %13 = reshape %12 : tile<i32> -> tile<1xi32>
-                %14 = broadcast %13 : tile<1xi32> -> tile<4xi32>
-                %15 = cmpi less_than %3, %14, signed : tile<4xi32> -> tile<4xi1>
-                %16 = constant <f32: 0.0> : tile<f32>
-                %17 = reshape %16 : tile<f32> -> tile<1xf32>
-                %18 = broadcast %17 : tile<1xf32> -> tile<4xf32>
-                %19 = select %15, %1, %18 : tile<4xi1>, tile<4xf32>
-                %20 = reshape %11 : tile<4xf32> -> tile<1x4xf32>
-                %21 = reshape %19 : tile<4xf32> -> tile<4x1xf32>
-                %22 = constant <f32: 0.0> : tile<1x1xf32>
-                %23 = mmaf %20, %21, %22 : tile<1x4xf32>, tile<4x1xf32>, tile<1x1xf32>
-                %24 = reshape %23 : tile<1x1xf32> -> tile<f32>
+                %2 = reshape %0 : tile<4xf32> -> tile<1x4xf32>
+                %3 = reshape %1 : tile<4xf32> -> tile<4x1xf32>
+                %4 = constant <f32: 0.0> : tile<1x1xf32>
+                %5 = mmaf %2, %3, %4 : tile<1x4xf32>, tile<4x1xf32>, tile<1x1xf32>
+                %6 = reshape %5 : tile<1x1xf32> -> tile<f32>
             "},
         );
 
@@ -8756,66 +9049,10 @@ mod tests {
         assert_eq!(
             array_body(ArrayOperation::Dot(DotOperation::new(flattened)), &[f32_cube.clone(), f32_cube]).unwrap(),
             indoc! {"
-                %2 = iota : tile<2xi32>
-                %3 = reshape %2 : tile<2xi32> -> tile<2x1x1xi32>
-                %4 = iota : tile<2xi32>
-                %5 = reshape %4 : tile<2xi32> -> tile<1x2x1xi32>
-                %6 = iota : tile<2xi32>
-                %7 = reshape %6 : tile<2xi32> -> tile<1x1x2xi32>
-                %8 = iota : tile<2xi32>
-                %9 = reshape %8 : tile<2xi32> -> tile<2x1x1xi32>
-                %10 = iota : tile<2xi32>
-                %11 = reshape %10 : tile<2xi32> -> tile<1x2x1xi32>
-                %12 = iota : tile<2xi32>
-                %13 = reshape %12 : tile<2xi32> -> tile<1x1x2xi32>
-                %14 = constant <i32: 2> : tile<i32>
-                %15 = reshape %14 : tile<i32> -> tile<1x1x1xi32>
-                %16 = broadcast %15 : tile<1x1x1xi32> -> tile<2x1x1xi32>
-                %17 = cmpi less_than %3, %16, signed : tile<2x1x1xi32> -> tile<2x1x1xi1>
-                %18 = constant <i32: 2> : tile<i32>
-                %19 = reshape %18 : tile<i32> -> tile<1x1x1xi32>
-                %20 = broadcast %19 : tile<1x1x1xi32> -> tile<1x2x1xi32>
-                %21 = cmpi less_than %5, %20, signed : tile<1x2x1xi32> -> tile<1x2x1xi1>
-                %22 = broadcast %17 : tile<2x1x1xi1> -> tile<2x2x1xi1>
-                %23 = broadcast %21 : tile<1x2x1xi1> -> tile<2x2x1xi1>
-                %24 = andi %22, %23 : tile<2x2x1xi1>
-                %25 = constant <i32: 2> : tile<i32>
-                %26 = reshape %25 : tile<i32> -> tile<1x1x1xi32>
-                %27 = broadcast %26 : tile<1x1x1xi32> -> tile<1x1x2xi32>
-                %28 = cmpi less_than %7, %27, signed : tile<1x1x2xi32> -> tile<1x1x2xi1>
-                %29 = broadcast %24 : tile<2x2x1xi1> -> tile<2x2x2xi1>
-                %30 = broadcast %28 : tile<1x1x2xi1> -> tile<2x2x2xi1>
-                %31 = andi %29, %30 : tile<2x2x2xi1>
-                %32 = constant <f32: 0.0> : tile<f32>
-                %33 = reshape %32 : tile<f32> -> tile<1x1x1xf32>
-                %34 = broadcast %33 : tile<1x1x1xf32> -> tile<2x2x2xf32>
-                %35 = select %31, %0, %34 : tile<2x2x2xi1>, tile<2x2x2xf32>
-                %36 = constant <i32: 2> : tile<i32>
-                %37 = reshape %36 : tile<i32> -> tile<1x1x1xi32>
-                %38 = broadcast %37 : tile<1x1x1xi32> -> tile<2x1x1xi32>
-                %39 = cmpi less_than %9, %38, signed : tile<2x1x1xi32> -> tile<2x1x1xi1>
-                %40 = constant <i32: 2> : tile<i32>
-                %41 = reshape %40 : tile<i32> -> tile<1x1x1xi32>
-                %42 = broadcast %41 : tile<1x1x1xi32> -> tile<1x2x1xi32>
-                %43 = cmpi less_than %11, %42, signed : tile<1x2x1xi32> -> tile<1x2x1xi1>
-                %44 = broadcast %39 : tile<2x1x1xi1> -> tile<2x2x1xi1>
-                %45 = broadcast %43 : tile<1x2x1xi1> -> tile<2x2x1xi1>
-                %46 = andi %44, %45 : tile<2x2x1xi1>
-                %47 = constant <i32: 2> : tile<i32>
-                %48 = reshape %47 : tile<i32> -> tile<1x1x1xi32>
-                %49 = broadcast %48 : tile<1x1x1xi32> -> tile<1x1x2xi32>
-                %50 = cmpi less_than %13, %49, signed : tile<1x1x2xi32> -> tile<1x1x2xi1>
-                %51 = broadcast %46 : tile<2x2x1xi1> -> tile<2x2x2xi1>
-                %52 = broadcast %50 : tile<1x1x2xi1> -> tile<2x2x2xi1>
-                %53 = andi %51, %52 : tile<2x2x2xi1>
-                %54 = constant <f32: 0.0> : tile<f32>
-                %55 = reshape %54 : tile<f32> -> tile<1x1x1xf32>
-                %56 = broadcast %55 : tile<1x1x1xf32> -> tile<2x2x2xf32>
-                %57 = select %53, %1, %56 : tile<2x2x2xi1>, tile<2x2x2xf32>
-                %58 = reshape %35 : tile<2x2x2xf32> -> tile<2x4xf32>
-                %59 = reshape %57 : tile<2x2x2xf32> -> tile<4x2xf32>
-                %60 = constant <f32: 0.0> : tile<2x2xf32>
-                %61 = mmaf %58, %59, %60 : tile<2x4xf32>, tile<4x2xf32>, tile<2x2xf32>
+                %2 = reshape %0 : tile<2x2x2xf32> -> tile<2x4xf32>
+                %3 = reshape %1 : tile<2x2x2xf32> -> tile<4x2xf32>
+                %4 = constant <f32: 0.0> : tile<2x2xf32>
+                %5 = mmaf %2, %3, %4 : tile<2x4xf32>, tile<4x2xf32>, tile<2x2xf32>
             "},
         );
     }
@@ -8826,79 +9063,41 @@ mod tests {
         let inputs = [matrix.clone(), matrix];
         let hopper = Target::new(9, 0).unwrap();
         let product = indoc! {"
-            %2 = iota : tile<2xi32>
-            %3 = reshape %2 : tile<2xi32> -> tile<2x1xi32>
-            %4 = iota : tile<2xi32>
-            %5 = reshape %4 : tile<2xi32> -> tile<1x2xi32>
-            %6 = iota : tile<2xi32>
-            %7 = reshape %6 : tile<2xi32> -> tile<2x1xi32>
-            %8 = iota : tile<2xi32>
-            %9 = reshape %8 : tile<2xi32> -> tile<1x2xi32>
-            %10 = constant <i32: 2> : tile<i32>
-            %11 = reshape %10 : tile<i32> -> tile<1x1xi32>
-            %12 = broadcast %11 : tile<1x1xi32> -> tile<2x1xi32>
-            %13 = cmpi less_than %3, %12, signed : tile<2x1xi32> -> tile<2x1xi1>
-            %14 = constant <i32: 2> : tile<i32>
-            %15 = reshape %14 : tile<i32> -> tile<1x1xi32>
-            %16 = broadcast %15 : tile<1x1xi32> -> tile<1x2xi32>
-            %17 = cmpi less_than %5, %16, signed : tile<1x2xi32> -> tile<1x2xi1>
-            %18 = broadcast %13 : tile<2x1xi1> -> tile<2x2xi1>
-            %19 = broadcast %17 : tile<1x2xi1> -> tile<2x2xi1>
-            %20 = andi %18, %19 : tile<2x2xi1>
-            %21 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-            %22 = reshape %21 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-            %23 = broadcast %22 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-            %24 = select %20, %0, %23 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-            %25 = constant <i32: 2> : tile<i32>
-            %26 = reshape %25 : tile<i32> -> tile<1x1xi32>
-            %27 = broadcast %26 : tile<1x1xi32> -> tile<2x1xi32>
-            %28 = cmpi less_than %7, %27, signed : tile<2x1xi32> -> tile<2x1xi1>
-            %29 = constant <i32: 2> : tile<i32>
-            %30 = reshape %29 : tile<i32> -> tile<1x1xi32>
-            %31 = broadcast %30 : tile<1x1xi32> -> tile<1x2xi32>
-            %32 = cmpi less_than %9, %31, signed : tile<1x2xi32> -> tile<1x2xi1>
-            %33 = broadcast %28 : tile<2x1xi1> -> tile<2x2xi1>
-            %34 = broadcast %32 : tile<1x2xi1> -> tile<2x2xi1>
-            %35 = andi %33, %34 : tile<2x2xi1>
-            %36 = constant <f8e4m3fn: 0> : tile<f8e4m3fn>
-            %37 = reshape %36 : tile<f8e4m3fn> -> tile<1x1xf8e4m3fn>
-            %38 = broadcast %37 : tile<1x1xf8e4m3fn> -> tile<2x2xf8e4m3fn>
-            %39 = select %35, %1, %38 : tile<2x2xi1>, tile<2x2xf8e4m3fn>
-            %40 = constant <f32: 0.0> : tile<2x2xf32>
-            %41 = mmaf %24, %39, %40 : tile<2x2xf8e4m3fn>, tile<2x2xf8e4m3fn>, tile<2x2xf32>
+            %2 = constant <f32: 0.0> : tile<2x2xf32>
+            %3 = mmaf %0, %1, %2 : tile<2x2xf8e4m3fn>, tile<2x2xf8e4m3fn>, tile<2x2xf32>
         "};
         let widened = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
         assert_eq!(array_body_on(widened.clone(), &inputs, hopper).unwrap(), product);
 
-        // Default precision rounds the same product back to FP8 and preserves the sign on overflow.
+        // Default precision rounds the same product back to `FP8` and preserves the sign on overflow.
         let rounding = indoc! {"
-            %42 = ftof %41 : tile<2x2xf32> -> tile<2x2xf8e4m3fn>
-            %43 = bitcast %42 : tile<2x2xf8e4m3fn> -> tile<2x2xi8>
-            %44 = bitcast %41 : tile<2x2xf32> -> tile<2x2xi32>
-            %45 = constant <i32: -2147483648> : tile<i32>
-            %46 = reshape %45 : tile<i32> -> tile<1x1xi32>
-            %47 = broadcast %46 : tile<1x1xi32> -> tile<2x2xi32>
-            %48 = andi %44, %47 : tile<2x2xi32>
-            %49 = constant <i32: 0> : tile<i32>
-            %50 = reshape %49 : tile<i32> -> tile<1x1xi32>
-            %51 = broadcast %50 : tile<1x1xi32> -> tile<2x2xi32>
-            %52 = cmpi not_equal %48, %51, unsigned : tile<2x2xi32> -> tile<2x2xi1>
-            %53 = cmpf not_equal unordered %41, %41 : tile<2x2xf32> -> tile<2x2xi1>
-            %54 = absf %41 : tile<2x2xf32>
-            %55 = constant <f32: 464.0> : tile<f32>
-            %56 = reshape %55 : tile<f32> -> tile<1x1xf32>
-            %57 = broadcast %56 : tile<1x1xf32> -> tile<2x2xf32>
-            %58 = cmpf greater_than ordered %54, %57 : tile<2x2xf32> -> tile<2x2xi1>
-            %59 = ori %58, %53 : tile<2x2xi1>
-            %60 = constant <i8: 127> : tile<i8>
-            %61 = constant <i8: -1> : tile<i8>
-            %62 = reshape %61 : tile<i8> -> tile<1x1xi8>
-            %63 = broadcast %62 : tile<1x1xi8> -> tile<2x2xi8>
-            %64 = reshape %60 : tile<i8> -> tile<1x1xi8>
-            %65 = broadcast %64 : tile<1x1xi8> -> tile<2x2xi8>
-            %66 = select %52, %63, %65 : tile<2x2xi1>, tile<2x2xi8>
-            %67 = select %59, %66, %43 : tile<2x2xi1>, tile<2x2xi8>
-            %68 = bitcast %67 : tile<2x2xi8> -> tile<2x2xf8e4m3fn>
+            %4 = ftof %3 : tile<2x2xf32> -> tile<2x2xf8e4m3fn>
+            %5 = bitcast %4 : tile<2x2xf8e4m3fn> -> tile<2x2xi8>
+            %6 = bitcast %3 : tile<2x2xf32> -> tile<2x2xi32>
+            %7 = constant <i32: -2147483648> : tile<i32>
+            %8 = reshape %7 : tile<i32> -> tile<1x1xi32>
+            %9 = broadcast %8 : tile<1x1xi32> -> tile<2x2xi32>
+            %10 = andi %6, %9 : tile<2x2xi32>
+            %11 = constant <i32: 0> : tile<i32>
+            %12 = reshape %11 : tile<i32> -> tile<1x1xi32>
+            %13 = broadcast %12 : tile<1x1xi32> -> tile<2x2xi32>
+            %14 = cmpi not_equal %10, %13, unsigned : tile<2x2xi32> -> tile<2x2xi1>
+            %15 = cmpf not_equal unordered %3, %3 : tile<2x2xf32> -> tile<2x2xi1>
+            %16 = absf %3 : tile<2x2xf32>
+            %17 = constant <f32: 464.0> : tile<f32>
+            %18 = reshape %17 : tile<f32> -> tile<1x1xf32>
+            %19 = broadcast %18 : tile<1x1xf32> -> tile<2x2xf32>
+            %20 = cmpf greater_than ordered %16, %19 : tile<2x2xf32> -> tile<2x2xi1>
+            %21 = ori %20, %15 : tile<2x2xi1>
+            %22 = constant <i8: 127> : tile<i8>
+            %23 = constant <i8: -1> : tile<i8>
+            %24 = reshape %23 : tile<i8> -> tile<1x1xi8>
+            %25 = broadcast %24 : tile<1x1xi8> -> tile<2x2xi8>
+            %26 = reshape %22 : tile<i8> -> tile<1x1xi8>
+            %27 = broadcast %26 : tile<1x1xi8> -> tile<2x2xi8>
+            %28 = select %14, %25, %27 : tile<2x2xi1>, tile<2x2xi8>
+            %29 = select %21, %28, %5 : tile<2x2xi1>, tile<2x2xi8>
+            %30 = bitcast %29 : tile<2x2xi8> -> tile<2x2xf8e4m3fn>
         "};
         let default = ArrayOperation::Dot(DotOperation::matmul());
         assert_eq!(array_body_on(default, &inputs, hopper).unwrap(), format!("{product}{rounding}"));
@@ -8978,7 +9177,7 @@ mod tests {
     #[test]
     fn test_lowering_array_dot_paged_decode() {
         // A group of four query heads shares one key/value page. Both the score product and the weighted value product
-        // use BF16 operands, and neither product may narrow its F32 accumulator.
+        // use `BF16` operands, and neither product may narrow its `F32` accumulator.
         for page in [16, 32, 64] {
             for (contract, columns) in [(128, page), (page, 128)] {
                 let left = ArrayType::new_static(DataType::BF16, [4, contract]);

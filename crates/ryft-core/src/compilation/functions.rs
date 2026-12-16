@@ -3303,7 +3303,7 @@ mod tests {
             Arc::new(compiled.program().clone()),
             Vec::new(),
             vec![ArrayType::scalar(DataType::F64)],
-            executable.output_structure().clone(),
+            *executable.output_structure(),
         );
         assert_eq!(
             overridden_executable.execute_async(&overridden, domain.scalar(3.0)).r#await(),

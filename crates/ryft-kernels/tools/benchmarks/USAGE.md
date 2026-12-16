@@ -6,9 +6,9 @@
 
 ---
 
-Run from a Ryft checkout with Python 3.11 or newer, Git, `tar` and the repository's Rust toolchain.
-The [offline tests](test_analyze.py) and the portable build check need no GPU. The latter type-checks both
-sets of sources with the three adapters enabled and omits the platform-specific CUDA PJRT plugin.
+Run from a Ryft checkout with Python 3.11 or newer, Git, `tar` and the repository's Rust toolchain. The
+[offline tests](test_analyze.py) and the portable build check need no GPU. The latter type-checks both sets of sources
+with the three adapters enabled and omits the platform-specific CUDA PJRT plugin.
 
 ```sh
 tools=crates/ryft-kernels/tools/benchmarks
@@ -16,9 +16,9 @@ python3 "$tools/test_analyze.py"
 python3 "$tools/run.py" --baseline HEAD --check
 ```
 
-For measurements, choose an idle physical GPU on Linux with CUDA 13 and a compatible PJRT plugin. The runner
-defaults to the sole visible GPU. If CUDA can see several devices, use `--gpu` with a physical index or full
-`GPU-…` UUID from `nvidia-smi -L`. For example, to profile matrix products on physical GPU 4, run
+For measurements, choose an idle physical GPU on Linux with CUDA 13 and a compatible PJRT plugin. The runner defaults to
+the sole visible GPU. If CUDA can see several devices, use `--gpu` with a physical index or full `GPU-…` UUID from
+`nvidia-smi -L`. For example, to profile matrix products on physical GPU 4, run
 
 ```sh
 nvidia-smi -L
@@ -26,22 +26,21 @@ python3 "$tools/run.py" --gpu 4 --workloads matrix --profile
 ```
 
 The runner asks the CUDA driver which devices are visible under the inherited
-[environment settings](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html).
-If CUDA exposes only physical GPU 4 as local device 0, omit `--gpu` or use `--gpu 4`. A hidden GPU or a MIG
-instance cannot be selected. The runner records the physical index and UUID in `run.json` and sets
-`CUDA_VISIBLE_DEVICES` to the full UUID for each benchmark and Nsight Systems process.
+[environment settings](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html). If
+CUDA exposes only physical GPU 4 as local device 0, omit `--gpu` or use `--gpu 4`. A hidden GPU or a MIG instance cannot
+be selected. The runner records the physical index and UUID in `run.json` and sets `CUDA_VISIBLE_DEVICES` to the full
+UUID for each benchmark and Nsight Systems process.
 
-For CuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the
-[Tile IR assembler](../../../ryft-cuda/README.md#installation-and-identity). The runner records its version,
-sets the adapter switches and disables XLA command buffers for each invocation.
+For cuTile, set `RYFT_CUTILE_TILEIRAS` to the absolute path of the [Tile IR assembler][tileiras]. The runner records its
+version, sets the adapter switches and disables XLA command buffers for each invocation.
 
 The runner builds two versions of `crates/ryft-kernels/src` and `crates/ryft-macros/src` for comparison:
 
 - **A (baseline)** uses the Git revision selected by `--baseline`, which defaults to `HEAD`.
 - **B (working tree)** uses the files in your checkout, including staged and unstaged changes.
 
-With a clean working tree, `--baseline HEAD` measures the same sources twice. Use `--baseline HEAD^` to compare
-the previous commit with your current checkout.
+With a clean working tree, `--baseline HEAD` measures the same sources twice. Use `--baseline HEAD^` to compare the
+previous commit with your current checkout.
 
 ```sh
 python3 "$tools/run.py" --baseline HEAD
@@ -49,35 +48,103 @@ python3 "$tools/run.py" --baseline HEAD --workloads pages transfers --adapters C
 python3 "$tools/run.py" --baseline HEAD^ --workloads matrix --profile
 ```
 
-Choose a trusted baseline compatible with the working manifests, lockfile and other crates.
-The runner copies the Ryft packages and adds the [target and development dependencies](benchmark.toml) only
-to the temporary `ryft-kernels` manifest. Cargo can drop unused packages and add local edges. New external
-versions or checksums fail the run. Both release binaries use the same resolved lockfile. The source checkout,
-workspace membership and published kernel dependencies stay unchanged. On a machine without repository history,
-pass `--baseline-dir PATH` with a source export containing the same two directories under `PATH/crates`.
+Choose a trusted baseline compatible with the working manifests, lockfile and other crates. The runner copies the Ryft
+packages and adds the [target and development dependencies](benchmark.toml) only to the temporary `ryft-kernels`
+manifest. Cargo can drop unused packages and add local edges. New external versions or checksums fail the run. Both
+release binaries use the same resolved lockfile. The source checkout, workspace membership and published kernel
+dependencies stay unchanged. On a machine without repository history, pass `--baseline-dir PATH` with a source export
+containing the same two directories under `PATH/crates`.
+
+## Compare Explicit Blackwell Kernels with cuTile
+
+The [Blackwell runner](blackwell.py) uses the working tree only. It adds the [fixtures](blackwell/mod.rs) to a
+temporary CUDA test build so they can reuse the driver context. Run the host checks without an assembler or GPU.
+
+```sh
+python3 "$tools/blackwell.py"
+```
+
+Set `RYFT_CUTILE_TILEIRAS` to the absolute path of a compatible assembler. Use `--assemble` to compile and restore
+attention artifacts for `sm_100`, `sm_120` and `sm_121` without executing them. For device measurements, expose one
+idle Blackwell GPU and add `--execute`.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python3 "$tools/blackwell.py" --assemble --execute
+```
+
+Both paths use the same verified definition and check the output against the interpreter. The PTX candidates run
+from restored artifacts. The runner reverses the candidate order on its second pass. Each pass warms up with five
+launches and reports five batches of 100 launches, including one stream synchronization per batch. Pool the ten
+samples per candidate and compare medians. Times exclude assembly, allocation and host transfers.
+
+- [Paged attention](blackwell/attention.rs) uses one warp per concurrent split. Candidates 1 through 3 cap the number
+  of concurrent splits at one, two or three. Compare candidate 3 across split counts for a fixed policy. Query, key
+  and output use one of `BF16` and `F16`. Values and rounded weights can use either independently. Both products
+  accumulate in `F32`. The fixtures check exact results, though approximate exponentials can differ on other inputs.
+- [Local products](blackwell/matrix/mod.rs) include an optional ReLU. The tensor-memory candidates require
+  `sm_100a`. Other targets run only the ordinary Tile IR control for these products. For multi-GPU gathered products,
+  use the [collective benchmarks](collective/USAGE.md).
+
+## Check a Routed Kernel on the Host
+
+Before timing pages or transfers, both builds run a [six-call trace](kernels/profile.rs) outside the measured processes.
+A two-lane `BF16` profile selects direct gate and up for one active lane and the ordinary gather and dot for two. Both
+use the ordinary down projection. The test checks clipped routes, exact projection outputs, cancellation and retry,
+retained pages and weight replacement. This small interpreter check measures no service latency.
+
+To run just this check without XLA or a GPU, use the current kernel sources in a temporary workspace.
+
+```sh
+PYTHONPATH="$tools" python3 -B - <<'PY'
+from pathlib import Path
+import shutil
+import tempfile
+import run
+
+with tempfile.TemporaryDirectory() as directory:
+    workspace = run.copy_workspace(Path(directory))
+    package = workspace / "crates/ryft-kernels"
+    (package / "tests").mkdir(exist_ok=True)
+    shutil.copy(package / "tools/benchmarks/kernels/profile.rs", package / "tests/profile.rs")
+    run.resolve_workspace(workspace, "ryft-kernels")
+    print(run.command("cargo", "test", "--locked", "-p", "ryft-kernels", "--test", "profile", cwd=workspace))
+PY
+```
+
+To check device execution, use the [CUDA benchmark build](#check-tensor-memory-on-b200) and set `first` to one GPU's
+UUID. The [projection check](kernels/qualification.rs) compiles and reloads the direct kernel and the ordinary XLA
+gather and dot separately. Both run on all six packets, including cancelled and padded lanes. It compares every result
+and verifies that neither executable changed any input. Page ownership and the down projection stay on the host.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    timeout 600 "$build/test-A" --ignored --exact --nocapture kernels::qualification::test_routed_profile_on_cuda
+```
+
+For cuTile, replace `RYFT_PJRT_RUN_TRITON_KERNELS=1` with `RYFT_PJRT_RUN_CUTILE_KERNELS=1` and set
+`RYFT_CUTILE_TILEIRAS` to the assembler executable.
 
 ## Workloads
 
-The default run includes pages, transfers and matrix. Use `--adapters Triton CuTile Mosaic` to select adapters
-for the page and transfer tests. Matrix and tensor memory use Mosaic. The [workload definitions](workloads.py)
-specify the expected cases, order, reference policy, environment and sample counts.
+The default run includes pages, transfers and matrix. Use `--adapters Triton CuTile Mosaic` to select adapters for the
+page and transfer tests. Matrix and tensor memory use Mosaic. The [workload definitions](workloads.py) specify the
+expected cases, order, reference policy, environment and sample counts.
 
-- [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages.
-  The last policy also fuses append and attention.
-- [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback
-  using the same three warmed page programs. Both workloads
-  use 39 ticks with 66 active rows. Validation checks the published cache, retained inputs, replacements and
-  generations, cancellation and attention. Cache bytes and zero results must match exactly. The `BF16` attention
-  relative error limit is 1/128.
-- [Matrix](kernels/matrix.rs) runs 1,024 `BF16` products per launch on Mosaic GPU across six contraction lengths.
-  The scalar `F32` oracle must agree exactly on the original inputs
-  and a second sample with a padded tail. Four warmups precede 32 synchronized calls per schedule. Each round
-  rotates the first schedule. A finite schedule that exceeds shared memory at 32 tiles must report its required
-  bytes and the device limit. Such a case is unsupported and receives no ratio.
+- [Pages](kernels/pages.rs) compares separate uploads, a packed input and replacement of only active pages. The last
+  policy also fuses append and attention.
+- [Transfers](kernels/readback.rs) compares blocking transfers, asynchronous uploads and queued readback using the same
+  three warmed page programs. Both workloads use 39 ticks with 66 active rows. Validation checks the published cache,
+  retained inputs, replacements and generations, cancellation and attention. Cache bytes and zero results must match
+  exactly. The `BF16` attention relative error limit is 1/128.
+- [Matrix](kernels/matrix.rs) runs 1,024 `BF16` products per launch on Mosaic GPU across six contraction lengths. The
+  scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
+  precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds
+  shared memory at 32 tiles must report its required bytes and the device limit. Such a case is unsupported and receives
+  no ratio.
 
-Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both
-builds. Both revisions must support producer warps. Other workloads can still compare earlier revisions.
-Use `--check` to type-check the selected workload without a GPU.
+Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both builds. Both
+revisions must support producer warps. Other workloads can still compare earlier revisions. Use `--check` to type-check
+the selected workload without a GPU.
 
 ```sh
 python3 "$tools/run.py" --workloads tensor_memory --check
@@ -85,57 +152,343 @@ python3 "$tools/run.py" --gpu 4 --workloads tensor_memory --profile
 ```
 
 It compares a native Mosaic tensor-memory kernel (`tmem`) with ordinary array operations (`xla`) for a
-`[128, 16] × [16, 32]` `BF16` product and the sum of two distinct products. The sum also tests two schedules
-that load the next input pair while accumulating. Both use two buffers. The `shared` schedule shares the work
-across warps and `specialized` assigns three producer warps. Every reloaded executable must match an independent
-integer reference exactly in `F32` and preserve both input sets. Four warmups precede 32 synchronized calls per
-variant, rotating which variant runs first.
+`[128, 16] × [16, 32]` `BF16` product and the sum of two distinct products. The sum also tests two schedules that load
+the next input pair while accumulating. Both use two buffers. The `shared` schedule shares the work across warps and
+`specialized` assigns three producer warps. Every reloaded executable must match an independent integer reference
+exactly in `F32` and preserve both input sets. Four warmups precede 32 synchronized calls per variant, rotating which
+variant runs first.
 
-Before timing, both builds check seven-product series in `F16` and `BF16` under a 16 KiB shared memory budget.
-The test uses a two-by-three grid to exercise nonzero row and column offsets. It changes the inputs across
-repeated calls and checks all three producer warp counts. The separate [Pallas control](pallas/USAGE.md)
-uses the timed shapes and the same exact samples.
+Before timing, both builds check seven-product series in `F16` and `BF16` under a 16 KiB shared memory budget. The test
+uses a two-by-three grid to exercise nonzero row and column offsets. It changes the inputs across repeated calls and
+checks all three producer warp counts. The separate [Pallas control](pallas/USAGE.md) uses the timed shapes and the same
+exact samples.
 
-For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting
-the Mosaic kernels. It checks the validation readbacks, input replacements and rotating kernel sequence.
-This separates the measured calls from XLA autotuning, which can launch the same kernels on compiler threads.
-`device_median_ns` and `device_p95_ns` measure the span from the first kernel start through the last kernel end
-of each call, including any gap between kernels. Inspect the `kernels` list for launch shapes and resources.
+For tensor-memory profiles, the analyzer groups launches by the completion callbacks on the thread submitting the Mosaic
+kernels. It checks the validation readbacks, input replacements and rotating kernel sequence. This separates the
+measured calls from XLA autotuning, which can launch the same kernels on compiler threads. `device_median_ns` and
+`device_p95_ns` measure the span from the first kernel start through the last kernel end of each call, including any gap
+between kernels. Inspect the `kernels` list for launch shapes and resources.
+
+### Check Tensor Memory on B200
+
+Two optional checks run independently of the timed comparisons. Build the benchmark target once from the working tree in
+a private directory. Set `first` and, for the gather, `second` to the full UUIDs of the assigned GPUs.
+
+```sh
+build=$(mktemp -d)
+PYTHONPATH="$tools" python3 -B - "$build" <<'PY'
+import sys
+from pathlib import Path
+import run
+
+build = Path(sys.argv[1])
+run.snapshot(build, None, run.ROOT)
+run.build(build, "A", False, run.workloads.features(["tensor_memory"]))
+PY
+export RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer=
+```
+
+On one GPU, the [two-block products](kernels/tensor_memory.rs) use `MXFP8` at K=64 and `NVFP4` at K=128. The first input
+set doubles the left scale at row 128. The second varies both operands and scales, including signed `NVFP4` scales. Each
+reloaded executable must preserve all inputs and match every `F32` result computed from the values before packing.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::tensor_memory::test_tensor_memory_block_scaled_on_cuda
+```
+
+On two GPUs, the [gather test](kernels/gather.rs) stages a portable peer kernel through XLA and Mosaic. Compare its
+rank-ordered gather and local product with the explicit all-gather followed by a tensor memory product or an XLA dot. A
+separate exchange routes a remote input before the call and a remote result after it. That case has different outputs
+and serves as a correctness check. Each case checks both logical device orders against the peer interpreter.
+
+```sh
+CUDA_VISIBLE_DEVICES="$first,$second" timeout 600 "$build/test-A" --ignored --exact --nocapture \
+    kernels::gather::test_mosaic_gather_on_cuda
+```
+
+### Check Matrix Artifacts on Hopper and AMD
+
+The [artifact checks](kernels/artifacts.rs) compile a `BF16` product with `F32` accumulation, serialize it and load
+it in a fresh session on the same client. One loaded executable processes three distinct input pairs and then the
+first pair again. Each call checks every result against an independent integer calculation and every input against
+its original bytes. These are correctness checks. Run each hardware test in its own process with one visible device,
+graph capture disabled and no other work using that GPU in the process.
+
+For Hopper, reuse the [CUDA build](#check-tensor-memory-on-b200). The first test checks the interpreter and the two
+WGMMA instructions emitted for a 64 × 64 tile with contraction depth 32. It runs without a GPU. The second requires
+compute capability 9.0 and executes that tile on the device. The third exercises Triton on a supported CUDA GPU
+using the selection comparison's 32-row tile.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+timeout 600 "$build/test-A" --exact kernels::artifacts::test_wgmma_product
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_wgmma_product_on_cuda
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_triton_product_on_cuda
+```
+
+For AMD, build the private target with the ROCm 10 PJRT plugin on a supported Linux host. Use a single HIP runtime
+for the plugin and launcher. Set `device` to the assigned device ordinal. The test reads the architecture from PJRT
+and requires a supported Triton target (`gfx90a` or `gfx942`). The ordinary CUDA benchmark build omits this test.
+Check that the test runner reports one passing test for each command.
+
+```sh
+build=$(mktemp -d)
+PYTHONPATH="$tools" python3 -B - "$build" <<'PY'
+import sys
+from pathlib import Path
+import run
+
+build = Path(sys.argv[1])
+run.snapshot(build, None, run.ROOT)
+run.build(build, "A", False, "benchmark-rocm")
+PY
+ROCR_VISIBLE_DEVICES="$device" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_triton_product_on_rocm
+```
+
+## Compare Explicit Kernels With Ordinary XLA
+
+Use the [CUDA benchmark build](#check-tensor-memory-on-b200) and one GPU. The [selection test](kernels/selection.rs)
+compares ordinary XLA with an explicit tiled kernel for a matrix product and for scaled attention scores. Enable Triton
+as shown below. To include cuTile, also set `RYFT_PJRT_RUN_CUTILE_KERNELS=1` and `RYFT_CUTILE_TILEIRAS` as described
+above.
+
+```sh
+results=$(mktemp -d)
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    RYFT_SELECTION_CACHE="$(mktemp -d)" \
+    timeout 600 "$build/test-A" --ignored --exact --nocapture kernels::selection::test_selection_on_cuda \
+    2>"$results/selection.log"
+tr -d '\000' < "$results/selection.log" | sed -n 's/^selection //p' > "$results/selection.jsonl"
+```
+
+Each enabled adapter emits four JSON records. Each `workload` uses `BF16` matrices and square `F32` results of size 256
+or 1024. The contraction depth defaults to 64. Set `RYFT_SELECTION_DEPTH` to 16, 32, 64 or 128 to choose a depth. An
+integer seed and a fractional seed have exact host references. After eight warmups, 96 calls measure submission through
+completion on resident inputs. Compare `median_ns` and `p95_ns` for both candidates and record the winner of each
+search.
+
+`prepare_ns` covers region construction and selection, including compilation, qualification and timed calls. `reload_ns`
+covers repeating the search with a fresh session and the same private disk cache. Within these totals,
+`backend_compile_ns` counts the two executable compilations and `persistent_lookup_ns` measures lookup and
+deserialization on reload. The test checks reuse of the selection and executable artifacts, submits a held-out sample to
+the deployed winner, then checks both executables on that sample in a separate search. These checks run outside the
+reported durations.
+
+## Measure Resident Kernel Resubmission
+
+Set `RYFT_RESUBMISSION` to a workload name to compare fresh submission and binding on the **same reloaded winner**.
+For [paged attention](#measure-the-paged-attention-boundary) this selects just one of `scores`, `fused` or `unrolled`.
+Use the [CUDA benchmark build](#check-tensor-memory-on-b200), an idle GPU and a fresh cache for each process. The
+example assumes `first` is the GPU UUID, `cpu` is a nearby CPU and `RYFT_CUTILE_TILEIRAS` points to the assembler.
+
+```sh
+results=$(mktemp -d)
+for order in forward reverse; do
+    CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+        RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_TRITON_KERNELS=0 RYFT_SELECTION_CACHE="$(mktemp -d)" \
+        RYFT_RESUBMISSION=fused RYFT_BOUNDARY_ORDER="$order" \
+        timeout 600 taskset -c "$cpu" "$build/test-A" --ignored --exact --nocapture \
+        kernels::boundary::test_boundary_on_cuda 2>"$results/$order.log"
+    tr -d '\000' < "$results/$order.log" | sed -n 's/^resubmission //p' > "$results/$order.jsonl"
+done
+```
+
+Each process runs both paths at queue depths 1, 2 and 4. For bound calls at depths 1 and 2 it also tries polling
+for up to 25 µs before blocking. Reverse order reverses the eight cases. The timer starts after 32 warmups and
+covers 512 calls alternating between two independent snapshots. Check `winner` before pooling runs. Each case
+checks all snapshots, including the held-out sample, against the host answers outside timing.
+
+Divide `elapsed_ns` by 512 for elapsed time per result, including the final drain. Each `calls_ns` row records
+submission, collection, output release and total time from submission start to release, in completion order. The
+last column measures individual request latency. Collection may wait for another request. `binding_ns` records
+the one-time cost for all three snapshots together and excludes upload. The same value appears in every row.
+
+## Measure Single-Request Completion
+
+To compare the same standalone cuTile program through PJRT and on a private CUDA stream, use the
+[CUDA benchmark build](#check-tensor-memory-on-b200) and the variables from the
+[resubmission experiment](#measure-resident-kernel-resubmission). The test fixes the bounded fused attention kernel,
+target and schedule. Both paths use the same resident XLA inputs and return independent XLA arrays. This comparison
+does not run candidate selection.
+
+```sh
+results=$(mktemp -d)
+for i in 1 2 3 4 5 6; do
+    order=forward
+    if [ "$((i % 2))" = 0 ]; then order=reverse; fi
+    CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+        RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_BOUNDARY_ORDER="$order" \
+        timeout 600 taskset -c "$cpu" "$build/test-A" --ignored --exact --nocapture \
+        kernels::boundary::test_single_completion_on_cuda 2>"$results/$i.log" || exit 1
+    tr -d '\000' < "$results/$i.log" | sed -n 's/^completion //p' > "$results/$i.jsonl"
+done
+```
+
+Each process emits one row for `pjrt` and one for `direct`. Each path warms up 32 times, then times 512 calls
+alternating between two snapshots. Each call ends before the next submission starts. The timed loop releases
+each result, allowing the direct binding to reuse its allocation once PJRT releases the view. Keeping a result
+alive can require another allocation. Outside timing, the test compares all three snapshots, including the held-out
+one, with the host reference and requires byte equality between the two paths after direct binding shutdown.
+
+Each `calls_ns` entry contains submission, waiting through publication, release and total latency in nanoseconds.
+Compare `elapsed_ns / 512` within each process. Report the median paired reduction and the distribution of total
+latency separately. `binding_ns` covers all three bindings, including loading the private modules and allocating
+initial outputs for `direct`. Upload and compilation are outside both timers. Keep CPU affinity fixed within a
+comparison because it also affects PJRT worker threads. For changes to XLA or CUDA runtime sources, build the
+entire private target from each checkout separately. The ordinary A/B runner shares those sources. Alternate which
+binary runs first and keep `RYFT_BOUNDARY_ORDER` the same within each pair.
+
+## Measure the Paged Attention Boundary
+
+Start with the [CUDA benchmark build](#check-tensor-memory-on-b200). The [Rust comparison](kernels/boundary.rs) uses
+the same two-way search as the matrix controls. It compares ordinary XLA separately with a scores-only call, fused
+paged attention and the same fused kernel with both visits unrolled. Each adapter uses its default schedule. Inspect
+`compiler_reports` for requested and effective settings. The ordinary reference always runs first within a search.
+Reversing the order reverses both adapters and explicit cases.
+
+The caller reads two post-append snapshots. Queries are `BF16[2,32,128]`, and each `BF16[8,4,16,128]` pool stores a
+head, physical page, token and feature in that order. A `U32[2,1,2]` page table and `U32[2,1]` lengths describe one
+split per row. The output has the query type. Both slots have valid indices, including masked slots. Only the query
+result escapes the call. Append, publication, transfer and readback stay outside the timed interval.
+
+The first two seeds share a prefix and alternate lengths `[17,32]` and `[31,21]`. The third changes membership to
+`[0,25]`. It is reserved for qualification. Padding contains NaNs. A scalar host calculation accumulates in F32,
+rounds unnormalized weights to BF16 for the value dot, then rounds the normalized result to BF16. Validate every
+caller against this reference with relative tolerance 1/128 and exact zeros on the inactive row. The unrolled
+schedule can read both pages even for an inactive row. Use it only with addressable slots.
+
+The optional [provider process](attention.py) needs JAX with GPU support and cuDNN. It measures both implementations
+of `jax.nn.dot_product_attention` with the page gather and masking inside the compiled call. Export the Rust inputs
+and answers once. Select an idle GPU and a fixed set of nearby CPUs for **both** processes. In Bash, with `first`
+set to the GPU UUID, `cpu` to an available CPU number and `RYFT_CUTILE_TILEIRAS` set, run
+
+```bash
+set -eu
+
+results=$(mktemp -d)
+
+export CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_COMPILATION_CACHE=false OPENBLAS_NUM_THREADS=1
+export RYFT_BOUNDARY_INPUTS="$results/inputs"
+
+timeout 600 "$build/test-A" --ignored --exact kernels::boundary::test_export_boundary_samples
+
+for trial in bs-0f jax-0f jax-1r bs-1r jax-2f bs-2f bs-3r jax-3r bs-4f jax-4f jax-5r bs-5r; do
+    export RYFT_SELECTION_CACHE="$(mktemp -d "$results/cache-XXXXXX")"
+    export CUDA_CACHE_PATH="$RYFT_SELECTION_CACHE/cuda"
+    export RYFT_BOUNDARY_ORDER=forward
+    if [[ $trial == *r ]]; then export RYFT_BOUNDARY_ORDER=reverse; fi
+    if [[ $trial == bs-* ]]; then
+        cmd=("$build/test-A" --ignored --exact --nocapture kernels::boundary::test_boundary_on_cuda)
+    else
+        cmd=(python3 "$tools/attention.py")
+    fi
+    taskset -c "$cpu" timeout 600 "${cmd[@]}" >"$results/$trial" 2>&1
+done
+
+python3 "$tools/analyze_boundary.py" "$results"
+```
+
+The [offline comparison](analyze_boundary.py) checks the process order within each log, sample digests, cache
+reports and recorded quantiles. A provider with any failed comparison or unsupported call is ineligible. Each
+process contributes one median and p95 per case. The ordinary control uses the median of the repeated ordinary
+measurements in that process. The fastest eligible control is fixed across all six pairs. Gains are fractions
+of its latency saved in each pair. The interval is the observed range of those six gains. `break_even_calls`
+charges the entire cold search against the median paired time saved per call, rounded up. A null value means
+there was no positive saving. Compare this estimate with the expected number of calls per prepared executable.
+Use `against_bounded_loop` to isolate unrolling from the gain of fusing the caller.
+
+Profile separately. For a fresh Rust process set `RYFT_BENCHMARK_HLO` to an empty absolute directory without spaces,
+append ` --xla_dump_to=$RYFT_BENCHMARK_HLO` to `XLA_FLAGS` and use a new cache. Run the same Rust test under
+`nsys profile -t cuda --sample=none --cpuctxsw=none`. Inspect the optimized entry computations, CUDA launches,
+memory copies and host callbacks. The trace includes compilation, qualification and reload. Isolate the repeated
+calls before interpreting device timings. PJRT temporary bytes exclude on-chip shared memory and registers.
+
+## Worker Control
+
+Use this standalone CUDA [control](workers.cu) to test whether a more complex worker assignment or longer copy window
+merits an implementation in Ryft. It requires CUDA 13 and a GPU with compute capability 8.0 or newer. Choose one idle
+device, set `first` to its full UUID and compile for that architecture. For example, on B200 run
+
+```sh
+results=$(mktemp -d)
+nvcc -std=c++17 -O3 -arch=sm_100 -Xptxas=-v "$tools/workers.cu" -o "$results/workers"
+for order in forward reverse reverse2 forward2; do
+    CUDA_VISIBLE_DEVICES="$first" timeout 600 "$results/workers" "${order%2}" > "$results/workers-$order.csv" || break
+done
+python3 "$tools/workers.py" "$results"
+```
+
+Each task computes the sum and sum of squares of 128 channels over 0–255 rows. Both statistics must match the CPU
+exactly after every call. Separate instrumented launches check unique visits and one terminal ticket per worker,
+including empty work. With four workers per SM, the two case sizes are the worker count plus 13 and 16 times the worker
+count plus 13. Each process rotates all eight policies for eight warmups and 40 timed rounds, alternating two sets of
+values and segment boundaries. Resident timings include any ticket reset, launch and synchronization. Fresh timings also
+include sorting when needed, upload and readback. Both start with prepared host inputs.
+
+The [offline comparison](workers.py) prints per-process medians and nearest-rank p95s in nanoseconds. The
+`tickets_improved` flag requires a median at least 1% below the fastest direct, cyclic, two-task chunk or sorted cyclic
+assignment in all four processes. With one block per task, the `pair`, `eight` and `continuous` controls use two private
+slots per channel and drain every two rows, every eight rows or only at the end. The `continuous_improved` flag requires
+the same margin against both shorter windows and ordinary direct loads. These comparisons measure synchronized host
+time. They do not count concurrent copy and arithmetic cycles.
+
+For a physical overlap measurement, identify the actual copy and arithmetic instructions in each build. Require a
+counter that observes both active on the same cycle in the same execution unit. Compare the pipelined kernel with a
+serialized control doing the same work, record the counter definition and scope, and report joint and total cycles.
+Separate byte counts, active-cycle totals, pending copies and intersections of stream timelines cannot establish
+that joint count.
+
+The corresponding [authored kernel](kernels/workers.rs) checks the cyclic and two-task assignments with masked tails.
+Reuse the [benchmark build](#check-tensor-memory-on-b200) for a small host interpretation and a reloaded Triton
+executable with the B200 control's 592 workers. The latter checks both full input sets and both outputs.
+
+```sh
+timeout 600 "$build/test-A" --exact kernels::workers::test_statistics
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    timeout 600 "$build/test-A" --ignored --exact --nocapture kernels::workers::test_statistics_on_triton
+```
 
 ## Reading a Run
 
-Each workload runs in twelve fresh processes, one pair at a time. Each of the orders A/B, B/A and A/A runs
-once with the fixture policies in forward order and once in reverse. For pages and transfers, compare elapsed
-time for the complete trace. For matrix and tensor-memory products, compare the median synchronized host call.
-Each tensor-memory ratio compares builds of the same variant. To compare `tmem` with `xla`, inspect their
-`host_median_ns` values for the same product count and build in `report.json`. The printed A/B
-column is the median of the four paired baseline times divided by their corresponding working times. Values above
-one favor B. The A/A spread is the largest ratio of slower to faster time in the two baseline pairs. It gives
-a sense of variation with identical code. Inspect individual pairs and repeat a run before drawing conclusions
-from a small difference.
+Each workload runs in twelve fresh processes, one pair at a time. Each of the orders A/B, B/A and A/A runs once with the
+fixture policies in forward order and once in reverse. For pages and transfers, compare elapsed time for the complete
+trace. For matrix and tensor-memory products, compare the median synchronized host call. Each tensor-memory ratio
+compares builds of the same variant. To compare `tmem` with `xla`, inspect their `host_median_ns` values for the same
+product count and build in `report.json`. The printed A/B column is the median of the four paired baseline times divided
+by their corresponding working times. Values above one favor B. The A/A spread is the largest ratio of slower to faster
+time in the two baseline pairs. It gives a sense of variation with identical code. Inspect individual pairs and repeat a
+run before drawing conclusions from a small difference.
 
-The runner prints a directory under `target/ryft-kernels-benchmarks` or the corresponding `CARGO_TARGET_DIR`.
-Keep `run.json`, `run.sha256`, the numbered logs and any reduced SQLite traces together. The manifest records
-the device, compiler, builds, source and fixture hashes, requested cases, order and raw file hashes. Each
-successful Rust case emits a digest of its ordered inputs and independent reference outputs after validation.
-A failed process keeps its log for diagnosis. Incomplete runs cannot produce a comparison.
+The runner prints a directory under `target/ryft-kernels-benchmarks` or the corresponding `CARGO_TARGET_DIR`. Keep
+`run.json`, `run.sha256`, the numbered logs and any reduced SQLite traces together. The manifest records the device,
+compiler, builds, source and fixture hashes, requested cases, order and raw file hashes. Each successful Rust case emits
+a digest of its ordered inputs and independent reference outputs after validation. A failed process keeps its log for
+diagnosis. Incomplete runs cannot produce a comparison.
 
-`report.json` contains the individual trials and the paired comparisons. Page records separate startup, host
-packing, upload, dispatch, wait and publication from total step and trace times. Matrix records separate compilation
-and reload from synchronized calls. Add `--profile` with Nsight Systems installed to collect a separate forward
-pair for GPU timings and transfer activity. The analyzer checks the actual launches against the workload.
-Profiled host timings never enter a ratio. The reduced traces retain the fields needed to recompute device costs.
+`report.json` contains the individual trials and the paired comparisons. Page records separate startup, host packing,
+upload, dispatch, wait and publication from total step and trace times. Matrix records separate compilation and reload
+from synchronized calls. Add `--profile` with Nsight Systems installed to collect a separate forward pair for GPU
+timings and transfer activity. The analyzer checks the actual launches against the workload. Profiled host timings never
+enter a ratio. The reduced traces retain the fields needed to recompute device costs.
 
-Replay a saved run with just Python and this tools directory. Use the printed directory in place of `RUN`.
-The analyzer reconstructs the report from the raw evidence and checks the requested cases, hashes and trial
-order. When the tool sources have changed, replay also requires the reconstructed results to match the saved
-`report.json`. Use a new path for `--output`. You can compare it byte for byte with the original report.
+Replay a saved run with just Python and this tools directory. Use the printed directory in place of `RUN`. The analyzer
+reconstructs the report from the raw evidence and checks the requested cases, hashes and trial order. When the tool
+sources have changed, replay also requires the reconstructed results to match the saved `report.json`. Use a new path
+for `--output`. You can compare it byte for byte with the original report.
 
 ```sh
 python3 "$tools/analyze.py" RUN --output replay.json
 cmp RUN/report.json replay.json
 ```
 
-Add new native fixtures and independent checks in [kernels](kernels). Register the test and expected cases
-in [workloads.py](workloads.py). Keep offline decoding independent of Cargo and GPU libraries. Test both complete
-and malformed logs before using the results for comparisons.
+Add new native fixtures and independent checks in [kernels](kernels). Register the test and expected cases in
+[workloads.py](workloads.py). Keep offline decoding independent of Cargo and GPU libraries. Test both complete and
+malformed logs before using the results for comparisons.
+
+[tileiras]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#installation-and-identity

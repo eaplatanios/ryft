@@ -480,7 +480,7 @@ impl DynamicSliceAxisPlan {
 
 /// Normalizes scalar slice starts against logical input dimensions before native allocation-based clamping. Signed
 /// starts count from the end of their axis once when `allow_negative_indices` is set, unsigned indices are widened
-/// before clamping, and only then are bounded starts converted to the common signed i64 carrier.
+/// before clamping, and only then are bounded starts converted to the common signed `i64` carrier.
 #[allow(clippy::too_many_arguments)]
 fn lower_slice_start_indices<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
@@ -569,7 +569,7 @@ fn lower_slice_start_indices<'b, 'c: 'b, 't: 'c>(
             let extent = input.widen_dimension_to_i64(axis, block, location)?;
             let zero = scalar_type.lower_i64_splat(0, block, location)?;
             if wraps(start_type) {
-                // The start is a signed i64 here, like the extent: `select(start < 0, start + extent, start)`.
+                // The start is a signed `i64` here, like the extent: `select(start < 0, start + extent, start)`.
                 let negative = block
                     .append_operation(stable_hlo::compare(
                         start,
@@ -1395,7 +1395,7 @@ mod tests {
 
     #[test]
     fn test_dynamic_slice_operation_lower_with_dimensions_fp6() -> Result<(), Error> {
-        // XLA aborts on any FP6 constant, so the padding that reserves storage for the window must not be one.
+        // XLA aborts on any `FP6` constant, so the padding that reserves storage for the window must not be one.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
@@ -2234,7 +2234,7 @@ mod tests {
         )?;
         assert_eq!(starts, vec![start]);
 
-        // An extent one greater than the signed start type can represent requires normalization in i64.
+        // An extent one greater than the signed start type can represent requires normalization in `i64`.
         let starts = lower_slice_start_indices(
             wider_input,
             &wider_input_type,

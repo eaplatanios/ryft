@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-rank BF16 all-gather plus FP32 product on one host. Run XLA and native controls in separate processes."""
+"""Two-rank `BF16` all-gather plus `FP32` product on one host. Run XLA and native controls in separate processes."""
 
 import argparse
 import ctypes as ct
@@ -16,6 +16,7 @@ from time import perf_counter_ns as clock
 from uuid import UUID
 
 import numpy as np
+
 from ml_dtypes import bfloat16 as bf16
 
 from summarize import CASES
@@ -62,7 +63,7 @@ def operands(size):
 
     The 251-column period in each right-hand shard cuts the CPU oracle's work. Independent draws for all K
     entries and both ranks exercise different products on the two devices.
-    Every partial sum has magnitude at most 9K, well within the integer range of FP32.
+    Every partial sum has magnitude at most 9K, well within the integer range of `FP32`.
     """
     rng = np.random.default_rng(669)
 
@@ -85,9 +86,7 @@ def check(actual, expected, label):
 class Xla:
     """Compare one explicit collective and product with a separate blocking collective and product."""
 
-    names = CASES["xla"]
-
-    def __init__(self, left, right, cpu, output):
+    def __init__(self, left, right, backend, output):
         import jax
         import jaxlib
         import jax.numpy as jnp
@@ -95,11 +94,15 @@ class Xla:
 
         jax.config.update("jax_enable_compilation_cache", False)
         self.jax = jax
-        self.devices = jax.local_devices(backend="cpu" if cpu else "gpu")
+        pallas = backend == "pallas"
+        self.names = CASES["pallas" if pallas else "xla"]
+        self.devices = jax.local_devices(backend="cpu" if backend == "cpu" else "gpu")
         if len(self.devices) != 2:
             raise ValueError("expected exactly two addressable devices")
-        mesh = Mesh(np.asarray(self.devices), ("rank",))
-        rows, columns, both = P("rank", None), P(None, "rank"), P()
+        # JAX 0.12.1 compares the characters of the Pallas collective axis name with the mesh axes.
+        axis = "x" if pallas else "rank"
+        mesh = Mesh(np.asarray(self.devices), (axis,))
+        rows, columns, both = P(axis, None), P(None, axis), P()
 
         def place(x, spec):
             return jax.device_put(x, NamedSharding(mesh, spec), may_alias=False)
@@ -119,7 +122,9 @@ class Xla:
             hlo = program.as_text()
             with output.with_suffix(f".{name}.hlo").open("x") as file:
                 file.write(hlo)
-            if name != "product" and "all-gather" not in hlo:
+            if name != "product" and pallas and 'custom_call_target="mosaic_gpu_v2"' not in hlo:
+                raise ValueError("missing Pallas Mosaic GPU gather")
+            if name != "product" and not pallas and "all-gather" not in hlo:
                 raise ValueError("missing explicit XLA all-gather")
 
             memory = program.memory_analysis()
@@ -131,7 +136,11 @@ class Xla:
             return program
 
         def gather(a):
-            return jax.lax.all_gather(a, "rank", axis=0, tiled=True)
+            if pallas:
+                from jax.experimental.pallas.ops.gpu import all_gather_mgpu
+
+                return all_gather_mgpu.all_gather(a, axis_name=axis)
+            return jax.lax.all_gather(a, axis, axis=0, tiled=True)
 
         def product(a, b):
             return jnp.matmul(a, b, preferred_element_type=jnp.float32)
@@ -148,7 +157,7 @@ class Xla:
     def run(self, name, generation):
         """Synchronize both outputs on both devices before ending a call."""
         a = self.left[generation]
-        if name == "xla":
+        if name == self.names[0]:
             return self.jax.block_until_ready(self.ordinary(a, self.right))
         received = self.jax.block_until_ready(self.gather(a))
         return received, self.jax.block_until_ready(self.product(received, self.right))
@@ -240,7 +249,7 @@ def validate(engine, name, generation, left, right, references):
 def main():
     """Validate each mode on two generations before and after a balanced set of resident calls."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["native", "xla", "cpu"])
+    parser.add_argument("backend", choices=[*CASES, "cpu"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--library", type=Path, help="native shared library produced by run.sh")
     parser.add_argument("--size", type=int, default=4096)
@@ -257,8 +266,8 @@ def main():
     if args.output.exists():
         parser.error("use a new output path")
     if args.profile:
-        if args.backend == "cpu":
-            parser.error("profiling requires two GPUs")
+        if args.backend not in ("xla", "native"):
+            parser.error("profiling supports only the XLA and native controls")
         from nvtx import annotate
 
     left, right, references = operands(args.size)
@@ -276,7 +285,7 @@ def main():
     if args.backend == "native":
         engine = Native(left, right, args.library)
     else:
-        engine = Xla(left, right, args.backend == "cpu", args.output)
+        engine = Xla(left, right, args.backend, args.output)
 
     metadata["setup_ns"] = clock() - start
     names = engine.names[::-1] if args.reverse else engine.names

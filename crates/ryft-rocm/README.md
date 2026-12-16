@@ -120,37 +120,40 @@ parallel grid and local effects. Inputs and outputs are separate. Specialize sca
 call. The JSON payload and the raw image each have a 64 MiB limit. Decimal encoding of the image can exceed the payload
 limit even if the image fits.
 
-For the built-in `ryft.kernel.rocm` target, install the [runtime provider][session] when creating the session.
-Selecting `Platform::Rocm` makes initialization fail if the ROCm plugin is unavailable.
+For ordinary `#[kernel]` calls, enable `triton,rocm-10` on `ryft`. The [Triton][ryft-triton] compiler binding supplies
+the ROCm launcher automatically. This example targets `gfx942`. Use the architecture of your GPU.
 
 ```rust,no_run
-use ryft::rocm::xla::runtime_provider;
-use ryft::xla::{Error, Platform, RuntimeExtensions, Session};
+use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::triton::xla::TritonCustomCallAdapter;
+use ryft::xla::{KernelCompilerBinding, Platform, Session};
 
-/// Creates a ROCm session for trusted kernels.
-///
-/// # Safety
-///
-/// Uphold the safety requirements of `runtime_provider` for every program submitted through this session or its
-/// clones, including restored executables. Exclude HIP graph capture during launch and cleanup.
-unsafe fn rocm_session() -> Result<Session, Error> {
-    // SAFETY: The caller controls the programs and the shared HIP runtime through session teardown.
-    let provider = unsafe { runtime_provider() };
-    let extensions = RuntimeExtensions::new().with_provider(provider)?;
-    Session::builder().platform(Platform::Rocm).runtime_extensions(extensions).build()
+fn rocm_session() -> Result<Session, Box<dyn std::error::Error>> {
+    let binding = KernelCompilerBinding::new(
+        Compiler::new(),
+        Target::Rocm { architecture: "gfx942".into() },
+        Options::default(),
+        KernelSchedule::default(),
+        TritonCustomCallAdapter,
+        DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+    )?;
+    Ok(Session::builder().platform(Platform::Rocm).kernel_compiler(binding).build()?)
 }
 ```
 
 The plugin must support the FFI and typed GPU custom call extensions and share the launcher's HIP runtime. A conflicting
-handler registration fails during initialization. Every submitting session, including one restoring an executable, must
-trust the code and ABI. Each invocation retains the launcher through its completion fence. If execution fails after
-submission, the plugin must still keep the stream and buffers valid through device completion. Keep external resources
-alive for the same duration.
+handler registration fails during initialization. Each invocation retains the launcher through its completion fence.
+If execution fails after submission, the plugin must still keep the stream and buffers valid through device completion.
+Keep external resources alive for the same duration.
 
 A session retains its modules until teardown. Keep the working set within the default cache limits. To switch to another
-set, finish outstanding work and release the session and its clones before creating a fresh session. During
-qualification, set `XLA_FLAGS=--xla_gpu_enable_command_buffer=` before initializing XLA and coordinate other HIP users
-to prevent concurrent capture, including during teardown.
+set, finish outstanding work and release the session and its clones before creating a fresh session.
+
+Handwritten calls to `ryft.kernel.rocm` and executables restored from bytes require an explicit
+[runtime provider][session]. Only install it if you trust the code and ABI of every submitted program. Set
+`XLA_FLAGS=--xla_gpu_enable_command_buffer=` before initializing XLA for these calls and coordinate other HIP
+users to prevent concurrent capture, including during teardown.
 
 ## Native Source Contract
 
@@ -211,10 +214,10 @@ cargo test -p ryft-rocm
 cargo test -p ryft-rocm --features xla
 ```
 
-## Roadmap to Feature Completeness
+## Roadmap
 
-The first milestone is to verify that a kernel compiled with Triton produces the same numerical result
-through both a direct HIP launch and an XLA custom call. The compiler supplies the code object.
+The first milestone is a verified path from a kernel compiled by Ryft's Triton backend to the same numerical result
+through both a direct HIP launch and an XLA custom call. Kernel compilation stays in [`ryft-triton`][ryft-triton].
 This crate owns the contract between the code object, the launch arguments and the runtime that submits the work.
 
 1. **Qualify Execution on AMD Hardware:** Start with the two `gfx942` fixtures on HIP 7.17, which the Triton adapter
@@ -244,8 +247,9 @@ This crate owns the contract between the code object, the launch arguments and t
 [hip-package]:
   https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/pool/main/amdrocm-runtime-dev10.2_10.2.0-2_amd64.deb
 [hip-source]:
-  https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/hip/include/hip/hip_runtime_api.h
+  https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1/projects/hip/include/hip/hip_runtime_api.h
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [session]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
 [vector]: https://docs.rs/crate/ryft-rocm/latest/source/tests/fixtures/vector-gfx942.hsaco

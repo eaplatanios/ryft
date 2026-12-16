@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn test_parallel_arg_extrema_parallel_argmax_exact_integers() {
-        // These adjacent values must remain distinct above the exact integer range of f64.
+        // These adjacent values must remain distinct above the exact integer range of `f64`.
         let rows = Array::matrix(2, 2, vec![u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX - 1]).unwrap();
         assert_eq!(batch_rows(|row| row.parallel_argmax("rows"), rows), Ok(Array::vector(vec![1u64, 0]).unwrap()));
     }
