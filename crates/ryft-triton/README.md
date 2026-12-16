@@ -291,7 +291,10 @@ At deployment, `Compiler::from_configuration` validates those bytes without quer
 the original target, options and schedule to reconstruct the binding for `Session::load_kernel`. The restored compiler
 cannot compile new kernels. Deployment still requires the matching PJRT plugin and CUDA or HIP runtime.
 
-Persisted artifacts contain native code. Their digests detect corruption but cannot authenticate the producer.
+`Session::load_kernel` can use the private launcher on the original `CompiledKernel`. Serialization drops that launcher.
+For a restored kernel, explicitly install `ryft::cuda::xla::runtime_provider` or `ryft::rocm::xla::runtime_provider` in
+the receiving session. Persisted artifacts contain native code. Their digests detect corruption but cannot authenticate
+the producer.
 
 ## Verification and Examples
 

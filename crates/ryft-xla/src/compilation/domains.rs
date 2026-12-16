@@ -5091,8 +5091,9 @@ mod tests {
         // Check the emitted forward region before pruning can remove the unused mean.
         let program = build_program(&build_region(true), &build_region(false));
         let platforms = [session.target().unwrap().platform_name().to_string()];
+        let output_count = program.output_count();
         assert!(matches!(
-            session.lower_reference_free_program(&program, 0, program.output_count(), &[], None, &options, &platforms, false),
+            session.lower_reference_free_program(&program, 0, output_count, &[], None, &options, &platforms, false),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })

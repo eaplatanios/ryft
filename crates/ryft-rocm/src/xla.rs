@@ -5,8 +5,9 @@
 //! validates the payload before native loading. Hosts without HIP can build and validate these calls.
 //!
 //! Calls with the [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require the ROCm kernel runtime. It loads HIP, registers
-//! a typed GPU handler with the PJRT plugin and launches artifacts on the invocation's stream. To enable it, add
-//! [`runtime_provider`] to the session's runtime extensions.
+//! a typed GPU handler with the PJRT plugin and launches artifacts on the invocation's stream. The Triton compiler
+//! binding supplies this runtime automatically for locally compiled kernels. For trusted raw calls and executables
+//! restored from bytes, add [`runtime_provider`] to the session's runtime extensions.
 //!
 //! ```no_run
 //! # use ryft_pjrt::Client;
@@ -332,8 +333,9 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<RocmKernelArtifact, Ext
 /// Returns the [`RuntimeProvider`] required by calls to [`ROCM_KERNEL_CUSTOM_CALL_TARGET`]. Creating the provider loads
 /// neither HIP nor a PJRT plugin.
 ///
-/// Sessions do not install this provider by default. Add it to their runtime extensions with
-/// [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
+/// Ordinary `#[kernel]` calls compiled with Triton receive a private launcher automatically. For trusted
+/// native calls or executables restored from bytes, add the provider to the session's runtime extensions
+/// with [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
 /// [`RuntimeExtensions::new`](ryft_xla::RuntimeExtensions::new) to keep the built-in providers, and pass those to
 /// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the
 /// runtime only when a program requires it, at which point the provider rejects a client whose platform is not ROCm,

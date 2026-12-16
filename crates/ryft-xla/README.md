@@ -175,9 +175,14 @@ synchronization later fails. Without that entry point the callback reports `Unav
 ### Native Kernels
 
 The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher, and `rocm-10` includes the
-[ROCm][rocm-xla] launcher. The session starts without a platform kernel runtime. For a custom kernel that needs one,
-add `ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
-[`RuntimeExtensions::with_provider`][runtimes].
+[ROCm][rocm-xla] launcher. Select a Triton or cuTile compiler with `Session::builder().kernel_compiler(binding)` or
+`CompilationOptions::with_kernel_compiler_binding`. Ryft supplies the launcher automatically for locally compiled
+`#[kernel]` calls. These programs use the in-memory cache. The private launcher stays with the compiled program and
+does not survive serialization.
+
+For handwritten native calls, custom lowering rules or executables restored from bytes, add
+`ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
+[`RuntimeExtensions::with_provider`][runtimes]. An explicit provider takes precedence over the compiler's launcher.
 
 Both providers are unsafe to install. The caller must control every program submitted through the provider, including
 restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer

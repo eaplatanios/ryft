@@ -15,7 +15,7 @@ pub use ryft_pjrt::EXECUTION_CONTEXT_OPTION;
 
 use crate::operations::assertions::assertion_runtime_provider;
 use crate::operations::debugging::print_runtime_provider;
-use crate::{Error, Platform};
+use crate::{Error, KernelRuntime, Platform};
 
 /// Represents errors produced while declaring [`RuntimeRequirement`]s, configuring [`RuntimeExtensions`], initializing
 /// a [`RuntimeExtension`], or attaching native user data to [`ExecutionResources`]. Runtime APIs return these errors
@@ -663,10 +663,10 @@ pub struct RuntimeExtensions {
 
 impl RuntimeExtensions {
     /// Creates the built-in [`RuntimeExtensions`], with providers for assertions (i.e., `ryft.assert`), ordered I/O
-    /// (i.e., `ryft.ordered-io`), and printing (i.e., `ryft.print`). Sessions install no platform kernel runtime.
-    /// Kernel runtimes belong to the crates of their platforms, which expose their providers as `xla::runtime_provider`
-    /// (e.g., in `ryft-cuda`) for [`Self::with_provider`]. The session initializes runtime extensions only as programs
-    /// require them. Creating this configuration does not load accelerator drivers.
+    /// (i.e., `ryft.ordered-io`), and printing (i.e., `ryft.print`). A compiler [binding](crate::KernelCompilerBinding)
+    /// can supply a private launcher for locally compiled kernels. Use [`Self::with_provider`] for trusted native
+    /// calls or restored executables. Explicit providers take precedence. The session initializes runtime extensions
+    /// on demand. Creating this configuration does not load accelerator drivers.
     pub fn new() -> Self {
         let mut configuration = Self::empty();
         for provider in [
@@ -759,6 +759,12 @@ impl RuntimeRegistry {
         Self { client, extensions, instances: Mutex::new(HashMap::new()), pending: Mutex::new(Vec::new()) }
     }
 
+    /// Whether the caller explicitly installed the provider, independently of any locally compiled program.
+    #[inline]
+    pub(crate) fn has_provider(&self, identifier: &str) -> bool {
+        self.extensions.providers.contains_key(identifier)
+    }
+
     /// Makes the required [`RuntimeExtension`] instances available before the [`Session`](crate::Session) compiles
     /// or loads an executable. Duplicate requirements share one instance. For example, the first program that needs
     /// `ryft.print` causes the provider to register its native handler, and later programs reuse the initialized
@@ -768,8 +774,17 @@ impl RuntimeRegistry {
     ///
     /// Propagates errors from normalizing `requirements` or resolving an extension through [`Self::instance`].
     pub(crate) fn ensure(&self, requirements: &[RuntimeRequirement]) -> Result<(), Error> {
+        self.ensure_with_kernel(requirements, None)
+    }
+
+    /// Resolves ordinary providers and, for a local compilation, its private kernel runtime.
+    pub(crate) fn ensure_with_kernel(
+        &self,
+        requirements: &[RuntimeRequirement],
+        kernel: Option<&KernelRuntime>,
+    ) -> Result<(), Error> {
         for requirement in normalize_runtime_requirements(requirements.iter().cloned())? {
-            self.instance(&requirement)?;
+            self.instance(&requirement, kernel)?;
         }
         Ok(())
     }
@@ -788,11 +803,12 @@ impl RuntimeRegistry {
         &self,
         requirements: &[RuntimeRequirement],
         mesh: &DeviceMesh,
+        kernel: Option<&KernelRuntime>,
     ) -> Result<ExecutionResources, Error> {
         let mut resources =
             ExecutionResources { client: self.client, context: None, user_data: HashSet::new(), retained: Vec::new() };
         for requirement in normalize_runtime_requirements(requirements.iter().cloned())? {
-            let runtime = self.instance(&requirement)?;
+            let runtime = self.instance(&requirement, kernel)?;
             runtime.validate(mesh)?;
             runtime.prepare(&mut resources)?;
         }
@@ -832,11 +848,18 @@ impl RuntimeRegistry {
     /// Returns [`RuntimeError::MissingProvider`] if the session has no matching provider and propagates any error
     /// from initialization. To prevent deadlocks, a thread already initializing an extension in this registry receives
     /// [`RuntimeError::RecursiveInitialization`] if resolving the requirement would make it wait for an initializer.
-    fn instance(&self, requirement: &RuntimeRequirement) -> Result<Arc<dyn RuntimeExtension>, Error> {
+    fn instance(
+        &self,
+        requirement: &RuntimeRequirement,
+        kernel: Option<&KernelRuntime>,
+    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+        // Check the current invocation before consulting the cache. A previous launch can leave a live launcher
+        // in the slot, but a hand-authored call or a deserialized program cannot use it by naming its identifier.
         let provider = self
             .extensions
             .providers
             .get(requirement.identifier())
+            .or_else(|| kernel.map(KernelRuntime::provider).filter(|p| p.identifier() == requirement.identifier()))
             .ok_or_else(|| RuntimeError::MissingProvider { identifier: requirement.identifier.clone() })?;
 
         let slot = {
@@ -1114,7 +1137,7 @@ mod tests {
     /// Prepares one single-device invocation without runtime requirements.
     fn prepare_without_requirements(registry: &RuntimeRegistry) -> ExecutionResources {
         let client = registry.client;
-        registry.prepare(&[], &domain_mesh(client, "x", 1)).unwrap()
+        registry.prepare(&[], &domain_mesh(client, "x", 1), None).unwrap()
     }
 
     /// Poisons `mutex` by unwinding while holding its lock.
@@ -1841,6 +1864,39 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_registry_ensure_with_kernel() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let provider = Arc::new(CountingProvider::new("test.kernel"));
+
+        // SAFETY: This registration-only provider counts initializations and launches no native code.
+        let runtime = unsafe { KernelRuntime::new::<(), ()>(provider.clone()) };
+        let requirements = [RuntimeRequirement::builtin("test.kernel")];
+        let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
+        registry.ensure_with_kernel(&requirements, Some(&runtime)).unwrap();
+        registry.prepare(&requirements, &mesh, Some(&runtime)).unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        // Warming the cache authorizes neither a later raw call nor a different requirement in the same program.
+        assert!(matches!(registry.ensure(&requirements), Err(Error::Runtime(RuntimeError::MissingProvider { .. }))));
+        assert!(matches!(
+            registry.prepare(&requirements, &mesh, None),
+            Err(Error::Runtime(RuntimeError::MissingProvider { .. }))
+        ));
+        assert!(matches!(
+            registry.ensure_with_kernel(&[RuntimeRequirement::builtin("test.other")], Some(&runtime)),
+            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == "test.other"
+        ));
+
+        let explicit = Arc::new(CountingProvider::new("test.kernel"));
+        let configuration = RuntimeExtensions::empty().with_provider(explicit.clone()).unwrap();
+        let registry = RuntimeRegistry::new(client, configuration);
+        registry.ensure_with_kernel(&requirements, Some(&runtime)).unwrap();
+        assert_eq!(explicit.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn test_runtime_registry_ensure_retries_failed_initialization() {
         let client = execution_client();
         let provider = Arc::new(CountingProvider::new("test.provider"));
@@ -2148,7 +2204,7 @@ mod tests {
         let configuration = RuntimeExtensions::empty().with_provider(provider.clone()).unwrap();
         let registry = RuntimeRegistry::new(client, configuration);
         let requirements = [RuntimeRequirement::builtin("test.provider")];
-        let mut resources = registry.prepare(&requirements, &mesh).unwrap();
+        let mut resources = registry.prepare(&requirements, &mesh, None).unwrap();
         let (context, _, retained) = resources.take_for_submission();
 
         // A registration-only extension still initializes, but its invocation needs no context or retained resources.
@@ -2163,8 +2219,8 @@ mod tests {
         let providers = state_providers(&Arc::default(), &Arc::default(), false);
         let registry = RuntimeRegistry::new(client, providers);
         let requirement = RuntimeRequirement::builtin(LEFT_STATE_IDENTIFIER);
-        let runtime = Arc::downgrade(&registry.instance(&requirement).unwrap());
-        let mut resources = registry.prepare(&[requirement], &domain_mesh(client, "x", 1)).unwrap();
+        let runtime = Arc::downgrade(&registry.instance(&requirement, None).unwrap());
+        let mut resources = registry.prepare(&[requirement], &domain_mesh(client, "x", 1), None).unwrap();
         let (context, _, retained) = resources.take_for_submission();
         assert!(context.is_some());
         let (event, promise) = client.event(()).unwrap();
@@ -2231,7 +2287,7 @@ mod tests {
         let registry = RuntimeRegistry::new(client, configuration);
         let mesh = domain_mesh(client, "invocation", 1);
         assert!(matches!(
-            registry.prepare(&[RuntimeRequirement::builtin("test.mesh")], &mesh),
+            registry.prepare(&[RuntimeRequirement::builtin("test.mesh")], &mesh, None),
             Err(error) if error.downcast_custom::<std::io::Error>()
                 .is_some_and(|error| error.to_string() == "fixture rejected the invocation mesh"),
         ));

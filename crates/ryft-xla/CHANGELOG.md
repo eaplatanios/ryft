@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `Array::with_addressable_buffers` to import fresh buffers with an existing array's type and placement.
 - Added `PreparedKernel::bind` and `LoadedKernel::bind` to reuse placed input buffers across `BoundKernel::submit`
   calls. A binding never donates an input. Each call tracks its own completion and producer failures.
+- Added `SessionBuilder::kernel_compiler` and `KernelTarget::runtime`. A `KernelCompilerBinding` can supply a
+  private `KernelRuntime` for locally compiled calls without granting access to handwritten or restored native code.
 
 ### Changed
 

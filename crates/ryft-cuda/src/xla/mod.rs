@@ -11,8 +11,9 @@
 //! Calls with the [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require the CUDA kernel runtime, which loads the system
 //! CUDA driver, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
 //! stream. The handler validates and caches each call site's artifact at instantiation when the PJRT plugin supports
-//! staged GPU custom calls, falling back to stateless per-invocation verification otherwise. To enable the runtime,
-//! add [`runtime_provider`] or [`runtime_provider_with_cache_limits`] to the session's runtime extensions.
+//! staged GPU custom calls, falling back to stateless per-invocation verification otherwise. The cuTile and Triton
+//! compiler bindings supply this runtime automatically for locally compiled kernels. For trusted raw calls and
+//! executables restored from bytes, add [`runtime_provider`] or [`runtime_provider_with_cache_limits`] explicitly.
 //!
 //! ```no_run
 //! # use ryft_pjrt::Client;
@@ -529,7 +530,8 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CudaKernelArtifact, Ext
 /// [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] require this runtime (i.e., `ryft.kernel.cuda`). Creating the provider loads
 /// neither a driver nor a PJRT plugin.
 ///
-/// Sessions do not install this provider by default. Add it to their runtime extensions with
+/// Ordinary `#[kernel]` calls compiled with cuTile or Triton receive a private launcher automatically. For trusted
+/// native calls or executables restored from bytes, add the provider to the session's runtime extensions with
 /// [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
 /// [`RuntimeExtensions::new`](ryft_xla::RuntimeExtensions::new) to keep the built-in providers, and pass those to
 /// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the

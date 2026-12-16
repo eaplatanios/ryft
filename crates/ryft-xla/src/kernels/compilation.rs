@@ -12,8 +12,10 @@
 //! the [`KernelCompilerBinding`] and live [`KernelExecutionFacts`] before restoring the executable, then validates the
 //! mesh and stateless signature. Use [`LoadedKernel::execute`] or [`LoadedKernel::execute_async`] to run the kernel.
 //!
-//! Only load compiled kernels from trusted sources. The SHA-256 checksum detects corruption, and a producer can
-//! recompute it for any executable. Errors across this lifecycle are reported as [`CompiledKernelError`].
+//! A locally compiled kernel can carry a private launcher. Serialized kernels lose that launcher, so the receiving
+//! session must install the corresponding provider explicitly. Only load compiled kernels from trusted sources.
+//! The SHA-256 checksum detects corruption, and a producer can recompute it for any executable. Errors across this
+//! lifecycle are reported as [`CompiledKernelError`].
 //!
 //! # Example
 //!
@@ -1297,9 +1299,13 @@ pub(super) mod tests {
 
     #[test]
     fn test_compiled_kernel_deserialize() {
-        let original = compiled_kernel(definition());
+        let mut original = compiled_kernel(definition());
         let bytes = original.serialize().unwrap();
+        // SAFETY: The fixture only checks serialization. Its provider checks token support and launches no code.
+        original.runtime = Some(unsafe { KernelRuntime::new::<(), ()>(crate::ordered_io_runtime_provider(["cpu"])) });
+        assert_eq!(original.serialize().unwrap(), bytes);
         let decoded = CompiledKernel::deserialize(&bytes, 1).unwrap();
+        assert!(decoded.runtime.is_none());
         assert_eq!(decoded.serialize().unwrap(), bytes);
         assert_eq!(decoded.definition().semantic_key().unwrap(), original.definition().semantic_key().unwrap());
         assert_eq!(decoded.source, original.source);

@@ -717,8 +717,9 @@ impl Session {
 
     /// Loads the executable of an envelope with the contract and the devices that it was written with, for
     /// callers that have no lowering to bind it to and validate the result themselves. Unsupported schemas, target
-    /// configurations, and PJRT loading return `None`. Malformed supported metadata returns an error/ Persistent cache
-    /// directories must be trusted sources of executable code.
+    /// configurations, and PJRT loading return `None`. Malformed supported metadata returns an error. Only a locally
+    /// compiled standalone kernel can supply `kernel_runtime`. Persistent cache directories must be trusted sources
+    /// of executable code.
     pub(crate) fn load_compiled_program(
         &self,
         bytes: &[u8],

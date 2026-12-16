@@ -772,7 +772,7 @@ mod tests {
         // The default sink attaches nothing, so an execution that prints needs no execution context.
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(None))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let mut resources = registry.prepare(&requirements, &mesh, None)?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
@@ -782,7 +782,7 @@ mod tests {
         let sink: Arc<dyn PrintSink> = Arc::new(PrintCapture::new());
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(Some(sink)))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let mut resources = registry.prepare(&requirements, &mesh, None)?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);

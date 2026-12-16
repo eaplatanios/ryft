@@ -223,6 +223,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_target_runtime() {
+        let cuda = Target::Cuda { major: 12, minor: 1 };
+        let rocm = Target::Rocm { architecture: "gfx942".into() };
+        let portable = TypeId::of::<NoKernelExtension>();
+        assert_eq!(cuda.runtime(portable).is_some(), cfg!(feature = "cuda"));
+        assert_eq!(rocm.runtime(portable).is_some(), cfg!(feature = "rocm"));
+        assert!(cuda.runtime(TypeId::of::<()>()).is_none());
+        assert!(rocm.runtime(TypeId::of::<()>()).is_none());
+    }
+
     #[cfg(feature = "cuda-13")]
     mod barrier_execution {
         use std::env::var;
@@ -234,13 +245,11 @@ mod tests {
             ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
             StagedFunction,
         };
-        use ryft_cuda::xla::runtime_provider;
         use ryft_kernels::{KernelCallContext, KernelSchedule};
         use ryft_macros::kernel;
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform, Value as PjrtValue};
         use ryft_xla::{
-            Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions,
-            Session, Type, Value,
+            Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
         };
 
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
@@ -284,16 +293,7 @@ mod tests {
             )
             .unwrap();
 
-            // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI. The
-            // test owns the device context through teardown and never captures a CUDA graph.
-            let provider = unsafe { runtime_provider() };
-            let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
-            let session = Session::builder()
-                .client(client)
-                .runtime_extensions(extensions)
-                .build()
-                .unwrap()
-                .with_device_mesh(mesh.clone());
+            let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
 
             let r#type = ArrayType::new_static(DataType::F32, [256]);
             let definition = read_written_slice::definition(&r#type).unwrap();

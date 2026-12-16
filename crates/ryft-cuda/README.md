@@ -266,10 +266,13 @@ Enable `cuda-12` or `cuda-13` on `ryft` to select the corresponding CUDA PJRT pl
 `xla`, even with default features disabled. To build the adapter without selecting a plugin, enable `cuda` and `xla`
 directly.
 
-Use `ryft::cuda::xla::CudaKernelCustomCallAdapter` to describe an artifact as an XLA custom call. Install the
-handler in a Ryft session through `RuntimeExtensions` using `unsafe { ryft::cuda::xla::runtime_provider() }` or
-`runtime_provider_with_cache_limits`. The [cuTile example][example] shows how to compile and execute a kernel in
-a session.
+For ordinary `#[kernel]` calls, the cuTile and Triton compiler bindings supply the CUDA launcher automatically. The
+[cuTile example][example] selects the compiler for one compilation. Use `Session::builder().kernel_compiler(binding)`
+to select it for the entire session.
+
+Use `ryft::cuda::xla::CudaKernelCustomCallAdapter` to describe an existing artifact as an XLA custom call. For trusted
+raw calls and executables restored from bytes, install the handler through `RuntimeExtensions` using
+`unsafe { ryft::cuda::xla::runtime_provider() }` or `runtime_provider_with_cache_limits`.
 
 For direct execution of an extracted artifact, pass `KernelCustomCall::operation()` to
 `CudaKernelCustomCallAdapter::from_custom_call`. Its semantic digest identifies the inputs that a subdivided map reads.

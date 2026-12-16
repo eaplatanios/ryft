@@ -27,8 +27,7 @@ use ryft::cuda::xla::CuTileCustomCallAdapter;
 use ryft::kernels::{KernelCallContext, KernelSchedule};
 use ryft::pjrt::Value as PjrtValue;
 use ryft::xla::{
-    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
-    Value,
+    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
 };
 use ryft::{
     Array, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
@@ -57,15 +56,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let expected = scaled_add(&x, &y)?;
     println!("host interpreter: {expected}");
 
-    // Step 2. Create a session on the CUDA platform. A session installs no kernel runtime by default, so the runtime
-    // that launches CUDA kernels is added to its runtime extensions from `ryft-cuda`.
+    // Step 2. Create a CUDA session. The compiler binding in step 3 supplies the kernel runtime automatically.
     let client = Platform::Cuda.client(None)?;
-
-    // SAFETY: This session runs only the local cuTile compiler's `scaled_add` program. The example controls its
-    // inputs and device context through session teardown and never starts graph capture.
-    let provider = unsafe { ryft::cuda::xla::runtime_provider() };
-    let extensions = RuntimeExtensions::new().with_provider(provider)?;
-    let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+    let session = Session::builder().client(client).build()?;
 
     // The kernel runs on the first GPU, which the program refers to through a mesh of one device.
     let device = client.addressable_devices()?.remove(0);

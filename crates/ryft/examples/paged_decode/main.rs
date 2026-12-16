@@ -164,8 +164,7 @@ pub(crate) mod cuda {
     use ryft::kernels::{KernelCallContext, KernelSchedule};
     use ryft::pjrt::Value as PjrtValue;
     use ryft::xla::{
-        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session,
-        Type, Value,
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, Session, Type, Value,
     };
     use ryft::{
         Array, CompilationTracer, Device, DeviceMesh, ExecutableFunction, LogicalMesh, MeshAxis, MeshAxisType,
@@ -181,11 +180,7 @@ pub(crate) mod cuda {
     pub(crate) fn compile(inputs: &[Array; 5], fused: bool) -> Result<(Session, Decode), Box<dyn Error>> {
         let client = Platform::Cuda.client(None)?;
 
-        // SAFETY: This session runs only the local cuTile compiler's paged decode program. The example controls its
-        // inputs and device context through session teardown and never starts graph capture.
-        let provider = unsafe { ryft::cuda::xla::runtime_provider() };
-        let extensions = RuntimeExtensions::new().with_provider(provider)?;
-        let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+        let session = Session::builder().client(client).build()?;
 
         // The kernel runs on the first GPU, which the program refers to through a mesh of one device.
         let device = client.addressable_devices()?.into_iter().next().ok_or("no addressable CUDA device")?;

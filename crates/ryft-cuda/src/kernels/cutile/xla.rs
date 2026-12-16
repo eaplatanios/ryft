@@ -405,6 +405,14 @@ mod tests {
     }
 
     #[test]
+    fn test_target_runtime() {
+        let target = Target::new(12, 1).unwrap();
+        assert!(target.runtime(TypeId::of::<NoKernelExtension>()).is_some());
+        assert!(target.runtime(TypeId::of::<TileIntrinsic>()).is_some());
+        assert!(target.runtime(TypeId::of::<()>()).is_none());
+    }
+
+    #[test]
     fn test_target_admit_execution() {
         // Admit CUDA 12.0, CUDA 12.9, and CUDA 13.4 PJRT platforms across supported target architectures when all
         // devices match.

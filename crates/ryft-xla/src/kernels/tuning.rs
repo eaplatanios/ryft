@@ -1379,7 +1379,7 @@ impl ReferenceCompletionBackend for TrialCompletion {
 
 /// Shares a compiler, its target and its options across candidate bindings without requiring `Clone`. Forwards both
 /// [configuration keys](KernelCompilerConfiguration) so tuning preserves the compiler's treatment of ignored settings.
-struct SharedKernelCompiler<Compiler>(Arc<Compiler>);
+pub(super) struct SharedKernelCompiler<Compiler>(Arc<Compiler>);
 
 impl<Compiler: KernelCompilerConfiguration> KernelCompilerConfiguration for SharedKernelCompiler<Compiler> {
     type Target = Arc<Compiler::Target>;
