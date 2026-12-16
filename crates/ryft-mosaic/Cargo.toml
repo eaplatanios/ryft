@@ -1,8 +1,9 @@
 [package]
 name = "ryft-mosaic"
 version = "0.0.1"
-description = "Mosaic GPU kernel compilation for Ryft."
 readme = "README.md"
+description = "Mosaic kernel loading, compilation, and execution support for Ryft."
+keywords = ["ryft", "mosaic", "compiler", "gpu", "kernels"]
 include = [
     "src/**/*",
     "tools/*.py",
@@ -20,6 +21,13 @@ edition.workspace = true
 repository.workspace = true
 categories.workspace = true
 license.workspace = true
+
+[package.metadata.release]
+pre-release-replacements = [
+    { file = "CHANGELOG.md", search = "Unreleased", replace = "{{version}}", min = 1 },
+    { file = "CHANGELOG.md", search = "Release Date", replace = "{{date}}", min = 1 },
+    { file = "CHANGELOG.md", search = "<!-- next-header -->", replace = "<!-- next-header -->\n## [Unreleased] - Release Date\n", exactly = 1 },
+]
 
 [dependencies]
 ryft-core.workspace = true

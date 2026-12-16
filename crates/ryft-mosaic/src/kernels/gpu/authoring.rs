@@ -223,8 +223,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] for incompatible inputs or a staging failure. Any subsequent accumulation and the
-    /// enclosing scope return the same error.
+    /// Returns a [`ProgramError`] for incompatible inputs or a staging failure. Subsequent waits and accumulations
+    /// return the same error. The enclosing scope fails even if the callback catches it.
     pub fn accumulate(
         &mut self,
         left: &ProjectedValue<ArrayType, Tracer<C>>,
@@ -243,8 +243,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the first [`ProgramError`] encountered while waiting or accumulating. Subsequent calls and the enclosing
-    /// scope return the same error.
+    /// Returns the first [`ProgramError`] encountered while waiting or accumulating. The enclosing scope fails even
+    /// if the callback catches the error.
     pub fn wait(&mut self) -> Result<(), ProgramError> {
         let Some(token) = self.pending.as_ref().map_err(Clone::clone)? else { return Ok(()) };
         let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait));

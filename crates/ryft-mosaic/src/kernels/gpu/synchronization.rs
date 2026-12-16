@@ -623,7 +623,7 @@ impl CtaSynchronization {
         instruction: InstructionId,
         event: SynchronizationEvent,
     ) -> Result<(), SynchronizationError> {
-        let cost = match event {
+        let mut cost = match event {
             SynchronizationEvent::CommitGroup
             | SynchronizationEvent::WaitGroup { .. }
             | SynchronizationEvent::Barrier { .. }
@@ -698,7 +698,8 @@ impl CtaSynchronization {
                     });
                 }
                 if let SynchronizationEvent::LoadTensorMemory { transform, .. } = &event {
-                    self.resolve_access(*value, transform, false)?;
+                    // Replay reserves the whole allocation by identity, so only charge the selection here.
+                    cost = cost.max(self.resolve_access(*value, transform, false)?.ranges.len());
                 }
             }
             SynchronizationEvent::IssueTensorMemory { token, .. }
@@ -1175,6 +1176,9 @@ struct CtaState<'o> {
     /// Whether a proxy fence orders preceding shared writes.
     proxy_fenced: bool,
 
+    /// Canonical tensor memory roots, including allocations that have not yet executed.
+    tensor_roots: BTreeSet<ValueId>,
+
     /// Canonical tensor memory allocation states.
     tensor_memory: BTreeMap<ValueId, TensorMemory>,
 
@@ -1194,6 +1198,15 @@ struct CtaState<'o> {
 impl<'o> CtaState<'o> {
     /// Creates empty communication state for a checked CTA trace.
     fn new(synchronization: &CtaSynchronization) -> Self {
+        // Thread zero participates in every allocation. Other warps can reach an access before that rendezvous.
+        let tensor_roots = synchronization.events[0]
+            .iter()
+            .filter_map(|&index| match synchronization.records[index].operation.1 {
+                SynchronizationEvent::AllocateTensorMemory { value } => Some(value),
+                _ => None,
+            })
+            .collect();
+
         let count = synchronization.participants.get() as usize;
         Self {
             positions: vec![0; count],
@@ -1206,6 +1219,7 @@ impl<'o> CtaState<'o> {
             wgmma_group: 0,
             wgmma_fenced: BTreeSet::new(),
             proxy_fenced: false,
+            tensor_roots,
             tensor_memory: BTreeMap::new(),
             tensor_operations: BTreeMap::new(),
             transactions: BTreeMap::new(),
@@ -1488,7 +1502,7 @@ impl<'o> CtaState<'o> {
             }
             _ => record.accesses.as_slice(),
         };
-        if sources.iter().any(|source| self.tensor_memory.contains_key(&source.value)) {
+        if sources.iter().any(|source| self.tensor_roots.contains(&source.value)) {
             return Err(error("matrix operands require shared transport storage"));
         }
 
@@ -1568,7 +1582,7 @@ impl<'o> CtaState<'o> {
                     }
 
                     for access in &record.accesses {
-                        access.validate_storage(&self.tensor_memory, *instruction)?;
+                        access.validate_storage(&self.tensor_roots, *instruction)?;
                         for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
                             if access.conflicts_with(copy) {
                                 return Err(error("matrix issue accesses an unfinished asynchronous copy"));
@@ -1829,7 +1843,7 @@ impl<'o> CtaState<'o> {
     /// An ordinary access to accumulator registers requires a new register fence. Shared writes also require a new
     /// proxy fence, including writes from another block through distributed shared memory.
     fn invalidate_fences(&mut self, access: &Access, instruction: InstructionId) -> Result<(), SynchronizationError> {
-        access.validate_storage(&self.tensor_memory, instruction)?;
+        access.validate_storage(&self.tensor_roots, instruction)?;
         self.wgmma_fenced.remove(&access.value);
         if access.writes {
             self.proxy_fenced = false;
@@ -2080,13 +2094,13 @@ struct Access {
 }
 
 impl Access {
-    /// Ordinary accesses cannot use a tensor memory allocation, even after its release.
+    /// Ordinary accesses cannot use a tensor memory root, even before allocation or after release.
     fn validate_storage(
         &self,
-        tensor_memory: &BTreeMap<ValueId, TensorMemory>,
+        tensor_roots: &BTreeSet<ValueId>,
         instruction: InstructionId,
     ) -> Result<(), SynchronizationError> {
-        if tensor_memory.contains_key(&self.value) {
+        if tensor_roots.contains(&self.value) {
             return Err(SynchronizationError::TensorMemory {
                 value: self.value,
                 instruction,
@@ -2660,26 +2674,32 @@ mod tests {
 
     #[test]
     fn test_cta_synchronization_record_range_budget() {
-        // Each column consists of 4,096 disjoint byte ranges retained until the recording is dropped.
+        // A full column spans 4,096 disjoint byte ranges.
         let storage = HashMap::from([(value(0), ArrayType::new_static(DataType::U8, [4096, 2]))]);
-        let mut synchronization = CtaSynchronization::new(NonZeroU32::new(1).unwrap(), storage).unwrap();
-        let column = SynchronizationEvent::Access {
+        let mut synchronization = CtaSynchronization::new(NonZeroU32::new(128).unwrap(), storage).unwrap();
+        let column = |rows| ArrayReferenceTransform::Slice {
+            axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(1, 1, 1)],
+        };
+        let read = |rows| SynchronizationEvent::Access {
             value: value(0),
-            transform: ArrayReferenceTransform::Slice {
-                axes: vec![ArraySliceAxis::new(0, 4096, 1), ArraySliceAxis::new(1, 1, 1)],
-            },
+            transform: column(rows),
             mode: ReferenceAccessMode::Read,
         };
-        for index in 0..16 {
-            synchronization.record(0, instruction(index), column.clone()).unwrap();
+        synchronization.record(0, instruction(0), read(1)).unwrap();
+        for index in 1..16 {
+            synchronization.record(0, instruction(index), read(4096)).unwrap();
         }
+
+        // The load exceeds the budget by one range. Rejecting it must leave all 4,095 remaining units available.
+        let load = SynchronizationEvent::LoadTensorMemory { value: value(0), transform: column(4096) };
         assert_eq!(
-            synchronization.record(0, instruction(16), column),
+            synchronization.record(0, instruction(16), load),
             Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 }),
         );
+        synchronization.record(0, instruction(16), read(4095)).unwrap();
         assert_eq!(
             synchronization.simulate().unwrap(),
-            (0..16).map(|index| (0, instruction(index))).collect::<Vec<_>>(),
+            (0..17).map(|index| (0, instruction(index))).collect::<Vec<_>>(),
         );
     }
 
@@ -3628,6 +3648,30 @@ mod tests {
 
     #[test]
     fn test_cta_synchronization_simulate_tensor_memory_initialization_and_lifetime() {
+        // A thread outside the allocating warp can reach its first access before the allocation rendezvous.
+        let mut ordinary = replay_with(&tensor_plan(), |result, thread, _, _| {
+            if thread == 32 {
+                let write = SynchronizationEvent::Access {
+                    value: value(2),
+                    transform: ArrayReferenceTransform::Slice {
+                        axes: vec![ArraySliceAxis::new(0, 1, 1), ArraySliceAxis::new(0, 8, 1)],
+                    },
+                    mode: ReferenceAccessMode::Write,
+                };
+                result.record(thread, instruction(2), write).unwrap();
+            }
+            true
+        });
+        tensor_release(&mut ordinary, 3);
+        assert_eq!(
+            ordinary.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(2),
+                reason: "requires a tensor memory operation",
+            }),
+        );
+
         let mut accumulate = tensor_plan();
         tensor_completion(&mut accumulate, 2, value(3), true);
         assert_eq!(

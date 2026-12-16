@@ -315,14 +315,15 @@ mod tests {
     fn test_mosaic_gpu_custom_call_adapter_custom_call_preserves_assertions() {
         let definition = checked_scalar_definition(DataType::I64);
         let verified = definition.verify().unwrap();
-        let output = verified
-            .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
-            .unwrap();
+        let target = Target::new(9, 0).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
+        let output = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
         assert_eq!(output.parameter_slots(), &[2]);
 
         let custom_call =
-            KernelCustomCall::from_output(&verified, b"assertion fixture", &output, &MosaicGpuCustomCallAdapter)
-                .unwrap();
+            KernelCustomCall::from_output(&verified, &configuration, &output, &MosaicGpuCustomCallAdapter).unwrap();
         assert_eq!(custom_call.operation().effect_class(), Some(EffectClass::OrderedAssertion));
         assert!(custom_call.operation().has_side_effect());
     }

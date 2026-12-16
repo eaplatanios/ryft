@@ -7,7 +7,7 @@
 ---
 
 <p align="center">
-  Mosaic GPU kernel compilation for Ryft
+  Triton kernel loading, compilation, and execution support for Ryft
 </p>
 
 ---
@@ -25,11 +25,12 @@ transfers and checks resource limits.
 ## Running a Kernel on CUDA
 
 On Linux with a Hopper or Blackwell GPU, run `cargo add ryft --features mosaic,cuda-13`. Put this example in
-`src/main.rs` and run `cargo run`. For CUDA 12, use `mosaic,cuda-12`. See the
-[native runtime requirements][xla-sys-mosaic] for the supported plugins.
+`src/main.rs` and run `cargo run`. For CUDA 12, use `mosaic,cuda-12`. Compute capability 10.1 requires the pinned
+CUDA 12.9 runtime and 11.0 requires CUDA 13.4. See the [native runtime requirements][xla-sys-mosaic] for the
+supported plugins.
 
-The kernel squares 1,003 samples in four tiles of 256. The last tile has 235 samples. The load pads the remaining 21
-positions with zeros and the masked store writes only the valid results.
+The following example kernel squares 1,003 samples in four tiles of 256. The last tile has 235 samples. The load pads
+the remaining 21 positions with zeros and the masked store writes only the valid results.
 
 ```rust,no_run
 use ryft::cuda::xla::DeviceExtension;
@@ -62,7 +63,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         MosaicGpuCustomCallAdapter,
         DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
     )?;
-
     let session = Session::builder().client(client).kernel_compiler(binding).build()?;
 
     let samples = Array::vector((0..1003).map(|i| i as f32).collect())?;
@@ -150,9 +150,9 @@ separately. The [portable form](#running-a-kernel-on-cuda) also generates a call
 ### Reusing Tensor Memory
 
 Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one `F32` accumulator. The two arrays group
-the left and right inputs, respectively. This kernel definition computes `a × b + c × d`. In the
-staging example, replace the imports and kernel definitions with the following snippet. Keep the import of `ArrayType`
-and `DataType`. In `main`, call `sum_products::definition(&left, &right, &left, &right)`.
+the left and right inputs, respectively. This kernel definition computes `a × b + c × d`. In the staging example,
+replace the imports and kernel definitions with the following snippet. Keep the import of `ArrayType` and `DataType`.
+In `main`, call `sum_products::definition(&left, &right, &left, &right)`.
 
 ```rust
 use ryft::kernel;
@@ -234,16 +234,20 @@ accumulation. The scalar path widens each operand before multiplying. Native ins
 accumulation and rounding. Support for packed `U8` operands and scale storage does not imply general arithmetic on them.
 
 Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
-with a nonempty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
+with a non-empty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
 zero and log-sum-exp gives negative infinity. For `F32`, `argmax` selects the first NaN if present and otherwise the
 first maximum, treating positive and negative zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub`
 to clamp the result. Exponential and reciprocal square root accept default and highest accuracy. Explicit error
 tolerances are unsupported.
 
+Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
+either operation can expose this difference. Use `select` to preserve the chosen operand's bits when a predicate already
+determines which value to keep.
+
 A window mask follows slices, dynamic indices and batch axes. Selecting a padded row invalidates every element of that
 row, even after indexing removes the row axis. Masked loads branch before touching memory. Stores write only valid
 elements. Negative indices count once from the end of the current view before clamping. A dynamic index requires a
-nonempty axis.
+non-empty axis.
 
 Bounded loops update their carried arrays simultaneously. When the compiler proves a unit-step range, it emits
 `scf.for` and keeps the `I64` induction variable and uniform index arithmetic in registers. Other loops retain the
