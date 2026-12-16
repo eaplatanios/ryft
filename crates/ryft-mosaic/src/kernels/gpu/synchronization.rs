@@ -21,9 +21,10 @@
 //! Each thread keeps at most eight committed `cp.async` groups in flight. A wait completes a FIFO prefix for that
 //! thread and a CTA barrier publishes the completed writes. The remaining groups retain their reservations across the
 //! barrier, so a later wait still requires a barrier for other threads. The simulator checks relative copy offsets and
-//! widths. Lowering must also prove the global and shared address spaces and base alignment. See the [NVGPU copy
-//! contract](https://mlir.llvm.org/docs/Dialects/NVGPU/#nvgpudevice_async_copy-nvgpudeviceasynccopyop) and [PTX memory
-//! model](https://docs.nvidia.com/cuda/parallel-thread-execution/#memory-consistency-model).
+//! widths. Lowering must also prove the global and shared address spaces and base alignment. Refer to the
+//! [NVGPU copy contract](https://mlir.llvm.org/docs/Dialects/NVGPU/#nvgpudevice_async_copy-nvgpudeviceasynccopyop)
+//! and the [PTX memory model](https://docs.nvidia.com/cuda/parallel-thread-execution/#memory-consistency-model)
+//! for more information.
 //!
 //! TMA transaction barriers track the copy token and count the exact bytes transferred. A wait acquires the transfers
 //! of one generation for the waiting thread. A subsequent CTA barrier publishes that completion to the other threads.
@@ -54,15 +55,14 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 
+use thiserror::Error;
+
 use ryft_core::{
     ArrayAddressing, ArrayReferenceTransform, ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, InstructionId,
     ProgramError, ReferenceAccessMode, ValueId,
 };
-use thiserror::Error;
 
 use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, WGMMA_MAXIMUM_STAGES};
-
-// TODO(eaplatanios): Review this module.
 
 /// Invalid communication, unsynchronized access or incomplete CTA progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -210,27 +210,53 @@ impl SynchronizationError {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SynchronizationEvent {
     /// Read or write through a canonical static transform of a buffer owned by lowering.
-    Access { value: ValueId, transform: ArrayReferenceTransform, mode: ReferenceAccessMode },
+    Access {
+        /// Canonical owner of the buffer, shared by all aliases.
+        value: ValueId,
+
+        /// Static selection of the elements this thread accesses in the buffer.
+        transform: ArrayReferenceTransform,
+
+        /// Access to the selected elements, either [`ReferenceAccessMode::Read`] or [`ReferenceAccessMode::Write`].
+        mode: ReferenceAccessMode,
+    },
 
     /// One native `cp.async` transfer, pending until its committed group is waited.
-    AsyncCopy { source: (ValueId, ArrayReferenceTransform), destination: (ValueId, ArrayReferenceTransform) },
+    AsyncCopy {
+        /// Global buffer owner and aligned, contiguous selection of 4, 8 or 16 bytes to read.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and contiguous selection of the same size, aligned to the transfer width.
+        destination: (ValueId, ArrayReferenceTransform),
+    },
 
     /// Commits the issuing thread's preceding uncommitted transfers, including an empty group.
     CommitGroup,
 
     /// Completes the oldest committed groups, leaving up to seven newer groups outstanding.
-    WaitGroup { remaining: usize },
+    WaitGroup {
+        /// Maximum number of committed copy groups this thread may leave pending, from 0 through 7.
+        remaining: usize,
+    },
 
     /// Publishes preceding generic shared writes to the asynchronous proxy in every warpgroup thread.
     AsyncProxyFence,
 
     /// Orders prior accesses to the accumulator registers before asynchronous WGMMA accesses.
-    WgmmaFence { accumulator: ValueId },
+    WgmmaFence {
+        /// Canonical owner of the accumulator registers covered by the fence.
+        accumulator: ValueId,
+    },
 
     /// Issues one collective matrix operation using the canonical operands and accumulator owner.
     WgmmaIssue {
+        /// Canonical owner of the entire accumulator written by the warpgroup.
         accumulator: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input for this contraction group.
         left: (ValueId, ArrayReferenceTransform),
+
+        /// Buffer owner and static selection of the right-hand side input for this contraction group.
         right: (ValueId, ArrayReferenceTransform),
     },
 
@@ -238,88 +264,196 @@ pub enum SynchronizationEvent {
     WgmmaCommit,
 
     /// Completes oldest committed groups until at most `remaining` groups are outstanding.
-    WgmmaWait { remaining: usize },
+    WgmmaWait {
+        /// Maximum number of committed matrix groups the warpgroup may leave pending, from 0 through 7.
+        remaining: usize,
+    },
 
     /// Allocates one canonical tensor memory root collectively in threads 0 through 31.
-    AllocateTensorMemory { value: ValueId },
+    AllocateTensorMemory {
+        /// Canonical owner of the new allocation, whose contents are initially undefined.
+        value: ValueId,
+    },
 
     /// Issues one logical matrix operation and its canonical completion token from the elected thread. Both
     /// scale operands may read the same allocation. Neither may alias the destination.
     IssueTensorMemory {
+        /// Unique completion token used to commit this operation and wait for its result.
         token: ValueId,
+
+        /// Tensor memory allocation that holds the accumulator.
         destination: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input.
         left: (ValueId, ArrayReferenceTransform),
+
+        /// Buffer owner and static selection of the right-hand side input.
         right: (ValueId, ArrayReferenceTransform),
+
+        /// Whether to add the product to the initialized accumulator. If `false`, the product overwrites it.
         accumulate: bool,
+
+        /// Two scale allocations in input order, or an empty vector for an unscaled product.
         scales: Vec<ValueId>,
     },
 
     /// Copies shared scale storage into tensor memory under a canonical completion token.
-    CopyTensorMemory { token: ValueId, source: (ValueId, ArrayReferenceTransform), destination: ValueId },
+    CopyTensorMemory {
+        /// Unique completion token used to commit this copy and wait for the scales.
+        token: ValueId,
+
+        /// Shared buffer owner and static selection of the scales to read.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Tensor memory allocation to fill with the selected scales.
+        destination: ValueId,
+    },
 
     /// Issues one two-CTA matrix instruction from CTA zero, retaining each CTA's actual operand selections.
     IssueTensorMemoryCluster {
+        /// Completion token that CTA zero commits once. Both CTAs wait on it.
         token: ValueId,
+
+        /// Canonical owner of the accumulator, with a separate allocation in each CTA.
         destination: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by CTA rank.
         left: [(ValueId, ArrayReferenceTransform); 2],
+
+        /// Buffer owner and static selection of the right-hand side input for each CTA, indexed by CTA rank.
         right: [(ValueId, ArrayReferenceTransform); 2],
+
+        /// Whether to add the product to each CTA's initialized rows. If `false`, the product overwrites those rows.
         accumulate: bool,
+
+        /// Two scale allocation IDs in input order, or an empty vector for an unscaled product. Each CTA resolves
+        /// the IDs in its own tensor memory.
         scales: Vec<ValueId>,
     },
 
     /// One elected thread issues the copy. Each CTA reads its own shared scales into local tensor memory.
-    CopyTensorMemoryCluster { token: ValueId, source: (ValueId, ArrayReferenceTransform), destination: ValueId },
+    CopyTensorMemoryCluster {
+        /// Completion token that CTA zero commits once. Both CTAs wait on it.
+        token: ValueId,
+
+        /// Buffer owner and static selection applied to each CTA's own shared scales.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Canonical owner of the tensor memory allocation that receives the scales in each CTA.
+        destination: ValueId,
+    },
 
     /// Multicasts completion of a cluster issue or scale copy to both local hardware barriers.
-    CommitTensorMemoryCluster { token: ValueId },
+    CommitTensorMemoryCluster {
+        /// Completion token of the matrix operation or scale copy issued on behalf of both CTAs.
+        token: ValueId,
+    },
 
     /// Attaches one local issue or scale copy to its hardware barrier exactly once.
-    CommitTensorMemory { token: ValueId },
+    CommitTensorMemory {
+        /// Completion token of the matrix operation or scale copy issued by this CTA.
+        token: ValueId,
+    },
 
     /// Acquires a committed tensor memory completion in the elected thread before CTA publication.
-    WaitTensorMemory { token: ValueId },
+    WaitTensorMemory {
+        /// Committed token whose completion this CTA acquires.
+        token: ValueId,
+    },
 
     /// Reads this thread's tensor memory selection as part of a uniform load by the entire CTA.
-    LoadTensorMemory { value: ValueId, transform: ArrayReferenceTransform },
+    LoadTensorMemory {
+        /// Canonical owner of the tensor memory allocation to read.
+        value: ValueId,
+
+        /// Static selection read by this thread. In a cluster the selection must lie within this CTA's rows.
+        transform: ArrayReferenceTransform,
+    },
 
     /// Releases a completed allocation collectively in threads 0 through 31.
-    ReleaseTensorMemory { value: ValueId },
+    ReleaseTensorMemory {
+        /// Canonical owner of the tensor memory allocation to release.
+        value: ValueId,
+    },
 
     /// Initializes a transaction barrier owned by a canonical copy token. Record the issuing thread only.
-    InitializeBarrier { barrier: ValueId, arrival_count: u32 },
+    InitializeBarrier {
+        /// Copy token that identifies the transaction barrier across all generations.
+        barrier: ValueId,
+
+        /// Positive number of arrivals required for each generation to complete.
+        arrival_count: u32,
+    },
 
     /// Arrives once and adds the exact expected transfer bytes to the current barrier generation.
-    ArriveExpectTransaction { barrier: ValueId, bytes: usize },
+    ArriveExpectTransaction {
+        /// Copy token identifying the transaction barrier that receives this arrival.
+        barrier: ValueId,
+
+        /// Number of bytes this arrival adds to the total expected for the current generation.
+        bytes: usize,
+    },
 
     /// Issues a TMA transfer whose completion counts toward the current transaction barrier generation.
     TmaCopy {
+        /// Copy token identifying the transaction barrier that tracks the transferred bytes.
         barrier: ValueId,
+
+        /// Global buffer owner and nonempty static selection to read.
         source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and static selection with the same byte count as the source.
         destination: (ValueId, ArrayReferenceTransform),
     },
 
     /// Acquires one completed generation for this thread. Native parity is the low bit of `generation`.
-    WaitBarrier { barrier: ValueId, generation: u64 },
+    WaitBarrier {
+        /// Copy token identifying the transaction barrier to wait on.
+        barrier: ValueId,
+
+        /// Zero-based generation to acquire. The full count distinguishes stale waits with the same parity.
+        generation: u64,
+    },
 
     /// Invalidates a completed barrier after completion has been acquired by the declared CTA.
-    InvalidateBarrier { barrier: ValueId },
+    InvalidateBarrier {
+        /// Copy token identifying the transaction barrier to invalidate.
+        barrier: ValueId,
+    },
 
     /// CTA rendezvous at a native barrier site, shared by every participating thread.
-    Barrier { site: usize },
+    Barrier {
+        /// Identifier of the barrier site that all threads in this CTA must reach.
+        site: usize,
+    },
 
     /// Publishes completed writes while preserving exactly the same number of pending groups per thread.
-    PipelineBarrier { site: usize, remaining: usize },
+    PipelineBarrier {
+        /// Identifier of the barrier site that all threads in this CTA must reach.
+        site: usize,
+
+        /// Exact number of committed copy groups each thread must leave pending, from 1 through 8.
+        remaining: usize,
+    },
 
     /// Copies this thread's shared selection from the named peer CTA into local shared storage. Every CTA thread
     /// participates at the same instruction, immediately between cluster publication barriers.
     DistributedCopy {
+        /// Rank of the other CTA in the cluster, either 0 or 1.
         source_block: u32,
+
+        /// Shared buffer owner and contiguous selection to read in the peer CTA.
         source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and contiguous selection of the same size to write in this CTA.
         destination: (ValueId, ArrayReferenceTransform),
     },
 
     /// Rendezvous with the peer CTA after the preceding local completion barrier.
-    ClusterBarrier { site: usize },
+    ClusterBarrier {
+        /// Barrier site identifier that must match across both CTAs along with the issuing instruction.
+        site: usize,
+    },
 }
 
 impl SynchronizationEvent {
@@ -396,6 +530,7 @@ impl CtaSynchronization {
     }
 
     /// Returns the declared CTA participant count.
+    #[inline]
     pub fn participants(&self) -> NonZeroU32 {
         self.participants
     }
@@ -441,8 +576,8 @@ impl CtaSynchronization {
         self.record_threads(0..self.events.len(), instruction, event)
     }
 
-    /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event. The
-    /// simulator compares conflicting accesses between barriers regardless of traversal order.
+    /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event.
+    /// The simulator compares conflicting accesses between barriers regardless of traversal order.
     ///
     /// A copy group wait completes only the issuing thread's copies. A transaction wait acquires its exact generation
     /// once the recorded arrivals and transfer bytes match. A CTA barrier publishes that completion. The simulator
@@ -481,6 +616,7 @@ impl CtaSynchronization {
                 second: peer.participants.get(),
             });
         }
+
         if let Some(value) = self
             .storage
             .keys()
@@ -517,6 +653,7 @@ impl CtaSynchronization {
                 for state in states {
                     state.finish()?;
                 }
+
                 return Ok(trace);
             }
 
@@ -546,6 +683,7 @@ impl CtaSynchronization {
                             else {
                                 unreachable!()
                             };
+
                             let axes = ArrayReferenceTransformPath::root()
                                 .with_transform(transform.clone())
                                 .root_slice_axes(&synchronization.storage[&value])
@@ -559,13 +697,16 @@ impl CtaSynchronization {
                             }
                         }
                     }
+
                     state.tensor_collective(value, *instruction, event)?;
+
                     for thread in 0..participants {
                         state.positions[thread] += 1;
                         state.trace.push((thread as u32, *instruction));
                         trace.push((block as u32, thread as u32, *instruction));
                     }
                 }
+
                 progressed = true;
             }
 
@@ -591,17 +732,19 @@ impl CtaSynchronization {
                 }) {
                     return Err(SynchronizationError::ClusterDeadlock { waiting });
                 }
+
                 for (block, thread, _, instruction) in &waiting {
                     let state = &mut states[*block as usize];
                     state.positions[*thread as usize] += 1;
                     state.trace.push((*thread, *instruction));
                     trace.push((*block, *thread, *instruction));
                 }
+
                 progressed = true;
             }
 
-            // Reserve both CTAs' operands before the peer can execute a conflicting access or pass its local
-            // completion barrier.
+            // Reserve both CTAs' operands before the peer can execute a conflicting access or pass its local completion
+            // barrier.
             progressed |= self.step_cluster_issue(&mut states, &mut trace)?;
             progressed |= self.step_distributed_copy(peer, &mut states, &mut trace)?;
 
@@ -611,6 +754,7 @@ impl CtaSynchronization {
                         return Err(error);
                     }
                 }
+
                 return Err(SynchronizationError::ClusterDeadlock { waiting });
             }
         }
@@ -682,9 +826,11 @@ impl CtaSynchronization {
                         reason: "requires exactly one complete 128-thread CTA",
                     });
                 }
+
                 if !self.storage.contains_key(value) {
                     return Err(SynchronizationError::Storage { value: *value });
                 }
+
                 if matches!(
                     &event,
                     SynchronizationEvent::AllocateTensorMemory { .. }
@@ -697,6 +843,7 @@ impl CtaSynchronization {
                         reason: "allocation and release require the first warp",
                     });
                 }
+
                 if let SynchronizationEvent::LoadTensorMemory { transform, .. } = &event {
                     // Replay reserves the whole allocation by identity, so only charge the selection here.
                     cost = cost.max(self.resolve_access(*value, transform, false)?.ranges.len());
@@ -722,6 +869,7 @@ impl CtaSynchronization {
                 if !self.storage.contains_key(destination) {
                     return Err(SynchronizationError::Storage { value: *destination });
                 }
+
                 if !matches!(scales.len(), 0 | 2) {
                     return Err(SynchronizationError::TensorMemory {
                         value: *token,
@@ -729,10 +877,12 @@ impl CtaSynchronization {
                         reason: "requires zero or two scale allocations",
                     });
                 }
+
                 for value in scales {
                     if !self.storage.contains_key(value) {
                         return Err(SynchronizationError::Storage { value: *value });
                     }
+
                     if value == destination {
                         return Err(SynchronizationError::TensorMemory {
                             value: *destination,
@@ -823,11 +973,14 @@ impl CtaSynchronization {
                 if *source_block > 1 {
                     return Err(error("requires the other CTA as its source"));
                 }
+
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination = self.resolve_access(destination.0, &destination.1, true)?;
+
                 if source.ranges.len() != 1 || destination.ranges.len() != 1 {
                     return Err(error("requires nonempty contiguous source and destination selections"));
                 }
+
                 if source.ranges[0].len() != destination.ranges[0].len() {
                     return Err(error("requires matching source and destination byte counts"));
                 }
@@ -837,6 +990,7 @@ impl CtaSynchronization {
             }
             _ => {}
         }
+
         if matches!(event, SynchronizationEvent::AsyncCopy { .. } | SynchronizationEvent::TmaCopy { .. })
             && let [source, destination] = &accesses[..]
             && source.overlaps(destination)
@@ -852,12 +1006,16 @@ impl CtaSynchronization {
         if self.cost + cost > 65_536 {
             return Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 });
         }
+
         self.cost += cost;
         self.event_count += threads.len();
+
         for events in &mut self.events[threads] {
             events.push(self.records.len());
         }
+
         self.records.push(RecordedEvent { operation: (instruction, event), accesses });
+
         Ok(())
     }
 
@@ -871,6 +1029,7 @@ impl CtaSynchronization {
         let Some((instruction, event)) = self.event(0, position) else {
             return Ok(false);
         };
+
         match event {
             SynchronizationEvent::CommitTensorMemoryCluster { token } => {
                 for state in states.iter_mut() {
@@ -896,9 +1055,11 @@ impl CtaSynchronization {
             }
             _ => return Ok(false),
         }
+
         states[0].positions[0] += 1;
         states[0].trace.push((0, *instruction));
         trace.push((0, 0, *instruction));
+
         Ok(true)
     }
 
@@ -949,10 +1110,13 @@ impl CtaSynchronization {
                 {
                     return Err(error("requires uniform participation between cluster publication barriers"));
                 }
+
                 let SynchronizationEvent::DistributedCopy { source_block, .. } = event else { unreachable!() };
+
                 if *source_block as usize != 1 - *block {
                     return Err(error("requires the other CTA as its source"));
                 }
+
                 let record = &synchronization.records[synchronization.events[*thread][position]];
                 let [source_access, destination_access] = record.accesses.as_slice() else { unreachable!() };
                 for (storage_block, access) in [(*source_block, source_access), (*block as u32, destination_access)] {
@@ -967,6 +1131,7 @@ impl CtaSynchronization {
                     }) {
                         return Err(error("accesses an unpublished transaction"));
                     }
+
                     for (other_storage, other_block, other_thread, other_access) in &accesses {
                         if *other_storage == storage_block
                             && access.overlaps(other_access)
@@ -982,6 +1147,7 @@ impl CtaSynchronization {
                             });
                         }
                     }
+
                     accesses.push((storage_block, *block as u32, *thread as u32, access.clone()));
                 }
             }
@@ -991,10 +1157,11 @@ impl CtaSynchronization {
                 states[block].trace.push((thread as u32, instruction));
                 trace.push((block as u32, thread as u32, instruction));
             }
-            return Ok(true);
-        }
 
-        Ok(false)
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Looks up the operation at the given thread's current position.
@@ -1030,12 +1197,16 @@ impl CtaSynchronization {
         } else {
             addressing.ranges(&axes)?.take(MAXIMUM_SELECTION_RANGES + 1).map(|range| range.bytes()).collect()
         };
+
         if ranges.len() > MAXIMUM_SELECTION_RANGES {
             return Err(SynchronizationError::Limit { resource: "selection range", maximum: MAXIMUM_SELECTION_RANGES });
         }
+
         Ok(Access { value, ranges: ranges.into(), writes })
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// A validated instruction and its physical accesses, resolved once before replay.
 #[derive(Clone, Debug)]
