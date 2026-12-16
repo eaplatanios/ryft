@@ -685,34 +685,37 @@ pub(super) fn validate_addressable_buffer(
         }
     }
 
-    // Validate the concrete buffer type and shape against the physical representation of the logical shard type.
-    let shape = StaticShape::new(
-        buffer
-            .unpadded_dimensions()?
-            .iter()
-            .map(|size| {
-                usize::try_from(*size).map_err(|_| Error::SizeLimitExceeded {
-                    message: format!(
-                        "buffer dimension size {} exceeds the maximum allowed size of {}",
-                        size,
-                        usize::MAX,
-                    ),
+    // Compare directly with the shard extents. Construct the two array types only for a mismatch diagnostic.
+    let dimensions = buffer.unpadded_dimensions()?;
+    if buffer_type != expected_buffer_type
+        || dimensions.iter().copied().ne(descriptor.slice().iter().map(|range| range.len() as u64))
+    {
+        let shape = StaticShape::new(
+            dimensions
+                .iter()
+                .map(|&size| {
+                    usize::try_from(size).map_err(|_| Error::SizeLimitExceeded {
+                        message: format!(
+                            "buffer dimension size {} exceeds the maximum allowed size of {}",
+                            size,
+                            usize::MAX,
+                        ),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    );
+                .collect::<Result<Vec<_>, _>>()?,
+        );
 
-    if buffer_type != expected_buffer_type && matches!(r#type.data_type(), DataType::I1 | DataType::U1) {
+        if buffer_type != expected_buffer_type && matches!(r#type.data_type(), DataType::I1 | DataType::U1) {
+            return Err(Error::from(ArrayError::BufferTypeMismatch {
+                expected: ArrayType::new(DataType::Boolean, shape.clone().into()),
+                actual: ArrayType::new(data_type, shape.into()),
+            }));
+        }
+
         return Err(Error::from(ArrayError::BufferTypeMismatch {
-            expected: ArrayType::new(DataType::Boolean, shape.clone().into()),
+            expected: ArrayType::new(r#type.data_type(), descriptor.shape().into()),
             actual: ArrayType::new(data_type, shape.into()),
         }));
-    }
-
-    let array_type = ArrayType::new(data_type, shape.into());
-    let expected_array_type = ArrayType::new(r#type.data_type(), descriptor.shape().into());
-    if array_type != expected_array_type {
-        return Err(Error::from(ArrayError::BufferTypeMismatch { expected: expected_array_type, actual: array_type }));
     }
 
     // Only the logical elements of the carrier are read, so a buffer of a shard without elements is only awaited and

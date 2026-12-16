@@ -1039,7 +1039,7 @@ impl Debug for SessionKernelTuningRunner {
 impl Session {
     /// Combines this session's defaults with `compilation_options` and encodes the effective options and
     /// `sharded_input_types` alongside `environment`. Changes to XLA flags, sharding overrides, layout directives,
-    /// default F32 dot precision, ragged dot lowering strategy, or a feedback directed profile change the persistent
+    /// default `F32` dot precision, ragged dot lowering strategy, or a feedback directed profile change the persistent
     /// [`KernelTuningRequest`] identity.
     ///
     /// The encoding uses serialized wire representations, JSON, and length-prefixed fields fed to SHA-256.
