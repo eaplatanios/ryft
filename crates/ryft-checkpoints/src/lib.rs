@@ -6,8 +6,8 @@
 //! Checkpoints for Ryft parameter structures.
 //!
 //! A checkpoint stores each parameter of a [`Parameterized`](ryft_core::Parameterized) structure as a named
-//! [`Array`](ryft_core::Array). By default, `ryft-core` is the only Ryft dependency. The storage format is independent
-//! of the backend that computes with the values.
+//! [`Array`](ryft_core::Array). The storage format is independent of the backend that performs computations with those
+//! arrays.
 //!
 //!   - [`contexts`] configures saving and loading ([`Context`], [`ParameterizedOptions`], [`ArrayFormat`]).
 //!   - [`saving`] saves checkpoints atomically, synchronously or on a background thread ([`save()`], [`save_async`],
@@ -126,6 +126,8 @@
 //! [`Path`]: std::path::Path
 //! [`PathBuf`]: std::path::PathBuf
 
+// TODO(eaplatanios): Review the docstring of this module.
+
 pub mod arrays;
 pub mod codecs;
 pub mod contexts;
@@ -146,18 +148,16 @@ pub mod training;
 #[cfg(feature = "safetensors")]
 pub mod safetensors;
 
-#[cfg(feature = "xla")]
-pub mod xla;
-
 #[cfg(feature = "zarr")]
 pub mod zarr;
+
+#[cfg(feature = "xla")]
+pub mod xla;
 
 pub use arrays::{ArrayDescriptor, ArraySpecification, Checkpoint};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{Context, ParameterizedOptions};
 pub use errors::CheckpointError;
-#[cfg(feature = "object-store")]
-pub use filesystems::ObjectStoreFileSystem;
 pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SharedFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
@@ -170,22 +170,27 @@ pub use manifests::{ArrayRecord, FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{Atomicity, StepNameFormat, delete};
-#[cfg(feature = "safetensors")]
-pub use safetensors::{SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors};
 pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions, save, save_async, save_checkpointables};
 pub use synchronization::AsyncResponse;
-#[cfg(feature = "xla")]
-pub use xla::{XlaArrayHandler, XlaProcessBarrier};
+
+#[cfg(feature = "safetensors")]
+pub use safetensors::{SafetensorsCheckpoint, SafetensorsFormat, stream_safetensors, write_safetensors};
+
+#[cfg(feature = "object-store")]
+pub use filesystems::ObjectStoreFileSystem;
+
 #[cfg(feature = "zarr")]
 pub use zarr::{ZarrCheckpoint, ZarrFormat};
 
-// TODO(eaplatanios): Review this module.
+#[cfg(feature = "xla")]
+pub use xla::{XlaArrayHandler, XlaProcessBarrier};
 
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+
     #[cfg(feature = "zarr")]
     use std::thread::{self, ThreadId};
 
