@@ -13,8 +13,7 @@
     doc = "The `xla` feature provides the [custom call adapter](xla::MosaicGpuCustomCallAdapter)."
 )]
 
-// TODO(eaplatanios): Review this module.
-
 pub mod kernels;
+
 #[cfg(feature = "xla")]
 pub mod xla;

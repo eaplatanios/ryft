@@ -4,21 +4,24 @@
 //! call with dense row-major buffers. The native `mosaic_gpu_v2` handler owns compilation, resource serialization,
 //! caching and execution. [`Target`] checks the live device facts before execution.
 //!
-//! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual
-//! PTX compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain
-//! responsible for driver compatibility because PJRT does not expose those provider or driver versions here.
-//! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4
-//! runtime and PTX 9.0. The target must match the exact compute capability of every selected device.
+//! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual PTX
+//! compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain responsible
+//! for driver compatibility because PJRT does not expose those provider or driver versions here. The `10.1` target
+//! spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4 runtime and
+//! PTX 9.0. The target must match the exact compute capability of every selected device.
 //!
-//! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier. Stage kernels that use GPU
-//! extensions with [`ryft_kernels::KernelCallContext::call_kernel`] and compile them with a binding created by
-//! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
+//! [`GpuOperation`] converts to and from the erased [`KernelExtension`](ryft_xla::KernelExtension) carrier.
+//! Stage kernels that use GPU extensions with [`call_kernel`](ryft_kernels::KernelCallContext::call_kernel) and compile
+//! them with a binding created by [`new_with_extensions`](ryft_xla::KernelCompilerBinding::new_with_extensions)
+//! for that family.
 //!
 //! Use [`stage_peer_kernel`](ryft_xla::KernelStagingContext::stage_peer_kernel) inside a manual
-//! [`shard_map`](ryft_core::shard_map()) for a portable [`PeerKernel`](ryft_kernels::PeerKernel). XLA materializes
-//! peer inputs before the local custom call and routes peer results afterward. This keeps the native buffer ABI
-//! unchanged and makes remote consumers visible to XLA's buffer assignment. The native collective barrier
-//! precedes the launch, so it cannot guarantee that local storage remains live through the last remote read.
+//! [`shard_map`](ryft_core::shard_map()) for a portable [`PeerKernel`](ryft_kernels::PeerKernel). XLA materializes peer
+//! inputs before the local custom call and routes peer results afterward. This keeps the native buffer ABI unchanged
+//! and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes the launch,
+//! so it cannot guarantee that local storage remains live through the last remote read.
+
+use sha2::{Digest, Sha256};
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
 use ryft_kernels::{KernelExtension, VerifiedKernel};
@@ -30,11 +33,8 @@ use ryft_xla::{
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
 };
-use sha2::{Digest, Sha256};
 
 use crate::kernels::gpu::{CompiledKernel, GpuOperation, Target};
-
-// TODO(eaplatanios): Review this module.
 
 /// Adapts checked Mosaic GPU source using the pinned native schemas for binary sources and resources.
 #[derive(Copy, Clone, Debug, Default)]
@@ -84,16 +84,19 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
         }
 
         logical.validate_dense_row_major_buffers("mosaic GPU")?;
+
         if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != output.semantic_hash() {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU source differs from the verified kernel definition".to_owned(),
             });
         }
+
         if output.module().is_empty() || Sha256::digest(output.module()).as_slice() != output.hash() {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU binary source does not match its native cache hash".to_owned(),
             });
         }
+
         if output.shared_memory_bytes() > output.target().maximum_shared_memory_bytes() {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
@@ -105,12 +108,15 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
             .with_attribute("kernel_hash", output.hash().as_slice())
             .with_attribute("uses_xla_collective_metadata", false)
             .with_attribute("use_custom_barrier", false);
+
         if has_assertion {
             operation = operation.with_effect_class(EffectClass::OrderedAssertion);
         }
+
         for (output, input) in logical.aliases() {
             operation = operation.with_input_output_alias(input, output)?;
         }
+
         Ok(operation)
     }
 }
@@ -161,11 +167,13 @@ impl KernelTarget for Target {
                 });
             }
         }
+
         Ok(())
     }
 }
 
 impl From<GpuOperation> for XlaKernelExtension {
+    #[inline]
     fn from(extension: GpuOperation) -> Self {
         Self::new(extension)
     }
@@ -174,6 +182,7 @@ impl From<GpuOperation> for XlaKernelExtension {
 impl TryFrom<XlaKernelExtension> for GpuOperation {
     type Error = ProgramError;
 
+    #[inline]
     fn try_from(extension: XlaKernelExtension) -> Result<Self, Self::Error> {
         extension.downcast()
     }
@@ -184,6 +193,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, ArrayIrOperation, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
         ReferenceRead, ReferenceWrite, TracingContext,

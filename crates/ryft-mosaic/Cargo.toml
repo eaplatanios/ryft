@@ -6,8 +6,6 @@ description = "Mosaic kernel loading, compilation, and execution support for Ryf
 keywords = ["ryft", "mosaic", "compiler", "gpu", "kernels"]
 include = [
     "src/**/*",
-    "tools/*.py",
-    "tools/USAGE.md",
     "Cargo.toml",
     "CHANGELOG.md",
     "README.md",

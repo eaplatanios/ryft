@@ -30,6 +30,24 @@ Preserve the intended retained declarations, inspect regeneration diffs, and che
 symbols remain. Update the generator's input header list and native archive exports if the upstream surface requires
 it; regenerating the old input list alone does not establish coverage.
 
+## Mosaic GPU
+
+For each changed pin, run `git diff <old> <new> -- <paths>` in the corresponding upstream repository. Use the exact
+revisions from `crates/ryft-xla-sys/MODULE.bazel` or `WORKSPACE` for older revisions. Review Ryft's patches separately.
+
+- In JAX, check `jax/experimental/mosaic/gpu` for changes to kernel semantics and lowering, `jaxlib/mosaic/dialect/gpu`
+  for dialect APIs, verification and serialization, and `jaxlib/mosaic/gpu` for compiler and runtime changes.
+- In XLA, check `xla/ffi/api` for custom-call ABI changes and `xla/backends/gpu/runtime` for changes to GPU execution.
+
+Check serialization and resource versions, custom-call registration, and build and link dependencies against the
+[Mosaic GPU contract](../../../../crates/ryft-xla-sys/README.md#mosaic-gpu-contract). Do not copy transient version
+constants or private wheel entry points into a new public ABI.
+
+Ryft's WGMMA packing and swizzling originally followed `mma_utils.py` and `fragmented_array.py` in
+`jax/experimental/mosaic/gpu` at JAX commit `a7606f995e1a92707cbeb257e487fa53e7abe84b`. For layout changes, check
+the PTX descriptor fields and lowered register indices in
+[`test_lowering_wgmma_layout`](../../../../crates/ryft-mosaic/src/kernels/gpu/lowering/mma.rs).
+
 ## Other Native Contracts
 
 - Keep Rust and C++ distributed-runtime bridge structs and signatures synchronized, including field types, ownership,
@@ -40,9 +58,6 @@ it; regenerating the old input list alone does not establish coverage.
   exposed C APIs and dialect definitions with our bindings and safe wrappers, including changed operation contracts,
   attributes, types, passes, registration, and serialization compatibility. A different StableHLO version can require
   `ryft-mlir` changes even without an independently requested dialect feature.
-- If JAX changes, audit its exact pinned Mosaic definitions and native contracts, including dialect APIs, serde/resource
-  versions, custom-call registration, and build/link dependencies described in the README. Do not copy transient
-  version constants or private wheel entry points into a new public ABI.
 - Keep the source/artifact boundary consistent: headers, TableGen inputs, Protobuf sources, compiled symbols, and Rust
   declarations must correspond to the same revisions. Use the README's archive and symbol contract checks with the
   exact source roots and archive being shipped.
