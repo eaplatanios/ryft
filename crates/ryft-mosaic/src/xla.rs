@@ -43,7 +43,7 @@ pub struct MosaicGpuCustomCallAdapter;
 impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extension> for MosaicGpuCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         Ok(format!(
-            "mosaic GPU embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
+            "Mosaic GPU embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
              resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then optional assertion token then outputs then \
              optional assertion token; row-major; no collectives; no custom barrier"
         )
@@ -58,7 +58,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
         let logical = kernel.definition().operation();
         if !logical.prefetch_types().is_empty() {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU requires scalar prefetch specialization before custom call construction"
+                message: "Mosaic GPU requires scalar prefetch specialization before custom call construction"
                     .to_owned(),
             });
         }
@@ -79,27 +79,27 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
             || output.parameter_slots().iter().copied().ne(slots)
         {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
+                message: "Mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
             });
         }
 
-        logical.validate_dense_row_major_buffers("mosaic GPU")?;
+        logical.validate_dense_row_major_buffers("Mosaic GPU")?;
 
         if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != output.semantic_hash() {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU source differs from the verified kernel definition".to_owned(),
+                message: "Mosaic GPU source differs from the verified kernel definition".to_owned(),
             });
         }
 
         if output.module().is_empty() || Sha256::digest(output.module()).as_slice() != output.hash() {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU binary source does not match its native cache hash".to_owned(),
+                message: "Mosaic GPU binary source does not match its native cache hash".to_owned(),
             });
         }
 
         if output.shared_memory_bytes() > output.target().maximum_shared_memory_bytes() {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
+                message: "Mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
             });
         }
 
@@ -129,12 +129,12 @@ impl KernelTarget for Target {
             || facts.devices().is_empty()
         {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI".to_owned(),
+                message: "Mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI".to_owned(),
             });
         }
         if !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040") {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
+                message: "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
             });
         }
 
@@ -154,7 +154,7 @@ impl KernelTarget for Target {
 
         if self.maximum_shared_memory_bytes() > 48 * 1024 {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU execution admission supports at most 48 KiB shared memory".to_owned(),
+                message: "Mosaic GPU execution admission supports at most 48 KiB shared memory".to_owned(),
             });
         }
 
@@ -163,7 +163,7 @@ impl KernelTarget for Target {
         for device in facts.devices() {
             if device.attributes().get("compute_capability") != Some(&expected) {
                 return Err(KernelCallError::Invalid {
-                    message: format!("mosaic GPU requires exact device compute capability `{major}.{minor}`"),
+                    message: format!("Mosaic GPU requires exact device compute capability `{major}.{minor}`"),
                 });
             }
         }
@@ -249,7 +249,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(key).unwrap(),
-            "mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 4; inputs then optional assertion \
+            "Mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 4; inputs then optional assertion \
              token then outputs then optional assertion token; row-major; no collectives; no custom barrier",
         );
     }
@@ -351,7 +351,7 @@ mod tests {
         assert!(matches!(
             MosaicGpuCustomCallAdapter.custom_call(&verified, &output),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU host buffer ABI differs from the logical kernel boundary",
+                if message == "Mosaic GPU host buffer ABI differs from the logical kernel boundary",
         ));
     }
 
@@ -379,7 +379,7 @@ mod tests {
         assert!(matches!(
             KernelCustomCall::from_output(&verified, &configuration, &output, &MosaicGpuCustomCallAdapter),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU source differs from the verified kernel definition",
+                if message == "Mosaic GPU source differs from the verified kernel definition",
         ));
     }
 
@@ -393,7 +393,7 @@ mod tests {
         assert!(matches!(
             target.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU requires exact device compute capability `9.0`",
+                if message == "Mosaic GPU requires exact device compute capability `9.0`",
         ));
 
         target.admit_execution(&facts_with("cuda 12090", PJRT_VERSION, true, &["9.0", "9.0"])).unwrap();
@@ -401,7 +401,7 @@ mod tests {
         assert!(matches!(
             target.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`",
+                if message == "Mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`",
         ));
 
         let later_version = PjrtVersion { minor: PJRT_VERSION.minor + 1, ..PJRT_VERSION };
@@ -421,7 +421,7 @@ mod tests {
             assert!(matches!(
                 target.admit_execution(&execution),
                 Err(KernelCallError::Invalid { message })
-                    if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI",
+                    if message == "Mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI",
             ));
         }
 
@@ -434,7 +434,7 @@ mod tests {
         assert!(matches!(
             target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&facts()),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU execution admission supports at most 48 KiB shared memory",
+                if message == "Mosaic GPU execution admission supports at most 48 KiB shared memory",
         ));
     }
 

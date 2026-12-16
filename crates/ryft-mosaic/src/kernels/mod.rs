@@ -7,6 +7,4 @@
     doc = "Use the [XLA adapter](crate::xla::MosaicGpuCustomCallAdapter) to embed that source."
 )]
 
-// TODO(eaplatanios): Review this module.
-
 pub mod gpu;

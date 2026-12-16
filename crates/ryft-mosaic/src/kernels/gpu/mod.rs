@@ -24,35 +24,35 @@
 //! core instructions. Exponential and reciprocal square root accept default and highest accuracy. Admission rejects
 //! explicit tolerances that the compiler cannot guarantee.
 //!
-//! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and
-//! compiler selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper
-//! calls. Use [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom
-//! work between them. Native tensor memory operations require the entry region.
+//! A kernel with `#[kernel(extension = GpuOperation)]` exposes its definition for explicit verification and compiler
+//! selection. [`nvfp4_matmul`] and [`tmem_matmul`] stage native products through ordinary array helper calls. Use
+//! [`tmem_matmul_sum`] for a fixed series of products or [`with_tmem_accumulator`] to stage custom work between them.
+//! Native tensor memory operations require the entry region.
 //!
 //! For parallel reductions, `total.atomic_accumulate(value)` in the entry region can add an `F32` scalar to a naturally
 //! aligned global `F32` scalar. Declare `total` as an in-bounds read-write parameter and access it only through
-//! whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block cluster. The
-//! order of additions across programs can change floating-point rounding.
+//! whole-scalar atomic additions. Each logical program issues each addition once, including in a two-block cluster.
+//! The order of additions across programs can change floating-point rounding.
 //!
 //! # Native Instruction Selection
 //!
 //! [`Options::with_mma`] selects [`Mma::Wgmma`] for compatible portable dot and scaled dot operations. The latter
 //! requires `BF16` operands and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
-//! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching. In
-//! particular, packed `NVFP4` operands require their own extension, separate from portable scaled dot operations.
+//! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
+//! In particular, packed `NVFP4` operands require their own extension, separate from portable scaled dot operations.
 //!
-//! Each instruction family has its own admission rules.
+//! Each instruction family has its own admission rules:
 //!
-//!   | Family            | Compute capability | Threads per block | Main operand contract             |
+//!   | Family            | Compute Capability | Threads per Block | Main Operand Contract             |
 //!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
 //!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, `F32` accumulation  |
 //!   | `NVFP4` warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
 //!   | [`TmemOperation`] | 10.0, 10.1, 11.0   | 128               | Tensor memory in one or two CTAs  |
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
-//! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits
-//! compute capability 10.1. CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
-//! distinction before execution.
+//! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits compute
+//! capability 10.1. CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain distinction
+//! before execution.
 //!
 //! # Asynchronous Copies
 //!
@@ -60,8 +60,8 @@
 //! memory with checked descriptor geometry. Up to two TMA copies to distinct scratch allocations may overlap. Wait on
 //! their tokens in either order. Each wait publishes only its own transfer.
 //!
-//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to one
-//! through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
+//! With ordinary global-to-shared copies, [buffering depth](KernelSchedule::buffering_depth) limits each thread to
+//! one through eight committed groups. The default is one. Issue two copies to distinct scratch allocations before the
 //! first wait and select depth two to overlap the second transfer with use of the first result. Each wait publishes its
 //! completed prefix to the block. The remaining copies still reserve their destinations. Static source windows support
 //! 4- and 8-byte elements, plus aligned `F16` or `BF16` pairs with scalar cleanup of a final unpaired element.
@@ -86,6 +86,9 @@
 
 use std::num::NonZeroUsize;
 
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
 use ryft_core::{
     ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, DataType, Dimension, InstructionId,
     Operation as CoreOperation, ProgramError, Provenance, TypeError, Typed, ValueId,
@@ -98,22 +101,18 @@ use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
-mod authoring;
-mod lowering;
-mod operations;
+pub mod authoring;
+pub mod lowering;
+pub mod operations;
 pub mod synchronization;
-mod tmem;
+pub mod tmem;
 
 pub use authoring::{TmemAccumulator, nvfp4_matmul, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
 pub use operations::GpuOperation;
 pub use tmem::TmemOperation;
-
-// TODO(eaplatanios): Review this module.
 
 /// GPU target, lowering and native source verification errors. When an instruction fails, the error preserves its
 /// location and the original cause.
@@ -121,46 +120,26 @@ pub use tmem::TmemOperation;
 pub enum Error {
     #[error("{source} at {location}")]
     Instruction {
-        /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
 
     #[error("invalid Mosaic GPU configuration: {message}")]
-    Invalid {
-        /// Specific configuration failure.
-        message: String,
-    },
+    Invalid { message: String },
 
     #[error("copy buffering depth must be in [1, {MAXIMUM_COPY_GROUPS}]")]
     CopyDepth,
 
     #[error("tensor memory prefetch requires one to three producer warps, got {requested}")]
-    ProducerWarps {
-        /// Requested number of producer warps in the four-warp block. At least one warp must issue matrix instructions.
-        requested: usize,
-    },
+    ProducerWarps { requested: usize },
 
-    #[error("mosaic GPU cannot lower `{operation}`: {reason}")]
-    Unsupported {
-        /// Canonical operation requiring support.
-        operation: &'static str,
+    #[error("Mosaic GPU cannot lower `{operation}`: {reason}")]
+    Unsupported { operation: &'static str, reason: String },
 
-        /// Missing target or lowering contract.
-        reason: String,
-    },
-
-    #[error("mosaic GPU requires {required} shared memory bytes, exceeding the limit {maximum}")]
-    SharedMemory {
-        /// Computed byte count, including alignment and temporary tile storage.
-        required: usize,
-
-        /// Smaller of the target capacity and requested scratch budget.
-        maximum: usize,
-    },
+    #[error("Mosaic GPU requires {required} shared memory bytes, exceeding the limit {maximum}")]
+    SharedMemory { required: usize, maximum: usize },
 
     #[error(transparent)]
     Type(#[from] TypeError),
@@ -286,21 +265,25 @@ impl Target {
     }
 
     /// Returns the exact admitted CUDA compute capability.
+    #[inline]
     pub fn compute_capability(&self) -> (u32, u32) {
         self.compute_capability
     }
 
     /// Returns the number of threads in each CUDA block.
+    #[inline]
     pub fn threads_per_block(&self) -> u32 {
         self.threads_per_block
     }
 
     /// Returns the number of cooperative thread blocks assigned to one logical kernel program.
+    #[inline]
     pub fn blocks_per_cluster(&self) -> u32 {
         self.blocks_per_cluster
     }
 
     /// Returns the declared per-block shared memory capacity.
+    #[inline]
     pub fn maximum_shared_memory_bytes(&self) -> usize {
         self.maximum_shared_memory_bytes
     }
@@ -315,9 +298,11 @@ impl Target {
                 None => Error::Invalid { message: reason },
             });
         }
+
         if schedule.pipeline_stages().is_some_and(|stages| stages.get() > WGMMA_MAXIMUM_STAGES) {
             return Err(Error::Invalid { message: format!("`wgmma` stages must be in [1, {WGMMA_MAXIMUM_STAGES}]") });
         }
+
         Ok(())
     }
 }
@@ -331,7 +316,7 @@ pub enum Mma {
 
 /// Instruction selection and resource limits for the Mosaic GPU [`Compiler`].
 ///
-/// By default portable dot products use scalar accumulation and asynchronous copies use ordinary copy groups.
+/// By default, portable dot products use scalar accumulation and asynchronous copies use ordinary copy groups.
 /// Native matrix instructions can change the order of accumulation and floating-point rounding.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
@@ -345,16 +330,11 @@ pub struct Options {
     mma: Option<Mma>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self { maximum_instructions: 16_384, tma: false, mma: None }
-    }
-}
-
 impl Options {
     /// Limits source construction work across all regions of the kernel body. Each instruction, dimension literal
     /// and array literal element costs one unit, including literals embedded in constant operations. Block mappings
     /// are excluded. Zero admits only bodies without instructions or literals.
+    #[inline]
     pub fn with_maximum_instructions(mut self, maximum: usize) -> Self {
         self.maximum_instructions = maximum;
         self
@@ -363,6 +343,7 @@ impl Options {
     /// Selects TMA for asynchronous global-to-shared copies. The compiler checks descriptor geometry, alignment
     /// and target support. Each copy has its own transaction barrier. At most two may be pending, independent of
     /// the [buffering depth](KernelSchedule::buffering_depth) for ordinary copy groups.
+    #[inline]
     pub fn with_tma(mut self, tma: bool) -> Self {
         self.tma = tma;
         self
@@ -371,22 +352,26 @@ impl Options {
     /// Selects a native matrix implementation for portable dot and scaled dot operations. [`Mma::Wgmma`] uses the
     /// native accumulation order and rounding. The compiler validates the requested target and pipeline depth even
     /// if no portable dot occurs. Explicit [`GpuOperation::Wgmma`] instructions use WGMMA independently of this option.
+    #[inline]
     pub fn with_mma(mut self, mma: Mma) -> Self {
         self.mma = Some(mma);
         self
     }
 
     /// Returns the maximum source work across nested regions, counting instructions and individual literal elements.
+    #[inline]
     pub fn maximum_instructions(&self) -> usize {
         self.maximum_instructions
     }
 
     /// Returns whether asynchronous copies require the tensor memory accelerator.
+    #[inline]
     pub fn tma(&self) -> bool {
         self.tma
     }
 
     /// Returns the explicitly selected native matrix multiplication implementation.
+    #[inline]
     pub fn mma(&self) -> Option<Mma> {
         self.mma
     }
@@ -403,6 +388,13 @@ impl Options {
             KernelOperation::Extension(extension) => matches!(extension.clone().into(), GpuOperation::Wgmma),
             _ => false,
         }
+    }
+}
+
+impl Default for Options {
+    #[inline]
+    fn default() -> Self {
+        Self { maximum_instructions: 16_384, tma: false, mma: None }
     }
 }
 
@@ -442,41 +434,50 @@ pub struct CompiledKernel {
 
 impl CompiledKernel {
     /// Returns binary MLIR with the pinned Mosaic source serde version.
+    #[inline]
     pub fn module(&self) -> &[u8] {
         &self.module
     }
 
     /// Returns the exact native cache key for this binary compiler input.
+    #[inline]
     pub fn hash(&self) -> &[u8; 32] {
         &self.hash
     }
 
     /// Returns the source identity used to validate a separately supplied kernel at the XLA boundary.
     #[cfg(feature = "xla")]
+    #[inline]
     pub(crate) fn semantic_hash(&self) -> &[u8; 32] {
         &self.semantic_hash
     }
 
     /// Returns the immutable target required by this payload.
+    #[inline]
     pub fn target(&self) -> &Target {
         &self.target
     }
 
     /// Returns array inputs followed by results, retaining aliases and excluding assertion tokens.
+    #[inline]
     pub fn argument_types(&self) -> &[ArrayType] {
         &self.argument_types
     }
 
     /// Returns native buffer indices in logical body-reference order.
+    #[inline]
     pub fn parameter_slots(&self) -> &[usize] {
         &self.parameter_slots
     }
 
     /// Returns the conservative shared memory bound, including temporary values and possible alignment gaps.
+    #[inline]
     pub fn shared_memory_bytes(&self) -> usize {
         self.shared_memory_bytes
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
@@ -529,7 +530,7 @@ impl KernelCompilerConfiguration for Compiler {
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
         Ok(format!(
-            "mosaic gpu {COMPILER_SCHEMA_VERSION}; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; \
+            "Mosaic GPU {COMPILER_SCHEMA_VERSION}; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; \
              xla {XLA_COMMIT}; jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; \
              resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; {target:?}; {options:?}; pipeline_stages={:?}; \
              copy_depth={}; producer_warps={:?}; maximum_scratch_bytes={:?}",
@@ -1252,7 +1253,7 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(key).unwrap(),
             format!(
-                "mosaic gpu 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
+                "Mosaic GPU 1; lowering {LOWERING_SHA256}; analysis {KERNEL_ANALYSIS_SHA256}; xla {XLA_COMMIT}; \
                  jax {JAX_COMMIT}; serde {MOSAIC_GPU_SERDE_VERSION}; resource {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; \
                  Target {{ compute_capability: (9, 0), threads_per_block: 32, blocks_per_cluster: 1, \
                  maximum_shared_memory_bytes: 49152 }}; Options {{ maximum_instructions: 16384, tma: false, \
@@ -1416,7 +1417,7 @@ pub(crate) mod tests {
             report.settings()["maximum_scratch_bytes"],
             KernelSetting::Rejected {
                 requested: "15".into(),
-                reason: "mosaic GPU requires 16 shared memory bytes, exceeding the limit 15".into(),
+                reason: "Mosaic GPU requires 16 shared memory bytes, exceeding the limit 15".into(),
             },
         );
         assert_eq!(report.tuning_key(vec![1]), None);
@@ -1480,7 +1481,7 @@ pub(crate) mod tests {
             report.settings()["instruction[2]"],
             KernelSetting::Rejected {
                 requested: "mosaic_gpu.wgmma".into(),
-                reason: format!("mosaic GPU cannot lower `mosaic_gpu.wgmma`: {reason}"),
+                reason: format!("Mosaic GPU cannot lower `mosaic_gpu.wgmma`: {reason}"),
             },
         );
         assert!(matches!(
@@ -1515,7 +1516,7 @@ pub(crate) mod tests {
 
         let provenance = definition.body().instructions()[2].provenance();
         let reason = format!(
-            "mosaic GPU cannot lower `dot`: `wgmma` requires ordinary `F16` or `BF16` matmul with explicit `F32` \
+            "Mosaic GPU cannot lower `dot`: `wgmma` requires ordinary `F16` or `BF16` matmul with explicit `F32` \
              accumulation at ^0[2] ({provenance})",
         );
         assert_eq!(
@@ -1620,7 +1621,7 @@ pub(crate) mod tests {
             KernelSetting::Rejected {
                 requested: "TMA".into(),
                 reason: format!(
-                    "mosaic GPU cannot lower `async_copy`: at most two TMA copies may be pending at ^0[6] \
+                    "Mosaic GPU cannot lower `async_copy`: at most two TMA copies may be pending at ^0[6] \
                      ({provenance})",
                 ),
             },

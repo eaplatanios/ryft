@@ -7,7 +7,7 @@
 ---
 
 <p align="center">
-  Triton kernel loading, compilation, and execution support for Ryft
+  Mosaic kernel loading, compilation, and execution support for Ryft
 </p>
 
 ---
