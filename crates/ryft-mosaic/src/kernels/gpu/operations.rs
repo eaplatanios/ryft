@@ -17,8 +17,6 @@ use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, NoKernelExte
 
 use crate::kernels::gpu::tmem::TmemOperation;
 
-// TODO(eaplatanios): Review this module.
-
 /// Operations whose instruction selection is part of the kernel contract.
 ///
 /// These operations use canonical array values and Ryft's ordinary staging machinery. They require a compiler that
@@ -57,8 +55,8 @@ pub enum GpuOperation {
     /// Pairwise sparse Blackwell `NVFP4` multiplication with explicit ordered pair metadata.
     ///
     /// The compressed left-hand side input and the transposed right-hand side input are packed `U8` arrays of shape
-    /// `[M, K / 4]` and `[N, K / 2]`. They are followed by signed `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`, an
-    /// `F32` addend `[M, N]` and `U8` metadata `[M, K / 8]`. For every eight logical elements of the left-hand side
+    /// `[M, K / 4]` and `[N, K / 2]`. They are followed by signed `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`,
+    /// an `F32` addend `[M, N]` and `U8` metadata `[M, K / 8]`. For every eight logical elements of the left-hand side
     /// input, pairwise 4:8 sparsity retains two ordered adjacent pairs. The metadata byte for each group is one of
     /// `0x4`, `0x8`, `0x9`, `0xc`, `0xd` or `0xe`. The low two bits select the first pair and the next two bits select
     /// the second pair. Compressed values retain their original order, with earlier elements in the low nibble. Omitted
@@ -76,12 +74,14 @@ pub enum GpuOperation {
 }
 
 impl From<NoKernelExtension> for GpuOperation {
+    #[inline]
     fn from(extension: NoKernelExtension) -> Self {
         match extension {}
     }
 }
 
 impl Display for GpuOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -114,6 +114,7 @@ impl Operation for GpuOperation {
                 let [ArrayIrType::Array(left), ArrayIrType::Array(right)] = input_types else {
                     return Err(TypeError::invalid("`mosaic_gpu.wgmma` requires two array inputs"));
                 };
+
                 if left.rank() != 2
                     || right.rank() != 2
                     || !matches!(left.data_type(), DataType::F16 | DataType::BF16)
@@ -133,8 +134,9 @@ impl Operation for GpuOperation {
                 let expected = self.base_input_count();
                 if input_types.len() != expected {
                     return Err(TypeError::invalid(format!(
-                        "`{}` expects {expected} inputs but got {}",
+                        "`{}` expects {} inputs but got {}",
                         self.name(),
+                        expected,
                         input_types.len(),
                     )));
                 }
@@ -170,6 +172,7 @@ impl Operation for GpuOperation {
                         self.name(),
                     )));
                 }
+
                 if sparse && inputs[5].data_type() != DataType::U8 {
                     return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must be a `u8` array"));
                 }
@@ -189,9 +192,11 @@ impl Operation for GpuOperation {
                         self.name(),
                     )));
                 }
+
                 if sparse && shapes[5].dimensions() != [left[0], left[1] / 2] {
                     return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must have shape `[M, K / 8]`"));
                 }
+
                 if *tensor_scale
                     && (inputs[matrix_count].data_type() != DataType::F32 || inputs[matrix_count].rank() != 0)
                 {

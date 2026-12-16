@@ -19,13 +19,11 @@ use ryft_core::{
 };
 use ryft_kernels::{KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics};
 
-// TODO(eaplatanios): Review this module.
-
 /// One step in the lifetime of a tensor memory allocation on datacenter Blackwell GPUs.
 ///
 /// Tensor memory uses canonical reference types for logical contents and lifetime analysis. Its physical placement is
-/// established by [`Self::Allocate`] or [`Self::AllocateScales`] and retained by the GPU compiler. An ordinary array or
-/// scratch reference cannot replace that allocation. An accumulator has 128 rows for one CTA or 256 rows for two
+/// established by [`Self::Allocate`] or [`Self::AllocateScales`] and retained by the GPU compiler. An ordinary array
+/// or scratch reference cannot replace that allocation. An accumulator has 128 rows for one CTA or 256 rows for two
 /// cooperating CTAs. Native target admission checks that the launch geometry supports these rows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TmemOperation {
@@ -102,6 +100,7 @@ pub enum TmemOperation {
 }
 
 impl Display for TmemOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -151,6 +150,7 @@ impl Operation for TmemOperation {
                 if !matches!(*rows, 128 | 256) {
                     return Err(TypeError::invalid("tensor memory accumulator rows must be 128 or 256"));
                 }
+
                 if !(32..=512).contains(columns) || !columns.is_power_of_two() {
                     return Err(TypeError::invalid("tensor memory columns must be a power of two in `[32, 512]`"));
                 }
@@ -162,6 +162,7 @@ impl Operation for TmemOperation {
                 if !matches!(data_type, DataType::F8E8M0FNU | DataType::F8E4M3FN) {
                     return Err(TypeError::invalid("tensor memory scales require `f8e8m0fnu` or `f8e4m3fn`"));
                 }
+
                 if !(32..=256).contains(rows) || rows % 32 != 0 || *blocks == 0 || *blocks > 128 {
                     return Err(TypeError::invalid(
                         "tensor memory scales require `rows` divisible by 32 in `[32, 256]` and `blocks` in `[1, 128]`",
@@ -175,18 +176,21 @@ impl Operation for TmemOperation {
                 let ArrayIrType::Array(source) = &inputs[0] else {
                     return Err(TypeError::invalid("tensor memory scale copy requires an immutable array source"));
                 };
+
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[1])?.referent();
                 if source != destination || !matches!(source.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN) {
                     return Err(TypeError::invalid(
                         "scale copy requires matching `f8e8m0fnu` or `f8e4m3fn` source and destination types",
                     ));
                 }
+
                 Ok(vec![token])
             }
             Self::Mma { .. } => {
                 let (ArrayIrType::Array(left), ArrayIrType::Array(right)) = (&inputs[0], &inputs[1]) else {
                     return Err(TypeError::invalid("tensor memory multiplication requires immutable array inputs"));
                 };
+
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
                 let valid = matches!(
                     (matrix_shape(left), matrix_shape(right)),
@@ -199,6 +203,7 @@ impl Operation for TmemOperation {
                             && columns.is_power_of_two()
                             && matrix_shape(destination) == Some([rows, columns]),
                 );
+
                 if !matches!(left.data_type(), DataType::F16 | DataType::BF16)
                     || left.data_type() != right.data_type()
                     || destination.data_type() != DataType::F32
@@ -210,6 +215,7 @@ impl Operation for TmemOperation {
                         "and `N` a power of two in `[32, 256]`",
                     )));
                 }
+
                 Ok(vec![token])
             }
             Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } => {
@@ -218,6 +224,7 @@ impl Operation for TmemOperation {
                         "tensor memory multiplication with block scales requires immutable array inputs",
                     ));
                 };
+
                 let scale_left = <&ReferenceType<ArrayType>>::try_from(&inputs[2])?.referent();
                 let scale_right = <&ReferenceType<ArrayType>>::try_from(&inputs[3])?.referent();
                 let destination = <&ReferenceType<ArrayType>>::try_from(&inputs[4])?.referent();
@@ -244,6 +251,7 @@ impl Operation for TmemOperation {
                     }
                     _ => false,
                 };
+
                 if left.data_type() != data_type
                     || right.data_type() != data_type
                     || scale_left.data_type() != scale_type
@@ -265,6 +273,7 @@ impl Operation for TmemOperation {
                         )
                     }));
                 }
+
                 Ok(vec![token])
             }
             Self::Commit | Self::Wait => {
@@ -276,11 +285,13 @@ impl Operation for TmemOperation {
             Self::Load | Self::Release => {
                 let reference = <&ReferenceType<ArrayType>>::try_from(&inputs[0])?;
                 let array = reference.referent();
+
                 if matches!(self, Self::Release)
                     && matches!(array.data_type(), DataType::F8E8M0FNU | DataType::F8E4M3FN)
                 {
                     return Ok(vec![]);
                 }
+
                 if array.data_type() != DataType::F32
                     || !matrix_shape(array).is_some_and(|[rows, columns]| {
                         matches!(rows, 128 | 256) && (32..=512).contains(&columns) && columns.is_power_of_two()
@@ -291,6 +302,7 @@ impl Operation for TmemOperation {
                          count that is a power of two in `[32, 512]`",
                     ));
                 }
+
                 Ok(if matches!(self, Self::Load) { vec![array.clone().into()] } else { vec![] })
             }
         }
@@ -306,6 +318,7 @@ impl Operation for TmemOperation {
         // without allocating.
         static ALLOCATE: LazyLock<Effects> =
             LazyLock::new(|| declare(vec![ReferenceEffect::Allocate { output_index: 0 }]));
+
         static COPY_SCALES: LazyLock<Effects> = LazyLock::new(|| {
             declare(vec![
                 ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Write },
@@ -322,6 +335,7 @@ impl Operation for TmemOperation {
                 ])
             })
         });
+
         static SCALED_MMA: LazyLock<[Effects; 2]> = LazyLock::new(|| {
             [ReferenceAccessMode::Write, ReferenceAccessMode::ReadWrite].map(|mode| {
                 declare(vec![
@@ -332,9 +346,11 @@ impl Operation for TmemOperation {
                 ])
             })
         });
+
         static READ: LazyLock<Effects> = LazyLock::new(|| {
             declare(vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read }])
         });
+
         static CONSUME: LazyLock<Effects> = LazyLock::new(|| {
             declare(vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Consume }])
         });
@@ -445,6 +461,7 @@ impl KernelExtension for TmemOperation {
             Self::Load => key.push(4),
             Self::Release => key.push(5),
         }
+
         Ok(key)
     }
 
@@ -480,6 +497,7 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{ArrayReferenceTransformIndex, Context, InstructionId, ReferenceRead, ReferenceRoot, RegionId};
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
