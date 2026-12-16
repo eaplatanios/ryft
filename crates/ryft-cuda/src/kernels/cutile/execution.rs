@@ -214,7 +214,8 @@ impl Drop for CuTileBinding {
     }
 }
 
-/// Exclusive access to a single invocation. [`KernelPending::await`] returns its outputs after CUDA completes.
+/// Exclusive access to a single invocation. [`KernelPending::r#await`](<KernelPending::await>) returns its outputs
+/// after CUDA completes.
 #[must_use = "await the submission to obtain its outputs"]
 pub struct CuTileSubmission<'a> {
     /// Retains all buffers, including when the caller forgets the submission.

@@ -5412,7 +5412,7 @@ mod tests {
         }
 
         // A mutated state input and its output must use the same sharding.
-        let mismatched_output_shardings = vec![Sharding::replicated(mesh, 1)];
+        let mismatched_output_shardings = [Sharding::replicated(mesh, 1)];
         assert_eq!(
             program
                 .to_mlir(
@@ -7786,7 +7786,7 @@ mod tests {
     fn test_entry_boundary_aliases_rejects_invalid_reference_states() {
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let other_type = ArrayType::new_static(DataType::F32, [2]);
-        let host_type = r#type.clone().with_memory(Memory::Host { pinned: true });
+        let host_types = [r#type.clone().with_memory(Memory::Host { pinned: true })];
         let state =
             |index: usize, output: usize| ExternalReferenceBinding::new(ReferenceSource::Input { index }, Some(output));
         let aliases = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], output_types: &[ArrayType]| {
@@ -7819,11 +7819,11 @@ mod tests {
 
         // A state input and its output must be device arrays of the same type.
         assert_eq!(
-            aliases(&[state(0, 0)], &[host_type.clone()], &[host_type]),
+            aliases(&[state(0, 0)], &host_types, &host_types),
             invalid("state input 0 and output 0 must use device memory"),
         );
         assert_eq!(
-            aliases(&[state(0, 0)], &[r#type.clone()], &[other_type.clone()]),
+            aliases(&[state(0, 0)], std::slice::from_ref(&r#type), std::slice::from_ref(&other_type)),
             invalid(&format!("state input 0 type `{}` is incompatible with output 0 type `{other_type}`", r#type)),
         );
 

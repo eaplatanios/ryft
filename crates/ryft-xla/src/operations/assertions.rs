@@ -3511,11 +3511,12 @@ mod tests {
             }
         "#};
         let client = execution_client();
-        for client in [
+        let clients = [
             client,
             #[cfg(feature = "rocm-10")]
             Platform::Rocm.client(None)?,
-        ] {
+        ];
+        for client in clients {
             provider.initialize(client, &requirement)?;
 
             // Reading the predicate and the observation exercises the client's memory path in the handler.

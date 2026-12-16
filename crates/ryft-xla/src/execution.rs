@@ -4954,7 +4954,7 @@ pub(crate) mod tests {
         let plain = ArrayReference::new(f32_vector(&session, &mesh, &[1.0, 2.0]));
         let concrete = declared.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0], vec![])));
         let placed = ArrayReference::new(
-            Array::from_host_buffer(&session, concrete.clone(), mesh, None, &values_to_bytes(&[3f32, 4.0])).unwrap(),
+            Array::from_host_buffer(&session, concrete.clone(), mesh, None, values_to_bytes(&[3f32, 4.0])).unwrap(),
         );
         let plain_input = Value::Reference(Reference::new(plain.clone(), session.clone()));
         let placed_input = Value::Reference(Reference::new(placed.clone(), session.clone()));
@@ -8322,7 +8322,7 @@ pub(crate) mod tests {
         let device_ids = [mesh.devices()[0].id()];
         let arguments = |input: Array| ExecutionArguments::from_arrays(vec![input], &device_ids).unwrap();
         let ready_arguments = arguments(f32_scalar(&session, &mesh, 1.0));
-        let ready_token = f32_scalar(&session, &mesh, 2.0).shards()[0].buffer().unwrap().clone();
+        let ready_tokens = [f32_scalar(&session, &mesh, 2.0).shards()[0].buffer().unwrap().clone()];
         let (succeeded, promise) = client.event(()).unwrap();
         promise.set(None).unwrap();
         let (failed, promise) = client.event(()).unwrap();
@@ -8343,10 +8343,11 @@ pub(crate) mod tests {
 
         // The inputs succeed only when every fence, every input buffer, and every ordered token succeeds.
         let (succeeded, failed) = (ExecutionFence::new(vec![succeeded]), ExecutionFence::new(vec![failed]));
-        assert!(wait_for_local_inputs(&[succeeded.clone()], &ready_arguments, Some(&[ready_token.clone()])));
+        let ready_fences = std::slice::from_ref(&succeeded);
+        assert!(wait_for_local_inputs(ready_fences, &ready_arguments, Some(&ready_tokens)));
         assert!(!wait_for_local_inputs(&[succeeded.clone(), failed], &ready_arguments, None));
-        assert!(!wait_for_local_inputs(&[succeeded.clone()], &failed_arguments, Some(&[ready_token])));
-        assert!(!wait_for_local_inputs(&[succeeded], &ready_arguments, Some(&[failed_token])));
+        assert!(!wait_for_local_inputs(ready_fences, &failed_arguments, Some(&ready_tokens)));
+        assert!(!wait_for_local_inputs(ready_fences, &ready_arguments, Some(&[failed_token])));
     }
 
     #[test]

@@ -939,7 +939,7 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let session = Session::builder().client(&client).build().unwrap();
+        let session = Session::builder().client(client).build().unwrap();
         let client_devices = client.addressable_devices().unwrap();
         if client_devices.len() < 2 {
             return;

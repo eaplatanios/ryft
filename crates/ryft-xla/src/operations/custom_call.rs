@@ -1452,7 +1452,7 @@ mod tests {
         let client_devices = client.addressable_devices()?;
         assert_eq!(client_devices.len(), 2);
 
-        let devices = client_devices.iter().map(|device| Device::from_pjrt(device)).collect::<Result<Vec<_>, _>>()?;
+        let devices = client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
         let device_mesh =
             DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?, devices)?;
         let sharding = Sharding::new(device_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;

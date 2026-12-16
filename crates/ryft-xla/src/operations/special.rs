@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(actual, expected);
 
         // The native `F32` approximation decreases between the first two inputs and exceeds one at the third.
-        let inputs = [2.982421875f32, 2.9833984375, 3.828125];
+        let inputs = [2.9824219f32, 2.9833984, 3.828125];
         let input = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&inputs));
         let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(), [0x3f7f_fe62, 0x3f7f_fe65, 0x3f7f_ffff]);

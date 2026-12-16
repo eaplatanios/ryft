@@ -8254,7 +8254,7 @@ mod tests {
                     shard_map(
                         |matrix| {
                             let product = matrix.dot(&matrix, &DotDimensionNumbers::matmul())?;
-                            Ok(product.parallel_reduce(ReductionKind::Sum, "x")?)
+                            product.parallel_reduce(ReductionKind::Sum, "x")
                         },
                         matrix,
                         manual_mesh.clone(),

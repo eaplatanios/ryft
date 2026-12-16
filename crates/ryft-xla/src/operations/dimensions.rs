@@ -1133,9 +1133,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &LoweringOptions::new()
-                    .with_input_types(&[boundary_type.clone()])
-                    .with_output_types(&[boundary_type]),
+                &LoweringOptions::new().with_input_types(&boundary_type).with_output_types(&boundary_type),
             )?,
             indoc! {r#"
                 module {

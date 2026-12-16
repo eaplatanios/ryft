@@ -4315,6 +4315,8 @@ fn validate_reduction_transition(
     None
 }
 
+// Per-axis tile ranges are lists that often hold a single range, which this lint mistakes for a range to collect.
+#[allow(clippy::single_range_in_vec_init)]
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

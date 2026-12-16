@@ -4228,7 +4228,7 @@ pub(crate) mod tests {
                         WhileOptions::new(),
                     )
                     .map(|(_, _, value)| value),
-                    rematerialize(|value: Tracer| Ok(value.add(&value)?)).call(scalar(3.0)),
+                    rematerialize(|value: Tracer| value.add(&value)).call(scalar(3.0)),
                 ];
                 outcomes.push(rows.into_iter().map(session_mesh_value_facts).collect::<Vec<_>>());
             }
@@ -5138,11 +5138,7 @@ pub(crate) mod tests {
                     ),
                     (
                         "condition placing in one branch",
-                        predicate.condition(
-                            |value| value.place(&device, None),
-                            |value| Ok(value),
-                            region_input.clone(),
-                        ),
+                        predicate.condition(|value| value.place(&device, None), Ok, region_input.clone()),
                     ),
                     (
                         "while",
@@ -5166,7 +5162,7 @@ pub(crate) mod tests {
                     ),
                     (
                         "rematerialize",
-                        rematerialize(|value: Tracer| Ok(value.place(&device, None)?)).call(region_input.clone()),
+                        rematerialize(|value: Tracer| value.place(&device, None)).call(region_input.clone()),
                     ),
                 ]
             };
@@ -6627,7 +6623,7 @@ pub(crate) mod tests {
 
         // A region operation whose regions request no placement, and an operation without regions, leave the
         // commitment of their outputs to their inputs.
-        let unplaced = predicate.condition(|value| Ok(value), |value| Ok(value), input.clone()).unwrap();
+        let unplaced = predicate.condition(Ok, Ok, input.clone()).unwrap();
         assert!(!output(unplaced));
         let constrained = input.constrain_sharding(target.sharding()).unwrap();
         assert!(!output(constrained));

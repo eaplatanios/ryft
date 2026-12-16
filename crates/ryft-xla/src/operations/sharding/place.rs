@@ -1634,7 +1634,7 @@ mod tests {
                 .map(known_array)
                 .map(observe_placement)
                 .map_err(|error| error.to_string()),
-            InterpretableOperation::interpret(&operation, &context, &EmptyRegionDriver, &[known.clone()])
+            InterpretableOperation::interpret(&operation, &context, &EmptyRegionDriver, std::slice::from_ref(&known))
                 .map(|mut outputs| observe_placement(known_array(outputs.remove(0))))
                 .map_err(|error| error.to_string()),
             batch(

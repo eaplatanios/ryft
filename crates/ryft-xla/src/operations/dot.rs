@@ -2394,7 +2394,7 @@ mod tests {
             let r#type = ArrayType::new_static(DataType::F32, [4, 4]);
             reference_inputs.push(CoreArray::from_elements(r#type.clone(), &values)?);
             let r#type = r#type.with_sharding(sharding.clone())?;
-            inputs.push(Array::from_host_buffer(&session, r#type, mesh.clone(), None, &values_to_bytes(&values))?);
+            inputs.push(Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&values))?);
         }
         let specification = "ij,jk,kl->il".parse::<EinsumSpecification>()?;
         let options = EinsumOptions::new()

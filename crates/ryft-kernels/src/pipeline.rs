@@ -104,8 +104,8 @@ pub trait KernelPending {
     ///
     /// # Errors
     ///
-    /// A terminal failure also signals readiness. After either terminal outcome [`Self::await`] must return without
-    /// blocking and report the definitive result, including any earlier error.
+    /// A terminal failure also signals readiness. After either terminal outcome [`Self::r#await`](<Self::await>) must
+    /// return without blocking and report the definitive result, including any earlier error.
     fn is_ready(&self) -> Result<bool, Self::Error>;
 
     /// Drains all work, retaining the resources it requires through completion.
@@ -116,8 +116,8 @@ pub trait KernelPending {
     fn r#await(self) -> Result<Self::Output, Self::Error>;
 
     /// Drains this submission without publishing the result. The default discards the returned output and any
-    /// publication rights it owns. Backends that publish into resident storage during [`Self::await`] must override
-    /// this method to keep those writes inaccessible.
+    /// publication rights it owns. Backends that publish into resident storage during [`Self::r#await`](<Self::await>)
+    /// must override this method to keep those writes inaccessible.
     ///
     /// # Errors
     ///
@@ -134,11 +134,11 @@ pub trait KernelPending {
     /// Use this for short calls where waking the caller adds measurable latency.
     ///
     /// The budget limits polling only. A scheduler delay or a single poll can exceed it. A zero budget calls
-    /// [`Self::await`] directly. Every path drains the submission, including after a poll reports a failure.
+    /// [`Self::r#await`](<Self::await>) directly. Every path drains the submission, including after a poll fails.
     ///
     /// # Errors
     ///
-    /// Returns the same result and errors as [`Self::await`], including failures during output reconstruction.
+    /// Returns the same result and errors as [`Self::r#await`](<Self::await>), including output reconstruction failures.
     #[inline]
     fn await_with_polling(self, budget: Duration) -> Result<Self::Output, Self::Error>
     where

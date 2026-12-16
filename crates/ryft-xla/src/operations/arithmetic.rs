@@ -1057,7 +1057,7 @@ mod tests {
         let contributions = [1u8, 64];
         let shards = mesh.devices().iter().map(|device| (device.id(), &contributions));
         let numerator = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(pending), shards)?;
-        let denominator = Array::from_host_buffer(&session, r#type, mesh.clone(), Some(reduced.clone()), &[2u8, 2])?;
+        let denominator = Array::from_host_buffer(&session, r#type, mesh.clone(), Some(reduced.clone()), [2u8, 2])?;
         let float_denominator = denominator.convert_element_type(DataType::F32)?;
         let error = ProgramError::Type(TypeError::invalid(format!(
             "`{DIV_OPERATION_NAME}` requires the sum of an integer numerator to be completed before division",

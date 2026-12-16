@@ -1220,7 +1220,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     /// # Errors
     ///
     /// Returns the first failure in submission order. Within each stage completion failures take precedence over
-    /// reconstruction failures, as for [`Execution::await`].
+    /// reconstruction failures, as for [`Execution::r#await`](<Execution::await>).
     #[inline]
     pub fn r#await(mut self) -> Result<T, E> {
         let previous = self.drain_predecessors();
@@ -1233,7 +1233,7 @@ impl<P, T, E> KernelSubmission<P, T, E> {
     ///
     /// # Errors
     ///
-    /// Reports the same failures as [`Self::await`].
+    /// Reports the same failures as [`Self::r#await`](<Self::await>).
     #[inline]
     pub fn discard(self) -> Result<(), E> {
         self.r#await().map(drop)

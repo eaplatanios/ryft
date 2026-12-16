@@ -12,8 +12,8 @@ use crate::{Array, CompiledProgram, Error, Session};
 /// donation, the binding retains all inputs and any updates are returned as outputs.
 ///
 /// Use separate bindings for different snapshots. The caller can have several independent submissions in flight and
-/// collect each result through [`Execution::await`]. Dropping the binding does not cancel submitted work. When a step
-/// depends on the output of another step, pass the new inputs to
+/// collect each result through [`Execution::r#await`](<Execution::await>). Dropping the binding does not cancel
+/// submitted work. When a step depends on the output of another step, pass the new inputs to
 /// [`PreparedKernel::submit`](crate::PreparedKernel::submit) or
 /// [`LoadedKernel::execute_async`](crate::LoadedKernel::execute_async)
 /// instead of submitting the original snapshot again.

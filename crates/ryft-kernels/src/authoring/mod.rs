@@ -217,7 +217,7 @@ where
         definition: &KernelDefinition<Extension>,
         inputs: &[Self::Value],
     ) -> Result<Vec<Self::Value>, ProgramError> {
-        let (operation, body) = C::Operation::stage_kernel_call(definition)?;
+        let (operation, body) = KernelCallOperationFamily::stage_kernel_call(definition)?;
         self.bind(operation, vec![body], inputs)
     }
 }
