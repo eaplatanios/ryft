@@ -52,20 +52,17 @@ reuse the captured versions.
 ### Compiling a Kernel
 
 On Linux with a [supported NVIDIA GPU](#supported-contract), put the following example in `src/main.rs` and run
-`XLA_FLAGS=--xla_gpu_enable_command_buffer= cargo run`. The flag disables XLA command buffer recording to keep the CUDA
-context free of graph capture during execution and cleanup.
+`cargo run`.
 
-The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining 21
-positions with zeros, and the masked store writes only the 235 valid results.
+The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining
+21 positions with zeros, and the masked store writes only the 235 valid results.
 
 ```rust,no_run
-use ryft::cuda::xla::{DeviceExtension, runtime_provider};
+use ryft::cuda::xla::DeviceExtension;
 use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
 use ryft::triton::kernels::{Compiler, Options, Target};
 use ryft::triton::xla::TritonCustomCallAdapter;
-use ryft::xla::{
-    FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, RuntimeExtensions, Session, SessionCompilationOptions,
-};
+use ryft::xla::{FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, Session};
 use ryft::{Array, Device, kernel};
 
 #[kernel]
@@ -92,14 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
     )?;
 
-    // SAFETY: This session runs only the local compiler's code for `square` with its declared buffer ABI.
-    // The example controls the CUDA context, excludes graph capture and waits for the result before teardown.
-    let provider = unsafe { runtime_provider() };
-    let session = Session::builder()
-        .client(client)
-        .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?)
-        .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(binding))
-        .build()?;
+    let session = Session::builder().client(client).kernel_compiler(binding).build()?;
 
     let samples = Array::vector((0..1003).map(|i| i as f32).collect())?;
     let expected = square(&samples)?;
@@ -122,17 +112,17 @@ tile now holds a sample.
 
 `KernelCompilerBinding::new` pairs the Triton compiler, target, options and schedule with `TritonCustomCallAdapter`,
 which embeds the generated code in an XLA custom call. The last argument, `maximum_programs`, limits the verifier's
-work. `SessionCompilationOptions::with_kernel_compiler_binding` selects Triton for the session. Use
+work. `Session::builder().kernel_compiler(binding)` selects Triton for the session. Use
 `CompilationOptions::with_kernel_compiler_binding` to override that choice for a single compilation.
 
-The session's `RuntimeExtensions` supply the provider that launches the kernel. The example installs
-`ryft::cuda::xla::runtime_provider` for [CUDA][cuda-adapter]. For [ROCm][rocm-adapter], enable `triton,rocm-10` instead,
-select `Platform::Rocm`, use `Target::Rocm` with the GPU's architecture and install `ryft::rocm::xla::runtime_provider`.
-The portable `#[kernel]` definition stays the same.
+Ryft automatically supplies the [CUDA][cuda-adapter] or [ROCm][rocm-adapter] launcher for kernels compiled with this
+binding. To run the same kernel on AMD, enable `triton,rocm-10`, select `Platform::Rocm` and use `Target::Rocm` with the
+GPU's architecture.
 
-Only install a provider if you control every submitted kernel and its buffer ABI, including those in restored
-executables. Keep external resources alive until device work finishes, even after an error. Coordinate all users of
-shared contexts to exclude graph capture during launch and cleanup, including session teardown.
+Handwritten native calls, custom lowering rules and executables restored from bytes require an explicit provider in
+`RuntimeExtensions`. Only install one if you control every submitted kernel and its buffer ABI. Keep external resources
+alive until device work finishes, even after an error. Coordinate all users of shared contexts to exclude graph capture
+during launch and cleanup, including session teardown.
 
 ### Compiling Without a GPU
 

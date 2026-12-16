@@ -951,7 +951,12 @@ impl Session {
             self.client().validate_kernel_participants(invocation.mesh())?;
         }
 
-        let resources = self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())?;
+        let resources = self.runtimes().prepare(
+            invocation.runtime_requirements(),
+            invocation.mesh(),
+            invocation.kernel_runtime(),
+        )?;
+
         let boundary_mapping = invocation.boundary_mapping();
         let metadata = program.execution_metadata();
         if boundary_mapping.platform_index_input_index().is_some() && metadata.platform_index_buffers.is_none() {

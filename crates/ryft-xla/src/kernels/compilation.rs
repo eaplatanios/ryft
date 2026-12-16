@@ -66,8 +66,8 @@ use crate::kernels::{
     KernelCallError, validate_kernel_effects, validate_kernel_input_placements, validate_kernel_input_sharding,
 };
 use crate::{
-    Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type, encode_bounded_metadata,
-    with_input_shardings,
+    Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, KernelRuntime, RuntimeRequirement, Session,
+    Type, encode_bounded_metadata, with_input_shardings,
 };
 
 /// Represents errors produced while compiling, serializing, deserializing, or loading a [`CompiledKernel`] or
@@ -232,6 +232,9 @@ impl KernelCompilationReport {
 /// validates the checksum over all three section lengths and their contents. Only load code from trusted producers.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
+    /// A runtime for this locally compiled executable. Serialization deliberately drops this authority.
+    runtime: Option<KernelRuntime>,
+
     /// Decoded canonical source, which callers cannot mutate behind its executable.
     definition: KernelDefinition,
 
@@ -375,7 +378,14 @@ impl CompiledKernel {
             return Err(CompiledKernelError::Invalid { message: "report configuration identity mismatch".to_owned() });
         }
 
-        Ok(Self { definition, effects, source: sections[1].to_vec(), executable: sections[2].to_vec(), manifest })
+        Ok(Self {
+            runtime: None,
+            definition,
+            effects,
+            source: sections[1].to_vec(),
+            executable: sections[2].to_vec(),
+            manifest,
+        })
     }
 
     /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
@@ -558,11 +568,14 @@ impl Session {
 
         CompiledKernel::validate_serialized_size(&manifest, &source, &executable)?;
 
-        Ok(CompiledKernel { definition: definition.clone(), effects, source, executable, manifest })
+        let runtime = compiled.invocation().kernel_runtime().cloned();
+        Ok(CompiledKernel { runtime, definition: definition.clone(), effects, source, executable, manifest })
     }
 
     /// Loads the executable stored in `kernel` into this session. The compiled kernel can come directly from
-    /// [`Self::compile_kernel`] or from [`CompiledKernel::deserialize`]. Only load kernels from trusted producers.
+    /// [`Self::compile_kernel`] or from [`CompiledKernel::deserialize`]. A locally compiled kernel retains its runtime.
+    /// For serialized native kernels, the session must explicitly install the platform provider after establishing
+    /// trust in the producer. Neither a checksum nor a matching binding authorizes execution.
     ///
     /// This session checks the configuration of `binding` and the live environment before restoring the executable.
     /// It uses `binding` only for identity and never invokes its compiler. XLA validates its build identity, flags,
@@ -592,9 +605,17 @@ impl Session {
 
         // Without a live lowering to bind the executable to, restore its stored invocation and devices and check
         // them against the requested mesh and the kernel definition below.
-        let program = self.load_compiled_program(&kernel.executable)?.ok_or_else(|| CompiledKernelError::Invalid {
-            message: "the plugin does not support executable deserialization or rejected the stored executable"
-                .to_owned(),
+        if kernel.runtime.is_none()
+            && let Some(runtime) = binding.runtime()
+        {
+            self.runtimes().ensure(&[RuntimeRequirement::builtin(runtime.provider().identifier())])?;
+        }
+
+        let program = self.load_compiled_program(&kernel.executable, kernel.runtime.clone())?.ok_or_else(|| {
+            CompiledKernelError::Invalid {
+                message: "the plugin does not support executable deserialization or rejected the stored executable"
+                    .to_owned(),
+            }
         })?;
 
         let boundary_mismatch = || CompiledKernelError::Invalid {
@@ -981,6 +1002,7 @@ pub(super) mod tests {
         let configuration = binding(1).configuration().to_vec();
         let report = report_for(&definition, &configuration);
         CompiledKernel {
+            runtime: None,
             source: serde_json::to_vec(&definition).unwrap(),
             effects: verified.effects(),
             manifest: Manifest {

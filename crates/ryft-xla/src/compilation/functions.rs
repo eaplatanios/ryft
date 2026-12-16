@@ -5315,7 +5315,7 @@ mod tests {
         assert_eq!(after.memory_hits, before.memory_hits + 1);
         let bytes = session.serialize_program(program).unwrap().unwrap();
         let restored = session.deserialize_program(lowered, &bytes).unwrap().unwrap();
-        let standalone = session.load_compiled_program(&bytes).unwrap().unwrap();
+        let standalone = session.load_compiled_program(&bytes, None).unwrap().unwrap();
         assert!(standalone.matches_stateless_signature(&inputs, &outputs));
 
         let rebind = |program| session.replace_executable_program(&executable, program).unwrap();

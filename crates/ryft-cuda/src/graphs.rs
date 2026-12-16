@@ -806,7 +806,11 @@ pub(super) mod tests {
         }
 
         /// Uses the compiler's physical argument order, including any scalar descriptors.
-        fn frame<'o>(&'o self, kernel: &CompiledKernel, arrays: &[CudaDevicePointer<'o>]) -> CudaKernelLaunch<'o> {
+        pub(crate) fn frame<'o>(
+            &'o self,
+            kernel: &CompiledKernel,
+            arrays: &[CudaDevicePointer<'o>],
+        ) -> CudaKernelLaunch<'o> {
             assert_eq!(kernel.parameter_types().len(), arrays.len());
             let arguments = kernel.arguments().iter().map(|binding| match *binding {
                 CudaKernelParameterBinding::Array(index) => CudaKernelArgument::from(arrays[index]),

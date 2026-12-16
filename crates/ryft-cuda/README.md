@@ -307,6 +307,19 @@ instructions and four adding the independently rounded `F32` partial products. I
 in shared memory and one to four results in tensor memory. The compiler checks the entire portable definition and
 the independence of each rank's launch range. Without the explicit binding the same definition uses Tile IR.
 
+Two other explicit bindings use the same Blackwell pipeline components. Both require 16-byte aligned array bases:
+
+- `PtxKernel::local_matrix_pipeline::<GROUP, STAGES, RESULTS>` reads local `[M, K]` and `[K, N]` matrices directly.
+  It accepts the same ordered sum of 128-wide contraction chunks and can apply `total.max(0.0)` at the final store.
+- `PtxKernel::paged_attention::<STAGES>` implements `cutile::blackwell::paged_attention`. Each key/value head serves
+  four query heads with 128 channels. Each split contains two 16-token pages. One warp loads the pages while compute
+  warps mask padding and update an online softmax. With one to three slots, the kernel can process independent splits
+  concurrently when the slot count divides the split count. It merges the results in order. Warp reductions and
+  approximate exponentials can round differently from the portable program.
+
+Pass the binding to `Options::with_ptx` and supply it again to `CompiledKernel::from_manifest_with_ptx` when restoring
+the binary. Measure the default and native implementations on the intended shapes, especially for short sequences.
+
 For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.
 

@@ -66,8 +66,9 @@
 //! [matrix multiply-accumulate](mma) operation. A custom [extension family](CuTileExtension) can map its operations
 //! to these same typed instructions. Tile IR owns register allocation and synchronization.
 //!
-//! [`PtxKernel::matrix_pipeline`] generates an explicit Blackwell implementation for a coordinated pair of matrix
-//! streams. It checks the portable source before assigning the input and result slots to different hardware resources.
+//! [Blackwell](blackwell) supports native [gathered matrix products](PtxKernel::matrix_pipeline),
+//! [local products](PtxKernel::local_matrix_pipeline) and [paged attention](PtxKernel::paged_attention). Each
+//! implementation checks the complete portable definition before selecting a memory layout and warp schedule.
 //!
 //! To supply a complete native alternative, bind trusted PTX to the definition with [`PtxKernel::bind`] or
 //! [`PtxKernel::bind_peer`] and select [`Options::with_ptx`]. The default compiler always emits Tile IR.
@@ -283,7 +284,9 @@ pub fn lowering_sha256() -> String {
         include_str!("intrinsics.rs"),
         include_str!("ptx.rs"),
         include_str!("blackwell/mod.rs"),
+        include_str!("blackwell/attention.rs"),
         include_str!("blackwell/instructions.rs"),
+        include_str!("blackwell/pipeline.rs"),
         include_str!("tiles.rs"),
         include_str!("compiler.rs"),
     );
@@ -2016,7 +2019,9 @@ pub(crate) mod tests {
             include_str!("intrinsics.rs"),
             include_str!("ptx.rs"),
             include_str!("blackwell/mod.rs"),
+            include_str!("blackwell/attention.rs"),
             include_str!("blackwell/instructions.rs"),
+            include_str!("blackwell/pipeline.rs"),
             include_str!("tiles.rs"),
             include_str!("compiler.rs"),
         );

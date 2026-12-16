@@ -53,6 +53,7 @@ use ryft_kernels::{
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
 
+use crate::kernels::tuning::SharedKernelCompiler;
 use crate::kernels::{
     CustomCallOperationKernelExtension, KernelCallError, KernelCustomCallAdapter, VerifiedKernelCompilationExtension,
     placed_custom_call, unbound_kernel_axis_message, validate_kernel_input_sharding,
@@ -61,7 +62,7 @@ use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
 use crate::{
     Array as XlaArray, Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation,
-    ProgramLoweringOperation, Session, Target, Type, Value as XlaValue,
+    ProgramLoweringOperation, RuntimeProvider, Session, Target, Type, Value as XlaValue,
 };
 
 /// Kernel extension operation from any compiler, carried by XLA staging until explicit compiler selection.
@@ -1551,6 +1552,51 @@ impl KernelExecutionFacts {
     }
 }
 
+/// An opaque runtime for kernels produced by one compiler and custom call adapter. Platform integrations supply
+/// this through [`KernelTarget::runtime`]. A binding checks the concrete types before erasing them. Only a program
+/// lowered from verified kernel bodies by that binding can use the provider. Neither the runtime identifier nor
+/// serialized compiler metadata grants access to it.
+#[derive(Clone)]
+pub struct KernelRuntime {
+    /// Identifies the exact Rust implementations authorized to produce native code and its launch contract.
+    producers: [TypeId; 3],
+
+    /// Private because handing this provider to a session would also authorize unrelated custom calls.
+    provider: Arc<dyn RuntimeProvider>,
+}
+
+impl KernelRuntime {
+    /// Associates `provider` with compiler `C` and adapter `A`. This lets a backend integrate its native launcher
+    /// without making XLA depend on the backend or requiring a caller to install a session-wide provider.
+    ///
+    /// # Safety
+    ///
+    /// All implementations of `C` and `A` supported by the target must together produce safe native code for every
+    /// admitted kernel, including its buffer accesses, aliases, and launch ABI. The provider must accept only the
+    /// supported client and device contracts, retain its resources through completion, and support execution on
+    /// PJRT streams without graph capture. Providers for the same runtime identifier must be interchangeable.
+    #[inline]
+    pub unsafe fn new<C: 'static, A: 'static>(provider: Arc<dyn RuntimeProvider>) -> Self {
+        // The tuning runner shares its compiler and adapter across schedules. Both wrappers forward directly
+        // to the same implementations. No other adapter can opt in by copying their configuration bytes.
+        let producers =
+            [TypeId::of::<(C, A)>(), TypeId::of::<(C, Arc<A>)>(), TypeId::of::<(SharedKernelCompiler<C>, Arc<A>)>()];
+        Self { producers, provider }
+    }
+
+    /// Returns the provider only inside the execution integration. Never expose it through public program metadata.
+    #[inline]
+    pub(crate) fn provider(&self) -> &Arc<dyn RuntimeProvider> {
+        &self.provider
+    }
+}
+
+impl Debug for KernelRuntime {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("KernelRuntime").field(&self.provider.identifier()).finish()
+    }
+}
+
 /// XLA integration contract joining a compiler's target with actual PJRT execution facts.
 ///
 /// Implementations belong in the integration that knows both systems, so compiler crates need not depend on XLA.
@@ -1563,12 +1609,25 @@ pub trait KernelTarget {
     ///
     /// Returns a [`KernelCallError`] if `facts` do not satisfy this target's platform, device, or ABI requirements.
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError>;
+
+    /// Returns the runtime for locally compiled kernels of the given extension family. Targets that use PJRT's
+    /// native handlers or require explicit runtime installation return [`None`].
+    #[inline]
+    fn runtime(&self, extension: TypeId) -> Option<KernelRuntime> {
+        let _ = extension;
+        None
+    }
 }
 
 impl<T: KernelTarget> KernelTarget for Arc<T> {
     #[inline]
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         self.as_ref().admit_execution(facts)
+    }
+
+    #[inline]
+    fn runtime(&self, extension: TypeId) -> Option<KernelRuntime> {
+        self.as_ref().runtime(extension)
     }
 }
 
@@ -1580,6 +1639,9 @@ impl<T: KernelTarget> KernelTarget for Arc<T> {
 /// their use, and propagates failures to the caller.
 #[derive(Clone)]
 pub struct KernelCompilerBinding {
+    /// Optional local runtime, checked against the compiler and adapter before type erasure.
+    runtime: Option<KernelRuntime>,
+
     /// Type identity of the [`KernelExtension`] family accepted by this binding's compiler.
     extension_type_id: TypeId,
 
@@ -1663,6 +1725,9 @@ impl KernelCompilerBinding {
             .configuration_key(&target, &options, &schedule)
             .map_err(|error| KernelCallError::Compiler(Arc::new(error)))?;
         let adapter_configuration = adapter.configuration_key()?;
+        let runtime = target
+            .runtime(TypeId::of::<Extension>())
+            .filter(|runtime| runtime.producers.contains(&TypeId::of::<(C, A)>()));
         let configuration = encode_length_prefixed_pair(&compiler_configuration, &adapter_configuration);
         let components = Arc::new((compiler, target, options, adapter, compiler_configuration, adapter_configuration));
         let checked = move || {
@@ -1768,6 +1833,7 @@ impl KernelCompilerBinding {
         });
 
         Ok(Self {
+            runtime,
             extension_type_id: TypeId::of::<Extension>(),
             configuration,
             maximum_programs,
@@ -1775,6 +1841,12 @@ impl KernelCompilerBinding {
             code_generation_key,
             compile,
         })
+    }
+
+    /// Returns the runtime for this producer. The caller must still check the provenance of the entire program.
+    #[inline]
+    pub fn runtime(&self) -> Option<&KernelRuntime> {
+        self.runtime.as_ref()
     }
 
     /// Returns the full compiler and custom call adapter configurations for artifact compatibility checks.
@@ -1881,6 +1953,7 @@ impl Debug for KernelCompilerBinding {
 impl PartialEq for KernelCompilerBinding {
     fn eq(&self, other: &Self) -> bool {
         self.extension_type_id == other.extension_type_id
+            && self.runtime.is_some() == other.runtime.is_some()
             && self.configuration == other.configuration
             && self.maximum_programs == other.maximum_programs
     }
@@ -1891,6 +1964,7 @@ impl Eq for KernelCompilerBinding {}
 impl Hash for KernelCompilerBinding {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.extension_type_id.hash(state);
+        self.runtime.is_some().hash(state);
         self.configuration.hash(state);
         self.maximum_programs.hash(state);
     }

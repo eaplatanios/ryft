@@ -1,18 +1,19 @@
 //! XLA custom calls for direct Triton artifacts through the platform runtime.
 //!
 //! [`TritonCustomCallAdapter`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its
-//! artifact to the adapter enabled by `cuda` or `rocm`. Add the corresponding runtime provider to the session's
-//! [runtime extensions](ryft_xla::RuntimeExtensions).
-#![cfg_attr(feature = "cuda", doc = "For CUDA, use [`ryft_cuda::xla::runtime_provider`].")]
-#![cfg_attr(feature = "rocm", doc = "For ROCm, use [`ryft_rocm::xla::runtime_provider`].")]
+//! artifact to the adapter enabled by `cuda` or `rocm`. A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding)
+//! pairing this adapter with the Triton compiler supplies the corresponding runtime for local kernel calls.
+//! Handwritten calls and serialized executables require explicit installation of the platform provider.
+
+use std::any::TypeId;
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use sha2::{Digest, Sha256};
 
 use ryft_core::CustomCallOperation;
-use ryft_kernels::VerifiedKernel;
+use ryft_kernels::{NoKernelExtension, VerifiedKernel};
 use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
-use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
+use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelRuntime, KernelTarget};
 
 #[cfg(feature = "cuda")]
 use ryft_core::EffectClass;
@@ -26,7 +27,7 @@ use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter
 use crate::kernels::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-use crate::kernels::Artifact;
+use crate::kernels::{Artifact, Compiler};
 
 /// Validates direct Triton output against the logical boundary and delegates concrete artifact execution.
 #[derive(Copy, Clone, Debug, Default)]
@@ -164,6 +165,30 @@ impl KernelTarget for Target {
 
         Ok(())
     }
+
+    fn runtime(&self, extension: TypeId) -> Option<KernelRuntime> {
+        if extension != TypeId::of::<NoKernelExtension>() {
+            return None;
+        }
+
+        // SAFETY: Only this compiler and adapter pair can supply the verified kernel's image and dense buffer ABI.
+        // XLA restricts the provider to local lowering, disables capture and owns the streams and buffers through
+        // completion. The target checks the pinned runtime and the architecture of every participating device.
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { .. } => Some(unsafe {
+                KernelRuntime::new::<Compiler, TritonCustomCallAdapter>(ryft_cuda::xla::runtime_provider())
+            }),
+            #[cfg(feature = "rocm")]
+            Self::Rocm { .. } => Some(unsafe {
+                KernelRuntime::new::<Compiler, TritonCustomCallAdapter>(ryft_rocm::xla::runtime_provider())
+            }),
+            #[cfg(not(feature = "cuda"))]
+            Self::Cuda { .. } => None,
+            #[cfg(not(feature = "rocm"))]
+            Self::Rocm { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -189,12 +214,12 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use ryft_macros::kernel;
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use crate::kernels::Options;
     #[cfg(feature = "cuda")]
     use crate::kernels::tests::fixture_output;
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::tests::native_targets;
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    use crate::kernels::{Compiler, Options};
 
     use super::*;
 

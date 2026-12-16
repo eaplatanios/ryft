@@ -4,7 +4,8 @@
 
 use std::fmt::Write;
 
-use super::MatrixPipeline;
+use crate::kernels::cutile::blackwell::pipeline::{Ring, TensorMemory, Transfer, Warps, advance, release, wait};
+use crate::kernels::cutile::blackwell::{MatrixKind, MatrixPipeline};
 
 /// A pair of `128 × 128` half-precision tiles. Each tensor map supplies two swizzled `128 × 64` halves.
 const PAIR_BYTES: u32 = 2 * 128 * 128 * 2;
@@ -29,14 +30,17 @@ struct Barriers {
 }
 
 impl MatrixPipeline {
+    /// The result ring can share the input completion event when they advance in lockstep.
     fn barriers(&self) -> Barriers {
-        let loaded = self.inputs * PAIR_BYTES;
-        let consumed = loaded + 8 * self.inputs;
-        let produced = if self.inputs == self.results { consumed } else { consumed + 8 * self.inputs };
+        let ring = Ring::new(self.inputs, PAIR_BYTES);
+        let loaded = ring.ready();
+        let consumed = ring.done();
+        let produced = if self.inputs == self.results { consumed } else { ring.end() };
         let released = produced + 8 * self.results;
         Barriers { loaded, consumed, produced, released, allocation: released + 8 * self.results }
     }
 
+    /// Dynamic shared memory includes the allocation address after the last barrier.
     pub(super) fn shared_bytes(&self) -> u32 {
         self.barriers().allocation + 8
     }
@@ -60,58 +64,38 @@ impl MatrixPipeline {
     /// Reserve space in powers of two. The fourth quarter is unused for three results.
     pub(super) fn source(&self) -> String {
         let barriers = self.barriers();
-        let columns = 128 * self.results.next_power_of_two();
+        let memory = TensorMemory::new(128 * self.results);
         let steps = self.steps;
         let last = self.programs - 1;
         let coordinates = self.coordinates();
-        let mut code = String::from(
-            ".version 8.8
-             .target sm_100a
-             .address_size 64
-             .extern .shared .align 1024 .b8 panels[];
-             .visible .entry ryft_cutile_kernel(",
-        );
-
-        // Array pointers and shape/stride scalars precede the two tensor maps and the logical program offset.
-        for name in ["left", "right", "gathered", "output"] {
-            writeln!(code, ".param .u64 {name},").unwrap();
-            for field in 0..4 {
-                writeln!(code, ".param .u32 {name}{field},").unwrap();
-            }
-        }
+        let (mut code, offset) = match self.kind {
+            MatrixKind::Gathered => (
+                Warps::Matrix.entry(&[("left", 2), ("right", 2), ("gathered", 2), ("output", 2)], &["rows", "weights"]),
+                "ld.param.u32 tmp, [first_program];\nadd.u32 index, index, tmp;",
+            ),
+            MatrixKind::Local { .. } => (Warps::Matrix.entry(&[("left", 2), ("right", 2), ("output", 2)], &[]), ""),
+        };
 
         writeln!(
             code,
-            ".param .u64 rows, .param .u64 weights, .param .u32 first_program)
-             .reqntid 192, 1, 1
-             {{
-             .reg .b32 tid, lane, index, row, col, base, ready, done, ack, allocation, tm;
-             .reg .b32 slot, phase, previous, step, tmp;
-             .reg .pred leader, consumer, issuer, complete, first, more, wrap;
-             .reg .b64 address, offset;
-             .reg .b32 grid, limit, part;
-             mov.u32 tid, %tid.x;
-             and.b32 lane, tid, 31;
-             mov.u32 index, %ctaid.x;
+            ".reg .b32 row, col, ack, allocation, tm, grid, limit, part;
+             .reg .pred more;
              mov.u32 grid, %nctaid.x;
              mov.u32 part, 0;
              sub.u32 tmp, {}, index;
              div.u32 tmp, tmp, grid;
              mad.lo.u32 limit, tmp, {}, {};
-             ld.param.u32 tmp, [first_program];
-             add.u32 index, index, tmp;
+             {}
              {}
              mov.u32 base, panels;
              add.u32 ready, base, {};
              add.u32 done, ready, {};
              add.u32 ack, done, {};
-             add.u32 allocation, ack, {};
-             setp.ge.u32 issuer, tid, 160;
-             setp.lt.u32 consumer, tid, 128;
-             setp.eq.u32 leader, lane, 0;",
+             add.u32 allocation, ack, {};",
             last,
             steps,
             steps,
+            offset,
             coordinates,
             barriers.loaded,
             barriers.consumed - barriers.loaded,
@@ -120,20 +104,10 @@ impl MatrixPipeline {
         )
         .unwrap();
 
+        Warps::Matrix.roles(&mut code);
         if self.inputs == self.results {
-            writeln!(
-                code,
-                "setp.ge.u32 complete, tid, {};
-                 @complete bra ALLOCATE;
-                 mad.lo.u32 tmp, tid, 8, ready;
-                 mbarrier.init.shared::cta.b64 [tmp], 1;
-                 mbarrier.init.shared::cta.b64 [tmp+{}], 1;
-                 mbarrier.init.shared::cta.b64 [tmp+{}], 4;",
-                self.inputs,
-                self.inputs * 8,
-                self.inputs * 16,
-            )
-            .unwrap();
+            Ring::new(self.inputs, PAIR_BYTES).initialize(&mut code);
+            writeln!(code, "mbarrier.init.shared::cta.b64 [tmp+{}], 4;", self.inputs * 16,).unwrap();
         } else {
             code.push_str(
                 ".reg .b32 result_ready, result_phase;
@@ -159,41 +133,31 @@ impl MatrixPipeline {
             }
         }
 
+        memory.allocate(&mut code);
         writeln!(
             code,
-            "fence.proxy.async.shared::cta;
-             ALLOCATE:
-             @!issuer bra START;
-             tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [allocation], {columns};
-             tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
-             START:
-             bar.sync 0;
-             ld.shared.u32 tm, [allocation];
-             mov.u32 phase, 0;
+            "mov.u32 phase, 0;
              mov.u32 slot, 0;
              mov.u32 step, 0;
-             @consumer bra ADD;
-             @!leader bra FINISH;
-             @issuer bra MULTIPLY;"
+             @consumer bra ADD;"
         )
         .unwrap();
 
-        self.copies(&mut code);
-        self.products(&mut code);
+        match self.kind {
+            MatrixKind::Gathered => {
+                writeln!(code, "@!leader bra FINISH;\n@issuer bra MULTIPLY;").unwrap();
+                self.copies(&mut code);
+            }
+            MatrixKind::Local { .. } => {
+                writeln!(code, "@!issuer bra DENSE;\n@!leader bra FINISH;\nbra MULTIPLY;").unwrap();
+                self.dense_copies(&mut code);
+            }
+        }
+
+        self.products(&mut code, &memory);
         self.reduction(&mut code);
 
-        writeln!(
-            code,
-            "FINISH:
-             bar.sync 0;
-             @!issuer bra EXIT;
-             tcgen05.dealloc.cta_group::1.sync.aligned.b32 tm, {columns};
-             EXIT:
-             ret;
-             }}"
-        )
-        .unwrap();
-
+        memory.deallocate(&mut code);
         code
     }
 
@@ -212,37 +176,22 @@ impl MatrixPipeline {
              ld.param.u64 b, [weights];
              fence.proxy.tensormap::generic.acquire.sys [a], 128;
              fence.proxy.tensormap::generic.acquire.sys [b], 128;
-             {origin}
-             COPY:
-             mad.lo.u32 tmp, slot, 8, done;
-             xor.b32 previous, phase, 1;
-             setp.lt.u32 first, step, {count};
-             @first bra LOAD;
-             WAIT_READ:
-             mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], previous;
-             @!complete bra WAIT_READ;
-             LOAD:
-             mad.lo.u32 dst, slot, {PAIR_BYTES}, base;
-             mad.lo.u32 tmp, slot, 8, ready;
-             mbarrier.arrive.expect_tx.shared::cta.b64 _, [tmp], {PAIR_BYTES};
-             mul.lo.u32 k, part, 128;
-             add.u32 k2, k, 64;"
+             {origin}"
         )
         .unwrap();
 
-        for (i, (map, x, y)) in
-            [("a", "k", "row"), ("a", "k2", "row"), ("b", "col", "k"), ("b", "n2", "k")].into_iter().enumerate()
-        {
-            if i > 0 {
-                writeln!(code, "add.u32 dst, dst, {};", PAIR_BYTES / 4).unwrap();
-            }
-            writeln!(
-                code,
-                "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes \
-                            [dst], [{map}, {{{x}, {y}}}], [tmp];"
-            )
-            .unwrap();
-        }
+        let ring = Ring::new(count, PAIR_BYTES);
+        ring.acquire(code);
+        ring.transfer(
+            code,
+            "mul.lo.u32 k, part, 128;\nadd.u32 k2, k, 64;\n",
+            [
+                Transfer::Tile("a", "k", "row"),
+                Transfer::Tile("a", "k2", "row"),
+                Transfer::Tile("b", "col", "k"),
+                Transfer::Tile("b", "n2", "k"),
+            ],
+        );
 
         advance(code, count);
 
@@ -261,9 +210,90 @@ impl MatrixPipeline {
         .unwrap();
     }
 
+    /// A local launch passes ordinary pointers. Each group of eight lanes fills one 128-byte row in each
+    /// half of both operands. XOR the vector index with the low three row bits to match the tensor-map swizzle.
+    fn dense_copies(&self, code: &mut String) {
+        let left = self.steps as u64 * 256;
+        let right = self.columns as u64 * 256;
+        let coordinates = self.coordinates();
+        let steps = self.steps;
+        writeln!(
+            code,
+            "DENSE:
+             .reg .b64 a, b, pa, pb;
+             .reg .b32 dst, stride, vector, stripe, count, xrow, ycol;
+             ld.param.u64 a, [left];
+             ld.param.u64 b, [right];
+             shr.u32 stripe, lane, 3;
+             and.b32 vector, lane, 7;
+             xor.b32 stride, vector, stripe;
+             mad.lo.u32 stride, stripe, 8, stride;
+             shl.b32 stride, stride, 4;
+             shl.b32 vector, vector, 4;"
+        )
+        .unwrap();
+        let ring = Ring::new(self.inputs, PAIR_BYTES);
+        ring.acquire(code);
+        writeln!(code, "add.u32 dst, dst, stride;").unwrap();
+        for (pointer, major, minor, width) in [("a", "row", "part", left), ("b", "part", "col", right)] {
+            writeln!(
+                code,
+                "mad.lo.u32 xrow, {major}, 128, stripe;
+                 mad.lo.u32 ycol, {minor}, 256, vector;
+                 mul.wide.u32 offset, xrow, {width};
+                 cvt.u64.u32 address, ycol;
+                 add.u64 offset, offset, address;
+                 add.u64 p{pointer}, {pointer}, offset;"
+            )
+            .unwrap();
+        }
+
+        // The second four-row stripe flips bit six of the shared address. Eight rows restore the swizzle.
+        writeln!(code, "mov.u32 count, 16;\nSTRIPE:").unwrap();
+        for half in 0..2 {
+            for (pointer, start, width) in [("pa", 0, left), ("pb", PAIR_BYTES / 2, right)] {
+                for side in 0..2 {
+                    let offset = start + half * 512 + side * PAIR_BYTES / 4;
+                    let column = side * 128;
+                    writeln!(code, "cp.async.cg.shared.global [dst+{offset}], [{pointer}+{column}], 16;").unwrap();
+                }
+                writeln!(code, "add.u64 {pointer}, {pointer}, {};", 4 * width).unwrap();
+            }
+            writeln!(code, "xor.b32 dst, dst, 64;").unwrap();
+        }
+
+        writeln!(
+            code,
+            "cp.async.commit_group;
+             cp.async.wait_group 3;
+             add.u32 dst, dst, 1024;
+             sub.u32 count, count, 1;
+             setp.ne.u32 more, count, 0;
+             @more bra STRIPE;
+             cp.async.wait_all;
+             fence.proxy.async.shared::cta;
+             bar.warp.sync 0xffffffff;
+             @leader mbarrier.arrive.shared::cta.b64 _, [tmp];"
+        )
+        .unwrap();
+        advance(code, self.inputs);
+        writeln!(
+            code,
+            "setp.ge.u32 complete, step, limit;
+             @complete bra FINISH;
+             rem.u32 part, step, {steps};
+             setp.ne.u32 more, part, 0;
+             @more bra COPY;
+             add.u32 index, index, grid;
+             {coordinates}
+             bra COPY;"
+        )
+        .unwrap();
+    }
+
     /// Unroll just the issuer over one common period. Each input and output ring flips parity on its own wrap.
     /// Ending a tile has no effect on this sequence. The final partial period stops at exactly the block's limit.
-    fn products(&self, code: &mut String) {
+    fn products(&self, code: &mut String, memory: &TensorMemory) {
         let separate = self.inputs != self.results;
         let read_phase = if separate { "result_phase" } else { "phase" };
 
@@ -280,14 +310,11 @@ impl MatrixPipeline {
         loop {
             let input = step % self.inputs;
             let output = if separate { (step % self.results).to_string() } else { "slot".to_owned() };
+            writeln!(code, "{{ mov.u32 slot, {input};").unwrap();
+            wait(code);
             writeln!(
                 code,
-                "{{ mov.u32 slot, {};
-                 mad.lo.u32 tmp, slot, 8, ready;
-                 WAIT_LOAD:
-                 mbarrier.try_wait.parity.shared::cta.b64 complete, [tmp], phase;
-                 @!complete bra WAIT_LOAD;
-                 mad.lo.u32 tmp, {}, 8, ack;
+                "mad.lo.u32 tmp, {}, 8, ack;
                  xor.b32 previous, {}, 1;
                  setp.lt.u32 first, step, {};
                  @first bra DOT;
@@ -303,25 +330,11 @@ impl MatrixPipeline {
                  add.u64 rhs, lhs, 0x4000404004000800;
                  add.u64 lhs, lhs, 0x4000404000000000;
                  mov.pred accumulate, 0;",
-                input, output, read_phase, self.results, output, PAIR_BYTES,
+                output, read_phase, self.results, output, PAIR_BYTES,
             )
             .unwrap();
 
-            // Matrix descriptors count 16-byte units. In the 128-byte swizzle the fifth slice starts in the other
-            // 16 KiB half of the left operand. The right-hand side input advances by 16 rows every instruction.
-            for slice in 0..8 {
-                if slice != 0 {
-                    let offset = if slice == 4 { 1024 - 6 } else { 2 };
-                    writeln!(code, "add.u64 lhs, lhs, {offset}; add.u64 rhs, rhs, 128;").unwrap();
-                }
-
-                writeln!(code, "tcgen05.mma.cta_group::1.kind::f16 [product], lhs, rhs, descriptor, accumulate;")
-                    .unwrap();
-
-                if slice == 0 {
-                    writeln!(code, "mov.pred accumulate, 1;").unwrap();
-                }
-            }
+            memory.multiply(code);
 
             writeln!(
                 code,
@@ -415,19 +428,22 @@ impl MatrixPipeline {
                 writeln!(code, "add.rn.f32x2 total{k}, total{k}, pair;").unwrap();
                 let row = (k / 32) * 16 + (k % 2) * 8;
                 let offset = row * width + k / 2 % 16 * 32;
+                if matches!(self.kind, MatrixKind::Local { relu: true }) {
+                    writeln!(
+                        stores,
+                        "mov.b64 {{value0, value1}}, total{k};
+                         max.NaN.f32 value0, value0, 0f00000000;
+                         max.NaN.f32 value1, value1, 0f00000000;
+                         mov.b64 total{k}, {{value0, value1}};"
+                    )
+                    .unwrap();
+                }
                 writeln!(stores, "st.global.cs.b64 [address+{offset}], total{k};").unwrap();
             }
         }
 
-        writeln!(
-            code,
-            "tcgen05.fence::before_thread_sync;
-             bar.warp.sync 0xffffffff;
-             mad.lo.u32 tmp, slot, 8, ack;
-             @leader mbarrier.arrive.shared::cta.b64 _, [tmp];"
-        )
-        .unwrap();
-
+        writeln!(code, "tcgen05.fence::before_thread_sync;").unwrap();
+        release(code, "ack");
         advance(code, self.results);
 
         writeln!(
@@ -459,19 +475,6 @@ impl MatrixPipeline {
     }
 }
 
-/// Advance a single warp's ring cursor without ever resetting the absolute step at an output boundary.
-fn advance(code: &mut String, count: u32) {
-    writeln!(
-        code,
-        "add.u32 slot, slot, 1;
-         setp.eq.u32 wrap, slot, {count};
-         @wrap mov.u32 slot, 0;
-         @wrap xor.b32 phase, phase, 1;
-         add.u32 step, step, 1;"
-    )
-    .unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -481,7 +484,7 @@ mod tests {
 
     /// Five products per tile force the rings to carry their cursors across tile boundaries.
     fn pipeline(inputs: u32, results: u32) -> MatrixPipeline {
-        MatrixPipeline { programs: 12, group: 4, columns: 3, steps: 5, inputs, results }
+        MatrixPipeline { kind: MatrixKind::Gathered, programs: 12, group: 4, columns: 3, steps: 5, inputs, results }
     }
 
     #[test]
@@ -621,7 +624,7 @@ mod tests {
         for (inputs, periods) in [(1, [1, 2, 3, 4]), (2, [2, 2, 6, 4]), (3, [3, 6, 3, 12])] {
             for (results, period) in (1..=4).zip(periods) {
                 let mut code = String::new();
-                pipeline(inputs, results).products(&mut code);
+                pipeline(inputs, results).products(&mut code, &TensorMemory::new(512));
 
                 // Each product spans eight slices and crosses the swizzled half-tile boundary once. A block
                 // with a partial final period must be able to exit after any complete product.
@@ -641,7 +644,7 @@ mod tests {
     #[test]
     fn test_matrix_pipeline_products_independent_slots() {
         let mut code = String::new();
-        pipeline(2, 3).products(&mut code);
+        pipeline(2, 3).products(&mut code, &TensorMemory::new(512));
 
         // Reuse each operand pair only after its own completion. Check the result's previous generation before
         // overwriting tensor memory and signal that same slot after issuing the product.
@@ -697,21 +700,5 @@ mod tests {
             }
         }
         assert_eq!(stores.next(), None);
-    }
-
-    #[test]
-    fn test_advance() {
-        let mut code = String::new();
-        advance(&mut code, 3);
-        assert_eq!(
-            code.lines().map(str::trim).collect::<Vec<_>>().join("\n"),
-            indoc! {"
-                add.u32 slot, slot, 1;
-                setp.eq.u32 wrap, slot, 3;
-                @wrap mov.u32 slot, 0;
-                @wrap xor.b32 phase, phase, 1;
-                add.u32 step, step, 1;"
-            },
-        );
     }
 }

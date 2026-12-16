@@ -14,22 +14,23 @@
 //! Before loading the native executable, [`Session::load_kernel`](ryft_xla::Session::load_kernel) checks the compiler
 //! and adapter configuration against the [`ryft_xla::CompiledKernel`]. Neither route requires the compiler to run.
 
+use std::any::TypeId;
 use std::borrow::Cow;
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_kernels::VerifiedKernel;
+use ryft_kernels::{NoKernelExtension, VerifiedKernel};
 use ryft_pjrt::{VERSION, Value};
-use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
+use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelRuntime, KernelTarget};
 
 use crate::kernels::cutile::intrinsics::CuTileExtension;
-use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use crate::kernels::cutile::{COMPILER_SCHEMA_VERSION, CompiledKernel, Compiler, Target, TileIntrinsic};
 use crate::xla::pjrt::parse_cuda_version;
-use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter, runtime_provider};
 
 /// Adapts a validated cuTile [`CompiledKernel`] into a [`CustomCallOperation`] via [`CudaKernelCustomCallAdapter`]
 /// targeting [`CUDA_KERNEL_CUSTOM_CALL_TARGET`], which launches through the session's
-/// [`CudaKernelLauncher`](crate::CudaKernelLauncher) when the CUDA kernel runtime of
-/// [`runtime_provider`](crate::xla::runtime_provider) is installed.
+/// [`CudaKernelLauncher`](crate::CudaKernelLauncher). The cuTile compiler binding supplies
+/// the runtime for locally compiled portable kernels and [`TileIntrinsic`] kernels.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CuTileCustomCallAdapter;
 
@@ -109,6 +110,17 @@ impl KernelTarget for Target {
         }
 
         Ok(())
+    }
+
+    fn runtime(&self, extension: TypeId) -> Option<KernelRuntime> {
+        if extension != TypeId::of::<NoKernelExtension>() && extension != TypeId::of::<TileIntrinsic>() {
+            return None;
+        }
+
+        // SAFETY: The cuTile compiler owns the image and physical parameter expansion. Native overrides require
+        // a trusted PTX binding. XLA keeps this provider private to locally selected calls, excludes graph capture
+        // and retains the launch resources through device completion.
+        Some(unsafe { KernelRuntime::new::<Compiler, CuTileCustomCallAdapter>(runtime_provider()) })
     }
 }
 

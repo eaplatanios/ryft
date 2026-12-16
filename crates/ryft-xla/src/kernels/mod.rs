@@ -175,7 +175,7 @@ pub use selection::{
     KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelSelectionReport, PreparedKernel,
 };
 pub use staging::{
-    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
+    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRuntime,
     KernelStagingContext, KernelTarget,
 };
 pub use tuning::{

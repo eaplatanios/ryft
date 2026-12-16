@@ -323,7 +323,15 @@ impl LoweredProgram {
     pub fn compilation_key(&self) -> Result<CompilationKey, Error> {
         let identity = self.required_identity()?;
         let compilation_options = self.invocation().pjrt_compilation_options().encode_canonical();
-        let bytes = self.compute_compilation_key(identity, self.stable_hlo(), compilation_options.as_slice(), false)?;
+        let mut bytes =
+            self.compute_compilation_key(identity, self.stable_hlo(), compilation_options.as_slice(), false)?;
+
+        // An identical hand-authored module must never borrow a compiled program's private launcher.
+        if let Some(runtime) = self.invocation().kernel_runtime() {
+            bytes.push(0);
+            bytes.extend_from_slice(runtime.provider().identifier().as_bytes());
+        }
+
         Ok(CompilationKey(bytes.into()))
     }
 

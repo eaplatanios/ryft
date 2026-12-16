@@ -127,6 +127,14 @@ impl LoweringRules {
         self
     }
 
+    /// Only built-in lowering can guarantee that a rule does not inject another native custom call into a module.
+    #[inline]
+    pub(crate) fn is_builtin(&self) -> bool {
+        let builtin = Self::builtin();
+        Arc::ptr_eq(&self.operations, &builtin.operations)
+            && Arc::ptr_eq(&self.named_composites, &builtin.named_composites)
+    }
+
     /// Returns the rule that lowers the instructions of the operation named `operation_name`, if any.
     #[inline]
     pub(crate) fn get(&self, operation_name: &str) -> Option<&Arc<dyn LoweringRule>> {
@@ -507,6 +515,8 @@ pub(crate) mod tests {
     fn test_lowering_rules_builtin() {
         let builtin = LoweringRules::builtin();
         let test_rules = test_lowering_rules();
+        assert!(LoweringRules::default().is_builtin());
+        assert!(!test_rules.is_builtin());
         for (name, platform) in [("ryft.tests.xla_named_square", "cuda"), ("ryft.tests.xla_cpu_named_square", "cpu")] {
             let key = CompositeKey::new(name, 1);
             assert!(builtin.named_composite_rule(&key).is_none());
@@ -525,6 +535,7 @@ pub(crate) mod tests {
 
         // A later rule for an operation replaces the earlier one, and clones made before it keep theirs.
         let with_first = rules.clone().with_rule("add".to_string(), Arc::clone(&first));
+        assert!(!with_first.is_builtin());
         let with_second = with_first.clone().with_rule("add".to_string(), Arc::clone(&second));
         assert!(rules.get("add").is_none());
         assert!(Arc::ptr_eq(with_first.get("add").unwrap(), &first));

@@ -103,9 +103,9 @@ pub use kernels::{
     BoundKernel, ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension,
     DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
     KernelCandidateReport, KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter,
-    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelSelectionOptions,
-    KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget, KernelTuningError,
-    KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PreparedKernel,
+    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelRuntime,
+    KernelSelectionOptions, KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget,
+    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PreparedKernel,
     SessionKernelTuningRunner,
 };
 pub use lowering::{

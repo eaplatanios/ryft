@@ -23,7 +23,7 @@ use crate::compilation::profiling::{ProfileGuidedOptimizationOptions, ProfileGui
 use crate::execution::{ExecutionMetadata, validate_input_reduction};
 use crate::lowering::programs::{BoundaryMapping, MlirProgram};
 use crate::sessions::targets::TargetIdentity;
-use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
+use crate::{Array, Error, KernelRuntime, RetainedArray, RuntimeRequirement, Session, Target, Type};
 
 /// StableHLO lowering and metadata of the call boundary produced before PJRT compilation. A [`Session`] lowers a
 /// staged program into this artifact with its effective compilation options and the mapping between logical values and
@@ -689,6 +689,9 @@ pub struct InvocationMetadata {
     /// Canonical runtime contracts resolved against the invoking session.
     runtime_requirements: Arc<[RuntimeRequirement]>,
 
+    /// Authority for a locally selected kernel. Decoding an invocation never reconstructs this from its requirements.
+    kernel_runtime: Option<KernelRuntime>,
+
     /// Donation declaration of each public input. Captures are never donatable.
     donation_flags: Arc<[bool]>,
 
@@ -781,6 +784,7 @@ impl InvocationMetadata {
             reference_states,
             boundary_mapping,
             runtime_requirements,
+            kernel_runtime: None,
             donation_flags,
             automatic_input_layouts: Arc::default(),
             automatic_output_layouts: Arc::default(),
@@ -788,6 +792,13 @@ impl InvocationMetadata {
             output_device_assignment,
             kernel_execution_key,
         }
+    }
+
+    /// Carries a locally selected runtime through compilation, without changing the portable contract.
+    #[inline]
+    pub(crate) fn with_kernel_runtime(mut self, runtime: Option<KernelRuntime>) -> Self {
+        self.kernel_runtime = runtime;
+        self
     }
 
     /// Records validated automatic layout requests in flat public boundary order.
@@ -901,6 +912,12 @@ impl InvocationMetadata {
     #[inline]
     pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
         &self.runtime_requirements
+    }
+
+    /// Returns the program's private runtime for the registry's per-invocation provider lookup.
+    #[inline]
+    pub fn kernel_runtime(&self) -> Option<&KernelRuntime> {
+        self.kernel_runtime.as_ref()
     }
 
     /// Returns the default donation flag of each public input.
@@ -1122,6 +1139,10 @@ impl InvocationMetadata {
             Some("executable signature")
         } else if self.runtime_requirements != other.runtime_requirements {
             Some("runtime requirements")
+        } else if self.kernel_runtime().map(|runtime| runtime.provider().identifier())
+            != other.kernel_runtime().map(|runtime| runtime.provider().identifier())
+        {
+            Some("kernel runtime")
         } else if self.donation_flags != other.donation_flags {
             Some("donation flags")
         } else if self.automatic_input_layouts != other.automatic_input_layouts {
@@ -1378,6 +1399,7 @@ mod tests {
             reference_states: [].into(),
             boundary_mapping: BoundaryMapping::new(&[], &[]),
             runtime_requirements: [].into(),
+            kernel_runtime: None,
             donation_flags: [].into(),
             automatic_input_layouts: [].into(),
             automatic_output_layouts: [].into(),

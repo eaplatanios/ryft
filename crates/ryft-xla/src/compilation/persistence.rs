@@ -19,7 +19,8 @@ use crate::compilation::{BoundarySide, CompilationError};
 use crate::lowering::programs::BoundaryMapping;
 use crate::sessions::targets::TargetIdentity;
 use crate::{
-    Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target, normalize_runtime_requirements,
+    Error, KernelRuntime, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target,
+    normalize_runtime_requirements,
 };
 
 /// Fixed header identifying the executable envelope. Refer to [`PersistentEnvelope`] for more information.
@@ -684,6 +685,10 @@ impl Session {
     ) -> Result<Option<CompiledProgram>, Error> {
         let identity = program.required_identity()?;
 
+        if program.invocation().kernel_runtime().is_some() {
+            return Ok(None);
+        }
+
         let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
             return Ok(None);
         };
@@ -706,6 +711,7 @@ impl Session {
             executable_bytes,
             Some(invocation.mesh()),
             invocation.pjrt_compilation_options().clone(),
+            None,
         )
     }
 
@@ -713,12 +719,16 @@ impl Session {
     /// callers that have no lowering to bind it to and validate the result themselves. Unsupported schemas, target
     /// configurations, and PJRT loading return `None`. Malformed supported metadata returns an error/ Persistent cache
     /// directories must be trusted sources of executable code.
-    pub(crate) fn load_compiled_program(&self, bytes: &[u8]) -> Result<Option<CompiledProgram>, Error> {
+    pub(crate) fn load_compiled_program(
+        &self,
+        bytes: &[u8],
+        kernel_runtime: Option<KernelRuntime>,
+    ) -> Result<Option<CompiledProgram>, Error> {
         let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
             return Ok(None);
         };
         let compilation_options = metadata.compilation_options()?;
-        self.load_persisted_executable(metadata, executable_bytes, None, compilation_options)
+        self.load_persisted_executable(metadata, executable_bytes, None, compilation_options, kernel_runtime)
     }
 
     /// Reads the metadata record and the serialized executable from the envelope `bytes`. Returns `None` for an
@@ -759,6 +769,7 @@ impl Session {
         executable_bytes: &[u8],
         mesh: Option<&DeviceMesh>,
         compilation_options: PjrtCompilationOptions,
+        kernel_runtime: Option<KernelRuntime>,
     ) -> Result<Option<CompiledProgram>, Error> {
         let target = self.target()?;
         let identity = metadata.identity;
@@ -793,9 +804,10 @@ impl Session {
             .into());
         }
 
-        // Register before deserialization because loading an executable may resolve its custom-call target. The
-        // persisted requirements are authoritative on cache hits, where the source program is no longer available.
-        self.runtimes().ensure(invocation.runtime_requirements())?;
+        // Register before deserialization because loading an executable may resolve its custom-call target.
+        // Only the original in-memory standalone kernel can supply a private runtime, never serialized metadata.
+        let invocation = invocation.with_kernel_runtime(kernel_runtime);
+        self.runtimes().ensure_with_kernel(invocation.runtime_requirements(), invocation.kernel_runtime())?;
         let executable = self.client().deserialize_and_load_executable(
             executable_bytes,
             Some(invocation.pjrt_compilation_options()),
@@ -2038,7 +2050,7 @@ mod tests {
         options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
         let compiled = session.compile_program(&lowered.with_pjrt_compilation_options(options)).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
-        let restored = session.load_compiled_program(&bytes).unwrap().unwrap();
+        let restored = session.load_compiled_program(&bytes, None).unwrap().unwrap();
         assert_eq!(restored.invocation().automatic_input_layouts(), &[true]);
         assert_eq!(restored.invocation().automatic_output_layouts(), &[true]);
         assert!(restored.invocation().output_types()[0].layout().is_none());
@@ -2821,7 +2833,7 @@ mod tests {
         let bytes = writer.compile_program(&lowered).unwrap().serialize().unwrap().unwrap();
 
         // Detached loading preserves the writer's stored mesh and executes on that device.
-        let loaded = writer.load_compiled_program(&bytes).unwrap().unwrap();
+        let loaded = writer.load_compiled_program(&bytes, None).unwrap().unwrap();
         assert_eq!(loaded.invocation().mesh(), &writer_mesh);
         let array = f32_scalar(&writer, &writer_mesh, 6.0);
         let reference = Value::Reference(Reference::new(ArrayReference::new(array), writer.clone()));
@@ -2831,9 +2843,9 @@ mod tests {
 
         // A session that lacks the writer's device or sees another format returns `None`.
         let reader = Session::builder().client(cpu_client(1)).build().unwrap();
-        assert!(reader.load_compiled_program(&bytes).unwrap().is_none());
+        assert!(reader.load_compiled_program(&bytes, None).unwrap().is_none());
         let foreign = PersistentEnvelope::write(b"RYFTXLA8", b"{}", &[]);
-        assert!(writer.load_compiled_program(&foreign).unwrap().is_none());
+        assert!(writer.load_compiled_program(&foreign, None).unwrap().is_none());
 
         // When the options carry no device assignment (i.e., portable loading) and the recorded device assignment
         // disagrees with the loaded executable's devices, detached loading returns `None`.
@@ -2844,7 +2856,7 @@ mod tests {
         wrong_portable_devices.device_assignment = vec![second_device.id() as u64 + 10];
         assert!(
             writer
-                .load_compiled_program(&encode_envelope(&wrong_portable_devices, executable))
+                .load_compiled_program(&encode_envelope(&wrong_portable_devices, executable), None)
                 .unwrap()
                 .is_none()
         );
