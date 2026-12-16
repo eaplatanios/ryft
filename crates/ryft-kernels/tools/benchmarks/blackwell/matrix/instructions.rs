@@ -4,8 +4,10 @@
 
 use std::fmt::Write;
 
-use crate::kernels::cutile::blackwell::pipeline::{Ring, TensorMemory, Transfer, Warps, advance, release, wait};
-use crate::kernels::cutile::blackwell::{MatrixKind, MatrixPipeline};
+use ryft_core::DataType;
+use ryft_cuda::kernels::cutile::blackwell::{Ring, TensorMemory, Warps, advance, release, wait};
+
+use super::{MatrixKind, MatrixPipeline};
 
 /// A pair of `128 × 128` half-precision tiles. Each tensor map supplies two swizzled `128 × 64` halves.
 const PAIR_BYTES: u32 = 2 * 128 * 128 * 2;
@@ -70,10 +72,10 @@ impl MatrixPipeline {
         let coordinates = self.coordinates();
         let (mut code, offset) = match self.kind {
             MatrixKind::Gathered => (
-                Warps::Matrix.entry(&[("left", 2), ("right", 2), ("gathered", 2), ("output", 2)], &["rows", "weights"]),
+                Warps::MATRIX.entry(&[("left", 2), ("right", 2), ("gathered", 2), ("output", 2)], &["rows", "weights"]),
                 "ld.param.u32 tmp, [first_program];\nadd.u32 index, index, tmp;",
             ),
-            MatrixKind::Local { .. } => (Warps::Matrix.entry(&[("left", 2), ("right", 2), ("output", 2)], &[]), ""),
+            MatrixKind::Local { .. } => (Warps::MATRIX.entry(&[("left", 2), ("right", 2), ("output", 2)], &[]), ""),
         };
 
         writeln!(
@@ -91,7 +93,10 @@ impl MatrixPipeline {
              add.u32 ready, base, {};
              add.u32 done, ready, {};
              add.u32 ack, done, {};
-             add.u32 allocation, ack, {};",
+             add.u32 allocation, ack, {};
+             .reg .pred issuer; setp.ge.u32 issuer, tid, 160;
+             setp.lt.u32 consumer, tid, 128;
+             setp.eq.u32 leader, lane, 0;",
             last,
             steps,
             steps,
@@ -104,7 +109,6 @@ impl MatrixPipeline {
         )
         .unwrap();
 
-        Warps::Matrix.roles(&mut code);
         if self.inputs == self.results {
             Ring::new(self.inputs, PAIR_BYTES).initialize(&mut code);
             writeln!(code, "mbarrier.init.shared::cta.b64 [tmp+{}], 4;", self.inputs * 16,).unwrap();
@@ -185,12 +189,7 @@ impl MatrixPipeline {
         ring.transfer(
             code,
             "mul.lo.u32 k, part, 128;\nadd.u32 k2, k, 64;\n",
-            [
-                Transfer::Tile("a", "k", "row"),
-                Transfer::Tile("a", "k2", "row"),
-                Transfer::Tile("b", "col", "k"),
-                Transfer::Tile("b", "n2", "k"),
-            ],
+            [("a", "k", "row"), ("a", "k2", "row"), ("b", "col", "k"), ("b", "n2", "k")],
         );
 
         advance(code, count);
@@ -297,14 +296,20 @@ impl MatrixPipeline {
         let separate = self.inputs != self.results;
         let read_phase = if separate { "result_phase" } else { "phase" };
 
-        code.push_str(
+        // The instruction descriptor selects each operand's precision in bits 7 and 10. Bit 4 keeps the
+        // accumulator in `F32` for both formats. The swizzle and the 16-bit input tile layout stay the same.
+        let format = u32::from(self.input == DataType::BF16);
+        let descriptor = 0x08210010 | (format << 7) | (format << 10);
+        writeln!(
+            code,
             "MULTIPLY:
              .reg .b64 lhs, rhs;
              .reg .b32 product, descriptor;
              .reg .pred accumulate;
-             mov.u32 descriptor, 0x08210490;
-             ISSUE:\n",
-        );
+             mov.u32 descriptor, {descriptor:#010x};
+             ISSUE:"
+        )
+        .unwrap();
 
         let mut step = 0;
         loop {
@@ -484,7 +489,16 @@ mod tests {
 
     /// Five products per tile force the rings to carry their cursors across tile boundaries.
     fn pipeline(inputs: u32, results: u32) -> MatrixPipeline {
-        MatrixPipeline { kind: MatrixKind::Gathered, programs: 12, group: 4, columns: 3, steps: 5, inputs, results }
+        MatrixPipeline {
+            kind: MatrixKind::Gathered,
+            input: DataType::BF16,
+            programs: 12,
+            group: 4,
+            columns: 3,
+            steps: 5,
+            inputs,
+            results,
+        }
     }
 
     #[test]
@@ -620,6 +634,13 @@ mod tests {
 
     #[test]
     fn test_matrix_pipeline_products() {
+        for (input, descriptor) in [(DataType::F16, "0x08210010"), (DataType::BF16, "0x08210490")] {
+            let mut code = String::new();
+            MatrixPipeline { input, ..pipeline(1, 1) }.products(&mut code, &TensorMemory::new(128));
+            let instruction = code.lines().map(str::trim).find(|line| line.starts_with("mov.u32 descriptor,"));
+            assert_eq!(instruction.unwrap(), format!("mov.u32 descriptor, {descriptor};"));
+        }
+
         // Each row gives the common period for one input depth and all four result depths.
         for (inputs, periods) in [(1, [1, 2, 3, 4]), (2, [2, 2, 6, 4]), (3, [3, 6, 3, 12])] {
             for (results, period) in (1..=4).zip(periods) {

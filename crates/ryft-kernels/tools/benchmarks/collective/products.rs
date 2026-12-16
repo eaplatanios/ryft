@@ -88,30 +88,6 @@ pub(super) fn gathered_product(
     product.store(total);
 }
 
-/// Use a pair of coordinated streams for the same arithmetic and output ownership as `gathered_product`.
-#[kernel(
-    crate = "ryft_kernels",
-    grid(row = grouped(2 * (left.shape()[0] / 128), 2), column = right.shape()[1] / 128),
-)]
-pub(super) fn pipeline_product<const STAGES: usize, const RESULTS: usize>(
-    #[input(data_type = BF16, rank = 2)] left: &Array,
-    #[input(data_type = BF16, rank = 2, block = [right.shape()[0], 128], index = [0, column])] right: &Array,
-    #[input(gather = left, block = [128, left.shape()[1]], index = [row, 0])] gathered: &Array,
-    #[output(
-        data_type = F32, shape = [2 * left.shape()[0], right.shape()[1]],
-        block = [128, 128], index = [row, column],
-    )]
-    output: &mut Array,
-) {
-    let mut total = zeros::<f32>([128, 128]);
-    #[pipeline(left.shape()[1] / 128, stages = STAGES, results = RESULTS)]
-    for (_, (a, b)) in (gathered.chunks(1, 128), right.chunks(0, 128)) {
-        let partial = a.dot::<f32>(b);
-        total += partial;
-    }
-    output.store(total);
-}
-
 /// Returns the loop trip count and column tile count if the canonical program agrees exactly. Bound all offsets used by
 /// immediate operands and require complete pairs of row tiles.
 fn geometry(kernel: &VerifiedKernel<'_>, peer: Option<&PeerKernel>) -> Option<(usize, usize)> {
@@ -367,6 +343,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use ryft_kernels::KernelPending;
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    use crate::matrix::{matrix_pipeline, product};
+
     use super::*;
 
     /// Distinct row scales make swapping ranks observable.
@@ -565,8 +544,8 @@ mod tests {
             };
             check(&peer, Options::new().with_ptx(bind(&peer, &schedule)), schedule.clone());
             let pipeline =
-                pipeline_product::definition::<3, 3>(&inputs[0][0].r#type(), &inputs[0][1].r#type()).unwrap();
-            let binding = PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&pipeline, &schedule).unwrap();
+                product::definition::<bf16, 2, 2, 3, 3>(&inputs[0][0].r#type(), &inputs[0][1].r#type()).unwrap();
+            let binding = matrix_pipeline::<bf16, 2, 2, 3, 3>(&pipeline, &schedule).unwrap();
             check(&pipeline, Options::new().with_ptx(binding), schedule.clone());
             check(&pipeline, Options::new(), KernelSchedule::new());
 
@@ -575,10 +554,10 @@ mod tests {
                 macro_rules! check_depths {
                     ($stages:literal, $($results:literal),+) => {
                         $({
-                            let pipeline = pipeline_product::definition::<$stages, $results>(
+                            let pipeline = product::definition::<bf16, 2, 2, $stages, $results>(
                                 &inputs[0][0].r#type(), &inputs[0][1].r#type(),
                             ).unwrap();
-                            let binding = PtxKernel::matrix_pipeline::<2, 2, $stages, $results>(
+                            let binding = matrix_pipeline::<bf16, 2, 2, $stages, $results>(
                                 &pipeline, &schedule,
                             ).unwrap();
                             check(&pipeline, Options::new().with_ptx(binding), schedule.clone());

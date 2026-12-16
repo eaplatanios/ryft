@@ -303,25 +303,16 @@ Building the crate, validating manifests, and loading or launching precompiled k
 new cubin, use a [compatible assembler installation](#installation-and-identity) on Linux or 64-bit Windows. For
 standalone compilation without XLA, use `cargo add ryft-cuda --features cutile` and import `ryft_cuda::kernels::cutile`.
 
-On `sm_100a`, `PtxKernel::matrix_pipeline::<RANKS, GROUP, STAGES, RESULTS>` generates an alternative for a verified
-dense `BF16` gather and matrix product. Pass its binding to `Options::with_ptx`. The rank count, power-of-two row
-group and both buffering depths must match the kernel. Each block has one warp copying inputs, one issuing matrix
-instructions and four adding the independently rounded `F32` partial products. It can keep one to three input pairs
-in shared memory and one to four results in tensor memory. The compiler checks the entire portable definition and
-the independence of each rank's launch range. Without the explicit binding the same definition uses Tile IR.
+The `cutile::blackwell` module helps build explicit PTX implementations. `Warps::compute` supports warp matrix
+instructions on `sm_100`, `sm_120` and `sm_121` with `F16` or `BF16` inputs and `F32` accumulation. `Warps::MATRIX`
+uses a separate issuer and copy warp for `sm_100a` tensor-memory pipelines. `Ring` manages shared tile offsets and
+completion barriers. Choose the layout, operand precision, synchronization and schedule for the target device.
 
-Two other explicit bindings use the same Blackwell pipeline components. Both require 16-byte aligned array bases:
-
-- `PtxKernel::local_matrix_pipeline::<GROUP, STAGES, RESULTS>` reads local `[M, K]` and `[K, N]` matrices directly.
-  It accepts the same ordered sum of 128-wide contraction chunks and can apply `total.max(0.0)` at the final store.
-- `PtxKernel::paged_attention::<STAGES>` implements `cutile::blackwell::paged_attention`. Each key/value head serves
-  four query heads with 128 channels. Each split contains two 16-token pages. One warp loads the pages while compute
-  warps mask padding and update an online softmax. With one to three slots, the kernel can process independent splits
-  concurrently when the slot count divides the split count. It merges the results in order. Warp reductions and
-  approximate exponentials can round differently from the portable program.
-
-Pass the binding to `Options::with_ptx` and supply it again to `CompiledKernel::from_manifest_with_ptx` when restoring
-the binary. Measure the default and native implementations on the intended shapes, especially for short sequences.
+Use `PtxKernel::abi` to derive the argument types. Check the entire kernel definition, memory accesses, alignment
+and synchronization before calling unsafe `PtxKernel::bind` or `PtxKernel::bind_peer`. A matching signature alone
+cannot establish that the implementation computes the requested result. Pass the binding to `Options::with_ptx`
+and supply it again when restoring the binary. Keep ordinary Tile IR as a separate candidate when the device lacks
+the required instructions or another schedule performs better.
 
 For example, compile a kernel that squares four samples. Set `RYFT_CUTILE_TILEIRAS` to the assembler's path. This
 example targets compute capability 12.1 and needs no GPU to compile.

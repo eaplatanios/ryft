@@ -28,6 +28,7 @@ def build(directory, peer):
     source = workspace / "crates/ryft-kernels/tools/benchmarks/collective/provider.rs"
     shutil.copy(source, tests / "main.rs")
     if peer:
+        shutil.copytree(source.parents[1] / "blackwell/matrix", tests / "matrix")
         for name in ("packing.rs", "peer.rs", "products.rs", "product.ptx"):
             shutil.copy(source.with_name(name), tests / name)
     run.resolve_workspace(workspace, "ryft-cuda")
@@ -41,7 +42,8 @@ def build(directory, peer):
     binary = Path(shutil.copy2(binary, directory / Path(binary).name))
     if peer:
         # Check host layouts, the inline dot and native bindings before any GPU measurements.
-        subprocess.run([binary, "packing::tests::", "products::tests::"], stdout=sys.stderr, check=True, timeout=600)
+        subprocess.run([binary, "matrix::", "packing::tests::", "products::tests::"],
+                       stdout=sys.stderr, check=True, timeout=600)
     return binary
 
 

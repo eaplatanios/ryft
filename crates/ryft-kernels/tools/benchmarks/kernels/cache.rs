@@ -224,7 +224,7 @@ pub(super) fn definitions() -> (KernelDefinition, KernelDefinition) {
     let token = ArrayType::new_static(DataType::BF16, [2, 8, 128]);
     let pages = ArrayType::new_static(DataType::U32, [4]);
     let append = append::definition(&cache, &cache, &token, &token, &pages, &pages).unwrap();
-    let attention = fused_paged_decode::definition::<0>(
+    let attention = fused_paged_decode::definition::<0, bf16, bf16>(
         &ArrayType::new_static(DataType::BF16, [2, 32, 128]),
         &cache,
         &cache,

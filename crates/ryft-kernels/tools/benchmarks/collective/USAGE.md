@@ -147,11 +147,11 @@ launches one block per tile. The persistent grid launches 148 blocks and each bl
 `ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather` to hold the copy
 schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
 
-Use `--pipeline` to compare [the coordinated kernel](products.rs) against [the handwritten PTX](product.ptx).
-The kernel pairs 128-column slices of A with 128-row slices of B. The first binding produces a separately rounded
-product and the second statement adds it to the accumulator. Both input and result queues have depth three.
-`PtxKernel::matrix_pipeline` generates the native instructions for this verified definition. Both entries use
-`ptxas` and can produce byte-identical cubins. To include the dense and packed Tile IR controls in a fresh run, use
+Use `--pipeline` to compare the [coordinated kernel](../blackwell/matrix/mod.rs) against the
+[handwritten PTX](product.ptx). The kernel pairs 128-column slices of A with 128-row slices of B. The first binding
+produces a separately rounded product and the second statement adds it to the accumulator. Both input and result queues
+have depth three. The benchmark's `matrix_pipeline` generates the native instructions for this verified definition.
+Both entries use `ptxas` and can produce byte-identical cubins. To include the dense and packed Tile IR controls, use
 `--pipeline --tile-schedules group8 packed8`. These Tile IR controls use compact loops. On two B200s, `tileiras`
 13.5.79 exceeded the 120-second compiler timeout for the fully unrolled 32-step coordinated definition with 148
 workers. The short GPU tests compile that definition with both assemblers.

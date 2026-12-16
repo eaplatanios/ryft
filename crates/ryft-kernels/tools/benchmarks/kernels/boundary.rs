@@ -183,8 +183,8 @@ fn definition(variant: &str, inputs: &[ArrayType]) -> KernelDefinition {
     let [queries, keys, values, table, lengths] = inputs else { unreachable!() };
     match variant {
         "scores" => score_kernel(),
-        "fused" => fused_paged_decode::definition::<0>(queries, keys, values, table, lengths).unwrap(),
-        "unrolled" => fused_paged_decode::definition::<2>(queries, keys, values, table, lengths).unwrap(),
+        "fused" => fused_paged_decode::definition::<0, bf16, bf16>(queries, keys, values, table, lengths).unwrap(),
+        "unrolled" => fused_paged_decode::definition::<2, bf16, bf16>(queries, keys, values, table, lengths).unwrap(),
         _ => unreachable!(),
     }
 }

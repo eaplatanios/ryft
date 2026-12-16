@@ -55,6 +55,36 @@ release binaries use the same resolved lockfile. The source checkout, workspace 
 dependencies stay unchanged. On a machine without repository history, pass `--baseline-dir PATH` with a source export
 containing the same two directories under `PATH/crates`.
 
+## Compare Explicit Blackwell Kernels with cuTile
+
+The [Blackwell runner](blackwell.py) uses the working tree only. It adds the [fixtures](blackwell/mod.rs) to a
+temporary CUDA test build so they can reuse the driver context. Run the host checks without an assembler or GPU.
+
+```sh
+python3 "$tools/blackwell.py"
+```
+
+Set `RYFT_CUTILE_TILEIRAS` to the absolute path of a compatible assembler. Use `--assemble` to compile and restore
+attention artifacts for `sm_100`, `sm_120` and `sm_121` without executing them. For device measurements, expose one
+idle Blackwell GPU and add `--execute`.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 python3 "$tools/blackwell.py" --assemble --execute
+```
+
+Both paths use the same verified definition and check the output against the interpreter. The PTX candidates run
+from restored artifacts. The runner reverses the candidate order on its second pass. Each pass warms up with five
+launches and reports five batches of 100 launches, including one stream synchronization per batch. Pool the ten
+samples per candidate and compare medians. Times exclude assembly, allocation and host transfers.
+
+- [Paged attention](blackwell/attention.rs) uses one warp per concurrent split. Candidates 1 through 3 cap the number
+  of concurrent splits at one, two or three. Compare candidate 3 across split counts for a fixed policy. Query, key
+  and output use one of `BF16` and `F16`. Values and rounded weights can use either independently. Both products
+  accumulate in `F32`. The fixtures check exact results, though approximate exponentials can differ on other inputs.
+- [Local products](blackwell/matrix/mod.rs) include an optional ReLU. The tensor-memory candidates require
+  `sm_100a`. Other targets run only the ordinary Tile IR control for these products. For multi-GPU gathered products,
+  use the [collective benchmarks](collective/USAGE.md).
+
 ## Check a Routed Kernel on the Host
 
 Before timing pages or transfers, both builds run a [six-call trace](kernels/profile.rs) outside the measured processes.

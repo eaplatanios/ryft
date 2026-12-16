@@ -8,10 +8,11 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{Array, ArrayType, DataType, Typed, bf16};
 use ryft_cuda::collectives::{CudaCollectiveGeneration, CudaCollectiveSchedule, CudaPeerKernel};
-use ryft_cuda::kernels::cutile::{CompiledPeerKernel, Compiler, Options, PtxKernel, Target};
+use ryft_cuda::kernels::cutile::{CompiledPeerKernel, Compiler, Options, Target};
 use ryft_kernels::{KernelPending, KernelSchedule, PeerBinding, PeerKernel};
 use ryft_macros::kernel;
 
+use super::matrix::{matrix_pipeline, product};
 use super::packing::{pack_matrix_panels, pack_matrix_tiles, panel_dot};
 use super::{Inputs, WIDTH, products};
 
@@ -354,7 +355,7 @@ fn measure<const N: usize>(
     let start = Instant::now();
     let definition = define(unroll, reuse);
     let native = if pipeline {
-        Some(PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&definition, &schedule).unwrap())
+        Some(matrix_pipeline::<bf16, 2, 2, 3, 3>(&definition, &schedule).unwrap())
     } else {
         panels.then(|| products::bind(&definition, &schedule))
     };
@@ -532,7 +533,7 @@ fn measure_shared(case: Case) {
             return packed_gather::definition::<2>(&matrix, &shards[0][0][1].r#type()).unwrap();
         }
         if matches!(case, Case::PipelineGather { .. }) {
-            return products::pipeline_product::definition::<3, 3>(&matrix, &matrix).unwrap();
+            return product::definition::<bf16, 2, 2, 3, 3>(&matrix, &matrix).unwrap();
         }
         if matches!(case, Case::PanelGather { .. }) {
             return shared_product::definition::<2, 1>(&matrix, &matrix).unwrap();
