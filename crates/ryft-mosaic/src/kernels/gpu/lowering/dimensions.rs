@@ -1,9 +1,8 @@
 //! Dimension arithmetic, scalar conversions and block mappings.
 //!
-//! A dimension travels through the program as a uniform MLIR index. [`validate_dimension`] checks both the
-//! kernel body and each block mapping before lowering. Arithmetic whose bounds require a runtime assertion
-//! needs ordered failure handling. A checked scalar conversion has a separate lowering that traps before
-//! using an invalid extent.
+//! A dimension travels through the program as a uniform MLIR index. [`validate_dimension`] checks both the kernel body
+//! and each block mapping before lowering. Arithmetic whose bounds require a runtime assertion needs ordered failure
+//! handling. A checked scalar conversion has a separate lowering that traps before using an invalid extent.
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrValue, Atom, ComparisonDirection, DataType, DimensionFromScalarOperation,
@@ -16,8 +15,6 @@ use ryft_mlir::{Block, DetachedBlock, TypeRef, UnknownLocationRef};
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::arrays::integer_predicate;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append};
-
-// TODO(eaplatanios): Review this module.
 
 impl<'c, 't> Lowering<'c, 't> {
     /// Lowers dimension arithmetic when the type bounds prove that it cannot fail at runtime.
@@ -106,11 +103,13 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let mut values = vec![None; program.atoms().len()];
+
         for (position, atom) in program.atoms().iter().enumerate() {
             if let Atom::Constant(ArrayIrValue::Dimension(value)) = atom {
                 values[position] = Some(self.index(block, value.extent())?);
             }
         }
+
         for (input, value) in program.input_ids().iter().zip(coordinates) {
             values[input.index()] = Some(*value);
         }
@@ -123,12 +122,13 @@ impl<'c, 't> Lowering<'c, 't> {
             let result = self.dimension(block, operation, &inputs)?;
             values[instruction.outputs()[0].index()] = Some(result);
         }
+
         Ok(program.output_ids().iter().map(|output| values[output.index()].unwrap()).collect())
     }
 }
 
-/// Checks the arithmetic shared by kernel bodies and block mappings. A scalar conversion can trap at the
-/// conversion site. Checked dimension arithmetic also needs to preserve the order of its possible failures.
+/// Checks the arithmetic shared by kernel bodies and block mappings. A scalar conversion can trap at the conversion
+/// site. Checked dimension arithmetic also needs to preserve the order of its possible failures.
 pub(super) fn validate_dimension(operation: &DimensionOperation<DimensionValue>) -> Result<(), Error> {
     if operation.effects().has_execution_effects() {
         return Err(Error::Unsupported {
@@ -136,18 +136,21 @@ pub(super) fn validate_dimension(operation: &DimensionOperation<DimensionValue>)
             reason: "checked dimension arithmetic requires ordered failure handling".to_owned(),
         });
     }
+
     if let DimensionOperation::Pow(_) = operation {
         return Err(Error::Unsupported {
             operation: operation.name(),
             reason: "dimension operation is outside the native arithmetic baseline".to_owned(),
         });
     }
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrType, ArrayType, ConstantOperation, Context as CoreContext, DimensionAddOperation,
         DimensionBounds, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
