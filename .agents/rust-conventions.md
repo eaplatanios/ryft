@@ -43,7 +43,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   semantics permit. Keep overlapping cases in their required precedence and explain exceptions. Preserve existing
   serialization tags when reordering arms.
 - For small, one-off data-shaping logic used in only one or two nearby methods, prefer inlining the conversion at the
-  call site instead of extracting a helper that adds indirection without meaningful reuse.
+  call site instead of extracting a helper that adds indirection without meaningful reuse. A RustRover duplicate code
+  warning alone does not warrant a new abstraction.
 - Inline trivial closures at their use sites, including in tests and benchmarks. Avoid naming a local closure just
   to wrap a call, construct a value, convert data, or check a simple predicate, even when used several times. Prefer
   direct expressions or pass a function or inline closure to the consuming API. Keep a named closure when it captures
