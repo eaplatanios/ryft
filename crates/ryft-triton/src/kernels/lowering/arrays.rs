@@ -219,8 +219,8 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Native<'c, 't>, Error> {
         let output_shape = shape(output)?;
 
-        // Keep F64 local to explicit widening, sum and narrowing. In particular, a new floating type must never reach
-        // the integer comparison or Boolean constant fallbacks below.
+        // Keep `F64` local to explicit widening, sum and narrowing. In particular, a new floating type must never reach
+        // the integer comparison or `Boolean` constant fallbacks below.
         if (output.data_type() == DataType::F64 || types.iter().any(|input| input.data_type() == DataType::F64))
             && !matches!(operation, ArrayOperation::ConvertElementType(_) | ArrayOperation::Reduce(_))
         {
@@ -244,7 +244,7 @@ impl<'c, 't> Lowering<'c, 't> {
         ) {
             // Canonical inference broadcasts elementwise operands and promotes their element types, but the native
             // operations require operands of one type and shape. Splat scalars and expand singleton dimensions before
-            // arithmetic. The predicate of a select is Boolean by construction.
+            // arithmetic. The predicate of a select is `Boolean` by construction.
             for (value, r#type) in values.iter_mut().zip(types) {
                 if r#type.rank() == 0 && !output_shape.is_empty() {
                     *value = self.splat(block, *value, r#type.data_type(), &output_shape)?;
@@ -337,7 +337,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     (DataType::I64, DataType::U32) => append(block, arith::trunci(inputs[0], output_type, location)?)?,
                     (DataType::I32, DataType::U32) | (DataType::U32, DataType::I32) => {
-                        // Both use signless i32 in TTIR. The consuming operation supplies the signedness.
+                        // Both use signless `i32` in TTIR. The consuming operation supplies the signedness.
                         inputs[0]
                     }
                     _ => return Err(unsupported(operation.name(), "unsupported tile element conversion")),
@@ -705,7 +705,7 @@ mod tests {
         output.store(left.load().dot::<f32>(right.load()));
     }
 
-    /// Both the short-row and full-row paths must keep the product inputs in F16.
+    /// Both the short-row and full-row paths must keep the product inputs in `F16`.
     #[kernel(crate = "ryft_kernels")]
     fn half_product(
         #[input(data_type = F16, rank = 2)] left: &Array,
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn test_lowering_array_mixed_element_types() {
-        // Canonical inference promotes a Boolean operand to F32, which the native comparison cannot express.
+        // Canonical inference promotes a `Boolean` operand to `F32`, which the native comparison cannot express.
         assert!(matches!(
             lowered_array(
                 ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
@@ -1092,7 +1092,7 @@ mod tests {
         let default = lowered_array(ArrayOperation::Dot(DotOperation::matmul()), inputs.clone()).unwrap();
         assert_eq!(default.0, ["arith.constant", "tt.splat", "tt.dot"]);
 
-        // Every precision that rounds the operands or relaxes the F32 accumulation is rejected.
+        // Every precision that rounds the operands or relaxes the `F32` accumulation is rejected.
         let f32 = DotAlgorithm::new(DataType::F32, DataType::F32, DataType::F32);
         for precision in [
             DotPrecision::from(DotInputPrecision::High),
@@ -1111,8 +1111,8 @@ mod tests {
             ));
         }
 
-        // F32 is the default accumulation type for F32 operands. The compiler can represent F16 and I64 tiles, but it
-        // cannot use either type as a dot accumulator.
+        // `F32` is the default accumulation type for `F32` operands. The compiler can represent `F16` and `I64` tiles,
+        // but it cannot use either type as a dot accumulator.
         let explicit = ArrayOperation::Dot(DotOperation::matmul().with_accumulation_type(DataType::F32));
         assert_eq!(lowered_array(explicit, inputs.clone()).unwrap(), default);
 
@@ -1247,7 +1247,7 @@ mod tests {
 
     #[test]
     fn test_lower_f16_reductions() {
-        // The first row sums to 2049. Rounding that partial sum to F16 before combining rows would yield 2043.
+        // The first row sums to 2049. Rounding that partial sum to `F16` before combining rows would yield 2043.
         let input = Array::matrix(2, 2, [2048.0, 2.0, -2.0, -2.0].map(f16::from_f32).to_vec()).unwrap();
         let definition = half_reductions::definition(&input.r#type()).unwrap();
         let outputs = definition.interpret(vec![input], 1).unwrap();

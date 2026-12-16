@@ -31,9 +31,11 @@ impl<'c, 't> Lowering<'c, 't> {
             let scratch = kernel.private_scratch(id).ok_or_else(|| {
                 unsupported(SCRATCH_OPERATION_NAME, "requires private, initialized whole windows in the entry region")
             })?;
+
             if scratch.alignment() > 16 {
                 return Err(unsupported(SCRATCH_OPERATION_NAME, "alignment exceeds 16 bytes"));
             }
+
             if scratch.referent().data_type() != DataType::F32 {
                 return Err(unsupported(
                     SCRATCH_OPERATION_NAME,
@@ -50,6 +52,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 .and_then(|bytes| total.checked_add(bytes))
                 .filter(|&bytes| schedule.maximum_scratch_bytes().is_none_or(|limit| limit != 0 && bytes <= limit))
                 .ok_or_else(|| unsupported(SCRATCH_OPERATION_NAME, "aligned allocations exceed the scratch budget"))?;
+
             Ok(())
         };
 
@@ -58,6 +61,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 validate(id).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
         }
+
         Ok(())
     }
 
@@ -72,7 +76,9 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(Vec<(Native<'c, 't>, Native<'c, 't>)>, Native<'c, 't>), Error> {
         let (indices, mut mask) = self.indices(block, &reference.shape)?;
         let valid = self.splat(block, reference.valid, DataType::Boolean, &reference.shape)?;
+
         mask = append(block, arith::andi(mask, valid, self.location)?)?;
+
         let zero = self.integer(block, 0)?;
         let zero = self.splat(block, zero, DataType::I64, &reference.shape)?;
 
@@ -95,7 +101,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let limit = self.integer(block, reference.allocation[axis] as i64)?;
             let limit = self.splat(block, limit, DataType::I64, &reference.shape)?;
-            let nonnegative = append(
+            let non_negative = append(
                 block,
                 arith::cmpi(
                     coordinate,
@@ -104,14 +110,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.location,
                 )?,
             )?;
+
             let below = append(
                 block,
                 arith::cmpi(coordinate, limit, arith::IntegerComparisonPredicate::SignedLessThan, self.location)?,
             )?;
-            let inside = append(block, arith::andi(nonnegative, below, self.location)?)?;
+
+            let inside = append(block, arith::andi(non_negative, below, self.location)?)?;
             mask = append(block, arith::andi(mask, inside, self.location)?)?;
             coordinates.push((coordinate, inside));
         }
+
         Ok((coordinates, mask))
     }
 
@@ -153,7 +162,9 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             append(block, tt::splat(reference.pointer, r#type.as_ref(), self.location)?)?
         };
+
         let pointers = append(block, tt::addptr(pointer, offset, pointer.r#type()?, self.location)?)?;
+
         Ok((pointers, mask))
     }
 
@@ -170,7 +181,6 @@ impl<'c, 't> Lowering<'c, 't> {
             Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
             None => valid,
         };
-
         append(
             block,
             tt::load(
@@ -195,7 +205,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.read(block, reference, None, zero)
     }
 
-    /// Writes only the valid elements of a global window that the optional Boolean tile `mask` selects.
+    /// Writes only the valid elements of a global window that the optional `Boolean` tile `mask` selects.
     pub(super) fn write(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -208,12 +218,11 @@ impl<'c, 't> Lowering<'c, 't> {
             Some(mask) => append(block, arith::andi(valid, mask, self.location)?)?,
             None => valid,
         };
-
         block.append_operation(tt::store(pointer, value, Some(mask), None, false, self.location)?)?;
         Ok(())
     }
 
-    /// Prepares the F32 `value` of type `r#type` for an additive update of `reference`, broadcasting a scalar to the
+    /// Prepares the `F32` `value` of type `r#type` for an additive update of `reference`, broadcasting a scalar to the
     /// window shape.
     pub(super) fn update(
         &self,
@@ -226,15 +235,19 @@ impl<'c, 't> Lowering<'c, 't> {
         let ArrayIrType::Array(r#type) = r#type else {
             return Err(unsupported(operation, "expected an ordinary array update"));
         };
+
         if reference.data_type != DataType::F32 || r#type.data_type() != DataType::F32 {
             return Err(unsupported(operation, "updates require the F32 element type of their reference"));
         }
+
         if r#type.rank() == 0 {
             return self.splat(block, value, DataType::F32, &reference.shape);
         }
+
         if shape(r#type)? != reference.shape {
             return Err(unsupported(operation, "updates require the shape of their window or a scalar shape"));
         }
+
         Ok(value)
     }
 
@@ -258,6 +271,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         let (index, data_type) = binding.ok_or_else(|| {
                             unsupported(operation, "dynamic reference transforms require a bound scalar")
                         })?;
+
                         let extent = reference.shape[axis];
                         if extent == 0 {
                             return Err(unsupported(operation, "cannot index an empty reference axis"));
@@ -283,6 +297,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         let index = append(block, arith::addi(index, shift, location)?)?;
                         let index = append(block, arith::maxsi(index, zero, location)?)?;
                         let last = self.integer(block, (extent - 1) as i64)?;
+
                         append(block, arith::minsi(index, last, location)?)?
                     }
                 };
@@ -297,6 +312,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         location,
                     )?,
                 )?;
+
                 reference.valid = append(block, arith::andi(reference.valid, valid, location)?)?;
 
                 // Keep the coordinate for address calculation after removing the axis from the view.
@@ -321,6 +337,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -369,6 +386,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.windows.push(PromotedWindow { pointer: reference.pointer, value });
             opened.push(reference);
         }
+
         Ok(opened)
     }
 
@@ -389,7 +407,6 @@ impl<'c, 't> Lowering<'c, 't> {
             let extent = self.integer(block, *extent as i64)?;
             limits.push(append(block, arith::addi(*start, extent, self.location)?)?);
         }
-
         let allocation = shape(&parameter.r#type())?;
         Ok(Reference {
             data_type: parameter.r#type().data_type(),
@@ -410,7 +427,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.windows.iter().position(|window| window.pointer == reference.pointer)
     }
 
-    /// Restricts the Boolean tile `mask` to the valid elements of the global window `reference`.
+    /// Restricts the `Boolean` tile `mask` to the valid elements of the global window `reference`.
     pub(super) fn intersect_mask(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -446,6 +463,7 @@ pub(super) fn known_scalars(region: RegionRef<'_, ArrayIrValue<Array>, KernelOpe
         let [output] = instruction.outputs() else { continue };
         values[output.index()] = known_scalar(region, instruction, &values);
     }
+
     values
 }
 
@@ -457,22 +475,27 @@ fn known_scalar(
     values: &[Option<i64>],
 ) -> Option<i64> {
     let KernelOperation::Portable(operation) = instruction.operation() else { return None };
-    let input = |position: usize| values[instruction.inputs()[position].index()];
+    let inputs = instruction.inputs();
     match operation {
         ArrayIrOperation::Array(ArrayOperation::Compare(compare))
             if compare.direction() == ComparisonDirection::LessThan =>
         {
-            Some(i64::from(input(0)? < input(1)?))
+            Some(i64::from(values[inputs[0].index()]? < values[inputs[1].index()]?))
         }
-        ArrayIrOperation::Array(ArrayOperation::Select(_)) => input(if input(0)? != 0 { 1 } else { 2 }),
+        ArrayIrOperation::Array(ArrayOperation::Select(_)) => {
+            let selected = if values[inputs[0].index()]? != 0 { inputs[1] } else { inputs[2] };
+            values[selected.index()]
+        }
         ArrayIrOperation::DimensionFromScalar(conversion) => {
-            let r#type = region.atoms()[instruction.inputs()[0].index()].r#type();
+            let r#type = region.atoms()[inputs[0].index()].r#type();
             let ArrayIrType::Array(r#type) = r#type.as_ref() else { return None };
-            let value = input(0)?;
+            let value = values[inputs[0].index()]?;
             let range = conversion.input_extent_range(r#type.data_type())?;
             range.contains(&usize::try_from(value).ok()?).then_some(value)
         }
-        ArrayIrOperation::Dimension(DimensionOperation::Mul(_)) => input(0)?.checked_mul(input(1)?),
+        ArrayIrOperation::Dimension(DimensionOperation::Mul(_)) => {
+            values[inputs[0].index()]?.checked_mul(values[inputs[1].index()]?)
+        }
         _ => None,
     }
 }
@@ -491,14 +514,17 @@ fn validate_disjoint_tile_stores(
         if id.region() != body.id() {
             return Err(*id);
         }
+
         let instruction = &body.instructions()[id.index()];
         let KernelOperation::TileStore(store) = instruction.operation() else { return Err(*id) };
         let key = (store.transforms(), &instruction.inputs()[store.base_input_count()..]);
         if view.replace(key).is_some_and(|previous| previous != key) {
             return Err(*id);
         }
+
         stores.push((*id, store.block_shape(), &instruction.inputs()[1..store.base_input_count() - 1]));
     }
+
     if stores.len() <= 1 {
         return Ok(());
     }
@@ -518,11 +544,14 @@ fn validate_disjoint_tile_stores(
         }
 
         intervals.sort_unstable();
+
         let Some(pair) = intervals.windows(2).find(|pair| pair[0].1 > pair[1].0) else {
             return Ok(());
         };
+
         conflict = pair[0].2.max(pair[1].2);
     }
+
     Err(conflict)
 }
 
@@ -530,7 +559,8 @@ fn validate_disjoint_tile_stores(
 /// neither mechanism can order dependent accesses across threads of one program.
 pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrdering, Error> {
     let call = kernel.definition().operation();
-    let body = kernel.definition().body().entry_region_ref();
+    let program = kernel.definition().body();
+    let body = program.entry_region_ref();
     let references = kernel.definition().references();
     let analysis = references.analysis().analysis();
 
@@ -560,18 +590,15 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
     }
 
     // Every access comes from this verified body's reference analysis, including accesses in child regions.
-    let instruction_at =
-        |id: InstructionId| &kernel.definition().body().regions()[id.region().index()].instructions()[id.index()];
     let conflict = |id, reason| {
-        let instruction = instruction_at(id);
+        let instruction = program.instruction(id).unwrap();
         unordered(instruction.operation().name(), reason).at_instruction(id, instruction.provenance())
     };
 
     let mut ordering = MemoryOrdering::default();
-    let straight_line_parallel =
-        !kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion)
-            && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
-            && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
+    let straight_line_parallel = !program.effects().classes().contains(EffectClass::OrderedAssertion)
+        && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
+        && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
     let mut read_write = HashSet::new();
     let mut scalar_values = None;
 
@@ -603,7 +630,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
 
         if let Some((id, _)) = parameter_accesses
             .iter()
-            .find(|(id, _)| matches!(instruction_at(*id).operation(), KernelOperation::TileStore(_)))
+            .find(|(id, _)| matches!(program.instruction(*id).unwrap().operation(), KernelOperation::TileStore(_)))
         {
             let result = if call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel) {
                 validate_disjoint_tile_stores(
@@ -614,10 +641,12 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             } else {
                 Err(*id)
             };
+
             if let Err(id) = result {
                 let error = unsupported(TILE_STORE_OPERATION_NAME, "requires disjoint direct stores to a common view");
-                return Err(error.at_instruction(id, instruction_at(id).provenance()));
+                return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
             }
+
             continue;
         }
 
@@ -626,15 +655,16 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         let mut partial = None;
         for (instruction, access) in &parameter_accesses {
             let whole = references.path(*instruction, access.input_index()).is_some_and(|path| path.is_root());
-            let name = instruction_at(*instruction).operation().name();
+            let name = program.instruction(*instruction).unwrap().operation().name();
             if !whole || [TILE_LOAD_OPERATION_NAME, ASYNC_COPY_OPERATION_NAME].contains(&name) {
                 partial = Some((*instruction, name));
                 break;
             }
         }
+
         if read_write_parameter && let Some((id, name)) = partial {
             let error = unsupported(name, "read-write parameters must be accessed through their whole window");
-            return Err(error.at_instruction(id, instruction_at(id).provenance()));
+            return Err(error.at_instruction(id, program.instruction(id).unwrap().provenance()));
         }
 
         // A straight-line workgroup executes both accesses. An assertion could end a thread before the barrier.
@@ -667,7 +697,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         // contribute to a single block index.
         let tiling = parameter.mapping().tiling_axes();
         let mixed_radix = tiling.is_none() && parameter.mapping().has_mixed_radix_tiling(call.grid());
-        let tiles = |index| mixed_radix || tiling.as_ref().is_some_and(|axes| axes.contains(&Some(index)));
+        let tiled_axes = tiling.as_deref().unwrap_or_default();
 
         // The first reason, if any, why accessing the window through memory would need ordering.
         let reason = if let Some((instruction, _)) = parameter_accesses
@@ -687,7 +717,8 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
         } else if call.grid().axes().iter().enumerate().any(|(index, axis)| {
             axis.execution() != GridExecution::Parallel
                 && !matches!(axis.extent(), Dimension::Static(1))
-                && !tiles(index)
+                && !mixed_radix
+                && !tiled_axes.contains(&Some(index))
         }) {
             if tiling.is_none() {
                 return Err(unsupported(
@@ -739,7 +770,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
                     {
                         continue;
                     }
-                    if !tiles(position) {
+                    if !mixed_radix && !tiled_axes.contains(&Some(position)) {
                         repeats = true;
                     } else if repeats {
                         return Err(reason);
@@ -766,6 +797,7 @@ pub(super) fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<Me
             straight_line_parallel.then_some(&mut ordering.barriers_before),
         )?;
     }
+
     Ok(ordering)
 }
 
@@ -780,12 +812,8 @@ fn validate_read_write_values(
     read_write: &HashSet<ReferenceRoot>,
     mut barriers_before: Option<&mut HashSet<InstructionId>>,
 ) -> Result<(), Error> {
-    let flow = |operation| {
-        unsupported(
-            operation,
-            "values read from a read-write parameter may reach memory only elementwise through its own write",
-        )
-    };
+    const INVALID_FLOW: &str =
+        "values read from a read-write parameter may reach memory only elementwise through its own write";
 
     // Values computed elementwise from reads of read-write parameters, with the root of the parameter read.
     let mut read = HashMap::<AtomId, ReferenceRoot>::new();
@@ -798,6 +826,7 @@ fn validate_read_write_values(
             if !read_write.contains(root) {
                 continue;
             }
+
             match access.mode() {
                 ReferenceAccessMode::Read => read.extend(instruction.outputs().iter().map(|output| (*output, *root))),
                 ReferenceAccessMode::ReadWrite
@@ -817,8 +846,9 @@ fn validate_read_write_values(
         let source = sources.next();
         if !instruction.regions().is_empty() {
             if source.is_some() {
-                return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
+                return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
             }
+
             for nested in instruction.regions() {
                 validate_read_write_values(
                     region.with_id(*nested)?,
@@ -830,13 +860,14 @@ fn validate_read_write_values(
                 )
                 .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
+
             continue;
         }
 
         // An elementwise expression may reuse the same input or combine several reads of the same window.
         let Some(root) = source else { continue };
         if sources.any(|other| other != root) {
-            return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
+            return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
         }
 
         let elementwise = matches!(
@@ -851,12 +882,14 @@ fn validate_read_write_values(
                             | ArrayOperation::Compare(_)
                             | ArrayOperation::Select(_)
                     ),
-            )
+            ),
         );
+
         if elementwise {
             read.extend(instruction.outputs().iter().map(|output| (*output, root)));
             continue;
         }
+
         if target == Some(root) {
             continue;
         }
@@ -875,12 +908,14 @@ fn validate_read_write_values(
         {
             barriers.insert(exchange);
         } else {
-            return Err(flow(operation.name()).at_instruction(id, instruction.provenance()));
+            return Err(unsupported(operation.name(), INVALID_FLOW).at_instruction(id, instruction.provenance()));
         }
     }
 
     match owner {
-        Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => Err(flow(owner)),
+        Some(owner) if region.output_ids().iter().any(|output| read.contains_key(output)) => {
+            Err(unsupported(owner, INVALID_FLOW))
+        }
         _ => Ok(()),
     }
 }
@@ -908,6 +943,7 @@ fn unordered(operation: &'static str, accesses: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{Add, ArraySliceAxis, REFERENCE_READ_OPERATION_NAME, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelDefinition, KernelInitializationError, MappingExpression, ParameterWindow,

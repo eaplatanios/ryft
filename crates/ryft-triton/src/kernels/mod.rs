@@ -4,10 +4,10 @@
 //! [`VerifiedKernel::compile`](ryft_kernels::VerifiedKernel::compile). The compiler checks that it can implement the
 //! kernel's semantics, builds TTIR and invokes the linked native compiler without creating a GPU context.
 //!
-//! Triton admits static dense F16, BF16, F32, I32 and U32 arrays, masked windows, private F32 scratch, reductions,
-//! bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup barriers for
-//! supported cross-thread accesses. F16, BF16 and F32 dot products accumulate in F32. Unsupported effects fail before
-//! native compilation.
+//! Triton admits static dense `F16`, `BF16`, `F32`, `I32` and `U32` arrays, masked windows, private `F32` scratch,
+//! reductions, bounded control flow, sequential grid axes, and in-place and atomic updates. It inserts workgroup
+//! barriers for supported cross-thread accesses. `F16`, `BF16` and `F32` dot products accumulate in `F32`.
+//! Unsupported effects fail before native compilation.
 //!
 //! The resulting [`CompiledKernel`] owns its [`Artifact`] and records the logical parameter types in launch order.
 //! Execution uses the corresponding platform runtime. To check compatibility at deployment without probing the native
