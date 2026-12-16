@@ -21,10 +21,24 @@ before choosing a target, and see [persistence and deployment](#persistence-and-
 
 ## Native Compiler and Selection
 
-Enable the `triton` feature of `ryft` to use the compiler and its XLA integration. On Linux, also enable `cuda-12`,
-`cuda-13` or `rocm-10` to select the matching precompiled `ryft-xla-sys` archive, PJRT plugin and GPU launcher. For the
-CUDA target below, run `cargo add ryft --features triton,cuda-13`. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply another
-compatible build. See the [`ryft-xla-sys` README][xla-sys-triton] for selection and platform support.
+For the CUDA example below, run `cargo add ryft --features triton,cuda-13`. The following features apply to both
+`ryft` with `triton` enabled and direct users of `ryft-triton`.
+
+| Feature                | What It Enables                                                                |
+|------------------------|--------------------------------------------------------------------------------|
+| `cuda`                 | NVIDIA PTX artifacts and the CUDA launcher                                     |
+| `rocm`                 | AMD HSA code objects and the ROCm launcher                                     |
+| `xla`                  | XLA adapters for the selected backends, on by default only in `ryft`           |
+| `cuda-12` or `cuda-13` | `cuda`, `xla`, the matching CUDA PJRT plugin and a CUDA archive on Linux       |
+| `rocm-10`              | `rocm`, `xla`, the ROCm PJRT plugin and a ROCm archive on Linux                |
+
+Without either backend you can inspect compiler reports and recorded configurations. To compile without XLA integration,
+disable default features on `ryft`, enable `triton` and the desired backends, and supply a compatible native archive
+through `RYFT_XLA_SYS_ARCHIVE`. See the [`ryft-xla-sys` README][xla-sys-triton] for supported archives and platforms.
+
+On Linux, `triton,cuda-13,rocm` lets a CUDA 13 build of `ryft` emit both PTX and AMD code objects without an AMD GPU or
+ROCm plugin. The CUDA 12 archive also supports both targets. The ROCm archive supports only AMD compilation. The XLA
+binding identity stays the same when deploying a cross-compiled kernel with just its target backend enabled.
 
 CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires no
 executable path and does not initialize a GPU runtime. It captures the linked toolchain versions once. A CUDA-enabled
@@ -232,10 +246,10 @@ XLA_FLAGS=--xla_gpu_enable_command_buffer= RYFT_PJRT_RUN_ROCM_KERNELS=1 cargo te
 With both compiler targets in the linked archive, `RYFT_RUN_TRITON_COMPILER_TESTS=1` enables
 `kernels::precision::test_f16_compiler` for NVIDIA compute capability `12.1` and AMD `gfx942` without either device.
 
-`cargo test -p ryft-triton --lib` checks typed lowering, admission, compiler identity, cancellation and malformed
-products without a GPU. Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` with the qualified native archive to include actual
-CUDA/ROCm compilation and exact output-limit checks. The earlier bridge qualification covered 37 Triton tests and six
-native ownership tests. `cargo test -p ryft-rocm --lib` checks actual HSACO metadata and injected ownership failures.
+`cargo test -p ryft-triton --lib --features cuda,rocm,xla` checks typed lowering, admission, compiler identity,
+cancellation, adapters and malformed products without a GPU. Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` with an archive
+that supports the selected backends to exercise native compilation. Use `--features rocm` for a ROCm archive.
+`cargo test -p ryft-rocm --lib` checks actual HSACO metadata and injected ownership failures.
 These compiler and ownership checks do not establish AMD hardware execution correctness.
 
 The following tests exercise native compilation on Linux without an AMD device. They require a GPU archive with ROCm
@@ -243,7 +257,7 @@ compilation available. With the CUDA 13 archive used for the DGX Spark run, both
 kernels that exercise scratch, arithmetic and memory ordering.
 
 ```sh
-RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13 -- \
+RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13,rocm -- \
   test_lower_private_scratch_and_arithmetic_native test_lower_read_written_slice_native --nocapture
 ```
 

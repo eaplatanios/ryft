@@ -82,9 +82,11 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &ArrayType,
     ) -> Result<Native<'c, 't>, Error> {
         let output_shape = shape(output)?;
+
         if input_type.rank() == 0 {
             return self.splat(block, input, output.data_type(), &output_shape);
         }
+
         if output_axes.windows(2).any(|axes| axes[0] >= axes[1]) {
             return Err(unsupported(operation.name(), "broadcast axes must preserve source order"));
         }
@@ -94,16 +96,18 @@ impl<'c, 't> Lowering<'c, 't> {
         for (axis, output_axis) in output_axes.iter().enumerate() {
             expanded[*output_axis] = source[axis];
         }
+
         let reshaped = append(
             block,
             tt::reshape(input, false, false, self.r#type(output.data_type(), &expanded)?, self.location)?,
         )?;
+
         append(block, tt::broadcast(reshaped, self.r#type(output.data_type(), &output_shape)?, self.location)?)
     }
 
-    /// Triton replaces a single F32 maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family or
-    /// architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction with this
-    /// explicit combiner for both F32 and widened F16 inputs.
+    /// Triton replaces a single `F32` maximum combiner with `redux.sync.max.NaN.f32` on SM100. LLVM requires a family
+    /// or architecture-specific target for that instruction. The plain `sm_100` target uses a shuffle reduction with
+    /// this explicit combiner for both `F32` and widened `F16` inputs.
     fn maximum(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -151,6 +155,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if input_type.data_type() != DataType::F32 || output.data_type() != DataType::I32 {
             return Err(unsupported(ARG_MAX_OPERATION_NAME, "requires F32 inputs and I32 indices"));
         }
+
         if input_shape.get(axis).is_none_or(|&extent| extent == 0 || extent > i32::MAX as usize) {
             return Err(unsupported(ARG_MAX_OPERATION_NAME, "requires a nonempty axis within signed 32-bit bounds"));
         }
@@ -166,6 +171,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let low = self.splat(block, low, DataType::F32, &input_shape)?;
             (coordinates[axis], append(block, arith::select(valid, input, low, location)?)?)
         };
+
         let indices = append(block, arith::trunci(coordinate, self.r#type(DataType::I32, &input_shape)?, location)?)?;
 
         let pair = [(float.as_ref(), location), (self.context.signless_integer_type(32).as_ref(), location)];
@@ -248,6 +254,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     *value = self.broadcast(block, operation, *value, r#type, &axes, &expanded)?;
                 }
             }
+
             let data_types = if matches!(operation, ArrayOperation::Select(_)) { &types[1..] } else { types };
             if data_types.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
                 return Err(unsupported(operation.name(), "elementwise operands require equal element types"));
@@ -270,7 +277,6 @@ impl<'c, 't> Lowering<'c, 't> {
             ArrayOperation::Iota(iota) => self.iota(block, operation, iota.dimension(), output)?,
             ArrayOperation::IotaLike(iota) => self.iota(block, operation, iota.dimension(), output)?,
             ArrayOperation::ArgMax(reduction) => self.argmax(block, inputs[0], &types[0], reduction.axis(), output)?,
-
             ArrayOperation::Add(_) if output.data_type() == DataType::F32 => {
                 append(block, arith::addf(values[0], values[1], location)?)?
             }
@@ -321,7 +327,6 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 append(block, math::exp(inputs[0], location)?)?
             }
-
             ArrayOperation::ConvertElementType(conversion) if !conversion.bitcast() => {
                 match (types[0].data_type(), output.data_type()) {
                     (DataType::F16 | DataType::BF16, DataType::F32) | (DataType::F32, DataType::F64) => {
@@ -331,8 +336,10 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::truncf(inputs[0], output_type, location)?)?
                     }
                     (DataType::I64, DataType::U32) => append(block, arith::trunci(inputs[0], output_type, location)?)?,
-                    // Both use signless i32 in TTIR. The consuming operation supplies the signedness.
-                    (DataType::I32, DataType::U32) | (DataType::U32, DataType::I32) => inputs[0],
+                    (DataType::I32, DataType::U32) | (DataType::U32, DataType::I32) => {
+                        // Both use signless i32 in TTIR. The consuming operation supplies the signedness.
+                        inputs[0]
+                    }
                     _ => return Err(unsupported(operation.name(), "unsupported tile element conversion")),
                 }
             }
@@ -358,7 +365,6 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::Select(_) => append(block, arith::select(values[0], values[1], values[2], location)?)?,
-
             ArrayOperation::Reshape(_) => {
                 let input_shape = shape(&types[0])?;
 
@@ -402,7 +408,6 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?,
                 )?
             }
-
             ArrayOperation::Reduce(operation)
                 if matches!(
                     (operation.kind(), output.data_type()),
@@ -425,9 +430,9 @@ impl<'c, 't> Lowering<'c, 't> {
         })
     }
 
-    /// Reduces the selected axes in descending order so that removing an axis preserves the remaining indices. F16 sums
-    /// accumulate in F32 and round only once, after the last reduction. Widening also preserves the ordering of F16
-    /// values for the maximum reduction.
+    /// Reduces the selected axes in descending order so that removing an axis preserves the remaining indices. `F16`
+    /// sums accumulate in `F32` and round only once, after the last reduction. Widening also preserves the ordering of
+    /// `F16` values for the maximum reduction.
     fn reduce(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -457,6 +462,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let value = if maximum { f64::NEG_INFINITY } else { 0.0 };
             self.context.float_attribute(self.context.float32_type(), value)
         };
+
         let identity = append(block, arith::constant(identity, location)?)?;
         if current_shape.iter().any(|extent| !extent.is_power_of_two()) {
             let (_, mask) = self.indices(block, &current_shape)?;
@@ -469,6 +475,7 @@ impl<'c, 't> Lowering<'c, 't> {
         axes.sort_unstable_by(|left, right| right.cmp(left));
         for axis in axes {
             current_shape.remove(axis);
+
             let mut combine = self.context.block(&[(float, location); 2]);
             let left = combine.argument(0)?.as_ref();
             let right = combine.argument(1)?.as_ref();
@@ -477,6 +484,7 @@ impl<'c, 't> Lowering<'c, 't> {
             } else {
                 append(&mut combine, arith::addf(left, right, location)?)?
             };
+
             combine.append_operation(tt::reduce_return(&[combined], location)?)?;
             result = append(
                 block,
@@ -501,11 +509,12 @@ impl<'c, 't> Lowering<'c, 't> {
             let narrow = self.r#type(input_type.data_type(), &current_shape)?;
             result = append(block, arith::truncf(result, narrow, location)?)?;
         }
+
         Ok(result)
     }
 
-    /// Computes a rank-2 matrix product with F32 accumulation. For F16 and BF16, repeat short tiles to reach 16 rows,
-    /// then select the original rows. Each row is independent, so repetition adds no terms to a sum.
+    /// Computes a rank-2 matrix product with `F32` accumulation. For `F16` and `BF16`, repeat short tiles to reach 16
+    /// rows, then select the original rows. Each row is independent, so repetition adds no terms to a sum.
     fn dot(
         &self,
         block: &mut DetachedBlock<'c, 't>,
@@ -559,17 +568,19 @@ impl<'c, 't> Lowering<'c, 't> {
                 location,
             )?,
         )?;
+
         if rows == height {
             return Ok(result);
         }
 
         let row = self.axis_indices(block, output, 0)?;
         let row = append(block, arith::trunci(row, self.r#type(DataType::I32, output)?, location)?)?;
+
         append(block, tt::gather(result, row, 0, false, self.r#type(DataType::F32, output)?, location)?)
     }
 }
 
-/// Accepts only a single product of the original operands with F32 accumulation. An algorithm that would additionally
+/// Accepts only a single product of the original operands with `F32` accumulation. An algorithm that would additionally
 /// round its operands, decompose them, or permit imprecise accumulation requires a different lowering.
 pub(in crate::kernels) fn validate_dot(
     operation: &DotOperation,
@@ -615,6 +626,7 @@ pub(in crate::kernels) fn validate_dot(
     if operation.output_sharding().is_some() {
         return Err(unsupported(DOT_OPERATION_NAME, "output shardings are unsupported"));
     }
+
     Ok(())
 }
 
@@ -651,20 +663,27 @@ fn float_comparison(direction: ComparisonDirection) -> arith::FloatingPointCompa
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayElement, BroadcastLikeOperation, BroadcastOperation, CompareOperation, ConvertElementTypeOperation,
         ExpOperation, FillLikeOperation, IotaLikeOperation, IotaOperation, Layout, MaxOperation, MinOperation, Reduce,
         SelectOperation, StridedLayout, TransposeOperation, Typed, f16,
     };
-    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    use ryft_kernels::KernelSchedule;
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::CmpiOperation;
     use ryft_mlir::{Context, OpRef, OperationResultRef};
 
-    use crate::kernels::{Compiler, Options, Target};
+    #[cfg(feature = "cuda")]
+    use ryft_kernels::KernelCompiler;
 
-    use super::super::lower_for_target;
-    use super::super::tests::{lower, lowered_module, lowering, rejection};
+    use crate::kernels::lowering::lower_for_target;
+    use crate::kernels::lowering::tests::{lower, lowered_module, lowering, rejection};
+    use crate::kernels::{Options, Target};
+
+    #[cfg(feature = "cuda")]
+    use crate::kernels::Compiler;
+
     use super::*;
 
     /// Reduces the last logical axis, including rows that require physical padding.
@@ -1219,6 +1238,7 @@ mod tests {
             assert_eq!(module.matches("arith.bitcast").count(), 3);
             assert_eq!(lowered_module(&definition).matches("arith.maximumf").count(), 1);
 
+            #[cfg(feature = "cuda")]
             if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() == Some("1") {
                 Compiler::new().compile(&kernel, &target, &options, &schedule).unwrap();
             }
@@ -1338,6 +1358,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_lower_typed_arrays_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {

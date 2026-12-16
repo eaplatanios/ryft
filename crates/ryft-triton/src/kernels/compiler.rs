@@ -835,6 +835,9 @@ mod tests {
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use crate::kernels::tests::native_targets;
+
     use super::*;
 
     /// A complete PTX entry declaration matching the native pointer-only contract.
@@ -1503,16 +1506,11 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
 
-        for target in [
-            #[cfg(feature = "cuda")]
-            Target::Cuda { major: 8, minor: 0 },
-            #[cfg(feature = "cuda")]
-            Target::Cuda { major: 10, minor: 0 },
-            #[cfg(feature = "cuda")]
-            Target::Cuda { major: 12, minor: 1 },
-            #[cfg(feature = "rocm")]
-            Target::Rocm { architecture: "gfx942".into() },
-        ] {
+        let targets = native_targets();
+
+        #[cfg(feature = "cuda")]
+        let targets = targets.chain([Target::Cuda { major: 8, minor: 0 }, Target::Cuda { major: 10, minor: 0 }]);
+        for target in targets {
             compiler.admit(&kernel, &target, &options, &schedule).unwrap();
             let configuration = compiler.configuration_key(&target, &options, &schedule).unwrap();
             let output = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
