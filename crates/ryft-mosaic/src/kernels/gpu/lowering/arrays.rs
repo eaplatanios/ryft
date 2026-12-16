@@ -1,11 +1,12 @@
 //! Lowers the static subset of [`ArrayOperation`] to scalar operations on flat buffers.
 //!
-//! [`validate`] checks canonical type inference and the element types, precision and metadata that the scalar
-//! implementation supports. Bit-preserving operations can handle storage formats without scalar arithmetic.
+//! The compiler checks the result type against canonical type inference and verifies that the scalar implementation
+//! supports the element types, precision and metadata. Bit-preserving operations can handle storage formats without
+//! scalar arithmetic.
 //!
-//! [`Lowering::array`] distributes output elements across threads. A thread reduces a slice or computes a dot product
-//! in a fixed order. For a view, [`Lowering::view_element`] computes just the requested element and avoids allocating
-//! a shared buffer for the intermediate result.
+//! The compiler assigns each output element to one thread. A thread reduces a slice or computes a dot product in a
+//! fixed order. For a view, the consuming thread computes only the requested element, avoiding a shared buffer for the
+//! intermediate result.
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayOperation, ArrayType, ComparisonDirection, DataType, Operation,

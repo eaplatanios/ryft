@@ -1037,7 +1037,7 @@ mod tests {
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
     use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, lowering, producer};
-    use crate::kernels::gpu::lowering::{module, serialize, validate};
+    use crate::kernels::gpu::lowering::{Plan, module, serialize};
     use crate::kernels::gpu::operations::GpuOperation;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
@@ -1420,7 +1420,7 @@ mod tests {
         let schedule = KernelSchedule::new().with_buffering_depth(NonZeroUsize::new(2).unwrap());
 
         // One pair of swizzled operands, two alternating input pairs and a single reinitialized barrier.
-        let plan = validate(&kernel, &target, &options, &schedule).unwrap();
+        let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 1);
         assert_eq!(plan.shared_memory_bytes, 15_872);
 
@@ -1480,7 +1480,7 @@ mod tests {
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let options = Options::default();
         let schedule = KernelSchedule::default();
-        let plan = validate(&verified, &target, &options, &schedule).unwrap();
+        let plan = Plan::new(&verified, &target, &options, &schedule).unwrap();
 
         // The first pair remains live through the final product. Neither of the next two pairs can overwrite it.
         assert_eq!(plan.prefetches().len(), 6);
@@ -1504,11 +1504,11 @@ mod tests {
         let mixed = series::definition(&left, &right, &wider_left, &taller_right).unwrap();
         let mixed = mixed.verify().unwrap();
         let larger = target.clone().with_maximum_shared_memory_bytes(52_704).unwrap();
-        let plan = validate(&mixed, &larger, &options, &schedule).unwrap();
+        let plan = Plan::new(&mixed, &larger, &options, &schedule).unwrap();
         assert_eq!(plan.instruction_scratch.len(), 3);
         assert_eq!(plan.shared_memory_bytes, 52_704);
         assert!(matches!(
-            validate(&mixed, &target, &options, &schedule),
+            Plan::new(&mixed, &target, &options, &schedule),
             Err(Error::SharedMemory { required: 52_704, maximum: 49_152 }),
         ));
     }
@@ -1531,7 +1531,7 @@ mod tests {
 
             // Both operands can be packed directly. Only a tile consumed by arithmetic needs a snapshot.
             let target = if post_scale { target.with_maximum_shared_memory_bytes(131_072).unwrap() } else { target };
-            let plan = validate(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+            let plan = Plan::new(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             assert_eq!(plan.matrix.direct.len(), if post_scale { 2 } else { 3 });
 
             let module = Compiler
@@ -1743,7 +1743,7 @@ mod tests {
                 // The second transpose would read the first one's shared result before the wait.
                 let expected = "wait for the pending tensor memory operation before synchronizing the block";
                 assert!(matches!(
-                    validate(&kernel, &target, &options, &schedule),
+                    Plan::new(&kernel, &target, &options, &schedule),
                     Err(Error::Instruction { location, source })
                         if location.instruction().index() == 5
                             && matches!(*source, Error::Unsupported { operation: "transpose", ref reason }
@@ -1980,7 +1980,7 @@ mod tests {
             let schedule = KernelSchedule::default();
             let lower = |definition: KernelDefinition<GpuOperation>| {
                 let kernel = definition.verify().unwrap();
-                let plan = validate(&kernel, &target, &options, &schedule).unwrap();
+                let plan = Plan::new(&kernel, &target, &options, &schedule).unwrap();
                 let module = Compiler.module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
                 assert_eq!(module.verify(), Ok(true));
 

@@ -1,12 +1,12 @@
 //! Native copies from global to shared memory.
 //!
-//! [`validate_copy`] checks that each source remains immutable through completion and each destination owns an
-//! entire scratch allocation. Each thread commits its ordinary transfers in issue order. Waiting publishes a completed
-//! prefix of those groups to the block. For TMA, [`plan_tma_copies`] assigns a descriptor and transaction barrier to
-//! each transfer so that independent destinations can complete in any order.
+//! The compiler checks that each source remains immutable until the copy completes and that each destination owns
+//! an entire scratch allocation. Each thread commits its ordinary transfers in issue order. Waiting publishes a
+//! completed prefix of those groups to the block. Each TMA transfer has its own descriptor and transaction barrier,
+//! so transfers to independent destinations can complete in any order.
 //!
-//! Both paths record the destination's storage owner. [`Lowering::record_copy_read`] uses that owner to check reads
-//! through aliases. The portable verifier separately enforces reservations through each token's lexical wait.
+//! For both kinds of transfer, the compiler tracks the destination's storage owner to check reads through aliases.
+//! The portable verifier separately enforces reservations through each token's lexical wait.
 
 use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayReferenceTransform, ArrayReferenceTransformIndex,
@@ -844,7 +844,7 @@ mod tests {
 
     use crate::kernels::gpu::Compiler;
     use crate::kernels::gpu::lowering::tests::{assert_serializes, lowering, rejection, render_module, tma_definition};
-    use crate::kernels::gpu::lowering::{Buffer, module, validate};
+    use crate::kernels::gpu::lowering::{Buffer, Plan, module};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
     use crate::kernels::gpu::tests::{named_operations, operations};
 
@@ -1246,7 +1246,7 @@ mod tests {
         // A mapped window is sufficient for ordinary copies. TMA still requires the entire source.
         let kernel = complete.verify().unwrap();
         let target = Target::new(12, 1).unwrap();
-        let result = validate(&kernel, &target, &Options::default().with_tma(true), &KernelSchedule::default());
+        let result = Plan::new(&kernel, &target, &Options::default().with_tma(true), &KernelSchedule::default());
         assert!(matches!(
             result.map_err(Error::into_cause),
             Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
@@ -1341,7 +1341,7 @@ mod tests {
         render_module(&partial);
         let kernel = partial.verify().unwrap();
         assert!(matches!(
-            validate(&kernel, &target, &options, &schedule).map_err(Error::into_cause),
+            Plan::new(&kernel, &target, &options, &schedule).map_err(Error::into_cause),
             Err(Error::Unsupported { operation: ASYNC_COPY_OPERATION_NAME, reason })
                 if reason == "native async copies require whole scratch destinations and whole TMA sources",
         ));

@@ -1,11 +1,11 @@
 //! Builds and serializes the host and device code of a Mosaic GPU kernel.
 //!
-//! [`build`] constructs a host entry point named `{kernel_name}_mosaic_gpu`. It accepts an XLA stream token and an
-//! array of buffer pointers. Each buffer retains its native slot through conversion to a flat memref. The host
-//! initializes any TMA descriptors before launching the device body with its planned shared memory attributions.
+//! The host entry point `{kernel_name}_mosaic_gpu` accepts an XLA stream token and an array of buffer pointers.
+//! Each buffer retains its native slot through conversion to a flat memref. The host initializes any TMA descriptors
+//! before launching the device body with its planned shared memory attributions.
 //!
-//! [`serialize`] outlines the launch, lowers NVGPU operations and prepares NVVM operations for the runtime. It then
-//! applies the pinned Mosaic serialization pass and writes MLIR bytecode version 0.
+//! Before serialization, the compiler outlines the launch, lowers NVGPU operations and prepares NVVM operations for
+//! the runtime. It then applies the pinned Mosaic serialization pass and writes MLIR bytecode version 0.
 
 use ryft_core::{ArrayType, DataType};
 use ryft_mlir::dialects::gpu::{Dim3, LaunchProperties};

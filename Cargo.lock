@@ -1972,7 +1972,6 @@ dependencies = [
  "ryft-rocm",
  "ryft-triton",
  "ryft-xla",
- "ryft-xla-sys",
  "serde",
  "serde_json",
  "sha2",

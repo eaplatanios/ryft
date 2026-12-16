@@ -1,12 +1,12 @@
 //! Hopper WGMMA lowering and shared memory layouts for native matrix products.
 //!
-//! [`Lowering::wgmma`] packs both inputs into shared memory with the contracting dimension varying fastest. Each
-//! 8-row atom holds 32 bytes per row. Aligning the buffers to 256 bytes lets the descriptor use a zero base offset
-//! for the 32-byte swizzle. The [PTX reference][ptx] defines this layout, the asynchronous groups, and the `F32`
-//! accumulator registers owned by each thread.
+//! For WGMMA, the compiler packs both inputs into shared memory with the contracting dimension varying fastest.
+//! Each 8-row atom holds 32 bytes per row. Aligning the buffers to 256 bytes lets the descriptor use a zero base
+//! offset for the 32-byte swizzle. The [PTX reference][ptx] defines this layout, the asynchronous groups, and the
+//! `F32` accumulator registers owned by each thread.
 //!
-//! Tensor memory products share [`Lowering::mma_swizzled_index`] and [`Lowering::mma_descriptor`]. The instruction
-//! family determines the high descriptor bits, while the starting address always uses units of 16 bytes.
+//! Tensor memory products use the same swizzle and encode the starting address in the same 16-byte units.
+//! The instruction family determines the high bits of the descriptor.
 //!
 //! [ptx]: https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-instructions
 

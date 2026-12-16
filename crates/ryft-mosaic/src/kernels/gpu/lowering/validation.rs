@@ -1,48 +1,88 @@
 //! Resource planning and admission for Mosaic GPU kernels.
 //!
-//! [`Plan::new`] checks the launch dimensions, native buffer layout and source compilation limits of a
+//! The compiler checks the operations, launch dimensions, native buffer layout and source compilation limits of a
 //! [`VerifiedKernel`]. Each materialized array has one [`ValueId`] that owns its storage. A region borrows its inputs,
 //! except when a loop needs to preserve a forwarded value across simultaneous updates. Uniform indices, deferred
 //! expressions and exclusive updates of an accumulator avoid extra allocations.
 //!
 //! Matrix products can read complete parameter windows directly or prefetch them into shared slots. A completed
-//! operation can also lend its barrier and packed inputs to a later product. [`Plan::shared_layout`] lists only the
-//! physical allocations, in launch order. Its alignments determine both the conservative byte budget and the shared
-//! memory declarations emitted in the module.
+//! operation can also lend its barrier and packed inputs to a later product. The shared memory layout lists only
+//! physical allocations, in launch argument order. Their alignments determine both the conservative byte budget and
+//! the shared memory declarations emitted in the module.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ryft_core::{
-    Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
-    DimensionOperation, DotOperation, Instruction, InstructionId, Memory, Operation, RegionId, RegionRef, Typed,
+    AddOperation, Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
+    ArrayReferenceTransform, ArrayType, AtomId, DataType, DimensionOperation, DotOperation, EffectClass, Instruction,
+    InstructionId, Memory, Operation, ReferenceAccessOperation, ReferenceTransform, RegionId, RegionRef, Typed,
     ValueId,
 };
 use ryft_kernels::{
-    GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, KernelSwapLowering,
-    VerifiedKernel,
+    BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule,
+    KernelSwapLowering, TileLoadWindowError, VerifiedKernel,
 };
 
-use crate::kernels::gpu::lowering::memory::{plan_tma_copies, validate_copy_source, validate_source_window};
-use crate::kernels::gpu::lowering::{MatrixPlan, Plan, arrays, copy_depth, mma, tmem};
+use crate::kernels::gpu::lowering::dimensions::validate_dimension;
+use crate::kernels::gpu::lowering::memory::{
+    plan_tma_copies, validate_async_copies, validate_copy, validate_copy_source, validate_source_window,
+};
+use crate::kernels::gpu::lowering::{MatrixPlan, Plan, arrays, copy_depth, mma, shape, tmem};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, Target};
 
 impl Plan {
-    /// Plans the storage layout and checks source work, native integer limits, ABI layout and resource budgets.
-    pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
+    /// Plans storage and scheduling before module construction or a cache lookup. Checks source support, compilation
+    /// work, native integer limits, buffer layout and resource budgets.
+    pub(crate) fn new<Extension: KernelExtension + Into<GpuOperation>>(
         kernel: &VerifiedKernel<'_, Extension>,
         target: &Target,
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Self, Error> {
+        let body = kernel.definition().body();
+        let logical = kernel.definition().operation();
+
+        // Each body owns its tokens. A loop must drain its groups before the next iteration reuses its storage.
+        for (index, region) in body.regions().iter().enumerate() {
+            let instructions = region.instructions();
+            validate_async_copies(instructions.iter().map(Instruction::operation), options.tma()).map_err(
+                |(position, error)| {
+                    let id = InstructionId::new(RegionId::new(index), position);
+                    error.at_instruction(id, instructions[position].provenance())
+                },
+            )?;
+        }
+
+        // Block mappings use the same dimension arithmetic as the kernel body.
+        for parameter in logical.parameters() {
+            for instruction in parameter.mapping().program().instructions() {
+                let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
+                    unreachable!("BlockMapping construction admits only dimension operations");
+                };
+                validate_dimension(operation)?;
+            }
+        }
+
+        if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
+            return Err(Error::Unsupported {
+                operation: "kernel_call",
+                reason: "runtime checks in grid or block mappings require native failure propagation".to_owned(),
+            });
+        }
+
+        for (id, instruction) in body.entry_region_ref().instructions_in_closure() {
+            validate_instruction(kernel, target, options, id, instruction)
+                .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
+        }
+
         if options.mma().is_some() {
             target.validate_wgmma(schedule, None)?;
         }
 
         // Only kernels with specialized scalar prefetches and static grid extents can pass verification.
-        let logical = kernel.definition().operation();
         let parallel_count = logical.grid().parallel_count().unwrap();
         if parallel_count > i32::MAX as usize / target.blocks_per_cluster() as usize {
             return Err(Error::Invalid {
@@ -469,6 +509,242 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     }
 
     Ok(addressing.element_count())
+}
+
+/// Checks the support and access requirements of a single verified instruction.
+fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    target: &Target,
+    options: &Options,
+    instruction_id: InstructionId,
+    instruction: &Instruction<KernelOperation<Extension>>,
+) -> Result<(), Error> {
+    let definition = kernel.definition();
+    let atoms = definition.body().region(instruction_id.region())?.atoms();
+    let operation = instruction.operation();
+
+    // A dynamic index clamps to an element of the logical view, even in a padded window. An empty axis has
+    // no such element. Window masks resolve the same view without declaring a memory access.
+    let transforms = match operation {
+        KernelOperation::WindowMask(mask) => mask.transforms(),
+        _ => operation.reference_access_descriptor(0).map(|access| access.transforms()).unwrap_or_default(),
+    };
+    if transforms.iter().any(|transform| transform.binding_count() != 0) {
+        let input = atoms[instruction.inputs()[0].index()].r#type();
+        let ArrayIrType::Reference(reference) = input.as_ref() else { unreachable!() };
+        let mut shape = shape(reference.referent())?;
+        for transform in transforms {
+            match transform {
+                ArrayReferenceTransform::Slice { axes } => shape = axes.iter().map(|axis| axis.size()).collect(),
+                ArrayReferenceTransform::Index { axis, .. } => {
+                    if shape.remove(*axis) == 0 {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "cannot dynamically index an empty reference axis".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    match operation {
+        KernelOperation::Portable(ArrayIrOperation::Guard(_))
+        | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Guard(_))) => {
+            return Err(Error::Unsupported {
+                operation: "guard",
+                reason: "runtime type checks require native failure propagation".to_owned(),
+            });
+        }
+        KernelOperation::Portable(ArrayIrOperation::Cast(_))
+        | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Cast(_))) => {
+            // This rejects every cast, including the unchecked identity and layout casts that transforms stage through
+            // `CastOperation::bind_unchecked` (e.g., when a tangent is rebound at its primal's type), so transformed
+            // kernel bodies that acquire one are unsupported until the native lowering handles casts.
+            return Err(Error::Unsupported {
+                operation: "cast",
+                reason: "casts are not supported by the baseline scalar lowering".to_owned(),
+            });
+        }
+        KernelOperation::Portable(ArrayIrOperation::Assert(_))
+        | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(_))) => {
+            return Err(Error::Unsupported {
+                operation: "assert",
+                reason: "runtime assertions require native failure propagation".to_owned(),
+            });
+        }
+        KernelOperation::Portable(ArrayIrOperation::Array(_)) => {}
+        KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
+            validate_dimension(operation)?;
+        }
+        KernelOperation::Portable(ArrayIrOperation::DimensionSize(size)) => {
+            // A verified input may specialize an axis that was dynamic when the operation was created.
+            let input = atoms[instruction.inputs()[0].index()].r#type();
+            let ArrayIrType::Array(input) = input.as_ref() else { unreachable!() };
+            if input.shape().dimensions()[size.axis()].value().is_none() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "dimension sizes must be specialized before GPU compilation".to_owned(),
+                });
+            }
+        }
+        KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
+            let input = atoms[instruction.inputs()[0].index()].r#type();
+            let ArrayIrType::Array(input) = input.as_ref() else { unreachable!() };
+            if operation.input_extent_range(input.data_type()).is_none() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "no input scalar satisfies the declared dimension bounds".to_owned(),
+                });
+            }
+        }
+        KernelOperation::Portable(
+            ArrayIrOperation::Compare(_)
+            | ArrayIrOperation::DimensionToScalar(_)
+            | ArrayIrOperation::ReferenceRead(_)
+            | ArrayIrOperation::ReferenceFreeze(_)
+            | ArrayIrOperation::ReferenceWrite(_)
+            | ArrayIrOperation::ReferenceSwap(_),
+        ) => {}
+        KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)) => {
+            // The update is added in its own element type, which must be the referent element type because
+            // reference views keep that type. Its shape may broadcast to the view, and admission otherwise follows
+            // the baseline addition.
+            let reference = atoms[instruction.inputs()[0].index()].r#type();
+            let update = atoms[instruction.inputs()[1].index()].r#type();
+            let (ArrayIrType::Reference(reference), ArrayIrType::Array(update)) = (reference.as_ref(), update.as_ref())
+            else {
+                unreachable!()
+            };
+
+            if update.data_type() != reference.referent().data_type() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "updates require the element type of their reference".to_owned(),
+                });
+            }
+
+            let addition = ArrayOperation::Add(AddOperation::new());
+
+            arrays::validate(&addition, &[update.clone(), update.clone()], update).map_err(|error| match error {
+                Error::Unsupported { reason, .. } => Error::Unsupported { operation: operation.name(), reason },
+                error => error,
+            })?;
+        }
+        KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(atomic)) => {
+            let entry = definition.body().entry_region_ref();
+
+            if instruction_id.region() != entry.id() || !atomic.transforms().is_empty() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires an untransformed kernel parameter in the entry region".to_owned(),
+                });
+            }
+
+            let Some(index) = entry.input_ids().iter().position(|input| *input == instruction.inputs()[0]) else {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires a global kernel parameter".to_owned(),
+                });
+            };
+
+            let parameter = &definition.operation().parameters()[index];
+            if parameter.access() != KernelParameterAccess::ReadWrite
+                || !definition.references().parameter(index).unwrap().is_atomic_only()
+            {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires a read-write parameter with only atomic accesses".to_owned(),
+                });
+            }
+
+            // The dense ABI checked by `Plan::new` supplies an aligned base pointer. A whole scalar starts
+            // at element zero, so no slice, padding or offset can change that alignment.
+            let update = entry.atoms()[instruction.inputs()[1].index()].r#type();
+            let ArrayIrType::Array(update) = update.as_ref() else { unreachable!() };
+            if parameter.r#type().rank() != 0
+                || parameter.r#type().data_type() != DataType::F32
+                || parameter.mapping().boundary_policy() != BoundaryPolicy::InBounds
+                || update.rank() != 0
+                || update.data_type() != DataType::F32
+            {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires an in-bounds `f32` scalar and an `f32` scalar update".to_owned(),
+                });
+            }
+        }
+        KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
+            if instruction
+                .outputs()
+                .iter()
+                .any(|id| !matches!(atoms[id.index()].r#type().as_ref(), ArrayIrType::Array(_)))
+            {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "conditional branches must return only arrays".to_owned(),
+                });
+            }
+        }
+        KernelOperation::Portable(ArrayIrOperation::While(_)) => {
+            let program = definition.body();
+            let condition = program.region(instruction.regions()[0])?;
+            let outputs = condition.output_types();
+            if !matches!(outputs.as_slice(), [ArrayIrType::Array(r#type)] if r#type.rank() == 0) {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "loop conditions must return a scalar predicate".to_owned(),
+                });
+            }
+
+            // Arrays move through shared slots. Other carries keep their entering reference or index.
+            let body = program.region(instruction.regions()[1])?;
+            for (input, output) in body.input_ids().iter().zip(body.output_ids()) {
+                if input != output && !matches!(body.atoms()[input.index()].r#type().as_ref(), ArrayIrType::Array(_)) {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "loop bodies must forward reference and dimension carries unchanged".to_owned(),
+                    });
+                }
+            }
+        }
+        operation @ (KernelOperation::TileLoad(_) | KernelOperation::TileStore(_)) => {
+            let input_types = instruction
+                .inputs()
+                .iter()
+                .map(|input| atoms[input.index()].r#type().into_owned())
+                .collect::<Vec<_>>();
+            let proof = match operation {
+                KernelOperation::TileLoad(load) => load.validate_total_windows(&input_types),
+                KernelOperation::TileStore(store) => store.validate_total_windows(&input_types),
+                _ => unreachable!(),
+            };
+            proof.map_err(|error| match error {
+                TileLoadWindowError::Type(error) => Error::Type(error),
+                TileLoadWindowError::Unproven { reason } => {
+                    Error::Unsupported { operation: operation.name(), reason: reason.to_owned() }
+                }
+            })?;
+        }
+        KernelOperation::Scratch(_)
+        | KernelOperation::Wait(_)
+        | KernelOperation::MaskedLoad(_)
+        | KernelOperation::MaskedStore(_)
+        | KernelOperation::MaskedSwap(_)
+        | KernelOperation::WindowMask(_)
+        | KernelOperation::Extension(_) => {}
+        KernelOperation::AsyncCopy(operation) => {
+            return validate_copy(kernel, instruction_id, operation, target, options);
+        }
+        _ => {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "operation has no baseline GPU lowering".to_owned(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Marks the arrays that borrow storage from the caller and the unused swap results that lower to stores.
@@ -1157,22 +1433,32 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
-        DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, ExpOperation, FillLikeOperation,
-        Layout, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, ProgramError, ProvenanceScope,
-        ReferenceRead, ReferenceWrite, Shape, Sharding, TiledLayout,
+        ArraySliceAxis, AssertOperation, CastOperation, ComparisonDirection, ConditionOperation, ConstantOperation,
+        Context, Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType,
+        DimensionValue, DimensionVariable, EffectClasses, ExpOperation, FillLikeOperation, GuardOperation, Layout,
+        LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, NestedTracingContext, Placeholder, ProgramBuilder,
+        ProgramError, ProvenanceScope, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
+        ReferenceWriteOperation, Shape, Sharding, TiledLayout,
     };
     use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameter, ParameterWindow,
-        TileStoreOperation,
+        BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
+        KernelParameter, MappingExpression, ParameterWindow, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
+        TileLoadOperation, TileStoreOperation,
     };
+    use ryft_macros::kernel;
 
-    use crate::kernels::gpu::lowering::tests::tma_definition;
+    use crate::kernels::gpu::lowering::tests::{
+        dimension_loop, rejection, render_module, scalar_extent_definition, tile_load_definition, tma_definition,
+    };
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::tests::copy_definition;
 
     use super::*;
+
+    /// Rejection for an in-bounds tile load whose window cannot be proven valid.
+    const IN_BOUNDS_REASON: &str =
+        "in-bounds tile loads require start bounds that prove the window lies inside the source view";
 
     /// Builds explicit allocations so compiler ownership and live column limits are tested independently of MMA.
     fn tmem_definition(grid: Grid, columns: &[u16]) -> KernelDefinition<GpuOperation> {
@@ -1241,6 +1527,135 @@ mod tests {
         .unwrap()
     }
 
+    /// Applies a cast or guard to two copies of one input.
+    fn type_check_definition(operation: ArrayIrOperation<Array>) -> KernelDefinition {
+        let parameter =
+            KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            let outputs = references[0].context().bind(operation, vec![], &[value.clone(), value])?;
+            references[0].write(&outputs[0])
+        })
+        .unwrap()
+    }
+
+    /// Builds an atomic update with optional read access to its destination.
+    fn atomic_definition(update: Array, mixed: bool) -> KernelDefinition {
+        let parameter =
+            KernelParameter::whole_array(update.r#type().into_owned(), KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        KernelDefinition::trace(operation, |(references, _)| {
+            let input = if mixed {
+                references[0].read()?
+            } else {
+                references[0].context().lift(ArrayIrValue::Array(update))?
+            };
+            references[0].atomic_add_update(&input)
+        })
+        .unwrap()
+    }
+
+    /// Builds two definitions that contain the in-bounds tile load of [`tile_load_definition`] at the start 3, which
+    /// the host never executes. The first runs it over an empty grid, which leaves its read-write output unchanged, and
+    /// the second runs it in the untaken branch of a condition whose other branch returns the padding value.
+    fn unreachable_tile_load_definitions() -> [KernelDefinition; 2] {
+        let source = ArrayType::new_static(DataType::F32, [4]);
+        let empty_grid = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
+            vec![
+                (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (
+                    ArrayType::new_static(DataType::F32, [2]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![2],
+                        boundary: BoundaryPolicy::Masked,
+                        indices: vec![MappingExpression::GridCoordinate(0)],
+                    },
+                ),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let untaken_branch = KernelCallOperation::new(
+            Grid::empty(),
+            vec![
+                KernelParameter::whole_array(source.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                KernelParameter::whole_array(
+                    ArrayType::new_static(DataType::F32, [2]),
+                    KernelParameterAccess::WriteOnly,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let load = |builder: &mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation>, source| {
+            let start = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap()));
+            let other = builder.add_constant(ArrayIrValue::Array(Array::scalar(-1f32).unwrap()));
+            let operation = TileLoadOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap();
+            builder.add_instruction(operation, vec![], vec![source, start, other], None).unwrap()[0]
+        };
+
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let inputs = empty_grid
+            .body_input_types()
+            .into_iter()
+            .map(|r#type| builder.add_input(r#type))
+            .collect::<Vec<_>>();
+        let tile = load(&mut builder, inputs[0]);
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], tile], None)
+            .unwrap();
+        let empty_grid =
+            KernelDefinition::new(empty_grid, builder.build(vec![], vec![Placeholder; 3], vec![]).unwrap()).unwrap();
+
+        let mut taken = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = taken.add_input(untaken_branch.parameters()[0].body_type());
+        let tile = load(&mut taken, reference);
+        let taken = taken
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![tile],
+                vec![Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut padding = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        padding.add_input(untaken_branch.parameters()[0].body_type());
+        let fill = padding.add_constant(ArrayIrValue::Array(Array::vector(vec![-1f32, -1.0]).unwrap()));
+        let padding = padding
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![fill],
+                vec![Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let inputs = untaken_branch
+            .body_input_types()
+            .into_iter()
+            .map(|r#type| builder.add_input(r#type))
+            .collect::<Vec<_>>();
+        let predicate = builder.add_constant(ArrayIrValue::Array(Array::scalar(false).unwrap()));
+        let taken = builder.import_region(taken.entry_region_ref());
+        let padding = builder.import_region(padding.entry_region_ref());
+        let tile = builder
+            .add_instruction(
+                ArrayIrOperation::Condition(ConditionOperation::new()),
+                vec![taken, padding],
+                vec![predicate, inputs[0]],
+                None,
+            )
+            .unwrap()[0];
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], tile], None)
+            .unwrap();
+        let untaken_branch =
+            KernelDefinition::new(untaken_branch, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap())
+                .unwrap();
+        [empty_grid, untaken_branch]
+    }
+
     #[test]
     fn test_plan_new() {
         let scalar = ArrayType::scalar(DataType::I32);
@@ -1268,6 +1683,78 @@ mod tests {
             Err(Error::Invalid { message })
                 if message == "kernel instruction and literal count exceeds the source compilation limit",
         ));
+    }
+
+    #[test]
+    fn test_plan_new_rejects_mapping_dimension_assertions() {
+        // Bounds alone cannot prove that `i - i` never underflows. Its runtime assertion prevents admission.
+        let coordinate = Box::new(MappingExpression::GridCoordinate(0));
+        let operation = KernelCallOperation::from_windows(
+            Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::F32, [2]),
+                KernelParameterAccess::ReadOnly,
+                ParameterWindow::BlockIndices {
+                    block_shape: vec![1],
+                    boundary: BoundaryPolicy::InBounds,
+                    indices: vec![MappingExpression::Sub(coordinate.clone(), coordinate)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |_| Ok(())).unwrap();
+        assert_eq!(
+            rejection(&definition),
+            ("dimension_sub", "checked dimension arithmetic requires ordered failure handling".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_plan_new_rejects_boundary_assertions() {
+        // Coordinate product `c * (1 - c)` on `{0, 1}` is total over its dimension bounds and always evaluates to zero
+        // when enumerated, yet its non-affine window start carries a boundary assertion that must be rejected both on
+        // its own and when combined with a body assertion.
+        for body_assertion in [false, true] {
+            let coordinate = MappingExpression::GridCoordinate(0);
+            let call = KernelCallOperation::from_windows(
+                Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::I32, [2]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![2],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                if body_assertion {
+                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
+                    context.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(
+                            DimensionVariable::new("extent", DimensionBounds::new(0, Some(4))?).into(),
+                        )),
+                        vec![],
+                        &[scalar],
+                    )?;
+                }
+                references[0].write(&references[0].read()?)
+            })
+            .unwrap();
+            let verified = definition.verify().unwrap();
+            assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+            assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion);
+            assert!(matches!(
+                Plan::new(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+                Err(Error::Unsupported { operation: "kernel_call", reason })
+                    if reason == "runtime checks in grid or block mappings require native failure propagation",
+            ));
+        }
     }
 
     #[test]
@@ -1812,6 +2299,417 @@ mod tests {
             validate_array(&ArrayType::new_static(DataType::F32, [i32::MAX as usize, 2])),
             Err(Error::Invalid { message }) if message == "array storage exceeds native index limits",
         ));
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_dynamic_index_on_empty_axis() {
+        /// Attempts to read element zero of an empty input through a dynamic index.
+        #[kernel(crate = "ryft_kernels")]
+        fn read(
+            #[input(data_type = I32, rank = 1)] input: &Array,
+            #[output(data_type = I32, shape = [])] output: &mut Array,
+        ) {
+            output.store(input.dynamic_index(0, 0i32).load());
+        }
+
+        /// Queries the mask without reading storage after slicing the second axis down to zero elements.
+        #[kernel(crate = "ryft_kernels")]
+        fn mask(
+            #[input(data_type = I32, rank = 2)] input: &Array,
+            #[output(data_type = Boolean, shape = [])] output: &mut Array,
+        ) {
+            output.store(input.slice([.., 1..1]).index(0, 0).dynamic_index(0, 0i32).window_mask());
+        }
+
+        let empty = read::definition(&ArrayType::new_static(DataType::I32, [0])).unwrap();
+        let sliced = mask::definition(&ArrayType::new_static(DataType::I32, [2, 3])).unwrap();
+        let reason = "cannot dynamically index an empty reference axis";
+        assert_eq!(rejection(&empty), ("reference_read", reason.to_owned()));
+        assert_eq!(rejection(&sliced), ("window_mask", reason.to_owned()));
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_guards() {
+        let r#type = ArrayType::scalar(DataType::F32);
+        let array = ArrayIrType::Array(r#type.clone());
+        for guard in [
+            ArrayIrOperation::Guard(GuardOperation::new("kernel", vec![array; 2])),
+            ArrayIrOperation::Array(ArrayOperation::Guard(GuardOperation::new("kernel", vec![r#type; 2]))),
+        ] {
+            let definition = type_check_definition(guard);
+            assert_eq!(
+                rejection(&definition),
+                ("guard", "runtime type checks require native failure propagation".to_owned()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_casts() {
+        let r#type = ArrayType::scalar(DataType::F32);
+        let array = ArrayIrType::Array(r#type.clone());
+        for cast in [
+            ArrayIrOperation::Cast(CastOperation::checked(array.clone(), vec![array; 2]).unwrap()),
+            ArrayIrOperation::Array(ArrayOperation::Cast(
+                CastOperation::unchecked(r#type.clone(), vec![r#type; 2]).unwrap(),
+            )),
+        ] {
+            let definition = type_check_definition(cast);
+            assert_eq!(
+                rejection(&definition),
+                ("cast", "casts are not supported by the baseline scalar lowering".to_owned()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_assertions() {
+        for assertion in [
+            ArrayIrOperation::Assert(AssertOperation::new("check")),
+            ArrayIrOperation::Array(ArrayOperation::Assert(AssertOperation::new("check"))),
+        ] {
+            let operation = KernelCallOperation::new(
+                Grid::empty(),
+                vec![
+                    KernelParameter::whole_array(ArrayType::scalar(DataType::Boolean), KernelParameterAccess::ReadOnly)
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+                let predicate = references[0].read()?;
+                predicate.context().bind(assertion, vec![], std::slice::from_ref(&predicate))?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                rejection(&definition),
+                ("assert", "runtime assertions require native failure propagation".to_owned()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_reference_add_update_types() {
+        // Implicit promotion cannot change the reference element type. A matching type must still support addition.
+        for (data_type, reason) in [
+            (DataType::F32, "updates require the element type of their reference"),
+            (DataType::U8, "packed data and scales support only bit-preserving array operations"),
+        ] {
+            let parameter =
+                KernelParameter::whole_array(ArrayType::new_static(data_type, [2]), KernelParameterAccess::ReadWrite)
+                    .unwrap();
+            let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
+                let context = references[0].context();
+                let update = context.lift(ArrayIrValue::Array(Array::vector(vec![1u8, 2])?))?;
+                context.accumulate(&references[0], &update, BoundaryPolicy::InBounds)
+            })
+            .unwrap();
+            assert_eq!(rejection(&definition), ("reference_add_update", reason.to_owned()));
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_reference_atomic_add_update() {
+        for update in [Array::scalar(1f64).unwrap(), Array::scalar(1i32).unwrap(), Array::vector(vec![1f32]).unwrap()] {
+            assert_eq!(
+                rejection(&atomic_definition(update, false)),
+                (
+                    "reference_atomic_add_update",
+                    "atomic addition requires an in-bounds `f32` scalar and an `f32` scalar update".to_owned(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_reference_atomic_add_update_rejects_masked_boundary() {
+        let call = KernelCallOperation::from_windows(
+            Grid::empty(),
+            vec![(
+                ArrayType::scalar(DataType::F32),
+                KernelParameterAccess::ReadWrite,
+                ParameterWindow::BlockIndices {
+                    block_shape: vec![],
+                    boundary: BoundaryPolicy::Masked,
+                    indices: vec![],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let update = references[0].context().lift(ArrayIrValue::Array(Array::scalar(1f32)?))?;
+            references[0].atomic_add_update(&update)
+        })
+        .unwrap();
+        assert_eq!(
+            rejection(&definition),
+            (
+                "reference_atomic_add_update",
+                "atomic addition requires an in-bounds `f32` scalar and an `f32` scalar update".to_owned(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_reference_atomic_add_update_rejects_mixed_accesses() {
+        // One grid point makes the mixed accesses legal to the verifier. The compiler still rejects them.
+        assert_eq!(
+            rejection(&atomic_definition(Array::scalar(1f32).unwrap(), true)),
+            (
+                "reference_atomic_add_update",
+                "atomic addition requires a read-write parameter with only atomic accesses".to_owned(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_reference_atomic_add_update_rejects_transformed_destinations() {
+        /// Uses an indexed element of a global parameter as the destination of an atomic addition.
+        #[kernel(crate = "ryft_kernels")]
+        fn indexed(#[inout(data_type = F32, rank = 1)] total: &mut Array) {
+            total.index(0, 0).atomic_accumulate(1.0f32);
+        }
+
+        /// Issues the atomic addition inside a conditional region.
+        #[kernel(crate = "ryft_kernels")]
+        fn nested(
+            #[input(data_type = Boolean, rank = 0)] active: &Array,
+            #[inout(data_type = F32, rank = 0)] total: &mut Array,
+        ) {
+            if active.load() {
+                total.atomic_accumulate(1.0f32);
+            }
+        }
+
+        let invalid_destination = (
+            "reference_atomic_add_update",
+            "atomic addition requires an untransformed kernel parameter in the entry region".to_owned(),
+        );
+        assert_eq!(
+            rejection(&indexed::definition(&ArrayType::new_static(DataType::F32, [1])).unwrap()),
+            invalid_destination,
+        );
+        let definition =
+            nested::definition(&ArrayType::scalar(DataType::Boolean), &ArrayType::scalar(DataType::F32)).unwrap();
+
+        // Report the atomic update in the true branch, including its nested region.
+        let verified = definition.verify().unwrap();
+        let entry = definition.body().entry_region_ref();
+        let (id, _) = entry
+            .instructions_in_closure()
+            .find(|(_, instruction)| {
+                matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_)),
+                )
+            })
+            .unwrap();
+        assert_ne!(id.region(), entry.id());
+        let result = Plan::new(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default());
+        let Err(Error::Instruction { location, source }) = result else { panic!("expected a located error") };
+        assert_eq!(location.instruction(), id);
+        let Error::Unsupported { operation, reason } = *source else { panic!("expected unsupported atomic update") };
+        assert_eq!((operation, reason), invalid_destination);
+    }
+
+    #[test]
+    fn test_validate_instruction_reference_atomic_add_update_rejects_scratch_destinations() {
+        /// Uses a scratch allocation as the destination of an atomic addition.
+        #[kernel(crate = "ryft_kernels")]
+        fn local(#[output(data_type = F32, shape = [])] output: &mut Array) {
+            let total = scratch::<f32>([]);
+            total.store(0.0f32);
+            total.atomic_accumulate(1.0f32);
+            output.store(total.load());
+        }
+
+        assert_eq!(
+            rejection(&local::definition().unwrap()),
+            ("reference_atomic_add_update", "atomic addition requires a global kernel parameter".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_infeasible_dimension_from_scalar() {
+        let impossible = scalar_extent_definition(DimensionBounds::new(256, Some(300)).unwrap());
+        assert_eq!(
+            rejection(&impossible),
+            ("dimension_from_scalar", "no input scalar satisfies the declared dimension bounds".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_dimension_condition_output() {
+        let grid = Grid::new(vec![GridAxis::parallel(2)]).unwrap();
+        let call = KernelCallOperation::new(grid, vec![]).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(_, coordinates)| {
+            let context = coordinates[0].context();
+            let predicate = context.compare_dimension(&coordinates[0], ComparisonDirection::Equal, 0)?;
+
+            // Bind the operation directly because the authoring helper removes forwarded branch results.
+            let (_, branch) = NestedTracingContext::trace(
+                context.clone(),
+                Ok::<Vec<_>, ProgramError>,
+                vec![coordinates[0].r#type().into_owned()],
+            )?;
+            let step = context.bind(
+                ArrayIrOperation::Condition(ConditionOperation::new()),
+                vec![branch.clone(), branch],
+                &[predicate, coordinates[0].clone()],
+            )?;
+            let scalar =
+                context.bind(ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation), vec![], &step)?;
+            context.bind(
+                ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::new(
+                    "extent",
+                    DimensionBounds::new(0, Some(2)).unwrap(),
+                ))),
+                vec![],
+                &scalar,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rejection(&definition), ("condition", "conditional branches must return only arrays".to_owned()));
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_replaced_while_dimension_carries() {
+        let definition = dimension_loop(true);
+        assert_eq!(
+            rejection(&definition),
+            ("while", "loop bodies must forward reference and dimension carries unchanged".to_owned()),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_tile_load() {
+        let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
+
+        // Admission rejects a window that could require reporting an out-of-bounds load at run time.
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 3, vec![]);
+        assert_eq!(
+            definition.interpret(vec![source], 1),
+            Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 3, limit: 5, extent: 4 })),
+        );
+        assert_eq!(rejection(&definition), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+    }
+
+    #[test]
+    fn test_validate_instruction_tile_load_view_bounds() {
+        let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
+
+        // An in-bounds load whose start bounds prove a wholly valid window lowers like the masked load of that window.
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 2, vec![]);
+        assert_eq!(definition.interpret(vec![source.clone()], 1), Ok(vec![Array::vector(vec![7f32, 9.0]).unwrap()]));
+        assert_eq!(render_module(&definition), render_module(&tile_load_definition(BoundaryPolicy::Masked, 2, vec![])));
+
+        // The window at element 2 extends beyond the selected view `[5, 7, 9]` even though it lies inside the source.
+        let slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 1, slice.clone());
+        assert_eq!(definition.interpret(vec![source.clone()], 1), Ok(vec![Array::vector(vec![7f32, 9.0]).unwrap()]));
+        assert_eq!(
+            render_module(&definition),
+            render_module(&tile_load_definition(BoundaryPolicy::Masked, 1, slice.clone())),
+        );
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 2, slice);
+        assert_eq!(
+            definition.interpret(vec![source], 1),
+            Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 2, limit: 4, extent: 3 })),
+        );
+        assert_eq!(rejection(&definition), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+    }
+
+    #[test]
+    fn test_validate_instruction_tile_load_window_limit_overflow() {
+        let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
+
+        // Both boundary policies reject a window limit beyond the canonical dimension width. Clipping the window to
+        // an empty range would incorrectly suppress the error.
+        let definition = tile_load_definition(BoundaryPolicy::Masked, MAX_DIMENSION_EXTENT - 1, vec![]);
+        assert_eq!(
+            definition.interpret(vec![source], 1),
+            Err(ProgramError::custom(BlockMappingError::WindowLimitOverflow {
+                axis: 0,
+                start: MAX_DIMENSION_EXTENT - 1,
+                block_extent: 2,
+            })),
+        );
+        assert_eq!(
+            rejection(&definition),
+            (
+                TILE_LOAD_OPERATION_NAME,
+                "tile load start bounds must prove that the window limit fits the canonical dimension width".to_owned(),
+            ),
+        );
+    }
+
+    #[test]
+    fn test_validate_instruction_tile_load_unreachable() {
+        // Admission cannot tell whether an in-bounds load runs, so it rejects the load even where the host never
+        // executes it.
+        let source = Array::vector(vec![3f32, 5.0, 7.0, 9.0]).unwrap();
+        let [empty_grid, untaken_branch] = unreachable_tile_load_definitions();
+        let output = Array::vector(vec![1f32, 2.0]).unwrap();
+        assert_eq!(empty_grid.interpret(vec![source.clone(), output.clone()], 1), Ok(vec![output]));
+        assert_eq!(rejection(&empty_grid), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+        assert_eq!(untaken_branch.interpret(vec![source], 1), Ok(vec![Array::vector(vec![-1f32, -1.0]).unwrap()]));
+        assert_eq!(rejection(&untaken_branch), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
+    }
+
+    #[test]
+    fn test_validate_instruction_tile_store_unproven() {
+        for (boundary, start, reason) in [
+            (
+                BoundaryPolicy::InBounds,
+                3,
+                "in-bounds tile stores require start bounds that prove the window lies inside the destination view",
+            ),
+            (
+                BoundaryPolicy::Masked,
+                MAX_DIMENSION_EXTENT,
+                "tile store start bounds must prove that the window limit fits the canonical dimension width",
+            ),
+        ] {
+            let destination = KernelParameter::whole_array(
+                ArrayType::new_static(DataType::I32, [4]),
+                KernelParameterAccess::ReadWrite,
+            )
+            .unwrap();
+            let call = KernelCallOperation::new(Grid::empty(), vec![destination]).unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                let start = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(start).unwrap()))?;
+                let tile = context.lift(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()))?;
+                let store = TileStoreOperation::new(vec![2], boundary).unwrap();
+                context.bind(store, vec![], &[references[0].clone(), start, tile])?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rejection(&definition), (TILE_STORE_OPERATION_NAME, reason.to_owned()));
+        }
+    }
+
+    #[test]
+    fn test_validate_instruction_rejects_masked_atomic_add_update() {
+        /// Masks the atomic addition directly with a scalar predicate.
+        #[kernel(crate = "ryft_kernels")]
+        fn masked(
+            #[input(data_type = Boolean, rank = 0)] active: &Array,
+            #[inout(data_type = F32, rank = 0)] total: &mut Array,
+        ) {
+            total.atomic_accumulate_where(1.0f32, active.load());
+        }
+
+        let definition =
+            masked::definition(&ArrayType::scalar(DataType::Boolean), &ArrayType::scalar(DataType::F32)).unwrap();
+        assert_eq!(
+            rejection(&definition),
+            ("masked_atomic_add_update", "operation has no baseline GPU lowering".to_owned()),
+        );
     }
 
     #[test]

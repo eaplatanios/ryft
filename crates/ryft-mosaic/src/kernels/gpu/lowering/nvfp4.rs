@@ -1,9 +1,8 @@
 //! Native `NVFP4` matrix products for one Blackwell warp.
 //!
-//! [`Lowering::nvfp4`] walks 16-by-8 output tiles and accumulates four `F32` values per thread. Each instruction
-//! contracts 64 elements in a dense product or 128 in a sparse product. Both forms consume four scales per row
-//! and column. Packing folds the sign of each scale into its block of `E2M1` values so the hardware receives
-//! unsigned scale magnitudes.
+//! The warp processes 16-by-8 output tiles and accumulates four `F32` values per thread. Each instruction contracts
+//! 64 elements in a dense product or 128 in a sparse product. Both forms consume four scales per row and column.
+//! Packing folds each scale's sign into its block of `E2M1` values so the hardware receives only the magnitude.
 //!
 //! Sparse [pair selectors](crate::kernels::gpu::operations::GpuOperation::Nvfp4Sparse) are checked before any
 //! product issues. After the last chunk the optional tensor scale multiplies the product before the addend is read.

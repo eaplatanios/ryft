@@ -1,8 +1,8 @@
 //! Dimension arithmetic, scalar conversions and block mappings.
 //!
-//! A dimension travels through the program as a uniform MLIR index. [`validate_dimension`] checks both the kernel body
-//! and each block mapping before lowering. Arithmetic whose bounds require a runtime assertion needs ordered failure
-//! handling. A checked scalar conversion has a separate lowering that traps before using an invalid extent.
+//! A dimension travels through the program as a uniform MLIR index. The compiler checks dimension arithmetic in both
+//! the kernel body and each block mapping before lowering. Arithmetic whose bounds require a runtime assertion needs
+//! ordered failure handling. A checked scalar conversion traps before using an invalid extent.
 
 use ryft_core::{
     ArrayIrOperation, ArrayIrValue, Atom, ComparisonDirection, DataType, DimensionFromScalarOperation,

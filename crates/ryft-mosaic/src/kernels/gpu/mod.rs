@@ -102,6 +102,7 @@ use ryft_mlir::{Context, Error as MlirError, Module};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION};
 use ryft_xla_sys::{JAX_COMMIT, XLA_COMMIT};
 
+use crate::kernels::gpu::lowering::Plan;
 use crate::kernels::gpu::synchronization::SynchronizationError;
 
 pub mod authoring;
@@ -580,7 +581,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> KernelCompilerReport {
         let body = kernel.definition().body();
-        let plan = lowering::validate(kernel, target, options, schedule);
+        let plan = Plan::new(kernel, target, options, schedule);
         let prefetches = plan.as_ref().ok().map(|plan| plan.prefetches());
         let failure = plan.as_ref().err();
         let rejected = match failure {
@@ -729,7 +730,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
-        lowering::validate(kernel, target, options, schedule)?;
+        Plan::new(kernel, target, options, schedule)?;
         Ok(())
     }
 
@@ -820,7 +821,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     target: &Target,
     options: &Options,
     schedule: &KernelSchedule,
-    plan: Result<&lowering::Plan, &Error>,
+    plan: Result<&Plan, &Error>,
 ) -> KernelSchedule {
     let body = kernel.definition().body();
     let mut maximum_stages = 0;

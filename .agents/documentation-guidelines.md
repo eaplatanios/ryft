@@ -36,6 +36,7 @@ code comments. Preserve the documented contract, technical rationale, and links 
 - Link to external official documentation when relevant (e.g., for MLIR, StableHLO, PJRT, XLA, Rustonomicon, etc.).
 - When linking external documentation, prefer the most precise relevant page/section instead of just using top-level
   project pages.
+- In public rustdoc, describe behavior without naming private functions or methods, even as inline code.
 - On first mention of in-repo entities, use rustdoc links (e.g., ``[`Operation`]``), and use explicit paths (e.g.,
   ``[`Operation`](crate::Operation)``) when not imported in the current scope.
 - For function/method argument documentation strings, use a dedicated `# Parameters` section with this exact bullet
