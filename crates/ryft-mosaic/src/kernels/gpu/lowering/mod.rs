@@ -1,24 +1,24 @@
 //! Cooperative lowering of a verified kernel into a CUDA thread block or a pair of clustered blocks.
 //!
-//! The [compiler](crate::kernels::gpu::Compiler) checks each operation and its access requirements, then plans storage,
-//! loop carries and native matrix transfers. It uses that plan to assign each kernel parameter a
-//! [native buffer slot](crate::kernels::gpu::CompiledKernel::parameter_slots) and build the kernel body.
+//! The [compiler](crate::kernels::gpu::Compiler) checks each operation and its access requirements, then
+//! plans storage, loop carries and native matrix transfers. It uses that plan to assign each kernel parameter
+//! a [native buffer slot](crate::kernels::gpu::CompiledKernel::parameter_slots) and build the kernel body.
 //!
-//! Each logical program decodes parallel axes from the launch index and loops over sequential axes. At each grid
-//! point, the block mappings select a window of each parameter before the body runs. Threads compute independent
-//! output elements at a stride of one block. A thread that owns no elements still participates in the barriers that
-//! publish outputs to its peers.
+//! Each logical program decodes parallel axes from the launch index and loops over sequential axes. At each grid point,
+//! the block mappings select a window of each parameter before the body runs. Threads compute independent output
+//! elements at a stride of one block. A thread that owns no elements still participates in the barriers that publish
+//! outputs to its peers.
 //!
 //! Lowering tracks asynchronous copies and their completion tokens and packs matrix inputs for native instructions.
-//! Before serialization, the compiler simulates communication within a [block](CtaSynchronization::simulate)
-//! or [cluster](CtaSynchronization::simulate_cluster). Use [`Compiler::module`](crate::kernels::gpu::Compiler::module)
+//! Before serialization, the compiler simulates communication within a [block](CtaSynchronization::simulate) or
+//! [cluster](CtaSynchronization::simulate_cluster). Use [`Compiler::module`](crate::kernels::gpu::Compiler::module)
 //! to inspect the MLIR, including the host entry point that loads the input and output buffer pointers.
 //!
 //! # Reference Access
 //!
-//! A reference view tracks the valid extent of each axis. Indexing removes an axis but preserves a predicate for
-//! the selected coordinate. A [window mask](ryft_kernels::WindowMaskOperation) exposes this validity for each
-//! element without reading the underlying storage.
+//! A reference view tracks the valid extent of each axis. Indexing removes an axis but preserves a predicate for the
+//! selected coordinate. A [window mask](ryft_kernels::WindowMaskOperation) exposes this validity for each element
+//! without reading the underlying storage.
 //!
 //! Reads, writes, swaps and add updates access only valid elements. [Masked loads](ryft_kernels::MaskedLoadOperation),
 //! [stores](ryft_kernels::MaskedStoreOperation) and [swaps](ryft_kernels::MaskedSwapOperation) also check their
@@ -62,24 +62,22 @@ use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationEv
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, Options, Target};
 
-mod arrays;
-mod dimensions;
-mod memory;
-mod mma;
-mod module;
-mod nvfp4;
-mod tmem;
-mod validation;
+pub mod arrays;
+pub mod dimensions;
+pub mod memory;
+pub mod mma;
+pub mod module;
+pub mod nvfp4;
+pub mod tmem;
+pub mod validation;
 
 pub(super) use module::serialize;
-
-// TODO(eaplatanios): Review this module.
 
 /// A value whose owning MLIR context outlives every region built by this lowering.
 type KernelValue<'c, 't> = ValueRef<'c, 'c, 't>;
 
-/// Complete immutable resource plan. A single-use expression or the update of an exclusively owned
-/// accumulator can avoid allocating a second copy of the same elements.
+/// Complete immutable resource plan. A single-use expression or the update of an exclusively owned accumulator can
+/// avoid allocating a second copy of the same elements.
 pub(super) struct Plan {
     /// All private array values and scratch roots in canonical region/atom order.
     storage: Vec<(ValueId, ArrayType)>,
@@ -126,6 +124,7 @@ pub(super) fn copy_depth(schedule: &KernelSchedule) -> usize {
     schedule.buffering_depth().map_or(1, |depth| depth.get())
 }
 
+// TODO(eaplatanios): Shouldn't this be a `Plan` constructor instead?
 /// Checks source support and returns the storage and scheduling plan before construction or a cache lookup.
 pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
@@ -153,6 +152,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             dimensions::validate_dimension(operation)?;
         }
     }
+
     if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(Error::Unsupported {
             operation: "kernel_call",
@@ -210,10 +210,12 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             let location = mlir_context.unknown_location();
             let mut synchronization_storage = plan.storage.iter().cloned().collect::<HashMap<_, _>>();
             let region = kernel.definition().body().entry_region_ref();
+
             for (index, parameter) in call.parameters().iter().enumerate() {
                 synchronization_storage
                     .insert(ValueId::new(region.id(), region.input_ids()[index]), parameter.r#type().into_owned());
             }
+
             for instruction in region.instructions() {
                 if let KernelOperation::Extension(extension) = instruction.operation()
                     && let GpuOperation::Tmem(TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }) =
@@ -303,6 +305,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             } else {
                 synchronization[0].simulate().map(|_| ())
             };
+
             result.map_err(|error| {
                 let instruction = error.instruction();
                 let error = Error::from(error);
@@ -314,10 +317,13 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     error
                 }
             })?;
+
             Ok(())
         },
     )?;
+
     let parameter_slots = plan.buffer_indices.iter().map(|&index| buffer_layout[index].0).collect();
+
     Ok((module, plan.buffer_types, parameter_slots, plan.shared_memory_bytes))
 }
 
@@ -705,7 +711,6 @@ impl<'c, 't> Lowering<'c, 't> {
         if self.cluster_rank.is_none() {
             return Ok(());
         }
-
         self.record_uniform_synchronization(SynchronizationEvent::ClusterBarrier { site: self.next_barrier })?;
         self.next_barrier += 1;
         block.append_operation(nvvm::cluster_arrive(&[], &[], &[], false, self.location)?)?;
@@ -791,11 +796,15 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             inputs.push(Lowered::Reference(window));
         }
+
         inputs.extend(coordinates.iter().copied().map(Lowered::Dimension));
+
         self.region(block, plan, kernel.definition().body().entry_region_ref(), &inputs)?;
+
         if self.cluster_rank.is_some() {
             self.barrier(block)?;
         }
+
         Ok(())
     }
 
@@ -815,6 +824,7 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let valid_extents = shape.iter().map(|extent| self.index(block, *extent)).collect::<Result<Vec<_>, _>>()?;
+
         Ok(Reference {
             static_transform: Some(ArrayReferenceTransform::Slice {
                 axes: shape.iter().map(|extent| ArraySliceAxis::new(0, *extent, 1)).collect(),
@@ -868,6 +878,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?,
         )?;
+
         if let Some(predicate) = reference.predicate {
             valid = append(block, arith::andi(valid, predicate, self.location)?)?;
         }
@@ -892,6 +903,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let contribution = append(block, arith::muli(coordinate, stride, self.location)?)?;
             offset = append(block, arith::addi(offset, contribution, self.location)?)?;
         }
+
         Ok((offset, valid))
     }
 
@@ -924,7 +936,9 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             self.literal(&mut unselected, data_type, 0)?
         };
+
         unselected.append_operation(scf::r#yield(&[fallback], self.location)?)?;
+
         append(
             block,
             scf::r#if(
@@ -958,7 +972,9 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         self.record_copy_read(reference)?;
+
         let mut values = Vec::with_capacity(count / threads);
+
         for offset in (0..count).step_by(threads) {
             let offset = self.index(block, offset)?;
             let index = append(block, arith::addi(self.thread, offset, self.location)?)?;
@@ -968,6 +984,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (index, value) in values {
             self.store(block, output, index, value)?;
         }
+
         self.barrier(block)
     }
 
@@ -1023,11 +1040,14 @@ impl<'c, 't> Lowering<'c, 't> {
 
             let mut selected = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
             let value = lowering.load(&mut selected, input, index)?;
+
             lowering.store(&mut selected, &reference.buffer, offset, value)?;
             selected.append_operation(scf::r#yield(&[], lowering.location)?)?;
             body.append_operation(scf::r#if(valid, &[], selected.try_into()?, None, lowering.location)?)?;
+
             Ok(())
         })?;
+
         self.barrier(block)
     }
 
@@ -1062,14 +1082,18 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 lowering.flat_index(&mut selected, &source_coordinates, &update_shape)?
             };
+
             let current = lowering.load(&mut selected, &reference.buffer, offset)?;
             let addend = lowering.load(&mut selected, update, source)?;
             let sum = lowering.add(&mut selected, data_type, current, addend)?;
+
             lowering.store(&mut selected, &reference.buffer, offset, sum)?;
             selected.append_operation(scf::r#yield(&[], lowering.location)?)?;
             body.append_operation(scf::r#if(valid, &[], selected.try_into()?, None, lowering.location)?)?;
+
             Ok(())
         })?;
+
         self.barrier(block)
     }
 
@@ -1212,6 +1236,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?);
             }
         }
+
         if has_reference_access && !matches!(operation, KernelOperation::AsyncCopy(_)) {
             inputs.truncate(operation.base_input_count());
         }
@@ -1565,6 +1590,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if matches!(input.storage, Storage::Shared(_)) {
             self.barrier(block)?;
         }
+
         Ok(value)
     }
 
@@ -1590,9 +1616,12 @@ impl<'c, 't> Lowering<'c, 't> {
             branch.append_operation(scf::r#yield(&[], self.location)?)?;
             branches.push(branch.try_into()?);
         }
+
         let otherwise = branches.pop().unwrap();
         let selected = branches.pop().unwrap();
+
         block.append_operation(scf::r#if(predicate, &[], selected, Some(otherwise), self.location)?)?;
+
         Ok(output_buffers.into_iter().map(|buffer| Lowered::Array(buffer.unwrap())).collect())
     }
 
@@ -1632,6 +1661,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let atom = instruction.outputs()[position];
             let r#type = region.atoms()[atom.index()].r#type();
             let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
+
             let index = |value| {
                 Lowered::Array(Buffer {
                     owner: ValueId::new(region.id(), atom),
@@ -1639,10 +1669,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     r#type: r#type.clone(),
                 })
             };
+
             carries[position] = index(body.argument(0)?.as_ref());
+
             self.loop_body(&mut body, plan, source_body, &carries, induction)?;
+
             body.append_operation(scf::r#yield(&[], self.location)?)?;
             block.append_operation(scf::r#for(lower, upper, step, &[], false, body.try_into()?, self.location)?)?;
+
             carries[position] = index(upper);
         } else {
             let KernelOperation::Portable(ArrayIrOperation::While(operation)) = instruction.operation() else {
@@ -1681,6 +1715,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.location,
                 )?,
             )?;
+
             condition.append_operation(scf::condition(predicate, &[counter], self.location)?)?;
 
             let mut body = self.mlir_context.block(&[(index_type, self.location)]);
@@ -1688,6 +1723,7 @@ impl<'c, 't> Lowering<'c, 't> {
             self.loop_body(&mut body, plan, source_body, &carries, None)?;
             let one = self.index(&mut body, 1)?;
             let next_counter = append(&mut body, arith::addi(counter, one, self.location)?)?;
+
             body.append_operation(scf::r#yield(&[next_counter], self.location)?)?;
             block.append_operation(scf::r#while(
                 &[initial],
@@ -1697,11 +1733,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?)?;
         }
+
         Ok(carries)
     }
 
-    /// Applies simultaneous updates. A forwarded input can be overwritten by another carry, so preserve it
-    /// in the snapshot reserved by the storage plan. Only an exclusive update can reuse the entering storage.
+    /// Applies simultaneous updates. A forwarded input can be overwritten by another carry, so preserve it in the
+    /// snapshot reserved by the storage plan. Only an exclusive update can reuse the entering storage.
     fn loop_body<Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1728,6 +1765,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.copy(block, &source, carry.array())?;
             }
         }
+
         Ok(())
     }
 
@@ -1817,24 +1855,30 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::index_castui(clamped, self.mlir_context.index_type(), self.location)?)?
                     }
                 };
+
                 let mut starts = vec![self.index(block, 0)?; source.shape.len()];
                 starts[*axis] = index;
+
                 let mut shape = source.shape.clone();
                 shape[*axis] = 1;
+
                 let mut result = self.window(block, source, &starts, &shape)?;
                 result.shape.remove(*axis);
                 result.strides.remove(*axis);
+
                 let selected_valid = result.valid_extents.remove(*axis);
                 let zero = self.index(block, 0)?;
                 let selected = append(
                     block,
                     arith::cmpi(selected_valid, zero, arith::IntegerComparisonPredicate::NotEqual, self.location)?,
                 )?;
+
                 result.predicate = Some(if let Some(predicate) = result.predicate {
                     append(block, arith::andi(predicate, selected, self.location)?)?
                 } else {
                     selected
                 });
+
                 Ok(result)
             }
         }
@@ -1936,12 +1980,11 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
                 reason: "runtime type checks require native failure propagation".to_owned(),
             });
         }
-
-        // This rejects every cast, including the unchecked identity and layout casts that transforms stage through
-        // `CastOperation::bind_unchecked` (e.g., when a tangent is rebound at its primal's type), so transformed
-        // kernel bodies that acquire one are unsupported until the native lowering handles casts.
         KernelOperation::Portable(ArrayIrOperation::Cast(_))
         | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Cast(_))) => {
+            // This rejects every cast, including the unchecked identity and layout casts that transforms stage through
+            // `CastOperation::bind_unchecked` (e.g., when a tangent is rebound at its primal's type), so transformed
+            // kernel bodies that acquire one are unsupported until the native lowering handles casts.
             return Err(Error::Unsupported {
                 operation: "cast",
                 reason: "casts are not supported by the baseline scalar lowering".to_owned(),
@@ -1997,13 +2040,16 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
             else {
                 unreachable!()
             };
+
             if update.data_type() != reference.referent().data_type() {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
                     reason: "updates require the element type of their reference".to_owned(),
                 });
             }
+
             let addition = ArrayOperation::Add(AddOperation::new());
+
             arrays::validate(&addition, &[update.clone(), update.clone()], update).map_err(|error| match error {
                 Error::Unsupported { reason, .. } => Error::Unsupported { operation: operation.name(), reason },
                 error => error,
@@ -2011,18 +2057,21 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
         }
         KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(atomic)) => {
             let entry = definition.body().entry_region_ref();
+
             if instruction_id.region() != entry.id() || !atomic.transforms().is_empty() {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
                     reason: "atomic addition requires an untransformed kernel parameter in the entry region".to_owned(),
                 });
             }
+
             let Some(index) = entry.input_ids().iter().position(|input| *input == instruction.inputs()[0]) else {
                 return Err(Error::Unsupported {
                     operation: operation.name(),
                     reason: "atomic addition requires a global kernel parameter".to_owned(),
                 });
             };
+
             let parameter = &definition.operation().parameters()[index];
             if parameter.access() != KernelParameterAccess::ReadWrite
                 || !definition.references().parameter(index).unwrap().is_atomic_only()
@@ -2118,6 +2167,7 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
             });
         }
     }
+
     Ok(())
 }
 
@@ -2127,6 +2177,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayElement, AssertOperation, CastOperation, CompareOperation, ComparisonDirection, Condition,
         ConditionOperation, Context as CoreContext, Dimension, DimensionBounds, DimensionFromScalarOperation,
