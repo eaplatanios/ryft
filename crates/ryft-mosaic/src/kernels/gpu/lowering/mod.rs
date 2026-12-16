@@ -1,16 +1,18 @@
 //! Cooperative lowering of a verified kernel into a CUDA thread block or a pair of clustered blocks.
 //!
-//! [`validate`] checks each operation and its access requirements. [`validation`] plans storage, loop carries and
-//! native matrix transfers. [`module()`] uses the same [`Plan`] to lay out the launch arguments, build the body and
-//! [simulate](CtaSynchronization::simulate) the recorded communication before [serialization](serialize).
+//! The [compiler](crate::kernels::gpu::Compiler) checks each operation and its access requirements, then plans storage,
+//! loop carries and native matrix transfers. It uses that plan to assign each kernel parameter a
+//! [native buffer slot](crate::kernels::gpu::CompiledKernel::parameter_slots) and build the kernel body.
 //!
-//! [`Lowering::grid`] decodes parallel axes from the launch index and nests loops for sequential axes. Each logical
-//! program resolves its parameter windows before entering the body. [`dimensions`] lowers the block mappings and
-//! index arithmetic. [`arrays`] distributes independent result elements across threads at a stride of one block.
-//! A thread that owns no elements still participates in the barriers that publish results to its peers.
+//! Each logical program decodes parallel axes from the launch index and loops over sequential axes. At each grid
+//! point, the block mappings select a window of each parameter before the body runs. Threads compute independent
+//! output elements at a stride of one block. A thread that owns no elements still participates in the barriers that
+//! publish outputs to its peers.
 //!
-//! [`memory`] handles asynchronous copies and their completion tokens. [`mma`], [`nvfp4`] and [`tmem`] pack operands
-//! for their respective native instructions. [`mod@module`] owns the runtime argument layout and bytecode format.
+//! Lowering tracks asynchronous copies and their completion tokens and packs matrix inputs for native instructions.
+//! Before serialization, the compiler simulates communication within a [block](CtaSynchronization::simulate)
+//! or [cluster](CtaSynchronization::simulate_cluster). Use [`Compiler::module`](crate::kernels::gpu::Compiler::module)
+//! to inspect the MLIR, including the host entry point that loads the input and output buffer pointers.
 //!
 //! # Reference Access
 //!
@@ -88,11 +90,11 @@ pub(super) struct Plan {
     /// The entering array that can hold an elementwise sum in its own loop body.
     accumulators: HashMap<ValueId, AtomId>,
 
-    /// Native arguments in logical-input then logical-output order, retaining alias duplicates.
-    argument_types: Vec<ArrayType>,
+    /// Input buffer types followed by output buffer types, including both entries for each read-write parameter.
+    buffer_types: Vec<ArrayType>,
 
-    /// Native argument slot of each body reference parameter.
-    parameter_slots: Vec<usize>,
+    /// Index into [`Self::buffer_types`] for each kernel parameter, before inserting assertion tokens.
+    buffer_indices: Vec<usize>,
 
     /// Conservative aligned byte count for all private storage.
     shared_memory_bytes: usize,
@@ -166,8 +168,8 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     Plan::new(kernel, target, options, schedule)
 }
 
-/// Builds and simulates a verified kernel. Returns the MLIR module, the physical argument types, the argument
-/// slot for each parameter and the shared memory requirement in bytes, including alignment padding.
+/// Builds and simulates a verified kernel. Returns the MLIR module, the buffer types, the native slot for each kernel
+/// parameter and the shared memory requirement in bytes, including alignment padding.
 pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
     mlir_context: &'c Context<'t>,
     kernel: &VerifiedKernel<'_, Extension>,
@@ -184,8 +186,8 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
     // XLA inserts the ordered assertion token between the input and output buffers.
     let has_assertions = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
     let input_count = call.parameter_input_types().count();
-    let arguments = plan
-        .argument_types
+    let buffer_layout = plan
+        .buffer_types
         .iter()
         .enumerate()
         .map(|(index, r#type)| (index + usize::from(has_assertions && index >= input_count), r#type.clone()))
@@ -195,10 +197,10 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         mlir_context,
         target,
         "ryft_kernel",
-        &arguments,
+        &buffer_layout,
         &shared_types,
         &shared_alignments,
-        &plan.tma_copies.iter().map(|copy| plan.parameter_slots[copy.source_parameter()]).collect::<Vec<_>>(),
+        &plan.tma_copies.iter().map(|copy| plan.buffer_indices[copy.source_parameter()]).collect::<Vec<_>>(),
         [parallel_count.max(1) * target.blocks_per_cluster() as usize, 1, 1],
         |block, globals, shared, descriptors| {
             if parallel_count == 0 {
@@ -315,8 +317,8 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             Ok(())
         },
     )?;
-    let parameter_slots = plan.parameter_slots.iter().map(|slot| arguments[*slot].0).collect();
-    Ok((module, plan.argument_types, parameter_slots, plan.shared_memory_bytes))
+    let parameter_slots = plan.buffer_indices.iter().map(|&index| buffer_layout[index].0).collect();
+    Ok((module, plan.buffer_types, parameter_slots, plan.shared_memory_bytes))
 }
 
 /// Matrix transfers and physical operand placement. Other values retain separate storage.
@@ -344,7 +346,7 @@ struct Buffer<'c, 't> {
     /// Canonical owner shared by every alias of an allocation.
     owner: ValueId,
 
-    /// Physical storage or the operands needed to calculate an element on demand.
+    /// Physical storage or the inputs needed to calculate an element on demand.
     storage: Storage<'c, 't>,
 
     /// Logical shape, element type, and placement constraints.
@@ -376,7 +378,7 @@ impl<'c, 't> Buffer<'c, 't> {
 /// Representation chosen by the checked resource plan.
 #[derive(Clone)]
 enum Storage<'c, 't> {
-    /// One native argument buffer, including an aliased input and result.
+    /// A global input or output buffer. A read-write parameter uses its aliased output buffer.
     Global(KernelValue<'c, 't>),
 
     /// A workgroup allocation for a materialized array or a scratch reference.
@@ -766,16 +768,16 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let mut inputs = Vec::new();
-        for (parameter_index, (parameter, slot)) in call.parameters().iter().zip(&plan.parameter_slots).enumerate() {
+        for (index, (parameter, &buffer_index)) in call.parameters().iter().zip(&plan.buffer_indices).enumerate() {
             let starts = self.mapping(block, parameter.mapping(), coordinates)?;
             let root = self.reference(
                 block,
                 Buffer {
                     owner: ValueId::new(
                         kernel.definition().body().entry_region_ref().id(),
-                        kernel.definition().body().input_ids()[parameter_index],
+                        kernel.definition().body().input_ids()[index],
                     ),
-                    storage: Storage::Global(globals[*slot]),
+                    storage: Storage::Global(globals[buffer_index]),
                     r#type: parameter.r#type().into_owned(),
                 },
             )?;
@@ -1142,7 +1144,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     ArrayIrValue::Reference(_) => {
                         return Err(Error::Unsupported {
                             operation: "constant",
-                            reason: "captured references are not kernel arguments".to_owned(),
+                            reason: "a captured reference must be passed as a kernel parameter".to_owned(),
                         });
                     }
                 });
@@ -1161,7 +1163,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(region.output_ids().iter().map(|id| values[id.index()].clone().unwrap()).collect())
     }
 
-    /// Resolves the instruction's physical operands and binds its results to the enclosing region.
+    /// Resolves the instruction's inputs and binds its outputs in the enclosing region.
     fn instruction<Extension: KernelExtension + Into<GpuOperation>>(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1284,8 +1286,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![Lowered::Array(output().clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
-                let operands = inputs.iter().map(Lowered::dimension).collect::<Vec<_>>();
-                vec![Lowered::Dimension(self.dimension(block, operation, &operands)?)]
+                let dimensions = inputs.iter().map(Lowered::dimension).collect::<Vec<_>>();
+                vec![Lowered::Dimension(self.dimension(block, operation, &dimensions)?)]
             }
             KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
                 let extent = inputs[0].array().r#type.shape().dimensions()[operation.axis()].value().unwrap();
@@ -1614,7 +1616,7 @@ impl<'c, 't> Lowering<'c, 't> {
 
         if let Some((position, range)) = counted {
             // An empty or truncated range still returns its final induction value. Every thread sees the same `I64`
-            // argument. Neither the source predicate nor the unit increment needs a CTA barrier.
+            // block argument. Neither the source predicate nor the unit increment needs a CTA barrier.
             let lower = self.literal(block, DataType::I64, range.start as u64)?;
             let upper = self.literal(block, DataType::I64, range.end as u64)?;
             let step = self.literal(block, DataType::I64, 1)?;
@@ -2241,7 +2243,7 @@ mod tests {
         names
     }
 
-    /// Renders the launch body without the host argument unpacking or block argument list.
+    /// Renders the launch body without the host buffer loads or block argument list.
     fn launch_body(module: &Module<'_, '_>) -> String {
         let launch = operations(module)
             .into_iter()
@@ -2726,7 +2728,7 @@ mod tests {
         // Implicit promotion cannot change the reference element type. A matching type must still support addition.
         for (data_type, reason) in [
             (DataType::F32, "updates require the element type of their reference"),
-            (DataType::U8, "packed operand and scale storage supports only bit-preserving array operations"),
+            (DataType::U8, "packed data and scales support only bit-preserving array operations"),
         ] {
             let parameter =
                 KernelParameter::whole_array(ArrayType::new_static(data_type, [2]), KernelParameterAccess::ReadWrite)
@@ -3062,7 +3064,7 @@ mod tests {
         assert_eq!(definition.interpret(vec![Array::scalar(7i32).unwrap()], 1), Ok(vec![Array::scalar(7i32).unwrap()]));
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
-        let (module, arguments, slots, shared) = module(
+        let (module, buffer_types, slots, shared) = module(
             &mlir_context,
             &verified,
             &Target::new(9, 0).unwrap(),
@@ -3070,7 +3072,7 @@ mod tests {
             &KernelSchedule::default(),
         )
         .unwrap();
-        assert_eq!(arguments, vec![ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
+        assert_eq!(buffer_types, vec![ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(slots, vec![1]);
         assert_eq!(shared, 16);
         assert_eq!(
@@ -3116,7 +3118,7 @@ mod tests {
                 KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
             let verified = definition.verify().unwrap();
             let mlir_context = Context::new();
-            let (module, arguments, slots, shared) = module(
+            let (module, buffer_types, slots, shared) = module(
                 &mlir_context,
                 &verified,
                 &Target::new(9, 0).unwrap(),
@@ -3124,7 +3126,7 @@ mod tests {
                 &KernelSchedule::default(),
             )
             .unwrap();
-            assert_eq!(arguments, Vec::<ArrayType>::new());
+            assert_eq!(buffer_types, Vec::<ArrayType>::new());
             assert_eq!(slots, Vec::<usize>::new());
             assert_eq!(shared, 0);
             assert_eq!(control_snapshot(&module), expected);
@@ -4100,9 +4102,9 @@ mod tests {
             let verified = definition.verify().unwrap();
             let mlir_context = Context::new();
             let target = Target::new(9, 0).unwrap().with_blocks_per_cluster(blocks).unwrap();
-            let (module, arguments, slots, _) =
+            let (module, buffer_types, slots, _) =
                 module(&mlir_context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-            assert_eq!(arguments, vec![vector_type, scalar_type.clone(), scalar_type]);
+            assert_eq!(buffer_types, vec![vector_type, scalar_type.clone(), scalar_type]);
             assert_eq!(slots, vec![0, 2]);
             let mut atomics = 0;
             module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
@@ -4281,7 +4283,7 @@ mod tests {
             )
             .unwrap();
 
-            // The assertion token precedes the result. The cache argument aliases its initialized result buffer.
+            // The assertion token precedes the output. The cache parameter uses its aliased output buffer.
             assert_eq!(slots, vec![0, 1, 4]);
 
             // Shared buffers are launch block arguments. Only global stores count toward the two clipped tiles.

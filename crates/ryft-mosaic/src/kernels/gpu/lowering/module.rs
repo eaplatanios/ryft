@@ -1,7 +1,7 @@
 //! Builds and serializes the host and device code of a Mosaic GPU kernel.
 //!
 //! [`build`] constructs a host entry point named `{kernel_name}_mosaic_gpu`. It accepts an XLA stream token and an
-//! array of buffer pointers. Each argument retains its native slot through conversion to a flat memref. The host
+//! array of buffer pointers. Each buffer retains its native slot through conversion to a flat memref. The host
 //! initializes any TMA descriptors before launching the device body with its planned shared memory attributions.
 //!
 //! [`serialize`] outlines the launch, lowers NVGPU operations and prepares NVVM operations for the runtime. It then
@@ -30,25 +30,25 @@ pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 
 /// Builds a Mosaic GPU module using the native runtime's host buffer ABI.
 ///
-/// `body` receives the launch block, global argument memrefs, shared attribution memrefs, and TMA descriptor pointers
-/// in declaration order. Each `tma_sources` entry indexes `arguments`. The host captures its checked whole window
-/// descriptor by value through the pinned native Mosaic ABI. This function terminates the launch block.
+/// `body` receives the launch block, global buffer memrefs, shared attribution memrefs, and TMA descriptor pointers in
+/// declaration order. Each `tma_sources` entry indexes `buffer_layout`. The host captures the descriptor for each
+/// complete window by value through the pinned native Mosaic ABI. This function terminates the launch block.
 ///
 /// Block arguments 0–11 are `block_id.{x,y,z}`, `thread_id.{x,y,z}`, `grid_dim.{x,y,z}`, and `block_dim.{x,y,z}`.
 /// Clustered launches append cluster IDs and grid dimensions in clusters before shared attributions. Arguments 15–17
 /// lower to PTX `%nclusterid`, which counts clusters along each axis. Physical grid dimensions count CTAs and must be
 /// divisible by the target's cluster dimensions.
 ///
-/// Each global argument pairs its native pointer-array slot with its static dense row-major type. Untiled explicit
-/// row-major layouts are accepted. Global and shared memrefs are flat, with one element for scalar arrays.
-/// `shared_alignments` supplies one alignment per attribution. [`serialize`] transfers these alignments to the
-/// outlined kernel's shared memory globals.
+/// Each entry in `buffer_layout` pairs a slot in the native pointer array with the buffer's static, dense row-major
+/// type. Untiled explicit row-major layouts are accepted. Global and shared memrefs are flat, with one element for
+/// scalar arrays. `shared_alignments` supplies one alignment per attribution. [`serialize`] transfers the alignments
+/// to the outlined kernel's shared memory globals.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build<'c, 't, B>(
     mlir_context: &'c Context<'t>,
     target: &Target,
     kernel_name: &str,
-    arguments: &[(usize, ArrayType)],
+    buffer_layout: &[(usize, ArrayType)],
     shared_storage_types: &[ArrayType],
     shared_alignments: &[usize],
     tma_sources: &[usize],
@@ -63,13 +63,11 @@ where
         &[KernelValue<'c, 't>],
     ) -> Result<(), Error>,
 {
-    if arguments.len() > i32::MAX as usize
-        || arguments.iter().any(|(slot, _)| *slot > i32::MAX as usize)
+    if buffer_layout.len() > i32::MAX as usize
+        || buffer_layout.iter().any(|(slot, _)| *slot > i32::MAX as usize)
         || grid.iter().any(|size| *size == 0 || *size > i64::MAX as usize)
     {
-        return Err(Error::Invalid {
-            message: "kernel argument count or launch grid exceeds the native ABI".to_owned(),
-        });
+        return Err(Error::Invalid { message: "buffer layout or launch grid exceeds native ABI limits".to_owned() });
     }
     if !grid[0].is_multiple_of(target.blocks_per_cluster() as usize) {
         return Err(Error::Invalid { message: "physical grid must be divisible by the cluster dimensions".to_owned() });
@@ -138,7 +136,7 @@ where
         location,
     )?)?;
 
-    // The host entry point takes the XLA stream token followed by the kernel argument pointer array.
+    // The host entry point takes the XLA stream token followed by the array of buffer pointers.
     let mut function_block = mlir_context.block(&[(pointer_type, location), (pointer_type, location)]);
     let token_pointer = function_block.argument(0)?.as_ref();
     let buffers = function_block.argument(1)?.as_ref();
@@ -146,9 +144,9 @@ where
     let token =
         append(&mut function_block, builtin::unrealized_conversion_cast(&[token_pointer], &[token_type], location)?)?;
 
-    let mut memrefs = Vec::with_capacity(arguments.len());
-    for (index, r#type) in arguments {
-        memrefs.push(kernel_argument(mlir_context, &mut function_block, buffers, *index, r#type, location)?);
+    let mut globals = Vec::with_capacity(buffer_layout.len());
+    for (slot, r#type) in buffer_layout {
+        globals.push(kernel_argument(mlir_context, &mut function_block, buffers, *slot, r#type, location)?);
     }
 
     let mut dimensions = Vec::with_capacity(6);
@@ -188,11 +186,11 @@ where
         &mut function_block,
         &mut launch_block,
         buffers,
-        arguments,
+        buffer_layout,
         tma_sources,
         location,
     )?;
-    body(&mut launch_block, &memrefs, &shared, &descriptors)?;
+    body(&mut launch_block, &globals, &shared, &descriptors)?;
     launch_block.append_operation(gpu::terminator(location)?)?;
 
     let mut launch = function_block.append_operation(gpu::launch(
@@ -412,7 +410,7 @@ fn tma_descriptors<'c, 't>(
     block: &mut DetachedBlock<'c, 't>,
     launch: &mut DetachedBlock<'c, 't>,
     buffers: KernelValue<'c, 't>,
-    arguments: &[(usize, ArrayType)],
+    buffer_layout: &[(usize, ArrayType)],
     sources: &[usize],
     location: UnknownLocationRef<'c, 't>,
 ) -> Result<Vec<KernelValue<'c, 't>>, Error> {
@@ -448,9 +446,9 @@ fn tma_descriptors<'c, 't>(
     let one = constant(block, 1)?;
     let storage = append(block, llvm::alloca(one, storage_type, pointer_type, Some(64), false, location)?)?;
     for (index, &source) in sources.iter().enumerate() {
-        let (slot, r#type) = arguments.get(source).ok_or_else(|| Error::Invalid {
-            message: "the TMA source parameter exceeds the native argument list".to_owned(),
-        })?;
+        let (slot, r#type) = buffer_layout
+            .get(source)
+            .ok_or_else(|| Error::Invalid { message: "the TMA source buffer index is out of bounds".to_owned() })?;
         validate_tma_type(r#type)?;
 
         let shape = r#type.static_shape().unwrap();
@@ -552,10 +550,10 @@ mod tests {
             &[16],
             &[],
             [2, 1, 1],
-            |block, arguments, shared, _descriptors| {
-                assert_eq!(arguments.len(), 2);
-                assert_eq!(arguments[0].r#type()?.to_string(), "memref<1xi32>");
-                assert_eq!(arguments[1].r#type()?.to_string(), "memref<6xf32>");
+            |block, globals, shared, _descriptors| {
+                assert_eq!(globals.len(), 2);
+                assert_eq!(globals[0].r#type()?.to_string(), "memref<1xi32>");
+                assert_eq!(globals[1].r#type()?.to_string(), "memref<6xf32>");
                 assert_eq!(shared.len(), 1);
                 assert_eq!(shared[0].r#type()?.to_string(), "memref<6xf32, 3>");
                 assert_eq!(block.arguments().count(), 13);
@@ -598,8 +596,8 @@ mod tests {
             &[16],
             &[],
             [4, 1, 1],
-            |block, arguments, shared, _| {
-                assert_eq!(arguments.len(), 0);
+            |block, globals, shared, _| {
+                assert_eq!(globals.len(), 0);
                 assert_eq!(block.arguments().count(), 19);
                 assert_eq!(block.argument(18)?.as_ref(), shared[0]);
                 assert_eq!(block.argument(12)?.r#type()?.to_string(), "index");
@@ -633,12 +631,12 @@ mod tests {
             });
         assert!(matches!(
             result,
-            Err(Error::Invalid { message }) if message == "kernel argument count or launch grid exceeds the native ABI",
+            Err(Error::Invalid { message }) if message == "buffer layout or launch grid exceeds native ABI limits",
         ));
     }
 
     #[test]
-    fn test_build_rejects_invalid_argument_slot() {
+    fn test_build_rejects_invalid_buffer_slot() {
         let mlir_context = Context::new();
         let result = build(
             &mlir_context,
@@ -653,7 +651,7 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Invalid { message }) if message == "kernel argument count or launch grid exceeds the native ABI",
+            Err(Error::Invalid { message }) if message == "buffer layout or launch grid exceeds native ABI limits",
         ));
     }
 
@@ -772,14 +770,14 @@ mod tests {
             &[16],
             &[],
             [1, 1, 1],
-            |block, arguments, shared, _descriptors| {
+            |block, globals, shared, _descriptors| {
                 let index = append(
                     block,
                     arith::constant(mlir_context.integer_attribute(mlir_context.index_type(), 0), location)?,
                 )?;
                 let token = append(
                     block,
-                    nvgpu::device_async_copy(shared[0], &[index], arguments[0], &[index], 1, None, false, location)?,
+                    nvgpu::device_async_copy(shared[0], &[index], globals[0], &[index], 1, None, false, location)?,
                 )?;
                 let group = append(block, nvgpu::device_async_create_group(&[token], location)?)?;
                 block.append_operation(nvgpu::device_async_wait(group, Some(0), location)?)?;
@@ -827,7 +825,7 @@ mod tests {
         .unwrap();
         assert!(module.verify().unwrap());
 
-        // The descriptor order differs from both parameter order and the slots in the host pointer array.
+        // The descriptors use buffer indices 1 and 0, which map to native slots 5 and 2.
         let mut stores = Vec::new();
         let mut calls = Vec::new();
         let mut capture = None;

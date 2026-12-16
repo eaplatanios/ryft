@@ -410,9 +410,9 @@ impl CtaSynchronization {
         })
     }
 
-    /// Records one operation for one thread. The CTA budget is 65,536 units. Each event costs at least one unit
-    /// and each of its selections may span at most 4,096 contiguous ranges. A fragmented selection costs one
-    /// unit per range in the event's most fragmented operand. Validation failures leave the recording unchanged.
+    /// Records one operation for one thread. The CTA budget is 65,536 units. Each selection may span at most 4,096
+    /// contiguous ranges. An event costs one unit per range in its most fragmented selection, with a minimum cost of
+    /// one unit. Validation failures leave the recording unchanged.
     ///
     /// # Errors
     ///
@@ -430,9 +430,9 @@ impl CtaSynchronization {
         self.record_threads(thread as usize..thread as usize + 1, instruction, event)
     }
 
-    /// Records an operation with identical arguments in every thread. Commit, wait, barrier and WGMMA events consume
-    /// one budget unit per warp. Accesses still cost one unit per thread because replay checks each reader
-    /// independently against the live reservations and access history.
+    /// Records the same event in every thread. Commit, wait, barrier and WGMMA events consume one budget unit per warp.
+    /// Accesses still cost one unit per thread because replay checks each reader independently against the live
+    /// reservations and access history.
     pub(super) fn record_uniform(
         &mut self,
         instruction: InstructionId,

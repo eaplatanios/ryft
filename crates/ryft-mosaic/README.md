@@ -97,10 +97,10 @@ For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` 
 manual mesh axis and only the local inputs. Select the Mosaic compiler with `KernelCompilerBinding::new` and
 `MosaicGpuCustomCallAdapter`.
 
-XLA moves inputs to each receiving device before Mosaic runs. It routes peer outputs after the local call. For a gather
-the first result contains every rank's rows, followed by the declared outputs. The local body uses ordinary device
-buffers and must pass the same admission checks as a single-device kernel. The runtime does not expose remote pointers
-to the kernel.
+XLA moves inputs to each receiving device before Mosaic runs. It routes peer outputs after the local call. For a gather,
+the first output contains every rank's rows. The declared outputs follow it. The local body uses ordinary device buffers
+and must pass the same admission checks as a single-device kernel. The runtime does not expose remote pointers to the
+kernel.
 
 ## Staging GPU Operations
 
@@ -176,14 +176,14 @@ keeps both groups in flight until the matrix wait. All warps share the copies by
 warps with `KernelSchedule::with_producer_warps` to reserve the last warps for copies while warp zero issues the matrix
 instructions. Check the compiler report before relying on a choice.
 
-A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate two
-pairs of input buffers and reuse the same operand storage and completion barrier after each wait. Changes of shape can
-require more storage.
+A longer series increases the staged program size. Consecutive, equally shaped products using these reads alternate
+between two pairs of input buffers and reuse the storage for the packed matrices and the completion barrier after each
+wait. Changes of shape can require more storage.
 
-For a grid of products, map the row coordinate to the left operand and the column coordinate to the right. With complete
-tiles, the compiler can pack a single-use read directly from the input and write the final result directly to the
-output. The physical row length must be a multiple of the tile width. The compiler keeps a separate buffer for a clipped
-output so it can mask the final store.
+For a grid of products, map the row coordinate to the left-hand side input and the column coordinate to the right-hand
+side input. With complete tiles, the compiler can pack a single-use read directly from the input buffer and write the
+final product directly to the output buffer. The physical row length must be a multiple of the tile width. The compiler
+keeps a separate buffer for a clipped output so it can mask the final store.
 
 For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. This
 standalone helper accepts four previously loaded matrices and stages one accumulation after the initial product.
@@ -228,10 +228,10 @@ another's values.
 
 ### Array Operations and Control Flow
 
-Inputs require specialized shapes and dense row-major storage. The compiler checks each operation against its operand
-types and layout. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
-accumulation. The scalar path widens each operand before multiplying. Native instructions can change the order of
-accumulation and rounding. Support for packed `U8` operands and scale storage does not imply general arithmetic on them.
+Inputs require specialized shapes and dense row-major storage. The compiler checks the input types and layouts of each
+operation. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
+accumulation. The scalar path widens each input before multiplying. Native instructions can change the order of
+accumulation and rounding. Support for packed `U8` inputs and scale storage does not imply general arithmetic on them.
 
 Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
 with a non-empty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
@@ -241,7 +241,7 @@ to clamp the result. Exponential and reciprocal square root accept default and h
 tolerances are unsupported.
 
 Floating-point minimum and maximum propagate NaNs, but the result can have a different NaN payload. A bitcast after
-either operation can expose this difference. Use `select` to preserve the chosen operand's bits when a predicate already
+either operation can expose this difference. Use `select` to preserve the chosen input's bits when a predicate already
 determines which value to keep.
 
 A window mask follows slices, dynamic indices and batch axes. Selecting a padded row invalidates every element of that
@@ -274,9 +274,8 @@ for the conditions on TMA, loop copies, atomic accumulation and cluster communic
 ### Resource Limits and Scheduling
 
 The compiler accounts for private allocations, temporary arrays and alignment gaps when checking the shared memory
-budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and physical
-argument layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache
-keys.
+budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and native buffer
+layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache keys.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count for
 warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A warpgroup product

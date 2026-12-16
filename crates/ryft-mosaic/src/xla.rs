@@ -17,7 +17,7 @@
 //!
 //! Use [`stage_peer_kernel`](ryft_xla::KernelStagingContext::stage_peer_kernel) inside a manual
 //! [`shard_map`](ryft_core::shard_map()) for a portable [`PeerKernel`](ryft_kernels::PeerKernel). XLA materializes peer
-//! inputs before the local custom call and routes peer results afterward. This keeps the native buffer ABI unchanged
+//! inputs before the local custom call and routes peer outputs afterward. This keeps the native buffer ABI unchanged
 //! and makes remote consumers visible to XLA's buffer assignment. The native collective barrier precedes the launch,
 //! so it cannot guarantee that local storage remains live through the last remote read.
 
@@ -53,7 +53,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
     fn custom_call(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
-        output: &CompiledKernel,
+        compiled: &CompiledKernel,
     ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
         if !logical.prefetch_types().is_empty() {
@@ -63,20 +63,20 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
             });
         }
 
-        let inputs = logical.parameter_input_types().cloned().collect::<Vec<_>>();
-        let outputs = logical.parameter_output_types().cloned().collect::<Vec<_>>();
+        let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        let output_types = logical.parameter_output_types().cloned().collect::<Vec<_>>();
         let has_assertion = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
 
         // The ordered assertion token occupies one input slot before the array outputs. Check the compiler's
         // slot mapping independently because the adapter accepts previously compiled artifacts.
-        let output_offset = inputs.len() + usize::from(has_assertion);
-        let slots = logical.parameter_slots().map(|(input, output)| match output {
+        let output_offset = input_types.len() + usize::from(has_assertion);
+        let parameter_slots = logical.parameter_slots().map(|(input, output)| match output {
             Some(index) => output_offset + index,
             None => input.unwrap(),
         });
 
-        if output.argument_types().iter().ne(inputs.iter().chain(&outputs))
-            || output.parameter_slots().iter().copied().ne(slots)
+        if compiled.buffer_types().iter().ne(input_types.iter().chain(&output_types))
+            || compiled.parameter_slots().iter().copied().ne(parameter_slots)
         {
             return Err(KernelCallError::Invalid {
                 message: "Mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
@@ -85,27 +85,27 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
 
         logical.validate_dense_row_major_buffers("Mosaic GPU")?;
 
-        if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != output.semantic_hash() {
+        if Sha256::digest(kernel.definition().semantic_key()?).as_slice() != compiled.semantic_hash() {
             return Err(KernelCallError::Invalid {
                 message: "Mosaic GPU source differs from the verified kernel definition".to_owned(),
             });
         }
 
-        if output.module().is_empty() || Sha256::digest(output.module()).as_slice() != output.hash() {
+        if compiled.module().is_empty() || Sha256::digest(compiled.module()).as_slice() != compiled.hash() {
             return Err(KernelCallError::Invalid {
                 message: "Mosaic GPU binary source does not match its native cache hash".to_owned(),
             });
         }
 
-        if output.shared_memory_bytes() > output.target().maximum_shared_memory_bytes() {
+        if compiled.shared_memory_bytes() > compiled.target().maximum_shared_memory_bytes() {
             return Err(KernelCallError::Invalid {
                 message: "Mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
             });
         }
 
-        let mut operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, outputs)
-            .with_attribute("module", output.module())
-            .with_attribute("kernel_hash", output.hash().as_slice())
+        let mut operation = CustomCallOperation::new(MOSAIC_GPU_FFI_TARGET, output_types)
+            .with_attribute("module", compiled.module())
+            .with_attribute("kernel_hash", compiled.hash().as_slice())
             .with_attribute("uses_xla_collective_metadata", false)
             .with_attribute("use_custom_barrier", false);
 
@@ -258,10 +258,10 @@ mod tests {
     fn test_mosaic_gpu_custom_call_adapter_custom_call() {
         let definition = scalar_definition();
         let verified = definition.verify().unwrap();
-        let output = verified
+        let compiled = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
-        let operation = MosaicGpuCustomCallAdapter.custom_call(&verified, &output).unwrap();
+        let operation = MosaicGpuCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
         assert_eq!(operation.target_name(), MOSAIC_GPU_FFI_TARGET);
         assert_eq!(operation.output_types(), &[ArrayType::scalar(DataType::I32)]);
         assert_eq!(
@@ -275,8 +275,8 @@ mod tests {
         assert_eq!(
             operation.attributes(),
             &[
-                ("module".to_owned(), CustomCallAttribute::Bytes(output.module().to_vec())),
-                ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(output.hash().to_vec())),
+                ("module".to_owned(), CustomCallAttribute::Bytes(compiled.module().to_vec())),
+                ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(compiled.hash().to_vec())),
                 ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
             ],
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_peer_exchange() {
         /// Sends the local array and returns its difference from the remote array. XLA supplies the remote input
-        /// and routes the first result. The adapter must reorder the interleaved references so inputs precede outputs.
+        /// and routes the first output. The adapter maps interleaved parameters to input buffers followed by outputs.
         #[kernel(crate = "ryft_kernels")]
         fn exchange(
             #[input(data_type = F32, rank = 1)] local: &Array,
@@ -306,7 +306,7 @@ mod tests {
             .compile(&Compiler, &Target::new(10, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
         let operation = MosaicGpuCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
-        assert_eq!(compiled.argument_types(), vec![vector.clone(); 4]);
+        assert_eq!(compiled.buffer_types(), vec![vector.clone(); 4]);
         assert_eq!(compiled.parameter_slots(), &[0, 2, 1, 3]);
         assert_eq!(operation.output_types(), &[vector.clone(), vector]);
         assert!(operation.input_output_aliases().is_empty());
@@ -329,11 +329,11 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
         let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
-        let output = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
-        assert_eq!(output.parameter_slots(), &[2]);
+        let compiled = verified.compile(&Compiler, &target, &options, &schedule).unwrap();
+        assert_eq!(compiled.parameter_slots(), &[2]);
 
         let custom_call =
-            KernelCustomCall::from_output(&verified, &configuration, &output, &MosaicGpuCustomCallAdapter).unwrap();
+            KernelCustomCall::from_output(&verified, &configuration, &compiled, &MosaicGpuCustomCallAdapter).unwrap();
         assert_eq!(custom_call.operation().effect_class(), Some(EffectClass::OrderedAssertion));
         assert!(custom_call.operation().has_side_effect());
     }
@@ -343,13 +343,13 @@ mod tests {
         let definition = scalar_definition();
         let verified = definition.verify().unwrap();
         let other = copy_definition(ArrayType::scalar(DataType::F32));
-        let output = other
+        let compiled = other
             .verify()
             .unwrap()
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
         assert!(matches!(
-            MosaicGpuCustomCallAdapter.custom_call(&verified, &output),
+            MosaicGpuCustomCallAdapter.custom_call(&verified, &compiled),
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU host buffer ABI differs from the logical kernel boundary",
         ));
@@ -374,10 +374,10 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
         let configuration = Compiler.configuration_key(&target, &options, &schedule).unwrap();
-        let output = doubling.verify().unwrap().compile(&Compiler, &target, &options, &schedule).unwrap();
+        let compiled = doubling.verify().unwrap().compile(&Compiler, &target, &options, &schedule).unwrap();
         let verified = identity.verify().unwrap();
         assert!(matches!(
-            KernelCustomCall::from_output(&verified, &configuration, &output, &MosaicGpuCustomCallAdapter),
+            KernelCustomCall::from_output(&verified, &configuration, &compiled, &MosaicGpuCustomCallAdapter),
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU source differs from the verified kernel definition",
         ));

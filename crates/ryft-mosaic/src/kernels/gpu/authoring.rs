@@ -69,9 +69,9 @@ where
     with_tmem_accumulator(left, right, |_| Ok(()))
 }
 
-/// Accumulates a non-empty sequence of matrix products in argument order using one tensor memory allocation. For
-/// example, `tmem_matmul_sum([&a, &c], [&b, &d])` computes `a × b + c × d`. Every pair must meet the [`tmem_matmul`]
-/// requirements and produce the same output shape.
+/// Accumulates `left[i] × right[i]` in increasing index order using one tensor memory allocation. For example,
+/// `tmem_matmul_sum([&a, &c], [&b, &d])` computes `a × b + c × d`. The sequence must be non-empty and each pair must
+/// meet the [`tmem_matmul`] requirements and produce the same output shape.
 ///
 /// The array length is fixed at staging time. Each subsequent pair loads between the previous product's commit and
 /// wait. Native lowering requires these reads to qualify for prefetch as described in [`with_tmem_accumulator`]. Use

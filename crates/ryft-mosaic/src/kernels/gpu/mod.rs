@@ -37,13 +37,13 @@
 //! # Native Instruction Selection
 //!
 //! [`Options::with_mma`] selects [`Mma::Wgmma`] for compatible portable dot and scaled dot operations. The latter
-//! requires `BF16` operands and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
+//! requires `BF16` matrices and scales so packing can preserve the canonical `BF16` multiplication rounding. Explicit
 //! [`GpuOperation`] values retain their own numerical and storage contracts through tracing and executable caching.
-//! In particular, packed `NVFP4` operands require their own extension, separate from portable scaled dot operations.
+//! In particular, packed `NVFP4` inputs require their own extension, separate from portable scaled dot operations.
 //!
 //! Each instruction family has its own admission rules:
 //!
-//!   | Family            | Compute Capability | Threads per Block | Main Operand Contract             |
+//!   | Family            | Compute Capability | Threads per Block | Requirements                      |
 //!   | ----------------- | ------------------ | ----------------- | --------------------------------- |
 //!   | WGMMA             | 9.0                | 128               | `F16`/`BF16`, `F32` accumulation  |
 //!   | `NVFP4` warp MMA  | 12.0, 12.1         | 32                | Packed `E2M1`, `E4M3` scales      |
@@ -67,8 +67,8 @@
 //! 4- and 8-byte elements, plus aligned `F16` or `BF16` pairs with scalar cleanup of a final unpaired element.
 //!
 //! A bounded loop directly in the entry region can copy complete contiguous `F32`, `F16` or `BF16` tiles from a
-//! read-only input. After any static leading indices, one scalar `I64` index selects the tile along the next leading
-//! axis. Each iteration copies into whole scratch buffers allocated in the body and waits for all copies before reuse.
+//! read-only parameter. After any static leading indices, a scalar `I64` index selects the tile along the next axis.
+//! Each iteration copies into whole scratch buffers allocated in the body and waits for all copies before reuse.
 //! The compiler provides 16-byte alignment even when the buffer requests less. This requires one block per cluster,
 //! a body without nested regions or extensions, ordinary copies and scalar dot lowering.
 //!
@@ -81,7 +81,7 @@
 //! Release tensor memory references after committing and waiting for their tokens. Physical widths, including
 //! rounded scale storage, cannot increase within a block, even across releases. A repeated sequential grid therefore
 //! requires equal widths. For two-block scaled products, each block packs its own 128 rows of left scales and all
-//! right scales. Use separate allocations for the two operands. The compiler checks the communication events
+//! right scales. Use separate allocations for the two scale arrays. The compiler checks the communication events
 //! recorded during lowering through [`synchronization`].
 
 use std::num::NonZeroUsize;
@@ -400,13 +400,12 @@ impl Default for Options {
 
 /// Checked binary compiler input and the native host buffer ABI derived from a verified kernel.
 ///
-/// Native buffer order is every logical input followed by every logical result, retaining aliased duplicates.
-/// A body with ordered assertions reserves a token slot after the inputs and another after the results. Tokens carry
-/// no array storage and are omitted from [`Self::argument_types`], but are counted in [`Self::parameter_slots`].
-/// Read-only parameters use their input slot and mutable parameters use their result slot. No runtime pointer, client,
-/// executable, or XLA-owned envelope is stored here. The binary module is hashed exactly as consumed by Mosaic.
-/// With the `xla` feature, the compiler also records the identity of the verified definition so that the adapter
-/// can distinguish kernels with the same buffer layout.
+/// [`Self::buffer_types`] lists input and output buffer types in native order. [`Self::parameter_slots`] maps each
+/// [kernel parameter](ryft_kernels::KernelParameter) to the slot it uses in the native array of buffer pointers.
+///
+/// The compiler hashes the exact module bytes consumed by Mosaic. With the `xla` feature, it also records the identity
+/// of the verified definition so the adapter can distinguish kernels with the same buffer layout. The compiled kernel
+/// stores no runtime pointers, client, executable, or XLA-owned envelope.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
     /// Versioned binary Mosaic GPU source.
@@ -422,10 +421,10 @@ pub struct CompiledKernel {
     /// Architecture and thread membership used to compile the kernel.
     target: Target,
 
-    /// Array input and result types in native order, excluding assertion tokens.
-    argument_types: Vec<ArrayType>,
+    /// Input and output buffer types in native order, excluding assertion tokens.
+    buffer_types: Vec<ArrayType>,
 
-    /// Native slot selecting each logical body reference.
+    /// Native buffer slot for each kernel parameter in declaration order.
     parameter_slots: Vec<usize>,
 
     /// Conservative CTA-local storage bound, including alignment gaps and instruction transport allocations.
@@ -458,13 +457,20 @@ impl CompiledKernel {
         &self.target
     }
 
-    /// Returns array inputs followed by results, retaining aliases and excluding assertion tokens.
+    /// Returns the input buffer types followed by the output buffer types. A read-write parameter has both an input
+    /// and an output entry, even when they share storage. This slice omits assertion tokens, so the native slots in
+    /// [`Self::parameter_slots`] cannot always be used to index it.
     #[inline]
-    pub fn argument_types(&self) -> &[ArrayType] {
-        &self.argument_types
+    pub fn buffer_types(&self) -> &[ArrayType] {
+        &self.buffer_types
     }
 
-    /// Returns native buffer indices in logical body-reference order.
+    /// Returns the native buffer slot used by each kernel parameter in declaration order. Read-only parameters use
+    /// their input slot. Write-only and read-write parameters use their output slot.
+    ///
+    /// Ordered assertions reserve a token slot after the inputs and another after the outputs. For example, a kernel
+    /// with one read-write parameter and an ordered assertion uses slot 0 for the input and slot 2 for the output.
+    /// This function returns `[2]`, while [`Self::buffer_types`] contains just the two array types.
     #[inline]
     pub fn parameter_slots(&self) -> &[usize] {
         &self.parameter_slots
@@ -477,21 +483,19 @@ impl CompiledKernel {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
-/// The compiler reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such as an
-/// invalid configuration or a shared memory limit violation, retain their concrete [`Error`](enum@Error) in
-/// [`KernelCompilationError::Compiler`]. The compiler starts no external tool and checks no installed version, so it
-/// never reports an unavailable or incompatible compiler.
+/// The compiler reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such
+/// as an invalid configuration or a shared memory limit violation, retain their concrete [`Error`](enum@Error) in
+/// [`KernelCompilationError::Compiler`]. The compiler starts no external tool and checks no installed version, so
+/// it never reports an unavailable or incompatible compiler.
 ///
-/// The configuration key identifies the pinned native sources, target, options, requested pipeline stages, copy depth,
-/// producer warp count and scratch budget. It includes separate SHA-256 digests for this compiler and the
-/// [shared kernel analyses](ryft_kernels::KERNEL_ANALYSIS_SHA256). Both digests ignore comments and whitespace
-/// between Rust tokens. A change to either digest invalidates ahead-of-time bundles and tuning records. Other
-/// dependencies, including the Rust MLIR builders, lie outside those digests. Changes to the Rust debug formatting
-/// of the target or options can also invalidate the key.
+/// The configuration key identifies the pinned native sources, target, options, requested pipeline stages, copy
+/// depth, producer warp count and scratch budget. It includes separate SHA-256 digests for this compiler and the
+/// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). Both digests ignore comments and whitespace between Rust tokens.
+/// A change to either digest invalidates ahead-of-time bundles and tuning records. Other dependencies, including the
+/// Rust MLIR builders, lie outside those digests. Changes to the Rust debug formatting of the target or options can
+/// also invalidate the key.
 ///
 /// [Code generation keys](KernelCompilerConfiguration::code_generation_key) omit unused options and use the effective
 /// schedule so tuning can share a trial across equivalent requests. Artifact reuse still requires the complete
@@ -506,6 +510,7 @@ impl Compiler {
     /// # Errors
     ///
     /// Returns an [`Error`](enum@Error) if admission, MLIR construction or synchronization simulation fails.
+    #[inline]
     pub fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         &self,
         mlir_context: &'c Context<'t>,
@@ -549,9 +554,11 @@ impl KernelCompilerConfiguration for Compiler {
         report: &KernelCompilerReport,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
         let mut options = options.clone();
+
         if matches!(report.settings().get("mma"), Some(KernelSetting::Ignored(_))) {
             options.mma = None;
         }
+
         if matches!(report.settings().get("tma"), Some(KernelSetting::Ignored(_))) {
             options.tma = false;
         }
@@ -622,6 +629,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                     reason: source.to_string(),
                 });
             }
+
             if let Some(error) = &invalid_mma
                 && options.uses_wgmma(operation)
             {
@@ -665,9 +673,11 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 KernelSetting::Rejected { requested: requested.to_string(), reason: error.to_string() },
             );
         }
+
         if let Some(setting) = scratch_failure {
             report = report.with_setting("maximum_scratch_bytes", setting);
         }
+
         if let Some(depth) = schedule.buffering_depth()
             && let Some(error @ Error::CopyDepth) = failure
         {
@@ -685,6 +695,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
                 KernelSetting::Rejected { requested: stages.to_string(), reason: error.to_string() },
             );
         }
+
         if options.mma().is_some() {
             let choice = match wgmma_failure {
                 Some(error) if invalid_mma.is_some() || matches!(rejected, Some(KernelOperation::Portable(_))) => {
@@ -695,6 +706,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             };
             report = report.with_setting("mma", choice);
         }
+
         if options.tma() {
             let choice = match (failure, rejected) {
                 (Some(error), Some(KernelOperation::AsyncCopy(_))) => {
@@ -705,9 +717,11 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             };
             report = report.with_setting("tma", choice);
         }
+
         report
     }
 
+    #[inline]
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -729,7 +743,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         let mlir_context = Context::new();
 
         // Building the module checks admission before emitting MLIR and reuses the validated plan.
-        let (module, argument_types, parameter_slots, shared_memory_bytes) =
+        let (module, buffer_types, parameter_slots, shared_memory_bytes) =
             lowering::module(&mlir_context, kernel, target, options, schedule)?;
 
         let bytes = lowering::serialize(&module)?;
@@ -739,7 +753,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             semantic_hash: Sha256::digest(kernel.definition().semantic_key().map_err(Error::from)?).into(),
             module: bytes,
             target: target.clone(),
-            argument_types,
+            buffer_types,
             parameter_slots,
             shared_memory_bytes,
         })
@@ -752,6 +766,7 @@ impl From<Error> for KernelCompilationError<Error> {
             Error::Instruction { location, source } => (source.as_ref(), Some(location.clone())),
             error => (error, None),
         };
+
         if let Error::Unsupported { operation, reason } = cause {
             return Self::Unsupported {
                 owner: "ryft_mosaic::kernels::gpu".to_owned(),
@@ -762,6 +777,7 @@ impl From<Error> for KernelCompilationError<Error> {
                 source: Some(Box::new(error.into_cause())),
             };
         }
+
         Self::Compiler(error)
     }
 }
@@ -850,6 +866,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     if !prefetch {
         effective = effective.without_producer_warps();
     }
+
     if let Some(maximum) = NonZeroUsize::new(maximum_stages) {
         let stages = schedule.pipeline_stages().unwrap_or(NonZeroUsize::MIN);
         effective = effective.with_pipeline_stages(stages.min(maximum));
@@ -861,6 +878,7 @@ fn effective_schedule<Extension: KernelExtension + Into<GpuOperation>>(
     {
         effective = effective.with_buffering_depth(depth.min(maximum));
     }
+
     effective
 }
 
@@ -885,6 +903,7 @@ pub(crate) mod tests {
     use std::fmt::Debug;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, Context as CoreContext, DataType, DimensionBounds,
         DimensionFromScalarOperation, DimensionVariable, DotOperation, Memory, ReferenceRead, ReferenceWrite,
@@ -1630,7 +1649,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_report_copy_before_prefetch() {
-        /// The explicit copy has completed before the next pair of matrix operands is prefetched.
+        /// The explicit copy has completed before the next pair of matrix inputs is prefetched.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn product(
             #[input(data_type = BF16, rank = 2)] left: &Array,
@@ -1655,7 +1674,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_report_tensor_memory_prefetch() {
-        /// Reads the next pair of operands before waiting on the previous matrix product.
+        /// Reads the next pair of inputs before waiting on the previous matrix product.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn products(
             #[input(data_type = BF16, rank = 2)] left: &Array,
@@ -1778,16 +1797,16 @@ pub(crate) mod tests {
         let definition = scalar_definition();
         let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
-        let output = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
-        assert_eq!(output.parameter_slots(), &[1]);
-        assert_eq!(output.shared_memory_bytes(), 16);
-        assert_eq!(output.target(), &target);
-        assert_eq!(output.hash(), &<[u8; 32]>::from(Sha256::digest(output.module())));
+        let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
+        assert_eq!(compiled.parameter_slots(), &[1]);
+        assert_eq!(compiled.shared_memory_bytes(), 16);
+        assert_eq!(compiled.target(), &target);
+        assert_eq!(compiled.hash(), &<[u8; 32]>::from(Sha256::digest(compiled.module())));
 
         let mlir_context = Context::new();
         mlir_context.allow_unregistered_dialects();
-        let module = mlir_context.parse_module_from_bytes(output.module()).unwrap();
+        let module = mlir_context.parse_module_from_bytes(compiled.module()).unwrap();
         assert_eq!(module.verify(), Ok(true));
         assert_eq!(mosaic_gpu_serde_version(&module), Ok(Some(i64::from(MOSAIC_GPU_SERDE_VERSION))));
     }
@@ -1799,8 +1818,8 @@ pub(crate) mod tests {
         let definition = copy_definition(ArrayType::new_static(DataType::F32, [0, extent, extent, extent]));
         let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
-        let output = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        assert_eq!(output.shared_memory_bytes(), 0);
+        let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert_eq!(compiled.shared_memory_bytes(), 0);
     }
 
     #[test]
@@ -1827,11 +1846,11 @@ pub(crate) mod tests {
     fn test_compiler_compile_assertion_slots() {
         let definition = checked_scalar_definition(DataType::I32);
         let verified = definition.verify().unwrap();
-        let output = Compiler
+        let compiled = Compiler
             .compile(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
-        assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
-        assert_eq!(output.parameter_slots(), &[2]);
+        assert_eq!(compiled.buffer_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
+        assert_eq!(compiled.parameter_slots(), &[2]);
     }
 
     #[test]

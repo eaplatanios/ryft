@@ -494,7 +494,7 @@ pub(super) fn validate_copy<Extension: KernelExtension>(
 /// each copy directly names a read-only entry parameter and an entire scratch allocation.
 pub(super) fn plan_tma_copies<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
-    argument_count: usize,
+    buffer_count: usize,
 ) -> Result<Vec<TmaCopyPlan>, Error> {
     let definition = kernel.definition();
     let entry = definition.body().entry_region_ref();
@@ -502,7 +502,7 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
 
     // Each flat memref contains two pointers, an offset, a size and a stride. Subtracting whole descriptors from
     // the argument budget leaves a multiple of 64 bytes, so it also covers padding up to the descriptor alignment.
-    let capacity = 4096usize.saturating_sub(argument_count.saturating_mul(40)) / TMA_DESCRIPTOR_BYTES;
+    let capacity = 4096usize.saturating_sub(buffer_count.saturating_mul(40)) / TMA_DESCRIPTOR_BYTES;
     let mut copies = Vec::new();
     for (index, instruction) in entry.instructions().iter().enumerate() {
         if !matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {

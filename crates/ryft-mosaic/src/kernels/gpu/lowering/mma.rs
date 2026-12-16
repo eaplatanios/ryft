@@ -26,7 +26,7 @@ use crate::kernels::gpu::{Error, WGMMA_GROUP_WIDTH};
 /// Largest representable stride in 16-byte units in the 14-bit field of a shared memory matrix descriptor.
 pub(super) const MAX_DESCRIPTOR_STRIDE: usize = (1 << 14) - 1;
 
-/// Checks the WGMMA operand shapes and data types and returns the two flat shared buffer types. The operation must
+/// Checks the WGMMA input shapes and data types and returns the two flat shared buffer types. The operation must
 /// explicitly request `F32` accumulation. The caller must provide one complete 128-thread warpgroup and align both
 /// allocations to 256 bytes.
 pub(super) fn requirements(
@@ -48,7 +48,7 @@ pub(super) fn requirements(
     if operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output) {
         return Err(Error::Unsupported {
             operation: operation.name(),
-            reason: "`wgmma` result type differs from canonical `dot` inference".to_owned(),
+            reason: "`wgmma` output type differs from canonical `dot` inference".to_owned(),
         });
     }
 
@@ -84,8 +84,8 @@ pub(super) fn requirements(
     ])
 }
 
-/// Checks scaled dot inference for `BF16` operands and scales with explicit `F32` accumulation. Packing into shared
-/// memory expands the scales and rounds each scaled operand to `BF16`.
+/// Checks scaled dot inference for `BF16` matrices and scales with explicit `F32` accumulation. Packing into shared
+/// memory expands the scales and rounds each scaled input to `BF16`.
 pub(super) fn scaled_requirements(
     operation: &ScaledDotOperation,
     inputs: &[ArrayType],
@@ -97,14 +97,14 @@ pub(super) fn scaled_requirements(
     {
         return Err(Error::Unsupported {
             operation: operation.name(),
-            reason: "`wgmma` scaled dot requires ordinary `BF16` operands and scales with `F32` accumulation"
+            reason: "`wgmma` scaled dot requires ordinary `BF16` matrices and scales with `F32` accumulation"
                 .to_owned(),
         });
     }
     if operation.infer_output_types(inputs, &[])?.as_slice() != std::slice::from_ref(output) {
         return Err(Error::Unsupported {
             operation: operation.name(),
-            reason: "`wgmma` result type differs from canonical `scaled_dot` inference".to_owned(),
+            reason: "`wgmma` output type differs from canonical `scaled_dot` inference".to_owned(),
         });
     }
     requirements(&DotOperation::matmul().with_accumulation_type(DataType::F32), &inputs[..2], output)
@@ -485,7 +485,7 @@ mod tests {
         assert!(matches!(
             requirements(&operation, &inputs, &output),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "`wgmma` result type differs from canonical `dot` inference",
+                if reason == "`wgmma` output type differs from canonical `dot` inference",
         ));
 
         for (rows, contraction, columns) in [(32, 16, 8), (64, 8, 8), (64, 16, 7), (64, 16, 264), (64, 0, 8)] {
@@ -549,14 +549,14 @@ mod tests {
         assert!(matches!(
             scaled_requirements(&operation, &inputs, &output),
             Err(Error::Unsupported { operation: "scaled_dot", reason })
-                if reason == "`wgmma` scaled dot requires ordinary `BF16` operands and scales with `F32` accumulation",
+                if reason == "`wgmma` scaled dot requires ordinary `BF16` matrices and scales with `F32` accumulation",
         ));
 
         inputs[2] = ArrayType::new_static(DataType::BF16, [64, 2]);
         assert!(matches!(
             scaled_requirements(&operation, &inputs, &ArrayType::new_static(DataType::F32, [64, 16])),
             Err(Error::Unsupported { operation: "scaled_dot", reason })
-                if reason == "`wgmma` result type differs from canonical `scaled_dot` inference",
+                if reason == "`wgmma` output type differs from canonical `scaled_dot` inference",
         ));
     }
 

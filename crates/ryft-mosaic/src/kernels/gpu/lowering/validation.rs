@@ -52,19 +52,17 @@ impl Plan {
             });
         }
 
-        let mut argument_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
-        let input_count = argument_types.len();
-        argument_types.extend(logical.parameter_output_types().cloned());
-        if argument_types.len() > i32::MAX as usize {
-            return Err(Error::Invalid {
-                message: "native buffer argument count exceeds the signed index range".to_owned(),
-            });
+        let mut buffer_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        let input_count = buffer_types.len();
+        buffer_types.extend(logical.parameter_output_types().cloned());
+        if buffer_types.len() > i32::MAX as usize {
+            return Err(Error::Invalid { message: "native buffer count exceeds the signed index range".to_owned() });
         }
-        for r#type in &argument_types {
+        for r#type in &buffer_types {
             validate_array(r#type)?;
         }
 
-        let parameter_slots = logical
+        let buffer_indices = logical
             .parameter_slots()
             .map(|(input, output)| match output {
                 Some(index) => input_count + index,
@@ -76,8 +74,8 @@ impl Plan {
             storage: Vec::new(),
             counted_loops: HashMap::new(),
             accumulators: HashMap::new(),
-            argument_types,
-            parameter_slots,
+            buffer_types,
+            buffer_indices,
             shared_memory_bytes: 0,
             grid_extents: logical.grid().static_extents().unwrap(),
             parallel_count,
@@ -90,7 +88,7 @@ impl Plan {
         plan.plan_body(kernel, target, options, schedule)?;
 
         if options.tma() {
-            plan.tma_copies = plan_tma_copies(kernel, plan.argument_types.len())?;
+            plan.tma_copies = plan_tma_copies(kernel, plan.buffer_types.len())?;
             plan.storage
                 .extend(plan.tma_copies.iter().map(|copy| (copy.token(), ArrayType::scalar(DataType::U64))));
         }
@@ -227,7 +225,7 @@ impl Plan {
             work = checked_work(work, region.instructions().len(), options.maximum_instructions())?;
             let region = body.region_ref(RegionId::new(region_index))?;
 
-            // A shared body can have different physical arguments at different call sites.
+            // The same region can receive different inputs at different call sites.
             let exclusive = counted[region_index].filter(|_| uses[region_index] == 1);
             let induction = exclusive.filter(|_| loop_bodies[region_index]);
             let predicate = exclusive.is_some() && !loop_bodies[region_index];
@@ -311,7 +309,7 @@ impl Plan {
                 let [output] = instruction.outputs() else {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
-                        reason: "array operation requires exactly one result".to_owned(),
+                        reason: "array operation requires exactly one output".to_owned(),
                     });
                 };
                 let inputs = instruction.inputs().iter().map(|&input| array_type(region, input)).collect::<Vec<_>>();
@@ -487,7 +485,7 @@ fn omitted_storage<Extension: KernelExtension>(
     skip_storage
 }
 
-/// Returns the type of a verified array input or result.
+/// Returns the type of a verified array input or output.
 fn array_type<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     atom: AtomId,
@@ -762,7 +760,7 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
 ) {
     let entry = kernel.definition().body().entry_region_ref();
     let call = kernel.definition().operation();
-    let mut operands = HashSet::new();
+    let mut matrix_inputs = HashSet::new();
     let mut uses = vec![0usize; entry.atoms().len()];
     for instruction in entry.instructions() {
         for input in instruction.inputs() {
@@ -771,7 +769,7 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         if let Some(TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. }) =
             tmem_operation(instruction)
         {
-            operands.extend(instruction.inputs()[..2].iter().copied());
+            matrix_inputs.extend(instruction.inputs()[..2].iter().copied());
         }
     }
 
@@ -798,7 +796,7 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         let output = instruction.outputs()[0];
         let id = ValueId::new(entry.id(), output);
         if uses[output.index()] == 1
-            && operands.contains(&output)
+            && matrix_inputs.contains(&output)
             && !plan.prefetches.contains(&id)
             && read.transforms().is_empty()
             && complete(instruction.inputs()[0], KernelParameterAccess::ReadOnly)
@@ -855,7 +853,7 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
             continue;
         }
 
-        let eligible = [left, right].into_iter().zip(accumulate.inputs()).all(|(read, operand)| {
+        let eligible = [left, right].into_iter().zip(accumulate.inputs()).all(|(read, input)| {
             let KernelOperation::Portable(ArrayIrOperation::ReferenceRead(operation)) = read.operation() else {
                 return false;
             };
@@ -863,7 +861,7 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
                 return false;
             };
             let source = &call.parameters()[index];
-            read.outputs() == [*operand]
+            read.outputs() == [*input]
                 && operation.transforms().is_empty()
                 && source.access() == KernelParameterAccess::ReadOnly
                 && matches!(source.r#type().data_type(), DataType::F16 | DataType::BF16)
@@ -980,11 +978,11 @@ fn plan_accumulators<Extension: KernelExtension>(
 
     for (position, (&input, &output)) in region.input_ids().iter().zip(region.output_ids()).enumerate() {
         if position != induction
-            && let Some(operands) = sums[output.index()]
+            && let Some(sum_inputs) = sums[output.index()]
             && uses[input.index()] == 1
             && uses[output.index()] == 1
-            && operands.contains(&input)
-            && operands
+            && sum_inputs.contains(&input)
+            && sum_inputs
                 .iter()
                 .all(|id| region.atoms()[id.index()].r#type() == region.atoms()[output.index()].r#type())
         {
@@ -1223,8 +1221,8 @@ mod tests {
 
         let entry = definition.body().entry_region_ref();
         let snapshot = ValueId::new(entry.id(), entry.instructions()[0].outputs()[0]);
-        assert_eq!(plan.argument_types, [scalar.clone(), scalar.clone()]);
-        assert_eq!(plan.parameter_slots, [1]);
+        assert_eq!(plan.buffer_types, [scalar.clone(), scalar.clone()]);
+        assert_eq!(plan.buffer_indices, [1]);
         assert!(plan.grid_extents.is_empty());
         assert_eq!(plan.storage, [(snapshot, scalar)]);
         assert_eq!(plan.shared_memory_bytes, 16);

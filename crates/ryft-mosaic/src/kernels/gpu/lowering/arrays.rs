@@ -63,7 +63,7 @@ pub(super) fn validate(
                 if !bit_preserving {
                     return Err(unsupported(
                         operation,
-                        "packed operand and scale storage supports only bit-preserving array operations",
+                        "packed data and scales support only bit-preserving array operations",
                     ));
                 }
             }
@@ -83,12 +83,12 @@ pub(super) fn validate(
 
     let expected = operation.infer_output_types(inputs, &[])?;
     if expected != std::slice::from_ref(output) {
-        return Err(unsupported(operation, "result type differs from canonical array inference"));
+        return Err(unsupported(operation, "output type differs from canonical array inference"));
     }
 
     let data_inputs = if matches!(operation, ArrayOperation::Select(_)) { &inputs[1..] } else { value_inputs };
     if data_inputs.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
-        return Err(unsupported(operation, "arithmetic operand element types must agree"));
+        return Err(unsupported(operation, "arithmetic inputs must have the same element type"));
     }
 
     match operation {
@@ -698,9 +698,9 @@ impl<'c, 't> Lowering<'c, 't> {
         // Signed subtraction overflows exactly when both the subtrahend and the wrapped difference have the opposite
         // sign from the minuend. The minuend's sign then determines which endpoint to use.
         let difference = append(block, arith::subi(left, right, location)?)?;
-        let operands = append(block, arith::xori(left, right, location)?)?;
-        let result = append(block, arith::xori(left, difference, location)?)?;
-        let changed = append(block, arith::andi(operands, result, location)?)?;
+        let input_xor = append(block, arith::xori(left, right, location)?)?;
+        let difference_xor = append(block, arith::xori(left, difference, location)?)?;
+        let changed = append(block, arith::andi(input_xor, difference_xor, location)?)?;
         let zero = self.literal(block, data_type, 0)?;
         let less = IntegerComparisonPredicate::SignedLessThan;
         let overflow = append(block, arith::cmpi(changed, zero, less, location)?)?;
@@ -1074,7 +1074,7 @@ mod tests {
         let operation = ArrayOperation::Add(AddOperation::new());
         for (data_type, expected) in [
             (DataType::I8, "element type has no baseline scalar implementation"),
-            (DataType::U8, "packed operand and scale storage supports only bit-preserving array operations"),
+            (DataType::U8, "packed data and scales support only bit-preserving array operations"),
         ] {
             let scalar = ArrayType::scalar(data_type);
             assert!(matches!(
@@ -1129,7 +1129,7 @@ mod tests {
                 &ArrayType::new_static(DataType::F32, [1]),
             ),
             Err(Error::Unsupported { operation: "reduce", reason })
-                if reason == "result type differs from canonical array inference",
+                if reason == "output type differs from canonical array inference",
         ));
     }
 
@@ -1153,7 +1153,7 @@ mod tests {
                 &ArrayType::scalar(DataType::F64),
             ),
             Err(Error::Unsupported { operation: "add", reason })
-                if reason == "arithmetic operand element types must agree",
+                if reason == "arithmetic inputs must have the same element type",
         ));
     }
 
