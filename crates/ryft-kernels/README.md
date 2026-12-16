@@ -116,13 +116,13 @@ let result = finish(definition.interpret(vec![input], 3)?)?;
 assert_eq!(result.elements::<f32>()?, vec![1.0, 4.0, 9.0, 16.0, 25.0]);
 ```
 
-Here `next` is a new array supplied by the application. The binder returns the input and a result checker, `finish`.
+Here `next` is a new array supplied by the application. The binder returns the input and an output checker, `finish`.
 Pass the interpreter's outputs to `finish` to recover the same result type as `square_samples(&next)`. The `3` in
 `interpret` is the verification budget in grid points.
 
-The five values may change. A different shape, layout, memory or sharding needs a different specialization. For several
-arguments, pass them to `bind` in declaration order. It returns the arrays in executable order, with scalar prefetch
-values last. Keep lengths and page tables in those inputs when the capacity stays fixed.
+The five values may change. A different shape, layout, memory or sharding needs a different specialization. Pass
+inputs to `bind` in declaration order. It returns the arrays in executable order, with scalar prefetch values last.
+Keep lengths and page tables in those inputs when the capacity stays fixed.
 
 ### Checking Alternative Implementations
 
@@ -183,7 +183,7 @@ zero. An output that updates an input always requires `KernelNumerics::Exact`. F
 `KernelNumerics::Custom` to identify a versioned application policy and check the results with your own validator before
 publication. The built-in comparison and XLA tuner reject custom policies.
 
-When comparing matrix products, match the precision of the operands as well as the accumulator. For example,
+When comparing matrix products, match the precision of the inputs as well as the accumulator. For example,
 `left.dot::<f32>(right)` chooses an `F32` accumulator. A GPU can still round `F32` inputs before multiplication. For a
 backend that supports full `F32` products, import `ryft::DotInputPrecision` and write
 `left.dot(right, precision = DotInputPrecision::Highest)` inside `#[kernel]`. Compile the ordinary XLA reference with
@@ -212,7 +212,7 @@ let packet = binder.pack(&key, &value, &queries, &lengths)?;
 
 The generated `pack` method returns a `ryft::Array` of bytes. Your application uploads this single array. Use
 `binder.batch().packed_type()` as the input type of the enclosing program. Inside that program,
-`let (key, value, queries, lengths) = binder.unpack(&packet)?;` recovers the typed arguments in the declared order. Pass
+`let (key, value, queries, lengths) = binder.unpack(&packet)?;` recovers the typed inputs in the declared order. Pass
 them to `binder.bind` as usual. Ordinary kernel calls still take the original arguments.
 
 Use [`KernelInputBatch`][inputs] directly for inputs shared across several kernels. The vector contains only the
@@ -387,7 +387,7 @@ Use zero workers for the same error and completion contract with inline executio
 amount of simultaneous GPU work before enabling concurrent dispatch for a given backend.
 
 For a long-lived queue, use `KernelPipeline::prepared(binder.batch(), capacity)?` to allocate one reply channel per
-slot. Once a request arrives, call `binder.prepare_inputs(...)?` on its batch arguments. The result borrows their
+slot. Once a request arrives, call `binder.prepare_inputs(...)?` on its batch inputs. The result borrows their
 validated bytes. Pass it to `pipeline.try_prepare` with the request key and hand the resulting packet to
 `packet.try_dispatch`. If the queue is full, retry with the same borrowed inputs. Until handoff, dropping the packet
 abandons the attempt without running a callback. Worker callbacks still allocate a box. Device buffer ownership and
@@ -429,7 +429,7 @@ whole launch. Once submitted, wait for all work, including any dependent readbac
 update of a cancelled request. A failed execution releases both reservations.
 
 With one ready request, you can use a single-request program or keep the grouped executable. For the latter, prepare
-inactive arguments with `binder.prepare_inputs`. Use zero lengths when the kernel ignores inactive rows. Then call
+inactive inputs with `binder.prepare_inputs`. Use zero lengths when the kernel ignores inactive rows. Then call
 `group.try_pack_partial(&mut buffers, &[Some(first), None], &padding)?`. This overwrites both lanes. The signature stays
 fixed and there is no implicit activity mask. Only use padding that the kernel can process safely.
 
@@ -566,7 +566,7 @@ prefetched scalars before verification. Array shapes and window sizes remain sta
 
 Suppose each of two devices holds four signal samples. Both need the full signal and its squares. Use
 `#[input(gather = local, ...)]` to read the two vectors as one array. The kernel can use the same calculation for every
-tile. Ryft handles which device owns each tile and returns the complete signal as the first result.
+tile. Ryft handles which device owns each tile and returns the complete signal as the first output.
 
 ```rust
 use ryft::{Array, Typed, kernel};
@@ -896,10 +896,10 @@ assert_eq!(checked, squares);
 ```
 
 Pass arguments to the generated `prepare` function in the same order as the ordinary call. It builds the same definition
-and returns owned arguments with their placements. Inputs and `inout` values appear in declaration order, followed by
+and returns owned inputs with their placements. Inputs and `inout` values appear in declaration order, followed by
 prefetched scalars. One array arrives directly, several as a tuple and none as `()`.
 
-You can inspect or serialize the definition and call your own function with those arguments. Pass the resulting vector
+You can inspect or serialize the definition and call your own function with those inputs. Pass the resulting vector
 of output and `inout` values to the `finish` closure returned by `prepare`. It checks the count and placed types in
 declaration order and returns the same result type as the ordinary call.
 

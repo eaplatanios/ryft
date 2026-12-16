@@ -2104,9 +2104,9 @@ mod tests {
         Reshape, Shape, WhileOperation, bf16, f16,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelContextExtension,
-        KernelDefinition, KernelParameter, MappingExpression, MaskedLoadOperation, ParameterWindow, ScratchOperation,
-        TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation, WaitOperation,
+        BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelContextExtension, KernelDefinition,
+        KernelParameter, MappingExpression, MaskedLoadOperation, ParameterWindow, TILE_LOAD_OPERATION_NAME,
+        TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::arith::IntegerComparisonPredicate;
@@ -2116,6 +2116,8 @@ mod tests {
         Attribute, BlockArgumentRef, DialectHandle, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult,
     };
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
+
+    use crate::kernels::gpu::tests::{copy_definition, named_operations, operations};
 
     use super::*;
 
@@ -2167,29 +2169,6 @@ mod tests {
         value.cast::<OperationResultRef>().unwrap().operation().unwrap()
     }
 
-    /// Returns the operations in preorder so callers can inspect attributes outside the walk's context borrow.
-    pub(super) fn operations<'o, 'c, 't>(module: &'o Module<'c, 't>) -> Vec<OperationRef<'o, 'c, 't>> {
-        let mut operations = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-            operations.push(operation);
-            WalkResult::Advance
-        });
-        operations
-    }
-
-    /// Returns the expected number of operations called `name` in program order.
-    pub(super) fn named_operations<'o, 'c, 't, const N: usize>(
-        module: &'o Module<'c, 't>,
-        name: &str,
-    ) -> [OperationRef<'o, 'c, 't>; N] {
-        operations(module)
-            .into_iter()
-            .filter(|operation| operation.name().as_str() == Ok(name))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap()
-    }
-
     /// Returns the value of an integer or index constant used as an operand.
     pub(super) fn integer_constant(value: ValueRef<'_, '_, '_>) -> i64 {
         producer(value).integer_attribute("value").unwrap().signless_value()
@@ -2230,25 +2209,19 @@ mod tests {
     /// Extracts a small structural snapshot of native control flow, independent of SSA printer numbering.
     fn control_snapshot(module: &Module<'_, '_>) -> Vec<String> {
         let mut names = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-            let name = operation.name().as_str().unwrap().to_owned();
-            if matches!(
-                name.as_str(),
-                "gpu.launch" | "gpu.barrier" | "gpu.terminator" | "scf.for" | "scf.while" | "scf.if",
-            ) {
-                names.push(name);
+        for operation in operations(module) {
+            let name = operation.name();
+            let name = name.as_str().unwrap();
+            if matches!(name, "gpu.launch" | "gpu.barrier" | "gpu.terminator" | "scf.for" | "scf.while" | "scf.if") {
+                names.push(name.to_owned());
             }
-            WalkResult::Advance
-        });
+        }
         names
     }
 
     /// Renders the launch body without the host buffer loads or block argument list.
     fn launch_body(module: &Module<'_, '_>) -> String {
-        let launch = operations(module)
-            .into_iter()
-            .find(|operation| operation.name().as_str() == Ok("gpu.launch"))
-            .unwrap();
+        let [launch] = named_operations(module, "gpu.launch");
         let block = launch.region(0).unwrap().blocks().unwrap().next().unwrap().unwrap();
         block
             .to_string()
@@ -2324,20 +2297,16 @@ mod tests {
 
     /// Copies a complete parameter into separate scratch allocations to isolate descriptor limits.
     pub(super) fn tma_definition(copies: usize) -> KernelDefinition {
-        let r#type = ArrayType::new_static(DataType::F32, [64]);
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
-        )
-        .unwrap();
-        let scratch = ScratchOperation::new(r#type, 16).unwrap();
+        let shape = [64];
+        let r#type = ArrayType::new_static(DataType::F32, shape);
+        let parameter = KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             for _ in 0..copies {
-                let destination = context.bind(scratch.clone(), vec![], &[])?.remove(0);
-                let token =
-                    context.bind(AsyncCopyOperation::new(), vec![], &[references[0].clone(), destination])?.remove(0);
-                context.bind(WaitOperation, vec![], &[token])?;
+                let destination = context.scratch::<f32>(shape, 16)?;
+                let token = context.async_copy(&references[0], &destination)?;
+                context.wait(&token)?;
             }
             Ok(())
         })
@@ -3048,19 +3017,7 @@ mod tests {
 
     #[test]
     fn test_module() {
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
-        .unwrap();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         assert_eq!(definition.interpret(vec![Array::scalar(7i32).unwrap()], 1), Ok(vec![Array::scalar(7i32).unwrap()]));
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
@@ -3207,15 +3164,11 @@ mod tests {
             &KernelSchedule::default(),
         )
         .unwrap();
-        let mut divisions = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-            if operation.name().as_str().unwrap() == "arith.remui" {
-                let numerator =
-                    operation.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index();
-                let denominator = integer_constant(operation.operand_value(1).unwrap());
-                divisions.push((numerator, denominator));
-            }
-            WalkResult::Advance
+        let remainders: [_; 2] = named_operations(&module, "arith.remui");
+        let divisions = remainders.map(|operation| {
+            let numerator = operation.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index();
+            let denominator = integer_constant(operation.operand_value(1).unwrap());
+            (numerator, denominator)
         });
         assert_eq!(divisions, [(0, 2), (12, 4)]);
         assert_serializes(&module);
@@ -3238,7 +3191,7 @@ mod tests {
                     let mut copies = Vec::new();
                     let mut waits = Vec::new();
                     let mut groups = 0;
-                    module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                    for operation in operations(&module) {
                         match operation.name().as_str().unwrap() {
                             "nvgpu.device_async_copy" => {
                                 copies.push(
@@ -3256,8 +3209,7 @@ mod tests {
                             }
                             _ => {}
                         }
-                        WalkResult::Advance
-                    });
+                    }
                     assert_eq!(copies, vec![width; tiles]);
                     assert_eq!(groups, tiles);
                     let expected = (0..tiles).map(|tile| i64::from(depth == 2 && tile + 1 < tiles)).collect::<Vec<_>>();
@@ -3274,18 +3226,10 @@ mod tests {
         let mlir_context = Context::new();
         for width in [1, 3, 127] {
             let definition = tile_sum::definition::<bf16>(&ArrayType::new_static(DataType::BF16, [1, width])).unwrap();
-            let verified = definition.verify().unwrap();
-            let (module, ..) = module(
-                &mlir_context,
-                &verified,
-                &Target::new(9, 0).unwrap(),
-                &Options::default(),
-                &KernelSchedule::default(),
-            )
-            .unwrap();
+            let module = lower_module(&mlir_context, &definition);
             let mut copies = Vec::new();
             let mut stores = 0;
-            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            for operation in operations(&module) {
                 match operation.name().as_str().unwrap() {
                     "nvgpu.device_async_copy" => {
                         copies
@@ -3298,8 +3242,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                WalkResult::Advance
-            });
+            }
             assert_eq!(copies, vec![2; usize::from(width > 1)]);
 
             // A conditional store publishes the result, and the other writes the scalar tail.
@@ -3396,7 +3339,7 @@ mod tests {
             // Scratch and its loaded value each need 272 bytes for 67 `F32` elements after alignment.
             assert_eq!(bytes, 544);
             let mut groups = Vec::new();
-            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            for operation in operations(&module) {
                 let name = operation.name().as_str().unwrap().to_owned();
                 if name == "nvgpu.device_async_copy" {
                     // The outermost source axis retains its physical stride after projection. Every program's
@@ -3410,8 +3353,7 @@ mod tests {
                 if name.starts_with("nvgpu.") {
                     groups.push(name);
                 }
-                WalkResult::Advance
-            });
+            }
             assert_eq!(
                 groups,
                 ["nvgpu.device_async_copy", "nvgpu.device_async_create_group", "nvgpu.device_async_wait"],
@@ -3481,7 +3423,7 @@ mod tests {
                 let mut loops = 0;
                 let mut copies = Vec::new();
                 let mut waits = Vec::new();
-                module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+                for operation in operations(&module) {
                     match operation.name().as_str().unwrap() {
                         "scf.while" => panic!("expected a counted tile loop"),
                         "scf.for"
@@ -3503,8 +3445,7 @@ mod tests {
                         }
                         _ => {}
                     }
-                    WalkResult::Advance
-                });
+                }
                 let tail = tiles % 2;
                 assert_eq!(loops, 1 + tail);
                 assert_eq!(copies, vec![width; 2 + tail]);
@@ -3523,18 +3464,15 @@ mod tests {
             Grid::empty(),
             vec![
                 KernelParameter::whole_array(array.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                KernelParameter::whole_array(array.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+                KernelParameter::whole_array(array, KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
-        let scratch = ScratchOperation::new(array, 16).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
-            let scratch = context.bind(scratch.clone(), vec![], &[])?.remove(0);
-            let token = context
-                .bind(AsyncCopyOperation::new(), vec![], &[references[0].clone(), scratch.clone()])?
-                .remove(0);
-            context.bind(WaitOperation, vec![], &[token])?;
+            let scratch = context.scratch::<f32>([4], 16)?;
+            let token = context.async_copy(&references[0], &scratch)?;
+            context.wait(&token)?;
             let mut value = scratch.read()?;
             for _ in 0..65 {
                 let add = ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()));
@@ -3817,13 +3755,13 @@ mod tests {
 
         // The peer must skip both the destination load and the store.
         let mut accesses = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+        for operation in operations(&module) {
             let name = operation.name();
             let name = name.as_str().unwrap();
             let buffer = match name {
                 "memref.load" => operation.operand_value(0).unwrap(),
                 "memref.store" => operation.operand_value(1).unwrap(),
-                _ => return WalkResult::Advance,
+                _ => continue,
             };
             if buffer.r#type().unwrap().to_string() == "memref<3xi32>" {
                 let guard = operation.parent_operation().unwrap().unwrap();
@@ -3831,8 +3769,7 @@ mod tests {
                 assert_cluster_leader(producer(guard.operand_value(0).unwrap()));
                 accesses.push(name.to_owned());
             }
-            WalkResult::Advance
-        });
+        }
         assert_eq!(accesses, ["memref.load", "memref.store"]);
         assert_serializes(&module);
     }
@@ -4106,35 +4043,26 @@ mod tests {
                 module(&mlir_context, &verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             assert_eq!(buffer_types, vec![vector_type, scalar_type.clone(), scalar_type]);
             assert_eq!(slots, vec![0, 2]);
-            let mut atomics = 0;
-            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-                if operation.name().as_str() == Ok("memref.atomic_rmw") {
-                    atomics += 1;
-                    let kind = operation.attribute("kind").unwrap().unwrap();
-                    assert_eq!(
-                        kind.cast::<arith::AtomicRmwKindAttributeRef>().unwrap().value(),
-                        Ok(arith::AtomicRmwKind::AddFloat),
-                    );
-                    assert_eq!(operation.operand_value(1).unwrap().r#type().unwrap().to_string(), "memref<1xf32>");
 
-                    let guard = operation.parent_operation().unwrap().unwrap();
-                    assert_eq!(guard.name().as_str(), Ok("scf.if"));
-                    let predicate = producer(guard.operand_value(0).unwrap());
-                    let thread = if blocks == 2 { assert_cluster_leader(predicate) } else { predicate };
-                    assert_eq!(thread.name().as_str(), Ok("arith.cmpi"));
-                    assert_eq!(
-                        thread.integer_attribute("predicate").unwrap().signless_value(),
-                        IntegerComparisonPredicate::UnsignedLessThan as i64,
-                    );
-                    assert_eq!(
-                        thread.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(),
-                        3,
-                    );
-                    assert_eq!(integer_constant(thread.operand_value(1).unwrap()), 1);
-                }
-                WalkResult::Advance
-            });
-            assert_eq!(atomics, 1);
+            let [atomic] = named_operations(&module, "memref.atomic_rmw");
+            let kind = atomic.attribute("kind").unwrap().unwrap();
+            assert_eq!(
+                kind.cast::<arith::AtomicRmwKindAttributeRef>().unwrap().value(),
+                Ok(arith::AtomicRmwKind::AddFloat),
+            );
+            assert_eq!(atomic.operand_value(1).unwrap().r#type().unwrap().to_string(), "memref<1xf32>");
+
+            let guard = atomic.parent_operation().unwrap().unwrap();
+            assert_eq!(guard.name().as_str(), Ok("scf.if"));
+            let predicate = producer(guard.operand_value(0).unwrap());
+            let thread = if blocks == 2 { assert_cluster_leader(predicate) } else { predicate };
+            assert_eq!(thread.name().as_str(), Ok("arith.cmpi"));
+            assert_eq!(
+                thread.integer_attribute("predicate").unwrap().signless_value(),
+                IntegerComparisonPredicate::UnsignedLessThan as i64,
+            );
+            assert_eq!(thread.operand_value(0).unwrap().cast::<BlockArgumentRef>().unwrap().argument_index(), 3);
+            assert_eq!(integer_constant(thread.operand_value(1).unwrap()), 1);
             assert_serializes(&module);
         }
     }
@@ -4182,19 +4110,13 @@ mod tests {
 
             // One operand comes from the CTA's query storage. The other is a guarded page access with the per-row mask
             // applied inside the contraction, before either `BF16` operand is widened to `F32`.
-            let mut operands = Vec::new();
-            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-                if operation.name().as_str() == Ok("arith.extf") {
-                    let source = producer(operation.operand_value(0).unwrap());
-                    operands.push(source.name().as_str().unwrap().to_owned());
-                    if source.name().as_str() == Ok("arith.select") {
-                        let tile = producer(source.operand_value(1).unwrap());
-                        assert_eq!(tile.name().as_str(), Ok("scf.if"));
-                    }
-                }
-                WalkResult::Advance
-            });
-            assert_eq!(operands, ["memref.load", "arith.select"]);
+            let [query, page] = named_operations(&module, "arith.extf");
+            let query = producer(query.operand_value(0).unwrap());
+            let page = producer(page.operand_value(0).unwrap());
+            assert_eq!(query.name().as_str(), Ok("memref.load"));
+            assert_eq!(page.name().as_str(), Ok("arith.select"));
+            let tile = producer(page.operand_value(1).unwrap());
+            assert_eq!(tile.name().as_str(), Ok("scf.if"));
             assert_serializes(&module);
         }
     }
@@ -4288,15 +4210,14 @@ mod tests {
 
             // Shared buffers are launch block arguments. Only global stores count toward the two clipped tiles.
             let mut stores = 0;
-            module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            for operation in operations(&module) {
                 if operation.name().as_str() == Ok("memref.store")
                     && !operation.operand_value(1).unwrap().is::<BlockArgumentRef>()
                 {
                     assert_eq!(operation.parent_operation().unwrap().unwrap().name().as_str(), Ok("scf.if"));
                     stores += 1;
                 }
-                WalkResult::Advance
-            });
+            }
             assert_eq!(stores, 2);
             assert_serializes(&module);
         }
@@ -4342,7 +4263,7 @@ mod tests {
         // Every thread reads slot zero. If a faster warp stores 4 first, a slower warp can take the trap.
         let mut carry = None;
         let mut events = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+        for operation in operations(&module) {
             match operation.name().as_str().unwrap() {
                 "memref.load"
                     if operation.operand_value(0).unwrap().is::<BlockArgumentRef>()
@@ -4359,8 +4280,7 @@ mod tests {
                 }
                 _ => {}
             }
-            WalkResult::Advance
-        });
+        }
         assert_eq!(events, ["load", "barrier", "trap", "overwrite"]);
         assert_serializes(&module);
     }
@@ -4815,7 +4735,7 @@ mod tests {
             KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite).unwrap();
         let operation = KernelCallOperation::new(Grid::empty(), vec![parameter; 5]).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
-            let inputs = references.iter().map(|reference| reference.read()).collect::<Result<Vec<_>, _>>()?;
+            let inputs = references.iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
             let outputs = references[0].context().while_loop(
                 1,
                 inputs,

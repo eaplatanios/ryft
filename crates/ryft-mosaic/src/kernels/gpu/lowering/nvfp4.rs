@@ -335,9 +335,9 @@ mod tests {
     use ryft_mlir::{Context, ValueRef};
 
     use crate::kernels::gpu::authoring::nvfp4_matmul;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, operations, producer};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::operations::GpuOperation;
-    use crate::kernels::gpu::tests::dense_definition;
+    use crate::kernels::gpu::tests::{dense_definition, operations};
     use crate::kernels::gpu::{Compiler, Options, Target};
 
     use super::*;
@@ -377,12 +377,13 @@ mod tests {
         packed_width: usize,
     ) -> KernelDefinition<GpuOperation> {
         let sparse = matches!(operation, GpuOperation::Nvfp4Sparse { .. });
+        let output_type = ArrayType::new_static(DataType::F32, [rows, columns]);
         let mut input_types = vec![
             ArrayType::new_static(DataType::U8, [rows, packed_width]),
             ArrayType::new_static(DataType::U8, [columns, if sparse { 2 * packed_width } else { packed_width }]),
             ArrayType::new_static(DataType::F8E4M3FN, [rows, packed_width / 8]),
             ArrayType::new_static(DataType::F8E4M3FN, [columns, packed_width / 8]),
-            ArrayType::new_static(DataType::F32, [rows, columns]),
+            output_type.clone(),
         ];
         if sparse {
             input_types.push(ArrayType::new_static(DataType::U8, [rows, packed_width / 2]));
@@ -398,21 +399,13 @@ mod tests {
             .into_iter()
             .map(|r#type| KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap())
             .collect::<Vec<_>>();
-        parameters.push(
-            KernelParameter::whole_array(
-                ArrayType::new_static(DataType::F32, [rows, columns]),
-                KernelParameterAccess::WriteOnly,
-            )
-            .unwrap(),
-        );
+        parameters.push(KernelParameter::whole_array(output_type, KernelParameterAccess::WriteOnly).unwrap());
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
-            let values = references[..references.len() - 1]
-                .iter()
-                .map(|reference| reference.read())
-                .collect::<Result<Vec<_>, _>>()?;
-            let result = references[0].context().bind(KernelOperation::Extension(operation), vec![], &values)?;
-            references.last().unwrap().write(&result[0])
+            let (output, inputs) = references.split_last().unwrap();
+            let values = inputs.iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+            let result = output.context().bind(KernelOperation::Extension(operation), vec![], &values)?;
+            output.write(&result[0])
         })
         .unwrap()
     }

@@ -991,6 +991,7 @@ mod tests {
         InstructionId, MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, RegionId,
         StagingContext, Tracer as CoreTracer, Transpose, ValueProjection, bf16, f16,
     };
+    use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameterAccess,
         KernelSchedule, MappingExpression, ParameterWindow,
@@ -999,12 +1000,12 @@ mod tests {
     use ryft_mlir::{BlockArgumentRef, Context, Operation};
 
     use crate::kernels::gpu::authoring::{tmem_matmul, tmem_matmul_sum, with_tmem_accumulator};
-    use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, deserialize, integer_constant, lowering, operations, producer,
-    };
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, deserialize, integer_constant, lowering, producer};
     use crate::kernels::gpu::lowering::{module, serialize, validate};
     use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::operations::GpuOperation::Tmem;
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
+    use crate::kernels::gpu::tests::operations;
     use crate::kernels::gpu::tmem::TmemOperation;
     use crate::kernels::gpu::{Compiler, Options};
 
@@ -1128,67 +1129,29 @@ mod tests {
             let mut scales = Vec::new();
             for (index, rows) in [(2, rows as u16), (3, 32)] {
                 let source = references[index].read()?;
-                let destination = context
-                    .bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::AllocateScales {
-                            rows,
-                            blocks: blocks as u16,
-                            data_type: scale_type,
-                        })),
-                        vec![],
-                        &[],
-                    )?
-                    .remove(0);
-                let token = context
-                    .bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::CopyScales)),
-                        vec![],
-                        &[source, destination.clone()],
-                    )?
-                    .remove(0);
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit)),
-                    vec![],
-                    std::slice::from_ref(&token),
-                )?;
-                context.bind(KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)), vec![], &[token])?;
+                let allocate = TmemOperation::AllocateScales { rows, blocks: blocks as u16, data_type: scale_type };
+                let destination = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+                let token =
+                    context.bind(Extension(Tmem(TmemOperation::CopyScales)), vec![], &[source, destination.clone()])?;
+                context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+                context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
                 scales.push(destination);
             }
 
-            let destination = context
-                .bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Allocate {
-                        rows: rows as u16,
-                        columns: 32,
-                    })),
-                    vec![],
-                    &[],
-                )?
-                .remove(0);
-            let token = context
-                .bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(if packed {
-                        TmemOperation::MmaNvfp4 { accumulate: false }
-                    } else {
-                        TmemOperation::MmaBlockScaled { accumulate: false }
-                    })),
-                    vec![],
-                    &[left, right, scales[0].clone(), scales[1].clone(), destination.clone()],
-                )?
-                .remove(0);
-            context.bind(
-                KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit)),
-                vec![],
-                std::slice::from_ref(&token),
-            )?;
-            context.bind(KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)), vec![], &[token])?;
+            let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 32 };
+            let destination = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+            let mma = if packed {
+                TmemOperation::MmaNvfp4 { accumulate: false }
+            } else {
+                TmemOperation::MmaBlockScaled { accumulate: false }
+            };
+            let inputs = [left, right, scales[0].clone(), scales[1].clone(), destination.clone()];
+            let token = context.bind(Extension(Tmem(mma)), vec![], &inputs)?;
+            context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+            context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
 
             let result = context
-                .bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load)),
-                    vec![],
-                    std::slice::from_ref(&destination),
-                )?
+                .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(&destination))?
                 .remove(0);
             let result = if post_scale {
                 let scale = context.lift(ArrayIrValue::Array(Array::scalar(2.0f32)?))?;
@@ -1213,11 +1176,7 @@ mod tests {
             references[4].write(&result)?;
 
             for reference in scales.into_iter().chain([destination]) {
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
-                    vec![],
-                    &[reference],
-                )?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[reference])?;
             }
             Ok(())
         })
@@ -1315,7 +1274,7 @@ mod tests {
             .entry_region_ref()
             .instructions_in_closure()
             .filter_map(|(id, instruction)| match instruction.operation() {
-                KernelOperation::Extension(GpuOperation::Tmem(operation)) => Some((id, *operation)),
+                Extension(Tmem(operation)) => Some((id, *operation)),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -1792,53 +1751,22 @@ mod tests {
 
             let definition = KernelDefinition::trace(product.operation().clone(), |(references, _)| {
                 let context = references[0].context();
-                let destination = context
-                    .bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Allocate {
-                            rows: rows as u16,
-                            columns: 32,
-                        })),
-                        vec![],
-                        &[],
-                    )?
-                    .remove(0);
+                let allocate = TmemOperation::Allocate { rows: rows as u16, columns: 32 };
+                let destination = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
 
                 // Reuse the allocation for an overwrite and an accumulation after reading the preceding result.
                 for accumulate in [false, false, true] {
-                    let left = references[0].read()?;
-                    let right = references[1].read()?;
-                    let token = context
-                        .bind(
-                            KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Mma { accumulate })),
-                            vec![],
-                            &[left, right, destination.clone()],
-                        )?
-                        .remove(0);
-                    context.bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit)),
-                        vec![],
-                        std::slice::from_ref(&token),
-                    )?;
-                    context.bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)),
-                        vec![],
-                        &[token],
-                    )?;
+                    let inputs = [references[0].read()?, references[1].read()?, destination.clone()];
+                    let token = context.bind(Extension(Tmem(TmemOperation::Mma { accumulate })), vec![], &inputs)?;
+                    context.bind(Extension(Tmem(TmemOperation::Commit)), vec![], &token)?;
+                    context.bind(Extension(Tmem(TmemOperation::Wait)), vec![], &token)?;
                     let result = context
-                        .bind(
-                            KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Load)),
-                            vec![],
-                            std::slice::from_ref(&destination),
-                        )?
+                        .bind(Extension(Tmem(TmemOperation::Load)), vec![], std::slice::from_ref(&destination))?
                         .remove(0);
                     references[2].write(&result)?;
                 }
 
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
-                    vec![],
-                    &[destination],
-                )?;
+                context.bind(Extension(Tmem(TmemOperation::Release)), vec![], &[destination])?;
                 Ok(())
             })
             .unwrap();

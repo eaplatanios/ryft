@@ -1120,6 +1120,7 @@ mod tests {
 
     use crate::kernels::gpu::lowering::tests::tma_definition;
     use crate::kernels::gpu::operations::GpuOperation::Tmem;
+    use crate::kernels::gpu::tests::copy_definition;
 
     use super::*;
 
@@ -1127,15 +1128,7 @@ mod tests {
     fn tmem_definition(grid: Grid, columns: &[u16]) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::from_windows(
             grid,
-            vec![(
-                ArrayType::scalar(DataType::F32),
-                KernelParameterAccess::ReadOnly,
-                ParameterWindow::BlockIndices {
-                    block_shape: vec![],
-                    boundary: BoundaryPolicy::InBounds,
-                    indices: vec![],
-                },
-            )],
+            vec![(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
             vec![],
         )
         .unwrap();
@@ -1165,17 +1158,9 @@ mod tests {
         release: bool,
         pending_input: Option<Array>,
     ) -> KernelDefinition<GpuOperation> {
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(
-                    ArrayType::new_static(data_type, [128, 1]),
-                    KernelParameterAccess::ReadOnly,
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
+        let scales = ArrayType::new_static(data_type, [128, 1]);
+        let parameter = KernelParameter::whole_array(scales, KernelParameterAccess::ReadOnly).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let source = references[0].read()?;
@@ -1209,10 +1194,7 @@ mod tests {
     #[test]
     fn test_plan_new() {
         let scalar = ArrayType::scalar(DataType::I32);
-        let parameter = KernelParameter::whole_array(scalar.clone(), KernelParameterAccess::ReadWrite).unwrap();
-        let call = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace(call, |(references, _)| references[0].write(&references[0].read()?)).unwrap();
+        let definition = copy_definition(scalar.clone());
         let kernel = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         let schedule = KernelSchedule::default();

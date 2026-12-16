@@ -394,7 +394,7 @@ assert_eq!(outputs[0].as_array().unwrap().copy_to_host()?, expected);
 
 XLA queues the independent uploads for one call before waiting for them. Each input keeps its own buffer. Execution
 starts only after every upload succeeds. If an upload fails, XLA waits for all submitted transfers and reports the
-first error in argument order.
+first error in input order.
 
 If several calls use the same read-only inputs, upload them once. Keep the selection and submit the device arrays
 directly to its program. Cloning these handles reuses the buffers without another host transfer.

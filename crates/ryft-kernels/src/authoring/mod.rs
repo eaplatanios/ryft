@@ -199,7 +199,7 @@ pub trait KernelCallContext<Extension: KernelExtension = NoKernelExtension>: Con
             .map(|value| {
                 let r#type = value.r#type().into_owned();
                 let ArrayIrType::Array(r#type) = r#type else {
-                    return Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result")));
+                    return Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array output")));
                 };
                 Ok(ProjectedValue::new(value, r#type))
             })
@@ -2191,23 +2191,23 @@ impl sealed::Sealed for () {}
 impl<C: StagingContext<Type = ArrayIrType>> sealed::Sealed for ProjectedValue<ArrayType, Tracer<C>> {}
 
 /// The placed signature of a portable kernel specialization. The generated binder owns this metadata, so it can accept
-/// new values after the caller has consumed the definition. Neither the binder nor a pending result checker keeps any
-/// argument alive.
+/// new values after the caller has consumed the definition. Neither the binder nor a pending output checker keeps any
+/// input alive.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct KernelSignature {
     /// Input and inout types in declaration order, followed by prefetch types.
     inputs: Arc<[ArrayIrType]>,
 
-    /// Result types in declaration order, shared by all outstanding calls.
+    /// Output types in declaration order, shared by all outstanding calls.
     outputs: Arc<[ArrayIrType]>,
 
-    /// Output and input positions of each read-write argument in call order.
+    /// Call output and input positions for each read-write parameter.
     aliases: Vec<(usize, usize)>,
 }
 
 impl KernelSignature {
-    /// Checks the input placements against the physical definition and derives the corresponding result placements.
+    /// Checks the input placements against the physical definition and derives the corresponding output placements.
     ///
     /// # Errors
     ///
@@ -2218,7 +2218,7 @@ impl KernelSignature {
         Ok(Self { inputs, outputs, aliases: definition.operation().aliases() })
     }
 
-    /// Describes a versioned reference computation with this placed signature and its read-write arguments.
+    /// Describes a versioned reference computation with this placed signature and its read-write parameters.
     ///
     /// # Errors
     ///
@@ -2248,12 +2248,12 @@ impl KernelSignature {
         )
     }
 
-    /// Validates the named inputs of one call and returns an independent function that checks and packs the results.
+    /// Validates the named inputs of one call and returns an independent function that checks and packs the outputs.
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] if an input or the result packer does not match the specialization. The returned
-    /// function rejects a mismatched result type or count before packing any results.
+    /// Returns a [`ProgramError`] if an input or the output packer does not match the specialization. The returned
+    /// function rejects a mismatched output type or count before packing any outputs.
     pub fn bind<V: KernelCall, const N: usize, Output>(
         &self,
         inputs: &[(&str, &V)],
@@ -2265,7 +2265,7 @@ impl KernelSignature {
             let actual = input.r#type();
             if actual.as_ref() != <&ArrayType>::try_from(expected)? {
                 return Err(TypeError::invalid(format!(
-                    "kernel argument `{name}` has type `{actual}` but the specialization requires `{expected}`",
+                    "kernel input `{name}` has type `{actual}` but the specialization requires `{expected}`",
                 ))
                 .into());
             }
@@ -2278,7 +2278,7 @@ impl KernelSignature {
             for (output, expected) in outputs.iter().zip(expected.iter()) {
                 if output.r#type().as_ref() != <&ArrayType>::try_from(expected)? {
                     return Err(
-                        TypeError::invalid("kernel callback result type does not match the kernel signature").into()
+                        TypeError::invalid("kernel callback output type does not match the kernel signature").into()
                     );
                 }
             }
@@ -2371,7 +2371,7 @@ struct StaticReference<'o, V> {
     /// Path from the root to the selected view.
     transforms: Vec<ArrayReferenceTransform>,
 
-    /// Dynamic operands of the transforms in path order.
+    /// Dynamic inputs of the transforms in path order.
     bindings: Vec<V>,
 
     /// Type of the selected view.
@@ -3651,7 +3651,7 @@ mod tests {
         );
         assert_eq!(
             OutputContext(vec![dimension]).call_projected_kernel(&definition, &[]),
-            Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result"))),
+            Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array output"))),
         );
     }
 
@@ -7395,7 +7395,7 @@ mod tests {
         assert_eq!(
             signature.bind(&[("x", &Array::scalar(3i32).unwrap())], |[output]| output).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid(
-                "kernel argument `x` has type `i32[]` but the specialization requires `i32[2]`",
+                "kernel input `x` has type `i32[]` but the specialization requires `i32[2]`",
             )))
         );
         assert_eq!(
@@ -7411,7 +7411,7 @@ mod tests {
         assert_eq!(
             check(vec![Array::scalar(1i32).unwrap(), input]),
             Err(ProgramError::Type(TypeError::invalid(
-                "kernel callback result type does not match the kernel signature"
+                "kernel callback output type does not match the kernel signature"
             ))),
         );
     }

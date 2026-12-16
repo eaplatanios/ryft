@@ -552,7 +552,7 @@ present, otherwise the lowest index of a maximum. Positive and negative zero tie
 Inclusive scans work in both directions. Floating-point sum scans use negative zero as the identity so a leading
 negative zero keeps its sign, including at the end of a reverse scan. Floating-point minimum and maximum scans and
 reductions over one or more axes propagate NaNs and return a canonical quiet NaN. An empty list of reduction axes
-preserves the input unchanged. The [paged attention example][decoder] uses `BF16` operands and requests `F32`
+preserves the input unchanged. The [paged attention example][decoder] uses `BF16` inputs and requests `F32`
 accumulation explicitly for both matrix products.
 
 Dynamic reference indexing selects a position relative to the current view, including after a unit-stride slice. A

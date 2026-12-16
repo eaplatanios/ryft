@@ -164,9 +164,9 @@ mod tests {
     use ryft_mlir::{BlockArgumentRef, Context, Operation as MlirOperation, Value};
 
     use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, integer_constant, lower_module, lowering, named_operations, operations, producer,
-        scalar_extent_definition,
+        assert_serializes, integer_constant, lower_module, lowering, producer, scalar_extent_definition,
     };
+    use crate::kernels::gpu::tests::{named_operations, operations};
 
     use super::*;
 

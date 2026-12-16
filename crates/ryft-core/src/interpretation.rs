@@ -530,16 +530,15 @@ pub(crate) struct ReplayTypeIdentities<T: Type> {
     /// the declared types of the reference inputs, plus every declared identity that the entry facts place in the
     /// same class as one of them. For example, a region declaring inputs `ref<f32[n]>` and `dimension<k>` that is
     /// entered with `ref<f32[a]>` and `dimension<a>` records `n` and `k`, since both are tied to the referent's
-    /// dimension `a`. A reference's referent type can never be retyped, so an instruction operand whose declared
-    /// type names one of these identities is checked against the reference's dimensions, not the other way
-    /// around (refer to [`Self::instruction_guard`]).
+    /// dimension `a`. The referent type is fixed. Check each instruction input whose declared type names one
+    /// of these identities against the reference's dimensions (refer to [`Self::instruction_guard`]).
     reference_declared_identities: Vec<T::Identity>,
 
     /// Actual identities carried by the supplied reference inputs (i.e., the identities of their referent types; `a`
     /// in the example above). The guards that [`Self::instruction_guard`] builds keep these identities on their
-    /// outputs, so a checked ordinary operand adopts the reference's name for a shared dimension instead of a static
+    /// outputs, so a checked ordinary input adopts the reference's name for a shared dimension instead of a static
     /// extent or another identity. The reference's type is fixed, and later reads of it must still agree with that
-    /// operand (refer to [`GuardOperation::retaining`]).
+    /// input (refer to [`GuardOperation::retaining`]).
     reference_actual_identities: Vec<T::Identity>,
 
     /// Source-to-replayed identity substitutions shared by constants, operations, attached regions, and outputs.
@@ -700,26 +699,25 @@ impl<T: Type> ReplayTypeIdentities<T> {
         })
     }
 
-    /// Returns the guard that `instruction`'s operands must pass through before the instruction is replayed, together
-    /// with the positions (in increasing order) of the operands it takes, or [`None`] when no guard is needed. The
-    /// guard takes every operand whose declared type shares a dimension identity with a reference input (refer to
-    /// [`Self::reference_declared_identities`]) and declares those operands' source types, retaining the identities
-    /// of the supplied references (refer to [`GuardOperation::retaining`]). No guard is needed when no operand is
-    /// related to a reference input, when the related operands already have exactly their declared types, or when
-    /// the guard would leave every non-reference operand's type unchanged. The caller binds the returned guard over
-    /// the operands at the returned positions and replaces each non-reference one of them with the corresponding
-    /// guard output before binding the instruction.
+    /// Returns the guard to bind before replaying `instruction` and the positions of the instruction inputs it checks,
+    /// in increasing order. The guard checks every input whose declared type shares a dimension identity with a region
+    /// reference input (refer to [`Self::reference_declared_identities`]). It declares their source types and retains
+    /// the identities of the supplied references (refer to [`GuardOperation::retaining`]).
+    ///
+    /// Returns [`None`] if there are no such inputs, if they already have their declared types, or if the guard would
+    /// leave every non-reference input's type unchanged. Otherwise, the caller binds the guard to the inputs at the
+    /// returned positions and replaces each non-reference input there with the corresponding guard output.
     ///
     /// The checked values, rather than captured handles, witness the relationship, so a preceding freeze or discharge
     /// cannot invalidate the guard. Ordinary broadcasting outside those relationships remains the consuming operation's
-    /// responsibility. Entry exact facts are not applied here: each guard establishes only its own current operand
-    /// relationship.
+    /// responsibility. Each guard establishes the relationship between its current inputs without applying
+    /// exact facts from the region entry.
     ///
     /// # Parameters
     ///
     ///   - `region`: Source region whose instruction is being replayed.
     ///   - `instruction`: Source instruction about to be replayed.
-    ///   - `input_types`: Types of the replayed values supplied as the instruction's operands, in operand order.
+    ///   - `input_types`: Types of the replayed values in instruction input order.
     pub(crate) fn instruction_guard<V: Value<Type = T>, O: Operation<Type = T>>(
         &self,
         region: RegionRef<'_, V, O>,
@@ -775,11 +773,10 @@ impl<T: Type> ReplayTypeIdentities<T> {
     }
 
     /// Returns the [`TypeIdentityRenaming`] to apply to `instruction`'s operation and attached regions when it is
-    /// replayed over operands of types `input_types`: the shared renaming, overridden for this instruction alone
-    /// wherever an operand reifies a boundary dimension under a new identity (e.g., `dimension_size` of an input
-    /// `f32[q]` replayed at `f32[2]` defines a fresh exact dimension). The override stays local because another
-    /// instruction may reify the same dimension under yet another identity; every reification is still validated
-    /// against the original boundary facts, so all of them must have the same extent.
+    /// replayed with `input_types`. Override the shared renaming for this instruction alone wherever an input reifies
+    /// a boundary dimension under a new identity (e.g., `dimension_size` of an input `f32[q]` replayed at `f32[2]`
+    /// defines a fresh exact dimension). Another instruction may reify the same dimension under a different identity.
+    /// Every reification must satisfy the original boundary facts, so all of them must have the same extent.
     pub(crate) fn instruction_renaming<V: Value<Type = T>, O: Operation<Type = T>>(
         &self,
         region: RegionRef<'_, V, O>,
@@ -962,10 +959,9 @@ pub struct RegionInterpreter<'r, C: Context> {
     /// these facts, so an extent learned from an input also constrains every output that refers to that dimension.
     refinements: <C::Type as Type>::Refinements,
 
-    /// Identity bookkeeping of this [`RegionInterpreter`] which contains the original entry facts that validate reified
-    /// boundary dimensions, the identities tied to reference inputs whose operands [`Self::step`] guards, and the
-    /// shared renaming from source identities to the identities of replayed values, which constants, operations
-    /// attached regions, and the final output validation all apply.
+    /// Entry facts for validating reified boundary dimensions, identities tied to reference inputs and the shared
+    /// renaming from source identities to those of replayed values. [`Self::step`] guards instruction inputs tied to
+    /// references. Constants, operations, attached regions and final output validation all use the shared renaming.
     type_identities: ReplayTypeIdentities<C::Type>,
 
     /// Replay-scoped import mappings and renamed-source caches shared by the [`ReplayRegionDriver`]s created in
@@ -1083,7 +1079,7 @@ impl<'r, C: Context> RegionInterpreter<'r, C> {
         let region_mappings = RegionReplayMappings::new();
 
         // A symbolic entry must be checked before strict structural renaming, and its prepared values must enter the
-        // body. Reference handles retain their types; ordinary operands can adopt the checked representation. Exact
+        // body. Reference handles retain their types. Ordinary inputs can adopt the checked representation. Exact
         // eager values carry their concrete extents, so the refinement check above already established their
         // relationships and no guard is constructed (refer to [`Context::needs_guards`]).
         if context.needs_guards(&input_types)
@@ -2644,10 +2640,9 @@ mod tests {
 
     #[test]
     fn test_replay_type_identities_instruction_guard() {
-        // Operands whose declared types share a dimension identity with a reference input are guarded: the guard
-        // declares their source types and retains the reference's identity, so a related operand that arrives with a
-        // static extent adopts the reference's name instead of the reference adopting the extent. Operands unrelated
-        // to any reference, or arriving at exactly their declared types, need no guard.
+        // The guard checks instruction inputs whose declared types share a dimension identity with a reference input.
+        // It declares their source types and retains the reference's identity, so even an input with a static extent
+        // adopts the reference's name. Unrelated inputs and inputs with exactly their declared types need no guard.
         let bounds = DimensionBounds::positive(Some(8)).unwrap();
         let [n, a] = ["n", "a"].map(|name| DimensionType::new(name, bounds));
         let vector_type =
@@ -2674,7 +2669,7 @@ mod tests {
         };
         let static_vector: ArrayIrType = ArrayType::new_static(DataType::F32, [4]).into();
 
-        // A related operand with a static extent is guarded together with the symbolic one, and both outputs carry
+        // A related input with a static extent is guarded together with the symbolic one, and both outputs carry
         // the reference's identity.
         let program_with_reference = program(true);
         let region = program_with_reference.entry_region_ref();
@@ -2685,20 +2680,20 @@ mod tests {
         let (guard, members) = replay
             .instruction_guard(region, &region.instructions()[0], &supplied[1..])
             .unwrap()
-            .expect("operands related to a reference input are guarded");
+            .expect("instruction inputs related to a reference input are guarded");
         assert_eq!(members, vec![0, 1]);
         assert_eq!(guard.boundary(), "add");
         assert_eq!(guard.declared_types(), &[vector(&n), vector(&n)]);
         assert_eq!(guard.retained_identities(), &[a.to_variable()]);
         assert_eq!(guard.infer_output_types(&supplied[1..], &[]), Ok(vec![vector(&a), vector(&a)]));
 
-        // Operands arriving at exactly their declared types need no guard.
+        // Inputs arriving at exactly their declared types need no guard.
         let declared = region.input_types();
         let refinements = ArrayIrTypeRefinements::new(&declared, &declared).unwrap();
         let replay = ReplayTypeIdentities::new(region, &declared, refinements, true).unwrap();
         assert_eq!(replay.instruction_guard(region, &region.instructions()[0], &declared[1..]), Ok(None));
 
-        // Without a reference input, no operand is related to one.
+        // Without a reference input, no instruction input needs a guard.
         let program_without_reference = program(false);
         let region = program_without_reference.entry_region_ref();
         let supplied = vec![vector(&a), static_vector];

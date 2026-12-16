@@ -326,13 +326,13 @@ pub enum Artifact {
     Rocm(ryft_rocm::RocmKernelArtifact),
 }
 
-/// Validated concrete producer output. Each logical parameter corresponds to one physical global pointer.
+/// Compiled Triton kernel with one global pointer per declared kernel parameter.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
     /// Immutable concrete image and physical ABI.
     artifact: Artifact,
 
-    /// Canonical parameter types, in physical pointer order.
+    /// Full array types in parameter declaration order.
     parameter_types: Vec<ArrayType>,
 
     /// Exact portable definition identity.
@@ -352,7 +352,8 @@ impl CompiledKernel {
         &self.artifact
     }
 
-    /// Returns logical parameter types in physical argument order.
+    /// Returns the array types in parameter declaration order. A read-write parameter contributes one pointer to the
+    /// native launch even though it is both a call input and a call output.
     #[inline]
     pub fn parameter_types(&self) -> &[ArrayType] {
         &self.parameter_types

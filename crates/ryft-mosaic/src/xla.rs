@@ -206,15 +206,13 @@ mod tests {
     use ryft_pjrt::Version as PjrtVersion;
     use ryft_xla::{Constant, KernelCustomCall, KernelDeviceFacts, Operation as XlaOperation, Tracer};
 
-    use crate::kernels::gpu::tests::{
-        checked_scalar_definition, copy_definition, dense_definition, scalar_definition, tmem_definition,
-    };
+    use crate::kernels::gpu::tests::{checked_scalar_definition, copy_definition, dense_definition, tmem_definition};
     use crate::kernels::gpu::{Compiler, Options, TmemOperation};
 
     use super::*;
 
     /// Describes a device group and its runtime without loading a hardware plugin.
-    fn facts_with(
+    fn execution_facts(
         platform_version: &str,
         pjrt_version: PjrtVersion,
         has_ffi_extension: bool,
@@ -236,11 +234,6 @@ mod tests {
         )
     }
 
-    /// Complete deterministic live device facts without loading a hardware plugin.
-    fn facts() -> KernelExecutionFacts {
-        facts_with("cuda 13040", PJRT_VERSION, true, &["9.0"])
-    }
-
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_configuration_key() {
         let key = <MosaicGpuCustomCallAdapter as KernelCustomCallAdapter<CompiledKernel>>::configuration_key(
@@ -256,7 +249,7 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let compiled = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -340,7 +333,7 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_boundary() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let other = copy_definition(ArrayType::scalar(DataType::F32));
         let compiled = other
@@ -357,7 +350,7 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_body() {
-        let identity = scalar_definition();
+        let identity = copy_definition(ArrayType::scalar(DataType::I32));
         let doubling = KernelDefinition::<NoKernelExtension>::trace(identity.operation().clone(), |(references, _)| {
             let value = references[0].read()?;
             let sum = references[0].context().bind(
@@ -386,18 +379,19 @@ mod tests {
     #[test]
     fn test_target_admit_execution() {
         let target = Target::new(9, 0).unwrap();
-        target.admit_execution(&facts()).unwrap();
+        let cuda = execution_facts("cuda 13040", PJRT_VERSION, true, &["9.0"]);
+        target.admit_execution(&cuda).unwrap();
 
         // The first device alone cannot establish compatibility for a peer kernel.
-        let execution = facts_with("cuda 13040", PJRT_VERSION, true, &["9.0", "9.1"]);
+        let execution = execution_facts("cuda 13040", PJRT_VERSION, true, &["9.0", "9.1"]);
         assert!(matches!(
             target.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU requires exact device compute capability `9.0`",
         ));
 
-        target.admit_execution(&facts_with("cuda 12090", PJRT_VERSION, true, &["9.0", "9.0"])).unwrap();
-        let execution = facts_with("cuda 13010", PJRT_VERSION, true, &["9.0"]);
+        target.admit_execution(&execution_facts("cuda 12090", PJRT_VERSION, true, &["9.0", "9.0"])).unwrap();
+        let execution = execution_facts("cuda 13010", PJRT_VERSION, true, &["9.0"]);
         assert!(matches!(
             target.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })
@@ -412,11 +406,11 @@ mod tests {
                 PJRT_VERSION,
                 true,
                 BTreeMap::new(),
-                facts().devices().to_vec(),
+                cuda.devices().to_vec(),
             ),
-            facts_with("cuda 13040", PJRT_VERSION, true, &[]),
-            facts_with("cuda 13040", PJRT_VERSION, false, &["9.0"]),
-            facts_with("cuda 13040", later_version, true, &["9.0"]),
+            execution_facts("cuda 13040", PJRT_VERSION, true, &[]),
+            execution_facts("cuda 13040", PJRT_VERSION, false, &["9.0"]),
+            execution_facts("cuda 13040", later_version, true, &["9.0"]),
         ] {
             assert!(matches!(
                 target.admit_execution(&execution),
@@ -429,10 +423,10 @@ mod tests {
             .clone()
             .with_maximum_shared_memory_bytes(48 * 1024 - 1)
             .unwrap()
-            .admit_execution(&facts())
+            .admit_execution(&cuda)
             .unwrap();
         assert!(matches!(
-            target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&facts()),
+            target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&cuda),
             Err(KernelCallError::Invalid { message })
                 if message == "Mosaic GPU execution admission supports at most 48 KiB shared memory",
         ));
@@ -441,20 +435,20 @@ mod tests {
     #[test]
     fn test_target_admit_execution_ptx_version() {
         let target = Target::new(11, 0).unwrap();
-        target.admit_execution(&facts_with("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
-        let execution = facts_with("cuda 12090", PJRT_VERSION, true, &["11.0"]);
+        target.admit_execution(&execution_facts("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
+        let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["11.0"]);
         assert!(matches!(
             target.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })
                 if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime",
         ));
 
-        let execution = facts_with("cuda 12090", PJRT_VERSION, true, &["12.1"]);
+        let execution = execution_facts("cuda 12090", PJRT_VERSION, true, &["12.1"]);
         Target::new(12, 1).unwrap().admit_execution(&execution).unwrap();
 
         let legacy = Target::new(10, 1).unwrap();
-        legacy.admit_execution(&facts_with("cuda 12090", PJRT_VERSION, true, &["10.1"])).unwrap();
-        let execution = facts_with("cuda 13040", PJRT_VERSION, true, &["10.1"]);
+        legacy.admit_execution(&execution_facts("cuda 12090", PJRT_VERSION, true, &["10.1"])).unwrap();
+        let execution = execution_facts("cuda 13040", PJRT_VERSION, true, &["10.1"]);
         assert!(matches!(
             legacy.admit_execution(&execution),
             Err(KernelCallError::Invalid { message })

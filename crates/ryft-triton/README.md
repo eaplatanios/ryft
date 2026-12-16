@@ -196,7 +196,7 @@ operation's element types and precision.
   correctly rounded results. Floating-point maximum propagates NaNs and orders negative zero below positive zero. The
   target may canonicalize NaN payloads.
 - Elementwise minimum and maximum compare `I32` inputs as signed and `U32` inputs as unsigned. Use matching element
-  types for both operands. For example, `route.max(0i32).min(2i32) as u32` clips a signed route to one of three tiles.
+  types for both inputs. For example, `route.max(0i32).min(2i32) as u32` clips a signed route to one of three tiles.
   Converting between `I32` and `U32` preserves the bits.
 - A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask physical padding
   before combining values, even when an exponential has turned padded zeros into ones. A sum over one or more axes
@@ -205,7 +205,7 @@ operation's element types and precision.
   lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
 - `F16` tiles support masked loads and stores, comparisons, conversions to and from `F32`, sums and maxima. Reductions
   widen to `F32` and narrow once after reducing all requested axes. To keep an `F32` sum, cast the tile to `F32` first.
-- Rank-2 matrix products with matching `F16`, `BF16` or `F32` operands accumulate in `F32`. `F32` products use IEEE
+- Rank-2 matrix products with matching `F16`, `BF16` or `F32` inputs accumulate in `F32`. `F32` products use IEEE
   precision. For `F16` and `BF16`, the physical extent of the contracting dimension and the output width must each be at
   least 16. The [paged decoder][decoder] multiplies four query rows at a time. The compiler repeats those rows to make a
   16-row tile, computes the product and selects the four result rows. The extra rows contribute nothing to those sums.

@@ -481,12 +481,14 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayReferenceTransformIndex, Context, InstructionId, ReferenceRead, ReferenceRoot, RegionId};
+    use ryft_kernels::KernelOperation::Extension;
     use ryft_kernels::{
-        AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelError, KernelInitializationError,
-        KernelOperation, KernelParameter, KernelParameterAccess, ScratchOperation, WaitOperation,
+        Grid, KernelCallOperation, KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError,
+        KernelParameter, KernelParameterAccess,
     };
 
     use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::operations::GpuOperation::Tmem;
 
     use super::*;
 
@@ -502,9 +504,8 @@ mod tests {
             let left = references[0].read()?;
             let right = references[1].read()?;
             let allocate = TmemOperation::Allocate { rows: 128, columns: 32 };
-            let allocation =
-                context.bind(KernelOperation::Extension(GpuOperation::Tmem(allocate)), vec![], &[])?.remove(0);
-            let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Mma { accumulate: false }));
+            let allocation = context.bind(Extension(Tmem(allocate)), vec![], &[])?.remove(0);
+            let operation = Extension(Tmem(TmemOperation::Mma { accumulate: false }));
             let token = context.bind(operation, vec![], &[left, right, allocation.clone()])?.remove(0);
             for &step in steps {
                 let input = match step {
@@ -512,11 +513,7 @@ mod tests {
                     TmemOperation::Release | TmemOperation::Load => &allocation,
                     _ => panic!("expected an operation on the token or its destination"),
                 };
-                context.bind(
-                    KernelOperation::Extension(GpuOperation::Tmem(step)),
-                    vec![],
-                    std::slice::from_ref(input),
-                )?;
+                context.bind(Extension(Tmem(step)), vec![], std::slice::from_ref(input))?;
             }
             Ok(())
         })
@@ -807,11 +804,8 @@ mod tests {
             } else {
                 ArrayType::new_static(DataType::I32, [4])
             };
-            let operation = KernelCallOperation::new(
-                Grid::empty(),
-                vec![KernelParameter::whole_array(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap()],
-            )
-            .unwrap();
+            let parameter = KernelParameter::whole_array(r#type, KernelParameterAccess::ReadOnly).unwrap();
+            let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
 
             KernelDefinition::<GpuOperation>::trace(operation, |(references, _)| {
                 let context = references[0].context();
@@ -819,24 +813,18 @@ mod tests {
                     let source = references[0].read()?;
                     let allocation =
                         TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E8M0FNU };
-                    let destination = context
-                        .bind(KernelOperation::Extension(GpuOperation::Tmem(allocation)), vec![], &[])?
-                        .remove(0);
-                    let copy = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::CopyScales));
-                    context.bind(copy, vec![], &[source, destination])?.remove(0)
+                    let destination = context.bind(Extension(Tmem(allocation)), vec![], &[])?.remove(0);
+                    context.bind(Extension(Tmem(TmemOperation::CopyScales)), vec![], &[source, destination])?.remove(0)
                 } else {
-                    let scratch = KernelOperation::Scratch(ScratchOperation::new(r#type, 16).unwrap());
-                    let destination = context.bind(scratch, vec![], &[])?.remove(0);
-                    let copy = KernelOperation::AsyncCopy(AsyncCopyOperation::new());
-                    context.bind(copy, vec![], &[references[0].clone(), destination])?.remove(0)
+                    let destination = context.scratch::<i32>([4], 16)?;
+                    context.async_copy(&references[0], &destination)?
                 };
 
                 for &completion in completions {
-                    let completion = KernelOperation::Extension(GpuOperation::Tmem(completion));
-                    context.bind(completion, vec![], std::slice::from_ref(&token))?;
+                    context.bind(Extension(Tmem(completion)), vec![], std::slice::from_ref(&token))?;
                 }
                 if portable_wait {
-                    context.bind(KernelOperation::Wait(WaitOperation), vec![], &[token])?;
+                    context.wait(&token)?;
                 }
                 Ok(())
             })

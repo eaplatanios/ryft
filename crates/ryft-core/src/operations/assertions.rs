@@ -2029,7 +2029,7 @@ where
         // item at once. An empty batch still carries the extents of its non-batch axes, which the guard checks. Each
         // output keeps the batch axis of its input, since narrowing never changes the position of an axis. Validate the
         // original declaration before lifting erases layout and adds batch-axis variation. The parent validates the
-        // physical operands against the lifted contract, retaining every other input constraint.
+        // physical inputs against the lifted contract, retaining every other input constraint.
         check_count!("input", inputs, self.declared_types.len(), ProgramError);
         self.infer_output_types(&self.declared_types, &driver.region_interfaces())?;
 
@@ -4952,7 +4952,7 @@ mod tests {
                 .partially_evaluate(&[PartialValue::Unknown(reference.clone()), PartialValue::Unknown(exact.clone())])
                 .unwrap();
             let discharged = evaluation.program().clone().discharge_references(0).unwrap();
-            let operands = if reversed_reads { "%1 %0" } else { "%0 %1" };
+            let guard_inputs = if reversed_reads { "%1 %0" } else { "%0 %1" };
             assert_eq!(
                 discharged.program().to_string(),
                 formatdoc! {"
@@ -4965,7 +4965,7 @@ mod tests {
                 ] %0 %1
                     %4:f32[n], %5:f32[n] = guard [boundary=\"add\", \
                         declared_types=[f32[n], f32[n]], retained_identities=[n]] \
-                        {operands}
+                        {guard_inputs}
                     %6:f32[n] = add %4 %5
                 in (%6)"},
             );
@@ -5122,7 +5122,7 @@ mod tests {
     #[test]
     fn test_guard_batching_cast() {
         // Entry guards feed casts in replay and derivative programs. Both must lift the original declaration rather
-        // than reconstructing its layout or sharding from the already packed operand, so the batched cast to the
+        // than reconstructing its layout or sharding from the already packed input, so the batched cast to the
         // unsharded type remains, while the cast that only drops a layout becomes an identity.
         let plain = ArrayType::new_static(DataType::F32, [2]);
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();

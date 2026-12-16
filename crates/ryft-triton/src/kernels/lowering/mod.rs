@@ -27,7 +27,7 @@
 //! point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded `while`
 //! loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations.
 //!
-//! Dot products accumulate in `F32`. The arithmetic lowering checks both operand precision and the requested algorithm.
+//! Dot products accumulate in `F32`. The arithmetic lowering checks both input precision and the requested algorithm.
 //! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
 //! the result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
 //! element to a nonzero value (e.g., `exp(0)`). An `F32` argmax reduces values paired with `I32` indices. It selects
@@ -164,7 +164,7 @@ use self::memory::{device_shape, known_scalars, validate_memory_ordering};
 pub mod arrays;
 pub mod memory;
 
-/// Verified native module and the exact pointer-only logical argument mapping.
+/// Verified native module with one global pointer per declared kernel parameter.
 pub(super) struct Lowered<'c, 't> {
     /// Typed module owned for the duration of native compilation.
     module: Module<'c, 't>,
@@ -172,7 +172,7 @@ pub(super) struct Lowered<'c, 't> {
     /// Physical parallel launch dimensions.
     grid: [u32; 3],
 
-    /// Full logical buffer types in entry argument order.
+    /// Full array types in parameter declaration order.
     parameter_types: Vec<ArrayType>,
 }
 
@@ -706,17 +706,18 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let operation = instruction.operation();
-            let operands = instruction.inputs();
+            let input_ids = instruction.inputs();
+            let output_ids = instruction.outputs();
 
             match operation {
                 KernelOperation::Scratch(_) => {
-                    scratch.insert(instruction.outputs()[0], None);
+                    scratch.insert(output_ids[0], None);
                     return Ok(());
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
-                    if let Some(slot) = scratch.get_mut(&operands[0]) =>
+                    if let Some(slot) = scratch.get_mut(&input_ids[0]) =>
                 {
-                    let value = values[operands[1].index()].as_ref().ok_or_else(|| Error::Unsupported {
+                    let value = values[input_ids[1].index()].as_ref().ok_or_else(|| Error::Unsupported {
                         operation: operation.name(),
                         reason: "expected a bound input".into(),
                     })?;
@@ -724,17 +725,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     return Ok(());
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
-                    if let Some(slot) = scratch.get(&operands[0]) =>
+                    if let Some(slot) = scratch.get(&input_ids[0]) =>
                 {
                     let value = slot.ok_or_else(|| Error::Unsupported {
                         operation: operation.name(),
                         reason: "uninitialized scratch".into(),
                     })?;
-                    values[instruction.outputs()[0].index()] = Some(LoweringValue::Native(value));
+                    values[output_ids[0].index()] = Some(LoweringValue::Native(value));
                     return Ok(());
                 }
-                KernelOperation::AsyncCopy(copy) if let Some(slot) = scratch.get_mut(&operands[1]) => {
-                    let mut source = values[operands[0].index()]
+                KernelOperation::AsyncCopy(copy) if let Some(slot) = scratch.get_mut(&input_ids[1]) => {
+                    let mut source = values[input_ids[0].index()]
                         .as_ref()
                         .ok_or_else(|| Error::Unsupported {
                             operation: operation.name(),
@@ -747,17 +748,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     let snapshot = self.read_whole(block, &source)?;
                     *slot = None;
-                    pending.insert(instruction.outputs()[0], (operands[1], snapshot));
+                    pending.insert(output_ids[0], (input_ids[1], snapshot));
                     return Ok(());
                 }
-                KernelOperation::Wait(_) if let Some((slot, snapshot)) = pending.remove(&operands[0]) => {
+                KernelOperation::Wait(_) if let Some((slot, snapshot)) = pending.remove(&input_ids[0]) => {
                     scratch.insert(slot, Some(snapshot));
                     return Ok(());
                 }
                 _ => {}
             }
 
-            let mut inputs = operands
+            let mut inputs = input_ids
                 .iter()
                 .map(|id| {
                     values[id.index()].clone().ok_or_else(|| Error::Unsupported {
@@ -766,18 +767,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
+            let descriptors = validated_reference_access_descriptors(operation, input_ids.len())?;
             for (input_index, descriptor) in descriptors.iter().enumerate() {
                 let Some(descriptor) = descriptor else { continue };
                 if descriptor.transforms().is_empty() {
                     continue;
                 }
 
-                let key = (
-                    instruction.inputs()[input_index],
-                    descriptor.transforms(),
-                    &instruction.inputs()[descriptor.bindings()],
-                );
+                let key = (input_ids[input_index], descriptor.transforms(), &input_ids[descriptor.bindings()]);
 
                 let reference = if let Some(reference) = views.get(&key) {
                     reference.clone()
@@ -790,7 +787,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             ArrayReferenceTransform::Index { index: ArrayReferenceTransformIndex::Dynamic, .. }
                         ) {
                             let position = bindings.next().unwrap();
-                            let r#type = region.atoms()[operands[position].index()].r#type();
+                            let r#type = region.atoms()[input_ids[position].index()].r#type();
                             let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
                             Some((inputs[position].native()?, r#type.data_type()))
                         } else {
@@ -805,24 +802,18 @@ impl<'c, 't> Lowering<'c, 't> {
                 inputs[input_index] = LoweringValue::Reference(reference);
             }
 
-            // The transformed views now include the dynamic indices. Only the base operands belong to the operation.
+            // The transformed views now include the dynamic indices. Only the base inputs remain.
             if descriptors.iter().any(Option::is_some) {
                 inputs.truncate(operation.base_input_count());
             }
 
-            let input_types = instruction
-                .inputs()
-                .iter()
-                .map(|id| region.atoms()[id.index()].r#type().into_owned())
-                .collect::<Vec<_>>();
-            let output_types = instruction
-                .outputs()
-                .iter()
-                .map(|id| region.atoms()[id.index()].r#type().into_owned())
-                .collect::<Vec<_>>();
+            let input_types =
+                input_ids.iter().map(|id| region.atoms()[id.index()].r#type().into_owned()).collect::<Vec<_>>();
+            let output_types =
+                output_ids.iter().map(|id| region.atoms()[id.index()].r#type().into_owned()).collect::<Vec<_>>();
 
             let location = self.location;
-            let results = match instruction.operation() {
+            let outputs = match operation {
                 KernelOperation::Portable(ArrayIrOperation::Assert(_))
                 | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(_))) => {
                     return Err(Error::Unsupported {
@@ -837,14 +828,14 @@ impl<'c, 't> Lowering<'c, 't> {
                             ArrayIrType::Array(value) => Ok(value.clone()),
                             _ => Err(Error::Unsupported {
                                 operation: operation.name(),
-                                reason: "expected ordinary array operands".into(),
+                                reason: "expected ordinary array inputs".into(),
                             }),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let [ArrayIrType::Array(output)] = output_types.as_slice() else {
                         return Err(Error::Unsupported {
                             operation: operation.name(),
-                            reason: "expected a single array result".into(),
+                            reason: "expected a single array output".into(),
                         });
                     };
                     let values = inputs.iter().map(LoweringValue::native).collect::<Result<Vec<_>, _>>()?;
@@ -883,8 +874,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
 
                     if !operation.is_infallible_for(data_type)
-                        && scalar_values.get_or_insert_with(|| known_scalars(region))[instruction.outputs()[0].index()]
-                            .is_none()
+                        && scalar_values.get_or_insert_with(|| known_scalars(region))[output_ids[0].index()].is_none()
                     {
                         let minimum = self.integer(block, *range.start() as i64)?;
                         let maximum = self.integer(block, *range.end() as i64)?;
@@ -922,7 +912,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![LoweringValue::Native(value)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::DimensionSize(_)) => {
-                    // The verified operand can refine a symbolic dimension in the original declaration.
+                    // The verified input can refine a symbolic dimension in the original declaration.
                     let ArrayIrType::Dimension(output) = &output_types[0] else { unreachable!() };
                     let extent = output.extent().ok_or_else(|| Error::Unsupported {
                         operation: DIMENSION_SIZE_OPERATION_NAME,
@@ -1060,7 +1050,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     // The old value of a masked swap takes `other` outside the mask, like a masked load.
                     let mask = self.intersect_mask(block, inputs[0].reference()?, inputs[2].native()?)?;
                     let previous = self.windows[window].value;
-                    let old = match instruction.operation() {
+                    let old = match operation {
                         KernelOperation::MaskedSwap(_) => vec![LoweringValue::Native(append(
                             block,
                             arith::select(mask, previous, inputs[3].native()?, location)?,
@@ -1115,8 +1105,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             };
 
-            for (id, result) in instruction.outputs().iter().zip(results) {
-                values[id.index()] = Some(result);
+            for (id, output) in output_ids.iter().zip(outputs) {
+                values[id.index()] = Some(output);
             }
 
             Ok(())
@@ -1139,7 +1129,7 @@ impl<'c, 't> Lowering<'c, 't> {
             .collect()
     }
 
-    /// Joins ordinary results and promoted windows, keeping reference outputs bound to the same windows.
+    /// Joins ordinary outputs and promoted windows, keeping reference outputs bound to the same windows.
     fn condition(
         &mut self,
         block: &mut DetachedBlock<'c, 't>,
@@ -1186,15 +1176,15 @@ impl<'c, 't> Lowering<'c, 't> {
 
         // A reference shared by both branches keeps its binding and consumes no `scf.if` result.
         let mut position = 0;
-        let mut results = Vec::new();
+        let mut outputs = Vec::new();
         for (then_output, else_output) in then_outputs.iter().zip(&else_outputs) {
             match (then_output, else_output) {
                 (LoweringValue::Native(_), LoweringValue::Native(_)) => {
-                    results.push(LoweringValue::Native(operation.result(position)?.as_ref()));
+                    outputs.push(LoweringValue::Native(operation.result(position)?.as_ref()));
                     position += 1;
                 }
                 (LoweringValue::Reference(left), LoweringValue::Reference(right)) if left == right => {
-                    results.push(then_output.clone());
+                    outputs.push(then_output.clone());
                 }
                 _ => {
                     return Err(Error::Unsupported {
@@ -1210,7 +1200,7 @@ impl<'c, 't> Lowering<'c, 't> {
             position += 1;
         }
 
-        Ok(results)
+        Ok(outputs)
     }
 
     /// Carries the loop state through a scalar predicate evaluated at most `bound` times.
@@ -1525,8 +1515,8 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
 
 /// Bounds symbolic indexing so window-origin additions remain representable before masking.
 fn validate_dimension(r#type: &DimensionType) -> Result<(), Error> {
-    // Indirect tile indices can use the full `U32` range before clipping. All offsets and products are `I64`, with each
-    // checked dimension result validated independently before it becomes another operand.
+    // Indirect tile indices can use the full `U32` range before clipping. All offsets and products are `I64`. Validate
+    // each dimension output before using it as an input to another instruction.
     if r#type.bounds().upper().is_none_or(|upper| upper as u64 > u64::from(u32::MAX) + 1) {
         return Err(Error::Unsupported {
             operation: "dimension",
@@ -2620,7 +2610,7 @@ mod tests {
             assert_eq!(lowered_module(&definition), module);
         }
 
-        // Rounding the operands to `BF16` rounds the diagonal value to 1 on the host, which the IEEE dot would not.
+        // Rounding the inputs to `BF16` rounds the diagonal value to 1 on the host, which the IEEE dot would not.
         let (definition, inputs) =
             dot_definition(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32));
         assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![inputs[1].clone()]));
@@ -5302,9 +5292,9 @@ mod tests {
         ] {
             let read =
                 ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index { axis: 0, index }]);
-            let mut operands = vec![inputs[root]];
-            operands.extend(binding);
-            builder.add_instruction(read, vec![], operands, None).unwrap();
+            let mut input_ids = vec![inputs[root]];
+            input_ids.extend(binding);
+            builder.add_instruction(read, vec![], input_ids, None).unwrap();
         }
 
         let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();

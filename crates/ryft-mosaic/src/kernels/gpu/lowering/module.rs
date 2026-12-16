@@ -533,7 +533,8 @@ mod tests {
     use ryft_mlir::BlockArgumentRef;
     use ryft_mlir::dialects::nvgpu;
 
-    use crate::kernels::gpu::lowering::tests::{deserialize, operations, producer};
+    use crate::kernels::gpu::lowering::tests::{deserialize, producer};
+    use crate::kernels::gpu::tests::{named_operations, operations};
 
     use super::*;
 
@@ -608,13 +609,9 @@ mod tests {
         .unwrap();
         assert!(module.verify().unwrap());
 
-        let mut segments = Vec::new();
-        for operation in operations(&module) {
-            if operation.name().as_str() == Ok("gpu.launch") {
-                segments.push(operation.attribute("operandSegmentSizes").unwrap().unwrap().to_string());
-            }
-        }
-        assert_eq!(segments, vec!["array<i32: 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0>"]);
+        let [launch] = named_operations(&module, "gpu.launch");
+        let segments = launch.attribute("operandSegmentSizes").unwrap().unwrap();
+        assert_eq!(segments.to_string(), "array<i32: 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0>");
 
         assert!(matches!(
             build(&mlir_context, &target, "invalid_cluster", &[], &[], &[], &[], [3, 1, 1], |_, _, _, _| Ok(())),

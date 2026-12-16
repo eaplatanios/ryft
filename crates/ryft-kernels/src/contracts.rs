@@ -108,10 +108,10 @@ pub enum KernelContractError {
 /// over assertions. Each backend decides how to preserve an ordered assertion or reject the call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KernelEffects {
-    /// The computation has no observable effects beyond its array results and confined reference accesses.
+    /// The computation has no observable effects beyond its array outputs and confined reference accesses.
     Local,
 
-    /// The computation also requires ordered runtime checks, even when all array results are unused.
+    /// The computation also requires ordered runtime checks, even when all array outputs are unused.
     OrderedAssertion,
 
     /// A transformation obligation remains unresolved.
@@ -245,7 +245,7 @@ pub enum KernelNumerics {
     /// requires numerical equality at a zero reference value.
     Approximate(Tolerance),
 
-    /// Specify one policy for each result in [`KernelContract::output_types`] order. Entries cannot themselves be
+    /// Specify one policy for each output in [`KernelContract::output_types`] order. Entries cannot themselves be
     /// per-output policies.
     PerOutput(Arc<[KernelNumerics]>),
 
@@ -256,7 +256,7 @@ pub enum KernelNumerics {
 }
 
 impl KernelNumerics {
-    /// Validates a single result policy, including when it applies uniformly to every result.
+    /// Validates a single output policy, including when it applies uniformly to every output.
     fn validate_result(&self) -> Result<(), KernelContractError> {
         match self {
             Self::Exact | Self::Approximate(_) => Ok(()),
@@ -325,7 +325,7 @@ impl KernelContract {
     ///   - `environment`: Device and software environment for which the candidates are qualified.
     ///   - `numerics`: Required agreement with the reference, including any per-output policies.
     ///   - `inputs`: Placed array types in call order, including scalar prefetch values.
-    ///   - `outputs`: Placed result types in return order, including updates to mutable inputs.
+    ///   - `outputs`: Placed output types in return order, including updates to mutable inputs.
     ///   - `aliases`: Output and input positions that share state, as returned by
     ///     [`KernelCallOperation::aliases`](crate::KernelCallOperation::aliases). Order does not affect identity.
     ///
@@ -480,7 +480,7 @@ impl KernelContract {
         &self.inputs
     }
 
-    /// Returns the qualified result types.
+    /// Returns the qualified output types.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         &self.outputs
@@ -617,7 +617,7 @@ impl KernelContract {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::validate_comparison`]. Rejects an invalid result count, shape, element type or
+    /// Propagates errors from [`Self::validate_comparison`]. Rejects an invalid output count, shape, element type or
     /// storage on either side, or the first differing element.
     pub fn validate_outputs(&self, expected: &[Array], actual: &[Array]) -> Result<(), KernelContractError> {
         self.validate_comparison()?;
@@ -710,7 +710,7 @@ fn within_tolerance(data_type: DataType, expected: &[u8], actual: &[u8], toleran
         DataType::BF16 => bf16::decode(bytes).to_f64(),
         DataType::F32 => f64::from(f32::decode(bytes)),
         DataType::F64 => f64::decode(bytes),
-        _ => unreachable!("comparison validation checks approximate result types"),
+        _ => unreachable!("comparison validation checks approximate output types"),
     };
     let reference = decode(expected);
     let value = decode(actual);
@@ -743,7 +743,7 @@ fn within_tolerance(data_type: DataType, expected: &[u8], actual: &[u8], toleran
     distance <= tolerance.units_of_least_precision() as u64
 }
 
-/// Infers the public result types of a candidate at the contract's input placement.
+/// Infers the public output types of a candidate at the contract's input placement.
 fn kernel_outputs<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     inputs: &[ArrayType],

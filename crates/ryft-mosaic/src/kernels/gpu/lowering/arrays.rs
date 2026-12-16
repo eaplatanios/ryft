@@ -962,9 +962,8 @@ mod tests {
     use ryft_macros::kernel;
     use ryft_mlir::{Context as MlirContext, Module, Region};
 
-    use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, integer_constant, lower_module, named_operations, operations, producer,
-    };
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, lower_module, producer};
+    use crate::kernels::gpu::tests::{named_operations, operations};
     use crate::kernels::gpu::{Compiler, Options, Target};
 
     use super::*;
@@ -981,13 +980,10 @@ mod tests {
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
 
         KernelDefinition::trace(call, |(references, _)| {
-            let input_count = references.len() - 1;
-            let inputs = references[..input_count].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
-            let value = references[input_count]
-                .context()
-                .bind(ArrayIrOperation::Array(operation), vec![], &inputs[..used])?
-                .remove(0);
-            references[input_count].write(&value)
+            let (output, inputs) = references.split_last().unwrap();
+            let values = inputs.iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+            let result = output.context().bind(ArrayIrOperation::Array(operation), vec![], &values[..used])?;
+            output.write(&result[0])
         })
         .unwrap()
     }

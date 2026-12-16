@@ -3260,8 +3260,8 @@ where
         operation_inputs.extend(inputs.into_parameters());
 
         // A context whose values follow the computation (refer to `CapturePlacementContext::capture_placement`) moves
-        // an operand that is free to move onto the devices where the operation runs, so the body is traced at the type
-        // that the operand declares without the placement that it only happens to have.
+        // each movable input onto the devices where the operation runs. Trace the body with the declared input types
+        // without the incidental placement of those inputs.
         let follows_computation = self.capture_placement() == CapturePlacement::FollowCall;
         let mut input_types = operation_inputs
             .iter()
@@ -16403,7 +16403,7 @@ mod tests {
         // per-iteration slices with a replicated leading scan dimension, for explicit and manual mesh axes alike.
         for axis_type in [MeshAxisType::Explicit, MeshAxisType::Manual] {
             let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
-            // Batch-axis replication is independent of variation across manual mesh shards. Both operands already
+            // Batch-axis replication is independent of variation across manual mesh shards. Both inputs already
             // vary over the manual axis so the eager body can multiply them without entering a manual region.
             let logical_sharding = Sharding::replicated(mesh.clone(), 0)
                 .with_varying_manual_axes((axis_type == MeshAxisType::Manual).then_some("x"))

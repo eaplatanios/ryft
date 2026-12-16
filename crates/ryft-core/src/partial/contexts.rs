@@ -1175,7 +1175,7 @@ impl<C: Context> PartialEvaluationContext<C> {
                         ProgramError,
                     );
 
-                    // Replace only unknown operands and operands whose type the guard changes. A known operand with
+                    // Replace only unknown inputs and inputs whose type the guard changes. A known input with
                     // an unchanged type keeps its knownness, so that the consuming instruction can still fold, while
                     // its check survives as an ordered residual effect. This differs from `RegionInterpreter::step`,
                     // which substitutes every non-reference member.

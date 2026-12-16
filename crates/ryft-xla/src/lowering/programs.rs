@@ -1727,7 +1727,7 @@ impl LoweringOptions {
         self.export_effects
     }
 
-    /// Returns the default operand precision of ordinary `F32` dots.
+    /// Returns the default input precision of ordinary `F32` dots.
     #[inline]
     pub fn default_f32_dot_precision(&self) -> DotInputPrecision {
         self.default_f32_dot_precision

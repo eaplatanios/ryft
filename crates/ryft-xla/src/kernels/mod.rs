@@ -37,8 +37,8 @@
 //! A [`PeerKernel`](ryft_kernels::PeerKernel) can still run inside [`shard_map`](ryft_core::shard_map()) through
 //! [`KernelStagingContext::stage_peer_kernel`]. It records ordinary XLA collectives around the local kernel, so the
 //! communication pattern and participant axis are part of the enclosing program. Pass the local inputs in declaration
-//! order. Give a gathered input or multicast output a replicated result sharding on the participant axis. A result
-//! that varies by rank needs a sharded result on that axis.
+//! order. Replicate the output of a gather or multicast on the participant axis. Shard outputs that vary by rank on
+//! that axis.
 //!
 //! A compiler binding can supply a private [`KernelRuntime`] for locally compiled calls. The session initializes
 //! it on first use. With a [disk cache](ryft_core::DiskCache), the binding can reuse authenticated local kernel

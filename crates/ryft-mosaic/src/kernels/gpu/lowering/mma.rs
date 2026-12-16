@@ -394,8 +394,9 @@ mod tests {
     use ryft_mlir::{BlockArgumentRef, Context, IntegerAttributeRef, Operation, Value, ValueRef};
 
     use crate::kernels::gpu::lowering::module;
-    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, operations, producer};
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, integer_constant, producer};
     use crate::kernels::gpu::operations::GpuOperation;
+    use crate::kernels::gpu::tests::operations;
     use crate::kernels::gpu::{Compiler, Mma, Options, Target};
 
     use super::*;
@@ -407,22 +408,13 @@ mod tests {
         contraction: usize,
         columns: usize,
     ) -> KernelDefinition<GpuOperation> {
+        let left = ArrayType::new_static(data_type, [64, contraction]);
+        let right = ArrayType::new_static(data_type, [contraction, columns]);
+        let output = ArrayType::new_static(DataType::F32, [64, columns]);
         let parameters = vec![
-            KernelParameter::whole_array(
-                ArrayType::new_static(data_type, [64, contraction]),
-                KernelParameterAccess::ReadOnly,
-            )
-            .unwrap(),
-            KernelParameter::whole_array(
-                ArrayType::new_static(data_type, [contraction, columns]),
-                KernelParameterAccess::ReadOnly,
-            )
-            .unwrap(),
-            KernelParameter::whole_array(
-                ArrayType::new_static(DataType::F32, [64, columns]),
-                KernelParameterAccess::WriteOnly,
-            )
-            .unwrap(),
+            KernelParameter::whole_array(left, KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(right, KernelParameterAccess::ReadOnly).unwrap(),
+            KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap(),
         ];
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
@@ -702,7 +694,7 @@ mod tests {
             .collect();
         let call = KernelCallOperation::new(Grid::empty(), parameters).unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let inputs = references[..4].iter().map(|reference| reference.read()).collect::<Result<Vec<_>, _>>()?;
+            let inputs = references[..4].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
             let result = inputs[0]
                 .context()
                 .bind(

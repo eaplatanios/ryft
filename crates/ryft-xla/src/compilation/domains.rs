@@ -981,12 +981,12 @@ impl Session {
                             }
                         }
                         Operation::Condition(_) => {
-                            let operands = instruction.inputs().get(1..).unwrap_or(&[]);
+                            let caller_inputs = instruction.inputs().get(1..).unwrap_or(&[]);
                             for &branch_id in instruction.regions() {
                                 if seen.contains(&branch_id)
                                     && let Ok(branch) = region.with_id(branch_id)
                                 {
-                                    for (caller_input, branch_input) in operands.iter().zip(branch.input_ids()) {
+                                    for (caller_input, branch_input) in caller_inputs.iter().zip(branch.input_ids()) {
                                         propagate_type_identities(
                                             region.atoms()[caller_input.index()].r#type().as_ref(),
                                             0,

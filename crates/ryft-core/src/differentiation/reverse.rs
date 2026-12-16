@@ -9131,7 +9131,7 @@ pub(crate) mod tests {
     #[test]
     fn test_program_transpose_with_respect_to_known_reference_assertions() {
         // A discarded check still demands the known frozen value, even when no transpose rule needs it. Unlike
-        // `test_cast_transposition_checked_assertions`, the check's operand arrives only through a known reference
+        // `test_cast_transposition_checked_assertions`, the check's input arrives only through a known reference
         // lifecycle (`reference_new` + `reference_freeze`), so the assertion itself must seed the replay of that
         // lifecycle slice.
         let n = DimensionVariable::new("n", DimensionBounds::positive(Some(8)).unwrap());

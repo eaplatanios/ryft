@@ -13,13 +13,12 @@
 //! [`KernelCallOperation`] is the higher-order [`KERNEL_CALL_OPERATION_NAME`] operation, which has exactly one attached
 //! body region. The body inputs are the block references in parameter order, then one dimension coordinate per grid
 //! axis, and then the scalar prefetched rank-0 integer arrays, whose values the block mappings receive as dimensions
-//! after the grid coordinates. The body returns no values, because its stores produce the results of the call. Outside
-//! the call, every parameter that is not write-only contributes an ordinary array input, the scalar prefetched arrays
-//! follow those inputs, and every parameter that is not read-only contributes an ordinary array result. A read-write
-//! parameter therefore contributes one input and one result that may share storage (for more information on that, refer
-//! to [`KernelCallOperation::aliases`]), and no reference or input mutation is visible outside the call. A mapping or
-//! scalar prefetch conversion that may fail is an observable assertion of the call itself, and
-//! [`KernelDefinition::effects`] summarizes it together with the effects of the body.
+//! after the grid coordinates. The body returns no values. Its stores produce the call outputs. The call takes the
+//! readable arrays in parameter order, followed by the prefetched scalars, and returns the writable arrays in parameter
+//! order. A read-write parameter contributes one input and one output that may share storage (refer to
+//! [`KernelCallOperation::aliases`]). No reference or input mutation is visible outside the call. A mapping or scalar
+//! prefetch conversion that may fail is an observable assertion of the call itself. [`KernelDefinition::effects`]
+//! summarizes it together with the effects of the body.
 //!
 //! # Definitions and Validation
 //!
@@ -44,7 +43,7 @@
 //!
 //! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
 //! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
-//! that has no observable consequence and whose results nothing uses is never part of a kernel. Validation,
+//! with unused outputs and no observable effects is never part of a kernel. Validation,
 //! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler therefore see the same
 //! instructions, and none of them depends on whether a caller simplified the body first.
 //!
@@ -160,8 +159,7 @@ impl KernelParameter {
     ///
     /// The full array type is physical. It has a physical element data type (i.e., neither `token` nor `zero`), a
     /// static addressable shape within [`MAX_DIMENSION_EXTENT`], and no sharding, because a kernel runs on one device
-    /// and every type in its body follows from its parameters. How an argument is placed is a property of the call,
-    /// which accepts placed inputs of this type.
+    /// and every type in its body follows from its parameters. Input placement is a property of the call.
     ///
     /// # Errors
     ///
@@ -393,20 +391,18 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// Higher-order operation with one attached kernel body that preserves its block references.
 ///
 /// Body reference inputs follow the order of [`Self::parameters`]. Outer inputs omit write-only parameters, and outer
-/// results omit read-only parameters. A read-write parameter therefore contributes one ordinary input and one ordinary
-/// result. This functional alias relationship does not expose a reference state slot or permit an input mutation
-/// visible outside the call. The body returns no values, because its stores produce the declared array results.
+/// outputs omit read-only parameters. A read-write parameter therefore contributes one ordinary input and one ordinary
+/// output. This functional alias relationship does not expose a reference state slot or permit an input mutation
+/// visible outside the call. The body returns no values, because its stores produce the declared array outputs.
 ///
 /// The parameter and scalar prefetch types are physical and have no sharding, because a kernel runs on one device.
 /// Placement belongs to the call. An input may have a sharding that places it over a mesh and that records manual
-/// variation, as long as it carries no pending reduction and every such input uses the same mesh. A kernel cannot be
-/// assumed to produce the same result on every device, so when an input varies along manual axes, every result varies
-/// along them too. A write-only result has its declared type, placed replicated on the mesh of the inputs when it
-/// varies, which is how a custom call types a result without a declared sharding. The result of a read-write parameter
-/// is the storage of its input and has exactly the type of that input, which is what the alias of a custom call
-/// requires, so that input must itself vary along every manual axis along which another input varies. Whether a placed
-/// input is the local shard that one device can run the kernel on is decided where a kernel is compiled for a backend
-/// and not here.
+/// variation, as long as it carries no pending reduction and every such input uses the same mesh. A kernel may produce
+/// different values on different devices, so every output varies along each manual axis along which any input varies.
+/// A varying write-only output has its declared type replicated on the input mesh, as for a custom call output without
+/// a declared sharding. A read-write output aliases its input and must have exactly the same type. Its input must
+/// therefore vary along every manual axis along which another input varies. The backend checks at compilation whether
+/// each placed input is a local shard on which one device can run the kernel.
 ///
 /// The effects of a call describe a qualified definition. Both
 /// [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
@@ -432,7 +428,7 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 ///     it fails. A consumer that verifies the definition discharges this assertion, so the effects of a
 ///     [`VerifiedKernel`](crate::VerifiedKernel) exclude it.
 ///
-/// Such a failure is observable even when the results of the call are unused, so simplification retains the call and
+/// Such a failure is observable even when the outputs of the call are unused, so simplification retains the call and
 /// preserves its order relative to other ordered effects. A call whose mapping programs are total, that converts no
 /// scalar prefetched value, whose windows are proven (e.g., whole array windows, or tiles whose grid fits the array),
 /// and whose qualification cannot run out of the staging budget by the last condition declares no effect, so it is
@@ -659,7 +655,7 @@ impl KernelCallOperation {
     }
 
     /// Returns the declared array types of write-only and read-write parameters in declaration order. Use
-    /// [`Self::output_types_for`] for the result types of a call with placed inputs.
+    /// [`Self::output_types_for`] for the output types of a call with placed inputs.
     #[inline]
     pub fn parameter_output_types(&self) -> impl Iterator<Item = &ArrayType> {
         self.parameters
@@ -725,17 +721,16 @@ impl KernelCallOperation {
         self.parameter_input_types().chain(&self.prefetch_types).cloned().map(ArrayIrType::Array).collect()
     }
 
-    /// Returns the declared result types in parameter order, which are the result types of a call on inputs without a
-    /// sharding. [`Self::output_types_for`] returns the result types for placed inputs.
+    /// Returns the declared output types in parameter order for inputs without a sharding. For placed inputs, use
+    /// [`Self::output_types_for`].
     #[inline]
     pub fn output_types(&self) -> Vec<ArrayIrType> {
         self.parameter_output_types().cloned().map(ArrayIrType::Array).collect()
     }
 
-    /// Returns the result types of this call for the provided actual `input_types`, which may be _placed_. The result
-    /// of a read-write parameter has the type of its input. A write-only result has its declared type, replicated on
-    /// the mesh of the inputs and varying along each manual axis along which an input varies when there is such an
-    /// axis.
+    /// Returns the output types of this call for the provided `input_types`, which may be _placed_. A read-write
+    /// parameter's output has the type of its input. A write-only output has its declared type, replicated on the mesh
+    /// of the inputs and varying along each manual axis along which an input varies.
     ///
     /// # Errors
     ///
@@ -809,8 +804,8 @@ impl KernelCallOperation {
                     outputs.push(ArrayIrType::Array(parameter.r#type.clone().with_sharding(sharding)?));
                 }
                 KernelParameterAccess::ReadWrite => {
-                    // The result is the storage of the input, so it has the type of the input. The body may store a
-                    // value that differs on each device into that storage, which the input must therefore admit.
+                    // The output shares its input's storage and type. The input must allow the body to store
+                    // a different value on each device.
                     let Some(ArrayIrType::Array(input)) = inputs.next() else { return Err(mismatch()) };
                     let varies = |axis: &String| {
                         input.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis))
@@ -818,7 +813,7 @@ impl KernelCallOperation {
                     if let Some(axis) = varying_axes.iter().find(|axis| !varies(axis)) {
                         return Err(TypeError::invalid(format!(
                             "`{KERNEL_CALL_OPERATION_NAME}` read-write parameter {index} receives `{input}`, which \
-                             does not vary along manual axis `{axis}` like another input, so its result could not \
+                             does not vary along manual axis `{axis}` like another input, so its output could not \
                              hold a value that differs on each device",
                         )));
                     }
@@ -1015,7 +1010,7 @@ impl KernelCallOperation {
     pub(crate) fn effect_classes(&self, is_verified: bool) -> EffectClasses {
         // The mappings of every grid point run before its body, after every scalar prefetched value is converted to a
         // dimension, and launch qualification and window evaluation check the grid and every selected window against
-        // its full array. A failure of any of these is observable even when the results of the call are unused, so
+        // its full array. A failure of any of these is observable even when the outputs of the call are unused, so
         // their assertions belong to the call itself. Static qualification failures need no assertion here, because
         // `KernelDefinition::validate_for_staging` rejects them unless qualification exhausts the staging budget first.
         // A consumer with a larger budget can then still find such a failure, so the call keeps an assertion until one
@@ -1180,7 +1175,7 @@ impl Operation for KernelCallOperation {
 
         if !region_interfaces[0].output_types().is_empty() {
             return Err(TypeError::invalid(format!(
-                "`{KERNEL_CALL_OPERATION_NAME}` body must publish results through its declared output references",
+                "`{KERNEL_CALL_OPERATION_NAME}` body must write its outputs through the declared references",
             )));
         }
 
@@ -1434,8 +1429,8 @@ where
             }
         };
 
-        // Dropping the prefetch inputs can change result placement and remove the only assertion that makes a
-        // qualification failure observable when the results are unused. Keep the original call in either case. Staging
+        // Dropping the prefetch inputs can change output placement and remove the only assertion that makes a
+        // qualification failure observable when the outputs are unused. Keep the original call in either case. Staging
         // accepts dynamic grids and launches over the default qualification budget when the specialized call declares
         // its own assertion for the qualification its consumer still performs.
         if specialized
@@ -1493,12 +1488,12 @@ pub struct KernelDefinition<Extension: KernelExtension = NoKernelExtension> {
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates the
-    /// result and its call interface before retaining either. Simplification removes dead work, which is every
-    /// instruction that has no observable consequence and whose results nothing uses, and it keeps observable effects
-    /// and their relative order, including reference accesses whose results are unused. The definition holds only the
-    /// simplified body, so dead work is neither validated nor reported. Reference constants, reference outputs,
-    /// undeclared accesses, incompatible block types, and [`shard_map`](ryft_core::ShardMapOperation) instructions
-    /// anywhere in the attached region closure of the simplified body fail before a definition becomes observable.
+    /// simplified body and its call interface before retaining either. Simplification removes instructions with unused
+    /// outputs and no observable effects. It preserves observable effects and their relative order, including reference
+    /// accesses whose outputs are unused. The definition holds only the simplified body, so dead work is neither
+    /// validated nor reported. Validation rejects reference constants, reference outputs, undeclared accesses,
+    /// incompatible block types, and [`shard_map`](ryft_core::ShardMapOperation) instructions in the simplified body
+    /// or any of its attached regions before a definition becomes observable.
     ///
     /// # Errors
     ///
@@ -1591,8 +1586,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 
     /// Returns this definition with `access` as the declared access of the parameter at `index` and the same body,
     /// which is validated against the new declaration. This changes the functional signature of the call. For example,
-    /// a read-write parameter that the body only reads may be declared read-only, which removes its result, because
-    /// that result is its input.
+    /// a read-write parameter that the body only reads may be declared read-only, which drops the output
+    /// that would otherwise forward its input unchanged.
     ///
     /// # Errors
     ///
@@ -1918,7 +1913,7 @@ mod tests {
         KernelDefinition::trace_with_prefetch(call, |(references, _, values)| references[0].write(&values[0])).unwrap()
     }
 
-    /// Read-only call with no results and an empty body whose single window starts at `start`, a mapping expression
+    /// Read-only call with no outputs and an empty body whose single window starts at `start`, a mapping expression
     /// over one signed scalar prefetched value.
     fn prefetch_mapping_definition(start: MappingExpression) -> KernelDefinition {
         let operation = KernelCallOperation::from_windows(
@@ -2000,15 +1995,15 @@ mod tests {
         (builder, outputs)
     }
 
-    /// Returns every result of the call so partial evaluation must preserve the full signature.
+    /// Returns every output of the call so partial evaluation must preserve the full signature.
     fn call_program(definition: &KernelDefinition, input_types: Vec<ArrayIrType>) -> TestProgram {
         let inputs = vec![Placeholder; input_types.len()];
-        let (builder, outputs) = build_call(definition, input_types);
-        let results = vec![Placeholder; outputs.len()];
-        builder.build(outputs, inputs, results).unwrap()
+        let (builder, output_ids) = build_call(definition, input_types);
+        let outputs = vec![Placeholder; output_ids.len()];
+        builder.build(output_ids, inputs, outputs).unwrap()
     }
 
-    /// Discards every result so only the effects of the call can keep it live.
+    /// Discards every output so only the effects of the call can keep it live.
     fn unused_call_program(definition: &KernelDefinition) -> TestProgram {
         let (builder, _) = build_call(definition, definition.operation().input_types());
         let inputs = vec![Placeholder; builder.input_ids().len()];
@@ -3000,7 +2995,7 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_output_types_for() {
         // The call has a read-only, a write-only, and a read-write `i32` scalar parameter, in this order, so it takes
-        // two inputs and returns the write-only result followed by the read-write result.
+        // two inputs and returns the write-only output followed by the read-write output.
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -3018,20 +3013,20 @@ mod tests {
         let varying = sharding.with_varying_manual_axes(["x"]).unwrap();
         let varying = ArrayIrType::Array(scalar.clone().with_sharding(varying).unwrap());
 
-        // Inputs without a sharding give the declared result types.
+        // Inputs without a sharding give the declared output types.
         let unplaced = ArrayIrType::Array(scalar);
         assert_eq!(operation.output_types_for(&[unplaced.clone(), unplaced.clone()]), Ok(operation.output_types()));
 
-        // The result of the read-write parameter is the storage of its input and has the type of that input, placement
-        // included. A placement alone does not reach the write-only result.
+        // The output of the read-write parameter is the storage of its input and has the type of that input, placement
+        // included. A placement alone does not reach the write-only output.
         assert_eq!(
             operation.output_types_for(&[unplaced.clone(), replicated.clone()]),
             Ok(vec![unplaced.clone(), replicated.clone()]),
         );
         assert_eq!(operation.output_types_for(&[replicated.clone(), unplaced.clone()]), Ok(operation.output_types()));
 
-        // Every result varies along the manual axes along which an input varies. The write-only result is replicated on
-        // the mesh of the inputs, and the read-write input must already vary, since its storage receives the result.
+        // Every output varies along the manual axes along which an input varies. The write-only output is replicated on
+        // the mesh of the inputs, and the read-write input must already vary, since its storage receives the output.
         assert_eq!(
             operation.output_types_for(&[varying.clone(), varying.clone()]),
             Ok(vec![varying.clone(), varying.clone()]),
@@ -3046,7 +3041,7 @@ mod tests {
                 operation.output_types_for(&[varying.clone(), input.clone()]),
                 Err(TypeError::invalid(format!(
                     "`{KERNEL_CALL_OPERATION_NAME}` read-write parameter 2 receives `{input}`, which does not vary \
-                     along manual axis `x` like another input, so its result could not hold a value that differs on \
+                     along manual axis `x` like another input, so its output could not hold a value that differs on \
                      each device",
                 ))),
             );
@@ -3395,7 +3390,7 @@ mod tests {
         assert_eq!(
             operation.infer_output_types(&operation.input_types(), &[non_empty_outputs]),
             Err(TypeError::invalid(format!(
-                "`{KERNEL_CALL_OPERATION_NAME}` body must publish results through its declared output references",
+                "`{KERNEL_CALL_OPERATION_NAME}` body must write its outputs through the declared references",
             ))),
         );
     }
@@ -3491,7 +3486,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_operation_effects_division_by_zero() {
-        // The failing division is observable even when the enclosing program needs no result.
+        // The failing division is observable even when the enclosing program needs no output.
         let definition = prefetch_mapping_definition(MappingExpression::Constant(0) / MappingExpression::Prefetch(0));
         let program = unused_call_program(&definition);
         let simplified = program.clone().into_simplified().unwrap();
@@ -3623,7 +3618,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_operation_effects_window_failures() {
-        // A total mapping may still produce an invalid window. Discarding the results must preserve that failure.
+        // A total mapping may still produce an invalid window. Discarding the outputs must preserve that failure.
         let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
         for (boundary, start, error) in [
@@ -4002,7 +3997,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_operation_rename_type_identities_in_mapping_operations() {
-        // Static arguments refine the declared input types. Only the addition still carries the identity.
+        // Static inputs refine the declared input types. Only the addition still carries the identity.
         let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
         let source = DimensionType::new("source", bounds);
         let target = DimensionType::new("target", bounds);
@@ -4259,7 +4254,7 @@ mod tests {
         let program = unused_call_program(&definition);
         let data = PartialValue::Unknown(ArrayType::new_static(DataType::I32, [4]).into());
 
-        // An unknown divisor keeps the assertion live even though the call returns no results.
+        // An unknown divisor keeps the assertion live even though the call returns no outputs.
         let unknown = program
             .partially_evaluate(&[data.clone(), PartialValue::Unknown(ArrayType::scalar(DataType::I32).into())])
             .unwrap();
@@ -4337,7 +4332,7 @@ mod tests {
         let definition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
         let program = unused_call_program(&definition);
 
-        // Keep the original prefetch assertion so the failure survives elimination of unused results.
+        // Keep the original prefetch assertion so the failure survives elimination of unused outputs.
         let two = TestValue::Array(Array::scalar(2i32).unwrap());
         let evaluation = program.partially_evaluate(&[PartialValue::Known(two)]).unwrap();
         assert_eq!(
@@ -4553,7 +4548,7 @@ mod tests {
         assert_eq!(bind_partial_call(&definition, &[PartialValue::Known(array)]).unwrap_err(), mismatch);
         assert_eq!(bind_partial_call(&definition, &[data.clone(), data.clone(), two.clone()]).unwrap_err(), mismatch);
 
-        // A wrong scalar type or reversed argument order also violates the original signature.
+        // A wrong scalar type or reversed input order also violates the original signature.
         let wrong = PartialValue::Known(TestValue::Array(Array::scalar(2i64).unwrap()));
         assert_eq!(bind_partial_call(&definition, &[data.clone(), wrong]).unwrap_err(), mismatch);
 
@@ -4774,7 +4769,7 @@ mod tests {
         let expected = vec![value.clone()];
         assert_eq!(program.interpret(vec![value.clone()]), Ok(expected.clone()));
 
-        // The result inherits the varying manual axis from the prefetch.
+        // The output inherits the varying manual axis from the prefetch.
         let evaluation = program.partially_evaluate(&[PartialValue::Known(value)]).unwrap();
         assert_eq!(
             evaluation.program().to_string(),
@@ -4839,7 +4834,7 @@ mod tests {
 
     #[test]
     fn test_kernel_call_operation_partial_evaluation_varying_data_and_prefetch() {
-        // The data already makes the result vary along the same axis. Preserving the result type alone cannot justify
+        // The data already makes the output vary along the same axis. Preserving the output type alone cannot justify
         // replacing the prefetch with one constant across devices.
         let call = KernelCallOperation::from_windows(
             Grid::empty(),
@@ -5092,7 +5087,7 @@ mod tests {
         let region = builder.import_program(identity);
         let placed = Array::from_elements(scalar.with_sharding(sharding).unwrap(), &[0i32]).unwrap();
         let value = builder.add_constant(TestValue::Array(placed));
-        let result = builder.add_instruction(map, vec![region], vec![value], None).unwrap()[0];
+        let output = builder.add_instruction(map, vec![region], vec![value], None).unwrap()[0];
         let operation = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
 
         // A dead map disappears before validation.
@@ -5105,8 +5100,8 @@ mod tests {
                 in ()"},
         );
 
-        // Printing the result keeps the map live in both the entry region and an unselected branch.
-        builder.add_instruction(PrintOperation::new("result"), vec![], vec![result], None).unwrap();
+        // Printing the output keeps the map live in both the entry region and an unselected branch.
+        builder.add_instruction(PrintOperation::new("output"), vec![], vec![output], None).unwrap();
         let body = builder.build(vec![], vec![], vec![]).unwrap();
         let entry = body.entry_region_ref().id();
 
@@ -5280,11 +5275,11 @@ mod tests {
         let first = builder.add_constant(TestValue::Array(Array::from_elements(source, &[1i32]).unwrap()));
         let second =
             builder.add_constant(TestValue::Array(Array::from_elements(destination.clone(), &[2i32]).unwrap()));
-        let result = builder.add_variable(destination.into());
+        let output = builder.add_variable(destination.into());
         builder.add_instruction_unchecked(Instruction::new(
             KernelOperation::Call(inner.operation().clone()),
             vec![first, second],
-            vec![result],
+            vec![output],
             vec![region],
         ));
         let body = builder.build(vec![], vec![], vec![]).unwrap();
@@ -5378,7 +5373,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_with_parameter_access() {
-        // The body of a copy only reads its source, which may therefore be declared with or without a result.
+        // The body of a copy only reads its source, which may therefore be declared with or without an output.
         let copy = copy_definition();
         let aliased = copy.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
         assert_eq!(aliased.references().parameter(0).unwrap().access(), KernelParameterAccess::ReadWrite);

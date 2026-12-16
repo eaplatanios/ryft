@@ -914,7 +914,7 @@ pub(crate) mod tests {
     };
     use ryft_macros::kernel;
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
-    use ryft_mlir::{Operation, WalkOrder, WalkResult};
+    use ryft_mlir::{Operation, OperationRef, WalkOrder, WalkResult};
 
     use super::*;
 
@@ -973,30 +973,16 @@ pub(crate) mod tests {
 
     /// Stages an identity with a read-write alias, so the same logical parameter owns two native slots.
     pub(crate) fn copy_definition(r#type: ArrayType) -> KernelDefinition {
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap()],
-        )
-        .unwrap();
-        KernelDefinition::trace(operation, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
-        .unwrap()
-    }
-
-    /// Returns a scalar `I32` identity with a read-write alias.
-    pub(crate) fn scalar_definition() -> KernelDefinition {
-        copy_definition(ArrayType::scalar(DataType::I32))
+        let parameter = KernelParameter::whole_array(r#type, KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
+        KernelDefinition::trace(operation, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
     }
 
     /// Stages a checked scalar conversion whose ordered assertion changes the native buffer slots.
     pub(crate) fn checked_scalar_definition(data_type: DataType) -> KernelDefinition {
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![KernelParameter::whole_array(ArrayType::scalar(data_type), KernelParameterAccess::ReadWrite).unwrap()],
-        )
-        .unwrap();
+        let scalar = ArrayType::scalar(data_type);
+        let parameter = KernelParameter::whole_array(scalar, KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             let value = references[0].read()?;
             value.context().bind(
@@ -1042,14 +1028,9 @@ pub(crate) mod tests {
 
     /// Valid kernel that takes the square root of a scalar, which has no baseline scalar lowering.
     fn sqrt_definition() -> KernelDefinition {
-        let operation = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
+        let scalar = ArrayType::scalar(DataType::F32);
+        let parameter = KernelParameter::whole_array(scalar, KernelParameterAccess::ReadWrite).unwrap();
+        let operation = KernelCallOperation::new(Grid::empty(), vec![parameter]).unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             let value = references[0].read()?;
             let outputs = value.context().bind(
@@ -1057,10 +1038,33 @@ pub(crate) mod tests {
                 vec![],
                 std::slice::from_ref(&value),
             )?;
-            references[0].write(&outputs[0])?;
-            Ok(())
+            references[0].write(&outputs[0])
         })
         .unwrap()
+    }
+
+    /// Returns the operations in preorder so callers can inspect attributes outside the walk's context borrow.
+    pub(super) fn operations<'o, 'c, 't>(module: &'o Module<'c, 't>) -> Vec<OperationRef<'o, 'c, 't>> {
+        let mut operations = Vec::new();
+        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
+            operations.push(operation);
+            WalkResult::Advance
+        });
+        operations
+    }
+
+    /// Returns the expected number of operations called `name` in program order.
+    #[track_caller]
+    pub(super) fn named_operations<'o, 'c, 't, const N: usize>(
+        module: &'o Module<'c, 't>,
+        name: &str,
+    ) -> [OperationRef<'o, 'c, 't>; N] {
+        let mut matches = operations(module);
+        matches.retain(|operation| operation.name().as_str() == Ok(name));
+        match matches.try_into() {
+            Ok(operations) => operations,
+            Err(matches) => panic!("expected {N} operations named `{name}`, found {}", matches.len()),
+        }
     }
 
     /// Asserts that `result` reports the unsupported `sqrt` of [`sqrt_definition`].
@@ -1091,7 +1095,7 @@ pub(crate) mod tests {
     }
 
     /// Checks that selecting WGMMA on an unsupported target reports an invalid configuration.
-    fn assert_invalid_wgmma<T: Debug>(result: Result<T, KernelCompilationError<Error>>) {
+    fn assert_invalid_wgmma<T>(result: Result<T, KernelCompilationError<Error>>) {
         assert!(matches!(
             result,
             Err(KernelCompilationError::Compiler(Error::Invalid { message }))
@@ -1194,7 +1198,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_module() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let mlir_context = Context::new();
         let module = Compiler
@@ -1208,14 +1212,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(module.verify(), Ok(true));
         assert_eq!(mosaic_gpu_serde_version(&module), Ok(None));
-        let mut launches = Vec::new();
-        module.as_operation().unwrap().walk(WalkOrder::PreOrder, |operation| {
-            if operation.name().as_str() == Ok("gpu.launch") {
-                launches.push(operation.region_count());
-            }
-            WalkResult::Advance
-        });
-        assert_eq!(launches, vec![1]);
+        let [launch] = named_operations(&module, "gpu.launch");
+        assert_eq!(launch.region_count(), 1);
     }
 
     #[test]
@@ -1283,7 +1281,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_code_generation_key() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::new()
@@ -1405,7 +1403,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_report() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
         let target = Target::new(12, 1).unwrap();
         let schedule = KernelSchedule::new()
@@ -1464,7 +1462,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_report_rejects_excessive_stages() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let kernel = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
         let options = Options::default().with_mma(Mma::Wgmma);
@@ -1725,7 +1723,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_admit() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1794,7 +1792,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_compiler_compile() {
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let target = Target::new(9, 0).unwrap();
         let compiled = Compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -1826,7 +1824,7 @@ pub(crate) mod tests {
     fn test_compiler_compile_errors() {
         // Direct compilation must classify failures the same way as admission.
         let target = Target::new(9, 0).unwrap();
-        let definition = scalar_definition();
+        let definition = copy_definition(ArrayType::scalar(DataType::I32));
         let verified = definition.verify().unwrap();
         let schedule = KernelSchedule::default().with_maximum_scratch_bytes(15);
         assert!(matches!(

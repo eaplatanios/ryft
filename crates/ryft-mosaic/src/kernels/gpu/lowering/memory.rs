@@ -816,11 +816,10 @@ mod tests {
     use ryft_mlir::{Context, Module, Operation, Type, Value};
 
     use crate::kernels::gpu::Compiler;
-    use crate::kernels::gpu::lowering::tests::{
-        assert_serializes, lowering, operations, rejection, render_module, tma_definition,
-    };
+    use crate::kernels::gpu::lowering::tests::{assert_serializes, lowering, rejection, render_module, tma_definition};
     use crate::kernels::gpu::lowering::{Buffer, module, validate};
     use crate::kernels::gpu::synchronization::{CtaSynchronization, SynchronizationError};
+    use crate::kernels::gpu::tests::{named_operations, operations};
 
     use super::*;
 
@@ -862,7 +861,6 @@ mod tests {
 
                 let mut lowering = lowering(mlir_context, block.argument(3)?.as_ref(), block.argument(9)?.as_ref());
                 lowering.synchronization = vec![synchronization];
-                lowering.current_instruction = Some(InstructionId::new(RegionId::new(0), 0));
                 if tma {
                     lowering.storage.insert(
                         token,
@@ -894,8 +892,8 @@ mod tests {
         let scratch = ScratchOperation::new(destination, 16).unwrap();
         KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
-            let destination = context.bind(scratch.clone(), vec![], &[])?.remove(0);
-            let token = context.bind(copy.clone(), vec![], &[references[0].clone(), destination])?;
+            let destination = context.bind(scratch, vec![], &[])?.remove(0);
+            let token = context.bind(copy, vec![], &[references[0].clone(), destination])?;
             context.bind(WaitOperation, vec![], &token)?;
             Ok(())
         })
@@ -1307,12 +1305,8 @@ mod tests {
         let options = Options::default().with_tma(true);
         let schedule = KernelSchedule::default();
         let (lowered, _, _, _) = module(&mlir_context, &kernel, &target, &options, &schedule).unwrap();
-        let copies = operations(&lowered)
-            .into_iter()
-            .filter(|operation| operation.name().as_str() == Ok("nvvm.cp.async.bulk.tensor.shared.cluster.global"))
-            .map(|operation| operation.operand_count())
-            .collect::<Vec<_>>();
-        assert_eq!(copies, [5]);
+        let [copy] = named_operations(&lowered, "nvvm.cp.async.bulk.tensor.shared.cluster.global");
+        assert_eq!(copy.operand_count(), 5);
         assert_serializes(&lowered);
 
         // Selecting one of several rows still supports the ordinary copy, but excludes TMA.

@@ -358,7 +358,7 @@ fn test_kernel_specialize() {
     assert_eq!(
         binder.bind(&Array::scalar(1u32).unwrap(), &input, &initial).map(|_| ()),
         Err(ProgramError::Type(TypeError::invalid(
-            "kernel argument `offset` has type `u32[]` but the specialization requires `i32[]`",
+            "kernel input `offset` has type `u32[]` but the specialization requires `i32[]`",
         )))
     );
 
@@ -420,7 +420,7 @@ fn test_kernel_specialize_mismatches() {
         assert_eq!(
             binder.bind(&changed).map(|_| ()),
             Err(ProgramError::Type(TypeError::invalid(format!(
-                "kernel argument `x` has type `{}` but the specialization requires `f32[2]`",
+                "kernel input `x` has type `{}` but the specialization requires `f32[2]`",
                 changed.r#type(),
             ))))
         );
@@ -441,7 +441,7 @@ fn test_kernel_specialize_placement() {
     assert_eq!(
         binder.bind(&unplaced).map(|_| ()),
         Err(ProgramError::Type(TypeError::invalid(format!(
-            "kernel argument `x` has type `f32[2]` but the specialization requires `{placed}`",
+            "kernel input `x` has type `f32[2]` but the specialization requires `{placed}`",
         ))))
     );
     let (x, finish) = binder.bind(&input).unwrap();
@@ -449,7 +449,7 @@ fn test_kernel_specialize_placement() {
     assert_eq!(finish(vec![x]), Ok(input));
     assert_eq!(
         pending(vec![unplaced]),
-        Err(ProgramError::Type(TypeError::invalid("kernel callback result type does not match the kernel signature"))),
+        Err(ProgramError::Type(TypeError::invalid("kernel callback output type does not match the kernel signature"))),
     );
 }
 
@@ -497,7 +497,7 @@ fn test_kernel_prepare_errors() {
     let (_, _, finish) = copy::prepare(&input).unwrap();
     assert_eq!(
         finish(vec![wrong]),
-        Err(ProgramError::Type(TypeError::invalid("kernel callback result type does not match the kernel signature"))),
+        Err(ProgramError::Type(TypeError::invalid("kernel callback output type does not match the kernel signature"))),
     );
 
     // Definition validation precedes dispatch.
@@ -515,7 +515,7 @@ fn test_kernel_prepare_placement() {
     let (_, _, finish) = copy::prepare(&input).unwrap();
     assert_eq!(
         finish(vec![Array::vector(vec![1.0f32, 3.0]).unwrap()]),
-        Err(ProgramError::Type(TypeError::invalid("kernel callback result type does not match the kernel signature"))),
+        Err(ProgramError::Type(TypeError::invalid("kernel callback output type does not match the kernel signature"))),
     );
 }
 
@@ -538,7 +538,7 @@ fn test_kernel_prepare_external_value() {
         }
     }
 
-    // Neither the inputs nor the result packer borrow the temporary value.
+    // Neither the inputs nor the output packer borrow the temporary value.
     let input = Array::vector(vec![1.0f32, 3.0]).unwrap();
     let (_, x, finish) = copy::prepare(&External(input.clone())).unwrap();
     assert_eq!(finish(vec![x]).unwrap().0, input);
