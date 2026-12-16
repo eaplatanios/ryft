@@ -65,9 +65,11 @@ pub enum Error {
     #[error(transparent)]
     Type(#[from] TypeError),
 
+    #[cfg(feature = "cuda")]
     #[error(transparent)]
     Cuda(#[from] ryft_cuda::Error),
 
+    #[cfg(feature = "rocm")]
     #[error(transparent)]
     Rocm(#[from] ryft_rocm::Error),
 }
@@ -128,6 +130,9 @@ pub const XLA_VERSION: &str = ryft_xla_sys::XLA_COMMIT;
 pub const TRITON_VERSION: &str = ryft_xla_sys::TRITON_COMMIT;
 
 /// GPU architecture for compilation. Admission validates the target without creating a runtime context.
+///
+/// Both targets are available for analysis and recorded configuration inspection. Producing or executing an
+/// [artifact](Artifact) requires the corresponding `cuda` or `rocm` feature.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Target {
@@ -148,6 +153,15 @@ pub enum Target {
 }
 
 impl Target {
+    /// Checks the Rust artifact support independently of the targets provided by the linked native archive.
+    pub(crate) fn validate_backend(&self) -> Result<(), Error> {
+        match self {
+            Self::Cuda { .. } if !cfg!(feature = "cuda") => Err(self.unavailable_backend()),
+            Self::Rocm { .. } if !cfg!(feature = "rocm") => Err(self.unavailable_backend()),
+            _ => Ok(()),
+        }
+    }
+
     /// Checks the source and compiler-qualified architecture set.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match self {
@@ -162,6 +176,15 @@ impl Target {
                 Err(Error::Invalid { message: format!("unqualified ROCm architecture `{architecture}`") })
             }
         }
+    }
+
+    /// Identifies the missing artifact feature even when the native archive supports this target.
+    fn unavailable_backend(&self) -> Error {
+        let message = match self {
+            Self::Cuda { .. } => "CUDA artifacts require the `cuda` feature of `ryft-triton`",
+            Self::Rocm { .. } => "ROCm artifacts require the `rocm` feature of `ryft-triton`",
+        };
+        Error::Unavailable { message: message.into() }
     }
 }
 
@@ -295,9 +318,11 @@ impl Default for Options {
 #[derive(Clone, Debug)]
 pub enum Artifact {
     /// NVIDIA PTX artifact.
+    #[cfg(feature = "cuda")]
     Cuda(ryft_cuda::CudaKernelArtifact),
 
     /// AMD HSA code object.
+    #[cfg(feature = "rocm")]
     Rocm(ryft_rocm::RocmKernelArtifact),
 }
 
@@ -356,14 +381,29 @@ impl CompiledKernel {
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
+    #[cfg(feature = "cuda")]
     use ryft_core::DataType;
+    #[cfg(feature = "cuda")]
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
 
     use super::*;
 
+    /// Returns one representative architecture for each enabled artifact backend.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn native_targets() -> impl Iterator<Item = Target> {
+        [
+            #[cfg(feature = "cuda")]
+            Target::Cuda { major: 12, minor: 1 },
+            #[cfg(feature = "rocm")]
+            Target::Rocm { architecture: "gfx942".into() },
+        ]
+        .into_iter()
+    }
+
     /// Constructs CUDA metadata for the supplied logical boundary without invoking a compiler or GPU runtime.
+    #[cfg(feature = "cuda")]
     pub(crate) fn fixture_output(semantic_key: String, parameter_types: Vec<ArrayType>) -> CompiledKernel {
         CompiledKernel {
             artifact: Artifact::Cuda(
@@ -390,6 +430,7 @@ pub(crate) mod tests {
     }
 
     /// Returns a single-parameter kernel for the [`CompiledKernel`] accessor tests.
+    #[cfg(feature = "cuda")]
     fn output() -> CompiledKernel {
         fixture_output("semantic".into(), vec![ArrayType::new_static(DataType::F32, [1])])
     }
@@ -501,28 +542,36 @@ pub(crate) mod tests {
         assert_eq!(Options::default().maximum_diagnostic_bytes(), 1024 * 1024);
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_artifact() {
         let output = output();
-        let Artifact::Cuda(artifact) = output.artifact() else { panic!("expected CUDA artifact") };
-        assert_eq!(artifact.symbol(), "ryft_kernel");
+        match output.artifact() {
+            Artifact::Cuda(artifact) => assert_eq!(artifact.symbol(), "ryft_kernel"),
+            #[cfg(feature = "rocm")]
+            Artifact::Rocm(_) => panic!("expected CUDA artifact"),
+        }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_parameter_types() {
         assert_eq!(output().parameter_types(), &[ArrayType::new_static(DataType::F32, [1])]);
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_semantic_key() {
         assert_eq!(output().semantic_key(), "semantic");
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_configuration_key() {
         assert_eq!(output().configuration_key(), &[1, 2]);
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiled_kernel_diagnostics() {
         assert_eq!(output().diagnostics(), "diagnostic");

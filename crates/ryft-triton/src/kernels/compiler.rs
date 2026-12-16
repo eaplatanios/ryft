@@ -6,26 +6,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, EffectClass, Typed};
-use ryft_cuda::{
-    CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
-};
+use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, EffectClass, Typed};
 use ryft_kernels::{
     KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelCompilerConfiguration,
     KernelCompilerReport, KernelOperation, KernelSchedule, KernelSetting, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
-use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
 use ryft_xla_sys::JAX_COMMIT;
+use ryft_xla_sys::triton::{RYFT_XLA_Triton_Get_Versions, RYFT_XLA_Triton_Versions, RYFT_XLA_Triton_Versions_Destroy};
+
+#[cfg(feature = "cuda")]
+use ryft_cuda::{
+    CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
+};
+#[cfg(feature = "rocm")]
+use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use ryft_xla_sys::triton::{
     RYFT_XLA_Triton_Compile, RYFT_XLA_Triton_Compile_Args, RYFT_XLA_Triton_Compile_Args_Destroy,
-    RYFT_XLA_Triton_Get_Versions, RYFT_XLA_Triton_Versions, RYFT_XLA_Triton_Versions_Destroy,
 };
 
 use crate::kernels::{
-    Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
+    COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
     lowering_sha256,
 };
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+use crate::kernels::Artifact;
 
 /// Linked native compiler and optional caller-owned cancellation signal.
 ///
@@ -102,12 +109,12 @@ impl Compiler {
 
         // Apply the public option bounds to persisted values too. Zero is invalid for every resource limit.
         let limits = &configuration["limits"];
-        let limit = |name: &str| limits[name].as_u64().and_then(|value| usize::try_from(value).ok()).unwrap_or(0);
+        let [instructions, tile_elements, artifact_bytes, diagnostic_bytes] =
+            ["maximum_instructions", "maximum_tile_elements", "maximum_artifact_bytes", "maximum_diagnostic_bytes"]
+                .map(|name| limits[name].as_u64().and_then(|value| usize::try_from(value).ok()).unwrap_or(0));
         let options = Options::default()
-            .with_construction_limits(limit("maximum_instructions"), limit("maximum_tile_elements"))
-            .and_then(|options| {
-                options.with_output_limits(limit("maximum_artifact_bytes"), limit("maximum_diagnostic_bytes"))
-            });
+            .with_construction_limits(instructions, tile_elements)
+            .and_then(|options| options.with_output_limits(artifact_bytes, diagnostic_bytes));
         let stages = configuration["pipeline_stages"].as_u64().unwrap_or(0);
         if !limits.as_object().is_some_and(|fields| fields.len() == 4)
             || options.is_err()
@@ -141,6 +148,7 @@ impl Compiler {
 
         let versions = match &self.configuration {
             Configuration::Linked(versions) => {
+                target.validate_backend()?;
                 let platform = match target {
                     Target::Cuda { .. } => "cuda_available",
                     Target::Rocm { .. } => "rocm_available",
@@ -332,12 +340,11 @@ impl KernelCompiler for Compiler {
                     let body = kernel.definition().body();
                     let instruction = body.instruction(id).unwrap();
                     let region = body.region(id.region()).unwrap();
-                    let array = |atom: AtomId| {
-                        <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().clone()
-                    };
-                    let inputs = [array(instruction.inputs()[0]), array(instruction.inputs()[1])];
-                    let output = array(instruction.outputs()[0]);
-                    Some(match lowering::validate_dot(dot, &inputs, &output) {
+                    let [left, right, output] =
+                        [instruction.inputs()[0], instruction.inputs()[1], instruction.outputs()[0]].map(|atom| {
+                            <&ArrayType>::try_from(region.atoms()[atom.index()].r#type().as_ref()).unwrap().clone()
+                        });
+                    Some(match lowering::validate_dot(dot, &[left, right], &output) {
                         Ok(()) => KernelSetting::Applied("tt.dot".into()),
                         Err(error) => KernelSetting::Rejected { requested: "tt.dot".into(), reason: error.to_string() },
                     })
@@ -383,16 +390,13 @@ impl KernelCompiler for Compiler {
     ) -> Result<(), KernelCompilationError<Error>> {
         target.validate()?;
         Self::validate_boundary(kernel, target)?;
-
         if self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Cancelled.into());
         }
-
         let context = Context::new();
         lowering::lower_for_target(&context, kernel, target, options, schedule)?;
-
+        target.validate_backend()?;
         self.configuration(target, options, schedule)?;
-
         Ok(())
     }
 
@@ -403,23 +407,32 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
+        target.validate()?;
+        Self::validate_boundary(kernel, target)?;
+
+        if matches!(self.configuration, Configuration::Recorded(_)) {
+            return Err(Error::Invalid {
+                message: "recorded compiler configuration cannot compile new kernels".into(),
+            }
+            .into());
+        }
+
+        if self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Cancelled.into());
+        }
+
+        let context = Context::new();
+        let lowered = lowering::lower_for_target(&context, kernel, target, options, schedule)?.into_parts();
+
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            let _ = lowered;
+            Err(target.unavailable_backend().into())
+        }
+
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         let compile = || -> Result<CompiledKernel, Error> {
-            target.validate()?;
-            Self::validate_boundary(kernel, target)?;
-
-            if matches!(self.configuration, Configuration::Recorded(_)) {
-                return Err(Error::Invalid {
-                    message: "recorded compiler configuration cannot compile new kernels".into(),
-                });
-            }
-
-            if self.cancellation.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
-
-            let context = Context::new();
-            let (module, grid, parameter_types) =
-                lowering::lower_for_target(&context, kernel, target, options, schedule)?.into_parts();
+            let (module, grid, parameter_types) = lowered;
             let configuration = self.configuration(target, options, schedule)?;
             let configuration_key = serde_json::to_vec(&configuration)?;
 
@@ -486,7 +499,7 @@ impl KernelCompiler for Compiler {
                 return Err(Error::Artifact {
                     message: format!(
                         "native kernel requires {shared_memory_bytes} shared memory bytes but the scratch budget \
-                         is {limit} bytes",
+                             is {limit} bytes",
                     ),
                 });
             }
@@ -496,6 +509,7 @@ impl KernelCompiler for Compiler {
             };
 
             let artifact = match target {
+                #[cfg(feature = "cuda")]
                 Target::Cuda { .. } => {
                     let ptx = std::str::from_utf8(&bytes)
                         .map_err(|_| Error::Artifact { message: "PTX is not UTF-8".into() })?;
@@ -514,6 +528,7 @@ impl KernelCompiler for Compiler {
                         )?,
                     )?)
                 }
+                #[cfg(feature = "rocm")]
                 Target::Rocm { architecture } => Artifact::Rocm(RocmKernelArtifact::new(
                     bytes.into(),
                     "ryft_kernel",
@@ -521,6 +536,8 @@ impl KernelCompiler for Compiler {
                     metadata.argument_count,
                     RocmKernelLaunchDimensions::new(grid, [metadata.block_dimension_x, 1, 1], shared_memory_bytes)?,
                 )?),
+                #[cfg(not(all(feature = "cuda", feature = "rocm")))]
+                _ => return Err(target.unavailable_backend()),
             };
 
             // The toolchain used for compilation must still agree with the snapshot used for the key.
@@ -541,6 +558,7 @@ impl KernelCompiler for Compiler {
             })
         };
 
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         compile().map_err(KernelCompilationError::from)
     }
 }
@@ -585,6 +603,7 @@ enum Configuration {
 }
 
 /// Checked entry metadata used to validate concrete PTX declarations.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 struct Metadata {
     /// Number of ordinary global pointer arguments.
     argument_count: usize,
@@ -594,8 +613,10 @@ struct Metadata {
 }
 
 /// Owns native compilation outputs through every error and cancellation path.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 struct NativeCompilation(RYFT_XLA_Triton_Compile_Args);
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl Drop for NativeCompilation {
     fn drop(&mut self) {
         // The bridge releases only its own outputs. The caller retains ownership of the input module.
@@ -631,6 +652,7 @@ fn linked_versions() -> Result<Value, Error> {
 }
 
 /// Decodes a bounded native prefix. A replacement character can take more bytes than the truncated UTF-8 sequence.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
 fn decode_diagnostics(bytes: &[u8], limit: usize) -> String {
     let mut diagnostics = String::from_utf8_lossy(bytes).into_owned();
     diagnostics.truncate(diagnostics.floor_char_boundary(limit));
@@ -656,6 +678,7 @@ unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> 
 }
 
 /// Tokenizes PTX declarations while excluding comments and quoted strings from ABI inspection.
+#[cfg(any(feature = "cuda", test))]
 fn tokens(source: &str) -> Result<Vec<&str>, Error> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
@@ -721,35 +744,34 @@ fn cuda_ptx_version(versions: &Value) -> Option<&'static str> {
 }
 
 /// Requires the actual PTX declaration and resources to agree with the toolchain and post-LLVM native signature.
+#[cfg(any(feature = "cuda", test))]
 fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadata) -> Result<String, Error> {
+    const INVALID_PTX: &str = "PTX declarations differ from the native artifact contract";
+
     let tokens = tokens(source)?;
-    let invalid = || Error::Artifact { message: "PTX declarations differ from the native artifact contract".into() };
     let unique = |name: &str| -> Result<usize, Error> {
         let mut positions = tokens.iter().enumerate().filter_map(|(index, token)| (*token == name).then_some(index));
-        let position = positions.next().ok_or_else(invalid)?;
-        if positions.next().is_some() {
-            return Err(invalid());
+        match (positions.next(), positions.next()) {
+            (Some(position), None) => Ok(position),
+            _ => Err(Error::Artifact { message: INVALID_PTX.into() }),
         }
-        Ok(position)
     };
 
-    if tokens.get(unique(".version")? + 1) != Some(&version) || tokens.get(unique(".address_size")? + 1) != Some(&"64")
-    {
-        return Err(invalid());
-    }
-
     let Target::Cuda { major, minor } = target else {
-        return Err(invalid());
+        return Err(Error::Artifact { message: INVALID_PTX.into() });
     };
 
     let architecture = format!("sm_{major}{minor}");
-    if tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str()) {
-        return Err(invalid());
+    if tokens.get(unique(".version")? + 1) != Some(&version)
+        || tokens.get(unique(".address_size")? + 1) != Some(&"64")
+        || tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str())
+    {
+        return Err(Error::Artifact { message: INVALID_PTX.into() });
     }
 
     let mut index = unique(".entry")? + 1;
     if tokens.get(index) != Some(&"ryft_kernel") || tokens.get(index + 1) != Some(&"(") {
-        return Err(invalid());
+        return Err(Error::Artifact { message: INVALID_PTX.into() });
     }
 
     index += 2;
@@ -757,20 +779,18 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     for parameter in 0..metadata.argument_count {
         if tokens.get(index..index + 5) != Some(&[".param", ".u64", ".ptr", ".global", ".align"][..])
             || tokens.get(index + 5) != Some(&"1")
+            || tokens.get(index + 6).is_none_or(|name| {
+                name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte))
+            })
         {
-            return Err(invalid());
-        }
-
-        let name = tokens.get(index + 6).ok_or_else(invalid)?;
-        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte)) {
-            return Err(invalid());
+            return Err(Error::Artifact { message: INVALID_PTX.into() });
         }
 
         index += 7;
 
         if parameter + 1 != metadata.argument_count {
             if tokens.get(index) != Some(&",") {
-                return Err(invalid());
+                return Err(Error::Artifact { message: INVALID_PTX.into() });
             }
 
             index += 1;
@@ -778,29 +798,26 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     }
 
     // The launch is one-dimensional. PTX can omit the two trailing unit dimensions.
-    if tokens.get(index) != Some(&")") || tokens.get(index + 1) != Some(&".reqntid") {
-        return Err(invalid());
-    }
-
-    index += 2;
-
     let width = metadata.block_dimension_x.to_string();
-    if tokens.get(index).copied() != Some(width.as_str()) {
-        return Err(invalid());
+    if tokens.get(index) != Some(&")")
+        || tokens.get(index + 1) != Some(&".reqntid")
+        || tokens.get(index + 2).copied() != Some(width.as_str())
+    {
+        return Err(Error::Artifact { message: INVALID_PTX.into() });
     }
 
-    index += 1;
+    index += 3;
 
     if tokens.get(index) == Some(&",") {
         if tokens.get(index..index + 4) != Some(&[",", "1", ",", "1"][..]) {
-            return Err(invalid());
+            return Err(Error::Artifact { message: INVALID_PTX.into() });
         }
 
         index += 4;
     }
 
     if tokens.get(index) != Some(&"{") {
-        return Err(invalid());
+        return Err(Error::Artifact { message: INVALID_PTX.into() });
     }
 
     Ok(architecture)
@@ -1056,6 +1073,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_compiler_configuration_key_backends() {
+        // A CUDA archive can support both targets. Only the requested Rust artifact backend is required.
+        let compiler = Compiler { configuration: Configuration::Linked(versions()), cancellation: Arc::default() };
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let array = ArrayType::new_static(DataType::F32, [256]);
+        let definition = vector::definition(&array, &array).unwrap();
+        let kernel = definition.verify().unwrap();
+        for (target, enabled, expected) in [
+            (
+                Target::Cuda { major: 12, minor: 1 },
+                cfg!(feature = "cuda"),
+                "CUDA artifacts require the `cuda` feature of `ryft-triton`",
+            ),
+            (
+                Target::Rocm { architecture: "gfx942".into() },
+                cfg!(feature = "rocm"),
+                "ROCm artifacts require the `rocm` feature of `ryft-triton`",
+            ),
+        ] {
+            let key = compiler.configuration_key(&target, &options, &schedule);
+            let admission = compiler.admit(&kernel, &target, &options, &schedule);
+            if enabled {
+                admission.unwrap();
+                let key = key.unwrap();
+                let restored = Compiler::from_configuration(&key).unwrap();
+                assert_eq!(restored.configuration_key(&target, &options, &schedule).unwrap(), key);
+            } else {
+                for result in
+                    [key.map(|_| ()), admission, compiler.compile(&kernel, &target, &options, &schedule).map(|_| ())]
+                {
+                    assert!(
+                        matches!(result, Err(KernelCompilationError::Unavailable { message }) if message == expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_code_generation_key() {
         let array = ArrayType::new_static(DataType::F32, [32]);
@@ -1343,7 +1401,11 @@ mod tests {
         match admission {
             Ok(()) => {}
             Err(KernelCompilationError::Unavailable { message }) => {
-                assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
+                if cfg!(feature = "cuda") {
+                    assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
+                } else {
+                    assert_eq!(message, "CUDA artifacts require the `cuda` feature of `ryft-triton`");
+                }
             }
             Err(error) => panic!("Triton admission rejected the batched kernel: {error}"),
         }
@@ -1427,6 +1489,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_compiler_compile_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -1441,9 +1504,13 @@ mod tests {
         let schedule = KernelSchedule::default();
 
         for target in [
+            #[cfg(feature = "cuda")]
             Target::Cuda { major: 8, minor: 0 },
+            #[cfg(feature = "cuda")]
             Target::Cuda { major: 10, minor: 0 },
+            #[cfg(feature = "cuda")]
             Target::Cuda { major: 12, minor: 1 },
+            #[cfg(feature = "rocm")]
             Target::Rocm { architecture: "gfx942".into() },
         ] {
             compiler.admit(&kernel, &target, &options, &schedule).unwrap();
@@ -1456,6 +1523,7 @@ mod tests {
             assert!(output.diagnostics().len() <= options.maximum_diagnostic_bytes());
 
             match (target.clone(), output.artifact()) {
+                #[cfg(feature = "cuda")]
                 (Target::Cuda { major, minor }, Artifact::Cuda(artifact)) => {
                     assert_eq!(artifact.symbol(), "ryft_kernel");
                     assert_eq!(artifact.target_architecture(), format!("sm_{major}{minor}"));
@@ -1464,6 +1532,7 @@ mod tests {
                     assert!(!artifact.bytes().is_empty());
                     assert!(artifact.bytes().len() <= options.maximum_artifact_bytes());
                 }
+                #[cfg(feature = "rocm")]
                 (Target::Rocm { .. }, Artifact::Rocm(artifact)) => {
                     assert_eq!(artifact.entry_name(), "ryft_kernel");
                     assert_eq!(artifact.target(), "gfx942");
@@ -1484,6 +1553,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_compile_native_scratch_budget() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -1497,8 +1567,11 @@ mod tests {
         let options = Options::default();
         let schedule = KernelSchedule::default();
         let output = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
-        let Artifact::Cuda(artifact) = output.artifact() else { panic!("expected CUDA output") };
-        let bytes = artifact.launch_dimensions().dynamic_shared_memory_bytes() as usize;
+        let bytes = match output.artifact() {
+            Artifact::Cuda(artifact) => artifact.launch_dimensions().dynamic_shared_memory_bytes() as usize,
+            #[cfg(feature = "rocm")]
+            Artifact::Rocm(_) => panic!("expected CUDA output"),
+        };
         assert!(bytes > 0);
 
         // Only native compilation knows the scratch needed by this dot product. Admission alone cannot enforce it.
@@ -1516,6 +1589,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_compiler_compile_native_output_limits() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {

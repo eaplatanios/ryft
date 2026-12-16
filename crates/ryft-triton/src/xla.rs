@@ -1,19 +1,31 @@
 //! XLA custom calls for direct Triton artifacts through the platform runtime.
 //!
-//! [`TritonCustomCallAdapter`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates
-//! its artifact to [`CudaKernelCustomCallAdapter`] or [`RocmKernelCustomCallAdapter`]. Add the corresponding
-//! [CUDA](ryft_cuda::xla::runtime_provider) or [ROCm](ryft_rocm::xla::runtime_provider) runtime provider to
-//! the session's [runtime extensions](ryft_xla::RuntimeExtensions).
+//! [`TritonCustomCallAdapter`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its
+//! artifact to the adapter enabled by `cuda` or `rocm`. Add the corresponding runtime provider to the session's
+//! [runtime extensions](ryft_xla::RuntimeExtensions).
+#![cfg_attr(feature = "cuda", doc = "For CUDA, use [`ryft_cuda::xla::runtime_provider`].")]
+#![cfg_attr(feature = "rocm", doc = "For ROCm, use [`ryft_rocm::xla::runtime_provider`].")]
 
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use sha2::{Digest, Sha256};
 
-use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+use ryft_core::CustomCallOperation;
 use ryft_kernels::VerifiedKernel;
-use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
 use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 
-use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+#[cfg(feature = "cuda")]
+use ryft_core::EffectClass;
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+use ryft_core::Typed;
+#[cfg(feature = "cuda")]
+use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+#[cfg(feature = "rocm")]
+use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
+
+use crate::kernels::{COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+use crate::kernels::Artifact;
 
 /// Validates direct Triton output against the logical boundary and delegates concrete artifact execution.
 #[derive(Copy, Clone, Debug, Default)]
@@ -21,17 +33,40 @@ pub struct TritonCustomCallAdapter;
 
 impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        // The exact text of this key contributes to persisted compiler binding identities.
+        // A dual-target compiler and a single-target deployment must agree on the persisted binding identity.
+        // Pin both envelope contracts and check the enabled adapters against them at compile time.
+        #[cfg(feature = "cuda")]
+        const {
+            assert!(CudaKernelCustomCallAdapter::ENVELOPE_VERSION == 1);
+            assert!(matches!(
+                CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA.as_bytes(),
+                b"binary image and effective input and output layouts"
+            ));
+        }
+        #[cfg(feature = "rocm")]
+        const {
+            assert!(RocmKernelCustomCallAdapter::ENVELOPE_VERSION == 1);
+        }
+
         Ok(format!(
             "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
-             CUDA envelope {} with {}; ROCm envelope {}; static global pointers",
-            CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
-            CudaKernelCustomCallAdapter::PAYLOAD_SCHEMA,
-            RocmKernelCustomCallAdapter::ENVELOPE_VERSION,
+             CUDA envelope 1 with binary image and effective input and output layouts; \
+             ROCm envelope 1; static global pointers",
         )
         .into_bytes())
     }
 
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+    fn custom_call(
+        &self,
+        kernel: &VerifiedKernel<'_>,
+        output: &CompiledKernel,
+    ) -> Result<CustomCallOperation, KernelCallError> {
+        let _ = kernel;
+        match *output.artifact() {}
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn custom_call(
         &self,
         kernel: &VerifiedKernel<'_>,
@@ -55,6 +90,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
         }
 
         let operation = match output.artifact() {
+            #[cfg(feature = "cuda")]
             Artifact::Cuda(artifact) => {
                 CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, (0..types.len()).collect::<Vec<_>>())
                     .with_row_major_layouts(true)
@@ -63,6 +99,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
                     )
                     .custom_call(kernel, artifact)?
             }
+            #[cfg(feature = "rocm")]
             Artifact::Rocm(artifact) => {
                 RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET).custom_call(kernel, artifact)?
             }
@@ -76,6 +113,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
 
 impl KernelTarget for Target {
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
+        self.validate_backend().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
         let capability = match self {
             Target::Cuda { major, minor } => {
                 if self.validate().is_err()
@@ -133,12 +171,22 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, DataType};
-    use ryft_kernels::{KernelCompiler, KernelSchedule};
-    use ryft_macros::kernel;
     use ryft_xla::KernelDeviceFacts;
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_core::{ArrayType, DataType};
+    #[cfg(feature = "cuda")]
+    use ryft_core::{CustomCallAttribute, CustomCallInputOutputAlias};
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_macros::kernel;
+
+    #[cfg(feature = "cuda")]
     use crate::kernels::tests::fixture_output;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use crate::kernels::tests::native_targets;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::{Compiler, Options};
 
     use super::*;
@@ -258,6 +306,7 @@ mod tests {
     }
 
     /// Exercises the native compiler and custom call adapter contracts without requiring a device runtime.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[kernel(crate = "ryft_kernels")]
     fn vector(
         #[input(data_type = F32, rank = 1)] left: &ryft_core::Array,
@@ -273,14 +322,13 @@ mod tests {
             String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
             format!(
                 "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
-                 CUDA envelope {} with binary image and effective input and output layouts; \
-                 ROCm envelope {}; static global pointers",
-                CudaKernelCustomCallAdapter::ENVELOPE_VERSION,
-                RocmKernelCustomCallAdapter::ENVELOPE_VERSION,
+                 CUDA envelope 1 with binary image and effective input and output layouts; \
+                 ROCm envelope 1; static global pointers",
             ),
         );
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_triton_custom_call_adapter_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
@@ -317,6 +365,7 @@ mod tests {
         ));
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_triton_custom_call_adapter_custom_call_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -328,15 +377,19 @@ mod tests {
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let verified = definition.verify().unwrap();
 
-        for target in [Target::Cuda { major: 12, minor: 1 }, Target::Rocm { architecture: "gfx942".into() }] {
+        for target in native_targets() {
             let compiled =
                 compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
-            match target {
-                Target::Cuda { .. } => {
+            match compiled.artifact() {
+                #[cfg(feature = "cuda")]
+                Artifact::Cuda(_) => {
+                    assert!(matches!(target, Target::Cuda { .. }));
                     CudaKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
-                Target::Rocm { .. } => {
+                #[cfg(feature = "rocm")]
+                Artifact::Rocm(_) => {
+                    assert!(matches!(target, Target::Rocm { .. }));
                     assert_eq!(operation.target_name(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
                     RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
@@ -344,6 +397,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn test_triton_custom_call_adapter_custom_call_typed_windows() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -415,6 +469,15 @@ mod tests {
             )
         };
 
+        if !cfg!(feature = "cuda") {
+            let target = Target::Cuda { major: 10, minor: 0 };
+            assert!(matches!(target.admit_execution(&facts("cuda 13040", "10.0", true)),
+                Err(KernelCallError::Invalid { message })
+                    if message == "Triton compiler is unavailable: CUDA artifacts require the `cuda` feature \
+                                   of `ryft-triton`"));
+            return;
+        }
+
         for (major, minor) in [(8, 0), (10, 0), (12, 1)] {
             let target = Target::Cuda { major, minor };
             for version in ["cuda 12090", "cuda 13040"] {
@@ -457,6 +520,14 @@ mod tests {
         };
 
         let target = Target::Rocm { architecture: "gfx942".into() };
+        if !cfg!(feature = "rocm") {
+            assert!(matches!(target.admit_execution(&facts("rocm 71726434", "gfx942")),
+                Err(KernelCallError::Invalid { message })
+                    if message == "Triton compiler is unavailable: ROCm artifacts require the `rocm` feature \
+                                   of `ryft-triton`"));
+            return;
+        }
+
         target.admit_execution(&facts("rocm 71726434", "gfx942")).unwrap();
 
         let result = target.admit_execution(&facts("rocm 71726434", "gfx90a"));
