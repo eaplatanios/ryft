@@ -19,6 +19,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::Builder;
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
@@ -54,10 +55,12 @@ use crate::kernels::cutile::MINIMUM_CUDA_TOOLKIT_VERSION;
 /// Compiles verified kernels with the selected CUDA toolkit or checks compatibility with a recorded configuration. The
 /// compiler owns no CUDA runtime resources.
 ///
-/// Keep the installation stable for the lifetime of this compiler and its clones. The first probe resolves the
-/// executable path and hashes `tileiras`, `ptxas`, and `libnvvm`. Later probes compare file metadata, including the
-/// selected library, and compilation checks it again before returning the artifact. These checks detect ordinary
-/// installation updates but cannot make a concurrent update atomic. Construct a new compiler after an update.
+/// Reuse this compiler or its clones across bindings to share the installation digests and validated tool versions.
+/// The first probe resolves the executable path and hashes `tileiras`, `ptxas` and `libnvvm` in parallel with two
+/// helper threads. Later probes compare file metadata, including the selected library, and compilation checks it again
+/// before returning the artifact. These checks detect ordinary installation updates but cannot make a concurrent update
+/// atomic. Keep the installation stable for the lifetime of this compiler and its clones. Construct a new compiler
+/// after an update.
 ///
 /// The deadlines in [`Options::with_timeouts`] are cooperative. The compiler checks the time between steps and
 /// supervises each child up to its deadline. A blocking system call, lowering, or process cleanup can delay the return
@@ -400,9 +403,19 @@ impl Compiler {
             [installation.join("nvvm/lib64/libnvvm.so"), installation.join("lib/libnvvm.so.4")]
         };
 
-        let (tileiras_sha256, assembler) = self.digest_regular_file(&tileiras, deadline)?;
-        let (nvvm_sha256, library) = self.digest_regular_file(nvvm_library(&libraries)?.0, deadline)?;
-        let (ptxas_sha256, companion) = self.digest_regular_file(&ptxas, deadline)?;
+        // Each file has an independent SHA-256 digest. Hash the companions alongside the assembler under the same
+        // deadline, then collect the results in probe order so a missing library still takes precedence over `ptxas`.
+        let ((tileiras_sha256, assembler), (nvvm_sha256, library), (ptxas_sha256, companion)) =
+            std::thread::scope(|scope| {
+                let library = Builder::new()
+                    .spawn_scoped(scope, || self.digest_regular_file(nvvm_library(&libraries)?.0, deadline))?;
+                let companion = Builder::new().spawn_scoped(scope, || self.digest_regular_file(&ptxas, deadline))?;
+                let assembler = self.digest_regular_file(&tileiras, deadline)?;
+                let library = library.join().expect("NVVM digest worker panicked")?;
+                let companion = companion.join().expect("ptxas digest worker panicked")?;
+                Ok::<_, Error>((assembler, library, companion))
+            })?;
+
         Ok(PinnedInstallation {
             tileiras,
             ptxas,
@@ -442,8 +455,10 @@ impl Compiler {
             return Ok((cached.clone(), pinned));
         }
 
-        let directory = tempfile::tempdir()?;
         let version = |tool: &Path| -> Result<String, Error> {
+            // Give each query fresh diagnostic files. After truncation and reuse, removing a log can take longer
+            // than running both tools.
+            let directory = tempfile::tempdir()?;
             let (stdout, stderr) = self.run(tool, directory.path(), &["--version"], deadline, options)?;
             let version = stdout.split_whitespace().find_map(|word| {
                 let version = word.strip_prefix('V')?;
@@ -469,7 +484,6 @@ impl Compiler {
         };
         versions.validate(bytecode_version(&[]))?;
 
-        drop(directory);
         pinned.validate_files()?;
         self.validate_progress(deadline)?;
         Ok((pinned.versions.get_or_init(|| versions).clone(), pinned))
@@ -1034,6 +1048,9 @@ fn supervise(
     deadline: Instant,
     #[cfg(unix)] terminate: impl FnOnce(u32) -> io::Result<()>,
 ) -> Result<ExitStatus, String> {
+    // Version queries often finish in less than a millisecond. Back off to the usual polling interval during
+    // longer compilations, always observing the same deadline and cancellation and diagnostic limits.
+    let mut interval = Duration::from_micros(100);
     let reason = loop {
         // Observe only the leader here. Waiting for the entire job would let a stray descendant keep a completed
         // invocation alive until its deadline.
@@ -1064,7 +1081,8 @@ fn supervise(
             Ok(Some(reason)) => break Some(reason.to_owned()),
             Err(error) => break Some(format!("failed while observing diagnostics: {error}")),
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())))
+                std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+                interval = (interval * 2).min(Duration::from_millis(5));
             }
         }
     };
@@ -1701,6 +1719,28 @@ mod tests {
             Err(Error::Unavailable { path, source })
                 if path == tileiras && source.kind() == io::ErrorKind::NotFound,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_versions_isolated_directories() {
+        let (_guard, root) = directory();
+        let tileiras = toolchain(&root, TEST_TILEIRAS_VERSION, "exit 9");
+        let ptxas = root.join("bin/ptxas");
+        for (path, version) in [(&tileiras, TEST_TILEIRAS_VERSION), (&ptxas, TEST_PTXAS_VERSION)] {
+            script(path, &format!(r#"pwd > "$0.scratch" && echo V{version}"#));
+        }
+
+        let compiler = Compiler::new(&tileiras);
+        let options = Options::default();
+        let (observed, _) = compiler.versions(&options, Instant::now() + options.process_timeout()).unwrap();
+        assert_eq!(observed, versions());
+
+        let assembler = fs::read_to_string(tileiras.with_extension("scratch")).unwrap();
+        let companion = fs::read_to_string(ptxas.with_extension("scratch")).unwrap();
+        assert_ne!(assembler, companion);
+        assert!(!Path::new(assembler.trim_end()).try_exists().unwrap());
+        assert!(!Path::new(companion.trim_end()).try_exists().unwrap());
     }
 
     #[cfg(unix)]
