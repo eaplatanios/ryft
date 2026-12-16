@@ -4,8 +4,8 @@
 //! implementation supports. Bit-preserving operations can handle storage formats without scalar arithmetic.
 //!
 //! [`Lowering::array`] distributes output elements across threads. A thread reduces a slice or computes a dot product
-//! in a fixed order. For a view, [`Lowering::view_element`] computes just the requested element and avoids allocating a
-//! shared buffer for the intermediate result.
+//! in a fixed order. For a view, [`Lowering::view_element`] computes just the requested element and avoids allocating
+//! a shared buffer for the intermediate result.
 
 use ryft_core::{
     Accuracy, Array, ArrayAddressing, ArrayOperation, ArrayType, ComparisonDirection, DataType, Operation,
@@ -19,16 +19,14 @@ use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::module::element_type;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Participants, append, element_count, shape};
 
-// TODO(eaplatanios): Review this module.
-
 /// Checks the exact array lowering subset before any native operations are constructed.
 pub(super) fn validate(
     operation: &ArrayOperation<Array>,
     inputs: &[ArrayType],
     output: &ArrayType,
 ) -> Result<(), Error> {
-    // The exemplar inputs of the like operations contribute only their shape, which the output type already carries, so
-    // their element types never reach the scalar implementation and must not restrict which operations lower.
+    // The exemplar inputs of the like operations contribute only their shape, which the output type already carries,
+    // so their element types never reach the scalar implementation and must not restrict which operations lower.
     let value_inputs = match operation {
         ArrayOperation::FillLike(_) | ArrayOperation::IotaLike(_) => &inputs[..0],
         ArrayOperation::BroadcastLike(_) => &inputs[..inputs.len().min(1)],
@@ -61,34 +59,46 @@ pub(super) fn validate(
             DataType::Boolean | DataType::I32 | DataType::I64 | DataType::U32 | DataType::U64 => {}
             DataType::U8 | DataType::F8E4M3FN | DataType::F8E8M0FNU => {
                 if !bit_preserving {
-                    return Err(unsupported(
-                        operation,
-                        "packed data and scales support only bit-preserving array operations",
-                    ));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "packed data and scales support only bit-preserving array operations".to_owned(),
+                    });
                 }
             }
             DataType::BF16 | DataType::F16 => {
                 if !bit_preserving && !widened_dot && !matches!(operation, ArrayOperation::ConvertElementType(_)) {
-                    return Err(unsupported(
-                        operation,
-                        "half-precision storage supports only bit-preserving operations, numeric conversion and `BF16` \
-                         dots with `F32` accumulation",
-                    ));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "half-precision storage supports only bit-preserving operations, numeric \
+                                 conversion, and `BF16` dots with `F32` accumulation"
+                            .to_owned(),
+                    });
                 }
             }
             DataType::F32 | DataType::F64 => {}
-            _ => return Err(unsupported(operation, "element type has no baseline scalar implementation")),
+            _ => {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "element type has no baseline scalar implementation".to_owned(),
+                });
+            }
         }
     }
 
     let expected = operation.infer_output_types(inputs, &[])?;
     if expected != std::slice::from_ref(output) {
-        return Err(unsupported(operation, "output type differs from canonical array inference"));
+        return Err(Error::Unsupported {
+            operation: operation.name(),
+            reason: "output type differs from canonical array inference".to_owned(),
+        });
     }
 
     let data_inputs = if matches!(operation, ArrayOperation::Select(_)) { &inputs[1..] } else { value_inputs };
     if data_inputs.windows(2).any(|pair| pair[0].data_type() != pair[1].data_type()) {
-        return Err(unsupported(operation, "arithmetic inputs must have the same element type"));
+        return Err(Error::Unsupported {
+            operation: operation.name(),
+            reason: "arithmetic inputs must have the same element type".to_owned(),
+        });
     }
 
     match operation {
@@ -121,8 +131,8 @@ pub(super) fn validate(
             let extents = reduction.axes().iter().map(|&axis| input_shape[axis]).collect::<Vec<_>>();
             let count = checked_count(operation, &extents)?;
 
-            // The interpreter wraps the count to the element type. A zero divisor always fails and a signed divisor of
-            // -1 can overflow. Only 32-bit divisors can wrap within the signed native loop bounds.
+            // The interpreter wraps the count to the element type. A zero divisor always fails and a signed divisor
+            // of -1 can overflow. Only 32-bit divisors can wrap within the signed native loop bounds.
             if reduction.kind() == ReductionKind::Mean
                 && match output.data_type() {
                     DataType::I32 => matches!(count.max(1) as i32, 0 | -1),
@@ -130,12 +140,18 @@ pub(super) fn validate(
                     _ => false,
                 }
             {
-                return Err(unsupported(operation, "the wrapped element count can make integer mean division invalid"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "the wrapped element count can make integer mean division invalid".to_owned(),
+                });
             }
 
             Ok(())
         }
-        ArrayOperation::Reduce(_) => Err(unsupported(operation, "explicit reduction output sharding is unsupported")),
+        ArrayOperation::Reduce(_) => Err(Error::Unsupported {
+            operation: operation.name(),
+            reason: "explicit reduction output sharding is unsupported".to_owned(),
+        }),
         ArrayOperation::ArgMax(_) if inputs[0].data_type() == DataType::F32 && output.data_type() == DataType::I32 => {
             Ok(())
         }
@@ -167,20 +183,30 @@ pub(super) fn validate(
         ArrayOperation::ConvertElementType(conversion) => {
             let source = inputs[0].data_type();
             let target = output.data_type();
+
             if conversion.bitcast() {
                 if source.bit_width() != target.bit_width() {
-                    return Err(unsupported(operation, "bitcasts require equal element widths"));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "bitcasts require equal element widths".to_owned(),
+                    });
                 }
             } else if !(is_float(source) && is_float(target)
                 || source.is_integer() && (target.is_integer() || matches!(target, DataType::F32 | DataType::F64)))
             {
-                return Err(unsupported(operation, "numeric conversion has no baseline scalar implementation"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "numeric conversion has no baseline scalar implementation".to_owned(),
+                });
             }
 
             Ok(())
         }
         ArrayOperation::StopGradient(_) => Ok(()),
-        _ => Err(unsupported(operation, "operation or its metadata has no baseline scalar implementation")),
+        _ => Err(Error::Unsupported {
+            operation: operation.name(),
+            reason: "operation or its metadata has no baseline scalar implementation".to_owned(),
+        }),
     }
 }
 
@@ -335,12 +361,14 @@ impl<'c, 't> Lowering<'c, 't> {
 
                         // Free axes follow the batch coordinates, left-hand side first.
                         let mut output_axis = left_batching.len();
+
                         for (axis, coordinate) in left.iter_mut().enumerate() {
                             if !left_batching.contains(&axis) && !left_contracting.contains(&axis) {
                                 *coordinate = coordinates[output_axis];
                                 output_axis += 1;
                             }
                         }
+
                         for (axis, coordinate) in right.iter_mut().enumerate() {
                             if !right_batching.contains(&axis) && !right_contracting.contains(&axis) {
                                 *coordinate = coordinates[output_axis];
@@ -388,7 +416,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 let coordinates = self.coordinates(block, index, &shape(output)?)?;
                 self.broadcast(block, &inputs[0], broadcast.output_axes().iter().copied(), &coordinates)
             }
-            _ => Err(unsupported(operation, "array operation cannot be loaded as a view")),
+            _ => Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "array operation cannot be loaded as a view".to_owned(),
+            }),
         }
     }
 
@@ -531,7 +562,9 @@ impl<'c, 't> Lowering<'c, 't> {
         let index = body.argument(0)?.as_ref();
         let accumulator = body.argument(1)?.as_ref();
         let result = function(&mut body, index, accumulator)?;
+
         body.append_operation(scf::r#yield(&[result], self.location)?)?;
+
         append(block, scf::r#for(lower, upper, step, &[identity], false, body.try_into()?, self.location)?)
     }
 
@@ -562,8 +595,8 @@ impl<'c, 't> Lowering<'c, 't> {
             self.load(body, input, offset)
         };
 
-        // Shifting by a finite maximum avoids overflow. An infinite shift would turn equal infinities into NaNs, so
-        // leave these slices unshifted. NaNs in the input still propagate through the exponential sum.
+        // Shifting by a finite maximum avoids overflow. An infinite shift would turn equal infinities into NaNs,
+        // so leave these slices unshifted. NaNs in the input still propagate through the exponential sum.
         let kind = reduction.kind();
         let shift = if kind == ReductionKind::LogSumExp {
             let initial = reduction_identity(ReductionKind::Max, data_type);
@@ -602,6 +635,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let logarithm = append(block, math::log(result, location)?)?;
             return append(block, arith::addf(logarithm, shift, location)?);
         }
+
         if kind != ReductionKind::Mean {
             return Ok(result);
         }
@@ -612,7 +646,9 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::F64 => (count as f64).to_bits(),
             _ => count.max(1) as u64,
         };
+
         let divisor = self.literal(block, data_type, divisor)?;
+
         if is_float(data_type) {
             append(block, arith::divf(result, divisor, location)?)
         } else if data_type.is_signed() {
@@ -675,6 +711,7 @@ impl<'c, 't> Lowering<'c, 't> {
             body.try_into()?,
             location,
         )?)?;
+
         append(
             block,
             arith::index_cast(result.result(1)?.as_ref(), self.mlir_context.signless_integer_type(32), location)?,
@@ -768,8 +805,8 @@ impl<'c, 't> Lowering<'c, 't> {
         output: &ArrayType,
         index: KernelValue<'c, 't>,
     ) -> Result<KernelValue<'c, 't>, Error> {
-        // A matching shape uses the same flat index, even when comparisons or conversions change element types. Only
-        // broadcasting an input of positive rank requires the output coordinates.
+        // A matching shape uses the same flat index, even when comparisons or conversions change element types.
+        // Only broadcasting an input of positive rank requires the output coordinates.
         let mut coordinates = Vec::new();
         let mut values = Vec::with_capacity(inputs.len());
         for input in inputs {
@@ -849,8 +886,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         append(block, arith::uitofp(values[0], target_type, location)?)?
                     }
                 } else if source.is_integer() {
-                    // Integer narrowing keeps the low bits. Widening follows the source's signedness, including when an
-                    // index changes signedness on its way from a loop counter to an unsigned tile coordinate.
+                    // Integer narrowing keeps the low bits. Widening follows the source's signedness, including when
+                    // an index changes signedness on its way from a loop counter to an unsigned tile coordinate.
                     if source_width > target_width {
                         append(block, arith::trunci(values[0], target_type, location)?)?
                     } else if source.is_signed() {
@@ -869,7 +906,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
             }
             ArrayOperation::StopGradient(_) => values[0],
-            _ => return Err(unsupported(operation, "operation has no baseline scalar implementation")),
+            _ => {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "operation has no baseline scalar implementation".to_owned(),
+                });
+            }
         })
     }
 }
@@ -883,7 +925,10 @@ fn checked_count(operation: &ArrayOperation<Array>, dimensions: &[usize]) -> Res
             .then_some(count)
             .and_then(|count| count.checked_mul(extent))
             .filter(|&count| count <= i64::MAX as usize)
-            .ok_or_else(|| unsupported(operation, "array loop extent exceeds signed native index bounds"))
+            .ok_or_else(|| Error::Unsupported {
+                operation: operation.name(),
+                reason: "array loop extent exceeds signed native index bounds".to_owned(),
+            })
     })
 }
 
@@ -891,7 +936,10 @@ fn checked_count(operation: &ArrayOperation<Array>, dimensions: &[usize]) -> Res
 fn validate_accuracy(operation: &ArrayOperation<Array>, accuracy: Accuracy) -> Result<(), Error> {
     match accuracy {
         Accuracy::Default | Accuracy::Highest => Ok(()),
-        Accuracy::Tolerance(_) => Err(unsupported(operation, "cannot guarantee the requested error tolerance")),
+        Accuracy::Tolerance(_) => Err(Error::Unsupported {
+            operation: operation.name(),
+            reason: "cannot guarantee the requested error tolerance".to_owned(),
+        }),
     }
 }
 
@@ -938,14 +986,10 @@ fn reduction_identity(kind: ReductionKind, data_type: DataType) -> u64 {
     }
 }
 
-/// Reports that `operation` is outside the admitted subset for `reason`.
-fn unsupported(operation: &ArrayOperation<Array>, reason: &str) -> Error {
-    Error::Unsupported { operation: operation.name(), reason: reason.to_owned() }
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, AndOperation, ArgMaxOperation, ArrayIrOperation, BroadcastLikeOperation, BroadcastOperation,
         CompareOperation, ConstantOperation, Context, ConvertElementTypeOperation, DivOperation, DotAlgorithmPreset,
@@ -1110,8 +1154,8 @@ mod tests {
                 &ArrayType::new_static(DataType::F16, [2, 3]),
             ),
             Err(Error::Unsupported { operation: "iota_like", reason })
-                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion and \
-                              `BF16` dots with `F32` accumulation",
+                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion, \
+                              and `BF16` dots with `F32` accumulation",
         ));
     }
 
@@ -1285,8 +1329,8 @@ mod tests {
         assert!(matches!(
             validate(&ArrayOperation::Dot(DotOperation::matmul()), &inputs, &narrow),
             Err(Error::Unsupported { operation: "dot", reason })
-                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion and \
-                              `BF16` dots with `F32` accumulation",
+                if reason == "half-precision storage supports only bit-preserving operations, numeric conversion, \
+                              and `BF16` dots with `F32` accumulation",
         ));
     }
 
