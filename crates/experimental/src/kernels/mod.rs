@@ -830,8 +830,7 @@ mod math {
         assert!(matches!(
             Compiler.admit(&complex.verify().unwrap(), &target, &options, &schedule),
             Err(KernelCompilationError::Unsupported { operation: "array", requested, .. })
-                if requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
-                                 f32, and f64 array elements",
+                if requested == "unsupported array element type `c64`",
         ));
         let dot = highest_precision_case().definition;
         assert!(matches!(
@@ -1278,10 +1277,13 @@ mod gpu {
         LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ScaledDotOperation, StagedFunction, bf16,
     };
     use ryft_kernels::{
-        KernelCallContext, KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule,
+        KernelCallContext, KernelCompilationError, KernelExtension as PortableKernelExtension, KernelOperation,
+        KernelSchedule,
     };
     use ryft_mlir::{Operation, WalkOrder, WalkResult};
-    use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target, tmem_matmul};
+    use ryft_mosaic::kernels::gpu::{
+        Compiler, Error as MosaicError, GpuOperation, Mma, Options as MosaicOptions, Target, tmem_matmul,
+    };
     use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::{
         Array as XlaArray, CompilationOptions, Error, FromPjrt, KernelCompilerBinding, KernelExtension, Session, Value,
@@ -1687,7 +1689,8 @@ mod gpu {
                         let error = result.unwrap_err().to_string();
                         assert!(
                             error.contains(
-                                "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 threads per block"
+                                "native block scaled warp MMA requires compute capability 12.0 or 12.1 and exactly \
+                                 32 threads per block"
                             ),
                             "{error}",
                         );
@@ -2034,9 +2037,26 @@ mod gpu {
             let compiled = kernel.compile(&Compiler, &target, &options, &schedule);
             let supported = if tensor { matches!(capability, (10, 0 | 1) | (11, 0)) } else { capability == (9, 0) };
             if !supported {
-                let error = compiled.unwrap_err().to_string();
-                let family = if tensor { "tcgen05" } else { "wgmma" };
-                assert!(error.contains(&format!("{family} requires compute capability")), "{error}");
+                // Explicit GPU instructions report missing operation support. A portable dot requests WGMMA
+                // through the compiler options, so the same target mismatch invalidates that configuration.
+                let wgmma = "`wgmma` requires compute capability `9.0` and exactly 128 threads per block";
+                match product {
+                    Product::TensorMemory => assert!(matches!(
+                        compiled,
+                        Err(KernelCompilationError::Unsupported { operation: "mosaic_gpu.tmem", requested, .. })
+                            if requested == "`tcgen05` requires compute capability 10.0, 10.1, or 11.0 \
+                                             in the pinned compiler",
+                    )),
+                    Product::Dot | Product::ScaledDot => assert!(matches!(
+                        compiled,
+                        Err(KernelCompilationError::Compiler(MosaicError::Invalid { message })) if message == wgmma,
+                    )),
+                    Product::Wgmma => assert!(matches!(
+                        compiled,
+                        Err(KernelCompilationError::Unsupported { operation: "mosaic_gpu.wgmma", requested, .. })
+                            if requested == wgmma,
+                    )),
+                }
                 continue;
             }
             let compiled = compiled.unwrap();
@@ -4187,15 +4207,16 @@ mod compilers {
         let trial = tuning_key(&one).unwrap();
         assert_eq!(trial, tuning_key(&eight).unwrap());
         assert_eq!(trial, tuning_key(&buffered).unwrap());
-        for schedule in [&one, &eight] {
-            let compiled = MosaicCompiler.compile(&kernel, &target, &options, schedule).unwrap();
-            assert!(compiled.shared_memory_bytes() <= schedule.maximum_scratch_bytes().unwrap());
-        }
+        let required = MosaicCompiler.compile(&kernel, &target, &options, &one).unwrap().shared_memory_bytes();
+        assert!(required <= one.maximum_scratch_bytes().unwrap());
+        assert_eq!(MosaicCompiler.compile(&kernel, &target, &options, &eight).unwrap().shared_memory_bytes(), required);
+
         let zero = one.with_maximum_scratch_bytes(0);
         assert_eq!(tuning_key(&zero), None);
         assert!(matches!(
             MosaicCompiler.compile(&kernel, &target, &options, &zero),
-            Err(KernelCompilationError::Compiler(MosaicError::SharedMemory { required: 16, maximum: 0 })),
+            Err(KernelCompilationError::Compiler(MosaicError::SharedMemory { required: bytes, maximum: 0 }))
+                if bytes == required,
         ));
 
         // Triton lowers both endpoint schedules before probing the native target. Invalid schedules fail

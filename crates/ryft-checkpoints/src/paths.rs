@@ -29,7 +29,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::metadata::STEP_METADATA_FILE_NAME;
-use crate::{CheckpointError, CheckpointPath, Context, FileSystem, LeafHandler, StepMetadata};
+use crate::{CheckpointError, CheckpointPath, Context, FileSystem, ParameterHandler, StepMetadata};
 
 // TODO(eaplatanios): Review this module.
 
@@ -243,7 +243,10 @@ pub fn remove_checkpoint(path: &CheckpointPath) -> Result<(), CheckpointError> {
 /// # Errors
 ///
 /// Returns [`CheckpointError::MissingCheckpoint`] if `path` does not exist, and the errors of [`remove_checkpoint`].
-pub fn delete<P: Into<CheckpointPath>, L: LeafHandler>(path: P, context: &Context<L>) -> Result<(), CheckpointError> {
+pub fn delete<P: Into<CheckpointPath>, H: ParameterHandler>(
+    path: P,
+    context: &Context<H>,
+) -> Result<(), CheckpointError> {
     if !context.multiprocessing_options().is_primary() {
         return Ok(());
     }

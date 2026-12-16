@@ -1,11 +1,9 @@
-//! Importers, which map the arrays of a [`Checkpoint`] that some other system wrote to the leaves of a model parameter
-//! structure.
+//! Importing model parameters from checkpoints written by other systems.
 //!
-//! Model specific code owns the knowledge about a released checkpoint (i.e., array names, storage formats, and
-//! layouts). That mapping is an [`Importer`], which hands every imported host [`Array`] to a caller provided function
-//! together with the [`ParameterPath`] of its leaf. The function decides where the leaf lives (e.g., it uploads the
-//! array to an accelerator and drops the host copy), which keeps exactly one copy of every parameter alive. Importers
-//! usually describe a model as a parameter structure of [`ArraySpecification`]s and stream it with [`import_arrays`].
+//! An [`Importer`] knows the array names, storage formats, and layouts of a released [`Checkpoint`]. It passes each
+//! host [`Array`] and its [`ParameterPath`] to a function that decides where to place the parameter. For example, the
+//! function can upload the array to an accelerator and drop the host copy before the importer reads the next array.
+//! Importers usually describe a model as a structure of [`ArraySpecification`]s and stream it with [`import_arrays`].
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
@@ -13,24 +11,21 @@ use crate::{ArraySpecification, Checkpoint, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
-/// Mapping from the arrays of a [`Checkpoint`] to the leaves of a model parameter structure. An importer owns the model
-/// specific knowledge about a checkpoint (i.e., array names, storage formats, and layouts), while the caller owns the
-/// placement of the imported leaves.
+/// Mapping from the arrays of a [`Checkpoint`] to model parameters. The importer handles the storage format and the
+/// caller chooses where to place the parameters.
 pub trait Importer {
-    /// Family of the parameter structure that this importer produces, instantiated with the leaf type of the caller
-    /// (e.g., a model parameter struct that is generic over its [`Parameter`] type).
+    /// Structure of the imported model with the [`Parameter`] type chosen by the caller.
     type Parameters<P: Parameter>: Parameterized<P>;
 
-    /// Imports the parameters of a model from `checkpoint`. Every leaf is read (and decoded, where the checkpoint
-    /// stores it in a packed format) into a host [`Array`] and immediately handed to `place` together with the
-    /// [`ParameterPath`] of its leaf, in the order of [`Parameterized::parameters`]. The array is dropped as soon as
-    /// `place` returns unless `place` keeps it, so at most one imported leaf is held in host memory by the importer at
-    /// any time.
+    /// Imports the parameters of a model from `checkpoint` in the order of [`Parameterized::parameters`]. For each
+    /// parameter, the importer reads a host [`Array`], decoding packed data as needed, and passes it to `place` with
+    /// its [`ParameterPath`]. The importer holds at most one imported array in host memory at a time. The caller can
+    /// retain the array in `place`.
     ///
     /// # Parameters
     ///
     ///   - `checkpoint`: Checkpoint to import from.
-    ///   - `place`: Function that turns the host [`Array`] of one leaf into the leaf value of the caller.
+    ///   - `place`: Function that turns a host [`Array`] into a parameter of type `P`.
     ///
     /// # Errors
     ///
@@ -43,17 +38,16 @@ pub trait Importer {
     ) -> Result<Self::Parameters<P>, CheckpointError>;
 }
 
-/// Imports every leaf of `specifications` in the order of [`Parameterized::parameters`]. Each leaf is produced by
-/// `read`, checked against the type of its [`ArraySpecification`], and handed to `place` together with its
-/// [`ParameterPath`]. This is the streaming loop that [`Importer`] implementations share. Their `read` function holds
-/// the model specific knowledge about how an array is stored (e.g., it decodes a packed array), and `place` is the
-/// function of the caller that decides where the leaf lives.
+/// Imports the parameters described by `specifications` in the order of [`Parameterized::parameters`]. For each
+/// parameter, this function checks the type of the array returned by `read` against its [`ArraySpecification`] before
+/// passing the array and its [`ParameterPath`] to `place`. This lets [`Importer`] implementations share the same
+/// streaming loop while providing their own decoding and leaving placement to the caller.
 ///
 /// # Parameters
 ///
-///   - `specifications`: Parameter structure that describes every leaf to import.
-///   - `read`: Function that reads, and decodes or converts where necessary, the host [`Array`] of one leaf.
-///   - `place`: Function that turns the host [`Array`] of one leaf into the leaf value of the caller.
+///   - `specifications`: Structure of the parameters to import, with a specification for each array.
+///   - `read`: Function that reads a host [`Array`], decoding or converting it as needed.
+///   - `place`: Function that turns a host [`Array`] into a parameter of type `P`.
 ///
 /// # Errors
 ///
@@ -73,7 +67,7 @@ where
             return Err(CheckpointError::InvalidArray {
                 name: specification.name().to_string(),
                 message: format!(
-                    "leaf `{path}` must have type `{}` but the imported array has type `{}`",
+                    "parameter `{path}` must have type `{}` but the imported array has type `{}`",
                     specification.r#type(),
                     array.r#type(),
                 ),
@@ -137,7 +131,7 @@ mod tests {
             ),
             Err(CheckpointError::InvalidArray {
                 name: "scalar".to_string(),
-                message: "leaf `$` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
+                message: "parameter `$` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
             }),
         );
 

@@ -1,7 +1,7 @@
 //! Configuration for saving and loading checkpoints.
 //!
-//! A [`Context`] owns the [`LeafHandler`] that converts leaves to and from host arrays. Its options control how those
-//! arrays are stored, which leaves are loaded, and how processes coordinate a save.
+//! A [`Context`] owns the [`ParameterHandler`] that converts individual parameters to and from host arrays. Its options
+//! control how arrays are stored, which parameters are loaded, and how processes coordinate a save.
 //!
 //!   | Option                     | Configures                                       |
 //!   |----------------------------|--------------------------------------------------|
@@ -10,7 +10,7 @@
 //!   | [`MultiprocessingOptions`] | The role of each process during a save           |
 //!   | [`Atomicity`]              | How a checkpoint is finalized                    |
 //!
-//! Pass the context explicitly to [`save`](crate::saving::save) and [`load`](crate::loading::load). A
+//! Pass the context explicitly to [`save`](crate::save) and [`load`](crate::load). A
 //! [`training::Checkpointer`](crate::training::Checkpointer) owns its context and reuses it across steps.
 
 use std::fmt::{Debug, Formatter};
@@ -20,14 +20,14 @@ use ryft_core::ParameterPath;
 
 #[cfg(feature = "safetensors")]
 use crate::SafetensorsFormat;
-use crate::{ArrayFormat, ArrayLeafHandler, Atomicity, LeafHandler, MultiprocessingOptions, ParameterizedHandler};
+use crate::{ArrayFormat, Atomicity, HostArrayHandler, MultiprocessingOptions, ParameterHandler, ParameterizedHandler};
 
 // TODO(eaplatanios): Review this module.
 
 /// Options for loading parameter structures.
 ///
-/// By default, the leaf names and data types in the abstract state must match all stored arrays.
-/// [`Self::with_partial_load`] allows extra stored arrays. Use [`Self::with_names`] to rename leaves or
+/// By default, the parameter paths and data types in the abstract state must match all stored arrays.
+/// [`Self::with_partial_load`] allows extra stored arrays. Use [`Self::with_names`] to map paths to array names or
 /// [`Self::with_prefix`] to load a substructure. [`Self::with_data_type_conversion`] converts stored elements to the
 /// requested data type. Shapes must match exactly in all cases.
 #[derive(Clone, Default)]
@@ -35,23 +35,22 @@ pub struct ParameterizedOptions {
     /// Whether stored arrays that the abstract state does not name are ignored.
     partial_load: bool,
 
-    /// Whether stored arrays whose data types differ from the leaf types of the abstract state are converted.
+    /// Whether stored arrays are converted to the data types requested by the abstract state.
     convert_data_types: bool,
 
-    /// Mapping from the path of every leaf of the abstract state to the name of the stored array that it is loaded
-    /// from, if any.
+    /// Optional mapping from parameter paths in the abstract state to stored array names.
     names: Option<NameMapping>,
 }
 
 impl ParameterizedOptions {
-    /// Creates new [`ParameterizedOptions`] that load strictly, from the stored arrays named by the leaf paths, and
-    /// without data type conversion.
+    /// Creates new [`ParameterizedOptions`] that require an exact match of names, shapes, and data types. Each
+    /// parameter path names its stored array.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns these options with extra stored arrays ignored when `partial_load` is `true`. All requested leaves must
+    /// Returns these options with extra stored arrays ignored when `partial_load` is `true`. Every requested array must
     /// still be present.
     #[inline]
     pub fn with_partial_load(mut self, partial_load: bool) -> Self {
@@ -67,19 +66,18 @@ impl ParameterizedOptions {
         self
     }
 
-    /// Returns these options with `names` mapping each leaf path in the abstract state to the stored array to read.
-    /// Loading resolves each path once. Distinct paths may select the same array.
+    /// Returns these options with `names` mapping each parameter path to the name of the stored array to read. Loading
+    /// resolves each path once. Distinct paths may select the same array.
     #[inline]
     pub fn with_names<N: 'static + Send + Sync + Fn(&ParameterPath) -> String>(mut self, names: N) -> Self {
         self.names = Some(NameMapping::Custom(Arc::new(names)));
         self
     }
 
-    /// Returns these options with the abstract state loaded from the substructure of the saved structure at `prefix`,
-    /// which maps the leaf path `$<rest>` to the stored name `<prefix><rest>` (e.g., the prefix `$.0` loads an abstract
-    /// state of a single array from the first element of a saved pair). This replaces names set with
-    /// [`Self::with_names`]. Each leaf must still name a distinct array. Loading a substructure ignores the rest of
-    /// the saved structure only with [`Self::with_partial_load`].
+    /// Returns these options with the abstract state loaded from the substructure at `prefix`. This maps the parameter
+    /// path `$<rest>` to the stored name `<prefix><rest>`. For example, the prefix `$.0` loads a single array from the
+    /// first element of a saved pair. This replaces names set with [`Self::with_names`]. Each parameter must still name
+    /// a distinct array. Use [`Self::with_partial_load`] to ignore the rest of the saved structure.
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.names = Some(NameMapping::Prefix(prefix.into()));
         self
@@ -91,13 +89,13 @@ impl ParameterizedOptions {
         self.partial_load
     }
 
-    /// Returns whether stored arrays whose data types differ from the leaf types of the abstract state are converted.
+    /// Returns whether stored arrays are converted to the data types requested by the abstract state.
     #[inline]
     pub fn convert_data_types(&self) -> bool {
         self.convert_data_types
     }
 
-    /// Returns the name of the stored array that the leaf at `path` is loaded from.
+    /// Returns the name of the stored array that the parameter at `path` is loaded from.
     pub fn array_name(&self, path: &ParameterPath) -> String {
         match &self.names {
             None => path.to_string(),
@@ -128,13 +126,13 @@ impl Debug for ParameterizedOptions {
 
 /// Configuration shared by saves and loads. See the [module documentation](self) for the role of each option group.
 ///
-/// A context is cheap to clone when its leaf handler is, because its array format and name mapping are shared.
+/// A context is cheap to clone when its parameter handler is, because its array format and name mapping are shared.
 /// [`Default::default`] creates the context for host arrays stored in one safetensors file, with the `safetensors`
 /// feature.
 #[derive(Clone)]
-pub struct Context<L: LeafHandler = ArrayLeafHandler> {
-    /// Conversion between the leaves of parameter structures and host arrays.
-    leaf_handler: L,
+pub struct Context<H: ParameterHandler = HostArrayHandler> {
+    /// Conversion between parameters and host arrays.
+    parameter_handler: H,
 
     /// Options for loading parameter structures.
     parameterized_options: ParameterizedOptions,
@@ -149,14 +147,14 @@ pub struct Context<L: LeafHandler = ArrayLeafHandler> {
     atomicity: Option<Atomicity>,
 }
 
-impl<L: LeafHandler> Context<L> {
-    /// Creates a new [`Context`] that converts leaves with `leaf_handler` and stores arrays in `array_format`, with
-    /// default [`ParameterizedOptions`] and [`MultiprocessingOptions`], saving in the default [`Atomicity`] mode of the
-    /// file system of each checkpoint.
+impl<H: ParameterHandler> Context<H> {
+    /// Creates a new [`Context`] that converts parameters with `parameter_handler` and stores arrays in `array_format`.
+    /// It uses the default [`ParameterizedOptions`] and [`MultiprocessingOptions`] and the default [`Atomicity`] mode
+    /// of each checkpoint's file system.
     #[inline]
-    pub fn new(leaf_handler: L, array_format: Arc<dyn ArrayFormat>) -> Self {
+    pub fn new(parameter_handler: H, array_format: Arc<dyn ArrayFormat>) -> Self {
         Self {
-            leaf_handler,
+            parameter_handler,
             parameterized_options: ParameterizedOptions::default(),
             array_format,
             multiprocessing_options: MultiprocessingOptions::default(),
@@ -195,10 +193,10 @@ impl<L: LeafHandler> Context<L> {
         self
     }
 
-    /// Returns the conversion between the leaves of parameter structures and host arrays.
+    /// Returns the handler that converts individual parameters to and from host arrays.
     #[inline]
-    pub fn leaf_handler(&self) -> &L {
-        &self.leaf_handler
+    pub fn parameter_handler(&self) -> &H {
+        &self.parameter_handler
     }
 
     /// Returns the options for loading parameter structures.
@@ -225,26 +223,26 @@ impl<L: LeafHandler> Context<L> {
         self.atomicity
     }
 
-    /// Returns the [`ParameterizedHandler`] that [`save`](crate::saving::save) and [`load`](crate::loading::load) use
-    /// for the `state` checkpointable. It borrows this context's leaf handler, array format, and loading options.
+    /// Returns the [`ParameterizedHandler`] that [`save`](crate::save) and [`load`](crate::load) use for the `state`
+    /// checkpointable. It borrows this context's parameter handler, array format, and loading options.
     #[inline]
-    pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, L> {
-        ParameterizedHandler::new(&self.leaf_handler, self.array_format(), &self.parameterized_options)
+    pub fn parameterized_handler(&self) -> ParameterizedHandler<'_, H> {
+        ParameterizedHandler::new(&self.parameter_handler, self.array_format(), &self.parameterized_options)
     }
 }
 
 #[cfg(feature = "safetensors")]
 impl Default for Context {
     fn default() -> Self {
-        Self::new(ArrayLeafHandler, Arc::new(SafetensorsFormat))
+        Self::new(HostArrayHandler, Arc::new(SafetensorsFormat))
     }
 }
 
-impl<L: LeafHandler + Debug> Debug for Context<L> {
+impl<H: ParameterHandler + Debug> Debug for Context<H> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Context")
-            .field("leaf_handler", &self.leaf_handler)
+            .field("parameter_handler", &self.parameter_handler)
             .field("parameterized_options", &self.parameterized_options)
             .field("array_format", &self.array_format.name())
             .field("multiprocessing_options", &self.multiprocessing_options)
@@ -253,7 +251,7 @@ impl<L: LeafHandler + Debug> Debug for Context<L> {
     }
 }
 
-/// Mapping from the path of a leaf of an abstract state to the name of the stored array that it is loaded from.
+/// Mapping from parameter paths in the abstract state to stored array names.
 #[derive(Clone)]
 enum NameMapping {
     /// Replaces the root of a displayed path, preserving the requirement that names be unique.
@@ -273,7 +271,7 @@ pub(crate) mod tests {
 
     /// Returns a context for host arrays stored in the [`TestFormat`], which every feature configuration provides.
     pub(crate) fn test_context() -> Context {
-        Context::new(ArrayLeafHandler, Arc::new(TestFormat))
+        Context::new(HostArrayHandler, Arc::new(TestFormat))
     }
 
     #[test]
@@ -308,7 +306,7 @@ pub(crate) mod tests {
     #[test]
     fn test_context_new() {
         let context = test_context();
-        assert_eq!(context.leaf_handler(), &ArrayLeafHandler);
+        assert_eq!(context.parameter_handler(), &HostArrayHandler);
         assert!(!context.parameterized_options().partial_load());
         assert_eq!(context.array_format().name(), "test");
         assert!(context.multiprocessing_options().is_primary());

@@ -11,7 +11,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ryft_checkpoints::{CheckpointError, Importer, LeafHandler, SafetensorsCheckpoint, XlaLeafHandler};
+use ryft_checkpoints::{CheckpointError, Importer, ParameterHandler, SafetensorsCheckpoint, XlaArrayHandler};
 use ryft_core::{
     ArgMax, Array as HostArray, ArrayType, ConvertElementType, DataType, DotInputPrecision, Execution, MeshAxis,
     MeshAxisType, Neg, ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed, bf16,
@@ -171,9 +171,9 @@ impl Storage {
         let mut bf16_projections = HashSet::new();
         let mut weight_bytes = 0usize;
         let mut master_bytes = 0usize;
-        for (path, leaf) in Inkling2Decoder::specification(configuration).named_parameters() {
-            let name = leaf.name();
-            let elements = leaf.r#type().element_count()?.ok_or("expected static weights")?;
+        for (path, specification) in Inkling2Decoder::specification(configuration).named_parameters() {
+            let name = specification.name();
+            let elements = specification.r#type().element_count()?.ok_or("expected static weights")?;
             let width = if configuration.compute_type() == DataType::BF16
                 && (name.ends_with(".mlp.experts.w13_weight") || name.ends_with(".mlp.experts.w2_weight"))
             {
@@ -217,11 +217,11 @@ impl Storage {
         prepared_bytes as u128 + (2 * variants + 1) as u128 * self.cache_bytes as u128
     }
 
-    /// Uploads one leaf at a time. Both floating projections convert their weights to the compute type before
+    /// Uploads one array at a time. Both floating projections convert their weights to the compute type before
     /// contraction. Doing that here avoids keeping full-precision expert masters during inference.
     fn upload(
         &self,
-        handler: &XlaLeafHandler<'_>,
+        handler: &XlaArrayHandler<'_>,
         path: &ParameterPath,
         array: HostArray,
     ) -> Result<Array, CheckpointError> {
@@ -234,16 +234,18 @@ impl Storage {
                 .flat_map(|&bytes| bf16::from_f32(f32::from_ne_bytes(bytes)).to_ne_bytes())
                 .collect();
             let r#type = array.r#type().into_owned().with_data_type(DataType::BF16);
-            // Release the decoded master before PJRT allocates any transfer staging for this leaf.
+
+            // Release the decoded master before PJRT allocates any transfer staging for this array.
             drop(array);
             HostArray::new(r#type, bytes)?
         } else {
             array
         };
         let array = handler.deserialize(path, array)?;
-        array
-            .block_until_ready()
-            .map_err(|error| CheckpointError::Leaf { path: path.to_string(), message: error.to_string() })?;
+        array.block_until_ready().map_err(|error| CheckpointError::ParameterConversion {
+            path: path.to_string(),
+            message: error.to_string(),
+        })?;
         Ok(array)
     }
 }
@@ -315,7 +317,7 @@ fn step_inputs(
 /// Returns the logits of the final valid position of each row from a single full-sequence invocation.
 fn reference(
     session: &Session,
-    handler: &XlaLeafHandler<'_>,
+    handler: &XlaArrayHandler<'_>,
     configuration: &Inkling2Configuration,
     decoder: &Inkling2Decoder<Array>,
     rows: &[Vec<i32>],
@@ -329,7 +331,7 @@ fn reference(
         HostArray::matrix(batch, width, vec![0i32; batch * width])?,
         HostArray::matrix(batch, width, lengths.iter().flat_map(|&end| (0..width).map(move |i| i <= end)).collect())?,
     );
-    let inputs = inputs.try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+    let inputs = inputs.try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
     let arguments = (decoder.clone(), inputs);
     let projector = FloatingExpertProjector::new(configuration.compute_type());
     let function = CompiledFunction::<(Inkling2Decoder<ArrayType>, Inkling2Inputs<ArrayType>), ArrayType>::compile(
@@ -436,7 +438,7 @@ fn timings(samples: &[u64]) -> Value {
 fn unembedding_path(configuration: &Inkling2Configuration) -> Result<ParameterPath, Box<dyn Error>> {
     Inkling2Decoder::specification(configuration)
         .named_parameters()
-        .find(|(_, leaf)| leaf.name() == "model.llm.unembed.weight")
+        .find(|(_, specification)| specification.name() == "model.llm.unembed.weight")
         .map(|(path, _)| path)
         .ok_or_else(|| "missing vocabulary projection".into())
 }
@@ -511,7 +513,7 @@ fn finite_state(cache: &Inkling2Cache<HostArray>) -> bool {
     })
 }
 
-/// Reports all differing leaves, including the first byte offset of each difference.
+/// Reports all differing cache arrays, including the first byte offset of each difference.
 fn state_differences(actual: &Inkling2Cache<HostArray>, expected: &Inkling2Cache<HostArray>) -> Vec<Value> {
     if actual.parameter_structure() != expected.parameter_structure() {
         return vec![json!({"error": "different cache structures"})];
@@ -659,7 +661,7 @@ impl GreedyBatch<'_> {
     fn validate(
         &self,
         session: &Session,
-        handler: &XlaLeafHandler<'_>,
+        handler: &XlaArrayHandler<'_>,
         candidate: &GreedyStep,
         ordinary: &Step,
         inputs: &StepInputs<Array>,
@@ -671,7 +673,7 @@ impl GreedyBatch<'_> {
         let mut scores = vec![Vec::new(); batch];
         let mut cache = inputs.3.clone();
         let (mut current, mut active, _) =
-            self.inputs(0)?.try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+            self.inputs(0)?.try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
         let mut drain_nanos = 0;
         let first_prediction = *lengths.iter().min().unwrap();
         for turn in 0..turns {
@@ -682,7 +684,7 @@ impl GreedyBatch<'_> {
             }
             let (logits, updated) = candidate.decoder.execute_async(session, arguments).r#await()?;
             let (prompt, enabled, forced) =
-                self.inputs(turn + 1)?.try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+                self.inputs(turn + 1)?.try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
             let (next, score, feedback) =
                 candidate.select.execute_async(session, (logits, prompt, forced)).r#await()?;
             if turn >= first_prediction {
@@ -709,14 +711,14 @@ impl GreedyBatch<'_> {
         let mut max_error = 0.0f64;
         for (row, &length) in lengths.iter().enumerate() {
             let active = HostArray::matrix(batch, 1, (0..batch).map(|index| index == row).collect())?
-                .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+                .try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
             let mut prompt = rows[row][..=length].iter().copied();
             let mut token = 0;
             for turn in 0..length + steps {
                 let mut ids = vec![0i32; batch];
                 ids[row] = prompt.next().unwrap_or(token);
                 let ids = HostArray::matrix(batch, 1, ids)?
-                    .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+                    .try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
                 let arguments = (inputs.0.clone(), ids, active.clone(), reference);
                 let (result, updated) = ordinary.execute_async(session, arguments).r#await()?;
                 reference = updated;
@@ -1174,7 +1176,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     report["pjrt_version"] = json!(format!("{:?}", target.pjrt_version()));
     let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?;
     report["devices"] = json!(target.mesh_device_kinds(&mesh)?);
-    let handler = XlaLeafHandler::new(&session, mesh.clone());
+    let handler = XlaArrayHandler::new(&session, mesh.clone());
     let start = Instant::now();
     let upload = |path: &ParameterPath, array| storage.upload(&handler, path, array);
     let decoder = if let Some(path) = &checkpoint {
@@ -1197,7 +1199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (tokens, active) = step_inputs(&rows, &lengths, None)?;
     report["step_tokens"] = json!(tokens.elements::<i32>()?);
     let (tokens, active, cache) =
-        (tokens, active, cache).try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+        (tokens, active, cache).try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
     let mut inputs = (decoder, tokens, active, cache);
     let options = CompilationOptions::new(mesh);
     if let Some(steps) = greedy_steps {
@@ -1223,12 +1225,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let empty_cache = || {
         Inkling2Cache::zeros(&configuration, batch, capacity)?
-            .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))
+            .try_map_named_parameters(|path, array| handler.deserialize(path, array))
     };
     let advance_prefix = |step: &Step, inputs: &mut StepInputs<Array>| -> Result<(), Box<dyn Error>> {
         for position in 0..*lengths.iter().max().unwrap() {
             let (tokens, active) = step_inputs(&rows, &lengths, Some(position))?
-                .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))?;
+                .try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
             let arguments = (inputs.0.clone(), tokens, active, inputs.3.clone());
             inputs.3 = step.execute_async(&session, arguments).r#await()?.1;
         }
@@ -1405,7 +1407,7 @@ mod tests {
         let configuration = Inkling2Configuration::reduced();
         let storage = Storage::new(&configuration, 2, 16).unwrap();
         let cache = Inkling2Cache::zeros(&configuration, 2, 16).unwrap();
-        assert_eq!(storage.cache_bytes, cache.parameters().map(|leaf| leaf.storage_bytes().len()).sum::<usize>());
+        assert_eq!(storage.cache_bytes, cache.parameters().map(|array| array.storage_bytes().len()).sum::<usize>());
         assert_eq!(storage.bf16_projections.len(), 2 * configuration.layer_count());
         let configuration = configuration.with_compute_type(DataType::F32);
         let f32_storage = Storage::new(&configuration, 2, 16).unwrap();
@@ -1545,7 +1547,7 @@ mod tests {
     fn test_prepare_vocabulary() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
-        let handler = XlaLeafHandler::new(&session, mesh.clone());
+        let handler = XlaArrayHandler::new(&session, mesh.clone());
         let configuration = Inkling2Configuration::reduced();
         let options = CompilationOptions::new(mesh);
         let mut report = json!({});
@@ -1662,7 +1664,7 @@ mod tests {
         let configuration = Inkling2Configuration::from_json(json).unwrap().with_compute_type(DataType::F32);
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
-        let handler = XlaLeafHandler::new(&session, mesh.clone());
+        let handler = XlaArrayHandler::new(&session, mesh.clone());
         let options = CompilationOptions::new(mesh);
         let rows = [vec![7, 9], vec![7, 8, 4, 3]];
         let batch = GreedyBatch { rows: &rows, lengths: &[1, 3], steps: 3 };
@@ -1670,7 +1672,7 @@ mod tests {
         let cache = Inkling2Cache::zeros(&configuration, 2, 6).unwrap();
         let (tokens, active) = step_inputs(&rows, batch.lengths, None).unwrap();
         let mut inputs = (decoder, tokens, active, cache)
-            .try_map_named_parameters(|path, leaf| handler.deserialize(path, leaf))
+            .try_map_named_parameters(|path, array| handler.deserialize(path, array))
             .unwrap();
         let ordinary = compile_step(&session, &configuration, &inputs, options.clone(), Variant::Ordinary).unwrap();
         let candidate = compile_greedy(&session, ordinary.clone(), &inputs, options.clone()).unwrap();

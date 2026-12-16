@@ -4,16 +4,15 @@
 //!
 //!   - [`StepMetadata`] in [`STEP_METADATA_FILE_NAME`] records the handler for each checkpointable, metrics, custom
 //!     metadata, the start time, and an optional commit time.
-//!     [`save_checkpointables`](crate::saving::save_checkpointables) writes it after every checkpointable has been
-//!     saved. Readers also check the directory name and look for a commit timestamp or commit file (see
+//!     [`save_checkpointables`](crate::save_checkpointables) writes it after every checkpointable has been saved.
+//!     Readers also check the directory name and look for a commit timestamp or commit file (see
 //!     [`is_checkpoint_finalized`](crate::paths::is_checkpoint_finalized)).
 //!   - [`ParameterizedMetadata`] in [`PARAMETERIZED_METADATA_FILE_NAME`] describes one parameter structure. It lives in
-//!     that checkpointable's directory and lists the format and the path, data type, and shape of every leaf.
+//!     that checkpointable's directory and lists the format and the path, data type, and shape of every parameter.
 //!
-//! [`metadata`](crate::loading::metadata) and [`checkpointables_metadata`](crate::loading::checkpointables_metadata)
-//! return [`CheckpointMetadata`], which pairs the requested information with the path, timestamps, metrics, and custom
-//! metadata of the checkpoint. [`training::RootMetadata`](crate::training::RootMetadata) describes the training run as
-//! a whole.
+//! [`metadata()`](crate::metadata()) and [`checkpointables_metadata`](crate::checkpointables_metadata) return
+//! [`CheckpointMetadata`], which pairs the result with the checkpoint path, timestamps, metrics, and custom metadata.
+//! [`training::RootMetadata`](crate::training::RootMetadata) describes the training run as a whole.
 
 use std::collections::BTreeMap;
 
@@ -236,47 +235,46 @@ impl StepMetadata {
     }
 }
 
-/// Metadata of one leaf of a saved parameter structure.
+/// Metadata of one saved parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeafMetadata {
-    /// [`ParameterPath`] of the leaf, whose `Display` rendering (e.g., `$.layers[2].weight`) is the name of the array
-    /// that stores the leaf.
+pub struct ParameterMetadata {
+    /// [`ParameterPath`] whose `Display` representation names the stored array (e.g., `$.layers[2].weight`).
     path: ParameterPath,
 
-    /// Data type tag of the stored leaf (see [`Self::data_type`]).
+    /// Data type tag of the stored parameter (see [`Self::data_type`]).
     data_type: String,
 
-    /// Extents of the dimensions of the stored leaf.
+    /// Extents of the dimensions of the stored parameter.
     shape: Vec<usize>,
 }
 
-impl LeafMetadata {
-    /// Creates a new [`LeafMetadata`].
+impl ParameterMetadata {
+    /// Creates a new [`ParameterMetadata`].
     ///
     /// # Parameters
     ///
-    ///   - `path`: [`ParameterPath`] of the leaf.
-    ///   - `data_type`: Data type tag of the stored leaf (see [`Self::data_type`]).
-    ///   - `shape`: Extents of the dimensions of the stored leaf.
+    ///   - `path`: [`ParameterPath`] of the parameter.
+    ///   - `data_type`: Data type tag of the stored parameter (see [`Self::data_type`]).
+    ///   - `shape`: Extents of the dimensions of the stored parameter.
     #[inline]
     pub fn new<D: Into<String>, S: Into<Vec<usize>>>(path: ParameterPath, data_type: D, shape: S) -> Self {
         Self { path, data_type: data_type.into(), shape: shape.into() }
     }
 
-    /// Returns the [`ParameterPath`] of the leaf.
+    /// Returns the [`ParameterPath`] of the parameter.
     #[inline]
     pub fn path(&self) -> &ParameterPath {
         &self.path
     }
 
-    /// Returns the data type tag of the stored leaf. Types with a safetensors tag retain that tag (e.g., `BF16`). Other
-    /// types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
+    /// Returns the data type tag of the stored parameter. Types with a safetensors tag retain that tag (e.g., `BF16`).
+    /// Other types use the Ryft spelling of their [`DataType`](ryft_core::DataType) (e.g., `c128`).
     #[inline]
     pub fn data_type(&self) -> &str {
         &self.data_type
     }
 
-    /// Returns the extents of the dimensions of the stored leaf.
+    /// Returns the extents of the dimensions of the stored parameter.
     #[inline]
     pub fn shape(&self) -> &[usize] {
         &self.shape
@@ -287,11 +285,12 @@ impl LeafMetadata {
 /// directory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParameterizedMetadata {
-    /// Name of the [`ArrayFormat`](crate::formats::ArrayFormat) that stores the leaves (e.g., `safetensors`).
+    /// Name of the [`ArrayFormat`](crate::ArrayFormat) that stores the parameters (e.g., `safetensors`).
     format: String,
 
-    /// Leaf metadata in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters).
-    leaves: Vec<LeafMetadata>,
+    /// Metadata in the order of [`Parameterized::named_parameters`](ryft_core::Parameterized::named_parameters).
+    #[serde(rename = "leaves")]
+    parameters: Vec<ParameterMetadata>,
 
     /// Free-form custom metadata.
     #[serde(default)]
@@ -299,11 +298,11 @@ pub struct ParameterizedMetadata {
 }
 
 impl ParameterizedMetadata {
-    /// Creates a new [`ParameterizedMetadata`] for leaves that the format named `format` stores, without custom
-    /// metadata (i.e., with [`serde_json::Value::Null`] custom metadata).
+    /// Creates a new [`ParameterizedMetadata`] for `parameters` stored in `format`, with [`serde_json::Value::Null`] as
+    /// the custom metadata.
     #[inline]
-    pub fn new<F: Into<String>>(format: F, leaves: Vec<LeafMetadata>) -> Self {
-        Self { format: format.into(), leaves, custom_metadata: serde_json::Value::Null }
+    pub fn new<F: Into<String>>(format: F, parameters: Vec<ParameterMetadata>) -> Self {
+        Self { format: format.into(), parameters, custom_metadata: serde_json::Value::Null }
     }
 
     /// Returns this metadata with the provided free-form custom metadata.
@@ -313,16 +312,16 @@ impl ParameterizedMetadata {
         self
     }
 
-    /// Returns the name of the [`ArrayFormat`](crate::formats::ArrayFormat) that stores the leaves.
+    /// Returns the name of the [`ArrayFormat`](crate::ArrayFormat) that stores the parameters.
     #[inline]
     pub fn format(&self) -> &str {
         &self.format
     }
 
-    /// Returns the metadata of every leaf, in the order in which the leaves were saved.
+    /// Returns the parameter metadata in the order in which the parameters were saved.
     #[inline]
-    pub fn leaves(&self) -> &[LeafMetadata] {
-        &self.leaves
+    pub fn parameters(&self) -> &[ParameterMetadata] {
+        &self.parameters
     }
 
     /// Returns the free-form custom metadata.
@@ -357,7 +356,10 @@ impl ParameterizedMetadata {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredMetric {
+    /// Finite metric stored as a JSON number.
     Number(f64),
+
+    /// String representation of a nonfinite metric.
     Name(String),
 }
 
@@ -525,34 +527,39 @@ mod tests {
     }
 
     #[test]
-    fn test_leaf_metadata_new() {
-        let metadata = LeafMetadata::new(ParameterPath::root().field("weights").index(0), "F32", [2, 3]);
+    fn test_parameter_metadata_new() {
+        let metadata = ParameterMetadata::new(ParameterPath::root().field("weights").index(0), "F32", [2, 3]);
         assert_eq!(metadata.path(), &ParameterPath::root().field("weights").index(0));
         assert_eq!(metadata.data_type(), "F32");
         assert_eq!(metadata.shape(), &[2, 3]);
 
-        // The path is stored as its segments from the root to the leaf.
+        // The path is stored as a sequence of segments starting at the root.
+        let value = serde_json::to_value(&metadata).unwrap();
         assert_eq!(
-            serde_json::to_value(&metadata).unwrap(),
+            value,
             json!({ "path": [{ "Field": "weights" }, { "Index": 0 }], "data_type": "F32", "shape": [2, 3] }),
         );
-        assert_eq!(serde_json::from_value::<LeafMetadata>(serde_json::to_value(&metadata).unwrap()).unwrap(), metadata);
+        assert_eq!(serde_json::from_value::<ParameterMetadata>(value).unwrap(), metadata);
     }
 
     #[test]
     fn test_parameterized_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
-        let leaves = vec![
-            LeafMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
-            LeafMetadata::new(ParameterPath::root().tuple_index(1), "U8", []),
+        let parameters = vec![
+            ParameterMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
+            ParameterMetadata::new(ParameterPath::root().tuple_index(1), "U8", []),
         ];
-        let metadata = ParameterizedMetadata::new("raw", leaves.clone()).with_custom_metadata(json!("note"));
+        let metadata = ParameterizedMetadata::new("raw", parameters.clone()).with_custom_metadata(json!("note"));
         assert_eq!(metadata.format(), "raw");
-        assert_eq!(metadata.leaves(), &leaves);
+        assert_eq!(metadata.parameters(), &parameters);
         assert_eq!(metadata.custom_metadata(), &json!("note"));
 
         let directory = CheckpointPath::from(directory.path());
         assert_eq!(metadata.write(&directory), Ok(()));
+        assert_eq!(
+            read_json::<serde_json::Value>(&directory.join(PARAMETERIZED_METADATA_FILE_NAME)).unwrap(),
+            json!({ "format": "raw", "leaves": parameters, "custom_metadata": "note" }),
+        );
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(metadata));
     }
 }

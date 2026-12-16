@@ -22,7 +22,7 @@
 //! thread until the operation completes.
 
 use std::fmt::{Debug, Formatter};
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -253,7 +253,7 @@ impl FileSystem for ObjectStoreFileSystem {
         }
 
         for key in self.keys_below(&from_key).map_err(|error| self.error(from, error))? {
-            let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), |key, part| key.join(part));
+            let destination = key.prefix_match(&from_key).unwrap().fold(to_key.clone(), ObjectPath::join);
             moves.push((key, destination));
         }
         if moves.is_empty() {

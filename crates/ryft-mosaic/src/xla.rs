@@ -1,12 +1,14 @@
 //! XLA custom calls for binary Mosaic GPU compiler inputs handled by the native PJRT runtime.
 //!
-//! The native `mosaic_gpu_v2` handler owns compilation, resource serialization, and execution. This integration
-//! fixes the host buffer ABI and dense row-major layouts, and it does not register a second launcher or cache.
+//! [`MosaicGpuCustomCallAdapter`] validates the [`CompiledKernel`] against the [`VerifiedKernel`] and builds a custom
+//! call with dense row-major buffers. The native `mosaic_gpu_v2` handler owns compilation, resource serialization,
+//! caching and execution. [`Target`] checks the live device facts before execution.
+//!
 //! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual
 //! PTX compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain
 //! responsible for driver compatibility because PJRT does not expose those provider or driver versions here.
 //! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4
-//! runtime and PTX 9.0. These target names are checked against actual device facts rather than silently normalized.
+//! runtime and PTX 9.0. The target must match the exact compute capability of every selected device.
 //!
 //! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier. Stage kernels that use GPU
 //! extensions with [`ryft_kernels::KernelCallContext::call_kernel`] and compile them with a binding created by
@@ -20,6 +22,7 @@
 
 use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
 use ryft_kernels::{KernelExtension, VerifiedKernel};
+use ryft_pjrt::{VERSION as PJRT_VERSION, Value as PjrtValue};
 use ryft_xla::{
     KernelCallError, KernelCallOperationExtension, KernelCustomCallAdapter, KernelExecutionFacts,
     KernelExtension as XlaKernelExtension, KernelTarget,
@@ -39,7 +42,6 @@ pub struct MosaicGpuCustomCallAdapter;
 
 impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extension> for MosaicGpuCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
-        // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "mosaic GPU embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
              resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then optional assertion token then outputs then \
@@ -64,16 +66,20 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
         let inputs = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         let outputs = logical.parameter_output_types().cloned().collect::<Vec<_>>();
         let has_assertion = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
+
+        // The ordered assertion token occupies one input slot before the array outputs. Check the compiler's
+        // slot mapping independently because the adapter accepts previously compiled artifacts.
         let output_offset = inputs.len() + usize::from(has_assertion);
         let slots = logical.parameter_slots().map(|(input, output)| match output {
             Some(index) => output_offset + index,
             None => input.unwrap(),
         });
+
         if output.argument_types().iter().ne(inputs.iter().chain(&outputs))
             || output.parameter_slots().iter().copied().ne(slots)
         {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU host-buffer ABI differs from the logical kernel boundary".to_owned(),
+                message: "mosaic GPU host buffer ABI differs from the logical kernel boundary".to_owned(),
             });
         }
 
@@ -90,7 +96,7 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
         }
         if output.shared_memory_bytes() > output.target().maximum_shared_memory_bytes() {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU shared-memory usage exceeds its admitted target".to_owned(),
+                message: "mosaic GPU shared memory usage exceeds its admitted target".to_owned(),
             });
         }
 
@@ -113,7 +119,7 @@ impl KernelTarget for Target {
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         if !facts.platform_name().eq_ignore_ascii_case("cuda")
             || !facts.has_ffi_extension()
-            || facts.pjrt_version() != ryft_pjrt::VERSION
+            || facts.pjrt_version() != PJRT_VERSION
             || facts.devices().is_empty()
         {
             return Err(KernelCallError::Invalid {
@@ -142,16 +148,16 @@ impl KernelTarget for Target {
 
         if self.maximum_shared_memory_bytes() > 48 * 1024 {
             return Err(KernelCallError::Invalid {
-                message: "mosaic GPU execution admission currently supports at most 48 KiB shared memory".to_owned(),
+                message: "mosaic GPU execution admission supports at most 48 KiB shared memory".to_owned(),
             });
         }
 
         let (major, minor) = self.compute_capability();
-        let expected = format!("{major}.{minor}");
+        let expected = PjrtValue::String(format!("{major}.{minor}"));
         for device in facts.devices() {
-            if device.attributes().get("compute_capability") != Some(&ryft_pjrt::Value::String(expected.clone())) {
+            if device.attributes().get("compute_capability") != Some(&expected) {
                 return Err(KernelCallError::Invalid {
-                    message: format!("mosaic GPU requires exact device compute capability `{expected}`"),
+                    message: format!("mosaic GPU requires exact device compute capability `{major}.{minor}`"),
                 });
             }
         }
@@ -180,40 +186,27 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, ArrayIrOperation, ArrayOperation, ArrayType, Context, CustomCallAttribute, DataType,
-        DimensionBounds, DimensionFromScalarOperation, DimensionVariable, ReferenceRead, ReferenceWrite,
+        ReferenceRead, ReferenceWrite, TracingContext,
     };
     use ryft_kernels::{
-        Grid, KernelCallOperation, KernelCompilerConfiguration, KernelDefinition, KernelParameter,
-        KernelParameterAccess, KernelSchedule, NoKernelExtension,
+        KernelCallContext, KernelCompilerConfiguration, KernelDefinition, KernelOperation, KernelSchedule,
+        NoKernelExtension,
     };
     use ryft_macros::kernel;
-    use ryft_xla::{KernelCustomCall, KernelDeviceFacts};
+    use ryft_pjrt::Version as PjrtVersion;
+    use ryft_xla::{Constant, KernelCustomCall, KernelDeviceFacts, Operation as XlaOperation, Tracer};
 
+    use crate::kernels::gpu::tests::{
+        checked_scalar_definition, copy_definition, dense_definition, scalar_definition, tmem_definition,
+    };
     use crate::kernels::gpu::{Compiler, Options, TmemOperation};
 
     use super::*;
 
-    /// A scalar identity with a functional read-write alias and no external reference slot.
-    fn definition() -> KernelDefinition {
-        let call = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        KernelDefinition::trace(call, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
-        .unwrap()
-    }
-
     /// Describes a device group and its runtime without loading a hardware plugin.
     fn facts_with(
         platform_version: &str,
-        pjrt_version: ryft_pjrt::Version,
+        pjrt_version: PjrtVersion,
         has_ffi_extension: bool,
         capabilities: &[&str],
     ) -> KernelExecutionFacts {
@@ -226,7 +219,7 @@ mod tests {
             capabilities
                 .iter()
                 .map(|capability| {
-                    let value = ryft_pjrt::Value::String((*capability).to_owned());
+                    let value = PjrtValue::String((*capability).to_owned());
                     KernelDeviceFacts::new("fixture GPU", BTreeMap::from([("compute_capability".to_owned(), value)]))
                 })
                 .collect(),
@@ -235,7 +228,7 @@ mod tests {
 
     /// Complete deterministic live device facts without loading a hardware plugin.
     fn facts() -> KernelExecutionFacts {
-        facts_with("cuda 13040", ryft_pjrt::VERSION, true, &["9.0"])
+        facts_with("cuda 13040", PJRT_VERSION, true, &["9.0"])
     }
 
     #[test]
@@ -245,26 +238,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            key,
-            format!(
-                "mosaic GPU embedding 1; target {MOSAIC_GPU_FFI_TARGET}; source {MOSAIC_GPU_SERDE_VERSION}; \
-             resources {MOSAIC_GPU_RESOURCE_SCHEMA_VERSION}; inputs then optional assertion token then outputs then \
-             optional assertion token; row-major; no collectives; no custom barrier"
-            )
-            .into_bytes()
+            String::from_utf8(key).unwrap(),
+            "mosaic GPU embedding 1; target mosaic_gpu_v2; source 9; resources 4; inputs then optional assertion \
+             token then outputs then optional assertion token; row-major; no collectives; no custom barrier",
         );
     }
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call() {
-        let definition = definition();
+        let definition = scalar_definition();
         let verified = definition.verify().unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
         let operation = MosaicGpuCustomCallAdapter.custom_call(&verified, &output).unwrap();
-        assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
-        assert_eq!(output.parameter_slots(), &[1]);
         assert_eq!(operation.target_name(), MOSAIC_GPU_FFI_TARGET);
         assert_eq!(operation.output_types(), &[ArrayType::scalar(DataType::I32)]);
         assert_eq!(
@@ -273,7 +260,7 @@ mod tests {
                 .iter()
                 .map(|alias| (alias.input_index(), alias.output_index()))
                 .collect::<Vec<_>>(),
-            vec![(0, 0)]
+            vec![(0, 0)],
         );
         assert_eq!(
             operation.attributes(),
@@ -282,7 +269,7 @@ mod tests {
                 ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(output.hash().to_vec())),
                 ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
-            ]
+            ],
         );
     }
 
@@ -320,39 +307,19 @@ mod tests {
                 ("kernel_hash".to_owned(), CustomCallAttribute::Bytes(compiled.hash().to_vec())),
                 ("uses_xla_collective_metadata".to_owned(), CustomCallAttribute::Boolean(false)),
                 ("use_custom_barrier".to_owned(), CustomCallAttribute::Boolean(false)),
-            ]
+            ],
         );
     }
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_preserves_assertions() {
-        let call = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::I64), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        let definition = KernelDefinition::<NoKernelExtension>::trace(call, |(references, _)| {
-            let value = references[0].read()?;
-            references[0].context().bind(
-                ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(
-                    DimensionVariable::new("checked", DimensionBounds::new(0, Some(10)).unwrap()).into(),
-                )),
-                vec![],
-                std::slice::from_ref(&value),
-            )?;
-            references[0].write(&value)?;
-            Ok(())
-        })
-        .unwrap();
+        let definition = checked_scalar_definition(DataType::I64);
         let verified = definition.verify().unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
             .unwrap();
         assert_eq!(output.parameter_slots(), &[2]);
-        assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I64), ArrayType::scalar(DataType::I64)]);
+
         let custom_call =
             KernelCustomCall::from_output(&verified, b"assertion fixture", &output, &MosaicGpuCustomCallAdapter)
                 .unwrap();
@@ -362,21 +329,9 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_boundary() {
-        let definition = definition();
+        let definition = scalar_definition();
         let verified = definition.verify().unwrap();
-        let call = KernelCallOperation::new(
-            Grid::empty(),
-            vec![
-                KernelParameter::whole_array(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        let other = KernelDefinition::<NoKernelExtension>::trace(call, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
-        .unwrap();
+        let other = copy_definition(ArrayType::scalar(DataType::F32));
         let output = other
             .verify()
             .unwrap()
@@ -385,13 +340,13 @@ mod tests {
         assert!(matches!(
             MosaicGpuCustomCallAdapter.custom_call(&verified, &output),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU host-buffer ABI differs from the logical kernel boundary",
+                if message == "mosaic GPU host buffer ABI differs from the logical kernel boundary",
         ));
     }
 
     #[test]
     fn test_mosaic_gpu_custom_call_adapter_custom_call_rejects_different_body() {
-        let identity = definition();
+        let identity = scalar_definition();
         let doubling = KernelDefinition::<NoKernelExtension>::trace(identity.operation().clone(), |(references, _)| {
             let value = references[0].read()?;
             let sum = references[0].context().bind(
@@ -423,23 +378,41 @@ mod tests {
         target.admit_execution(&facts()).unwrap();
 
         // The first device alone cannot establish compatibility for a peer kernel.
-        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, true, &["9.0", "9.1"]);
-        assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "mosaic GPU requires exact device compute capability `9.0`"));
+        let execution = facts_with("cuda 13040", PJRT_VERSION, true, &["9.0", "9.1"]);
+        assert!(matches!(
+            target.admit_execution(&execution),
+            Err(KernelCallError::Invalid { message })
+                if message == "mosaic GPU requires exact device compute capability `9.0`",
+        ));
 
-        target
-            .admit_execution(&facts_with("cuda 12090", ryft_pjrt::VERSION, true, &["9.0", "9.0"]))
-            .unwrap();
-        let execution = facts_with("cuda 13010", ryft_pjrt::VERSION, true, &["9.0"]);
-        assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`"));
-        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, false, &["9.0"]);
-        assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI"));
-        let later_version = ryft_pjrt::Version { minor: ryft_pjrt::VERSION.minor + 1, ..ryft_pjrt::VERSION };
-        let execution = facts_with("cuda 13040", later_version, true, &["9.0"]);
-        assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI"));
+        target.admit_execution(&facts_with("cuda 12090", PJRT_VERSION, true, &["9.0", "9.0"])).unwrap();
+        let execution = facts_with("cuda 13010", PJRT_VERSION, true, &["9.0"]);
+        assert!(matches!(
+            target.admit_execution(&execution),
+            Err(KernelCallError::Invalid { message })
+                if message == "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`",
+        ));
+
+        let later_version = PjrtVersion { minor: PJRT_VERSION.minor + 1, ..PJRT_VERSION };
+        for execution in [
+            KernelExecutionFacts::new(
+                "ROCM",
+                "cuda 13040",
+                PJRT_VERSION,
+                true,
+                BTreeMap::new(),
+                facts().devices().to_vec(),
+            ),
+            facts_with("cuda 13040", PJRT_VERSION, true, &[]),
+            facts_with("cuda 13040", PJRT_VERSION, false, &["9.0"]),
+            facts_with("cuda 13040", later_version, true, &["9.0"]),
+        ] {
+            assert!(matches!(
+                target.admit_execution(&execution),
+                Err(KernelCallError::Invalid { message })
+                    if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI",
+            ));
+        }
 
         target
             .clone()
@@ -447,46 +420,84 @@ mod tests {
             .unwrap()
             .admit_execution(&facts())
             .unwrap();
-        assert!(matches!(target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&facts()),
+        assert!(matches!(
+            target.with_maximum_shared_memory_bytes(48 * 1024 + 1).unwrap().admit_execution(&facts()),
             Err(KernelCallError::Invalid { message })
-                if message == "mosaic GPU execution admission currently supports at most 48 KiB shared memory"));
+                if message == "mosaic GPU execution admission supports at most 48 KiB shared memory",
+        ));
     }
 
     #[test]
     fn test_target_admit_execution_ptx_version() {
         let target = Target::new(11, 0).unwrap();
-        target.admit_execution(&facts_with("cuda 13040", ryft_pjrt::VERSION, true, &["11.0"])).unwrap();
-        let execution = facts_with("cuda 12090", ryft_pjrt::VERSION, true, &["11.0"]);
-        assert!(matches!(target.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime"));
+        target.admit_execution(&facts_with("cuda 13040", PJRT_VERSION, true, &["11.0"])).unwrap();
+        let execution = facts_with("cuda 12090", PJRT_VERSION, true, &["11.0"]);
+        assert!(matches!(
+            target.admit_execution(&execution),
+            Err(KernelCallError::Invalid { message })
+                if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime",
+        ));
 
-        let execution = facts_with("cuda 12090", ryft_pjrt::VERSION, true, &["12.1"]);
+        let execution = facts_with("cuda 12090", PJRT_VERSION, true, &["12.1"]);
         Target::new(12, 1).unwrap().admit_execution(&execution).unwrap();
 
         let legacy = Target::new(10, 1).unwrap();
-        legacy.admit_execution(&facts_with("cuda 12090", ryft_pjrt::VERSION, true, &["10.1"])).unwrap();
-        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, true, &["10.1"]);
-        assert!(matches!(legacy.admit_execution(&execution), Err(KernelCallError::Invalid { message })
-            if message == "compute capability `10.1` requires the pinned CUDA 12.9 runtime"));
+        legacy.admit_execution(&facts_with("cuda 12090", PJRT_VERSION, true, &["10.1"])).unwrap();
+        let execution = facts_with("cuda 13040", PJRT_VERSION, true, &["10.1"]);
+        assert!(matches!(
+            legacy.admit_execution(&execution),
+            Err(KernelCallError::Invalid { message })
+                if message == "compute capability `10.1` requires the pinned CUDA 12.9 runtime",
+        ));
     }
 
     #[test]
-    fn test_gpu_operation_from_kernel_extension() {
+    fn test_kernel_extension_from_gpu_operation() {
         let extension = XlaKernelExtension::from(GpuOperation::Wgmma);
         assert_eq!(extension, XlaKernelExtension::new(GpuOperation::Wgmma));
         assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Wgmma));
+    }
 
-        for operation in [TmemOperation::CopyScales, TmemOperation::Commit, TmemOperation::Wait] {
-            let erased = XlaKernelExtension::from(GpuOperation::Tmem(operation));
-            assert_eq!(erased.memory_semantics(), operation.memory_semantics());
+    #[test]
+    fn test_kernel_extension_from_gpu_operation_staging() {
+        // The two products exercise an ordinary synchronous extension and a sequence with asynchronous effects.
+        for definition in [dense_definition(), tmem_definition()] {
+            let (outputs, program) = TracingContext::<Constant, XlaOperation>::trace(
+                |inputs: Vec<Tracer>| inputs[0].context().call_kernel(&definition, &inputs),
+                definition.operation().input_types(),
+            )
+            .unwrap();
+            assert_eq!(outputs, definition.operation().output_types());
+
+            let [call] = program.instructions() else { panic!("expected one kernel call") };
+            let body = program.region_ref(call.regions()[0]).unwrap();
+            assert_eq!(body.effects(), definition.body().effects());
+            assert_eq!(body.instructions().len(), definition.body().instructions().len());
+            for (staged, original) in body.instructions().iter().zip(definition.body().instructions()) {
+                let KernelOperation::Extension(expected) = original.operation() else { continue };
+                let XlaOperation::Kernel(operation) = staged.operation() else { panic!("expected a kernel operation") };
+                let KernelOperation::Extension(extension) = operation.operation() else {
+                    panic!("expected a GPU extension");
+                };
+                assert_eq!(GpuOperation::try_from(extension.clone()).unwrap(), *expected);
+                assert_eq!(extension.memory_semantics().unwrap(), expected.memory_semantics().unwrap());
+                assert_eq!(staged.inputs(), original.inputs());
+                assert_eq!(staged.outputs(), original.outputs());
+            }
         }
+    }
 
-        // A carrier of another extension family is rejected rather than reinterpreted.
+    #[test]
+    fn test_gpu_operation_try_from() {
+        let extension = XlaKernelExtension::new(GpuOperation::Tmem(TmemOperation::CopyScales));
+        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Tmem(TmemOperation::CopyScales)));
+
+        // The same instruction from another extension family has a different carrier.
         assert!(matches!(
-            GpuOperation::try_from(XlaKernelExtension::new(TmemOperation::Commit)),
+            GpuOperation::try_from(XlaKernelExtension::new(TmemOperation::CopyScales)),
             Err(ProgramError::UnsupportedOperation { message })
-                if message == "kernel extension operation `mosaic_gpu.tmem.commit` does not belong to the family of \
-                    the selected compiler",
+                if message == "kernel extension operation `mosaic_gpu.tmem.copy_scales` does not belong to the family \
+                    of the selected compiler",
         ));
     }
 }

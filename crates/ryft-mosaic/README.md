@@ -7,15 +7,15 @@
 ---
 
 <p align="center">
-  Mosaic kernel loading, compilation, and execution support for Ryft
+  Mosaic GPU kernel compilation for Ryft
 </p>
 
 ---
 
-`ryft-mosaic` lowers verified [Ryft kernels][ryft-kernels] to MLIR bytecode for the
-[Mosaic GPU runtime][xla-sys-mosaic]. Its programming model draws on [JAX Pallas][pallas]. The compiler checks the
-target, maps array operations to threads and simulates communication between threads and blocks. The Linux CUDA PJRT
-plugin compiles the bytecode and launches the kernel. TPU execution is unavailable.
+Inspired by [JAX Pallas][pallas], `ryft-mosaic` lowers verified [Ryft kernels][ryft-kernels] to MLIR bytecode for the
+[Mosaic GPU runtime][xla-sys-mosaic]. The compiler checks the target, distributes array operations across threads and
+simulates communication between threads and blocks. The Linux CUDA PJRT plugin compiles the bytecode and launches the
+kernel. TPU execution is unavailable.
 
 Start by [running a portable kernel](#running-a-kernel-on-cuda). To use GPU-specific operations,
 [stage a matrix product](#staging-gpu-operations) and [reuse tensor memory](#reusing-tensor-memory) to sum several
@@ -79,8 +79,8 @@ CUDA device and uses its compute capability to construct the Mosaic GPU target. 
 to that device, `square(&input)` runs the compiled kernel. The assertion checks all 1,003 results against the host
 computation.
 
-Change `0..1003` to `0..1025` and run the example again. Four full tiles now cover the first 1,024 samples. Only one
-lane in the fifth tile writes a result.
+Change `0..1003` to `0..1025` and run the example again. Four full tiles now cover the first 1,024 samples. The fifth
+tile loads one sample, pads the other 255 positions with zeros and writes only the final square.
 
 `Session::builder().kernel_compiler(binding)` selects Mosaic for the session. Use
 `CompilationOptions::with_kernel_compiler_binding` to select it for a single compilation. `MosaicGpuCustomCallAdapter`
@@ -89,6 +89,18 @@ additional launcher.
 
 The `mosaic` feature of `ryft` enables XLA integration. When depending on `ryft-mosaic` directly, enable its `xla`
 feature for the adapter. The default build supports verification and lowering without a PJRT client.
+
+### Exchanging Data Between Devices
+
+For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` or `#[output(peer, ...)]`, use
+`KernelStagingContext::stage_peer_kernel` from `ryft::xla` inside a `shard_map`. Pass the peer definition, the matching
+manual mesh axis and only the local inputs. Select the Mosaic compiler with `KernelCompilerBinding::new` and
+`MosaicGpuCustomCallAdapter`.
+
+XLA moves inputs to each receiving device before Mosaic runs. It routes peer outputs after the local call. For a gather
+the first result contains every rank's rows, followed by the declared outputs. The local body uses ordinary device
+buffers and must pass the same admission checks as a single-device kernel. The runtime does not expose remote pointers
+to the kernel.
 
 ## Staging GPU Operations
 
@@ -135,22 +147,12 @@ With `extension = GpuOperation` the macro generates a definition only. For XLA, 
 `KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>`. Supply derivative rules or a pure fallback
 separately. The [portable form](#running-a-kernel-on-cuda) also generates a callable.
 
-### Exchanging Data Between Devices
-
-For a portable kernel with `#[input(peer = local)]`, `#[input(gather = local)]` or `#[output(peer, ...)]`, use
-`KernelStagingContext::stage_peer_kernel` from `ryft::xla` inside a `shard_map`. Pass the peer definition, the matching
-manual mesh axis and only the local inputs. Select the Mosaic compiler with `KernelCompilerBinding::new` and
-`MosaicGpuCustomCallAdapter`.
-
-XLA moves inputs to each receiving device before Mosaic runs. It routes peer outputs after the local call. For a gather
-the first result contains every rank's rows, followed by the declared outputs. The local body uses ordinary device
-buffers and must pass the same admission checks as a single-device kernel. The runtime does not expose remote pointers
-to the kernel.
-
 ### Reusing Tensor Memory
 
 Use [`tmem_matmul_sum`][authoring] to compute a fixed series of products in one `F32` accumulator. The two arrays group
-the left and right inputs, respectively. The kernel below computes `a × b + c × d`.
+the left and right inputs, respectively. This kernel definition computes `a × b + c × d`. In the
+staging example, replace the imports and kernel definitions with the following snippet. Keep the import of `ArrayType`
+and `DataType`. In `main`, call `sum_products::definition(&left, &right, &left, &right)`.
 
 ```rust
 use ryft::kernel;
@@ -183,8 +185,8 @@ tiles, the compiler can pack a single-use read directly from the input and write
 output. The physical row length must be a multiple of the tile width. The compiler keeps a separate buffer for a clipped
 output so it can mask the final store.
 
-For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. The following
-version accepts previously loaded values as `sum_products(a.load(), b.load(), c.load(), d.load())`.
+For custom work between products, call [`with_tmem_accumulator`][authoring] from an ordinary Rust helper. This
+standalone helper accepts four previously loaded matrices and stages one accumulation after the initial product.
 
 ```rust
 use ryft::kernels::KernelOperation;
@@ -215,11 +217,8 @@ positive multiple of 16 and `N` is a power of two from 32 through 256. Native lo
 10.1 or 11.0, 128 threads per block and one block per 128 rows in the cluster. The GB10 at compute capability 12.1
 rejects this protocol.
 
-For explicit tensor memory operations, allocate in order of nonincreasing physical column count, even after a release.
-Include the rounded widths of scale allocations. Repeating the body on a sequential grid requires equal widths. In a
-two-block scaled product, use separate left and right scale allocations. Each block packs its own 128 rows of left
-scales and the full set of right scales. When the final load goes directly to a complete output tile, each block writes
-its own rows. A clipped store needs shared memory for the full result on each block.
+For explicit operations, see the [GPU module][gpu] for allocation order, scale placement and the rules governing
+two-block clusters.
 
 ## Compiling for Mosaic GPU
 
@@ -227,90 +226,53 @@ The GPU compiler maps each parallel logical grid point to one CUDA thread block 
 sequential grid axes within it. Threads share the work for each array result and synchronize before consuming one
 another's values.
 
-Ordinary dot and reductions use scalar accumulation loops. If a dot feeds only the next addition and both addends have
-the same shape, each lane can add its result directly without storing the intermediate matrix in shared memory. The
-contraction starts from zero and the addition follows it, preserving the rounding of each step. Exponential supports
-default and highest accuracy. The compiler rejects explicit error tolerances.
-
-For a dynamically indexed `BF16` matrix in global memory, a lane can issue its loads together before writing any results
-to shared memory. This applies when each lane reads the same number of elements, from two through eight. Other shapes
-keep the strided loop.
-
 ### Array Operations and Control Flow
 
-Inputs require specialized shapes and dense row-major storage. The numerical subset supports Boolean, `I32`, `U32`,
-`I64`, `U64`, `F32` and `F64` values, with operation-specific admission. Arithmetic operand element types must agree.
-`F16` and `BF16` storage supports bit-preserving array operations and numeric conversions. The
-[paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32` accumulation. The scalar lowering
-widens each input before multiplication. It handles four rows directly. `F32` `argmax` returns an `I32` index. It
-selects the first NaN when present and otherwise selects the first maximum, treating positive and negative zero as
-equal.
+Inputs require specialized shapes and dense row-major storage. The compiler checks each operation against its operand
+types and layout. For example, the [paged attention kernel][decoder] uses `BF16` matrix products with explicit `F32`
+accumulation. The scalar path widens each operand before multiplying. Native instructions can change the order of
+accumulation and rounding. Support for packed `U8` operands and scale storage does not imply general arithmetic on them.
 
 Reductions visit each slice in row-major order. An empty list of axes preserves the input bits. A zero-length reduction
-returns the operation's identity, except that floating-point mean gives NaN, integer mean gives zero and log-sum-exp
-gives negative infinity. Log-sum-exp subtracts the maximum when it is finite. Integer subtraction can saturate. Integer
-conversions to `F32` or `F64` round directly to the target precision. Bitcasts require equal element widths.
+with a nonempty result returns the operation's identity, except that floating-point mean gives NaN, integer mean gives
+zero and log-sum-exp gives negative infinity. For `F32`, `argmax` selects the first NaN if present and otherwise the
+first maximum, treating positive and negative zero as equal. Ordinary integer subtraction wraps. Use `saturating_sub`
+to clamp the result. Exponential and reciprocal square root accept default and highest accuracy. Explicit error
+tolerances are unsupported.
 
-A window mask follows slices, dynamic indices and batch axes without reading the underlying storage. Selecting a padded
-row makes every element of that row invalid, even after the row axis disappears from the view. Masked loads branch
-before touching memory. Stores publish only valid lanes. Negative dynamic indices count once from the end of the current
-view before clamping. The compiler rejects dynamic indexing into an empty axis, including an axis emptied by a slice. A
-pair of width-four stores to a six-element row of an `inout` cache updates exactly that row. Admission checks the
-representable range of tile limits and requires unmasked accesses to fit their views.
+A window mask follows slices, dynamic indices and batch axes. Selecting a padded row invalidates every element of that
+row, even after indexing removes the row axis. Masked loads branch before touching memory. Stores write only valid
+elements. Negative indices count once from the end of the current view before clamping. A dynamic index requires a
+nonempty axis.
 
-Bounded loops honor their iteration limit and update their carried arrays simultaneously. When
-`VerifiedKernel::counted_loop` proves a unit-step range, the compiler emits `scf.for` and keeps the `I64` index and
-uniform index arithmetic in registers. Other loops retain their predicate and bound checks in `scf.while`.
+Bounded loops update their carried arrays simultaneously. When the compiler proves a unit-step range, it emits
+`scf.for` and keeps the `I64` induction variable and uniform index arithmetic in registers. Other loops retain the
+predicate and bound checks in `scf.while`. An elementwise sum can update an accumulator in place when its old value
+feeds only that sum and the result returns only to the same position. A swap snapshots both old values first.
 
-An elementwise sum can update a counted loop's accumulator in place when the old value feeds only that sum and the
-result returns only to the same position. A swap snapshots both old values before either update. An array forwarded only
-to its original position, such as a query shared by all pages in a split, requires no per-iteration copy.
-
-Checked scalar-to-dimension conversion emits a device trap on invalid input, reported through the native execution
-failure path. XLA preserves these ordered assertions with a token chain. Native buffer slots account for the input and
-result tokens without interpreting them as arrays. Dimension arithmetic requiring other runtime assertions is rejected
-before native construction.
+An invalid scalar-to-dimension conversion triggers a device trap. XLA preserves these ordered assertions with a token
+chain. The compiler rejects dimension arithmetic requiring other runtime checks before generating native code.
 
 ### Asynchronous Copies and Synchronization
 
-Asynchronous copies move complete static selections of read-only global windows into private shared scratch. For
-example, two programs can each select a different `F32` row of an array of shape `[2, 67]`. The compiler accepts
-matching 4- or 8-byte elements and packs adjacent `F16` or `BF16` pairs into 4-byte transfers. Each pair must start on a
-4-byte boundary in every program. A single row of odd length ends with one scalar transfer. For multiple odd-length
-rows, pad the physical rows to an even width and mask or zero their padding explicitly. For a partially masked window,
-copy the in-bounds prefix and read the remaining elements with a padded load. The same checks apply when several grid
-coordinates select a row. For example, `grid(task = cyclic(4, 3))` with `block = [1, 128]` and `index = [task, 0]` lets
-four workers copy twelve complete rows. A source with only eleven rows would leave the final worker without a complete
-row to copy.
+Asynchronous copies move complete selections of read-only global windows into private scratch. For a partially masked
+window, copy the in-bounds prefix and read the remaining elements with a padded load. Transfers of `F16` and `BF16`
+pairs require four-byte alignment. Pad odd-length physical rows to an even width if the next row would be misaligned.
 
-Inside one program, `#[pipeline(8)]` can unroll up to eight tiles using two alternating scratch allocations. To let work
-on one tile overlap the next transfer, set `KernelSchedule::with_buffering_depth` to two. The default depth of one
-drains the previous group before issuing another. For each asynchronous transfer every thread commits a group, even when
-it has no elements to copy. A scalar-only tile requires no hardware group. Each wait completes the oldest groups through
-its named token. A block-wide barrier publishes those results while newer groups retain their reservations. Nested
-regions, native extensions and cluster publication require a full drain. Portable verification enforces initialization
-and reference lifetimes. The compiler simulates recorded transfers, waits, selected scratch reads and barriers.
+To overlap a tile's computation with the next transfer, use two alternating scratch allocations and set
+`KernelSchedule::with_buffering_depth` to two. Issue both ordinary copies before waiting for the first. Its wait
+publishes the first tile while the next transfer still reserves its destination. The default depth of one drains the
+previous group before issuing another. With `Options::with_tma(true)`, each token has its own completion barrier.
 
-With `Options::with_tma(true)`, up to two whole-window transfers to distinct scratch allocations can be pending. Each
-token has its own completion barrier. Wait in either order and read each destination only after its own wait. The
-buffering depth applies to ordinary copy groups. See the [GPU module][gpu] for further constraints on TMA, warpgroup and
-cluster communication.
-
-For a parallel sum, `total.atomic_accumulate(value)` in the kernel entry region adds an `F32` scalar to an in-bounds,
-naturally aligned global `F32` scalar declared as `inout`. The accumulator must have exclusively atomic accesses. One
-thread per logical program issues each addition, even in a two-block cluster. Addition order across programs can vary,
-so choose comparisons that account for floating-point rounding.
+The compiler simulates the recorded transfers, waits, selected scratch reads and barriers. See the [GPU module][gpu]
+for the conditions on TMA, loop copies, atomic accumulation and cluster communication.
 
 ### Resource Limits and Scheduling
 
-The compiler reports conservative shared-memory requirements for all live source allocations and temporary arrays.
-`Target` and `KernelSchedule` constrain these allocations before compilation. Generated shared allocations have explicit
-native alignment. The XLA integration admits at most 48 KiB of shared memory per block and checks exact compute
-capability, pinned CUDA/PJRT compatibility and the physical argument layout. The adapter also checks that the compiled
-source belongs to the supplied kernel definition. The native compilation provider validates the installed PTX assembler
-and driver. The source configuration key includes the pinned XLA/JAX revisions, Mosaic serialization versions, and
-digests of the GPU lowering and shared kernel analyses. Both digests ignore comments and whitespace between Rust tokens.
-Changes to literal contents, including spaces in strings, still count.
+The compiler accounts for private allocations, temporary arrays and alignment gaps when checking the shared memory
+budget. The XLA integration admits at most 48 KiB per block and checks the device, kernel identity and physical
+argument layout. The [compiler documentation][gpu] describes how source revisions and lowering changes affect cache
+keys.
 
 The [schedule comparison][schedules] varies pipeline stages and scratch budgets. Mosaic GPU uses the stage count for
 warpgroup matrix products and the buffering depth for up to eight outstanding ordinary copy groups. A warpgroup product
@@ -320,9 +282,10 @@ tries `Target::with_threads_per_block(64)`. The compiler still enforces each ope
 
 ### Verification and Execution
 
-Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect verified MLIR or
-compile it to obtain binary source and its exact hash. An [unsupported operation][diagnostics] can identify the
-instruction and the source locations of enclosing inline helper calls.
+Call `definition.verify()` to obtain a `VerifiedKernel`. Pass it to `Compiler::module` to inspect the MLIR and call
+`module.verify()` to check it. Compiling the kernel verifies the MLIR and returns binary source and its exact hash.
+An [unsupported operation][diagnostics] can identify the instruction and the source locations of enclosing inline
+helper calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
 adapter without a GPU. The [GPU checks][results] cover native compilation and execution. The

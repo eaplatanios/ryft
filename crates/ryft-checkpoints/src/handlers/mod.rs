@@ -9,10 +9,10 @@
 //!   - [`CheckpointableSaver`] saves checkpointables of one type.
 //!   - [`CheckpointableLoader`] loads checkpointables given an abstract checkpointable of one type.
 //!
-//! The caller binds each value to its handler in [`Checkpointables`](crate::saving::Checkpointables). The value and its
+//! The caller binds each value to its handler in [`Checkpointables`](crate::Checkpointables). The value and its
 //! abstract description are type parameters of the saver and loader traits, so the compiler selects the implementation.
 //! A single handler can support several types. For example, [`ParameterizedHandler`] saves different [`Parameterized`]
-//! structures using the same conversion for their leaves.
+//! structures using the same [`ParameterHandler`] for each parameter.
 //!
 //!   | Handler                  | Stored as                                 |
 //!   |--------------------------|-------------------------------------------|
@@ -21,7 +21,7 @@
 //!   | [`StatefulHandler`]      | Whatever the checkpointable writes        |
 //!
 //! [`Parameterized`]: ryft_core::Parameterized
-//! [`ArrayFormat`]: crate::formats::ArrayFormat
+//! [`ArrayFormat`]: crate::ArrayFormat
 
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
@@ -30,7 +30,7 @@ pub mod parameterized;
 pub mod stateful;
 
 pub use json::JsonHandler;
-pub use parameterized::{ArrayLeafHandler, LeafHandler, ParameterizedHandler};
+pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler};
 pub use stateful::StatefulHandler;
 
 // TODO(eaplatanios): Review this module.
@@ -60,8 +60,8 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     /// implementation must not record its path.
     ///
     /// Every process that saves the checkpoint calls this function with the same directory and its own
-    /// `multiprocessing` options. By default, only the primary writes the checkpointable.
-    /// [`ParameterizedHandler`] also supports distributed arrays through [`LeafHandler::save_shards`]. Refer to the
+    /// `multiprocessing` options. By default, only the primary writes the checkpointable. [`ParameterizedHandler`] also
+    /// supports distributed arrays through [`ParameterHandler::save_shards`]. Refer to the
     /// [`multiprocessing`](crate::multiprocessing) module for the phases of a save across processes.
     ///
     /// # Errors
@@ -76,7 +76,7 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
 }
 
 /// [`CheckpointableHandler`] that loads checkpointables given an abstract checkpointable of type `A`, which describes
-/// what to load (e.g., the structure and leaf types of a model, or `()` for a self-describing value).
+/// what to load (e.g., the structure and parameter types of a model, or `()` for a self-describing value).
 pub trait CheckpointableLoader<A>: CheckpointableHandler {
     /// Type of the loaded checkpointable.
     type Output;

@@ -239,9 +239,11 @@ impl Manifest {
         self.validate_names()?;
 
         // Every value below is a string, a number, or a list of those, so serializing them cannot fail.
-        let mut json = String::from("{\n");
-        json.push_str(&format!("  \"repository\": {},\n", serde_json::to_string(&self.repository).unwrap()));
-        json.push_str(&format!("  \"revision\": {},\n", serde_json::to_string(&self.revision).unwrap()));
+        let mut json = format!(
+            "{{\n  \"repository\": {},\n  \"revision\": {},\n",
+            serde_json::to_string(&self.repository).unwrap(),
+            serde_json::to_string(&self.revision).unwrap(),
+        );
 
         json.push_str("  \"files\": [");
         for (index, file) in self.files.iter().enumerate() {

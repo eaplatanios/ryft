@@ -1,8 +1,12 @@
 //! Array helpers that stage Mosaic operations in the caller's kernel region.
 //!
-//! The operation family stays fixed as [`GpuOperation`], while [`StagingContext`] can be the kernel's outer trace
-//! or a nested trace. Target admission is separate from staging. In particular, the native tensor memory protocol
-//! currently requires the entry region.
+//! Each helper uses the caller's [`StagingContext`] to stage a [`GpuOperation`]. A kernel can stage a product in its
+//! entry region or a nested trace. The compiler checks the target and region when it admits the kernel. Native tensor
+//! memory operations require the entry region.
+//!
+//! Use [`nvfp4_matmul`] with packed inputs or [`tmem_matmul`] with `F16` or `BF16` matrices. To sum several products in
+//! a single tensor memory allocation, pass input references to [`tmem_matmul_sum`] or control the reads and waits
+//! inside [`with_tmem_accumulator`].
 
 use ryft_core::{
     ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer, TypeError, Typed, ValueProjection,
@@ -12,29 +16,29 @@ use ryft_kernels::{KernelOperation, KernelRead};
 use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 
-/// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` accumulator. Pack the `E2M1` inputs
-/// into `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Their `F8E4M3FN` scales have shapes `[M, K / 16]` and `[N,
-/// K / 16]`. Store the right-hand side input and its scales transposed.
+/// Stages a dense [`GpuOperation::Nvfp4`] product with a tensor scale and an `F32` addend. Pack the `E2M1` inputs into
+/// `U8` arrays of shape `[M, K / 2]` and `[N, K / 2]`. Store the `F8E4M3FN` scales in arrays of shape `[M, K / 16]` and
+/// `[N, K / 16]`. The right-hand side input and its scales are transposed.
 ///
-/// The operation scales the product by the `F32` scalar `tensor_scale`, then adds `accumulator` of shape `[M, N]`.
-/// Native execution requires complete 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
+/// The operation scales the product by the `F32` scalar `tensor_scale`, then adds `addend` of shape `[M, N]`. Native
+/// execution requires complete 16-by-8-by-64 tiles, compute capability 12.0 or 12.1 and one warp per block.
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] if the inputs belong to different traces, their shapes or element types violate
-/// the operation's contract, or staging the product fails.
+/// Returns a [`ProgramError`] if the inputs belong to different traces, their shapes or element types violate the
+/// operation's contract, or staging the product fails.
 pub fn nvfp4_matmul<C>(
     left: &ProjectedValue<ArrayType, Tracer<C>>,
     right: &ProjectedValue<ArrayType, Tracer<C>>,
     left_scales: &ProjectedValue<ArrayType, Tracer<C>>,
     right_scales: &ProjectedValue<ArrayType, Tracer<C>>,
-    accumulator: &ProjectedValue<ArrayType, Tracer<C>>,
+    addend: &ProjectedValue<ArrayType, Tracer<C>>,
     tensor_scale: &ProjectedValue<ArrayType, Tracer<C>>,
 ) -> Result<ProjectedValue<ArrayType, Tracer<C>>, ProgramError>
 where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
-    let inputs = [left, right, left_scales, right_scales, accumulator, tensor_scale].map(|input| input.value().clone());
+    let inputs = [left, right, left_scales, right_scales, addend, tensor_scale].map(|input| input.value().clone());
     let operation = KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true });
     let result = left.value().context().bind(operation, vec![], &inputs)?.remove(0);
     Ok(ValueProjection::<ArrayType>::into_projected(result)?)
@@ -45,11 +49,11 @@ where
 /// 32 through 256 for `N`. Both inputs must have the same element type.
 ///
 /// The accumulator and its completion token are private to this call. The helper commits and waits for the
-/// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort
-/// the enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
+/// multiplication, loads the result, then releases the accumulator before returning. A staging error must abort the
+/// enclosing trace. Use [`with_tmem_accumulator`] to sum several products in the same allocation.
 ///
-/// The native lowering requires the kernel entry region, compute capability 10.0, 10.1 or 11.0, 128 threads per
-/// block and one block per 128 rows in each cluster.
+/// The native lowering requires the kernel entry region, compute capability 10.0, 10.1 or 11.0, 128 threads per block
+/// and one block per 128 rows in each cluster.
 ///
 /// # Errors
 ///
@@ -65,18 +69,18 @@ where
     with_tmem_accumulator(left, right, |_| Ok(()))
 }
 
-/// Accumulates a nonempty sequence of matrix products in one tensor memory allocation, in argument order.
-/// For example, `tmem_matmul_sum([&a, &c], [&b, &d])` in a kernel computes `a × b + c × d`. Each corresponding
-/// pair must satisfy the [`tmem_matmul`] contract and produce the same output shape.
+/// Accumulates a non-empty sequence of matrix products in argument order using one tensor memory allocation. For
+/// example, `tmem_matmul_sum([&a, &c], [&b, &d])` computes `a × b + c × d`. Every pair must meet the [`tmem_matmul`]
+/// requirements and produce the same output shape.
 ///
 /// The array length is fixed at staging time. Each subsequent pair loads between the previous product's commit and
-/// wait. Native lowering requires these reads to qualify for prefetch as described in [`with_tmem_accumulator`].
-/// Use that function to supply previously loaded values or to wait explicitly before loading a pair.
+/// wait. Native lowering requires these reads to qualify for prefetch as described in [`with_tmem_accumulator`]. Use
+/// that function to supply previously loaded values or to wait explicitly before loading a pair.
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] for an empty sequence, an invalid load or product, or a failure to stage the
-/// tensor memory operations. Propagate failures to abort the enclosing trace.
+/// Returns a [`ProgramError`] for an empty sequence, an invalid load or product, or a failure to stage the tensor
+/// memory operations. Propagate failures to abort the enclosing trace.
 pub fn tmem_matmul_sum<C, const N: usize>(
     left: [&impl KernelRead<ProjectedValue<ArrayType, Tracer<C>>>; N],
     right: [&impl KernelRead<ProjectedValue<ArrayType, Tracer<C>>>; N],
@@ -102,20 +106,20 @@ where
 /// length and choice of `F16` or `BF16` can change between products.
 ///
 /// The first multiplication initializes one private allocation. Each multiplication commits immediately.
-/// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the
-/// final product, loads the sum once, releases the allocation and returns the resulting immutable array.
+/// [`TmemAccumulator::accumulate`] waits before issuing the next product. On success, this function waits for the final
+/// product, loads the sum once, releases the allocation and returns the resulting immutable array.
 ///
 /// With one block per cluster, the compiler can prefetch the next pair of inputs while the previous product runs.
 /// Immediately after a commit, load two complete windows directly from read-only parameters in left-to-right order.
-/// Each row must start on a four-byte boundary. Pass both values immediately to [`TmemAccumulator::accumulate`]
-/// to enable prefetch. Reusing either input later keeps its snapshot live.
+/// Each row must start on a four-byte boundary. Pass both values immediately to [`TmemAccumulator::accumulate`] to
+/// enable prefetch. Reusing either input later keeps its snapshot live.
 ///
-/// On one or two blocks, a single independent array operation such as transposing a previously loaded operand
-/// can run between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block
-/// barrier, including reads that do not qualify for prefetch.
+/// On one or two blocks, a single independent array operation such as transposing a previously loaded input can run
+/// between a commit and its wait. Call [`TmemAccumulator::wait`] before work that needs its own block barrier,
+/// including reads that do not qualify for prefetch.
 ///
-/// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example,
-/// the following helper computes the sum of two matrix products.
+/// Use this function inside an ordinary Rust helper for a kernel with [`GpuOperation`] extensions. For example, the
+/// following helper computes the sum of two matrix products.
 ///
 /// ```
 /// use ryft_core::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext, Tracer};
@@ -134,9 +138,9 @@ where
 ///
 /// # Errors
 ///
-/// Returns a [`ProgramError`] if a product has incompatible types or traces, if `function` fails, or if staging
-/// any tensor memory operation fails. Errors invalidate the enclosing trace even if caught by the caller.
-/// Staging does not roll back operations already emitted into the failed trace.
+/// Returns a [`ProgramError`] if a product has incompatible types or traces, if `function` fails, or if staging any
+/// tensor memory operation fails. Errors invalidate the enclosing trace even if caught by the caller. Staging does not
+/// roll back operations already emitted into the failed trace.
 pub fn with_tmem_accumulator<C>(
     left: &ProjectedValue<ArrayType, Tracer<C>>,
     right: &ProjectedValue<ArrayType, Tracer<C>>,
@@ -152,8 +156,8 @@ where
     let token = allocation.issue(left.value(), right.value(), false)?;
     let mut accumulator = TmemAccumulator { allocation: &allocation, pending: Ok(Some(token)) };
 
-    // The callback can return a user error independently of the builder. Record it so that catching the
-    // error outside this scope cannot leave a trace with an outstanding product and an unreleased allocation.
+    // The callback can fail independently of the builder. Record its error so that catching it outside this scope
+    // cannot leave a trace with an outstanding product and an unreleased allocation.
     function(&mut accumulator).map_err(|error| context.error(error))?;
 
     accumulator.wait()?;
@@ -162,9 +166,9 @@ where
     Ok(result)
 }
 
-/// Exclusive access to a sum of products inside [`with_tmem_accumulator`]. Pass this handle by mutable borrow
-/// to other Rust helpers in the same trace. The scope owns the allocation and controls the final load and release.
-/// Rust prevents retaining the handle beyond the callback.
+/// Exclusive access to a sum of products inside [`with_tmem_accumulator`]. Pass this handle by mutable borrow to other
+/// Rust helpers in the same trace. The scope owns the allocation and controls the final load and release. Rust prevents
+/// retaining the handle beyond the callback.
 ///
 /// ```compile_fail,E0521
 /// # use ryft_core::{ArrayType, ProgramError, ProjectedValue};
@@ -219,8 +223,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] for incompatible inputs or a staging failure. Any subsequent accumulation
-    /// and the enclosing scope return the same error.
+    /// Returns a [`ProgramError`] for incompatible inputs or a staging failure. Any subsequent accumulation and the
+    /// enclosing scope return the same error.
     pub fn accumulate(
         &mut self,
         left: &ProjectedValue<ArrayType, Tracer<C>>,
@@ -234,13 +238,13 @@ where
     }
 
     /// Stages a wait for the current product, keeping its allocation available for further accumulation. Call this
-    /// before staging work that needs a block barrier. Repeated calls without an intervening [`Self::accumulate`]
-    /// stage just one wait, including the automatic wait at the end of the scope.
+    /// before staging work that needs a block barrier. Repeated calls without an intervening [`Self::accumulate`] stage
+    /// just one wait, including the automatic wait at the end of the scope.
     ///
     /// # Errors
     ///
-    /// Returns the first [`ProgramError`] encountered while waiting or accumulating. Subsequent calls and the
-    /// enclosing scope return the same error.
+    /// Returns the first [`ProgramError`] encountered while waiting or accumulating. Subsequent calls and the enclosing
+    /// scope return the same error.
     pub fn wait(&mut self) -> Result<(), ProgramError> {
         let Some(token) = self.pending.as_ref().map_err(Clone::clone)? else { return Ok(()) };
         let operation = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait));
@@ -271,6 +275,7 @@ where
         let inputs = [left.clone(), right.clone(), self.root.clone()];
         let operation = GpuOperation::Tmem(TmemOperation::Mma { accumulate });
         let token = self.root.context().bind(KernelOperation::Extension(operation), vec![], &inputs)?.remove(0);
+
         let commit = KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Commit));
         self.root.context().bind(commit, vec![], std::slice::from_ref(&token))?;
         Ok(token)
@@ -305,12 +310,14 @@ fn matrix_extent(input: &ArrayType, axis: usize) -> Result<u16, TypeError> {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, ReferenceRead, TracingContext};
+    use ryft_core::{Array, ArrayIrValue, Context, DataType, ReferenceRead, ReferenceWrite, TracingContext};
     use ryft_kernels::authoring::references::KernelReference;
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelParameterAccess,
     };
     use ryft_macros::kernel;
+
+    use crate::kernels::gpu::tests::dense_definition;
 
     use super::*;
 
@@ -328,7 +335,7 @@ mod tests {
         tmem_matmul(left, right)
     }
 
-    /// Tests relative paths and imported operation and helper names in a family-specific inline helper.
+    /// Tests relative paths and imported names in an inline helper specialized to [`GpuOperation`].
     mod helpers {
         use ryft_macros::kernel;
 
@@ -347,11 +354,11 @@ mod tests {
             right: &Array,
             left_scales: &Array,
             right_scales: &Array,
-            accumulator: &Array,
+            addend: &Array,
             first: &Array,
             second: &Array,
         ) -> Array {
-            nvfp4_matmul(left, right, left_scales, right_scales, accumulator, scale(first, second))
+            nvfp4_matmul(left, right, left_scales, right_scales, addend, scale(first, second))
         }
 
         /// The projection context is inferred independently at each call site.
@@ -383,7 +390,7 @@ mod tests {
         KernelCallOperation::new(Grid::empty(), parameters).unwrap()
     }
 
-    /// Calls the Mosaic helper directly.
+    /// Stages a single product through the public tensor memory helper.
     #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
     fn direct(
         #[input(data_type = F16, rank = 2)] left: &Array,
@@ -393,10 +400,11 @@ mod tests {
         output.store(tmem_matmul(left.load(), right.load()));
     }
 
-    /// Checks that staging through another helper preserves the entire direct product.
+    /// Checks that staging through a helper preserves the direct product and its kernel contract.
     fn assert_same_product(definition: &KernelDefinition<GpuOperation>, direct: &KernelDefinition<GpuOperation>) {
         definition.verify().unwrap();
         assert_eq!(definition.body().to_string(), direct.body().to_string());
+        assert_eq!(definition.operation().output_types(), direct.operation().output_types());
         assert_eq!(definition.effects(), direct.effects());
         assert_eq!(definition.references(), direct.references());
         assert_eq!(definition.semantic_key().unwrap(), direct.semantic_key().unwrap());
@@ -404,6 +412,21 @@ mod tests {
 
     #[test]
     fn test_nvfp4_matmul() {
+        let definition = dense_definition();
+        let explicit = KernelDefinition::trace(definition.operation().clone(), |(references, _)| {
+            let inputs = references[..6].iter().map(ReferenceRead::read).collect::<Result<Vec<_>, _>>()?;
+            let operation = KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true });
+            let result = references[0].context().bind(operation, vec![], &inputs)?.remove(0);
+            references[6].write(&result)
+        })
+        .unwrap();
+
+        explicit.verify().unwrap();
+        assert_same_product(&definition, &explicit);
+    }
+
+    #[test]
+    fn test_nvfp4_matmul_invalid_tensor_scale() {
         let operation = call([
             ArrayType::new_static(DataType::U8, [16, 32]),
             ArrayType::new_static(DataType::U8, [8, 32]),
@@ -423,14 +446,14 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             KernelError::Program(ProgramError::Type(TypeError::invalid(
-                "`mosaic_gpu.nvfp4` tensor scale must be a scalar F32 array",
+                "`mosaic_gpu.nvfp4` tensor scale must be a scalar `f32` array",
             ))),
         );
     }
 
     #[test]
     fn test_nvfp4_matmul_inline() {
-        /// Calls both a portable and a family-specific inline helper in a nested trace.
+        /// Calls both a portable inline helper and one specialized to [`GpuOperation`] in a nested trace.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn nested(
             #[input(data_type = U8, rank = 2)] left: &Array,
@@ -466,62 +489,49 @@ mod tests {
             &ArrayType::scalar(DataType::F32),
         )
         .unwrap();
+
         definition.verify().unwrap();
-        let entry = definition.body().entry_region_ref();
-        let mut products = entry
-            .instructions_in_closure()
-            .filter(|(_, instruction)| matches!(instruction.operation(), KernelOperation::Extension(_)));
-        let (id, product) = products.next().unwrap();
-        assert!(products.next().is_none());
-        assert_ne!(id.region(), entry.id());
-        assert_eq!(product.operation(), &KernelOperation::Extension(GpuOperation::Nvfp4 { tensor_scale: true }));
-        let body = entry.with_id(id.region()).unwrap();
-        let scale = &body.instructions()[id.index() - 1];
-        assert!(matches!(
-            scale.operation(),
-            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Mul(_)))
-        ));
-        assert_eq!(product.inputs()[5], scale.outputs()[0]);
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<u8[16, 32]>, %1:ref<u8[8, 32]>, %2:ref<f8e4m3fn[16, 4]>, %3:ref<f8e4m3fn[8, 4]>, \
+                    %4:ref<f32[16, 8]>, %5:ref<f32[]>, %6:ref<f32[]> .
+                let %7:f32[16, 8] = reference_read %4
+                    %8:i64[] = const 0
+                    %9:i64[], %10:ref<u8[16, 32]>, %11:ref<u8[8, 32]>, %12:ref<f8e4m3fn[16, 4]>, \
+                        %13:ref<f8e4m3fn[8, 4]>, %14:ref<f32[]>, %15:ref<f32[]>, \
+                        %16:f32[16, 8] = while [iteration_bound=2] %8 %0 %1 %2 %3 %5 %6 %7 [
+                        condition={
+                            lambda %0:i64[], %1:ref<u8[16, 32]>, %2:ref<u8[8, 32]>, %3:ref<f8e4m3fn[16, 4]>, \
+                                %4:ref<f8e4m3fn[8, 4]>, %5:ref<f32[]>, %6:ref<f32[]>, %7:f32[16, 8] .
+                            let %8:i64[] = const 2
+                                %9:bool[] = compare [direction=LessThan] %0 %8
+                            in (%9)
+                        },
+                        body={
+                            lambda %0:i64[], %1:ref<u8[16, 32]>, %2:ref<u8[8, 32]>, %3:ref<f8e4m3fn[16, 4]>, \
+                                %4:ref<f8e4m3fn[8, 4]>, %5:ref<f32[]>, %6:ref<f32[]>, %7:f32[16, 8] .
+                            let %8:u8[16, 32] = reference_read %1
+                                %9:u8[8, 32] = reference_read %2
+                                %10:f8e4m3fn[16, 4] = reference_read %3
+                                %11:f8e4m3fn[8, 4] = reference_read %4
+                                %12:f32[] = reference_read %5
+                                %13:f32[] = reference_read %6
+                                %14:f32[] = mul %12 %13
+                                %15:f32[16, 8] = mosaic_gpu.nvfp4 [tensor_scale=true] %8 %9 %10 %11 %7 %14
+                                %16:i64[] = const 1
+                                %17:i64[] = add %0 %16
+                            in (%17, %1, %2, %3, %4, %5, %6, %15)
+                        },
+                    ]
+                    () = reference_write %4 %16
+                in ()"
+            },
+        );
     }
 
     #[test]
     fn test_tmem_matmul() {
-        let product = |left: ArrayType, right: ArrayType| {
-            KernelDefinition::trace(call([left, right]), |(references, _)| {
-                let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
-                let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
-                tmem_matmul(&left, &right)?;
-                Ok(())
-            })
-        };
-
-        let right = ArrayType::new_static(DataType::F16, [16, 32]);
-        assert_eq!(
-            product(ArrayType::new_static(DataType::F16, [128]), right.clone()).unwrap_err(),
-            KernelError::Program(ProgramError::Type(TypeError::invalid(
-                "tensor memory multiplication requires two statically shaped matrices",
-            ))),
-        );
-
-        // Truncating this extent would silently request a valid 128-row allocation.
-        assert_eq!(
-            product(ArrayType::new_static(DataType::F16, [65536 + 128, 16]), right.clone()).unwrap_err(),
-            KernelError::Program(ProgramError::Type(TypeError::invalid(
-                "tensor memory accumulator extent exceeds the `u16` allocation range",
-            ))),
-        );
-        assert_eq!(
-            product(ArrayType::new_static(DataType::BF16, [128, 16]), right).unwrap_err(),
-            KernelError::Program(ProgramError::Type(TypeError::invalid(concat!(
-                "tensor-memory multiplication requires F16 or BF16 [M, K] and [K, N] arrays ",
-                "and an F32 [M, N] reference, with M in {128, 256}, positive K divisible by 16 ",
-                "and power-of-two N in [32, 256]",
-            )))),
-        );
-    }
-
-    #[test]
-    fn test_tmem_matmul_inline() {
         /// Calls an ordinary helper with an explicit constraint on the operation family.
         #[kernel(crate = "ryft_kernels", extension = self::GpuOperation)]
         fn ordinary(
@@ -545,9 +555,55 @@ mod tests {
         let left = ArrayType::new_static(DataType::F16, [128, 16]);
         let right = ArrayType::new_static(DataType::F16, [16, 32]);
         let direct = direct::definition(&left, &right).unwrap();
+
         direct.verify().unwrap();
+        assert_eq!(
+            direct.body().to_string(),
+            indoc! {"
+                lambda %0:ref<f16[128, 16]>, %1:ref<f16[16, 32]>, %2:ref<f32[128, 32]> .
+                let %3:f16[128, 16] = reference_read %0
+                    %4:f16[16, 32] = reference_read %1
+                    %5:ref<f32[128, 32]> = mosaic_gpu.tmem.allocate [rows=128, columns=32]
+                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %3 %4 %5
+                    () = mosaic_gpu.tmem.commit %6
+                    () = mosaic_gpu.tmem.wait %6
+                    %7:f32[128, 32] = mosaic_gpu.tmem.load %5
+                    () = mosaic_gpu.tmem.release %5
+                    () = reference_write %2 %7
+                in ()"
+            },
+        );
+
         assert_same_product(&ordinary::definition(&left, &right).unwrap(), &direct);
         assert_same_product(&wrapped::definition(&left, &right).unwrap(), &direct);
+    }
+
+    #[test]
+    fn test_tmem_matmul_invalid_inputs() {
+        let right = ArrayType::new_static(DataType::F16, [16, 32]);
+        for (left, message) in [
+            // Truncating this extent would silently request a valid 128-row allocation.
+            (
+                ArrayType::new_static(DataType::F16, [65536 + 128, 16]),
+                "tensor memory accumulator extent exceeds the `u16` allocation range",
+            ),
+            (
+                ArrayType::new_static(DataType::BF16, [128, 16]),
+                concat!(
+                    "tensor memory multiplication requires `f16` or `bf16` arrays of shape `[M, K]` and `[K, N]` ",
+                    "and an `f32` reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 16 ",
+                    "and `N` a power of two in `[32, 256]`",
+                ),
+            ),
+        ] {
+            let definition = KernelDefinition::trace(call([left, right.clone()]), |(references, _)| {
+                let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+                let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+                tmem_matmul(&left, &right)?;
+                Ok(())
+            });
+            assert_eq!(definition.unwrap_err(), KernelError::Program(ProgramError::Type(TypeError::invalid(message))));
+        }
     }
 
     #[test]
@@ -596,6 +652,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         definition.verify().unwrap();
         assert_eq!(
             definition.body().to_string(),
@@ -673,21 +730,26 @@ mod tests {
             Ok(())
         })
         .unwrap();
+
         definition.verify().unwrap();
-        let instructions = definition.body().instructions();
-        let destination = instructions[2].outputs()[0];
-        for (index, accumulate) in [(3, false), (6, true)] {
-            let product = &instructions[index];
-            assert_eq!(
-                product.operation(),
-                &KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Mma { accumulate }))
-            );
-            assert_eq!(product.inputs()[2], destination);
-            assert_eq!(instructions[index + 1].inputs(), product.outputs());
-            assert_eq!(instructions[index + 2].inputs(), product.outputs());
-        }
-        assert_eq!(instructions[9].inputs(), [destination]);
-        assert_eq!(instructions[10].inputs(), [destination]);
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<bf16[256, 16]>, %1:ref<bf16[16, 32]> .
+                let %2:bf16[256, 16] = reference_read %0
+                    %3:bf16[16, 32] = reference_read %1
+                    %4:ref<f32[256, 32]> = mosaic_gpu.tmem.allocate [rows=256, columns=32]
+                    %5:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=false] %2 %3 %4
+                    () = mosaic_gpu.tmem.commit %5
+                    () = mosaic_gpu.tmem.wait %5
+                    %6:ref<token[]> = mosaic_gpu.tmem.mma [accumulate=true] %2 %3 %4
+                    () = mosaic_gpu.tmem.commit %6
+                    () = mosaic_gpu.tmem.wait %6
+                    %7:f32[256, 32] = mosaic_gpu.tmem.load %4
+                    () = mosaic_gpu.tmem.release %4
+                in ()"
+            },
+        );
     }
 
     #[test]
@@ -713,9 +775,9 @@ mod tests {
         assert_eq!(
             definition.unwrap_err(),
             KernelError::Program(ProgramError::Type(TypeError::invalid(concat!(
-                "tensor-memory multiplication requires F16 or BF16 [M, K] and [K, N] arrays ",
-                "and an F32 [M, N] reference, with M in {128, 256}, positive K divisible by 16 ",
-                "and power-of-two N in [32, 256]",
+                "tensor memory multiplication requires `f16` or `bf16` arrays of shape `[M, K]` and `[K, N]` ",
+                "and an `f32` reference `[M, N]`, with `M` in `{128, 256}`, positive `K` divisible by 16 ",
+                "and `N` a power of two in `[32, 256]`",
             )))),
         );
     }

@@ -1,9 +1,9 @@
 //! Coordinating several processes that save a checkpoint together.
 //!
 //! Every process calls the same checkpointing functions for the same steps and agrees on a shared destination.
-//! [`save_checkpointables`](crate::saving::save_checkpointables) uses the [`MultiprocessingOptions`] in its
-//! [`Context`](crate::contexts::Context) to identify the primary process and synchronize at each [`ProcessBarrier`].
-//! Barrier keys include the destination path.
+//! [`save_checkpointables`](crate::save_checkpointables) uses the [`MultiprocessingOptions`] in its
+//! [`Context`](crate::Context) to identify the primary process and synchronize at each [`ProcessBarrier`]. Barrier keys
+//! include the destination path.
 //!
 //! ```text
 //!   barrier `save_start`
@@ -16,14 +16,13 @@
 //!   primary: call `CheckpointableHandler::finalize` of every checkpointable
 //! ```
 //!
-//! [`CheckpointableSaver::save`](crate::handlers::CheckpointableSaver::save) receives the role of the calling process.
-//! By default, only the primary writes the values and metadata. With `XlaLeafHandler`, each distinct tile has one
-//! writer. Processes agree on the format options, parameter order, shard assignments, and writing strategy before
-//! filling the final files. They write disjoint ranges directly on shared file systems. On object stores, a process
-//! can write a Zarr array's chunks directly when each chunk belongs to one tile. For other arrays the processes
-//! stage tiles during preparation and stream them into the final files. The primary removes the temporary files
-//! after every writer finishes. Loading is independent of this protocol. Each process reads the ranges that its
-//! devices need.
+//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the role of the calling process. By
+//! default, only the primary writes the values and metadata. With `XlaArrayHandler`, each distinct tile has one writer.
+//! Processes agree on the format options, parameter order, shard assignments, and writing strategy before filling the
+//! final files. They write disjoint ranges directly on shared file systems. On object stores, a process can write a
+//! Zarr array's chunks directly when each chunk belongs to one tile. For other arrays the processes stage tiles during
+//! preparation and stream them into the final files. The primary removes the temporary files after every writer
+//! finishes. Loading is independent of this protocol. Each process reads the ranges that its devices need.
 //!
 //! A [`training::Checkpointer`](crate::training::Checkpointer) evaluates its save policy independently in each process.
 //! When processes save together, each waits for the previous asynchronous save before deciding whether to start the

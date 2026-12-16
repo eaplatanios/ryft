@@ -20,10 +20,10 @@ pre-release-replacements = [
 ]
 
 [dependencies]
-object_store = { workspace = true, optional = true }
 ryft-core.workspace = true
 ryft-pjrt = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true

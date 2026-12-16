@@ -302,7 +302,8 @@ fn test_mosaic_bf16_alignment() {
     compile(1).unwrap();
     assert!(matches!(
         compile(2),
-        Err(KernelCompilationError::Unsupported { requested, .. }) if requested.contains("four-byte boundaries")
+        Err(KernelCompilationError::Unsupported { operation: "async_copy", requested, .. })
+            if requested == "each 16-bit copy row must start at a four-byte boundary in every program",
     ));
 }
 

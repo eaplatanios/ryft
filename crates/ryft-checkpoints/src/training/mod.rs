@@ -8,10 +8,10 @@
 //! policies, [`Checkpointer::latest`], and [`Checkpointer::checkpoints`] do not touch the file system.
 //! [`Checkpointer::reload`] scans the root directory again after other processes changed it.
 //!
-//! The root directory is a [`CheckpointPath`], so it may live on any [`FileSystem`](crate::filesystems::FileSystem)
-//! (e.g., an object store), and steps are finalized in the [`Atomicity`](crate::paths::Atomicity) mode that the context
-//! selects or, by default, that the file system supports. On file systems without real directories, an empty root
-//! directory does not exist, and creating it does nothing.
+//! The root directory is a [`CheckpointPath`], so it may live on any [`FileSystem`](crate::FileSystem) (e.g., an object
+//! store), and steps are finalized in the [`Atomicity`](crate::Atomicity) mode that the context selects or, by default,
+//! that the file system supports. On file systems without real directories, an empty root directory does not exist, and
+//! creating it does nothing.
 //!
 //! [`Checkpointer::save_async`] runs one save at a time on a background thread. Its step appears immediately in
 //! [`Checkpointer::checkpoints`] and [`Checkpointer::latest`]. Loading, reading step metadata, deleting, reloading, and
@@ -19,9 +19,9 @@
 //! that joins the thread reports any error once. A failure after publication can leave a finalized checkpoint on disk.
 //!
 //! A [`PreemptionSignal`] tells the save policy that the process is about to be preempted. When several processes save
-//! together, configure [`MultiprocessingOptions`](crate::multiprocessing::MultiprocessingOptions) and choose a policy
-//! that agrees across processes. See [`multiprocessing`](crate::multiprocessing) for the requirements on replicated
-//! leaves and save decisions.
+//! together, configure [`MultiprocessingOptions`](crate::MultiprocessingOptions) and choose a policy that agrees across
+//! processes. See [`multiprocessing`](crate::multiprocessing) for the requirements on replicated parameters and save
+//! decisions.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,9 +37,9 @@ use crate::paths::{cleanup_temporary_paths, read_step_metadata, remove_checkpoin
 use crate::saving::timestamp_nanoseconds;
 use crate::synchronization::panic_message;
 use crate::{
-    ArrayLeafHandler, CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, LeafHandler,
-    ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat, delete, load,
-    load_checkpointable, save, save_checkpointables,
+    CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
+    ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat,
+    delete, load, load_checkpointable, save, save_checkpointables,
 };
 
 pub mod preservation_policies;
@@ -401,12 +401,12 @@ impl Default for CheckpointerOptions {
 /// Manages the step checkpoints of a training run in one root directory. See the [module documentation](self) for the
 /// lifecycle of a save. Dropping the checkpointer waits for any pending save and discards its result. Call
 /// [`Self::wait`] or [`Self::close`] first to observe any error.
-pub struct Checkpointer<L: LeafHandler = ArrayLeafHandler> {
+pub struct Checkpointer<H: ParameterHandler = HostArrayHandler> {
     /// Root directory of the checkpoints.
     directory: CheckpointPath,
 
     /// Context of saving and loading, which is shared with the thread of an asynchronous save.
-    context: Arc<Context<L>>,
+    context: Arc<Context<H>>,
 
     /// Options of this checkpointer, which are shared with the thread of an asynchronous save.
     options: Arc<CheckpointerOptions>,
@@ -418,7 +418,7 @@ pub struct Checkpointer<L: LeafHandler = ArrayLeafHandler> {
     pending: Option<PendingSave>,
 }
 
-impl<L: LeafHandler> Checkpointer<L> {
+impl<H: ParameterHandler> Checkpointer<H> {
     /// Creates a new [`Checkpointer`] for the root directory `directory` that saves and loads with `context`. The root
     /// directory is created when it is missing, temporary directories of interrupted saves are removed when `options`
     /// ask for it, the custom metadata of `options` is written as [`RootMetadata`] when the root directory has none,
@@ -433,7 +433,7 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// [`StepMetadata::read`] for a finalized checkpoint whose step metadata is invalid.
     pub fn new<P: Into<CheckpointPath>>(
         directory: P,
-        context: Context<L>,
+        context: Context<H>,
         options: CheckpointerOptions,
     ) -> Result<Self, CheckpointError> {
         options.step_name_format().validate()?;
@@ -482,7 +482,7 @@ impl<L: LeafHandler> Checkpointer<L> {
 
     /// Returns the context of saving and loading.
     #[inline]
-    pub fn context(&self) -> &Context<L> {
+    pub fn context(&self) -> &Context<H> {
         &self.context
     }
 
@@ -530,7 +530,7 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// # Errors
     ///
     /// Returns the errors of [`Self::save_checkpointables`].
-    pub fn save<S: Parameterized<L::Leaf>>(
+    pub fn save<S: Parameterized<H::Parameter>>(
         &mut self,
         step: u64,
         state: &S,
@@ -603,8 +603,8 @@ impl<L: LeafHandler> Checkpointer<L> {
     /// cannot be started.
     pub fn save_async<S>(&mut self, step: u64, state: S, options: SaveOptions) -> Result<bool, CheckpointError>
     where
-        L: 'static + Send + Sync,
-        S: 'static + Send + Parameterized<L::Leaf>,
+        H: 'static + Send + Sync,
+        S: 'static + Send + Parameterized<H::Parameter>,
     {
         if self.saves_together() {
             self.wait()?;
@@ -699,9 +699,9 @@ impl<L: LeafHandler> Checkpointer<L> {
         &mut self,
         step: Option<u64>,
         abstract_state: S,
-    ) -> Result<S::To<L::Leaf>, CheckpointError>
+    ) -> Result<S::To<H::Parameter>, CheckpointError>
     where
-        S::Family: ParameterizedFamily<L::Leaf>,
+        S::Family: ParameterizedFamily<H::Parameter>,
     {
         let path = self.checkpoint_path(step)?;
         load(path, abstract_state, &self.context)
@@ -714,13 +714,13 @@ impl<L: LeafHandler> Checkpointer<L> {
     ///
     /// Returns the error of the asynchronous save in flight, if it failed, [`CheckpointError::MissingCheckpoint`] if
     /// there is no checkpoint or if `step` has no checkpoint, and the errors of [`load_checkpointable`].
-    pub fn load_checkpointable<A, H: CheckpointableLoader<A>>(
+    pub fn load_checkpointable<A, L: CheckpointableLoader<A>>(
         &mut self,
         step: Option<u64>,
         name: &str,
-        handler: &H,
+        handler: &L,
         abstract_checkpointable: A,
-    ) -> Result<H::Output, CheckpointError> {
+    ) -> Result<L::Output, CheckpointError> {
         let path = self.checkpoint_path(step)?;
         load_checkpointable(path, name, handler, abstract_checkpointable)
     }
@@ -893,7 +893,7 @@ impl<L: LeafHandler> Checkpointer<L> {
     }
 }
 
-impl<L: LeafHandler> Drop for Checkpointer<L> {
+impl<H: ParameterHandler> Drop for Checkpointer<H> {
     fn drop(&mut self) {
         // Joining keeps the save from being cut short when the process exits. Its result has no caller to go to.
         if let Some(pending) = self.pending.take() {
@@ -955,7 +955,9 @@ mod tests {
     use crate::metadata::STEP_METADATA_FILE_NAME;
     use crate::paths::{COMMIT_SUCCESS_FILE, is_checkpoint_finalized};
     use crate::tests::RecordingFileSystem;
-    use crate::{Atomicity, JsonHandler, LeafMetadata, LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
+    use crate::{
+        Atomicity, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ProcessBarrier,
+    };
 
     use super::*;
 
@@ -1039,7 +1041,7 @@ mod tests {
     }
 
     /// Returns the steps of the checkpoints of `checkpointer`.
-    fn steps<L: LeafHandler>(checkpointer: &Checkpointer<L>) -> Vec<u64> {
+    fn steps<H: ParameterHandler>(checkpointer: &Checkpointer<H>) -> Vec<u64> {
         checkpointer.checkpoints().iter().map(CheckpointMetadata::step).collect()
     }
 
@@ -1594,7 +1596,7 @@ mod tests {
         assert_eq!(metadata.step(), 1);
         assert_eq!(
             metadata.metadata(),
-            &ParameterizedMetadata::new("test", vec![LeafMetadata::new(ParameterPath::root(), "I64", [])]),
+            &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), "I64", [])]),
         );
         assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
         assert_eq!(metadata.custom_metadata(), &json!("note"));

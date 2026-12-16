@@ -1,8 +1,8 @@
 //! Waiting for operations that run on background threads.
 //!
-//! [`save_async`](crate::saving::save_async) returns an [`AsyncResponse`] so training can continue while the checkpoint
-//! is written. The background thread owns the state and converts each leaf to a host array before writing it. The state
-//! must therefore be [`Send`] and `'static`. Host arrays share their storage when cloned.
+//! [`save_async`](crate::save_async) returns an [`AsyncResponse`] so training can continue while the checkpoint is
+//! written. The background thread owns the state and converts each parameter to a host array before writing it. The
+//! state must therefore be [`Send`] and `'static`. Host arrays share their storage when cloned.
 //!
 //! Call [`AsyncResponse::result`] to wait for completion, optionally with a timeout.
 
@@ -100,7 +100,7 @@ impl<T> Drop for AsyncResponse<T> {
 pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
-        .map(|message| message.to_string())
+        .map(ToString::to_string)
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic payload".to_string())
 }

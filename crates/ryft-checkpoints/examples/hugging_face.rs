@@ -11,7 +11,7 @@
 //!
 //! The example imports every array of the file into a map from array names to host arrays. A model can describe its
 //! parameters as a struct that derives [`Parameterized`](ryft_core::Parameterized) and use an
-//! [`Importer`](ryft_checkpoints::Importer) to map stored names to leaves and decode packed arrays.
+//! [`Importer`](ryft_checkpoints::Importer) to map stored names to parameters and decode packed arrays.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -44,9 +44,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads one
-    // array at a time, checks its type, and hands it to the last function, which decides where the leaf lives (e.g., it
-    // could upload the array to an accelerator and drop the host copy).
+    // Each specification names a stored array and gives its expected type. `import_arrays` reads and checks one array
+    // at a time. The last function keeps it on the host here, but could upload it to an accelerator instead.
     let specifications = checkpoint
         .arrays()
         .iter()
@@ -72,8 +71,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(state);
 
-    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of every
-    // leaf. With `None` for the step, the latest checkpoint is loaded.
+    // The abstract state has the same structure as the saved state, with an array type for each parameter. Passing
+    // `None` for the step loads the latest checkpoint.
     let abstract_state = checkpoint
         .arrays()
         .iter()

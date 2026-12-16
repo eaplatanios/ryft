@@ -1,9 +1,9 @@
 //! Saving and restoring arrays on XLA devices with the `xla` feature.
 //!
-//! Pass an [`XlaLeafHandler`] to a [`Context`](crate::Context) to restore the leaves of a parameter structure on a
-//! device mesh. Each process reads only the ranges that its local shards need, using the same [`Checkpoint`] as a host
-//! restore. Processes saving together write their local tiles to a shared checkpoint. The handler borrows its session,
-//! so it supports synchronous saves and loads only.
+//! Pass an [`XlaArrayHandler`] to a [`Context`](crate::Context) to restore parameters on a device mesh. Each process
+//! reads only the ranges that its local shards need, using the same [`Checkpoint`] as a host restore. Processes saving
+//! together write their local tiles to a shared checkpoint. The handler borrows its session, so it supports synchronous
+//! saves and loads only.
 //!
 //! [`XlaProcessBarrier`] synchronizes the processes of a distributed XLA runtime while they save one checkpoint
 //! together (refer to [`MultiprocessingOptions`]). It uses the key value store of the runtime's coordination service.
@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::{Debug, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,25 +23,26 @@ use ryft_core::{
     decode_logical_bytes,
 };
 use ryft_pjrt::KeyValueStore;
-use ryft_xla::{Array, DistributedRuntime, Session};
+use ryft_xla::{Array, DistributedRuntime, Error as XlaError, Session};
 
 use crate::arrays::convert_byte_order;
 use crate::filesystems::read_buffer;
-use crate::handlers::parameterized::leaf_descriptor;
+use crate::handlers::parameterized::resolve_array;
 use crate::{
-    ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, LeafHandler, LeafMetadata, MultiprocessingOptions,
-    ProcessBarrier,
+    ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions, ParameterHandler,
+    ParameterMetadata, ProcessBarrier,
 };
 
-mod shards;
+pub mod shards;
 
 // TODO(eaplatanios): Review this module.
 
-/// [`LeafHandler`] for structures whose leaves are [`ryft_xla::Array`]s on the devices of one [`DeviceMesh`]. Loading
-/// uses the sharding selected by [`Self::with_shardings`]. Without a selection, XLA uses the sharding of the requested
-/// type or replicates the leaf if the type has none. Each process reads the elements of its addressable shards in
-/// logical row-major order, converting and uploading them in bounded chunks. A layout in the requested type is a device
-/// layout and must be supported by the backend.
+/// [`ParameterHandler`] for XLA [`Array`]s on a single [`DeviceMesh`].
+///
+/// Loading uses the sharding selected by [`Self::with_shardings`]. Without a selection, XLA uses the sharding of the
+/// requested type or replicates the array if the type has none. Each process reads the elements of its addressable
+/// shards in logical row-major order, converting and uploading them in bounded chunks. A layout in the requested type
+/// is a device layout and must be supported by the backend.
 ///
 /// When the data types match, [`Array::from_host_chunk_reader`] lets the checkpoint read all the ranges of a transfer
 /// together. Conversions use [`Array::from_host_reader`] to convert one contiguous range at a time.
@@ -53,37 +54,37 @@ mod shards;
 /// tiles at the edges. Other arrays require space for one temporary copy on shared storage. The sharding must describe
 /// one value per slice (refer to [`Sharding::holds_one_value_per_slice`]).
 ///
-/// Independent saves use [`Array::copy_to_host`] for one complete leaf at a time. Both paths store the same dense
+/// Independent saves use [`Array::copy_to_host`] for one complete array at a time. Both paths store the same dense
 /// logical arrays, so a checkpoint can be loaded onto another mesh or backend.
-pub struct XlaLeafHandler<'s> {
-    /// Session whose devices hold the leaves.
+pub struct XlaArrayHandler<'s> {
+    /// Session whose devices hold the arrays.
     session: &'s Session,
 
-    /// Mesh that loaded leaves are placed on.
+    /// Mesh that loaded arrays are placed on.
     mesh: DeviceMesh,
 
-    /// Selector of the runtime sharding of every loaded leaf.
+    /// Selector of the runtime sharding of every loaded array.
     shardings: Box<ShardingSelector<'s>>,
 
     /// Maximum number of bytes per chunk before and after data type conversion.
     chunk_byte_size: usize,
 }
 
-impl<'s> XlaLeafHandler<'s> {
-    /// Creates a new [`XlaLeafHandler`] that replicates leaves without a sharding over `mesh`.
+impl<'s> XlaArrayHandler<'s> {
+    /// Creates a new [`XlaArrayHandler`] that replicates arrays across `mesh` when their type has no sharding.
     ///
     /// # Parameters
     ///
-    ///   - `session`: Session whose devices hold the leaves.
-    ///   - `mesh`: Mesh that loaded leaves are placed on.
+    ///   - `session`: Session whose devices hold the arrays.
+    ///   - `mesh`: Mesh that loaded arrays are placed on.
     #[inline]
     pub fn new(session: &'s Session, mesh: DeviceMesh) -> Self {
         Self { session, mesh, shardings: Box::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
     }
 
-    /// Returns this handler with `shardings` selecting the runtime [`Sharding`] over the mesh of every loaded leaf from
-    /// its [`ParameterPath`] and requested type (e.g., to split the leading dimension of large projections across
-    /// devices). Returning [`None`] leaves placement to [`Array::from_host_reader`].
+    /// Returns this handler with `shardings` selecting a runtime [`Sharding`] for each array from its [`ParameterPath`]
+    /// and requested type (e.g., to split the leading dimension of large projections across devices). Returning
+    /// [`None`] leaves placement to [`Array::from_host_reader`].
     #[inline]
     pub fn with_shardings<F: 's + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>>(mut self, shardings: F) -> Self {
         self.shardings = Box::new(shardings);
@@ -103,13 +104,13 @@ impl<'s> XlaLeafHandler<'s> {
         self
     }
 
-    /// Returns the session whose devices hold the leaves.
+    /// Returns the session whose devices hold the arrays.
     #[inline]
     pub fn session(&self) -> &'s Session {
         self.session
     }
 
-    /// Returns the mesh that loaded leaves are placed on.
+    /// Returns the mesh that loaded arrays are placed on.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
         &self.mesh
@@ -122,18 +123,18 @@ impl<'s> XlaLeafHandler<'s> {
     }
 }
 
-impl LeafHandler for XlaLeafHandler<'_> {
-    type Leaf = Array;
+impl ParameterHandler for XlaArrayHandler<'_> {
+    type Parameter = Array;
 
     #[inline]
-    fn r#type(&self, path: &ParameterPath, leaf: &Array) -> Result<ArrayType, CheckpointError> {
+    fn r#type(&self, path: &ParameterPath, array: &Array) -> Result<ArrayType, CheckpointError> {
         let _ = path;
-        Ok(ArrayType::new(leaf.data_type(), leaf.shape().into()))
+        Ok(ArrayType::new(array.data_type(), array.shape().into()))
     }
 
-    fn serialize<'o>(&self, path: &ParameterPath, leaf: &'o Array) -> Result<Cow<'o, HostArray>, CheckpointError> {
-        let array = leaf.copy_to_host().map_err(|error| leaf_error(path, error))?;
-        Ok(Cow::Owned(array))
+    fn serialize<'o>(&self, path: &ParameterPath, array: &'o Array) -> Result<Cow<'o, HostArray>, CheckpointError> {
+        let host = array.copy_to_host().map_err(|error| conversion_error(path, error))?;
+        Ok(Cow::Owned(host))
     }
 
     fn deserialize(&self, path: &ParameterPath, array: HostArray) -> Result<Array, CheckpointError> {
@@ -147,17 +148,17 @@ impl LeafHandler for XlaLeafHandler<'_> {
             Cow::Owned(decode_logical_bytes(&host_type, array.storage_bytes())?)
         };
         Array::from_host_buffer(self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes)
-            .map_err(|error| leaf_error(path, error))
+            .map_err(|error| conversion_error(path, error))
     }
 
     fn save_shards(
         &self,
         directory: &CheckpointPath,
         format: &dyn ArrayFormat,
-        leaves: &[(LeafMetadata, &Array)],
+        parameters: &[(ParameterMetadata, &Array)],
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<bool, CheckpointError> {
-        shards::save(directory, format, leaves, self.chunk_byte_size, multiprocessing)?;
+        shards::save(directory, format, parameters, self.chunk_byte_size, multiprocessing)?;
         Ok(true)
     }
 
@@ -168,7 +169,7 @@ impl LeafHandler for XlaLeafHandler<'_> {
         name: &str,
         r#type: ArrayType,
     ) -> Result<Array, CheckpointError> {
-        let descriptor = leaf_descriptor(checkpoint, name, path, &r#type, true)?;
+        let descriptor = resolve_array(checkpoint, name, path, &r#type, true)?;
         let sharding = (self.shardings)(path, &r#type);
         let (stored, target) = (descriptor.data_type(), r#type.data_type());
         let stored_width = ArrayAddressing::element_byte_width_for_data_type(stored);
@@ -177,7 +178,7 @@ impl LeafHandler for XlaLeafHandler<'_> {
         // XLA requests ranges of target elements. Bound the stored bytes too when the conversion narrows them.
         let width = stored_width.max(target_width).max(1);
         if self.chunk_byte_size < width {
-            return Err(leaf_error(
+            return Err(conversion_error(
                 path,
                 format!("restoring `{stored}` as `{target}` requires at least {width} bytes per chunk"),
             ));
@@ -194,10 +195,10 @@ impl LeafHandler for XlaLeafHandler<'_> {
                 let first = ranges.peek().unwrap();
                 let length = count * stored_width;
                 let data = if first.end - first.start == length as u64 {
-                    checkpoint.read_bytes(name, first.clone()).map_err(ryft_xla::Error::custom)?
+                    checkpoint.read_bytes(name, first.clone()).map_err(XlaError::custom)?
                 } else {
-                    let mut buffer = read_buffer(name, length).map_err(ryft_xla::Error::custom)?;
-                    checkpoint.read_ranges_into(name, &mut ranges, &mut buffer).map_err(ryft_xla::Error::custom)?;
+                    let mut buffer = read_buffer(name, length).map_err(XlaError::custom)?;
+                    checkpoint.read_ranges_into(name, &mut ranges, &mut buffer).map_err(XlaError::custom)?;
                     buffer
                 };
                 Ok(convert_byte_order(data, stored))
@@ -212,10 +213,12 @@ impl LeafHandler for XlaLeafHandler<'_> {
                 Ok(Arc::unwrap_or_clone(converted))
             };
             Array::from_host_reader(self.session, r#type, self.mesh.clone(), sharding, limit, |range| {
-                read(range).map_err(ryft_xla::Error::custom)
+                read(range).map_err(XlaError::custom)
             })
         }
-        .map_err(|error| error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| leaf_error(path, error)))
+        .map_err(|error| {
+            error.downcast_custom::<CheckpointError>().cloned().unwrap_or_else(|| conversion_error(path, error))
+        })
     }
 }
 
@@ -309,13 +312,13 @@ impl ProcessBarrier for XlaProcessBarrier {
     }
 }
 
-/// Function that selects the runtime [`Sharding`] of a loaded leaf from its [`ParameterPath`] and requested type, or
+/// Function that selects the runtime [`Sharding`] of a loaded array from its [`ParameterPath`] and requested type, or
 /// [`None`] to use the placement that [`Array::from_host_reader`] infers from the type.
 type ShardingSelector<'s> = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + 's;
 
-/// Returns the [`CheckpointError`] for a failed conversion of the leaf at `path`.
-fn leaf_error<E: std::fmt::Display>(path: &ParameterPath, error: E) -> CheckpointError {
-    CheckpointError::Leaf { path: path.to_string(), message: error.to_string() }
+/// Returns the [`CheckpointError`] for a failed conversion of the parameter at `path`.
+fn conversion_error<E: Display>(path: &ParameterPath, error: E) -> CheckpointError {
+    CheckpointError::ParameterConversion { path: path.to_string(), message: error.to_string() }
 }
 
 #[cfg(test)]
@@ -329,8 +332,16 @@ mod tests {
     use ryft_xla::Platform;
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
-    use crate::ArrayLeafHandler;
+    use crate::HostArrayHandler;
+    #[cfg(feature = "safetensors")]
+    use crate::SafetensorsFormat;
+    #[cfg(feature = "zarr")]
+    use crate::ZarrFormat;
+    #[cfg(all(feature = "object-store", any(feature = "safetensors", feature = "zarr")))]
+    use crate::filesystems::objects::tests::test_object_store_root;
     use crate::formats::tests::TestFormat;
+    #[cfg(all(feature = "object-store", feature = "zarr"))]
+    use crate::metadata::read_json;
     use crate::paths::temporary_path;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
@@ -392,10 +403,10 @@ mod tests {
     }
 
     #[test]
-    fn test_xla_leaf_handler_with_chunk_byte_size() {
+    fn test_xla_array_handler_with_chunk_byte_size() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let handler = XlaLeafHandler::new(&session, mesh).with_chunk_byte_size(3);
+        let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(3);
         assert_eq!(handler.chunk_byte_size(), 3);
 
         let temporary = tempfile::tempdir().unwrap();
@@ -408,7 +419,7 @@ mod tests {
         let path = ParameterPath::root();
         assert_eq!(
             handler.restore(&path, checkpoint.as_ref(), "vector", r#type.clone()).map(|_| ()),
-            Err(CheckpointError::Leaf {
+            Err(CheckpointError::ParameterConversion {
                 path: "$".to_string(),
                 message: "restoring `i32` as `i32` requires at least 4 bytes per chunk".to_string(),
             }),
@@ -424,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn test_xla_leaf_handler_deserialize() {
+    fn test_xla_array_handler_deserialize() {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let device_count = session.devices().unwrap().len().min(2);
         let mesh = session.mesh([MeshAxis::new("device", device_count, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -438,17 +449,17 @@ mod tests {
             vec![ShardingDimension::sharded(["device"]), ShardingDimension::replicated()],
         )
         .unwrap();
-        let leaf_handler = XlaLeafHandler::new(&session, mesh.clone()).with_shardings({
+        let handler = XlaArrayHandler::new(&session, mesh.clone()).with_shardings({
             let sharding = sharding.clone();
             move |path, r#type| (path.to_string() == "$.0" && r#type.rank() == 2).then(|| sharding.clone())
         });
-        assert_eq!(leaf_handler.mesh(), &mesh);
+        assert_eq!(handler.mesh(), &mesh);
 
-        let device = host.clone().try_map_named_parameters(|path, leaf| leaf_handler.deserialize(path, leaf)).unwrap();
+        let device = host.try_map_named_parameters(|path, array| handler.deserialize(path, array)).unwrap();
         assert_eq!(device.0.sharding(), &sharding);
         assert_eq!(device.1[0].sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
 
-        let context = Context::new(leaf_handler, Arc::new(TestFormat));
+        let context = Context::new(handler, Arc::new(TestFormat));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint");
         save(&path, &device, &SaveOptions::default(), &context).unwrap();
@@ -463,11 +474,11 @@ mod tests {
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     #[test]
-    fn test_xla_leaf_handler_save_shards() {
+    fn test_xla_array_handler_save_shards() {
         let directory = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(RecordingFileSystem::default());
         #[cfg(feature = "object-store")]
-        let storage = crate::filesystems::objects::tests::test_object_store_root();
+        let storage = test_object_store_root();
 
         with_two_processes(|index, runtime| {
             let options = CpuClientOptions { device_count: Some(1), ..Default::default() };
@@ -521,14 +532,15 @@ mod tests {
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
             let formats: &[Arc<dyn ArrayFormat>] = &[
                 #[cfg(feature = "safetensors")]
-                Arc::new(crate::SafetensorsFormat),
+                Arc::new(SafetensorsFormat),
                 #[cfg(feature = "zarr")]
-                Arc::new(crate::ZarrFormat::new().with_chunk_byte_size(Some(10))),
+                Arc::new(ZarrFormat::new().with_chunk_byte_size(Some(10))),
             ];
             for format in formats {
                 let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
+
                 // A single six-byte readback may span rows, or straddle the boundary of two eight-byte chunks.
-                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
+                let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
                     Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
                 assert_eq!(save(&path, &state, &SaveOptions::default(), &context), Ok(()));
@@ -537,9 +549,9 @@ mod tests {
                 if multiprocessing.is_primary() {
                     let reads = filesystem.take_reads();
                     #[cfg(feature = "safetensors")]
-                    if format.name() == crate::SafetensorsFormat.name() {
+                    if format.name() == SafetensorsFormat.name() {
                         assert_eq!(reads.len(), 1);
-                        assert!(reads[0].0.ends_with(crate::SafetensorsFormat::FILE_NAME));
+                        assert!(reads[0].0.ends_with(SafetensorsFormat::FILE_NAME));
                         assert_eq!(reads[0].1, 0..8);
                     } else {
                         assert!(reads.is_empty());
@@ -551,7 +563,7 @@ mod tests {
                 // The published files need no device mesh, with either atomic renames or commit files.
                 let check = |path: &CheckpointPath| {
                     assert_eq!(path.join("state/_shards").exists(), Ok(false));
-                    let host = Context::new(ArrayLeafHandler, format.clone());
+                    let host = Context::new(HostArrayHandler, format.clone());
                     let types = (matrix.clone(), weights.clone(), scalar.clone(), empty.clone());
                     assert_eq!(
                         load(path, types, &host),
@@ -586,19 +598,18 @@ mod tests {
                     staging: path.join("state/_shards"),
                     bytes: Mutex::new(None),
                 });
-                let format = Arc::new(crate::ZarrFormat::new().with_chunk_byte_size(size));
-                let handler = XlaLeafHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
+                let format = Arc::new(ZarrFormat::new().with_chunk_byte_size(size));
+                let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context = Context::new(handler, format.clone())
                     .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
                 assert_eq!(save(&path, &values, &SaveOptions::default(), &context), Ok(()));
                 assert_eq!(*barrier.bytes.lock().unwrap(), Some(staged));
                 if multiprocessing.is_primary() {
-                    let metadata: serde_json::Value =
-                        crate::metadata::read_json(&path.join("state/$.0/zarr.json")).unwrap();
+                    let metadata: serde_json::Value = read_json(&path.join("state/$.0/zarr.json")).unwrap();
                     assert_eq!(metadata["chunk_grid"]["configuration"]["chunk_shape"], serde_json::json!([rows, 2]));
 
-                    let host = Context::new(ArrayLeafHandler, format);
+                    let host = Context::new(HostArrayHandler, format);
                     let types = (weights.clone(), scalar.clone(), empty.clone());
                     let restored = load(&path, types, &host).unwrap();
                     assert_eq!(restored.0, HostArray::matrix(5, 2, (0u16..10).collect()).unwrap());
@@ -610,8 +621,8 @@ mod tests {
             #[cfg(feature = "zarr")]
             {
                 let path = directory.path().join("inconsistent");
-                let format = crate::ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
-                let context = Context::new(XlaLeafHandler::new(&session, mesh), Arc::new(format))
+                let format = ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
+                let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(format))
                     .with_multiprocessing_options(multiprocessing.clone());
                 let error = save(&path, &state, &SaveOptions::default(), &context).unwrap_err();
                 if multiprocessing.is_primary() {
@@ -627,8 +638,8 @@ mod tests {
 
     #[cfg(all(feature = "object-store", feature = "zarr"))]
     #[test]
-    fn test_xla_leaf_handler_save_shards_multidimensional() {
-        let path = crate::filesystems::objects::tests::test_object_store_root().join("grid");
+    fn test_xla_array_handler_save_shards_multidimensional() {
+        let path = test_object_store_root().join("grid");
         with_two_processes(|index, runtime| {
             let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
             let session = Session::builder()
@@ -666,9 +677,8 @@ mod tests {
                 .unwrap()
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
-            let handler = XlaLeafHandler::new(&session, mesh).with_chunk_byte_size(5);
-            let context =
-                Context::new(handler, Arc::new(crate::ZarrFormat::new())).with_multiprocessing_options(processes);
+            let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(5);
+            let context = Context::new(handler, Arc::new(ZarrFormat::new())).with_multiprocessing_options(processes);
             assert_eq!(save(&path, &array, &SaveOptions::default(), &context), Ok(()));
             assert_eq!(*barrier.bytes.lock().unwrap(), Some(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
@@ -682,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn test_xla_leaf_handler_save_shards_varying_manual_axis() {
+    fn test_xla_array_handler_save_shards_varying_manual_axis() {
         let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
         let session = Session::builder()
             .platform(Platform::Cpu)
@@ -707,7 +717,7 @@ mod tests {
                 .unwrap()
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(5)));
-            let handler = XlaLeafHandler::new(&session, mesh.clone());
+            let handler = XlaArrayHandler::new(&session, mesh.clone());
             let context = Context::new(handler, Arc::new(TestFormat)).with_multiprocessing_options(processes);
             save(&path, &array, &SaveOptions::default(), &context)
         };
@@ -715,7 +725,7 @@ mod tests {
             let primary = scope.spawn(|| run(0, replicated, 1));
             assert_eq!(
                 run(1, varying, 2),
-                Err(CheckpointError::Leaf {
+                Err(CheckpointError::ParameterConversion {
                     path: "$".to_string(),
                     message: "distributed saving requires a single value per slice".to_string(),
                 }),
@@ -736,7 +746,7 @@ mod tests {
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     #[test]
-    fn test_xla_leaf_handler_restore() {
+    fn test_xla_array_handler_restore() {
         let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
         let session = Session::builder()
             .platform(Platform::Cpu)
@@ -754,7 +764,7 @@ mod tests {
 
         // The larger shard holds four columns, but the read limit fits only three stored elements, even though six
         // converted elements would fit.
-        let handler = XlaLeafHandler::new(&session, mesh).with_chunk_byte_size(24);
+        let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(24);
         let restore = |format: &dyn ArrayFormat| {
             let directory = tempfile::tempdir().unwrap();
             let filesystem = Arc::new(RecordingFileSystem::default());
@@ -770,7 +780,7 @@ mod tests {
                 handler.restore(&path, checkpoint.as_ref(), "matrix", wrong_shape).map(|_| ()),
                 Err(CheckpointError::InvalidArray {
                     name: "matrix".to_string(),
-                    message: "leaf `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
+                    message: "parameter `$` must have type `f32[3, 2]` but the stored array has type `f64[3, 7]`"
                         .to_string(),
                 }),
             );
@@ -790,9 +800,9 @@ mod tests {
         };
 
         #[cfg(feature = "safetensors")]
-        restore(&crate::SafetensorsFormat);
+        restore(&SafetensorsFormat);
         #[cfg(feature = "zarr")]
-        restore(&crate::ZarrFormat::new().with_chunk_byte_size(Some(112)));
+        restore(&ZarrFormat::new().with_chunk_byte_size(Some(112)));
     }
 
     #[test]

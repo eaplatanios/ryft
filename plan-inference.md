@@ -320,6 +320,25 @@ the model's relative scores, sink and convolution updates. Neither its tolerance
 The cold search cost 1.555 seconds and required about 87,605 calls to break even against the ordinary path.
 Recompute that count for the actual profile lifetime, especially when weights or compiler settings change.
 
+### Blackwell Evidence and Limits
+
+The [short paged attention comparison][blackwell-suite] measured a different boundary. Both candidates executed
+the same standalone kernel on resident inputs. With one warp per concurrent split and a fixed cap of three warps,
+explicit PTX beat ordinary cuTile by 1.26–3.53× on B200 and 1.31–4.19× on GB10 across `BF16` split counts 1–12.
+The checked-in cases cover 1, 2, 3, 5, 6 and 7 splits. A second run covered the remaining counts. Each median
+pools ten batches of 100 launches with one synchronization per batch. It excludes assembly, allocation and transfers.
+
+Each split covers up to two 16-token pages with four query heads per KV head and 128 channels. Cases with
+multiple splits reuse just five physical pages per KV head. Increasing the split count exercises scheduling
+without reproducing the memory traffic of a long context. At three splits, all four combinations of `BF16`
+and `F16` for query/key/output and values/rounded probabilities matched the interpreter on both GPUs with
+`F32` accumulation. Approximate exponentials can round differently on other inputs.
+
+The `sm_120` attention artifacts passed assembly and restore checks only. The [local matrix kernels][blackwell-matrix]
+use `sm_100a` tensor memory on B200. GB10 ran the ordinary matrix control. Dense products, even with a fused
+activation or peer reads, do not implement Mini's packed routed experts. Use the
+[post-M1 experiments](#post-m1-kernel-optimization) to decide which specializations to carry into serving.
+
 ### Constraints on a Serving Executor
 
 - **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) expands experts to `F32` masters
@@ -329,6 +348,9 @@ Recompute that count for the actual profile lifetime, especially when weights or
   and multi-row decode still evaluate all 128 experts. The block-scaled reference quantizes masters on each call.
   The [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident `BF16` weights
   by ID for one token. Neither path provides batched routing over the packed release weights.
+  Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages a dense product. Its native
+  path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate provider or verified
+  emulation for that arithmetic and must also cover the `MXFP8` visits.
 - **Learning.** [`Inkling2Trainer`](crates/ryft-experiments/src/inkling2.rs) differentiates mean cross-entropy
   and requests parameter donation. Tests must also exercise a learner that consumes behavior scores and publishes
   a consistent snapshot while the next update waits or uses independent storage.
@@ -497,6 +519,17 @@ verified implementations and [XLA region selection][regions] for eligible compar
 physical allocation and native launches in the compiler and runtime adapters. Use ordinary Ryft operations, library
 calls or explicitly authored kernels according to measured results. The engine owns admission, state publication
 and recovery. Its scheduler consumes profile costs and capabilities without depending on a compiler or driver.
+
+Keep the portable `#[kernel]` definition as the reference for an explicit implementation. Use
+[`#[pipeline]`][tile-pipelines] for coordinated read-only tile streams, including complete chunks along an axis.
+Bound the input and result slots separately when consuming results in order. Verify overlap on the device.
+
+Keep shape, precision, scheduling and epilogue choices in the serving provider. Treat the
+[benchmark implementations][blackwell-suite] as examples only. Build a specialization with the
+[CUDA primitives][blackwell] and [`PtxKernel::abi`][ptx]. Before calling unsafe `bind` or `bind_peer`,
+establish equivalence to the verified program, including bounds, alignment, memory effects and synchronization
+on the target. Select PTX explicitly with `Options::with_ptx` and supply the binding again to
+`from_manifest_with_ptx` on direct restore. Keep ordinary cuTile as a separately qualified candidate.
 
 ### `ryft-serving`
 
@@ -901,6 +934,7 @@ Reuse [`KernelInputGroup`][inputs] for fixed-capacity metadata packets, [`Kernel
 independent requests and [`KernelReadbackBuffers`][readback] for token and status transfers. Give vacant lanes
 explicit padding and mask them in the program. Start with one outstanding call. Increase depth only after measuring
 latency and throughput through the final drain. Different request keys alone cannot establish independence.
+For already placed inputs, use `KernelPipeline::resident` and `try_submit_resident` to avoid host staging.
 The pipeline does not resolve parent dependencies or decide which rows to publish.
 
 For example, the [B200 resubmission test][resubmit] on one CPU reduced elapsed time per result from 68.7 to
@@ -952,6 +986,22 @@ and logical lengths remain runtime metadata within bounded capacities; request i
 become compilation keys. Choose among warmed variants and ordinary paged fallback as traffic changes. Charge grouping,
 provider planning, scratch space, and metadata upload to the optimization; reject per-prefix or per-token compilation.
 
+### Compiler and Cache Reuse
+
+Share a [cuTile compiler][cutile-compiler] across profiles for one pinned installation. Rebuild it on toolchain
+changes. Compile and bind during warmup. On DGX Spark, the compiler changes reduced median binding plus warm
+compilation from 126.16 to 60.12 ms across 15 fresh-process pairs for a 128-element `F32` kernel. Both disk
+entries were present with write thresholds set to zero. This measures startup. Keep it out of the token loop.
+
+Opt into [persistent reuse][disk-cache] with `Session::builder().disk_cache(cache)`. For managed calls, Ryft
+admits the kernel and checks its [artifact][kernel-cache] before looking up the enclosing XLA executable.
+Measure the tiers independently. By default XLA writes require at least one second of compilation and the
+auxiliary entry limit for kernels is 64 MiB.
+
+On Unix a private key outside the cache authenticates each native entry's purpose, compilation key and contents
+with HMAC-SHA-256. Only the live compiler binding supplies the private launcher. Preserve compatibility and ABI
+checks on hits. Validate tuning records and qualify serving profiles separately.
+
 ### Profile selection for serving and rollouts
 
 Use one rank first. Warm batch-one decode for latency, larger packed profiles for throughput and a teacher-forced
@@ -962,7 +1012,9 @@ sharing a device.
 
 ### Command buffers/graphs
 
-Start uncaptured. XLA can extract command buffers for supported thunks. Ryft's ordinary
+Start uncaptured. XLA can extract command buffers for supported thunks. Ryft
+[disables them for the entire invocation][domains] when using a private managed launcher. Charge extra launches,
+copies and fences if separating such calls into another program. Ryft's ordinary
 [CUDA launcher](crates/ryft-cuda/src/drivers.rs) rejects capturing streams and its
 [runtime](crates/ryft-cuda/src/xla/mod.rs) excludes graph retention of cached modules. Separately,
 [`CudaKernelGraph`](crates/ryft-cuda/src/graphs.rs) captures a fixed launch sequence with private modules on one
@@ -1015,12 +1067,19 @@ Each provider declares:
 - cost observations or an autotuning key.
 
 Select and bind providers during profile construction. Ryft's [staging path](crates/ryft-xla/src/kernels/staging.rs)
-selects one `KernelCompilerBinding` for unselected staged kernels in a compilation. Combine preselected
-[`KernelCustomCall::bind` calls](crates/ryft-xla/src/kernels/mod.rs), qualified library calls and ordinary Ryft
-operations. Keep a single selection mechanism. A pure derivative fallback supplies differentiation rules.
-Choose execution alternatives explicitly before warmup and publish only validated combinations. Test two
-providers in one model step and reject an incompatible combination. Include each provider and version in
-program identity. Support overrides and exclusions for qualification and incident recovery.
+uses one `KernelCompilerBinding` for unselected staged kernels in a compilation. Set it on the session or
+override it with `CompilationOptions::with_kernel_compiler_binding`. For locally verified cuTile (CUDA) and
+Triton (CUDA or ROCm) calls, prefer the [managed launcher][launchers] with built-in lowering.
+
+The [launcher decision][domains] covers the whole invocation. Custom lowering or any pre-existing custom call,
+including a preselected [`KernelCustomCall::bind` call](crates/ryft-xla/src/kernels/mod.rs), precludes the
+private launcher. To use Ryft's CUDA or ROCm launcher with such programs or executables supplied as bytes,
+install an explicit provider. Explicit providers take precedence. Their unsafe installation requires control over
+every submission through the session and its clones. Isolate that trust boundary and reject unsupported mixes.
+
+Test two providers in one model step. Include each provider and version in program identity and support
+overrides and exclusions for recovery. Choose execution alternatives before warmup. A pure derivative fallback
+supplies differentiation rules independently of that choice.
 
 Separate provider selection from per-batch kernel planning. A selected provider may still need ragged scheduling
 metadata, split choices or workspace initialization based on actual lengths. Specify where that work runs, whether
@@ -1348,8 +1407,10 @@ A worker group is a fault domain executing one SPMD model/profile over a fixed t
 state pools, executables, and a local scheduler. PJRT/XLA handles the compiled collective computation inside the group.
 
 The external control plane owns membership, discovery, health, placement, rolling updates, draining and retries.
-[Artifact exchange](crates/ryft-core/src/compilation/exchange.rs) coordinates compilation by key and permits
-different key orders. Service membership and failure recovery require their own protocol.
+[Artifact exchange](crates/ryft-core/src/compilation/exchange.rs) coordinates eligible compilations by key and
+permits different key orders. Each worker using a private launcher must compile locally or authenticate its
+own cache hit. Peer bytes cannot supply the executable for that launcher. Service membership and failure
+recovery require their own protocol.
 
 For the first tensor-parallel fallback, prefer one process owning all participants. Programs with native kernel
 execution facts undergo [local participant checks](crates/ryft-xla/src/kernels/distributed.rs), and
@@ -1569,6 +1630,10 @@ in floating paths. Freeze container digests, settings and fixtures. [Model refer
       virtual clock. Use append-only, windowed and tiny recurrent models with one scheduler. A tiny compiled
       XLA model checks real aliases, metadata slots, completion and token feedback. Start serialized and
       uncaptured. Qualify additional capabilities under [P0](#p0--physical-feasibility-and-first-competitive-profiles).
+- [ ] Warm the first profiles with one live compiler. Check [both cache tiers](#compiler-and-cache-reuse)
+      in fresh processes with caching disabled, empty, each tier warm alone and both warm. Verify hits and
+      results. Report binding, admission, artifact load, XLA compilation or restore and first execution separately.
+      Change the enclosing program and then the kernel to check which work repeats.
 - [ ] Run one real expert layer of each format on one and four decode rows, prefill and mixed lengths. Reuse the
       [routed test][routed] for ordering, cancellation and generation checks. Its floating projections supply a
       control. For the release path bind above both projections, exercise empty and concentrated routes and compare
@@ -1615,6 +1680,8 @@ production index. Fork with two samplers. Test a retained row and replay, a pend
 and a stop in conformance. Check the next distribution, subsequent state, RNG position, action offsets and
 visible stream against cold execution. Exercise private hypothetical histories with the two-token example
 in [section 12](#speculation). These tests require neither a production drafter nor a remote transport.
+Save separate tuning and held-out traces with per-visit lengths, page mappings, route histograms and prediction
+rows. Record the reference state changes, route IDs and selected log probabilities for provider comparisons.
 
 **I5 lifecycle test.** Stream, pause, resume and score one trajectory with another request in flight. Use a
 stalled reader, delayed callback and cancellation. Verify bounded queues, no duplicate output after resume,
@@ -1634,6 +1701,10 @@ are available.
 
 - [ ] Compare uncaptured execution with supported segmented and whole-step replay. Try dependent launch for
       eligible linked kernels only. Ablate fusion and graph replay separately on low-latency and saturated workloads.
+- [ ] Replay I4 and I5 with a model-sized page pool. Vary distinct pages touched, prefix reuse and placement
+      independently of logical length. Include a working set across visits larger than device L2, local-window
+      transitions, one to four active rows, changing membership and mixed prefill/decode. Record bytes read and written,
+      time per visit, complete step latency and deadline misses. Use these traces to rank the Phase 4 experiments.
 - [ ] Add prefix indexing, partial-page COW, eviction and preemption with replay. Compare selective and periodic
       [checkpoint retention](#checkpoint-retention) under the same capacity. Include producer mismatches and
       cross-profile fallback. Distinguish a matching key from a resumable boundary.
@@ -1724,7 +1795,7 @@ request-lifecycle fork; advanced features improve their target traces without un
 
 #### Post-M1 Kernel Optimization
 
-Use Phase 4 traces to choose among the following experiments. They are independent and optional. Keep the ordinary
+Use Phase 2 traces and the new Phase 4 workloads to choose experiments. Each is optional. Keep the ordinary
 path when the trace shows no material gap. The [kernel comparison protocol](#kernel-comparison-protocol) applies
 to every candidate. Require the [service comparison][service-comparison] before claiming an engine improvement.
 
@@ -1737,6 +1808,23 @@ to every candidate. Require the [service comparison][service-comparison] before 
   time, including loop unrolling, scratch reuse, copy depth and persistent workers. The [B200 controls][controls]
   favored ordinary XLA in 175 of 192 matrix and scaled-score searches. Inspect the actual compiled control because
   even identical source can yield different library choices and workspace sizes.
+- **Blackwell attention.** If attention limits the step, reproduce the [short comparison][blackwell-suite] and
+  vary the working set before changing the schedule. Compare the fixed three-warp cap with alternatives across
+  1–12 splits and the actual length distribution. Adapt the provider to Mini's 3:1 grouping, global positions,
+  relative scores, local windows and a single sink across splits. Include append and convolution costs in the
+  caller. Compare against contiguous and paged references, ordinary cuTile and the fastest eligible library.
+  Stress extreme logits, empty splits, uneven tails, masked invalid pages and NaN padding. Check all four
+  `BF16`/`F16` pairs with `F32` accumulation against declared tolerances. Require [S4][service-comparison] before
+  enabling the specialization for a release profile.
+- **Blackwell products.** If projections dominate, test `BF16` and `F16` local products with `F32` accumulation
+  and only the epilogues the caller uses. Gate tensor-memory instructions on `sm_100a` support. Compare ordinary
+  cuTile, XLA and tuned library paths including any casts and packing. For an expert bottleneck, optimize the
+  Phase 0 packed provider at observed route counts and skew. Measure both projections and the weighted reduction
+  together. Revisit gathered products only for a measured communication bottleneck.
+- **Blackwell hardware coverage.** On an RTX PRO 6000 Blackwell (`sm_120`), assemble, reload and execute the
+  typed attention cases in both timing orders. Check results against the interpreter, compare against ordinary
+  cuTile and confirm that unsupported matrix instructions stay disabled. Record the actual path for each shape
+  on B200, GB10 and RTX PRO 6000. Count fallback runs separately. Repeat service qualification per deployment target.
 - **Portable controls.** Extend `#[kernel]` and `ryft-kernels` only if several kernels need the same constraint and
   existing schedules cannot express it. Define verifier checks, host interpretation and what each adapter reports
   when it applies, adjusts or rejects the request. Keep backend-specific instruction scheduling in the adapter.
@@ -1798,6 +1886,10 @@ Deliverables:
 - [ ] Replay held-out traces after compiler, provider or driver changes. Requalify warmed variants after reload,
       reject stale generations and exercise failed publication while the previous catalog serves traffic. Restore
       a compatible profile for future submissions and drain earlier work before releasing its owners.
+- [ ] Exercise unsigned, damaged, swapped and stale entries at both cache tiers, loss of the private key and
+      unavailable storage. Verify misses and local recompilation or continued use of a compatible live profile.
+      Reject attempts to reuse the private launcher for raw calls, custom lowering or externally supplied bytes,
+      including after a successful managed submission.
 - [ ] Security review of model files, grammars, request limits, FFI plugins, and multi-tenant state isolation.
 - [ ] Add bounded remote checkpoint loading and target-specific runtime packages using the same weight publication path.
       Measure cold/warm startup, host-memory peaks, cache hits, and failures before expanding storage/platform support.
@@ -1811,6 +1903,9 @@ burst tests, not only steady-state benchmarks.
 Deliverables:
 
 - [ ] Worker discovery/membership, KV-aware routing, replica placement, global state-event index, and autoscaling hooks.
+- [ ] Agree on profile generation, per-rank provider and executable identities and collective order before launch.
+      Exercise mixed local cache hits and misses. Reject an incompatible peer artifact and delay one worker's
+      recompile. Admit the group only when every worker has qualified its own executable and launcher.
 - [ ] Consider coordinated distributed tuning only if fixed, qualified profiles leave a measured gap. Require every
       rank to agree on the candidate, generation and launch order before enqueue. Test partial admission, rank loss,
       cancellation and late errors. Drain or quarantine all participants before replacing a profile. Retain the
@@ -1895,6 +1990,11 @@ matched output quality. Include encoder and draft time and HBM. Report single-st
 throughput on identical generated-token accounting. [SGLang launch commands and results](https://huggingface.co/blog/inkling2mini#speculative-decoding)
 and [vLLM Mini serving recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini)
 
+Use one client and identical arrival traces. Record the actual attention and expert implementations for prefill
+and decode, including fallback counts. Cross-check the [vLLM][vllm-metrics] and [SGLang][sglang-metrics]
+reports against client timestamps. Keep mean time per output token separate from gaps between streamed bursts.
+Record how many accepted tokens each burst delivered.
+
 ### Primary envelope and performance hypotheses
 
 Use two primary workloads. For deployment, serve full-checkpoint Mini coding sessions with long prefixes, tool
@@ -1965,6 +2065,9 @@ Caching, fusion, padding and rereads change actual HBM traffic. Profile the
 [projections](crates/ryft-models/src/inkling2/decoder.rs), grouped experts, vocabulary head and
 [loop controllers](https://vllm.ai/blog/2026-11-20-inkling2-mini)
 before prioritizing shared-prefix attention or speculation.
+
+Measure attention's share of the critical path. For example, tripling the speed of a serial component that
+takes 10% of a step saves only 6.7% of the step at fixed work. Recheck the complete step under changing load.
 
 For `r` independent uniform top-eight routes, the expected number of distinct experts per visit is
 `128 × (1 − (120/128)^r)`, about 52 at eight rows. Measure actual route correlations, distinct experts,
@@ -2561,6 +2664,18 @@ parameters depend on implementation evidence.
 - [Native tensor ownership and borrowing API](https://max.modular.com/api/c/tensor/)
 
 [author]: crates/ryft-macros/src/lib.rs
+[tile-pipelines]: crates/ryft-kernels/src/authoring/pipelines.rs
+[blackwell]: crates/ryft-cuda/src/kernels/cutile/blackwell.rs
+[ptx]: crates/ryft-cuda/src/kernels/cutile/ptx.rs
+[cutile-compiler]: crates/ryft-cuda/src/kernels/cutile/compiler.rs
+[launchers]: crates/ryft-xla/README.md#native-kernels
+[domains]: crates/ryft-xla/src/compilation/domains.rs
+[disk-cache]: crates/ryft-xla/README.md#reusing-compilations-across-processes
+[kernel-cache]: crates/ryft-xla/src/kernels/caching.rs
+[blackwell-suite]: crates/ryft-kernels/tools/benchmarks/USAGE.md#compare-explicit-blackwell-kernels-with-cutile
+[blackwell-matrix]: crates/ryft-kernels/tools/benchmarks/blackwell/matrix/mod.rs
+[vllm-metrics]: https://docs.vllm.ai/en/stable/benchmarking/cli/
+[sglang-metrics]: https://docs.sglang.io/docs/developer_guide/benchmark_and_profiling
 [projector]: crates/ryft-models/src/experts.rs
 [contracts]: crates/ryft-kernels/src/contracts.rs
 [inputs]: crates/ryft-kernels/src/inputs.rs

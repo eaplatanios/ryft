@@ -5,9 +5,9 @@
 
 //! Checkpoints for Ryft parameter structures.
 //!
-//! A checkpoint stores a [`Parameterized`](ryft_core::Parameterized) structure by giving each leaf a name and writing
-//! it as a host [`Array`](ryft_core::Array). By default, `ryft-core` is the only Ryft dependency. The storage format is
-//! independent of the backend that computes with the values.
+//! A checkpoint stores each parameter of a [`Parameterized`](ryft_core::Parameterized) structure as a named
+//! [`Array`](ryft_core::Array). By default, `ryft-core` is the only Ryft dependency. The storage format is independent
+//! of the backend that computes with the values.
 //!
 //!   - [`contexts`] configures saving and loading ([`Context`], [`ParameterizedOptions`], [`ArrayFormat`]).
 //!   - [`saving`] saves checkpoints atomically, synchronously or on a background thread ([`save()`], [`save_async`],
@@ -17,13 +17,13 @@
 //!   - [`synchronization`] waits for operations that run on background threads ([`AsyncResponse`]).
 //!   - [`handlers`] saves and loads the checkpointables of a checkpoint ([`CheckpointableHandler`],
 //!     [`CheckpointableSaver`], [`CheckpointableLoader`], [`StatefulCheckpointable`], [`ParameterizedHandler`],
-//!     [`LeafHandler`], [`ArrayLeafHandler`], [`JsonHandler`], [`StatefulHandler`]).
+//!     [`ParameterHandler`], [`HostArrayHandler`], [`JsonHandler`], [`StatefulHandler`]).
 //!   - [`training`] keeps the step checkpoints of a training run in one root directory, deciding when to save and which
 //!     checkpoints to keep ([`training::Checkpointer`], [`training::CheckpointerOptions`],
 //!     [`training::CheckpointMetadata`], [`training::RootMetadata`], and the policies of
 //!     [`training::save_decision_policies`] and [`training::preservation_policies`]).
 //!   - [`metadata`](mod@metadata) describes checkpoints and saved parameter structures ([`CheckpointMetadata`],
-//!     [`StepMetadata`], [`ParameterizedMetadata`], [`LeafMetadata`]).
+//!     [`StepMetadata`], [`ParameterizedMetadata`], [`ParameterMetadata`]).
 //!   - [`paths`] names step directories, finalizes checkpoint directories atomically, and deletes checkpoints
 //!     ([`StepNameFormat`], [`Atomicity`], [`delete`]).
 //!   - [`arrays`] describes named arrays on durable storage and reads them ([`Checkpoint`], [`ArrayDescriptor`],
@@ -35,7 +35,7 @@
 //!     `write_safetensors`, `stream_safetensors`). It requires the `safetensors` feature, which is enabled by default.
 //!   - `zarr` stores the arrays of a checkpointable as a Zarr version 3 group (`ZarrFormat`, `ZarrCheckpoint`). It
 //!     requires the `zarr` feature.
-//!   - `xla` restores local shards onto XLA devices, saves arrays split across processes (`XlaLeafHandler`),
+//!   - `xla` restores local shards onto XLA devices, saves arrays split across processes (`XlaArrayHandler`),
 //!     and synchronizes the processes of a distributed XLA runtime that save one checkpoint together
 //!     (`XlaProcessBarrier`). It requires the `xla` feature, which adds a dependency on `ryft-xla`. The platform
 //!     features of `ryft-xla` (e.g., `cuda-13` and `mps`) are forwarded under the same names and enable `xla`.
@@ -105,12 +105,12 @@
 //!
 //! # Restoring State and Coordinating Saves
 //!
-//! Pass a [`Context`] explicitly to [`save()`] and [`load()`]. Each save writes the complete structure. To restore a
-//! subset of its leaves, use [`ParameterizedOptions::with_partial_load`]. Shapes must match exactly. To load another
+//! Pass a [`Context`] explicitly to [`save()`] and [`load()`]. Each save writes the complete structure. To load a
+//! subset of parameters, use [`ParameterizedOptions::with_partial_load`]. Shapes must match exactly. To load another
 //! named value, pass its loader to [`load_checkpointable`]. For external safetensors files, use `SafetensorsCheckpoint`
 //! with the [`importers`] module.
 //!
-//! With `XlaLeafHandler`, each process reads only the ranges needed by the devices it addresses. The requested
+//! With `XlaArrayHandler`, each process reads only the ranges needed by the devices it addresses. The requested
 //! sharding determines those ranges for both safetensors and Zarr. Host buffers hold bounded chunks, even when one
 //! shard is larger than host memory, provided the device supports partial uploads into dense row-major storage.
 //!
@@ -118,7 +118,7 @@
 //! and saving several named values together are synchronous. Training metrics live in [`StepMetadata`], where policies
 //! such as [`training::BestN`] can select a metric by name.
 //!
-//! Processes saving together must agree on the steps, global arrays and format options. With `XlaLeafHandler`, they
+//! Processes saving together must agree on the steps, global arrays and format options. With `XlaArrayHandler`, they
 //! write disjoint ranges directly on shared file systems. On object stores they stream aligned Zarr chunks directly
 //! and stage the other arrays. A failed save can leave the processes out of sync, so end the job after such a failure.
 //! See [`multiprocessing`] for the coordination protocol.
@@ -161,13 +161,13 @@ pub use filesystems::ObjectStoreFileSystem;
 pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SharedFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
-    ArrayLeafHandler, CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, JsonHandler, LeafHandler,
+    CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, JsonHandler, ParameterHandler,
     ParameterizedHandler, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
 pub use loading::{checkpointables_metadata, load, load_checkpointable, metadata};
 pub use manifests::{ArrayRecord, FileRecord, Manifest};
-pub use metadata::{CheckpointMetadata, LeafMetadata, ParameterizedMetadata, StepMetadata};
+pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
 pub use paths::{Atomicity, StepNameFormat, delete};
 #[cfg(feature = "safetensors")]
@@ -175,7 +175,7 @@ pub use safetensors::{SafetensorsCheckpoint, SafetensorsFormat, stream_safetenso
 pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions, save, save_async, save_checkpointables};
 pub use synchronization::AsyncResponse;
 #[cfg(feature = "xla")]
-pub use xla::{XlaLeafHandler, XlaProcessBarrier};
+pub use xla::{XlaArrayHandler, XlaProcessBarrier};
 #[cfg(feature = "zarr")]
 pub use zarr::{ZarrCheckpoint, ZarrFormat};
 

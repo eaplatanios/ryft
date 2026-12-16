@@ -8,7 +8,7 @@
 //! host [`Array`] at a time. Distributed saves write disjoint ranges with [`ArrayFormat::shard_writer`] or stream
 //! staged tiles with [`ArrayFormat::write_from_checkpoint`]. The default `safetensors` feature provides
 //! `SafetensorsFormat`, which writes a single file. The `zarr` feature provides `ZarrFormat`, which writes one Zarr
-//! version 3 group with an array per leaf.
+//! version 3 group with an array per parameter.
 
 use std::borrow::Cow;
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
@@ -259,7 +259,6 @@ pub(crate) mod tests {
     use ryft_core::Typed;
     use serde::{Deserialize, Serialize};
 
-    use crate::ArrayDescriptor;
     use crate::arrays::{data_type_from_tag, data_type_tag, little_endian_bytes};
     use crate::metadata::{read_json, write_json};
 

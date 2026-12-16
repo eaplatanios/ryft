@@ -1,4 +1,4 @@
-//! Local file system, which stores checkpoints with [`std::fs`].
+//! Local file system, which stores checkpoints with the standard library's [`fs`] module.
 //!
 //! The local file system synchronizes each file before [`FileSystem::write`] or [`FileWriter::finish`] returns. This
 //! puts file synchronization before checkpoint finalization. Directories are not synchronized, so a power failure can
@@ -9,7 +9,7 @@
 //! can be lost on power failure. On other platforms the writer calls [`File::sync_all`].
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 #[cfg(target_vendor = "apple")]
 use std::os::fd::AsRawFd;
@@ -43,7 +43,7 @@ impl FileSystem for LocalFileSystem {
     fn is_directory(&self, path: &Path) -> Result<bool, CheckpointError> {
         match fs::metadata(path) {
             Ok(metadata) => Ok(metadata.is_dir()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(CheckpointError::from_io_error(path, error)),
         }
     }
@@ -52,7 +52,7 @@ impl FileSystem for LocalFileSystem {
         // Strip trailing separators so the final component is inspected without following it.
         match fs::symlink_metadata(path.components().as_path()) {
             Ok(metadata) => Ok(metadata.is_symlink()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(CheckpointError::from_io_error(path, error)),
         }
     }
@@ -208,7 +208,7 @@ fn synchronize(file: &File) -> std::io::Result<()> {
         }
 
         let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
+        if error.kind() != ErrorKind::Interrupted {
             return Err(error);
         }
     }

@@ -135,33 +135,32 @@ impl ArrayDescriptor {
     }
 }
 
-/// Leaf of a parameter structure that describes where the leaf comes from and what it must look like once imported. A
-/// structure of specifications is the single description of the parameters of a model that importers, exporters, and
-/// initializers share. It names the checkpoint array of every leaf and states the [`ArrayType`] of the imported leaf,
-/// which may differ from the stored type of the array when an importer decodes or converts the array.
+/// Name of a checkpoint array and the [`ArrayType`] of the corresponding parameter. The parameter type can differ from
+/// the stored type when an importer decodes or converts the array. A structure of specifications lets importers,
+/// exporters, and initializers share one description of the model parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArraySpecification {
-    /// Name of the checkpoint array that the leaf is imported from.
+    /// Name of the checkpoint array for this parameter.
     name: String,
 
-    /// Type of the imported leaf.
+    /// Type of the imported parameter.
     r#type: ArrayType,
 }
 
 impl ArraySpecification {
-    /// Creates a new [`ArraySpecification`] for a leaf of type `type` that is imported from the array named `name`.
+    /// Creates a new [`ArraySpecification`] for a parameter of type `type` imported from the array named `name`.
     #[inline]
     pub fn new<N: Into<String>>(name: N, r#type: ArrayType) -> Self {
         Self { name: name.into(), r#type }
     }
 
-    /// Returns the name of the checkpoint array that the leaf is imported from.
+    /// Returns the name of the checkpoint array for this parameter.
     #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns the type of the imported leaf.
+    /// Returns the type of the imported parameter.
     #[inline]
     pub fn r#type(&self) -> &ArrayType {
         &self.r#type
@@ -330,7 +329,7 @@ pub(crate) fn convert_byte_order(mut bytes: Vec<u8>, data_type: DataType) -> Vec
     bytes
 }
 
-/// Safetensors tags shared by the format, manifests and leaf metadata.
+/// Safetensors tags shared by the format, manifests and parameter metadata.
 const DATA_TYPE_TAGS: &[(DataType, &str)] = &[
     (DataType::Boolean, "BOOL"),
     (DataType::I8, "I8"),
@@ -355,7 +354,7 @@ pub(crate) fn data_type_from_tag(tag: &str) -> Option<DataType> {
     DATA_TYPE_TAGS.iter().find_map(|&(data_type, name)| (name == tag).then_some(data_type))
 }
 
-/// Returns the safetensors tag of `data_type`. Leaf metadata falls back to the Ryft name for types without a tag.
+/// Returns the safetensors tag of `data_type`. Parameter metadata falls back to the Ryft name for types without a tag.
 pub(crate) fn data_type_tag(data_type: DataType) -> Option<&'static str> {
     DATA_TYPE_TAGS.iter().find_map(|&(r#type, tag)| (r#type == data_type).then_some(tag))
 }

@@ -1,9 +1,9 @@
 //! Saving parameter structures and other named values in a checkpoint directory.
 //!
 //! [`save`] stores one parameter structure under [`STATE_CHECKPOINTABLE_NAME`] using the
-//! [`ParameterizedHandler`](crate::handlers::ParameterizedHandler) of its [`Context`]. Use [`save_checkpointables`] to
-//! store several values together. [`Checkpointables`] binds each value to a name and a [`CheckpointableSaver`] that
-//! writes it into a subdirectory of that name.
+//! [`ParameterizedHandler`](crate::ParameterizedHandler) of its [`Context`]. Use [`save_checkpointables`] to store
+//! several values together. [`Checkpointables`] binds each value to a name and a [`CheckpointableSaver`] that writes it
+//! into a subdirectory of that name.
 //!
 //! The writer records [`StepMetadata`] after all the values have been written. How it publishes the checkpoint depends
 //! on the [`Atomicity`] mode, which defaults to the mode supported by the file system (see the
@@ -36,13 +36,13 @@ use crate::paths::{
     COMMIT_SUCCESS_FILE, TEMPORARY_DIRECTORY_SUFFIX, checkpoint_name, is_child_name, remove_checkpoint, temporary_path,
 };
 use crate::{
-    AsyncResponse, Atomicity, CheckpointError, CheckpointPath, CheckpointableSaver, Context, LeafHandler,
-    MultiprocessingOptions, StepMetadata,
+    AsyncResponse, Atomicity, CheckpointError, CheckpointPath, CheckpointableSaver, Context, MultiprocessingOptions,
+    ParameterHandler, StepMetadata,
 };
 
 // TODO(eaplatanios): Review this module.
 
-/// Name of the parameter structure written by [`save`] and restored by [`load`](crate::loading::load).
+/// Name of the parameter structure written by [`save`] and restored by [`load`](crate::load).
 pub const STATE_CHECKPOINTABLE_NAME: &str = "state";
 
 /// Options for one save, including the metrics and custom metadata to record.
@@ -200,11 +200,11 @@ impl Debug for Checkpointables<'_> {
 /// # Errors
 ///
 /// Returns the errors of [`save_checkpointables`].
-pub fn save<P: Into<CheckpointPath>, L: LeafHandler, S: Parameterized<L::Leaf>>(
+pub fn save<P: Into<CheckpointPath>, H: ParameterHandler, S: Parameterized<H::Parameter>>(
     path: P,
     state: &S,
     options: &SaveOptions,
-    context: &Context<L>,
+    context: &Context<H>,
 ) -> Result<(), CheckpointError> {
     let handler = context.parameterized_handler();
     save_checkpointables(
@@ -222,15 +222,15 @@ pub fn save<P: Into<CheckpointPath>, L: LeafHandler, S: Parameterized<L::Leaf>>(
 ///
 /// Returns [`CheckpointError::Io`] if the background thread cannot be started. Errors of the save itself are returned
 /// by [`AsyncResponse::result`].
-pub fn save_async<P: Into<CheckpointPath>, L, S>(
+pub fn save_async<P: Into<CheckpointPath>, H, S>(
     path: P,
     state: S,
     options: SaveOptions,
-    context: &Context<L>,
+    context: &Context<H>,
 ) -> Result<AsyncResponse<()>, CheckpointError>
 where
-    L: 'static + Clone + Send + LeafHandler,
-    S: 'static + Send + Parameterized<L::Leaf>,
+    H: 'static + Clone + Send + ParameterHandler,
+    S: 'static + Send + Parameterized<H::Parameter>,
 {
     let path = path.into();
     let context = context.clone();
@@ -258,11 +258,11 @@ where
 /// temporary path collides with another entry. Also returns the errors of the handlers, [`CheckpointError::Io`] for
 /// file system failures, and [`CheckpointError::Barrier`] for synchronization failures. [`CheckpointError::Recovery`]
 /// reports a failed cleanup together with the original error.
-pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
+pub fn save_checkpointables<P: Into<CheckpointPath>, H: ParameterHandler>(
     path: P,
     checkpointables: &Checkpointables<'_>,
     options: &SaveOptions,
-    context: &Context<L>,
+    context: &Context<H>,
 ) -> Result<(), CheckpointError> {
     checkpointables.validate()?;
     let directory = path.into();
@@ -366,8 +366,7 @@ pub fn save_checkpointables<P: Into<CheckpointPath>, L: LeafHandler>(
 
 /// Checkpointable of [`Checkpointables`] bound to its saver, with the types of both erased.
 trait BoundCheckpointable {
-    /// Returns the name of the handler, as
-    /// [`CheckpointableHandler::name`](crate::handlers::CheckpointableHandler::name) does.
+    /// Returns the name of the handler, as [`CheckpointableHandler::name`](crate::CheckpointableHandler::name) does.
     fn handler_name(&self) -> String;
 
     /// Saves the checkpointable into `directory`, as [`CheckpointableSaver::save`] does.
@@ -375,7 +374,7 @@ trait BoundCheckpointable {
     -> Result<(), CheckpointError>;
 
     /// Finalizes the checkpointable in `directory`, as
-    /// [`CheckpointableHandler::finalize`](crate::handlers::CheckpointableHandler::finalize) does.
+    /// [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) does.
     fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
 }
 
@@ -425,8 +424,7 @@ pub(crate) fn validate_checkpointable_name(name: &str) -> Result<(), CheckpointE
 pub(crate) fn timestamp_nanoseconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -434,7 +432,7 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -457,7 +455,7 @@ mod tests {
     }
 
     /// Returns the local path of the temporary directory of the checkpoint `path`.
-    fn temporary(path: &Path) -> std::path::PathBuf {
+    fn temporary(path: &Path) -> PathBuf {
         temporary_path(&CheckpointPath::from(path)).path().to_path_buf()
     }
 

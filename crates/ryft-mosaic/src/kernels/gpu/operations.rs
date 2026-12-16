@@ -1,4 +1,9 @@
-//! Exact GPU operations carried by the canonical kernel extension family.
+//! Matrix operations that require native GPU instructions.
+//!
+//! [`GpuOperation`] extends [`KernelOperation`](ryft_kernels::KernelOperation) with products that select a particular
+//! instruction family. Its [`Operation`] implementation checks the input types and records effects during staging.
+//! [`KernelExtension`] describes when writes become visible and encodes the payload for the kernel's semantic key.
+//! [`Compiler`](crate::kernels::gpu::Compiler) then checks the target and tile sizes before lowering the product.
 
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
@@ -16,18 +21,18 @@ use crate::kernels::gpu::tmem::TmemOperation;
 
 /// Operations whose instruction selection is part of the kernel contract.
 ///
-/// These operations use canonical array values and Ryft's ordinary staging machinery. They require a
-/// compiler that implements the exact instruction family. A scalar fallback is invalid. Target admission
-/// checks architecture, participating threads, input shapes and storage before constructing native code.
+/// These operations use canonical array values and Ryft's ordinary staging machinery. They require a compiler that
+/// implements the exact instruction family. A scalar fallback is invalid. Target admission checks architecture,
+/// participating threads, input shapes and storage before constructing native code.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GpuOperation {
-    /// Explicit datacenter Blackwell tensor-memory allocation, asynchronous arithmetic, and lifetime operations.
+    /// A [`TmemOperation`] that manages tensor memory or issues an asynchronous product on datacenter Blackwell.
     Tmem(TmemOperation),
 
     /// Hopper warpgroup matrix multiplication of two rank-2 `F16` or `BF16` arrays, with `F32` accumulation and result.
     /// The left-hand side input has shape `[64, K]` and the right-hand side input has shape `[K, N]`. Target admission
-    /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one 128-thread
-    /// warpgroup. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
+    /// requires positive `K` divisible by 16, positive `N` divisible by 8 and no larger than 256, and one warpgroup of
+    /// 128 threads. The accumulator starts at zero and follows the native WGMMA instruction's rounding rules.
     Wgmma,
 
     /// Dense Blackwell `NVFP4` multiplication with `F32` accumulation, tensor scaling, and an `F32` addend.
@@ -38,12 +43,12 @@ pub enum GpuOperation {
     /// the packed arrays denotes an `E2M1` value, including signed zero.
     ///
     /// A scale applies to 16 consecutive contraction elements. Its sign is folded into those `E2M1` values before
-    /// native unsigned-scale multiplication. NaN scales remain NaNs. The native product uses `F32` accumulation. The
+    /// multiplication with unsigned scales. NaN scales remain NaNs. The native product uses `F32` accumulation. The
     /// result is `tensor_scale * product + addend`, with separate `F32` multiplication and addition after the native
     /// product. Omitting the tensor scale means exactly `1.0f32`. Native accumulation order and rounding apply. No
     /// input quantization, saturation, sparsity, or conversion of the result is implicit.
     ///
-    /// Target admission requires complete native instruction tiles and the exact block-scaled instruction feature.
+    /// Native admission requires complete 16-by-8-by-64 tiles on compute capability 12.0 or 12.1.
     Nvfp4 {
         /// Whether a sixth input supplies a scalar `F32` tensor scale.
         tensor_scale: bool,
@@ -51,18 +56,19 @@ pub enum GpuOperation {
 
     /// Pairwise sparse Blackwell `NVFP4` multiplication with explicit ordered pair metadata.
     ///
-    /// Inputs are compressed packed `U8` A `[M, K / 4]`, transposed packed `U8` B `[N, K / 2]`, signed
-    /// `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`, an `F32` addend `[M, N]`, and `U8` metadata
-    /// `[M, K / 8]`. Each logical eight-element A chunk retains two ordered adjacent pairs (pairwise 4:8
-    /// sparsity). Its metadata byte is exactly one of `0x4`, `0x8`, `0x9`, `0xc`, `0xd`, or `0xe`. The low
-    /// two bits select the first pair and the next two bits select the second pair. Compressed values retain
-    /// their original order, with earlier elements in the low nibble. Omitted pairs denote zero.
+    /// The compressed left-hand side input and the transposed right-hand side input are packed `U8` arrays of shape
+    /// `[M, K / 4]` and `[N, K / 2]`. They are followed by signed `F8E4M3FN` scales `[M, K / 32]` and `[N, K / 32]`, an
+    /// `F32` addend `[M, N]` and `U8` metadata `[M, K / 8]`. For every eight logical elements of the left-hand side
+    /// input, pairwise 4:8 sparsity retains two ordered adjacent pairs. The metadata byte for each group is one of
+    /// `0x4`, `0x8`, `0x9`, `0xc`, `0xd` or `0xe`. The low two bits select the first pair and the next two bits select
+    /// the second pair. Compressed values retain their original order, with earlier elements in the low nibble. Omitted
+    /// pairs denote zero.
     ///
-    /// Each scale spans 32 logical contraction elements, including 16 retained A values. Signed scale handling, `F32`
-    /// product accumulation, and final tensor multiplication/addition follow [`Self::Nvfp4`]. This scale span differs
-    /// from the dense operation's 16 logical elements. A seventh scalar `F32` input supplies the optional tensor scale.
-    /// Native admission requires complete 16-by-8-by-128 tiles on the exact supported architecture. Invalid runtime
-    /// metadata raises an ordered assertion before any native sparse instruction.
+    /// Each scale spans 32 logical contraction elements, including 16 retained values on the left. Signed scale
+    /// handling, `F32` product accumulation, and final tensor multiplication/addition follow [`Self::Nvfp4`]. This
+    /// scale span differs from the dense operation's 16 logical elements. A seventh scalar `F32` input supplies the
+    /// optional tensor scale. Native admission requires complete 16-by-8-by-128 tiles on compute capability 12.0 or
+    /// 12.1. Invalid runtime metadata raises an ordered assertion before any native sparse instruction.
     Nvfp4Sparse {
         /// Whether a seventh input supplies a scalar `F32` tensor scale.
         tensor_scale: bool,
@@ -114,9 +120,10 @@ impl Operation for GpuOperation {
                     || left.data_type() != right.data_type()
                 {
                     return Err(TypeError::invalid(
-                        "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same F16 or BF16 element type",
+                        "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same `f16` or `bf16` element type",
                     ));
                 }
+
                 DotOperation::matmul()
                     .with_accumulation_type(DataType::F32)
                     .infer_output_types(&[left.clone(), right.clone()], &[])
@@ -159,35 +166,41 @@ impl Operation for GpuOperation {
                     || inputs[4].data_type() != DataType::F32
                 {
                     return Err(TypeError::invalid(format!(
-                        "`{}` requires packed U8 inputs, F8E4M3FN scales, and an F32 addend",
+                        "`{}` requires packed `u8` inputs, `f8e4m3fn` scales and an `f32` addend",
                         self.name(),
                     )));
                 }
                 if sparse && inputs[5].data_type() != DataType::U8 {
-                    return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must be a U8 array"));
+                    return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must be a `u8` array"));
                 }
 
+                // One packed byte holds two elements. Sparse inputs retain half the elements on the left, so
+                // each scale covers eight bytes on the left and sixteen on the right. One metadata byte describes
+                // four retained elements.
                 if left[1] == 0
                     || left[1] % 8 != 0
                     || left[1].checked_mul(if sparse { 2 } else { 1 }) != Some(right[1])
                     || shapes[2].dimensions() != [left[0], left[1] / 8]
                     || shapes[3].dimensions() != [right[0], right[1] / if sparse { 16 } else { 8 }]
-                    || (sparse && shapes[5].dimensions() != [left[0], left[1] / 2])
                     || shapes[4].dimensions() != [left[0], right[0]]
                 {
                     return Err(TypeError::invalid(format!(
-                        "`{}` input, block-scale, and addend shapes are incompatible",
+                        "`{}` input, scale and addend shapes are incompatible",
                         self.name(),
                     )));
+                }
+                if sparse && shapes[5].dimensions() != [left[0], left[1] / 2] {
+                    return Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must have shape `[M, K / 8]`"));
                 }
                 if *tensor_scale
                     && (inputs[matrix_count].data_type() != DataType::F32 || inputs[matrix_count].rank() != 0)
                 {
                     return Err(TypeError::invalid(format!(
-                        "`{}` tensor scale must be a scalar F32 array",
+                        "`{}` tensor scale must be a scalar `f32` array",
                         self.name(),
                     )));
                 }
+
                 Ok(vec![ArrayIrType::Array(inputs[4].clone())])
             }
         }
@@ -196,10 +209,10 @@ impl Operation for GpuOperation {
     fn effects(&self) -> Cow<'_, Effects> {
         match self {
             Self::Tmem(operation) => operation.effects(),
+            Self::Wgmma | Self::Nvfp4 { .. } => Cow::Borrowed(Effects::empty()),
             Self::Nvfp4Sparse { .. } => {
                 Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
             }
-            _ => Cow::Borrowed(Effects::empty()),
         }
     }
 
@@ -289,15 +302,15 @@ impl KernelExtension for GpuOperation {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::ArrayType;
+    use ryft_core::{ArrayType, ReferenceType};
 
     use super::*;
 
     #[test]
     fn test_gpu_operation() {
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Wait).to_string(), "mosaic_gpu.tmem.wait");
         assert_eq!(GpuOperation::Wgmma.name(), "mosaic_gpu.wgmma");
         assert_eq!(GpuOperation::Wgmma.to_string(), "mosaic_gpu.wgmma");
-        assert_eq!(format!("{:?}", GpuOperation::Wgmma), "Wgmma");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=false]");
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.to_string(), "mosaic_gpu.nvfp4 [tensor_scale=true]");
         assert_eq!(
@@ -320,11 +333,18 @@ mod tests {
             GpuOperation::Wgmma.infer_output_types(&inputs[..1], &[]),
             Err(TypeError::invalid("`mosaic_gpu.wgmma` requires two array inputs")),
         );
+
+        let region = RegionInterface::new(vec![], vec![], EffectClasses::NONE);
+        assert_eq!(
+            GpuOperation::Wgmma.infer_output_types(&inputs, &[region]),
+            Err(TypeError::invalid("`mosaic_gpu.wgmma` does not accept regions")),
+        );
+
         inputs[1] = ArrayIrType::Array(ArrayType::new_static(DataType::BF16, [16, 8]));
         assert_eq!(
             GpuOperation::Wgmma.infer_output_types(&inputs, &[]),
             Err(TypeError::invalid(
-                "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same F16 or BF16 element type",
+                "`mosaic_gpu.wgmma` requires two rank-2 inputs with the same `f16` or `bf16` element type",
             )),
         );
     }
@@ -355,12 +375,30 @@ mod tests {
         inputs[5] = ArrayIrType::Array(ArrayType::scalar(DataType::F64));
         assert_eq!(
             scaled.infer_output_types(&inputs, &[]),
-            Err(TypeError::invalid("`mosaic_gpu.nvfp4` tensor scale must be a scalar F32 array")),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4` tensor scale must be a scalar `f32` array")),
         );
-        inputs[3] = ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [8, 2]));
+
+        inputs[3] = ReferenceType::new(ArrayType::new_static(DataType::F8E4M3FN, [8, 4])).into();
         assert_eq!(
             operation.infer_output_types(&inputs[..5], &[]),
-            Err(TypeError::invalid("`mosaic_gpu.nvfp4` input, block-scale, and addend shapes are incompatible")),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4` requires array inputs")),
+        );
+        inputs[3] = ArrayType::new_static(DataType::F8E4M3FN, [32]).into();
+        assert_eq!(
+            operation.infer_output_types(&inputs[..5], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4` requires static rank-2 matrix inputs")),
+        );
+        inputs[3] = ArrayType::new_static(DataType::F32, [8, 4]).into();
+        assert_eq!(
+            operation.infer_output_types(&inputs[..5], &[]),
+            Err(TypeError::invalid(
+                "`mosaic_gpu.nvfp4` requires packed `u8` inputs, `f8e4m3fn` scales and an `f32` addend",
+            )),
+        );
+        inputs[3] = ArrayType::new_static(DataType::F8E4M3FN, [8, 2]).into();
+        assert_eq!(
+            operation.infer_output_types(&inputs[..5], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4` input, scale and addend shapes are incompatible")),
         );
     }
 
@@ -373,22 +411,32 @@ mod tests {
             ArrayIrType::Array(ArrayType::new_static(DataType::F8E4M3FN, [8, 4])),
             ArrayIrType::Array(ArrayType::new_static(DataType::F32, [16, 8])),
             ArrayIrType::Array(ArrayType::new_static(DataType::U8, [16, 16])),
+            ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
         ];
         let operation = GpuOperation::Nvfp4Sparse { tensor_scale: false };
-        assert_eq!(operation.infer_output_types(&inputs, &[]), Ok(vec![inputs[4].clone()]));
+        let scaled = GpuOperation::Nvfp4Sparse { tensor_scale: true };
+        assert_eq!(operation.infer_output_types(&inputs[..6], &[]), Ok(vec![inputs[4].clone()]));
+        assert_eq!(scaled.infer_output_types(&inputs, &[]), Ok(vec![inputs[4].clone()]));
         assert_eq!(
-            GpuOperation::Nvfp4Sparse { tensor_scale: true }.infer_output_types(&inputs, &[]),
+            scaled.infer_output_types(&inputs[..6], &[]),
             Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` expects 7 inputs but got 6")),
         );
-        inputs[5] = ArrayIrType::Array(ArrayType::new_static(DataType::U8, [16, 8]));
+
+        inputs[5] = ArrayType::new_static(DataType::I32, [16, 16]).into();
         assert_eq!(
-            operation.infer_output_types(&inputs, &[]),
-            Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` input, block-scale, and addend shapes are incompatible")),
+            operation.infer_output_types(&inputs[..6], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must be a `u8` array")),
+        );
+        inputs[5] = ArrayType::new_static(DataType::U8, [16, 8]).into();
+        assert_eq!(
+            operation.infer_output_types(&inputs[..6], &[]),
+            Err(TypeError::invalid("`mosaic_gpu.nvfp4_sparse` metadata must have shape `[M, K / 8]`")),
         );
     }
 
     #[test]
     fn test_gpu_operation_effects() {
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Release).effects(), TmemOperation::Release.effects());
         assert_eq!(GpuOperation::Wgmma.effects().as_ref(), Effects::empty());
         assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.effects().as_ref(), Effects::empty());
         assert_eq!(
@@ -398,8 +446,41 @@ mod tests {
     }
 
     #[test]
+    fn test_gpu_operation_base_input_count() {
+        assert_eq!(GpuOperation::Tmem(TmemOperation::CopyScales).base_input_count(), 2);
+        assert_eq!(GpuOperation::Wgmma.base_input_count(), 2);
+        assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.base_input_count(), 5);
+        assert_eq!(GpuOperation::Nvfp4 { tensor_scale: true }.base_input_count(), 6);
+        assert_eq!(GpuOperation::Nvfp4Sparse { tensor_scale: false }.base_input_count(), 6);
+        assert_eq!(GpuOperation::Nvfp4Sparse { tensor_scale: true }.base_input_count(), 7);
+    }
+
+    #[test]
+    fn test_gpu_operation_reference_access_descriptor() {
+        assert_eq!(
+            GpuOperation::Tmem(TmemOperation::CopyScales).reference_access_descriptor(1),
+            Some(ReferenceAccessDescriptor::new(&[], 2..2)),
+        );
+        assert_eq!(GpuOperation::Wgmma.reference_access_descriptor(0), None);
+        assert_eq!(GpuOperation::Nvfp4 { tensor_scale: false }.reference_access_descriptor(4), None);
+    }
+
+    #[test]
+    fn test_gpu_operation_with_reference_access_transforms() {
+        let copy = GpuOperation::Tmem(TmemOperation::CopyScales);
+        assert_eq!(copy.with_reference_access_transforms(1, vec![]), Ok(copy));
+        assert_eq!(
+            GpuOperation::Wgmma.with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation {
+                message: "`mosaic_gpu.wgmma` has no reference inputs".to_owned(),
+            }),
+        );
+    }
+
+    #[test]
     fn test_gpu_operation_semantic_key() {
         let cases: &[(GpuOperation, &[u8])] = &[
+            (GpuOperation::Tmem(TmemOperation::Commit), b"ryft-mosaic.gpu.tmem.v1\0\x02"),
             (GpuOperation::Wgmma, b"ryft-mosaic.gpu.operations.v1\0wgmma\0"),
             (GpuOperation::Nvfp4 { tensor_scale: false }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\0"),
             (GpuOperation::Nvfp4 { tensor_scale: true }, b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\x01"),
@@ -413,6 +494,10 @@ mod tests {
 
     #[test]
     fn test_gpu_operation_memory_semantics() {
+        assert_eq!(
+            GpuOperation::Tmem(TmemOperation::Commit).memory_semantics(),
+            TmemOperation::Commit.memory_semantics(),
+        );
         for operation in [
             GpuOperation::Wgmma,
             GpuOperation::Nvfp4 { tensor_scale: false },
@@ -420,5 +505,11 @@ mod tests {
         ] {
             assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         }
+    }
+
+    #[test]
+    fn test_gpu_operation_replay_cost() {
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Commit).replay_cost(), None);
+        assert_eq!(GpuOperation::Wgmma.replay_cost(), None);
     }
 }

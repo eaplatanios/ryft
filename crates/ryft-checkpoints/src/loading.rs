@@ -2,8 +2,8 @@
 //!
 //! Loading accepts only finalized checkpoints (see [`is_checkpoint_finalized`]) in either [`Atomicity`] mode. [`load`]
 //! restores the [`STATE_CHECKPOINTABLE_NAME`] checkpointable with the
-//! [`ParameterizedHandler`](crate::handlers::ParameterizedHandler) of a [`Context`]. Supply an abstract state with an
-//! [`ArrayType`] in place of each leaf to describe the result.
+//! [`ParameterizedHandler`](crate::ParameterizedHandler) of a [`Context`]. Supply an abstract state with an
+//! [`ArrayType`] in place of each parameter to describe the result.
 //!
 //! Use [`load_checkpointable`] to read just one named value with a [`CheckpointableLoader`] that determines its output
 //! type. [`metadata`] and [`checkpointables_metadata`] describe the checkpoint without reading the values.
@@ -18,27 +18,27 @@ use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
 use crate::paths::read_step_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
-    CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableLoader, Context, LeafHandler,
+    CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableLoader, Context, ParameterHandler,
     ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, StepMetadata,
 };
 
 // TODO(eaplatanios): Review this module.
 
-/// Restores the parameter structure that [`save`](crate::saving::save) wrote to `path` as
-/// [`STATE_CHECKPOINTABLE_NAME`]. The result has the structure of `abstract_state`. The
-/// [`Context::parameterized_handler`] applies the [`ParameterizedOptions`](crate::contexts::ParameterizedOptions) of
-/// `context` to select arrays, map names, and convert data types.
+/// Restores the parameter structure that [`save`](crate::save) wrote to `path` as [`STATE_CHECKPOINTABLE_NAME`]. The
+/// result has the structure of `abstract_state`. The [`Context::parameterized_handler`] applies the
+/// [`ParameterizedOptions`](crate::ParameterizedOptions) of `context` to select arrays, map names, and convert data
+/// types.
 ///
 /// # Errors
 ///
 /// Returns the errors of [`load_checkpointable`].
-pub fn load<P: Into<CheckpointPath>, L: LeafHandler, S: Parameterized<ArrayType>>(
+pub fn load<P: Into<CheckpointPath>, H: ParameterHandler, S: Parameterized<ArrayType>>(
     path: P,
     abstract_state: S,
-    context: &Context<L>,
-) -> Result<S::To<L::Leaf>, CheckpointError>
+    context: &Context<H>,
+) -> Result<S::To<H::Parameter>, CheckpointError>
 where
-    S::Family: ParameterizedFamily<L::Leaf>,
+    S::Family: ParameterizedFamily<H::Parameter>,
 {
     load_checkpointable(path, STATE_CHECKPOINTABLE_NAME, &context.parameterized_handler(), abstract_state)
 }
@@ -69,9 +69,9 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, A, H: CheckpointableLoader<A
     handler.load(&path.join(name), abstract_checkpointable)
 }
 
-/// Reads the [`ParameterizedMetadata`] of the parameter structure that [`save`](crate::saving::save) wrote to `path`.
-/// Use [`checkpointables_metadata`] for checkpoints that [`save_checkpointables`](crate::saving::save_checkpointables)
-/// wrote without a [`STATE_CHECKPOINTABLE_NAME`] checkpointable.
+/// Reads the [`ParameterizedMetadata`] of the parameter structure that [`save`](crate::save) wrote to `path`. Use
+/// [`checkpointables_metadata`] for checkpoints that [`save_checkpointables`](crate::save_checkpointables) wrote
+/// without a [`STATE_CHECKPOINTABLE_NAME`] checkpointable.
 ///
 /// # Errors
 ///
@@ -133,7 +133,7 @@ mod tests {
     use crate::metadata::STEP_METADATA_FILE_NAME;
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::{
-        Checkpointables, JsonHandler, LeafMetadata, ParameterizedOptions, SaveOptions, save, save_checkpointables,
+        Checkpointables, JsonHandler, ParameterMetadata, ParameterizedOptions, SaveOptions, save, save_checkpointables,
     };
 
     use super::*;
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
         assert_eq!(
             checkpoint.metadata(),
-            &ParameterizedMetadata::new("test", vec![LeafMetadata::new(ParameterPath::root().index(0), "U8", [])]),
+            &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root().index(0), "U8", [])]),
         );
         assert_eq!(checkpoint.custom_metadata(), &json!("note"));
         assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));

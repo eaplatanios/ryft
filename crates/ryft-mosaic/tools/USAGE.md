@@ -20,6 +20,11 @@ The tool hashes every tracked file in the following directories.
 - XLA `xla/ffi/api`: custom-call ABI used by the runtime.
 - XLA `xla/backends/gpu/runtime`: execution-side GPU integration.
 
+For WGMMA packing and swizzling, the original reference was JAX revision
+`a7606f995e1a92707cbeb257e487fa53e7abe84b`, specifically `mma_utils.py` and `fragmented_array.py` under
+`jax/experimental/mosaic/gpu`. Check changes to their layouts against the PTX descriptor fields and the lowered
+register indices in Ryft's matrix tests.
+
 Even a comment change requires review. The tool ignores files outside these directories, so you still need to review the
 upstream releases, check LLVM and PTX compatibility and test the Ryft wrappers. The tool rejects snapshots with a
 different scope. Review the checker itself when changing the scope.

@@ -1,7 +1,7 @@
 //! The [Zarr version 3](https://zarr-specs.readthedocs.io/en/latest/v3/core/index.html) array format, which is
 //! available with the `zarr` feature.
 //!
-//! [`ZarrFormat`] stores a checkpointable as a Zarr v3 group with one array per leaf. The group lives in the
+//! [`ZarrFormat`] stores a checkpointable as a Zarr v3 group with one array per parameter. The group lives in the
 //! checkpointable directory and each array has its own subdirectory. Every directory representing a group or array
 //! contains a `zarr.json` metadata document.
 //!
@@ -525,6 +525,9 @@ impl ShardWriter for ZarrShardWriter {
     }
 
     fn write_at(&mut self, index: usize, mut offset: u64, mut bytes: &[u8]) -> Result<(), CheckpointError> {
+        // Reuse the same zeroes for every padded row, even when a whole plane needs padding.
+        const ZEROES: &[u8] = &[0; 8 * 1024];
+
         validate_shard_write(index, offset, bytes, self.layouts.get(index).map(|layout| layout.byte_count))?;
         let layout = &self.layouts[index];
         let size = layout.grid.chunk_byte_count;
@@ -573,8 +576,6 @@ impl ShardWriter for ZarrShardWriter {
             };
             writer.write_all(part).map_err(io_error)?;
 
-            // Reuse the same zeroes for every padded row, even when a whole plane needs padding.
-            const ZEROES: &[u8] = &[0; 8 * 1024];
             while padding != 0 {
                 let count = padding.min(ZEROES.len() as u64) as usize;
                 writer.write_all(&ZEROES[..count]).map_err(io_error)?;
@@ -1249,7 +1250,7 @@ fn encode_node_name(name: &str) -> Result<String, String> {
             _ => false,
         };
         if escape {
-            encoded.push_str(&format!("%{:02X}", character as u32));
+            write!(encoded, "%{:02X}", character as u32).unwrap();
         } else {
             encoded.push(character);
         }
@@ -1268,7 +1269,7 @@ mod tests {
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        ArrayLeafHandler, CheckpointableLoader, CheckpointableSaver, ParameterizedHandler, ParameterizedMetadata,
+        CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler, ParameterizedMetadata,
         ParameterizedOptions,
     };
 
@@ -1575,7 +1576,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            write(ZarrFormat::new(), &directory, &[("W", scalar.clone()), ("w", scalar.clone())]),
+            write(ZarrFormat::new(), &directory, &[("W", scalar.clone()), ("w", scalar)]),
             Err(CheckpointError::InvalidArray {
                 name: "w".to_string(),
                 message: "array name is used more than once, or differs from another array name only in case"
@@ -1630,14 +1631,14 @@ mod tests {
         let directory = CheckpointPath::from(temporary.path());
         let options = ParameterizedOptions::new();
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
-        let handler = ParameterizedHandler::new(&ArrayLeafHandler, &format, &options);
+        let handler = ParameterizedHandler::new(&HostArrayHandler, &format, &options);
 
         assert_eq!(handler.save(&directory, &state, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(handler.load(&directory, abstract_state), Ok(state));
 
         let metadata = ParameterizedMetadata::read(&directory).unwrap();
         assert_eq!(metadata.format(), "zarr");
-        assert_eq!(metadata.leaves().last().unwrap().data_type(), "c128");
+        assert_eq!(metadata.parameters().last().unwrap().data_type(), "c128");
 
         // The Ryft tag preserves the element type when the Zarr node stores the elements as bytes.
         let narrow = document(&temporary.path().join("$[14]").join("zarr.json"));
@@ -1655,7 +1656,7 @@ mod tests {
         let directory = test_object_store_root().join("state");
         let options = ParameterizedOptions::new();
         let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
-        let handler = ParameterizedHandler::new(&ArrayLeafHandler, &format, &options);
+        let handler = ParameterizedHandler::new(&HostArrayHandler, &format, &options);
 
         let state =
             (Array::matrix(3, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(), vec![Array::scalar(1i32).unwrap()]);

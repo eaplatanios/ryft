@@ -20,16 +20,18 @@
 //!
 //! The training state of a run (i.e., the parameters and the optimizer state) is saved and loaded through a
 //! [`training::Checkpointer`] whose [`Context`] [`Inkling2Trainer::checkpoint_context`] creates for an array format.
-//! [`Inkling2Trainer::save`] offers the current step to the checkpointer, whose policies decide whether it is saved
-//! and which older checkpoints are kept, and [`Inkling2Trainer::load`] continues a run from a saved step. Leaves
-//! move between the device and storage one at a time through an [`XlaLeafHandler`], so neither direction holds the
-//! whole state in host memory.
+//! [`Inkling2Trainer::save`] offers the current step to the checkpointer, whose policies decide whether it is saved and
+//! which older checkpoints are kept, and [`Inkling2Trainer::load`] continues a run from a saved step. Arrays move
+//! between the device and storage one at a time through an [`XlaArrayHandler`], so neither direction holds the whole
+//! state in host memory.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ryft_checkpoints::{ArrayFormat, CheckpointError, Context, LeafHandler, SaveOptions, XlaLeafHandler, training};
+use ryft_checkpoints::{
+    ArrayFormat, CheckpointError, Context, ParameterHandler, SaveOptions, XlaArrayHandler, training,
+};
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
     ParameterizedFamily, ProgramError, ProjectedContext, RandomAlgorithm, Value,
@@ -213,8 +215,8 @@ impl Inkling2StepReport {
     }
 }
 
-/// State of the [`AdamW`] optimizer of an [`Inkling2Trainer`], whose per-leaf statistics have the structure of the
-/// decoder, so the paths of their leaves follow those of the parameters (e.g., `$.adam.first_moments.embedding`).
+/// State of the [`AdamW`] optimizer of an [`Inkling2Trainer`]. The statistics mirror the decoder's structure, so their
+/// paths follow those of the corresponding parameters (e.g., `$.adam.first_moments.embedding`).
 pub type Inkling2OptimizerState<P> = AdamWState<P, Inkling2Decoder<P>>;
 
 /// Inputs of the compiled training step, which end with the random generator state of the step.
@@ -233,8 +235,8 @@ pub struct Inkling2Trainer<'o> {
     /// Session that executes the training step.
     session: &'o Session,
 
-    /// Handler that moves leaves between the host and the single device mesh on which the parameters live.
-    leaf_handler: XlaLeafHandler<'o>,
+    /// Handler that moves arrays between the host and the single device mesh on which the parameters live.
+    array_handler: XlaArrayHandler<'o>,
 
     /// Compiled training step.
     step: Box<dyn 'o + Fn(StepInputs<Array>) -> Result<StepOutputs<Array>, XlaError>>,
@@ -257,7 +259,7 @@ impl<'o> Inkling2Trainer<'o> {
     ///
     ///   - `session`: XLA session whose platform executes the training step.
     ///   - `configuration`: Configuration of the decoder.
-    ///   - `decoder`: Initial parameters of the decoder on the host, which are uploaded leaf by leaf.
+    ///   - `decoder`: Initial parameters of the decoder on the host, uploaded one at a time.
     ///   - `optimizer`: Optimizer that turns gradients into updates.
     ///   - `expert_precision`: Numerical precision of the expert projections.
     ///   - `seed`: Seed of the random generator states of the steps, which seed stochastic rounding.
@@ -276,12 +278,12 @@ impl<'o> Inkling2Trainer<'o> {
     ) -> Result<Self, Inkling2TrainingError> {
         configuration.validate()?;
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).map_err(XlaError::from)?])?;
-        let leaf_handler = XlaLeafHandler::new(session, mesh.clone());
+        let array_handler = XlaArrayHandler::new(session, mesh.clone());
         // The optimizer state is initialized on the host and uploaded with the parameters, so that constructing a
         // trainer executes nothing on the device.
         let optimizer_state: Inkling2OptimizerState<HostArray> = optimizer.initialize(&decoder)?;
-        let optimizer_state = upload(&leaf_handler, optimizer_state)?;
-        let decoder = upload(&leaf_handler, decoder)?;
+        let optimizer_state = upload(&array_handler, optimizer_state)?;
+        let decoder = upload(&array_handler, decoder)?;
 
         // The parameters and the optimizer state of a step are replaced by its outputs, so their device buffers are
         // donated to the step, which lets the device update them in place.
@@ -331,7 +333,7 @@ impl<'o> Inkling2Trainer<'o> {
         );
         Ok(Self {
             session,
-            leaf_handler,
+            array_handler,
             step: Box::new(move |inputs| dispatcher.execute((), inputs)),
             state: Some((decoder, optimizer_state)),
             seed,
@@ -358,17 +360,17 @@ impl<'o> Inkling2Trainer<'o> {
         self.state.as_ref().map(|(decoder, _)| decoder)
     }
 
-    /// Returns a [`Context`] for the checkpoints of this trainer that stores arrays in `array_format`, which reads the
-    /// leaves of the training state back from their device when it saves them and loads them directly into device
-    /// buffers. A [`training::Checkpointer`] for [`Self::save`] and [`Self::load`] is created with it.
+    /// Returns a [`Context`] that stores training state in `array_format`. It reads arrays back from the device when
+    /// saving and restores them into device buffers when loading. Use it to create the [`training::Checkpointer`] for
+    /// [`Self::save`] and [`Self::load`].
     #[inline]
-    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<XlaLeafHandler<'o>> {
-        Context::new(XlaLeafHandler::new(self.session, self.leaf_handler.mesh().clone()), array_format)
+    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<XlaArrayHandler<'o>> {
+        Context::new(XlaArrayHandler::new(self.session, self.array_handler.mesh().clone()), array_format)
     }
 
     /// Saves the training state as the checkpoint of the current step through `checkpointer`, whose policies decide
-    /// whether the step is saved and which older checkpoints are kept. The leaves are read back from the device one
-    /// at a time, and only when the step is saved. Returns whether the step was saved.
+    /// whether the step is saved and which older checkpoints are kept. The arrays are read back from the device one at
+    /// a time, and only when the step is saved. Returns whether the step was saved.
     ///
     /// # Parameters
     ///
@@ -381,7 +383,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// the checkpoint cannot be saved.
     pub fn save(
         &self,
-        checkpointer: &mut training::Checkpointer<XlaLeafHandler<'o>>,
+        checkpointer: &mut training::Checkpointer<XlaArrayHandler<'o>>,
         loss: Option<f32>,
     ) -> Result<bool, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -398,17 +400,17 @@ impl<'o> Inkling2Trainer<'o> {
 
     /// Replaces the training state of this trainer with the checkpoint of `step` of `checkpointer`, or with its latest
     /// checkpoint when `step` is [`None`], and continues counting steps from that step, so that the following steps
-    /// draw the random generator states that they drew when they first ran. The leaves are loaded directly into
-    /// device buffers, one at a time. Returns the step of the loaded checkpoint.
+    /// draw the random generator states that they drew when they first ran. The arrays are loaded directly into device
+    /// buffers, one at a time. Returns the step of the loaded checkpoint.
     ///
     /// # Errors
     ///
-    /// Returns an [`Inkling2TrainingError`] if the trainer has no parameters to take the structure and the leaf types
-    /// of the state from, because an earlier step failed, or if the checkpoint does not exist or does not hold a
-    /// state of that structure.
+    /// Returns an [`Inkling2TrainingError`] if the trainer has no parameters to take the structure and array types of
+    /// the state from, because an earlier step failed, or if the checkpoint does not exist or does not hold a state of
+    /// that structure.
     pub fn load(
         &mut self,
-        checkpointer: &mut training::Checkpointer<XlaLeafHandler<'o>>,
+        checkpointer: &mut training::Checkpointer<XlaArrayHandler<'o>>,
         step: Option<u64>,
     ) -> Result<u64, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -427,7 +429,7 @@ impl<'o> Inkling2Trainer<'o> {
         };
         let abstract_state = state
             .clone()
-            .map_parameters(|leaf| ArrayType::new(leaf.data_type(), leaf.shape().into()))
+            .map_parameters(|array| ArrayType::new(array.data_type(), array.shape().into()))
             .map_err(CheckpointError::from)?;
         self.state = Some(checkpointer.load(Some(step), abstract_state)?);
         self.step_count = step as usize;
@@ -448,12 +450,12 @@ impl<'o> Inkling2Trainer<'o> {
             });
         };
         let start = Instant::now();
-        let batch = upload(&self.leaf_handler, batch.clone())?;
+        let batch = upload(&self.array_handler, batch.clone())?;
 
         // Every step gets its own random generator state, which is derived from the seed and the step count.
         let random_state =
             HostArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[self.seed, self.step_count as u64])?;
-        let random_state = upload(&self.leaf_handler, random_state)?;
+        let random_state = upload(&self.array_handler, random_state)?;
         let (loss, decoder, optimizer_state) = (self.step)((decoder, optimizer_state, batch, random_state))?;
         let loss = loss.copy_to_host_bytes()?;
         let seconds = start.elapsed().as_secs_f64();
@@ -466,15 +468,15 @@ impl<'o> Inkling2Trainer<'o> {
     }
 }
 
-/// Uploads the leaves of `structure` to the device mesh of `leaf_handler`, one at a time.
+/// Uploads the arrays of `structure` to the device mesh of `array_handler`, one at a time.
 fn upload<T: Parameterized<HostArray>>(
-    leaf_handler: &XlaLeafHandler<'_>,
+    array_handler: &XlaArrayHandler<'_>,
     structure: T,
 ) -> Result<T::To<Array>, CheckpointError>
 where
     T::Family: ParameterizedFamily<Array>,
 {
-    structure.try_map_named_parameters(|path, leaf| leaf_handler.deserialize(path, leaf))
+    structure.try_map_named_parameters(|path, array| array_handler.deserialize(path, array))
 }
 
 /// Converts an optimizer error that occurred while tracing the training step into an XLA error.

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::ops::Range;
 
 use ryft_core::{ArrayAddressing, DataType};
+use ryft_pjrt::{Event, Layout};
 use ryft_xla::{Array, ArrayShard};
 use sha2::{Digest, Sha256};
 
@@ -14,17 +15,17 @@ use crate::arrays::{array_byte_count, convert_byte_order};
 use crate::filesystems::read_buffer;
 use crate::formats::{validate_chunk, write_chunks};
 use crate::{
-    ArrayDescriptor, ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, LeafMetadata, MultiprocessingOptions,
-    ShardWriter,
+    ArrayDescriptor, ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions,
+    ParameterMetadata, ShardWriter,
 };
 
-use super::leaf_error;
+use super::conversion_error;
 
 /// Agrees on ownership before writing disjoint ranges, then waits for every writer before publication.
 pub(super) fn save(
     directory: &CheckpointPath,
     format: &dyn ArrayFormat,
-    leaves: &[(LeafMetadata, &Array)],
+    parameters: &[(ParameterMetadata, &Array)],
     chunk_byte_size: usize,
     multiprocessing: &MultiprocessingOptions,
 ) -> Result<(), CheckpointError> {
@@ -38,8 +39,8 @@ pub(super) fn save(
     let mut digest = Sha256::new();
     digest.update((multiprocessing.primary_process().unwrap() as u64).to_le_bytes());
     digest.update(format.distributed_write_key());
-    let prepared = ShardedCheckpoint::new(&staging, leaves, chunk_byte_size, multiprocessing, &mut digest).and_then(
-        |checkpoint| {
+    let prepared = ShardedCheckpoint::new(&staging, parameters, chunk_byte_size, multiprocessing, &mut digest)
+        .and_then(|checkpoint| {
             let writer = format.shard_writer(
                 directory,
                 &checkpoint.arrays,
@@ -47,15 +48,14 @@ pub(super) fn save(
                 multiprocessing.is_primary(),
             )?;
             digest.update([u8::from(writer.is_some())]);
-            checkpoint.stage_tiles(leaves, chunk_byte_size, writer.as_deref(), &mut digest)?;
+            checkpoint.stage_tiles(parameters, chunk_byte_size, writer.as_deref(), &mut digest)?;
             Ok((checkpoint, writer))
-        },
-    );
+        });
     let agreement = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let (checkpoint, writer) = complete(&staging, "prepared", &agreement, multiprocessing, prepared)?;
 
     let written = match writer {
-        Some(writer) => checkpoint.write_tiles(leaves, chunk_byte_size, writer, multiprocessing),
+        Some(writer) => checkpoint.write_tiles(parameters, chunk_byte_size, writer, multiprocessing),
         None => format.write_from_checkpoint(directory, &checkpoint, chunk_byte_size, multiprocessing),
     };
     complete(&staging, "written", &agreement, multiprocessing, written)?;
@@ -81,43 +81,48 @@ impl<'o> ShardedCheckpoint<'o> {
     /// Derives all tile locations and selects one local replica of every tile assigned to this process.
     fn new(
         directory: &CheckpointPath,
-        leaves: &[(LeafMetadata, &'o Array)],
+        parameters: &[(ParameterMetadata, &'o Array)],
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
         digest: &mut Sha256,
     ) -> Result<Self, CheckpointError> {
         directory.create_directory()?;
         let process = multiprocessing.process_index();
-        let mut arrays = Vec::with_capacity(leaves.len());
-        let mut tiles = HashMap::with_capacity(leaves.len());
+        let mut arrays = Vec::with_capacity(parameters.len());
+        let mut tiles = HashMap::with_capacity(parameters.len());
         let mut offset = 0u64;
-        for (index, (metadata, array)) in leaves.iter().enumerate() {
+        for (index, (metadata, array)) in parameters.iter().enumerate() {
             let path = metadata.path();
             let name = path.to_string();
             if let Some(runtime) = array.session().distributed_runtime()
                 && (runtime.process_index() != process || runtime.process_count() != multiprocessing.process_count())
             {
-                return Err(leaf_error(path, "the saving processes must match the distributed XLA runtime"));
+                return Err(conversion_error(path, "the saving processes must match the distributed XLA runtime"));
             }
 
             let data_type = array.data_type();
             let width = ArrayAddressing::element_byte_width_for_data_type(data_type);
             if width == 0 || width > chunk_byte_size {
-                return Err(leaf_error(path, format!("cannot store `{data_type}` in {chunk_byte_size}-byte chunks")));
+                return Err(conversion_error(
+                    path,
+                    format!("cannot store `{data_type}` in {chunk_byte_size}-byte chunks"),
+                ));
             }
             if !array.sharding().holds_one_value_per_slice() {
-                return Err(leaf_error(path, "distributed saving requires a single value per slice"));
+                return Err(conversion_error(path, "distributed saving requires a single value per slice"));
             }
 
             let shape = array.shape();
-            let length = array.size_in_bytes().map_err(|error| leaf_error(path, error))?;
-            let end = offset.checked_add(length as u64).ok_or_else(|| leaf_error(path, "checkpoint size overflows"))?;
+            let length = array.size_in_bytes().map_err(|error| conversion_error(path, error))?;
+            let end = offset
+                .checked_add(length as u64)
+                .ok_or_else(|| conversion_error(path, "checkpoint size overflows"))?;
             arrays.push(ArrayDescriptor::new(&name, data_type, shape.as_slice(), offset..end));
             offset = end;
             digest.update(serde_json::to_vec(metadata).unwrap());
 
             // Wait for the entire producer, including empty shards and replicas that this process will not write.
-            array.block_until_ready().map_err(|error| leaf_error(path, error))?;
+            array.block_until_ready().map_err(|error| conversion_error(path, error))?;
             let mut seen = HashSet::new();
             let mut parts = Vec::new();
             for shard in array.shards() {
@@ -133,20 +138,23 @@ impl<'o> ShardedCheckpoint<'o> {
                     shard.device().process_index()
                 };
                 if owner >= multiprocessing.process_count() {
-                    return Err(leaf_error(path, format!("shard owner {owner} is not a participating process")));
+                    return Err(conversion_error(path, format!("shard owner {owner} is not a participating process")));
                 }
                 digest.update(serde_json::to_vec(&(owner, shard.slice())).unwrap());
 
                 let file = directory.join(format!("{index}-{}-{owner}", parts.len()));
                 let (_, block) =
-                    shard.descriptor().contiguous_inner_block(&shape).map_err(|error| leaf_error(path, error))?;
+                    shard.descriptor().contiguous_inner_block(&shape).map_err(|error| conversion_error(path, error))?;
                 let local = if owner != process {
                     None
                 } else if shard.is_addressable() {
                     Some(shard)
                 } else {
                     Some(array.addressable_shards().find(|local| local.slice() == shard.slice()).ok_or_else(|| {
-                        leaf_error(path, format!("process {process} has no local copy of shard {}", shard.index()))
+                        conversion_error(
+                            path,
+                            format!("process {process} has no local copy of shard {}", shard.index()),
+                        )
                     })?)
                 };
                 parts.push(Tile { file, local, slice: shard.slice(), block_bytes: block * width });
@@ -189,7 +197,7 @@ impl<'o> ShardedCheckpoint<'o> {
     /// Stages only arrays that cannot be written directly. A staged file holds one tile in dense logical order.
     fn stage_tiles(
         &self,
-        leaves: &[(LeafMetadata, &Array)],
+        parameters: &[(ParameterMetadata, &Array)],
         chunk_byte_size: usize,
         writer: Option<&dyn ShardWriter>,
         digest: &mut Sha256,
@@ -209,7 +217,7 @@ impl<'o> ShardedCheckpoint<'o> {
             for tile in &self.tiles[array.name()].1 {
                 let Some(shard) = tile.local else { continue };
                 let mut file = tile.file.writer()?;
-                read_tile(shard, &leaves[index].0, array.data_type(), chunk_byte_size, |_, bytes| {
+                read_tile(shard, &parameters[index].0, array.data_type(), chunk_byte_size, |_, bytes| {
                     file.write_all(bytes).map_err(|error| CheckpointError::from_io_error(tile.file.path(), error))
                 })?;
                 file.finish()?;
@@ -221,7 +229,7 @@ impl<'o> ShardedCheckpoint<'o> {
     /// Streams local tiles to their final ranges and distributes the chunks of staged arrays among the processes.
     fn write_tiles(
         &self,
-        leaves: &[(LeafMetadata, &Array)],
+        parameters: &[(ParameterMetadata, &Array)],
         chunk_byte_size: usize,
         mut writer: Box<dyn ShardWriter>,
         multiprocessing: &MultiprocessingOptions,
@@ -237,7 +245,7 @@ impl<'o> ShardedCheckpoint<'o> {
             let width = ArrayAddressing::element_byte_width_for_data_type(array.data_type());
             for tile in &self.tiles[array.name()].1 {
                 let Some(shard) = tile.local else { continue };
-                read_tile(shard, &leaves[index].0, array.data_type(), chunk_byte_size, |mut start, mut bytes| {
+                read_tile(shard, &parameters[index].0, array.data_type(), chunk_byte_size, |mut start, mut bytes| {
                     validate_chunk(array.data_type(), bytes)?;
                     while !bytes.is_empty() {
                         let offset = tile.global_offset(array.shape(), width, start);
@@ -387,7 +395,7 @@ fn complete<T>(
 /// Copies a tile in dense logical order, converting each chunk to the checkpoint byte order.
 fn read_tile(
     shard: &ArrayShard,
-    metadata: &LeafMetadata,
+    metadata: &ParameterMetadata,
     data_type: DataType,
     chunk_byte_size: usize,
     mut consume: impl FnMut(usize, &[u8]) -> Result<(), CheckpointError>,
@@ -397,25 +405,28 @@ fn read_tile(
     let width = ArrayAddressing::element_byte_width_for_data_type(data_type);
     let length = array_byte_count(data_type, shape.as_slice())
         .and_then(|count| usize::try_from(count).ok())
-        .ok_or_else(|| leaf_error(path, "shard byte count overflows"))?;
+        .ok_or_else(|| conversion_error(path, "shard byte count overflows"))?;
     let mut write = |start: usize, bytes: Vec<u8>, expected: usize| -> Result<(), CheckpointError> {
         if bytes.len() != expected {
-            return Err(leaf_error(path, format!("expected {expected} bytes from the device, got {}", bytes.len())));
+            return Err(conversion_error(
+                path,
+                format!("expected {expected} bytes from the device, got {}", bytes.len()),
+            ));
         }
         consume(start, &convert_byte_order(bytes, data_type))
     };
 
     if length <= chunk_byte_size {
-        write(0, shard.copy_to_host_bytes().map_err(|error| leaf_error(path, error))?, length)?;
+        write(0, shard.copy_to_host_bytes().map_err(|error| conversion_error(path, error))?, length)?;
     } else {
         // A partial read copies raw bytes. A packed, transposed or padded buffer needs a layout conversion that PJRT
         // only provides for whole-buffer copies.
-        let buffer = shard.buffer().ok_or_else(|| leaf_error(path, "missing device buffer"))?;
-        let specification = buffer.specification().map_err(|error| leaf_error(path, error))?;
-        if specification.layout != ryft_pjrt::Layout::dense_major_to_minor(shape.rank())
-            || buffer.on_device_size_in_bytes().map_err(|error| leaf_error(path, error))? != length
+        let buffer = shard.buffer().ok_or_else(|| conversion_error(path, "missing device buffer"))?;
+        let specification = buffer.specification().map_err(|error| conversion_error(path, error))?;
+        if specification.layout != Layout::dense_major_to_minor(shape.rank())
+            || buffer.on_device_size_in_bytes().map_err(|error| conversion_error(path, error))? != length
         {
-            return Err(leaf_error(path, "partial readback requires dense row-major device storage"));
+            return Err(conversion_error(path, "partial readback requires dense row-major device storage"));
         }
 
         let step = chunk_byte_size / width * width;
@@ -423,8 +434,8 @@ fn read_tile(
             let count = step.min(length - start);
             let bytes = buffer
                 .copy_raw_to_host(start, count)
-                .and_then(|event| event.r#await())
-                .map_err(|error| leaf_error(path, error))?;
+                .and_then(Event::r#await)
+                .map_err(|error| conversion_error(path, error))?;
             write(start, bytes, count)?;
         }
     }

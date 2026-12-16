@@ -7,49 +7,49 @@
 ---
 
 <p align="center">
-  Checkpointing for Model Parameters and Training State
+  Modular and customizable checkpointing support for Ryft
 </p>
 
 ---
 
 `ryft-checkpoints` is a checkpointing library for Ryft inspired by [Orbax](https://orbax.readthedocs.io/en/latest/). Use
-`save` and `load` to store and restore a parameter structure from [`ryft-core`][ryft-core]. A `Context` selects how to
-convert and store its leaves. To save other values alongside the parameters, give each value a name and a handler with
-`save_checkpointables`.
+`save` and `load` to store and restore a parameter structure from [`ryft-core`][ryft-core]. A `Context` pairs a
+`ParameterHandler` that converts individual parameters to and from host arrays with an `ArrayFormat` that stores the
+arrays. To save other values alongside the parameters, give each value a name and a handler with `save_checkpointables`.
 
 For a training run, `training::Checkpointer` manages one checkpoint per saved step. Its policies decide when to save and
 which steps to keep. You can save on a background thread and coordinate saves across processes. To start from released
 weights, use a manifest to verify the files and an importer to map their arrays to model parameters. The crate also
 provides codecs for packed `NVFP4` and `MXFP8` weights.
 
-The default configuration enables only `safetensors` and works with host arrays on the local file system. Its only Ryft
-dependency is `ryft-core`.
+The default configuration pairs `HostArrayHandler` with `SafetensorsFormat` on the local file system. It enables only
+the `safetensors` feature and depends on just one Ryft crate, `ryft-core`.
 
 - `safetensors` stores all arrays of a parameter structure in one file. Without this feature, pass an `ArrayFormat` to
   `Context::new` to select a format explicitly.
-- `xla` adds a dependency on [`ryft-xla`][ryft-xla]. Its leaf handler restores arrays onto a device mesh. A process
+- `xla` adds a dependency on [`ryft-xla`][ryft-xla]. `XlaArrayHandler` restores arrays onto a device mesh. A process
   barrier coordinates saves through the distributed XLA runtime. Each platform feature of `ryft-xla` (i.e., `cuda-12`,
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
-  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time. A
-  commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
+  Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
+  A commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
   backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
 - `zarr` stores the arrays of each parameter structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with
-  one array per leaf. Distributed saves can split arrays into chunks along any combination of dimensions.
+  one array per parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
 
 The `ryft` crate re-exports this library as `ryft::checkpoints` with the `checkpoints` feature, which includes
 safetensors support. Enable `object-store` or `zarr` for the corresponding storage options. Enabling both `checkpoints`
-and `xla` also enables the XLA leaf handler and process barrier.
+and `xla` also enables the XLA array handler and process barrier.
 
 ## Restoring Sharded Arrays
 
-Pass `XlaLeafHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
-sharding on each requested `ArrayType` or select it by parameter path with `XlaLeafHandler::with_shardings`. Without a
+Pass `XlaArrayHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
+sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Without a
 sharding, the handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
-each upload before reading the next chunk. `XlaLeafHandler::with_chunk_byte_size` limits each read and upload to 64 MiB
+each upload before reading the next chunk. `XlaArrayHandler::with_chunk_byte_size` limits each read and upload to 64 MiB
 by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers of
 that size. The whole parameter need not fit in host memory.
 
@@ -70,7 +70,7 @@ let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
 let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.process_count())?
     .with_barrier(barrier)
     .with_barrier_timeout(Some(Duration::from_secs(600)));
-let context = Context::new(XlaLeafHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
+let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
     .with_multiprocessing_options(processes);
 save(&path, &state, &SaveOptions::default(), &context)?;
 ```
@@ -96,9 +96,9 @@ If any chunk crosses a shard boundary, the processes stage just that array and d
 safetensors, the processes stage all arrays and the primary streams the single output file. Allow space for one extra
 copy of the staged arrays until the primary removes the temporary tiles before publication.
 
-`XlaLeafHandler::with_chunk_byte_size` bounds device readbacks and reads of staged data independently of the Zarr chunk
+`XlaArrayHandler::with_chunk_byte_size` bounds device readbacks and reads of staged data independently of the Zarr chunk
 size. A larger shard needs dense row-major device storage and a PJRT plugin that supports partial readback. Streaming to
-an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole leaf at
+an object store can also buffer one 64 MiB upload part per writer. A single-process save still copies one whole array at
 a time.
 
 ## Example
@@ -140,9 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // The leaves to import are described by a parameter structure of array specifications. `import_arrays` reads one
-    // array at a time, checks its type, and hands it to the last function, which decides where the leaf lives (e.g., it
-    // could upload the array to an accelerator and drop the host copy).
+    // Each specification names a stored array and gives its expected type. `import_arrays` reads and checks one array
+    // at a time. The last function keeps it on the host here, but could upload it to an accelerator instead.
     let specifications = checkpoint
         .arrays()
         .iter()
@@ -168,8 +167,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(state);
 
-    // Loading is driven by an abstract state, which has the structure of the state and an array type in place of every
-    // leaf. With `None` for the step, the latest checkpoint is loaded.
+    // The abstract state has the same structure as the saved state, with an array type for each parameter. Passing
+    // `None` for the step loads the latest checkpoint.
     let abstract_state = checkpoint
         .arrays()
         .iter()
@@ -182,10 +181,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 Every checkpoint is a directory of named checkpointables that is finalized atomically, so the run directory above holds
-`<step>/_CHECKPOINT_METADATA` and `<step>/state/` for each kept step. A real model describes its parameters as a struct
-that derives `Parameterized` instead of a map, and maps the array names of a released checkpoint to its leaves in an
-`Importer`. Checkpoints that are not tied to training steps are saved and loaded with the `save` and `load` functions,
-and `save_checkpointables` stores further named values (e.g., a JSON configuration) next to the parameters.
+`<step>/_CHECKPOINT_METADATA` and `<step>/state/` for each kept step. A model can use a struct that derives
+`Parameterized` and an `Importer` that maps stored array names to model parameters. Use `save` and `load` for
+checkpoints outside a training run and `save_checkpointables` to store additional named values (e.g., a JSON
+configuration).
 
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md

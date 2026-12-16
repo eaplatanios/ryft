@@ -65,8 +65,8 @@ pub enum CheckpointError {
     #[error("checkpoint barrier `{key}` failed: {message}")]
     Barrier { key: String, message: String },
 
-    #[error("failed to convert checkpoint leaf `{path}`: {message}")]
-    Leaf { path: String, message: String },
+    #[error("failed to convert checkpoint parameter `{path}`: {message}")]
+    ParameterConversion { path: String, message: String },
 
     #[error(transparent)]
     Codec(#[from] CodecError),
