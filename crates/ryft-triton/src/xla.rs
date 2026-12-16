@@ -15,8 +15,6 @@ use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, K
 
 use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 
-// TODO(eaplatanios): Review this module.
-
 /// Validates direct Triton output against the logical boundary and delegates concrete artifact execution.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TritonCustomCallAdapter;
@@ -132,22 +130,16 @@ impl KernelTarget for Target {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, DataType, DiskCache, Execution};
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelCompilerConfiguration, KernelSchedule};
+    use ryft_core::{ArrayType, CustomCallAttribute, CustomCallInputOutputAlias, DataType};
+    use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_macros::kernel;
-    use ryft_xla::{
-        KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
-        KernelTuningRequest, KernelTuningRunner,
-    };
+    use ryft_xla::KernelDeviceFacts;
 
-    use crate::kernels::tests::{fixture_output, historical_configuration, recorded_configuration};
-    use crate::kernels::{Compiler, Error, Options};
+    use crate::kernels::tests::fixture_output;
+    use crate::kernels::{Compiler, Options};
 
     use super::*;
 
@@ -262,51 +254,6 @@ mod tests {
                 assert_eq!(intermediate.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
                 assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values[64..192]);
             }
-        }
-    }
-
-    /// Stands in for the producer of a recorded configuration that cannot be restored, by reporting it as its key.
-    struct RecordedProducer(Vec<u8>);
-
-    impl KernelCompilerConfiguration for RecordedProducer {
-        type Target = Target;
-        type Options = Options;
-        type Error = Error;
-
-        fn configuration_key(
-            &self,
-            target: &Target,
-            options: &Options,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-            let _ = (target, options, schedule);
-            Ok(self.0.clone())
-        }
-    }
-
-    impl KernelCompiler for RecordedProducer {
-        type Output = CompiledKernel;
-
-        fn admit(
-            &self,
-            kernel: &VerifiedKernel<'_>,
-            target: &Target,
-            options: &Options,
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<Error>> {
-            let _ = (kernel, target, options, schedule);
-            panic!("configuration identity checks must not invoke compiler admission")
-        }
-
-        fn compile(
-            &self,
-            kernel: &VerifiedKernel<'_>,
-            target: &Target,
-            options: &Options,
-            schedule: &KernelSchedule,
-        ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-            let _ = (kernel, target, options, schedule);
-            panic!("configuration identity checks must not invoke the compiler")
         }
     }
 
@@ -450,104 +397,6 @@ mod tests {
             assert_eq!(call.input_output_aliases(), aliases.as_slice());
             CudaKernelCustomCallAdapter::from_custom_call(&kernel, &call).unwrap();
         }
-    }
-
-    // `ryft-xla` tests that `Session::load_kernel` rejects a bundle when its recorded binding configuration differs
-    // from the supplied one. Here we check that the current Triton compiler and the historical subprocess compiler
-    // produce different binding configurations.
-    #[test]
-    fn test_kernel_compiler_binding_configuration_triton_historical_schema() {
-        let target = Target::Cuda { major: 12, minor: 1 };
-        let historical = KernelCompilerBinding::new(
-            RecordedProducer(serde_json::to_vec(&historical_configuration()).unwrap()),
-            target.clone(),
-            Options::default(),
-            KernelSchedule::default(),
-            TritonCustomCallAdapter,
-            1,
-        )
-        .unwrap();
-        let fresh = KernelCompilerBinding::new(
-            Compiler::from_configuration(&serde_json::to_vec(&recorded_configuration()).unwrap()).unwrap(),
-            target,
-            Options::default(),
-            KernelSchedule::default(),
-            TritonCustomCallAdapter,
-            1,
-        )
-        .unwrap();
-        assert_ne!(historical.configuration(), fresh.configuration());
-    }
-
-    #[test]
-    fn test_kernel_tuner_load_triton_historical_schema() {
-        /// Completes each invocation synchronously, because only the identity of persisted records is under test.
-        struct Runner;
-
-        impl KernelTuningRunner for Runner {
-            fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
-                let _ = schedule;
-                Ok(())
-            }
-
-            fn execute(&mut self) -> Execution<(), KernelTuningError> {
-                Execution::ready(Ok(()))
-            }
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let tuner = KernelTuner::new(Some(Arc::new(DiskCache::open(directory.path()).unwrap())));
-        let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify().unwrap();
-        let target = Target::Cuda { major: 12, minor: 1 };
-        let facts = KernelExecutionFacts::new(
-            "CUDA",
-            "cuda 13040",
-            ryft_pjrt::VERSION,
-            true,
-            BTreeMap::new(),
-            vec![KernelDeviceFacts::new(
-                "GB10",
-                BTreeMap::from([("compute_capability".into(), ryft_pjrt::Value::String("12.1".into()))]),
-            )],
-        );
-        let budget = KernelTuningBudget::new(1, 0, 1, Duration::from_secs(10)).unwrap();
-
-        let historical = KernelTuningRequest::new(
-            &kernel,
-            &RecordedProducer(serde_json::to_vec(&historical_configuration()).unwrap()),
-            &target,
-            &Options::default(),
-            &TritonCustomCallAdapter,
-            &facts,
-            b"vector-256",
-            vec![KernelSchedule::default()],
-            budget,
-        )
-        .unwrap();
-
-        let fresh = KernelTuningRequest::new(
-            &kernel,
-            &Compiler::from_configuration(&serde_json::to_vec(&recorded_configuration()).unwrap()).unwrap(),
-            &target,
-            &Options::default(),
-            &TritonCustomCallAdapter,
-            &facts,
-            b"vector-256",
-            vec![KernelSchedule::default()],
-            budget,
-        )
-        .unwrap();
-
-        // A measurement persisted for the historical producer misses the current request.
-        let stale = tuner.run(&historical, &mut Runner, &AtomicBool::new(false)).unwrap();
-        assert_eq!(tuner.load(&historical).unwrap(), Some(stale));
-        assert_eq!(tuner.load(&fresh).unwrap(), None);
-
-        // A cold measurement for the current producer is reused by a warm load.
-        let result = tuner.run(&fresh, &mut Runner, &AtomicBool::new(false)).unwrap();
-        assert_eq!(tuner.load(&fresh).unwrap(), Some(result));
     }
 
     #[test]

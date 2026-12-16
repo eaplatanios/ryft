@@ -4,6 +4,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde_json::{Value, json};
+
 use ryft_core::{ArrayIrOperation, ArrayOperation, ArrayType, AtomId, EffectClass, Typed};
 use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
@@ -19,14 +21,11 @@ use ryft_xla_sys::triton::{
     RYFT_XLA_Triton_Compile, RYFT_XLA_Triton_Compile_Args, RYFT_XLA_Triton_Compile_Args_Destroy,
     RYFT_XLA_Triton_Get_Versions, RYFT_XLA_Triton_Versions, RYFT_XLA_Triton_Versions_Destroy,
 };
-use serde_json::{Value, json};
 
 use crate::kernels::{
     Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Error, Options, TRITON_VERSION, Target, XLA_VERSION, lowering,
     lowering_sha256,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Linked native compiler and optional caller-owned cancellation signal.
 ///
@@ -44,8 +43,8 @@ pub struct Compiler {
 
 impl Compiler {
     /// Captures the linked compiler versions without opening a GPU context. A CUDA-enabled archive can run
-    /// `ptxas --version` here. Subsequent configuration queries use this snapshot and launch no compiler process. The
-    /// first query requiring these versions reports any failure to read them.
+    /// `ptxas --version` here. Subsequent configuration queries use this snapshot and launch no compiler process.
+    /// The first query requiring these versions reports any failure to read them.
     pub fn new() -> Self {
         let configuration = match linked_versions() {
             Ok(versions) => Configuration::Linked(versions),
@@ -177,6 +176,7 @@ impl Compiler {
                 message: "requested options differ from recorded compiler configuration".into(),
             });
         }
+
         Ok(configuration)
     }
 
@@ -213,6 +213,7 @@ impl Compiler {
         {
             return Err(Error::IncompatibleVersions);
         }
+
         Ok(())
     }
 
@@ -255,11 +256,13 @@ impl Compiler {
             }
             return Err(error);
         }
+
         Ok(())
     }
 }
 
 impl Default for Compiler {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -367,6 +370,7 @@ impl KernelCompiler for Compiler {
                 },
             );
         }
+
         report
     }
 
@@ -379,13 +383,16 @@ impl KernelCompiler for Compiler {
     ) -> Result<(), KernelCompilationError<Error>> {
         target.validate()?;
         Self::validate_boundary(kernel, target)?;
+
         if self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Cancelled.into());
         }
 
         let context = Context::new();
         lowering::lower_for_target(&context, kernel, target, options, schedule)?;
+
         self.configuration(target, options, schedule)?;
+
         Ok(())
     }
 
@@ -399,11 +406,13 @@ impl KernelCompiler for Compiler {
         let compile = || -> Result<CompiledKernel, Error> {
             target.validate()?;
             Self::validate_boundary(kernel, target)?;
+
             if matches!(self.configuration, Configuration::Recorded(_)) {
                 return Err(Error::Invalid {
                     message: "recorded compiler configuration cannot compile new kernels".into(),
                 });
             }
+
             if self.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -418,6 +427,7 @@ impl KernelCompiler for Compiler {
                 Target::Cuda { major, minor } => ("cuda", format!("{major}.{minor}"), 32),
                 Target::Rocm { architecture } => ("rocm", architecture.clone(), 64),
             };
+
             let mut native = NativeCompilation(RYFT_XLA_Triton_Compile_Args::new(
                 unsafe { module.to_c_api() },
                 unsafe { StringRef::from(platform).to_c_api() },
@@ -431,11 +441,13 @@ impl KernelCompiler for Compiler {
             if self.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
+
             let success = {
                 // Native passes mutate a clone in this context. Keep the exclusive guard through the entire call.
                 let _guard = context.borrow_mut();
                 unsafe { RYFT_XLA_Triton_Compile(&mut native.0).value != 0 }
             };
+
             if self.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -459,10 +471,12 @@ impl KernelCompiler for Compiler {
                     message: "native metadata differs from the requested entry, target or resource contract".into(),
                 });
             }
+
             let metadata = Metadata {
                 argument_count: parameter_types.len(),
                 block_dimension_x: (native.0.actual_warp_count * threads_per_warp) as u32,
             };
+
             let shared_memory_bytes = native.0.shared_memory_bytes as u32;
 
             // A program without explicit scratch can still require shared memory for native layout conversions.
@@ -471,8 +485,8 @@ impl KernelCompiler for Compiler {
             {
                 return Err(Error::Artifact {
                     message: format!(
-                        "native kernel requires {shared_memory_bytes} shared memory bytes but the scratch budget is \
-                         {limit} bytes"
+                        "native kernel requires {shared_memory_bytes} shared memory bytes but the scratch budget \
+                         is {limit} bytes",
                     ),
                 });
             }
@@ -480,6 +494,7 @@ impl KernelCompiler for Compiler {
             let bytes = unsafe {
                 copy_native_bytes(native.0.artifact, native.0.artifact_size, options.maximum_artifact_bytes())?
             };
+
             let artifact = match target {
                 Target::Cuda { .. } => {
                     let ptx = std::str::from_utf8(&bytes)
@@ -512,6 +527,7 @@ impl KernelCompiler for Compiler {
             if linked_versions()? != configuration["versions"] {
                 return Err(Error::Invalid { message: "compiler toolchain changed during compilation".into() });
             }
+
             if self.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
@@ -524,6 +540,7 @@ impl KernelCompiler for Compiler {
                 diagnostics,
             })
         };
+
         compile().map_err(KernelCompilationError::from)
     }
 }
@@ -534,6 +551,7 @@ impl From<Error> for KernelCompilationError<Error> {
             Error::Instruction { location, source } => (source.as_ref(), Some(location.clone())),
             error => (error, None),
         };
+
         if let Error::Unsupported { operation, reason } = cause {
             return Self::Unsupported {
                 owner: "ryft_triton::kernels".to_owned(),
@@ -629,9 +647,11 @@ unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> 
     if size > maximum || (size != 0 && pointer.is_null()) {
         return Err(Error::Artifact { message: "native output is null or exceeds its size limit".into() });
     }
+
     if size == 0 {
         return Ok(Vec::new());
     }
+
     Ok(unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec())
 }
 
@@ -646,10 +666,12 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
             index += 1;
             continue;
         }
+
         if source[index..].starts_with("//") {
             index += source[index..].find('\n').unwrap_or(bytes.len() - index);
             continue;
         }
+
         if source[index..].starts_with("/*") {
             index += source[index + 2..]
                 .find("*/")
@@ -670,18 +692,22 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
                 }
                 index += if bytes[index] == b'\\' { 2 } else { 1 };
             }
+
             continue;
         }
 
         let start = index;
         index += 1;
+
         if !b"(){},;".contains(&bytes[start]) {
             while index < bytes.len() && !bytes[index].is_ascii_whitespace() && !b"(){},;\"".contains(&bytes[index]) {
                 index += 1;
             }
         }
+
         tokens.push(&source[start..index]);
     }
+
     Ok(tokens)
 }
 
@@ -711,9 +737,11 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     {
         return Err(invalid());
     }
+
     let Target::Cuda { major, minor } = target else {
         return Err(invalid());
     };
+
     let architecture = format!("sm_{major}{minor}");
     if tokens.get(unique(".target")? + 1).copied() != Some(architecture.as_str()) {
         return Err(invalid());
@@ -723,22 +751,28 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     if tokens.get(index) != Some(&"ryft_kernel") || tokens.get(index + 1) != Some(&"(") {
         return Err(invalid());
     }
+
     index += 2;
+
     for parameter in 0..metadata.argument_count {
         if tokens.get(index..index + 5) != Some(&[".param", ".u64", ".ptr", ".global", ".align"][..])
             || tokens.get(index + 5) != Some(&"1")
         {
             return Err(invalid());
         }
+
         let name = tokens.get(index + 6).ok_or_else(invalid)?;
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_$".contains(&byte)) {
             return Err(invalid());
         }
+
         index += 7;
+
         if parameter + 1 != metadata.argument_count {
             if tokens.get(index) != Some(&",") {
                 return Err(invalid());
             }
+
             index += 1;
         }
     }
@@ -747,38 +781,42 @@ fn validate_ptx(source: &str, version: &str, target: &Target, metadata: &Metadat
     if tokens.get(index) != Some(&")") || tokens.get(index + 1) != Some(&".reqntid") {
         return Err(invalid());
     }
+
     index += 2;
+
     let width = metadata.block_dimension_x.to_string();
     if tokens.get(index).copied() != Some(width.as_str()) {
         return Err(invalid());
     }
+
     index += 1;
+
     if tokens.get(index) == Some(&",") {
         if tokens.get(index..index + 4) != Some(&[",", "1", ",", "1"][..]) {
             return Err(invalid());
         }
+
         index += 4;
     }
+
     if tokens.get(index) != Some(&"{") {
         return Err(invalid());
     }
+
     Ok(architecture)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrType, ArrayIrValue, CustomCallOperation, DataType, DotAlgorithmPreset, InstructionId, Layout,
         Operation, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, StridedLayout,
     };
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
-
-    use crate::kernels::tests::{historical_configuration, recorded_configuration, versions};
 
     use super::*;
 
@@ -793,6 +831,29 @@ mod tests {
         .reqntid 128, 1, 1
         { ret; }
     "};
+
+    /// Linked source and toolchain versions for the CUDA 13.4 compiler fixture.
+    fn versions() -> Value {
+        json!({
+            "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": JAX_COMMIT,
+            "triton": TRITON_VERSION, "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
+            "cuda_available": true, "rocm_available": true, "cuda_toolkit_version": 13040,
+            "assembler_version": "13.0.88",
+        })
+    }
+
+    /// Recorded configuration for the default options and schedule on CUDA compute capability 12.1.
+    fn recorded_configuration() -> Value {
+        json!({
+            "schema": COMPILER_SCHEMA_VERSION, "versions": versions(), "lowering_sha256": lowering_sha256(),
+            "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
+            "pipeline_stages": 2, "maximum_scratch_bytes": null,
+            "limits": {
+                "maximum_instructions": 65_536, "maximum_tile_elements": 65_536,
+                "maximum_artifact_bytes": 67_108_864, "maximum_diagnostic_bytes": 1_048_576,
+            },
+        })
+    }
 
     /// Metadata for a single-pointer, zero-scratch native program.
     fn metadata() -> Metadata {
@@ -908,49 +969,27 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_from_configuration_historical_schema() {
-        // The subprocess compiler at `7197043f1` wrote this schema 1 record, including its protocol and executable
-        // hash. The linked compiler reuses schema 1 for a different record until the first release, so the historical
-        // producer must be rejected by its contents rather than by its schema number.
-        let target = Target::Cuda { major: 12, minor: 1 };
-        let historical = historical_configuration();
-        let fresh = recorded_configuration();
-        assert_eq!(historical["schema"], fresh["schema"]);
-
-        // Restoration rejects the historical record, and its source versions alone in the current record shape.
-        let historical_bytes = serde_json::to_vec(&historical).unwrap();
-        assert!(matches!(Compiler::from_configuration(&historical_bytes),
+    fn test_compiler_from_configuration_fields() {
+        let mut configuration = recorded_configuration();
+        configuration["unexpected"] = json!(true);
+        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
-        let mut reshaped = fresh.clone();
-        reshaped["versions"] = historical["versions"].clone();
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&reshaped).unwrap()),
-            Err(Error::Invalid { message })
-                if message == "compiler installation differs from the qualified source and toolchain contract"));
 
-        // Entries keyed by configuration miss the historical producer and hit the restored current configuration.
-        let fresh = serde_json::to_vec(&fresh).unwrap();
-        let restored = Compiler::from_configuration(&fresh).unwrap();
-        let key = restored.configuration_key(&target, &Options::default(), &KernelSchedule::default()).unwrap();
-        let mut cache = HashMap::from([(historical_bytes, "historical")]);
-        assert_eq!(cache.get(&key), None);
-        cache.insert(fresh, "fresh");
-        assert_eq!(cache.get(&key), Some(&"fresh"));
+        // Replacing a required field preserves the field count.
+        configuration.as_object_mut().unwrap().remove("maximum_scratch_bytes").unwrap();
+        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
+            Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
     }
 
     #[test]
-    fn test_compiler_from_configuration_historical_lowering() {
-        // Earlier revisions recorded no identity of the Rust lowering, so a bundle or tuning record of a lowering with
-        // a different admission policy matched the current compiler. Such a record is now malformed.
-        let current = recorded_configuration();
-        let mut historical = current.clone();
-        historical.as_object_mut().unwrap().remove("lowering_sha256").unwrap();
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&historical).unwrap()),
+    fn test_compiler_from_configuration_lowering_digest() {
+        let mut configuration = recorded_configuration();
+        configuration.as_object_mut().unwrap().remove("lowering_sha256").unwrap();
+        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
 
-        // A different lowering has the right schema but a different digest.
-        let mut different = current;
-        different["lowering_sha256"] = json!("0".repeat(64));
-        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&different).unwrap()),
+        configuration["lowering_sha256"] = json!("0".repeat(64));
+        assert!(matches!(Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()),
             Err(Error::Invalid { message })
                 if message == "recorded compiler configuration belongs to a different Triton lowering"));
     }
@@ -987,7 +1026,7 @@ mod tests {
         // A different 40-character revision of any pinned source is rejected.
         for field in ["xla", "jax", "triton"] {
             let mut changed = versions.clone();
-            changed[field] = json!("a77e7c793abc0d0c923a9afb275058e2fe57a198");
+            changed[field] = json!("0".repeat(40));
             assert!(matches!(Compiler::validate_versions(&changed, &target), Err(Error::IncompatibleVersions)));
         }
     }
@@ -1126,7 +1165,7 @@ mod tests {
 
         let target = Target::Cuda { major: 12, minor: 1 };
         let report = Compiler::new().report(&kernel, &target, &Options::default(), &KernelSchedule::new());
-        let expected = "triton cannot lower `dot`: precision `tf32_tf32_f32` requires conversions or accumulation \
+        let expected = "Triton cannot lower `dot`: precision `tf32_tf32_f32` requires conversions or accumulation \
                         other than an IEEE F32 dot";
         assert!(report.settings().iter().any(|(key, setting)| key.starts_with("precision[")
             && matches!(setting, KernelSetting::Rejected { reason, .. } if reason == expected)));

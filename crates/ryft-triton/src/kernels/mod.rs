@@ -13,22 +13,21 @@
 //! Execution uses the corresponding platform runtime. To check compatibility at deployment without probing the native
 //! toolchain, pass the [configuration key](CompiledKernel::configuration_key) to [`Compiler::from_configuration`].
 
-use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
-use ryft_kernels::{KERNEL_ANALYSIS_SHA256, KernelInstructionLocation};
-use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use ryft_core::{ArrayType, InstructionId, ProgramError, Provenance, TypeError};
+use ryft_kernels::{KERNEL_ANALYSIS_SHA256, KernelInstructionLocation};
+use ryft_macros::sources_sha256;
 
 /// Configuration, portable admission, native compilation and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("{source} at {location}")]
     Instruction {
-        /// Exact instruction and its recorded source scopes.
         location: KernelInstructionLocation,
 
-        /// Original compiler diagnostic.
         #[source]
         source: Box<Self>,
     },
@@ -36,28 +35,19 @@ pub enum Error {
     #[error("invalid Triton configuration: {message}")]
     Invalid { message: String },
 
-    #[error("triton compiler is unavailable: {message}")]
+    #[error("Triton compiler is unavailable: {message}")]
     Unavailable { message: String },
 
     #[error("compiler installation differs from the qualified source and toolchain contract")]
     IncompatibleVersions,
 
-    #[error("triton cannot lower `{operation}`: {reason}")]
-    Unsupported {
-        /// Canonical operation name.
-        operation: &'static str,
+    #[error("Triton cannot lower `{operation}`: {reason}")]
+    Unsupported { operation: &'static str, reason: String },
 
-        /// Missing semantic contract.
-        reason: String,
-    },
+    #[error("Triton compilation failed: {message}")]
+    Compilation { message: String },
 
-    #[error("triton compilation failed: {message}")]
-    Compilation {
-        /// Bounded native diagnostics.
-        message: String,
-    },
-
-    #[error("triton compilation cancelled")]
+    #[error("Triton compilation cancelled")]
     Cancelled,
 
     #[error("invalid Triton artifact: {message}")]
@@ -103,12 +93,10 @@ impl Error {
     }
 }
 
-mod compiler;
-mod lowering;
+pub mod compiler;
+pub mod lowering;
 
 pub use compiler::Compiler;
-
-// TODO(eaplatanios): Review this module.
 
 /// Returns the hexadecimal SHA-256 digest of the production Rust tokens in this compiler and the
 /// [shared kernel analyses](KERNEL_ANALYSIS_SHA256). Both digests ignore comments and whitespace between tokens.
@@ -129,8 +117,8 @@ pub fn lowering_sha256() -> String {
 /// Version of the typed lowering, native bridge and physical argument contract.
 ///
 /// This version stays at 1 until the first release of this crate, and unreleased format changes reuse it. Recorded
-/// configurations from earlier development builds are rejected by their contents (e.g., their source revisions), not by
-/// this number. After the first release, every incompatible change to the recorded configuration increments it.
+/// configurations from earlier development builds are rejected by their contents (e.g., their source revisions), not
+/// by this number. After the first release, every incompatible change to the recorded configuration increments it.
 pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 
 /// Source revision that owns the native pipeline and its Triton patches.
@@ -179,8 +167,8 @@ impl Target {
 
 /// Compiler options for a [`Target`]. The warp count affects generated code. The size limits can change whether
 /// admission or compilation succeeds, so the [configuration key](CompiledKernel::configuration_key) records them
-/// alongside the warp count. The [schedule](ryft_kernels::KernelSchedule) selects the pipeline depth, which defaults to
-/// two stages.
+/// alongside the warp count. The [schedule](ryft_kernels::KernelSchedule) selects the pipeline depth, which defaults
+/// to two stages.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Requested warps per program. Native compilation may require additional warps.
@@ -209,7 +197,6 @@ impl Options {
         if !matches!(count, 1 | 2 | 4 | 8) {
             return Err(Error::Invalid { message: "warp count must be one, two, four or eight".into() });
         }
-
         self.warp_count = count;
         Ok(self)
     }
@@ -228,18 +215,17 @@ impl Options {
         if instructions == 0 || tile_elements == 0 || instructions > 1_000_000 || tile_elements > 1_048_576 {
             return Err(Error::Invalid {
                 message: "construction limits must be positive and at most one million instructions \
-                          and 1048576 tile elements"
+                          and 1,048,576 tile elements"
                     .into(),
             });
         }
-
         self.maximum_instructions = instructions;
         self.maximum_tile_elements = tile_elements;
         Ok(self)
     }
 
-    /// Limits the native artifact and diagnostic sizes in bytes. The defaults are 64 MiB for the artifact and 1 MiB for
-    /// diagnostics. Exceeding either limit during native compilation fails the request.
+    /// Limits the native artifact and diagnostic sizes in bytes. The defaults are 64 MiB for the artifact and 1 MiB
+    /// for diagnostics. Exceeding either limit during native compilation fails the request.
     ///
     /// # Errors
     ///
@@ -256,39 +242,44 @@ impl Options {
                     .into(),
             });
         }
-
         self.maximum_artifact_bytes = artifact_bytes;
         self.maximum_diagnostic_bytes = diagnostic_bytes;
         Ok(self)
     }
 
     /// Returns the requested number of warps per program.
+    #[inline]
     pub fn warp_count(&self) -> u32 {
         self.warp_count
     }
 
     /// Returns the work budget described by [`Self::with_construction_limits`].
+    #[inline]
     pub fn maximum_instructions(&self) -> usize {
         self.maximum_instructions
     }
 
     /// Returns the physical tile element limit.
+    #[inline]
     pub fn maximum_tile_elements(&self) -> usize {
         self.maximum_tile_elements
     }
 
     /// Returns the maximum artifact size in bytes.
+    #[inline]
     pub fn maximum_artifact_bytes(&self) -> usize {
         self.maximum_artifact_bytes
     }
 
     /// Returns the diagnostic capture limit in bytes.
+    #[inline]
     pub fn maximum_diagnostic_bytes(&self) -> usize {
         self.maximum_diagnostic_bytes
     }
 }
 
 impl Default for Options {
+    #[inline]
     fn default() -> Self {
         Self {
             warp_count: 4,
@@ -331,26 +322,31 @@ pub struct CompiledKernel {
 
 impl CompiledKernel {
     /// Returns the concrete artifact used by its platform launcher.
+    #[inline]
     pub fn artifact(&self) -> &Artifact {
         &self.artifact
     }
 
     /// Returns logical parameter types in physical argument order.
+    #[inline]
     pub fn parameter_types(&self) -> &[ArrayType] {
         &self.parameter_types
     }
 
     /// Returns the portable definition identity.
+    #[inline]
     pub fn semantic_key(&self) -> &str {
         &self.semantic_key
     }
 
     /// Returns exact compiler, target, options and schedule identity.
+    #[inline]
     pub fn configuration_key(&self) -> &[u8] {
         &self.configuration_key
     }
 
     /// Returns the compiler's bounded diagnostics.
+    #[inline]
     pub fn diagnostics(&self) -> &str {
         &self.diagnostics
     }
@@ -359,52 +355,13 @@ impl CompiledKernel {
 #[cfg(test)]
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::DataType;
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
-    use serde_json::{Value, json};
 
     use super::*;
-
-    /// Recorded schema 1 configuration of the subprocess compiler at `7197043f1`, including its protocol and executable
-    /// hash. The linked compiler reuses schema 1 for a different record until the first release.
-    pub(crate) fn historical_configuration() -> Value {
-        json!({
-            "schema": 1,
-            "versions": {
-                "schema": 1, "protocol": 1, "xla": "eb6b90ed013f511eca088c52f541f3c0819f919e",
-                "jax": "a7606f995e1a92707cbeb257e487fa53e7abe84b", "triton": "a77e7c793abc0d0c923a9afb275058e2fe57a198",
-                "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
-                "cuda_toolkit_version": 13020, "assembler_version": "13.0.88",
-            },
-            "executable_sha256": "a".repeat(64), "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
-            "pipeline_stages": 2, "maximum_scratch_bytes": null,
-        })
-    }
-
-    /// Linked source and toolchain versions for the CUDA 13.4 compiler fixture.
-    pub(super) fn versions() -> Value {
-        json!({
-            "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": ryft_xla_sys::JAX_COMMIT,
-            "triton": TRITON_VERSION, "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
-            "cuda_available": true, "rocm_available": true, "cuda_toolkit_version": 13040,
-            "assembler_version": "13.0.88",
-        })
-    }
-
-    /// Recorded configuration for the default options and schedule on CUDA compute capability 12.1.
-    pub(crate) fn recorded_configuration() -> Value {
-        json!({
-            "schema": COMPILER_SCHEMA_VERSION, "versions": versions(), "lowering_sha256": lowering_sha256(),
-            "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
-            "pipeline_stages": 2, "maximum_scratch_bytes": null,
-            "limits": {
-                "maximum_instructions": 65_536, "maximum_tile_elements": 65_536,
-                "maximum_artifact_bytes": 67_108_864, "maximum_diagnostic_bytes": 1_048_576,
-            },
-        })
-    }
 
     /// Constructs CUDA metadata for the supplied logical boundary without invoking a compiler or GPU runtime.
     pub(crate) fn fixture_output(semantic_key: String, parameter_types: Vec<ArrayType>) -> CompiledKernel {
@@ -497,7 +454,7 @@ pub(crate) mod tests {
                 Options::default().with_construction_limits(instructions, elements),
                 Err(Error::Invalid { message })
                     if message == "construction limits must be positive and at most one million instructions \
-                                   and 1048576 tile elements"
+                                   and 1,048,576 tile elements"
             ));
         }
     }
