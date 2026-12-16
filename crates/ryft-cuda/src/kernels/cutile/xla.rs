@@ -4,9 +4,10 @@
 //! [`CuTileCustomCallAdapter`] validates logical array types and kernel identity against the [`VerifiedKernel`]
 //! boundary and delegates custom call construction and payload persistence to [`CudaKernelCustomCallAdapter`].
 //! A [`KernelCompilerBinding`](ryft_xla::KernelCompilerBinding) checks the [`Target`] against live
-//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. When embedding
-//! an artifact directly, use [`KernelTarget::admit_execution`] to check those facts before execution. The
-//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`](crate::xla::runtime_provider)
+//! [`KernelExecutionFacts`], requiring an exact compute capability match on every device. The binding
+//! supplies a private CUDA launcher for locally compiled kernels. When embedding an artifact directly,
+//! use [`KernelTarget::admit_execution`] to check those facts before execution. The
+//! [`CudaKernelLauncher`](crate::CudaKernelLauncher) used by [`runtime_provider`]
 //! accepts ordinary cubins on the same major revision with an equal or newer minor revision.
 //!
 //! Direct manifest restoration via [`CompiledKernel::from_manifest`] validates the recorded compiler configuration and

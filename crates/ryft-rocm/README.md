@@ -121,7 +121,7 @@ call. The JSON payload and the raw image each have a 64 MiB limit. Decimal encod
 limit even if the image fits.
 
 For ordinary `#[kernel]` calls, enable `triton,rocm-10` on `ryft`. The [Triton][ryft-triton] compiler binding supplies
-the ROCm launcher automatically. This example selects a `gfx942` device. Use the architecture of your GPU.
+the ROCm launcher automatically. This example targets `gfx942`. Use the architecture of your GPU.
 
 ```rust,no_run
 use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};

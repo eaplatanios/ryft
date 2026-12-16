@@ -9,8 +9,8 @@
 //!
 //! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
 //! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
-//! a custom call. The resulting program uses the same executable caching, persistence, and PJRT completion fences
-//! as other XLA programs. A live [`Session`](crate::Session) can also execute the call directly.
+//! a custom call. The resulting program shares the in-memory cache and PJRT completion fences of other XLA
+//! programs. A live [`Session`](crate::Session) can also execute the call directly.
 //!
 //! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
 //! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
@@ -40,14 +40,15 @@
 //! order. Give a gathered input or multicast output a replicated result sharding on the participant axis. A result
 //! that varies by rank needs a sharded result on that axis.
 //!
-//! Platform crates also supply the [`RuntimeProvider`](crate::RuntimeProvider) implementations that execute their
-//! custom calls. Register the platform's provider, such as `ryft_cuda::xla::runtime_provider`, with
-//! [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider) when configuring the session.
+//! A compiler binding can supply a private [`KernelRuntime`] for locally compiled calls. The session initializes
+//! it on first use. Programs using it skip persistent caching and artifact exchange because the launcher cannot
+//! authenticate restored native code. To execute trusted [`KernelCustomCall`]s or restore serialized executables,
+//! register the platform's provider with [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider).
 //!
 //! ## Example
 //!
-//! Given a portable kernel with at least one array input and a session configured with the corresponding runtime
-//! provider, stage a function, compile it for the selected mesh, and await its outputs.
+//! Given a portable kernel with at least one array input, stage a function, compile it for the selected mesh,
+//! and await its outputs. The binding supplies the launcher when the target requires one.
 //!
 //! ```no_run
 //! # use ryft_core::{DeviceMesh, StagedFunction};

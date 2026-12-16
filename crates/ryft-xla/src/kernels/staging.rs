@@ -1633,10 +1633,10 @@ impl<T: KernelTarget> KernelTarget for Arc<T> {
 
 /// One explicitly enabled compiler and its custom call adapter, selected by the enclosing XLA compilation options.
 ///
-/// The binding uses its extension family identity, complete configuration key, and verification budget for equality
-/// and hashing. It owns no executable, runtime registry, or cache. Each selection revalidates the current attached
-/// body, checks the compiler and adapter configurations against the keys captured at binding time before and after
-/// their use, and propagates failures to the caller.
+/// Equality and hashing include the extension family, complete configuration key, verification budget and availability
+/// of a private runtime. The binding owns no executable, runtime registry, or cache. Each selection revalidates the
+/// current attached body, checks the compiler and adapter configurations against the keys captured at binding time
+/// before and after their use, and propagates failures to the caller.
 #[derive(Clone)]
 pub struct KernelCompilerBinding {
     /// Optional local runtime, checked against the compiler and adapter before type erasure.
@@ -1843,7 +1843,8 @@ impl KernelCompilerBinding {
         })
     }
 
-    /// Returns the runtime for this producer. The caller must still check the provenance of the entire program.
+    /// Returns the private runtime available for locally compiled kernels. The session checks the entire program
+    /// before using it. A returned runtime cannot be installed as a session-wide [`RuntimeProvider`].
     #[inline]
     pub fn runtime(&self) -> Option<&KernelRuntime> {
         self.runtime.as_ref()

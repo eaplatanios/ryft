@@ -848,8 +848,13 @@ mod tests {
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
     use ryft_macros::kernel;
 
+    #[cfg(all(feature = "xla", any(feature = "cuda", feature = "rocm")))]
+    use ryft_xla::{KernelCallError, KernelCompilerBinding, KernelCustomCallAdapter};
+
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::tests::native_targets;
+    #[cfg(all(feature = "xla", any(feature = "cuda", feature = "rocm")))]
+    use crate::xla::TritonCustomCallAdapter;
 
     use super::*;
 
@@ -1086,6 +1091,48 @@ mod tests {
                 Err(KernelCompilationError::Compiler(Error::Invalid { message }))
                     if message == "requested options differ from recorded compiler configuration",
             ));
+        }
+    }
+
+    #[cfg(all(feature = "xla", any(feature = "cuda", feature = "rocm")))]
+    #[test]
+    fn test_compiler_binding_runtime() {
+        // Even a delegating adapter with the same configuration can substitute arbitrary code in its output.
+        struct OtherAdapter;
+
+        impl KernelCustomCallAdapter<CompiledKernel> for OtherAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+                TritonCustomCallAdapter.configuration_key()
+            }
+
+            fn custom_call(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                output: &CompiledKernel,
+            ) -> Result<CustomCallOperation, KernelCallError> {
+                TritonCustomCallAdapter.custom_call(kernel, output)
+            }
+        }
+
+        let compiler = Compiler { configuration: Configuration::Linked(versions()), cancellation: Arc::default() };
+        for target in native_targets() {
+            let schedule = KernelSchedule::default();
+            let options = Options::default();
+            let binding = KernelCompilerBinding::new(
+                compiler.clone(),
+                target.clone(),
+                options.clone(),
+                schedule,
+                TritonCustomCallAdapter,
+                1,
+            )
+            .unwrap();
+            let other =
+                KernelCompilerBinding::new(compiler.clone(), target, options, schedule, OtherAdapter, 1).unwrap();
+            assert_eq!(binding.configuration(), other.configuration());
+            assert!(binding.runtime().is_some());
+            assert!(other.runtime().is_none());
+            assert_ne!(binding, other);
         }
     }
 

@@ -104,12 +104,9 @@ fn multiply(left: &Array, right: &Array) -> Array {
 
 #[kernel(extension = GpuOperation)]
 fn product(
-    #[input(data_type = BF16, rank = 2)]
-    left: &Array,
-    #[input(data_type = BF16, rank = 2)]
-    right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])]
-    output: &mut Array,
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
 ) {
     output.store(multiply(left.load(), right.load()));
 }
@@ -193,12 +190,7 @@ use ryft::{ArrayIrType, ArrayType, ProgramError, ProjectedValue, StagingContext,
 
 type Matrix<C> = ProjectedValue<ArrayType, Tracer<C>>;
 
-fn sum_products<C>(
-    a: &Matrix<C>,
-    b: &Matrix<C>,
-    c: &Matrix<C>,
-    d: &Matrix<C>,
-) -> Result<Matrix<C>, ProgramError>
+fn sum_products<C>(a: &Matrix<C>, b: &Matrix<C>, c: &Matrix<C>, d: &Matrix<C>) -> Result<Matrix<C>, ProgramError>
 where
     C: StagingContext<Type = ArrayIrType, Operation = KernelOperation<GpuOperation>>,
 {
