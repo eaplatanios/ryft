@@ -51,26 +51,98 @@ reuse the captured versions.
 
 ### Compiling a Kernel
 
-The following kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the
-remaining 21 positions with zeros, and the masked store writes only the 235 valid results.
+On Linux with a [supported NVIDIA GPU](#supported-contract), put the following example in `src/main.rs` and run
+`XLA_FLAGS=--xla_gpu_enable_command_buffer= cargo run`. The flag disables XLA command buffer recording to keep the CUDA
+context free of graph capture during execution and cleanup.
+
+The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining 21
+positions with zeros, and the masked store writes only the 235 valid results.
 
 ```rust,no_run
-use ryft::kernels::KernelSchedule;
+use ryft::cuda::xla::{DeviceExtension, runtime_provider};
+use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
 use ryft::triton::kernels::{Compiler, Options, Target};
-use ryft::{ArrayType, DataType, kernel};
+use ryft::triton::xla::TritonCustomCallAdapter;
+use ryft::xla::{
+    FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, RuntimeExtensions, Session, SessionCompilationOptions,
+};
+use ryft::{Array, Device, kernel};
 
 #[kernel]
 fn square(
-    #[input(data_type = F32, rank = 1)]
-    samples: &Array,
-    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)]
-    squares: &mut Array,
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
 ) {
     let [i] = squares.tile_index();
     let tiles = samples.tiles([256]).pad(0.0);
     let tile = tiles.load([i]);
     squares.store(tile * tile);
 }
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Platform::Cuda.client(None)?;
+    let device = client.addressable_devices()?.into_iter().next().ok_or("no CUDA device available")?;
+    let capability = device.cuda_compute_capability()?;
+    let binding = KernelCompilerBinding::new(
+        Compiler::new(),
+        Target::Cuda { major: capability.major(), minor: capability.minor() },
+        Options::default(),
+        KernelSchedule::default(),
+        TritonCustomCallAdapter,
+        DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+    )?;
+
+    // SAFETY: This session runs only the local compiler's code for `square` with its declared buffer ABI.
+    // The example controls the CUDA context, excludes graph capture and waits for the result before teardown.
+    let provider = unsafe { runtime_provider() };
+    let session = Session::builder()
+        .client(client)
+        .runtime_extensions(RuntimeExtensions::new().with_provider(provider)?)
+        .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(binding))
+        .build()?;
+
+    let samples = Array::vector((0..1003).map(|i| i as f32).collect())?;
+    let expected = square(&samples)?;
+    let input = session.place(samples, PlacementOptions::to(Device::from_pjrt(&device)?))?;
+    let output = square(&input)?;
+    assert_eq!(output.copy_to_host()?, expected);
+    Ok(())
+}
+```
+
+`square(&samples)` runs the reference interpreter on a host `Array`. `session.place` copies the samples to the first
+available CUDA device. The example uses that device's compute capability to select the Triton target. Calling
+`square(&input)` on the resulting `ryft::xla::Array` compiles the kernel with Triton and runs it on the GPU.
+`copy_to_host` waits for the result and copies it back so the assertion can compare all 1,003 values.
+
+Change `0..1003` to `0..1024` and run the example again. The grid still has four tiles, but every position in the last
+tile now holds a sample.
+
+### Selecting Triton for XLA
+
+`KernelCompilerBinding::new` pairs the Triton compiler, target, options and schedule with `TritonCustomCallAdapter`,
+which embeds the generated code in an XLA custom call. The last argument, `maximum_programs`, limits the verifier's
+work. `SessionCompilationOptions::with_kernel_compiler_binding` selects Triton for the session. Use
+`CompilationOptions::with_kernel_compiler_binding` to override that choice for a single compilation.
+
+The session's `RuntimeExtensions` supply the provider that launches the kernel. The example installs
+`ryft::cuda::xla::runtime_provider` for [CUDA][cuda-adapter]. For [ROCm][rocm-adapter], enable `triton,rocm-10` instead,
+select `Platform::Rocm`, use `Target::Rocm` with the GPU's architecture and install `ryft::rocm::xla::runtime_provider`.
+The portable `#[kernel]` definition stays the same.
+
+Only install a provider if you control every submitted kernel and its buffer ABI, including those in restored
+executables. Keep external resources alive until device work finishes, even after an error. Coordinate all users of
+shared contexts to exclude graph capture during launch and cleanup, including session teardown.
+
+### Compiling Without a GPU
+
+To compile without a GPU, keep the `square` definition and replace the imports and `main` with the code below. This
+version targets CUDA compute capability `12.1` directly. It needs a CUDA archive and the type and shape of `samples`.
+
+```rust,no_run
+use ryft::kernels::KernelSchedule;
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::{ArrayType, DataType, kernel};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let samples = ArrayType::new_static(DataType::F32, [1003]);
@@ -86,24 +158,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Only the type and shape of `samples` are fixed. Its values can vary by launch. The compiled kernel owns the artifact and
-records the input and output buffer types in launch order. Inspect the code with `compiled.artifact()`.
-
-Change the input extent from `1003` to `1024` and compile again. The grid still has four tiles, but every position in
-the last tile now holds a sample.
-
-### Selecting Triton for XLA
-
-Use `ryft::xla::KernelCompilerBinding::new` to bind the compiler, target, options and schedule from the example to
-`ryft::triton::xla::TritonCustomCallAdapter`. The last argument, `maximum_programs`, limits the verifier's work. Select
-the binding with `CompilationOptions::with_kernel_compiler_binding`. The `#[kernel]` definition uses portable
-`ryft::kernels` operations on both targets. It needs no Triton or AMD extensions.
-
-To execute the artifact, add the provider for [CUDA][cuda-adapter] or [ROCm][rocm-adapter]
-to the session's `RuntimeExtensions`. Call `unsafe { ryft::cuda::xla::runtime_provider() }` or
-`unsafe { ryft::rocm::xla::runtime_provider() }` only if you control all submitted kernels and their buffer ABIs,
-including those in restored executables. Keep external resources alive until device work finishes, even after an error.
-Coordinate all users of shared contexts to exclude graph capture during launch and cleanup, including session teardown.
+The compiled kernel owns the artifact and records the input and output buffer types in launch order. Inspect the
+generated code with `compiled.artifact()`. The sample values can change on every launch.
 
 ## Supported Contract
 
