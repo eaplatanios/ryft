@@ -2155,9 +2155,12 @@ dependencies = [
 name = "ryft-xla"
 version = "0.0.2"
 dependencies = [
+ "getrandom 0.4.1",
  "half",
  "hex",
+ "hmac",
  "indoc",
+ "libc",
  "libloading 0.9.1",
  "num-complex",
  "pretty_assertions",

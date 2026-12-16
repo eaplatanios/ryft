@@ -111,6 +111,17 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
             .with_attribute("ryft.triton.schema", i64::from(COMPILER_SCHEMA_VERSION))
             .with_attribute("ryft.triton.configuration", hex::encode(Sha256::digest(output.configuration_key()))))
     }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_>, call: &CustomCallOperation) -> bool {
+        match call.target_name() {
+            #[cfg(feature = "cuda")]
+            CUDA_KERNEL_CUSTOM_CALL_TARGET => CudaKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok(),
+            #[cfg(feature = "rocm")]
+            ROCM_KERNEL_CUSTOM_CALL_TARGET => RocmKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok(),
+            _ => false,
+        }
+    }
 }
 
 impl KernelTarget for Target {
@@ -372,6 +383,7 @@ mod tests {
         let compiled = fixture_output(definition.semantic_key().unwrap(), vec![r#type; 3]);
         let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
         assert_eq!(operation.target_name(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
+        assert!(TritonCustomCallAdapter.accepts_cached_call(&verified, &operation));
         assert_eq!(
             &operation.attributes()[operation.attributes().len() - 2..],
             &[
@@ -416,6 +428,7 @@ mod tests {
             let compiled =
                 compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
             let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
+            assert!(TritonCustomCallAdapter.accepts_cached_call(&verified, &operation));
             match compiled.artifact() {
                 #[cfg(feature = "cuda")]
                 Artifact::Cuda(_) => {

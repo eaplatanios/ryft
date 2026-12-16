@@ -74,6 +74,12 @@ impl<E: CuTileExtension> KernelCustomCallAdapter<CompiledKernel, E> for CuTileCu
             .with_assertions(assertions)
             .custom_call(kernel, output.artifact())
     }
+
+    #[inline]
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, E>, call: &CustomCallOperation) -> bool {
+        call.target_name() == CUDA_KERNEL_CUSTOM_CALL_TARGET
+            && CudaKernelCustomCallAdapter::from_custom_call(kernel, call).is_ok()
+    }
 }
 
 impl KernelTarget for Target {
@@ -204,6 +210,7 @@ mod tests {
         let custom_call =
             KernelCustomCall::from_output(&verified, output.configuration_key(), &output, &CuTileCustomCallAdapter)
                 .unwrap();
+        assert!(CuTileCustomCallAdapter.accepts_cached_call(&verified, custom_call.operation()));
         assert_eq!(
             CudaKernelCustomCallAdapter::from_custom_call(&verified, custom_call.operation()).unwrap().0,
             decoded,

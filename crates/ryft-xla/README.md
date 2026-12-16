@@ -177,8 +177,7 @@ synchronization later fails. Without that entry point the callback reports `Unav
 The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher, and `rocm-10` includes the
 [ROCm][rocm-xla] launcher. Select a Triton or cuTile compiler with `Session::builder().kernel_compiler(binding)` or
 `CompilationOptions::with_kernel_compiler_binding`. Ryft supplies the launcher automatically for locally compiled
-`#[kernel]` calls. These programs use the in-memory cache. The private launcher stays with the compiled program and
-does not survive serialization.
+`#[kernel]` calls. The private launcher comes from the live compiler binding and does not survive serialization.
 
 For handwritten native calls, custom lowering rules or executables restored from bytes, add
 `ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
@@ -188,6 +187,21 @@ Both providers are unsafe to install. The caller must control every program subm
 restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer
 bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude graph capture in
 shared contexts during launch and module cleanup, including session teardown.
+
+### Reusing Compilations Across Processes
+
+Sessions cache programs in memory by default. To reuse work after a restart, pass a `ryft::DiskCache` to
+`Session::builder().disk_cache(cache)` or call `disk_cache_from_env()` with `RYFT_COMPILATION_CACHE_DIR` set.
+Ryft first looks up the compiled Triton or cuTile kernel while lowering a managed call. It then looks up the complete
+XLA executable. A change to the surrounding program can reuse the same kernel. The default disk cache stores XLA
+executables that took at least one second to compile. Use `cache.with_write_thresholds(std::time::Duration::ZERO, 0)`
+to include fast compilations. Kernel artifacts use the separate 64 MiB auxiliary entry limit.
+
+On Unix, Ryft creates a private key at `~/.ryft/cache.key` outside the cache. It authenticates each native entry with
+HMAC-SHA-256 over its purpose, compilation key, and contents. Older unsigned entries, modified records, and entries
+from a different key cause a cache miss. If private key storage is unavailable, Ryft can still compile locally.
+Keep the key private and use a cache directory you control. Authentication does not encrypt code, limit the resources
+needed to read files, or cover tuning and profiling records. A peer cannot provide an executable to a private launcher.
 
 ## Kernel Rules
 

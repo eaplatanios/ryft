@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -497,6 +498,44 @@ impl ActiveExchange<'_> {
     }
 }
 
+/// Serialized output of one local backend compilation eligible for persistence. Only [`CompilationCache`] constructs
+/// this value, pairing the output of [`CompilationCacheDomain::compile_uncached`] with the key of the request that
+/// produced it. This lets the domain authenticate its own compilations without accepting arbitrary bytes from callers,
+/// disk, or peers in [`CompilationCacheDomain::encode_disk_entry`].
+pub struct LocalCompilation<'o, C: CompilationCacheDomain> {
+    /// Destination of this entry.
+    cache: &'o DiskCache,
+
+    /// Digest of the request's persistent key.
+    key: &'o [u8],
+
+    /// Fresh serialization before any disk encoding.
+    bytes: &'o [u8],
+
+    /// Invariance prevents a different domain from supplying bytes to this domain's encoder.
+    domain: PhantomData<fn(C) -> C>,
+}
+
+impl<'o, C: CompilationCacheDomain> LocalCompilation<'o, C> {
+    /// Returns the cache that will store the entry.
+    #[inline]
+    pub fn cache(&self) -> &'o DiskCache {
+        self.cache
+    }
+
+    /// Returns the SHA-256 digest of the [persistent key](CompilationCacheDomain::persistent_cache_key).
+    #[inline]
+    pub fn key(&self) -> &'o [u8] {
+        self.key
+    }
+
+    /// Returns the bytes produced by [`CompilationCacheDomain::serialize_program`].
+    #[inline]
+    pub fn bytes(&self) -> &'o [u8] {
+        self.bytes
+    }
+}
+
 /// Default capacity of the in-memory cache tier of a [`CompilationCache`]. Use [`CompilationCache::with_capacity`]
 /// when a workload needs a different bound.
 const DEFAULT_CACHE_CAPACITY: usize = 8192;
@@ -520,10 +559,11 @@ const DEFAULT_EVENT_CAPACITY: usize = 0;
 ///
 /// An optional [`DiskCache`] tier is attached via [`CompilationCache::with_disk_cache`] or
 /// [`CompilationCache::with_disk_cache_from_env`]. When present, the disk tier is consulted between the
-/// in-memory tier and backend compilation. The cache uses [`CompilationCacheDomain::serialize_program`] and
-/// [`CompilationCacheDomain::deserialize_program`] to persist and restore programs, and it records failures of either
-/// function and of the disk itself without failing the compilation. An optional [`CompilationArtifactExchange`] may
-/// provide a serialized program from the leader after local cache misses, according to the configured
+/// in-memory tier and backend compilation. The cache passes fresh serializations to
+/// [`CompilationCacheDomain::encode_disk_entry`] and restores disk hits through
+/// [`CompilationCacheDomain::deserialize_disk_entry`]. Failures count as misses. For programs that
+/// [support sharing](CompilationCacheDomain::supports_artifact_exchange), an optional [`CompilationArtifactExchange`]
+/// may provide a serialized program from the leader after local cache misses, according to the configured
 /// [`CompilationArtifactExchangePolicy`].
 ///
 /// The attached artifact exchange and event reporter may borrow data that lives for `'o` (e.g., a backend client),
@@ -919,7 +959,8 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                 .zip(self.artifact_exchange_policy.timeout())
                 .filter(|(exchange, _)| exchange.process_count() != 1);
 
-            let persistent_key = if self.disk_cache.is_some() || configured_exchange.is_some() {
+            let exchange_supported = configured_exchange.is_some() && domain.supports_artifact_exchange(program);
+            let persistent_key = if self.disk_cache.is_some() || exchange_supported {
                 domain.persistent_cache_key(program)?
             } else {
                 None
@@ -933,7 +974,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
 
             // The persistent key addresses artifacts across processes, so the exchange cannot participate without it.
             // Validate peer compatibility before disk restoration, including when this process has a disk hit.
-            let exchange = match (configured_exchange, persistent_key.as_deref()) {
+            let exchange = match (configured_exchange, persistent_key.as_deref().filter(|_| exchange_supported)) {
                 (None, _) => None,
                 (Some(_), None) => {
                     self.record_event(CompilationEvent {
@@ -943,7 +984,11 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         duration: Duration::ZERO,
                     });
                     self.require_exchange_or_record_fallback(
-                        "domain does not provide a persistent compilation key",
+                        if exchange_supported {
+                            "domain does not provide a persistent compilation key"
+                        } else {
+                            "domain does not support exchanging this program"
+                        },
                         false,
                     )?;
                     None
@@ -958,13 +1003,8 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             // A leader that restores a program from disk still publishes it, because its followers wait for that
             // artifact. Restore validates it against the request and treats rejected artifacts as misses.
             if let Some((disk_cache, digest)) = &persistent
-                && let Some((restored, bytes)) = self.restore_from_disk(domain, program, disk_cache, digest)
+                && let Some(restored) = self.restore_from_disk(domain, program, disk_cache, digest, exchange)?
             {
-                if let Some(exchange) = exchange
-                    && exchange.is_leader()
-                {
-                    self.publish_to_exchange(exchange, bytes.as_slice())?;
-                }
                 return Ok(producer.finish(restored));
             }
 
@@ -1041,21 +1081,22 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
         Ok(false)
     }
 
-    /// Restores a compiled program from the persistent tier, returning its serialized payload alongside it so that
-    /// an exchange leader can publish it without serializing it again. Every outcome other than a hit, including a
-    /// restored program that the domain rejects for the requesting `program`, is recorded and degraded to [`None`].
+    /// Restores a compiled program from the persistent tier. Only the leader publishes the validated serialization,
+    /// excluding any local disk envelope. Lookup failures count as misses. A required exchange can fail publication.
     fn restore_from_disk(
         &self,
         domain: &C,
         program: &C::LoweredProgram,
         disk_cache: &DiskCache,
         digest: &DiskCacheDigest,
-    ) -> Option<(Arc<C::CompiledProgram>, Vec<u8>)> {
+        exchange: Option<ActiveExchange<'_>>,
+    ) -> Result<Option<Arc<C::CompiledProgram>>, C::Error> {
         let lookup_start = Instant::now();
-        let (outcome, restored) = match disk_cache.get(digest) {
-            Ok(Some(bytes)) => match domain.deserialize_program(program, bytes.as_slice()) {
-                Ok(Some(restored)) => match domain.reuse_cached_program(program, Arc::new(restored)) {
-                    Ok(restored) => (CompilationLookupOutcome::Hit, Some((restored, bytes))),
+        let entry = disk_cache.get(digest);
+        let (outcome, restored) = match &entry {
+            Ok(Some(bytes)) => match domain.deserialize_disk_entry(program, disk_cache, bytes) {
+                Ok(Some((restored, payload))) => match domain.reuse_cached_program(program, Arc::new(restored)) {
+                    Ok(restored) => (CompilationLookupOutcome::Hit, Some((restored, payload))),
                     Err(_) => (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None),
                 },
                 Ok(None) => (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None),
@@ -1086,7 +1127,15 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             lookup_start.elapsed(),
             &self.statistics.persistent_lookup_nanoseconds,
         );
-        restored
+
+        if let Some((_, bytes)) = &restored
+            && let Some(exchange) = exchange
+            && exchange.is_leader()
+        {
+            self.publish_to_exchange(exchange, bytes)?;
+        }
+
+        Ok(restored.map(|(compiled, _)| compiled))
     }
 
     /// Waits on a follower process for the artifact that the exchange leader publishes. Returns the restored program
@@ -1343,8 +1392,13 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                 if let Some((disk_cache, digest)) = &persistent {
                     let outcome = if !disk_cache.should_persist(compilation_duration, bytes.len()) {
                         CompilationStepOutcome::Skipped(CompilationSkipReason::BelowWriteThreshold)
-                    } else {
-                        match disk_cache.put(digest, bytes.as_slice()) {
+                    } else if let Some(entry) = domain.encode_disk_entry(LocalCompilation {
+                        cache: disk_cache,
+                        key: digest.as_bytes(),
+                        bytes: &bytes,
+                        domain: PhantomData,
+                    }) {
+                        match disk_cache.put(digest, &entry) {
                             Ok(()) => CompilationStepOutcome::Succeeded,
                             Err(error) => {
                                 self.statistics.persistent_errors.fetch_add(1, Ordering::Relaxed);
@@ -1353,6 +1407,8 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                                 })
                             }
                         }
+                    } else {
+                        CompilationStepOutcome::Skipped(CompilationSkipReason::Unsupported)
                     };
 
                     let stored = outcome == CompilationStepOutcome::Succeeded;
@@ -1560,9 +1616,11 @@ const DEFAULT_MINIMUM_ENTRY_SIZE: usize = 0;
 /// canonical bytes for the complete persistent cache key through [`CompilationCacheDomain::persistent_cache_key`].
 /// For the same compilation, processes sharing the cache must produce identical key bytes, and the filename is their
 /// SHA-256 digest. The compressed entry is a versioned envelope that repeats the key digest and records the payload
-/// length and SHA-256 checksum, all of which are validated before backend deserialization. Backends use the public
-/// [`Self::get_auxiliary`] and [`Self::put_auxiliary`] functions to persist data outside the executable lifecycle
-/// (e.g., tuning results), stored as `<directory>/<sha256>.metadata` entries with the same envelope.
+/// length and SHA-256 checksum, all of which are validated before backend deserialization. The checksum detects
+/// corruption. A backend that needs to authenticate the producer can wrap fresh [`LocalCompilation`]s and verify their
+/// contents in [`CompilationCacheDomain::deserialize_disk_entry`]. Backends use the public [`Self::get_auxiliary`] and
+/// [`Self::put_auxiliary`] functions to persist data outside the executable lifecycle (e.g., tuning results), stored as
+/// `<directory>/<sha256>.metadata` entries with the same envelope.
 ///
 /// Writes are atomic because they use the standard pattern of writing a temporary file and renaming it. Filesystem and
 /// validation failures are returned to the [`CompilationCache`], which records each failure and degrades it to a cache
@@ -2179,6 +2237,15 @@ mod tests {
         /// Makes deserialization reject every artifact as incompatible.
         deserialization_incompatible: bool,
 
+        /// Allows persistence while excluding programs from the artifact exchange.
+        local_only: bool,
+
+        /// Wraps serialized programs in a local envelope for the specified cache.
+        wrapped_directory: Option<PathBuf>,
+
+        /// Declines a disk write even when serialization succeeds.
+        skip_disk_write: bool,
+
         /// Synthetic key used by fixtures that exercise particular cache entries.
         cache_key: u8,
 
@@ -2282,6 +2349,10 @@ mod tests {
             self.exchange_leader
         }
 
+        fn supports_artifact_exchange(&self, _program: &TestLoweredProgram) -> bool {
+            !self.local_only
+        }
+
         fn serialize_program(&self, program: &Self::CompiledProgram) -> Result<Option<Vec<u8>>, Self::Error> {
             if self.serialization_fails {
                 return Err(ProgramError::MalformedProgram("expected serialization failure".to_string()));
@@ -2304,6 +2375,31 @@ mod tests {
                 ProgramError::MalformedProgram("test persistent payload has the wrong length".to_string())
             })?;
             Ok(Some(TestCompiledProgram(usize::from_le_bytes(bytes))))
+        }
+
+        fn encode_disk_entry<'o>(&self, entry: LocalCompilation<'o, Self>) -> Option<Cow<'o, [u8]>> {
+            if self.skip_disk_write {
+                return None;
+            }
+            if let Some(directory) = &self.wrapped_directory {
+                assert_eq!(entry.cache().directory(), directory);
+                return Some(Cow::Owned([entry.key(), entry.bytes()].concat()));
+            }
+            Some(Cow::Borrowed(entry.bytes()))
+        }
+
+        fn deserialize_disk_entry<'o>(
+            &self,
+            program: &TestLoweredProgram,
+            cache: &DiskCache,
+            mut bytes: &'o [u8],
+        ) -> Result<Option<(TestCompiledProgram, &'o [u8])>, ProgramError> {
+            if let Some(directory) = &self.wrapped_directory {
+                assert_eq!(cache.directory(), directory);
+                let digest = DiskCacheDigest::from_key(&[self.cache_key]);
+                bytes = bytes.strip_prefix(digest.as_bytes()).unwrap();
+            }
+            Ok(self.deserialize_program(program, bytes)?.map(|program| (program, bytes)))
         }
     }
 
@@ -3100,7 +3196,7 @@ mod tests {
     #[test]
     fn test_compilation_cache_with_artifact_exchange_publishes_leader_persistent_hit() {
         let directory = tempfile::tempdir().unwrap();
-        let domain = TestDomain::persistent();
+        let domain = TestDomain { wrapped_directory: Some(directory.path().to_owned()), ..TestDomain::persistent() };
         let seed_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         compile_with(&CompilationCache::<TestDomain>::new().with_disk_cache(seed_cache), &domain, 8, move || {
             Ok(TestCompiledProgram(53))
@@ -3155,6 +3251,59 @@ mod tests {
                 CompilationStep::ExchangePublish { outcome: CompilationStepOutcome::Succeeded },
             ],
         );
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_declined_disk_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(TestExchangeState::default());
+        let domain = TestDomain { skip_disk_write: true, ..TestDomain::persistent() };
+        let context = CompilationCache::new()
+            .with_event_capacity(16)
+            .with_disk_cache(DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0))
+            .with_artifact_exchange(
+                Arc::new(TestExchange::new(0, Arc::clone(&state))),
+                CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
+            );
+
+        compile_with(&context, &domain, 8, || Ok(TestCompiledProgram(53))).unwrap();
+        assert_eq!(context.disk_cache().unwrap().cache_size_bytes().unwrap(), 0);
+        assert!(event_steps(&context).contains(&CompilationStep::PersistentStore {
+            outcome: CompilationStepOutcome::Skipped(CompilationSkipReason::Unsupported),
+        }));
+        assert_eq!(state.artifacts.lock().unwrap()[&vec![8]], Ok(53usize.to_le_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_local_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(TestExchangeState::default());
+        let domain = TestDomain { local_only: true, ..TestDomain::persistent() };
+        let timeout = Duration::from_secs(1);
+        let context = |policy| {
+            CompilationCache::new()
+                .with_disk_cache(DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0))
+                .with_artifact_exchange(Arc::new(TestExchange::new(0, Arc::clone(&state))), policy)
+        };
+
+        let optional = CompilationArtifactExchangePolicy::PreferSharing { timeout };
+        let cold = context(optional);
+        compile_with(&cold, &domain, 8, || Ok(TestCompiledProgram(53))).unwrap();
+        assert_eq!(cold.statistics().exchange_fallbacks, 1);
+        let warm = context(optional);
+        assert_eq!(compile_with(&warm, &domain, 8, || panic!("expected disk hit")).unwrap().0, 53);
+        assert_eq!(warm.statistics().persistent_hits, 1);
+        assert!(state.artifacts.lock().unwrap().is_empty());
+
+        let required = context(CompilationArtifactExchangePolicy::RequireSharing { timeout });
+        assert_eq!(
+            compile_with(&required, &domain, 8, || panic!("sharing is required")).unwrap_err(),
+            ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "domain does not support exchanging this program".to_owned(),
+                is_transient: false,
+            }),
+        );
+        assert_eq!(required.statistics().persistent_hits, 0);
     }
 
     #[test]

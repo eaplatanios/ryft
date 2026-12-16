@@ -41,8 +41,9 @@
 //! that varies by rank needs a sharded result on that axis.
 //!
 //! A compiler binding can supply a private [`KernelRuntime`] for locally compiled calls. The session initializes
-//! it on first use. Programs using it skip persistent caching and artifact exchange because the launcher cannot
-//! authenticate restored native code. To execute trusted [`KernelCustomCall`]s or restore serialized executables,
+//! it on first use. With a [disk cache](ryft_core::DiskCache), the binding can reuse authenticated local kernel
+//! artifacts and executables. It still checks the live target, kernel, and compiler configuration. A cache entry or
+//! peer cannot supply the launcher. To execute trusted [`KernelCustomCall`]s or restore serialized executables,
 //! register the platform's provider with [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider).
 //!
 //! ## Example
@@ -162,6 +163,7 @@ use ryft_pjrt::{Client, Error as PjrtError};
 
 use crate::{CompilationOptions, FromPjrt, Type};
 
+pub mod caching;
 pub mod compilation;
 pub mod distributed;
 pub mod execution;
@@ -322,6 +324,15 @@ pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = N
         kernel: &VerifiedKernel<'_, Extension>,
         output: &Output,
     ) -> Result<CustomCallOperation, KernelCallError>;
+
+    /// Checks whether an authenticated custom call still has a valid native payload and launch ABI for `kernel`.
+    /// An adapter opts into local artifact caching by validating the platform envelope against the live kernel.
+    /// The default declines reuse. Only a binding with a matching [`KernelRuntime`] can use this path, and it
+    /// verifies the compiler, adapter, and kernel identities independently. Returning `true` grants no runtime access.
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, Extension>, call: &CustomCallOperation) -> bool {
+        let _ = (kernel, call);
+        false
+    }
 }
 
 impl<Output, Extension, A> KernelCustomCallAdapter<Output, Extension> for Arc<A>
@@ -341,6 +352,11 @@ where
         output: &Output,
     ) -> Result<CustomCallOperation, KernelCallError> {
         self.as_ref().custom_call(kernel, output)
+    }
+
+    #[inline]
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, Extension>, call: &CustomCallOperation) -> bool {
+        self.as_ref().accepts_cached_call(kernel, call)
     }
 }
 
@@ -752,25 +768,36 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
             )
             .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
 
-        let provenance = self
-            .definition()
-            .body()
-            .regions()
-            .iter()
-            .flat_map(|region| region.instructions())
-            .filter(|instruction| !instruction.provenance().is_unknown())
-            .map(|instruction| instruction.provenance().to_string())
-            .filter(|origin| !origin.is_empty())
-            .collect::<BTreeSet<_>>();
-        if !provenance.is_empty() {
-            custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
-        }
+        custom_call = with_kernel_provenance(self, custom_call)?;
 
         let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
 
         Ok(custom_call)
     }
+}
+
+/// Attaches the current source locations after compilation or a cache hit. Locations do not identify the artifact.
+fn with_kernel_provenance<Extension: PortableKernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    mut call: CustomCallOperation,
+) -> Result<CustomCallOperation, KernelCallError> {
+    let provenance = kernel
+        .definition()
+        .body()
+        .regions()
+        .iter()
+        .flat_map(|region| region.instructions())
+        .filter(|instruction| !instruction.provenance().is_unknown())
+        .map(|instruction| instruction.provenance().to_string())
+        .filter(|origin| !origin.is_empty())
+        .collect::<BTreeSet<_>>();
+
+    if !provenance.is_empty() {
+        call = call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
+    }
+
+    Ok(call)
 }
 
 /// Returns the custom call for `operation` adapted to the placement of `input_types`. The output of a read-write

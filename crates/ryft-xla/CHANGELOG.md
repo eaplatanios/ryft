@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   calls. A binding never donates an input. Each call tracks its own completion and producer failures.
 - Added `SessionBuilder::kernel_compiler` and `KernelTarget::runtime`. A `KernelCompilerBinding` can supply a
   private `KernelRuntime` for locally compiled calls without granting access to handwritten or restored native code.
+- Added authenticated disk caching for XLA executables and managed Triton and cuTile kernels on Unix. The live
+  compiler binding supplies the launcher on a cache hit. Adapters can opt in through
+  `KernelCustomCallAdapter::accepts_cached_call`.
 
 ### Changed
 
@@ -51,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   lowerings. The tuner measures the alternatives again on first use.
 - `PreparedKernel::upload` and `PreparedKernel::submit_host` now queue independent input transfers together.
   Both still wait for every upload before the kernel can run.
+- Unsigned executable cache entries now cause a miss. If Ryft cannot access a private key outside the disk cache,
+  it skips native disk reuse and continues to support local compilation and in-memory caching.
 
 ## [0.0.1] - 2026-12-14
 

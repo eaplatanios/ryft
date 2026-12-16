@@ -3008,15 +3008,23 @@ impl SessionBuilder {
     /// Makes the compilation cache of the session also write through to `disk_cache`, with its size cap and write
     /// thresholds, so that later processes restart warm. This replaces the disk cache of a context that was supplied
     /// through [`Self::compilation_cache`].
+    ///
+    /// On Unix, Ryft authenticates locally compiled executables and supported kernel artifacts with a per-user key
+    /// in `~/.ryft/cache.key`. Keep the home directory and key private and the cache separate. The key directory must
+    /// have mode `0700` and the key file must have mode `0600`. Missing authentication, an incompatible entry, or an
+    /// unavailable key store results in a cache miss. A managed kernel still requires its live compiler binding.
+    ///
+    /// Executable writes follow [`DiskCache::with_write_thresholds`]. Kernel artifacts are auxiliary entries with
+    /// a separate size limit. Authentication does not extend to arbitrary auxiliary entries, explicit imports or peer
+    /// exchange. Use a trusted directory for the cache and protect its contents from disclosure.
     #[inline]
     pub fn disk_cache(mut self, disk_cache: DiskCache) -> Self {
         self.disk_cache = Some(DiskCacheSource::Explicit(disk_cache));
         self
     }
 
-    /// Opts the session into the persistent [`DiskCache`] that the environment configures. Sessions never read the
-    /// environment unless this function is called, so that a variable in the shell of a user cannot change how a
-    /// program that did not ask for it compiles.
+    /// Opts the session into the persistent [`DiskCache`] that the environment configures. The same authentication
+    /// rules as [`Self::disk_cache`] apply. Sessions read the cache configuration variables only when requested.
     ///
     /// When the session is built, it reads [`DiskCache::ENV_VAR`] (i.e., `RYFT_COMPILATION_CACHE_DIR`):
     ///
