@@ -969,20 +969,28 @@ impl CtaSynchronization {
                 accesses = vec![source, destination];
             }
             SynchronizationEvent::DistributedCopy { source_block, source, destination } => {
-                let error = |reason| SynchronizationError::ClusterCopy { instruction, reason };
                 if *source_block > 1 {
-                    return Err(error("requires the other CTA as its source"));
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires the other CTA as its source",
+                    });
                 }
 
                 let source = self.resolve_access(source.0, &source.1, false)?;
                 let destination = self.resolve_access(destination.0, &destination.1, true)?;
 
                 if source.ranges.len() != 1 || destination.ranges.len() != 1 {
-                    return Err(error("requires nonempty contiguous source and destination selections"));
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires nonempty contiguous source and destination selections",
+                    });
                 }
 
                 if source.ranges[0].len() != destination.ranges[0].len() {
-                    return Err(error("requires matching source and destination byte counts"));
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires matching source and destination byte counts",
+                    });
                 }
 
                 // Equal offsets in different CTAs refer to independent storage.
@@ -1088,7 +1096,6 @@ impl CtaSynchronization {
             .collect::<Vec<_>>();
         if copies.len() == 2 * self.participants.get() as usize {
             let instruction = copies[0].2;
-            let error = |reason| SynchronizationError::ClusterCopy { instruction, reason };
             let mut accesses = Vec::new();
             for (block, thread, other_instruction, event) in &copies {
                 let position = states[*block].positions[*thread];
@@ -1108,13 +1115,19 @@ impl CtaSynchronization {
                         Some((_, SynchronizationEvent::ClusterBarrier { .. })),
                     )
                 {
-                    return Err(error("requires uniform participation between cluster publication barriers"));
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires uniform participation between cluster publication barriers",
+                    });
                 }
 
                 let SynchronizationEvent::DistributedCopy { source_block, .. } = event else { unreachable!() };
 
                 if *source_block as usize != 1 - *block {
-                    return Err(error("requires the other CTA as its source"));
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires the other CTA as its source",
+                    });
                 }
 
                 let record = &synchronization.records[synchronization.events[*thread][position]];
@@ -1129,7 +1142,10 @@ impl CtaSynchronization {
                             && !owner.acquired.contains_key(&(*barrier, state.generation))
                             && state.copies.iter().any(|copy| access.conflicts_with(copy))
                     }) {
-                        return Err(error("accesses an unpublished transaction"));
+                        return Err(SynchronizationError::ClusterCopy {
+                            instruction,
+                            reason: "accesses an unpublished transaction",
+                        });
                     }
 
                     for (other_storage, other_block, other_thread, other_access) in &accesses {
@@ -1206,8 +1222,6 @@ impl CtaSynchronization {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// A validated instruction and its physical accesses, resolved once before replay.
 #[derive(Clone, Debug)]
 struct RecordedEvent {
@@ -1249,19 +1263,34 @@ impl TensorMemory {
         instruction: InstructionId,
         loading: bool,
     ) -> Result<(), SynchronizationError> {
-        let error = |reason| SynchronizationError::TensorMemory { value, instruction, reason };
         if self.released {
-            return Err(error("is released"));
+            return Err(SynchronizationError::TensorMemory { value, instruction, reason: "is released" });
         }
+
         if !self.published {
-            return Err(error("allocation is not published to the CTA"));
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "allocation is not published to the CTA",
+            });
         }
+
         if self.pending {
-            return Err(error("matrix completion is not published to the CTA"));
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "matrix completion is not published to the CTA",
+            });
         }
+
         if self.loaded && !loading {
-            return Err(error("requires a CTA barrier after loading tensor memory"));
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "requires a CTA barrier after loading tensor memory",
+            });
         }
+
         Ok(())
     }
 }
@@ -1377,7 +1406,6 @@ impl<'o> CtaState<'o> {
                 _ => None,
             })
             .collect();
-
         let count = synchronization.participants.get() as usize;
         Self {
             positions: vec![0; count],
@@ -1419,12 +1447,7 @@ impl<'o> CtaState<'o> {
                 continue;
             };
             let record = &synchronization.records[*index];
-            let (instruction, event) = &record.operation;
-            let transaction_error = |barrier, reason| SynchronizationError::TransactionBarrier {
-                barrier,
-                instruction: *instruction,
-                reason,
-            };
+            let (instruction, ref event) = record.operation;
             match event {
                 SynchronizationEvent::Barrier { .. }
                 | SynchronizationEvent::PipelineBarrier { .. }
@@ -1444,41 +1467,55 @@ impl<'o> CtaState<'o> {
                 SynchronizationEvent::IssueTensorMemory { .. } | SynchronizationEvent::CopyTensorMemory { .. } => {
                     self.issue_tensor(None, record)?;
                 }
-                SynchronizationEvent::CommitTensorMemory { token } => {
-                    self.commit_tensor(*token, *instruction, false)?
-                }
+                SynchronizationEvent::CommitTensorMemory { token } => self.commit_tensor(*token, instruction, false)?,
                 SynchronizationEvent::WaitTensorMemory { token } => {
-                    let error = |reason| SynchronizationError::TensorMemory {
-                        value: *token,
-                        instruction: *instruction,
-                        reason,
-                    };
-
                     // A peer may reach its wait before the elected CTA has issued or committed the operation.
                     let Some(operation) = tensor_operations.get_mut(token) else {
                         if clustered {
                             continue;
                         }
-                        return Err(error("is not issued"));
+
+                        return Err(SynchronizationError::TensorMemory {
+                            value: *token,
+                            instruction,
+                            reason: "is not issued",
+                        });
                     };
+
                     match operation.completion {
                         TensorCompletion::Issued { cluster: true } => continue,
-                        TensorCompletion::Issued { .. } => return Err(error("is waited before commit")),
+                        TensorCompletion::Issued { .. } => {
+                            return Err(SynchronizationError::TensorMemory {
+                                value: *token,
+                                instruction,
+                                reason: "is waited before commit",
+                            });
+                        }
                         TensorCompletion::Committed => operation.completion = TensorCompletion::Waited,
                         TensorCompletion::Waited | TensorCompletion::Published => {
-                            return Err(error("is waited more than once"));
+                            return Err(SynchronizationError::TensorMemory {
+                                value: *token,
+                                instruction,
+                                reason: "is waited more than once",
+                            });
                         }
                     }
+
                     tensor_memory.get_mut(&operation.destination).unwrap().initialized = true;
                 }
                 SynchronizationEvent::InitializeBarrier { barrier, arrival_count } => {
                     if transactions.contains_key(barrier) {
-                        return Err(transaction_error(*barrier, "is initialized more than once"));
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "is initialized more than once",
+                        });
                     }
+
                     transactions.insert(
                         *barrier,
                         TransactionBarrier {
-                            instruction: *instruction,
+                            instruction,
                             initialized_by: thread as u32,
                             initialization_published: false,
                             arrival_count: *arrival_count,
@@ -1492,62 +1529,91 @@ impl<'o> CtaState<'o> {
                     );
                 }
                 SynchronizationEvent::ArriveExpectTransaction { barrier, bytes } => {
-                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, *instruction)?;
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
                     if let Some(observers) = acquired.get(&(*barrier, state.generation)) {
                         if !observers.iter().all(|observed| *observed) {
-                            return Err(transaction_error(*barrier, "is reused before completion is published"));
+                            return Err(SynchronizationError::TransactionBarrier {
+                                barrier: *barrier,
+                                instruction,
+                                reason: "is reused before completion is published",
+                            });
                         }
-                        state.generation = state
-                            .generation
-                            .checked_add(1)
-                            .ok_or_else(|| transaction_error(*barrier, "generation overflows"))?;
+
+                        state.generation =
+                            state.generation.checked_add(1).ok_or(SynchronizationError::TransactionBarrier {
+                                barrier: *barrier,
+                                instruction,
+                                reason: "generation overflows",
+                            })?;
                         state.arrivals = 0;
                         state.expected_bytes = 0;
                         state.transferred_bytes = 0;
                         state.copies.clear();
                     }
+
                     if state.arrivals == state.arrival_count {
-                        return Err(transaction_error(*barrier, "has too many arrivals"));
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "has too many arrivals",
+                        });
                     }
+
                     state.arrivals += 1;
-                    state.expected_bytes = state
-                        .expected_bytes
-                        .checked_add(*bytes)
-                        .ok_or_else(|| transaction_error(*barrier, "expected byte count overflows"))?;
+                    state.expected_bytes =
+                        state.expected_bytes.checked_add(*bytes).ok_or(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "expected byte count overflows",
+                        })?;
                 }
                 SynchronizationEvent::TmaCopy { barrier, .. } => {
-                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, *instruction)?;
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
                     if state.arrivals == 0 || acquired.contains_key(&(*barrier, state.generation)) {
-                        return Err(transaction_error(*barrier, "transfer is outside an active arrival phase"));
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "transfer is outside an active arrival phase",
+                        });
                     }
                     let completion = Completion::Transaction(*barrier, state.generation);
-                    self.record_accesses(thread, *instruction, &record.accesses, Some(completion))?;
+                    self.record_accesses(thread, instruction, &record.accesses, Some(completion))?;
                 }
                 SynchronizationEvent::WaitBarrier { barrier, generation } => {
-                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, *instruction)?;
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
                     if *generation != state.generation {
-                        return Err(transaction_error(*barrier, "wait names a stale or unissued generation"));
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "wait names a stale or unissued generation",
+                        });
                     }
+
                     if state.arrivals != state.arrival_count || state.transferred_bytes != state.expected_bytes {
                         continue;
                     }
+
                     acquired.entry((*barrier, *generation)).or_insert_with(|| vec![false; count])[thread] = true;
                 }
                 SynchronizationEvent::InvalidateBarrier { barrier } => {
-                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, *instruction)?;
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
                     if state.arrivals != 0
                         && acquired
                             .get(&(*barrier, state.generation))
                             .is_none_or(|observers| !observers.iter().all(|observed| *observed))
                     {
-                        return Err(transaction_error(*barrier, "is invalidated before completion is published"));
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "is invalidated before completion is published",
+                        });
                     }
                     state.invalidated = true;
                 }
                 SynchronizationEvent::CommitGroup => {
                     if groups[thread].len() == MAXIMUM_COPY_GROUPS {
                         return Err(SynchronizationError::Copy {
-                            instruction: *instruction,
+                            instruction,
                             reason: "exceeds eight outstanding committed copy groups",
                         });
                     }
@@ -1559,16 +1625,16 @@ impl<'o> CtaState<'o> {
                     groups[thread].drain(..completed);
                 }
                 SynchronizationEvent::Access { .. } => {
-                    self.record_accesses(thread, *instruction, &record.accesses, None)?;
+                    self.record_accesses(thread, instruction, &record.accesses, None)?;
                 }
                 SynchronizationEvent::AsyncCopy { .. } => {
                     let completion = Completion::Copy(committed[thread]);
-                    self.record_accesses(thread, *instruction, &record.accesses, Some(completion))?;
+                    self.record_accesses(thread, instruction, &record.accesses, Some(completion))?;
                 }
             }
 
             self.positions[thread] += 1;
-            self.trace.push((thread as u32, *instruction));
+            self.trace.push((thread as u32, instruction));
             progressed = true;
         }
 
@@ -1597,11 +1663,15 @@ impl<'o> CtaState<'o> {
         instruction: InstructionId,
         event: &SynchronizationEvent,
     ) -> Result<(), SynchronizationError> {
-        let error = |reason| SynchronizationError::TensorMemory { value, instruction, reason };
         if matches!(event, SynchronizationEvent::AllocateTensorMemory { .. }) {
             if self.tensor_memory.contains_key(&value) {
-                return Err(error("is allocated more than once"));
+                return Err(SynchronizationError::TensorMemory {
+                    value,
+                    instruction,
+                    reason: "is allocated more than once",
+                });
             }
+
             self.tensor_memory.insert(
                 value,
                 TensorMemory {
@@ -1614,12 +1684,22 @@ impl<'o> CtaState<'o> {
                 },
             );
         } else {
-            let memory = self.tensor_memory.get_mut(&value).ok_or_else(|| error("is not allocated"))?;
+            let memory = self.tensor_memory.get_mut(&value).ok_or(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "is not allocated",
+            })?;
+
             let loading = matches!(event, SynchronizationEvent::LoadTensorMemory { .. });
             memory.validate_access(value, instruction, loading)?;
+
             if loading {
                 if !memory.initialized {
-                    return Err(error("is loaded before initialization"));
+                    return Err(SynchronizationError::TensorMemory {
+                        value,
+                        instruction,
+                        reason: "is loaded before initialization",
+                    });
                 }
 
                 // A native load synchronizes each warp separately. Only a CTA barrier orders the last reader in every
@@ -1627,11 +1707,17 @@ impl<'o> CtaState<'o> {
                 memory.loaded = true;
             } else {
                 if self.tensor_operations.values().any(|operation| operation.reserves(value)) {
-                    return Err(error("operand is reserved by unfinished matrix work"));
+                    return Err(SynchronizationError::TensorMemory {
+                        value,
+                        instruction,
+                        reason: "operand is reserved by unfinished matrix work",
+                    });
                 }
+
                 memory.released = true;
             }
         }
+
         Ok(())
     }
 
@@ -1650,12 +1736,22 @@ impl<'o> CtaState<'o> {
             _ => unreachable!(),
         };
 
-        let error = |reason| SynchronizationError::TensorMemory { value: *destination, instruction, reason };
-        let memory = self.tensor_memory.get(destination).ok_or_else(|| error("is not allocated"))?;
+        let memory = self.tensor_memory.get(destination).ok_or(SynchronizationError::TensorMemory {
+            value: *destination,
+            instruction,
+            reason: "is not allocated",
+        })?;
+
         memory.validate_access(*destination, instruction, false)?;
+
         if accumulate && !memory.initialized {
-            return Err(error("accumulates before initialization"));
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "accumulates before initialization",
+            });
         }
+
         if self.tensor_operations.contains_key(token) {
             return Err(SynchronizationError::TensorMemory {
                 value: *token,
@@ -1663,8 +1759,13 @@ impl<'o> CtaState<'o> {
                 reason: "completion token is reused",
             });
         }
+
         if self.tensor_operations.values().any(|operation| operation.reserves(*destination)) {
-            return Err(error("operand is reserved by unfinished matrix work"));
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "operand is reserved by unfinished matrix work",
+            });
         }
 
         let sources = match (event, block) {
@@ -1674,13 +1775,25 @@ impl<'o> CtaState<'o> {
             _ => record.accesses.as_slice(),
         };
         if sources.iter().any(|source| self.tensor_roots.contains(&source.value)) {
-            return Err(error("matrix operands require shared transport storage"));
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "matrix operands require shared transport storage",
+            });
         }
 
         for value in scales {
-            let memory = self.tensor_memory.get(value).ok_or_else(|| error("scale is not allocated"))?;
+            let memory = self.tensor_memory.get(value).ok_or(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "scale is not allocated",
+            })?;
             if memory.released || !memory.published || !memory.initialized || memory.pending {
-                return Err(error("scale initialization is not published to the CTA"));
+                return Err(SynchronizationError::TensorMemory {
+                    value: *destination,
+                    instruction,
+                    reason: "scale initialization is not published to the CTA",
+                });
             }
         }
 
@@ -1695,6 +1808,7 @@ impl<'o> CtaState<'o> {
                 completion: TensorCompletion::Issued { cluster: block.is_some() },
             },
         );
+
         self.record_accesses(0, instruction, sources, Some(Completion::Tensor(*token)))
     }
 
@@ -1705,26 +1819,40 @@ impl<'o> CtaState<'o> {
         instruction: InstructionId,
         cluster: bool,
     ) -> Result<(), SynchronizationError> {
-        let error = |reason| SynchronizationError::TensorMemory { value: token, instruction, reason };
-        let operation = self.tensor_operations.get_mut(&token).ok_or_else(|| error("is not issued"))?;
+        let operation = self.tensor_operations.get_mut(&token).ok_or(SynchronizationError::TensorMemory {
+            value: token,
+            instruction,
+            reason: "is not issued",
+        })?;
+
         let TensorCompletion::Issued { cluster: issued } = operation.completion else {
-            return Err(error("is committed more than once"));
+            return Err(SynchronizationError::TensorMemory {
+                value: token,
+                instruction,
+                reason: "is committed more than once",
+            });
         };
+
         if cluster != issued {
-            return Err(error("commit scope differs from the issued operation"));
+            return Err(SynchronizationError::TensorMemory {
+                value: token,
+                instruction,
+                reason: "commit scope differs from the issued operation",
+            });
         }
+
         operation.completion = TensorCompletion::Committed;
+
         Ok(())
     }
 
     /// Executes a warpgroup instruction only when the full warpgroup agrees on its operands.
     fn step_wgmma(&mut self, synchronization: &'o CtaSynchronization) -> Result<bool, SynchronizationError> {
         let count = self.positions.len();
-        if let Some((instruction, event)) = synchronization.event(0, self.positions[0])
+        if let Some(&(instruction, ref event)) = synchronization.event(0, self.positions[0])
             && event.is_wgmma()
-            && self.is_uniform(synchronization, *instruction, event, count)
+            && self.is_uniform(synchronization, instruction, event, count)
         {
-            let error = |reason| SynchronizationError::Wgmma { instruction: *instruction, reason };
             match event {
                 SynchronizationEvent::AsyncProxyFence => self.proxy_fenced = true,
                 SynchronizationEvent::WgmmaFence { accumulator } => {
@@ -1734,31 +1862,48 @@ impl<'o> CtaState<'o> {
                         .chain(self.wgmma_groups.iter().flat_map(|(_, operations)| operations))
                         .any(|pending| pending.destination.value == *accumulator)
                     {
-                        return Err(error("fences accumulator registers before matrix completion"));
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "fences accumulator registers before matrix completion",
+                        });
                     }
                     self.wgmma_fenced.insert(*accumulator);
                 }
                 SynchronizationEvent::WgmmaIssue { accumulator, .. } => {
                     if !self.proxy_fenced {
-                        return Err(error("requires a shared asynchronous proxy fence before issue"));
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "requires a shared asynchronous proxy fence before issue",
+                        });
                     }
+
                     if !self.wgmma_fenced.contains(accumulator) {
-                        return Err(error("requires an accumulator register fence before issue"));
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "requires an accumulator register fence before issue",
+                        });
                     }
 
                     let record = &synchronization.records[synchronization.events[0][self.positions[0]]];
                     let [left, right, destination] = record.accesses.as_slice() else { unreachable!() };
                     if left.overlaps(destination) || right.overlaps(destination) {
-                        return Err(error("operand aliases the matrix accumulator"));
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "operand aliases the matrix accumulator",
+                        });
                     }
 
                     for access in &record.accesses {
-                        access.validate_storage(&self.tensor_roots, *instruction)?;
+                        access.validate_storage(&self.tensor_roots, instruction)?;
                         for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
                             if access.conflicts_with(copy) {
-                                return Err(error("matrix issue accesses an unfinished asynchronous copy"));
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses an unfinished asynchronous copy",
+                                });
                             }
                         }
+
                         for (barrier, state) in self.transactions.iter() {
                             if !state.invalidated
                                 && self
@@ -1767,9 +1912,13 @@ impl<'o> CtaState<'o> {
                                     .is_none_or(|observers| !observers.iter().all(|observed| *observed))
                                 && state.copies.iter().any(|copy| access.conflicts_with(copy))
                             {
-                                return Err(error("matrix issue accesses an unpublished transaction"));
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses an unpublished transaction",
+                                });
                             }
                         }
+
                         for pending in self
                             .wgmma_uncommitted
                             .iter()
@@ -1778,15 +1927,22 @@ impl<'o> CtaState<'o> {
                             if !access.writes && access.overlaps(pending.destination)
                                 || access.writes && pending.sources.iter().any(|source| access.overlaps(source))
                             {
-                                return Err(error("matrix issue accesses a reserved operand"));
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses a reserved operand",
+                                });
                             }
                         }
+
                         for (_, _, previous, completion) in self.history.iter() {
                             if !matches!(completion, Some(Completion::Wgmma(_)))
                                 && (access.writes || previous.writes)
                                 && access.overlaps(previous)
                             {
-                                return Err(error("matrix operands lack a separating CTA barrier"));
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix operands lack a separating CTA barrier",
+                                });
                             }
                         }
                     }
@@ -1796,17 +1952,17 @@ impl<'o> CtaState<'o> {
                             .accesses
                             .iter()
                             .cloned()
-                            .map(|access| (0, *instruction, access, Some(Completion::Wgmma(self.wgmma_group)))),
+                            .map(|access| (0, instruction, access, Some(Completion::Wgmma(self.wgmma_group)))),
                     );
-                    self.wgmma_uncommitted.push(PendingWgmma {
-                        instruction: *instruction,
-                        sources: [left, right],
-                        destination,
-                    });
+
+                    self.wgmma_uncommitted.push(PendingWgmma { instruction, sources: [left, right], destination });
                 }
                 SynchronizationEvent::WgmmaCommit => {
                     if self.wgmma_groups.len() == WGMMA_MAXIMUM_STAGES {
-                        return Err(error("exceeds eight outstanding committed matrix groups"));
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "exceeds eight outstanding committed matrix groups",
+                        });
                     }
                     self.wgmma_groups.push((self.wgmma_group, std::mem::take(&mut self.wgmma_uncommitted)));
                     self.wgmma_group += 1;
@@ -1819,14 +1975,16 @@ impl<'o> CtaState<'o> {
                 }
                 _ => unreachable!(),
             }
+
             for (thread, position) in self.positions.iter_mut().enumerate() {
                 *position += 1;
-                self.trace.push((thread as u32, *instruction));
+                self.trace.push((thread as u32, instruction));
             }
-            return Ok(true);
-        }
 
-        Ok(false)
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Checks participation without requiring each thread's tensor load to select the same rows.
@@ -1858,7 +2016,6 @@ impl<'o> CtaState<'o> {
         clustered: bool,
         mut progressed: bool,
     ) -> Result<bool, SynchronizationError> {
-        let count = synchronization.events.len();
         let Self {
             positions,
             uncommitted,
@@ -1874,6 +2031,8 @@ impl<'o> CtaState<'o> {
             trace,
             ..
         } = self;
+        let count = synchronization.events.len();
+
         let waiting = (0..count)
             .filter_map(|thread| {
                 let (
@@ -1886,7 +2045,6 @@ impl<'o> CtaState<'o> {
                 Some((thread as u32, *site, *instruction))
             })
             .collect::<Vec<_>>();
-
         if waiting.len() == count && waiting.iter().all(|(_, site, _)| *site == waiting[0].1) {
             if !wgmma_uncommitted.is_empty() || wgmma_groups.iter().any(|(_, operations)| !operations.is_empty()) {
                 return Err(SynchronizationError::Wgmma {
@@ -1896,39 +2054,49 @@ impl<'o> CtaState<'o> {
             }
 
             let barrier = &synchronization.event(0, positions[0]).unwrap().1;
-            for (thread, site, instruction) in &waiting {
-                let position = *thread as usize;
+            for &(thread, site, instruction) in &waiting {
+                let position = thread as usize;
                 let event = &synchronization.event(position, positions[position]).unwrap().1;
-                let error = |reason| SynchronizationError::Barrier { instruction: *instruction, reason };
                 if event != barrier {
-                    return Err(error("requires matching barrier kinds and wait depths in every thread"));
+                    return Err(SynchronizationError::Barrier {
+                        instruction,
+                        reason: "requires matching barrier kinds and wait depths in every thread",
+                    });
                 }
+
                 if let SynchronizationEvent::PipelineBarrier { remaining, .. } = event {
                     if clustered {
-                        return Err(error("requires a full local drain before cluster publication"));
+                        return Err(SynchronizationError::Barrier {
+                            instruction,
+                            reason: "requires a full local drain before cluster publication",
+                        });
                     }
+
                     if *remaining != groups[position].len() || committed[position] != committed[0] {
-                        return Err(error("requires matching copy group counts and generations in every thread"));
+                        return Err(SynchronizationError::Barrier {
+                            instruction,
+                            reason: "requires matching copy group counts and generations in every thread",
+                        });
                     }
                 }
+
                 if !uncommitted[position].is_empty()
                     || matches!(event, SynchronizationEvent::Barrier { .. })
                         && groups[position].iter().any(|group| !group.is_empty())
                 {
-                    return Err(SynchronizationError::PendingBarrier {
-                        instruction: *instruction,
-                        thread: *thread,
-                        site: *site,
-                    });
+                    return Err(SynchronizationError::PendingBarrier { instruction, thread, site });
                 }
+
                 positions[position] += 1;
-                trace.push((*thread, *instruction));
+
+                trace.push((thread, instruction));
             }
 
             for (token, operation) in tensor_operations.iter_mut() {
                 if operation.completion == TensorCompletion::Published {
                     continue;
                 }
+
                 if operation.completion != TensorCompletion::Waited {
                     return Err(SynchronizationError::TensorMemory {
                         value: *token,
@@ -1936,9 +2104,11 @@ impl<'o> CtaState<'o> {
                         reason: "reaches a CTA barrier before its matrix wait",
                     });
                 }
+
                 operation.completion = TensorCompletion::Published;
                 tensor_memory.get_mut(&operation.destination).unwrap().pending = false;
             }
+
             for memory in tensor_memory.values_mut() {
                 memory.published = true;
                 memory.loaded = false;
@@ -1953,13 +2123,14 @@ impl<'o> CtaState<'o> {
                 }
             }
 
-            // This rendezvous does not order a pending write with a future read on a different thread. Even after the
-            // issuing thread waits, retain that dependency until the next rendezvous.
+            // This rendezvous does not order a pending write with a future read on a different thread.
+            // Even after the issuing thread waits, retain that dependency until the next rendezvous.
             history.retain(|(thread, _, _, completion)| {
                 let thread = *thread as usize;
                 matches!(completion, Some(Completion::Copy(index))
                     if *index >= committed[thread] - groups[thread].len())
             });
+
             progressed = true;
         }
 
@@ -1980,14 +2151,18 @@ impl<'o> CtaState<'o> {
             }) {
                 return Ok(false);
             }
+
             for (thread, position) in positions.iter().enumerate() {
                 let Some((instruction, event)) = synchronization.event(thread, *position) else {
                     continue;
                 };
+
                 let reason = "deadlocks on nonuniform collective participation";
+
                 if let Some((value, _)) = event.tensor_collective() {
                     return Err(SynchronizationError::TensorMemory { value, instruction: *instruction, reason });
                 }
+
                 if event.is_wgmma() {
                     return Err(SynchronizationError::Wgmma { instruction: *instruction, reason });
                 }
@@ -2006,9 +2181,11 @@ impl<'o> CtaState<'o> {
             if !transactions.is_empty() {
                 return Err(SynchronizationError::TransactionDeadlock { waiting: transactions });
             }
-            return Err(SynchronizationError::Deadlock { waiting });
+
+            Err(SynchronizationError::Deadlock { waiting })
+        } else {
+            Ok(progressed)
         }
-        Ok(progressed)
     }
 
     /// An ordinary access to accumulator registers requires a new register fence. Shared writes also require a new
@@ -2057,6 +2234,7 @@ impl<'o> CtaState<'o> {
                     });
                 }
             }
+
             for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
                 if access.conflicts_with(copy) {
                     return Err(SynchronizationError::PendingAccess {
@@ -2066,12 +2244,14 @@ impl<'o> CtaState<'o> {
                     });
                 }
             }
+
             for (barrier, state) in &self.transactions {
                 if state.invalidated
                     || self.acquired.get(&(*barrier, state.generation)).is_some_and(|observers| observers[thread])
                 {
                     continue;
                 }
+
                 for copy in &state.copies {
                     if access.conflicts_with(copy) {
                         return Err(SynchronizationError::PendingAccess {
@@ -2093,6 +2273,7 @@ impl<'o> CtaState<'o> {
                     }
                     _ => false,
                 };
+
                 if !visible
                     && *previous_thread != thread as u32
                     && (access.writes || previous_access.writes)
@@ -2112,17 +2293,24 @@ impl<'o> CtaState<'o> {
         if matches!(completion, Some(Completion::Copy(_) | Completion::Transaction(_, _))) {
             let copy = PendingCopy { instruction, source: accesses[0].clone(), destination: accesses[1].clone() };
             if let Some(Completion::Transaction(barrier, _)) = completion {
-                let transaction_error =
-                    |reason| SynchronizationError::TransactionBarrier { barrier, instruction, reason };
                 let state = self.transactions.get_mut(&barrier).unwrap();
                 let bytes = copy.source.ranges.iter().map(Range::len).sum::<usize>();
-                state.transferred_bytes = state
-                    .transferred_bytes
-                    .checked_add(bytes)
-                    .ok_or_else(|| transaction_error("transfer byte count overflows"))?;
+
+                state.transferred_bytes =
+                    state.transferred_bytes.checked_add(bytes).ok_or(SynchronizationError::TransactionBarrier {
+                        barrier,
+                        instruction,
+                        reason: "transfer byte count overflows",
+                    })?;
+
                 if state.transferred_bytes > state.expected_bytes && state.arrivals == state.arrival_count {
-                    return Err(transaction_error("transfers exceed the expected byte count"));
+                    return Err(SynchronizationError::TransactionBarrier {
+                        barrier,
+                        instruction,
+                        reason: "transfers exceed the expected byte count",
+                    });
                 }
+
                 state.copies.push(copy);
             } else {
                 self.uncommitted[thread].push(copy);
@@ -2131,6 +2319,7 @@ impl<'o> CtaState<'o> {
 
         self.history
             .extend(accesses.iter().cloned().map(|access| (thread as u32, instruction, access, completion)));
+
         Ok(())
     }
 
@@ -2213,6 +2402,7 @@ impl<'o> CtaState<'o> {
                 reason: "exits without publishing matrix completion",
             });
         }
+
         if let Some((value, memory)) = tensor_memory
             .iter()
             .filter(|(_, memory)| !memory.released)
@@ -2224,12 +2414,14 @@ impl<'o> CtaState<'o> {
                 reason: "exits without release",
             });
         }
+
         if let Some(issue) = wgmma_groups.iter().flat_map(|(_, group)| group).chain(&wgmma_uncommitted).next() {
             return Err(SynchronizationError::Wgmma {
                 instruction: issue.instruction,
                 reason: "exits with unfinished matrix groups",
             });
         }
+
         for thread in 0..count {
             let copies = uncommitted[thread].len() + groups[thread].iter().map(Vec::len).sum::<usize>();
             if let Some(first) = groups[thread].iter().flatten().chain(&uncommitted[thread]).next() {
@@ -2240,6 +2432,7 @@ impl<'o> CtaState<'o> {
                 });
             }
         }
+
         if let Some((barrier, state)) = transactions
             .iter()
             .filter(|(_, state)| !state.invalidated)
@@ -2247,6 +2440,7 @@ impl<'o> CtaState<'o> {
         {
             return Err(SynchronizationError::TransactionExit { instruction: state.instruction, barrier: *barrier });
         }
+
         Ok(trace)
     }
 }
@@ -2351,14 +2545,24 @@ impl TransactionBarrier {
         thread: usize,
         instruction: InstructionId,
     ) -> Result<&mut Self, SynchronizationError> {
-        let error = |reason| SynchronizationError::TransactionBarrier { barrier, instruction, reason };
-        let state = transactions.get_mut(&barrier).ok_or_else(|| error("is not initialized"))?;
+        let state = transactions.get_mut(&barrier).ok_or(SynchronizationError::TransactionBarrier {
+            barrier,
+            instruction,
+            reason: "is not initialized",
+        })?;
+
         if state.invalidated {
-            return Err(error("is invalidated"));
+            return Err(SynchronizationError::TransactionBarrier { barrier, instruction, reason: "is invalidated" });
         }
+
         if state.initialized_by != thread as u32 && !state.initialization_published {
-            return Err(error("initialization is not published to this thread"));
+            return Err(SynchronizationError::TransactionBarrier {
+                barrier,
+                instruction,
+                reason: "initialization is not published to this thread",
+            });
         }
+
         Ok(state)
     }
 }
@@ -2395,6 +2599,7 @@ struct PendingWgmma<'o> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{AtomId, DataType, Layout, RegionId, StridedLayout};
 
     use super::*;
@@ -2848,26 +3053,29 @@ mod tests {
         // A full column spans 4,096 disjoint byte ranges.
         let storage = HashMap::from([(value(0), ArrayType::new_static(DataType::U8, [4096, 2]))]);
         let mut synchronization = CtaSynchronization::new(NonZeroU32::new(128).unwrap(), storage).unwrap();
-        let column = |rows| ArrayReferenceTransform::Slice {
+        let [first, column, remaining] = [1, 4096, 4095].map(|rows| ArrayReferenceTransform::Slice {
             axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(1, 1, 1)],
-        };
-        let read = |rows| SynchronizationEvent::Access {
-            value: value(0),
-            transform: column(rows),
-            mode: ReferenceAccessMode::Read,
-        };
-        synchronization.record(0, instruction(0), read(1)).unwrap();
+        });
+        let first = SynchronizationEvent::Access { value: value(0), transform: first, mode: ReferenceAccessMode::Read };
+        synchronization.record(0, instruction(0), first).unwrap();
         for index in 1..16 {
-            synchronization.record(0, instruction(index), read(4096)).unwrap();
+            let read = SynchronizationEvent::Access {
+                value: value(0),
+                transform: column.clone(),
+                mode: ReferenceAccessMode::Read,
+            };
+            synchronization.record(0, instruction(index), read).unwrap();
         }
 
         // The load exceeds the budget by one range. Rejecting it must leave all 4,095 remaining units available.
-        let load = SynchronizationEvent::LoadTensorMemory { value: value(0), transform: column(4096) };
+        let load = SynchronizationEvent::LoadTensorMemory { value: value(0), transform: column };
         assert_eq!(
             synchronization.record(0, instruction(16), load),
             Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 }),
         );
-        synchronization.record(0, instruction(16), read(4095)).unwrap();
+        let read =
+            SynchronizationEvent::Access { value: value(0), transform: remaining, mode: ReferenceAccessMode::Read };
+        synchronization.record(0, instruction(16), read).unwrap();
         assert_eq!(
             synchronization.simulate().unwrap(),
             (0..17).map(|index| (0, instruction(index))).collect::<Vec<_>>(),

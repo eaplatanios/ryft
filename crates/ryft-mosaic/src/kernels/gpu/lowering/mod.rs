@@ -1217,12 +1217,11 @@ impl<'c, 't> Lowering<'c, 't> {
         }
 
         let output_ids = instruction.outputs().iter().map(|atom| ValueId::new(region.id(), *atom)).collect::<Vec<_>>();
-        let direct = |id| plan.matrix.direct.get(&id).map(|input| values[input.index()].as_ref().unwrap().reference());
         let output_buffers = output_ids
             .iter()
             .map(|id| {
-                if let Some(window) = direct(*id) {
-                    Some(window.buffer.clone())
+                if let Some(input) = plan.matrix.direct.get(id) {
+                    Some(values[input.index()].as_ref().unwrap().reference().buffer.clone())
                 } else if let Some(input) = plan.accumulator(*id) {
                     Some(values[input.index()].as_ref().unwrap().array().clone())
                 } else {
@@ -1231,7 +1230,7 @@ impl<'c, 't> Lowering<'c, 't> {
             })
             .collect::<Vec<_>>();
 
-        let output = || output_buffers[0].as_ref().unwrap();
+        let output = output_buffers.first().and_then(Option::as_ref);
         let view = |position: usize, expression| {
             let r#type = region.atoms()[instruction.outputs()[position].index()].r#type();
             let ArrayIrType::Array(r#type) = r#type.as_ref() else { unreachable!() };
@@ -1251,7 +1250,7 @@ impl<'c, 't> Lowering<'c, 't> {
             }
             KernelOperation::Portable(ArrayIrOperation::Array(
                 operation @ (ArrayOperation::Add(_) | ArrayOperation::Mul(_)),
-            )) if output_buffers[0].is_none()
+            )) if output.is_none()
                 && let Some(left) = inputs[0].array().uniform_index()
                 && let Some(right) = inputs[1].array().uniform_index() =>
             {
@@ -1261,11 +1260,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 };
                 vec![view(0, ScalarView::Index(result))]
             }
-            KernelOperation::Portable(ArrayIrOperation::Array(operation)) if output_buffers[0].is_none() => {
+            KernelOperation::Portable(ArrayIrOperation::Array(operation)) if output.is_none() => {
                 let inputs = inputs.iter().map(|input| input.array().clone()).collect();
                 vec![view(0, ScalarView::Array { operation: operation.clone(), inputs })]
             }
             KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
+                let output = output.unwrap();
                 let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
                 if self.instruction_scratch.contains_key(&self.current_instruction.unwrap()) {
                     let scales = if let ArrayOperation::ScaledDot(operation) = operation {
@@ -1276,14 +1276,14 @@ impl<'c, 't> Lowering<'c, 't> {
                     } else {
                         [None, None]
                     };
-                    self.wgmma(block, &arrays[..2], output(), scales)?;
+                    self.wgmma(block, &arrays[..2], output, scales)?;
                 } else {
-                    self.array(block, operation, &arrays, output())?;
+                    self.array(block, operation, &arrays, output)?;
                     if !validation::overlaps_tensor_memory(region.instructions(), instruction_index) {
                         self.barrier(block)?;
                     }
                 }
-                vec![Lowered::Array(output().clone())]
+                vec![Lowered::Array(output.clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
                 let dimensions = inputs.iter().map(Lowered::dimension).collect::<Vec<_>>();
@@ -1302,17 +1302,18 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![view(0, ScalarView::Index(value))]
             }
             KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_) | ArrayIrOperation::ReferenceFreeze(_)) => {
+                let output = output.unwrap();
                 if plan.matrix.prefetches.contains(&output_ids[0]) {
                     let source = self.copy_source(block, inputs[0].reference(), &[], &[])?;
-                    let destination = self.reference(block, output().clone())?;
+                    let destination = self.reference(block, output.clone())?;
                     self.issue_copy(block, &source, &destination, output_ids[0], Some(plan.producers))?;
                 } else if instruction.inputs().len() > inputs.len() {
                     // Resolving a dynamic view consumed the trailing index bindings.
-                    self.read_matrix(block, inputs[0].reference(), output())?;
+                    self.read_matrix(block, inputs[0].reference(), output)?;
                 } else if !plan.matrix.direct.contains_key(&output_ids[0]) {
-                    self.read(block, inputs[0].reference(), output(), None, None)?;
+                    self.read(block, inputs[0].reference(), output, None, None)?;
                 }
-                vec![Lowered::Array(output().clone())]
+                vec![Lowered::Array(output.clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_)) => {
                 if !plan.matrix.direct.contains_key(&ValueId::new(region.id(), instruction.inputs()[1])) {
@@ -1351,14 +1352,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![]
             }
             KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
+                let output = output.unwrap();
                 self.compare_dimensions(
                     block,
                     inputs[0].dimension(),
                     operation.direction(),
                     inputs[1].dimension(),
-                    output(),
+                    output,
                 )?;
-                vec![Lowered::Array(output().clone())]
+                vec![Lowered::Array(output.clone())]
             }
             KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
                 self.condition(block, plan, region, instruction, &inputs, output_buffers)?
@@ -1366,13 +1368,13 @@ impl<'c, 't> Lowering<'c, 't> {
             KernelOperation::Portable(ArrayIrOperation::While(_)) => {
                 self.while_loop(block, plan, region, instruction_index, inputs, &output_buffers)?
             }
-            KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output().clone())?)],
+            KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output.unwrap().clone())?)],
             KernelOperation::TileLoad(operation) => {
                 let rank = operation.block_shape().len();
                 let starts = inputs[1..rank + 1].iter().map(Lowered::dimension).collect::<Vec<_>>();
                 let window = self.window(block, inputs[0].reference(), &starts, operation.block_shape())?;
                 let padding = inputs[rank + 1].array();
-                if let Some(output) = &output_buffers[0] {
+                if let Some(output) = output {
                     self.read(block, &window, output, Some(padding), None)?;
                     vec![Lowered::Array(output.clone())]
                 } else {
@@ -1397,8 +1399,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 vec![]
             }
             KernelOperation::MaskedLoad(_) => {
-                self.read(block, inputs[0].reference(), output(), Some(inputs[2].array()), Some(inputs[1].array()))?;
-                vec![Lowered::Array(output().clone())]
+                let output = output.unwrap();
+                self.read(block, inputs[0].reference(), output, Some(inputs[2].array()), Some(inputs[1].array()))?;
+                vec![Lowered::Array(output.clone())]
             }
             KernelOperation::MaskedStore(_) => {
                 self.write(block, inputs[0].reference(), inputs[1].array(), Some(inputs[2].array()))?;
@@ -1413,8 +1416,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     });
                 };
                 let view = self.apply_transforms(block, reference, mask.transforms(), &inputs[1..])?;
-                self.window_mask(block, &view, output())?;
-                vec![Lowered::Array(output().clone())]
+                let output = output.unwrap();
+                self.window_mask(block, &view, output)?;
+                vec![Lowered::Array(output.clone())]
             }
             KernelOperation::Extension(extension) => match extension.clone().into() {
                 GpuOperation::Tmem(operation) => match operation {
@@ -1422,7 +1426,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         block,
                         output_ids[0],
                         usize::from(columns),
-                        output().memref(),
+                        output.unwrap().memref(),
                         None,
                     )?)],
                     TmemOperation::AllocateScales { rows, blocks, data_type } => {
@@ -1441,7 +1445,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             block,
                             output_ids[0],
                             tmem::scale_columns(usize::from(rows), usize::from(blocks))?,
-                            output().memref(),
+                            output.unwrap().memref(),
                             scale_signs,
                         )?)]
                     }
@@ -1452,7 +1456,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             inputs[0].array(),
                             destination,
                             output_ids[0],
-                            output().memref(),
+                            output.unwrap().memref(),
                             plan.matrix.partitioned.contains(&ValueId::new(region.id(), instruction.inputs()[1])),
                         )?)]
                     }
@@ -1475,8 +1479,8 @@ impl<'c, 't> Lowering<'c, 't> {
                         let scratch = [scratch[0], scratch[1]];
                         let mut operand = |index: usize| {
                             let id = ValueId::new(region.id(), instruction.inputs()[index]);
-                            match direct(id) {
-                                Some(window) => Ok(window.clone()),
+                            match plan.matrix.direct.get(&id) {
+                                Some(input) => Ok(values[input.index()].as_ref().unwrap().reference().clone()),
                                 None => self.reference(block, inputs[index].array().clone()),
                             }
                         };
@@ -1486,7 +1490,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             &operands,
                             destination,
                             output_ids[0],
-                            output().memref(),
+                            output.unwrap().memref(),
                             &scratch,
                             accumulate,
                             scales.as_ref(),
@@ -1503,13 +1507,14 @@ impl<'c, 't> Lowering<'c, 't> {
                         Vec::new()
                     }
                     TmemOperation::Load => {
+                        let output = output.unwrap();
                         let Lowered::Tmem(source) = &inputs[0] else { unreachable!() };
-                        let destination = match direct(output_ids[0]) {
-                            Some(window) => window.clone(),
-                            None => self.reference(block, output().clone())?,
+                        let destination = match plan.matrix.direct.get(&output_ids[0]) {
+                            Some(input) => values[input.index()].as_ref().unwrap().reference().clone(),
+                            None => self.reference(block, output.clone())?,
                         };
                         self.tmem_load(block, source, &destination)?;
-                        vec![Lowered::Array(output().clone())]
+                        vec![Lowered::Array(output.clone())]
                     }
                     TmemOperation::Release => {
                         let Lowered::Tmem(source) = &inputs[0] else { unreachable!() };
@@ -1518,15 +1523,17 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                 },
                 GpuOperation::Wgmma => {
+                    let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
-                    self.wgmma(block, &arrays, output(), [None, None])?;
-                    vec![Lowered::Array(output().clone())]
+                    self.wgmma(block, &arrays, output, [None, None])?;
+                    vec![Lowered::Array(output.clone())]
                 }
                 native @ (GpuOperation::Nvfp4 { tensor_scale } | GpuOperation::Nvfp4Sparse { tensor_scale }) => {
+                    let output = output.unwrap();
                     let arrays = inputs.iter().map(|input| input.array().clone()).collect::<Vec<_>>();
                     let metadata = matches!(native, GpuOperation::Nvfp4Sparse { .. }).then(|| &arrays[5]);
-                    self.nvfp4(block, &arrays, output(), tensor_scale, metadata)?;
-                    vec![Lowered::Array(output().clone())]
+                    self.nvfp4(block, &arrays, output, tensor_scale, metadata)?;
+                    vec![Lowered::Array(output.clone())]
                 }
             },
             operation => {
@@ -1921,7 +1928,6 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
         }
     }
 
-    let unsupported = |reason: &str| Error::Unsupported { operation: operation.name(), reason: reason.to_owned() };
     match operation {
         KernelOperation::Portable(ArrayIrOperation::Guard(_))
         | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Guard(_))) => {
@@ -1952,12 +1958,15 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
         KernelOperation::Portable(ArrayIrOperation::Dimension(operation)) => {
             dimensions::validate_dimension(operation)?;
         }
-        KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
+        KernelOperation::Portable(ArrayIrOperation::DimensionSize(size)) => {
             // A verified input may specialize an axis that was dynamic when the operation was created.
             let input = atoms[instruction.inputs()[0].index()].r#type();
             let ArrayIrType::Array(input) = input.as_ref() else { unreachable!() };
-            if input.shape().dimensions()[operation.axis()].value().is_none() {
-                return Err(unsupported("dimension sizes must be specialized before GPU compilation"));
+            if input.shape().dimensions()[size.axis()].value().is_none() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "dimension sizes must be specialized before GPU compilation".to_owned(),
+                });
             }
         }
         KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
@@ -1989,7 +1998,10 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
                 unreachable!()
             };
             if update.data_type() != reference.referent().data_type() {
-                return Err(unsupported("updates require the element type of their reference"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "updates require the element type of their reference".to_owned(),
+                });
             }
             let addition = ArrayOperation::Add(AddOperation::new());
             arrays::validate(&addition, &[update.clone(), update.clone()], update).map_err(|error| match error {
@@ -1997,23 +2009,28 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
                 error => error,
             })?;
         }
-        KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(operation)) => {
+        KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(atomic)) => {
             let entry = definition.body().entry_region_ref();
-            if instruction_id.region() != entry.id() || !operation.transforms().is_empty() {
-                return Err(unsupported(
-                    "atomic addition requires an untransformed kernel parameter in the entry region",
-                ));
+            if instruction_id.region() != entry.id() || !atomic.transforms().is_empty() {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires an untransformed kernel parameter in the entry region".to_owned(),
+                });
             }
-            let index = entry
-                .input_ids()
-                .iter()
-                .position(|input| *input == instruction.inputs()[0])
-                .ok_or_else(|| unsupported("atomic addition requires a global kernel parameter"))?;
+            let Some(index) = entry.input_ids().iter().position(|input| *input == instruction.inputs()[0]) else {
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires a global kernel parameter".to_owned(),
+                });
+            };
             let parameter = &definition.operation().parameters()[index];
             if parameter.access() != KernelParameterAccess::ReadWrite
                 || !definition.references().parameter(index).unwrap().is_atomic_only()
             {
-                return Err(unsupported("atomic addition requires a read-write parameter with only atomic accesses"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires a read-write parameter with only atomic accesses".to_owned(),
+                });
             }
 
             // The dense ABI checked by `Plan::new` supplies an aligned base pointer. A whole scalar starts
@@ -2026,9 +2043,10 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
                 || update.rank() != 0
                 || update.data_type() != DataType::F32
             {
-                return Err(unsupported(
-                    "atomic addition requires an in-bounds `f32` scalar and an `f32` scalar update",
-                ));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "atomic addition requires an in-bounds `f32` scalar and an `f32` scalar update".to_owned(),
+                });
             }
         }
         KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
@@ -2037,7 +2055,10 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
                 .iter()
                 .any(|id| !matches!(atoms[id.index()].r#type().as_ref(), ArrayIrType::Array(_)))
             {
-                return Err(unsupported("conditional branches must return only arrays"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "conditional branches must return only arrays".to_owned(),
+                });
             }
         }
         KernelOperation::Portable(ArrayIrOperation::While(_)) => {
@@ -2045,14 +2066,20 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
             let condition = program.region(instruction.regions()[0])?;
             let outputs = condition.output_types();
             if !matches!(outputs.as_slice(), [ArrayIrType::Array(r#type)] if r#type.rank() == 0) {
-                return Err(unsupported("loop conditions must return a scalar predicate"));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "loop conditions must return a scalar predicate".to_owned(),
+                });
             }
 
             // Arrays move through shared slots. Other carries keep their entering reference or index.
             let body = program.region(instruction.regions()[1])?;
             for (input, output) in body.input_ids().iter().zip(body.output_ids()) {
                 if input != output && !matches!(body.atoms()[input.index()].r#type().as_ref(), ArrayIrType::Array(_)) {
-                    return Err(unsupported("loop bodies must forward reference and dimension carries unchanged"));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "loop bodies must forward reference and dimension carries unchanged".to_owned(),
+                    });
                 }
             }
         }
@@ -2084,7 +2111,12 @@ fn validate_instruction<Extension: KernelExtension + Into<GpuOperation>>(
         KernelOperation::AsyncCopy(operation) => {
             return memory::validate_copy(kernel, instruction_id, operation, target, options);
         }
-        _ => return Err(unsupported("operation has no baseline GPU lowering")),
+        _ => {
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "operation has no baseline GPU lowering".to_owned(),
+            });
+        }
     }
     Ok(())
 }

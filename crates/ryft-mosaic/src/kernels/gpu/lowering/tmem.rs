@@ -1424,16 +1424,18 @@ mod tests {
         let right = ArrayType::new_static(DataType::BF16, [16, 32]);
         let series = series::definition(&left, &right, &left, &right).unwrap();
         let definition = KernelDefinition::trace(series.operation().clone(), |(references, _)| {
-            let read = |index: usize| -> Result<_, ProgramError> {
-                Ok(ValueProjection::<ArrayType>::into_projected(references[index].read()?)?)
-            };
-            let result = with_tmem_accumulator(&read(0)?, &read(1)?, |accumulator| {
-                let left = read(2)?;
-                let right = read(3)?;
-                accumulator.accumulate(&left, &right)?;
-                accumulator.accumulate(&read(0)?, &read(1)?)?;
-                accumulator.accumulate(&read(0)?, &read(1)?)?;
-                accumulator.accumulate(&left, &right)
+            let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+            let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+            let result = with_tmem_accumulator(&left, &right, |accumulator| {
+                let reused_left = ValueProjection::<ArrayType>::into_projected(references[2].read()?)?;
+                let reused_right = ValueProjection::<ArrayType>::into_projected(references[3].read()?)?;
+                accumulator.accumulate(&reused_left, &reused_right)?;
+                for _ in 0..2 {
+                    let left = ValueProjection::<ArrayType>::into_projected(references[0].read()?)?;
+                    let right = ValueProjection::<ArrayType>::into_projected(references[1].read()?)?;
+                    accumulator.accumulate(&left, &right)?;
+                }
+                accumulator.accumulate(&reused_left, &reused_right)
             })?;
             references[4].write(result.value())
         })

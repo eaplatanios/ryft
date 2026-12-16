@@ -510,11 +510,10 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
         }
 
         let id = InstructionId::new(entry.id(), index);
-        let located = |error: Error| error.at_instruction(id, instruction.provenance());
         if copies.len() == capacity {
-            return Err(located(copy_error(
-                "kernel arguments with TMA descriptors exceed the conservative 4096-byte parameter limit",
-            )));
+            let error =
+                copy_error("kernel arguments with TMA descriptors exceed the conservative 4096-byte parameter limit");
+            return Err(error.at_instruction(id, instruction.provenance()));
         }
 
         let source = analysis.root_of(ValueId::new(entry.id(), instruction.inputs()[0]));
@@ -525,9 +524,10 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
         if parameter.mapping().block_shape() != shape.dimensions()
             || !parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
         {
-            return Err(located(copy_error("the TMA source must be a full read-only global reference parameter")));
+            let error = copy_error("the TMA source must be a full read-only global reference parameter");
+            return Err(error.at_instruction(id, instruction.provenance()));
         }
-        validate_tma_type(&parameter_type).map_err(located)?;
+        validate_tma_type(&parameter_type).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
 
         copies.push(TmaCopyPlan {
             token: ValueId::new(entry.id(), instruction.outputs()[0]),
@@ -577,9 +577,9 @@ pub(super) fn validate_source_window(
     let mapping = parameter.mapping();
     let source = parameter.r#type();
     let axes = source_axes(source.data_type(), mapping.block_shape(), transforms)?;
-    let incomplete = || copy_error("native async copies require complete statically bounded source windows");
-    let counts = mapping.tiling_counts(grid).ok_or_else(incomplete)?;
-    let shape = source.static_shape().ok_or_else(incomplete)?;
+    let reason = "native async copies require complete statically bounded source windows";
+    let counts = mapping.tiling_counts(grid).ok_or_else(|| copy_error(reason))?;
+    let shape = source.static_shape().ok_or_else(|| copy_error(reason))?;
     for (axis, selection) in axes.iter().enumerate() {
         if counts[axis] > 0
             && (counts[axis] - 1)
@@ -588,7 +588,7 @@ pub(super) fn validate_source_window(
                 .and_then(|offset| offset.checked_add(selection.size()))
                 .is_none_or(|limit| limit > shape.dimensions()[axis])
         {
-            return Err(incomplete());
+            return Err(copy_error(reason));
         }
     }
     Ok((axes, counts))
@@ -1489,15 +1489,15 @@ mod tests {
             .unwrap()
         };
 
-        let row = |row| {
+        let rows = [0, 1, 2].map(|row| {
             [
                 ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) },
                 ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(row) },
             ]
-        };
+        });
         let complete = source(3, 128);
         let parameter = &complete.parameters()[0];
-        validate_copy_source(parameter, &row(2), &grid).unwrap();
+        validate_copy_source(parameter, &rows[2], &grid).unwrap();
         validate_copy_source(parameter, &[], &grid).unwrap();
 
         let dynamic = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
@@ -1509,13 +1509,13 @@ mod tests {
 
         // An even stride between programs permits a selected odd row length and scalar cleanup.
         let padded = source(2, 127);
-        validate_copy_source(&padded.parameters()[0], &row(0), &grid).unwrap();
+        validate_copy_source(&padded.parameters()[0], &rows[0], &grid).unwrap();
 
         // Both the selected rows and the stride between programs must preserve pair alignment.
         let unaligned = source(3, 127);
         for result in [
-            validate_copy_source(&unaligned.parameters()[0], &row(0), &grid),
-            validate_copy_source(&padded.parameters()[0], &row(1), &grid),
+            validate_copy_source(&unaligned.parameters()[0], &rows[0], &grid),
+            validate_copy_source(&padded.parameters()[0], &rows[1], &grid),
             validate_copy_source(&padded.parameters()[0], &[], &grid),
         ] {
             assert!(matches!(

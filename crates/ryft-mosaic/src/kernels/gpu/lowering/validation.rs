@@ -405,15 +405,17 @@ pub(super) fn index_literal(value: &Array) -> bool {
 /// element type, or a layout other than untiled dense row-major. The caller can then try another compiler. An array
 /// beyond the native index limits is [`Error::Invalid`].
 pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
-    let unsupported = |reason: &str| Error::Unsupported { operation: "array", reason: reason.to_owned() };
     let Some(shape) = r#type.static_shape() else {
-        return Err(unsupported("requires static array shapes"));
+        return Err(Error::Unsupported { operation: "array", reason: "requires static array shapes".to_owned() });
     };
     if r#type.memory() != Memory::Device {
-        return Err(unsupported("requires device-resident arrays"));
+        return Err(Error::Unsupported { operation: "array", reason: "requires device-resident arrays".to_owned() });
     }
     if r#type.sharding().is_some() {
-        return Err(unsupported("requires unsharded kernel-local array types"));
+        return Err(Error::Unsupported {
+            operation: "array",
+            reason: "requires unsharded kernel-local array types".to_owned(),
+        });
     }
 
     if !matches!(
@@ -441,7 +443,10 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
         return Err(Error::Invalid { message: "array extent exceeds the native signed index range".to_owned() });
     }
     if !r#type.has_contiguous_row_major_layout() {
-        return Err(unsupported("requires untiled dense row-major arrays"));
+        return Err(Error::Unsupported {
+            operation: "array",
+            reason: "requires untiled dense row-major arrays".to_owned(),
+        });
     }
 
     let addressing = ArrayAddressing::new(r#type.clone())?;
@@ -621,7 +626,6 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
             return Ok(());
         };
 
-        let owner = |index: usize| ValueId::new(region.id(), instruction.inputs()[index]);
         match operation {
             TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. } => {
                 let columns = match operation {
@@ -671,7 +675,8 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 storage.push((result, ArrayType::scalar(DataType::U32)));
             }
             TmemOperation::CopyScales => {
-                if !allocations.contains_key(&owner(1)) {
+                let destination = ValueId::new(region.id(), instruction.inputs()[1]);
+                if !allocations.contains_key(&destination) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "scale destination must be a live direct tensor memory allocation".to_owned(),
@@ -679,7 +684,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 }
 
                 let input_type = array_type(region, instruction.inputs()[0]);
-                let transport = tmem::scale_requirements(&input_type, matrix.partitioned.contains(&owner(1)))?;
+                let transport = tmem::scale_requirements(&input_type, matrix.partitioned.contains(&destination))?;
                 scratch.push((id, vec![transport]));
                 let result = ValueId::new(region.id(), instruction.outputs()[0]);
                 storage.push((result, ArrayType::scalar(DataType::U64)));
@@ -687,25 +692,31 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
             }
             TmemOperation::Mma { .. } | TmemOperation::MmaBlockScaled { .. } | TmemOperation::MmaNvfp4 { .. } => {
                 let scaled = !matches!(operation, TmemOperation::Mma { .. });
-                if !allocations.contains_key(&owner(if scaled { 4 } else { 2 })) {
+                let destination = ValueId::new(region.id(), instruction.inputs()[if scaled { 4 } else { 2 }]);
+                if !allocations.contains_key(&destination) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "matrix destination must be a live direct tensor memory allocation".to_owned(),
                     });
                 }
-                if scaled && [2, 3].iter().any(|index| !allocations.contains_key(&owner(*index))) {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason: "matrix scales must be live direct tensor memory allocations".to_owned(),
-                    });
-                }
-                if scaled && matrix.partitioned.contains(&owner(3)) {
-                    return Err(Error::Unsupported {
-                        operation: operation.name(),
-                        reason:
-                            "left and right scales in a two-block product require separate tensor memory allocations"
+
+                if scaled {
+                    let [left_scale, right_scale] =
+                        [2, 3].map(|index| ValueId::new(region.id(), instruction.inputs()[index]));
+                    if !allocations.contains_key(&left_scale) || !allocations.contains_key(&right_scale) {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "matrix scales must be live direct tensor memory allocations".to_owned(),
+                        });
+                    }
+                    if matrix.partitioned.contains(&right_scale) {
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "left and right scales in a two-block product require separate tensor memory \
+                                     allocations"
                                 .to_owned(),
-                    });
+                        });
+                    }
                 }
 
                 let result = ValueId::new(region.id(), instruction.outputs()[0]);
@@ -719,14 +730,15 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                 pending = None;
             }
             TmemOperation::Load | TmemOperation::Release => {
-                if !allocations.contains_key(&owner(0)) {
+                let allocation = ValueId::new(region.id(), instruction.inputs()[0]);
+                if !allocations.contains_key(&allocation) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "tensor memory access requires a live direct allocation".to_owned(),
                     });
                 }
                 if operation == TmemOperation::Release {
-                    allocations.remove(&owner(0));
+                    allocations.remove(&allocation);
                 }
             }
         }
@@ -871,8 +883,7 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
             continue;
         }
 
-        let value = |id| ValueId::new(entry.id(), id);
-        let inputs = [value(accumulate.inputs()[0]), value(accumulate.inputs()[1])];
+        let inputs = [0, 1].map(|index| ValueId::new(entry.id(), accumulate.inputs()[index]));
         plan.prefetches.extend(inputs);
         if !issue.inputs()[..2]
             .iter()
@@ -888,9 +899,9 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
         let next = InstructionId::new(entry.id(), index + window.len() - 1);
         let transport = plan.transports.get(&current).copied().unwrap_or(current);
         plan.transports.insert(next, transport);
-        let token = value(issue.outputs()[0]);
+        let token = ValueId::new(entry.id(), issue.outputs()[0]);
         let barrier = plan.slots.get(&token).copied().unwrap_or(token);
-        plan.slots.insert(value(accumulate.outputs()[0]), barrier);
+        plan.slots.insert(ValueId::new(entry.id(), accumulate.outputs()[0]), barrier);
 
         // During a prefetch the current product still owns its operands. Only reuse snapshots from two products back in
         // the same chain if their sole consumer has completed its wait.
@@ -904,7 +915,8 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
                 }
             }
         }
-        preceding = Some((next, [value(issue.inputs()[0]), value(issue.inputs()[1])]));
+        let previous_inputs = [0, 1].map(|index| ValueId::new(entry.id(), issue.inputs()[index]));
+        preceding = Some((next, previous_inputs));
     }
 }
 
