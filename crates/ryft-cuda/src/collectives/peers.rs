@@ -575,62 +575,78 @@ impl Group {
         Ok(())
     }
 
-    /// Start all independent local launches first. Each rank can read its own shard immediately, even while a peer
-    /// copies it. Issuing all launches before the first copy reduces the delay between devices.
+    /// Start all independent local launches first. Then give every rank one incoming shard before scheduling the
+    /// next round. Each copy reads an immutable input, so no rank needs to wait for a peer's launch.
     fn launch(&self, ranks: &[Rank], schedule: CudaCollectiveSchedule) -> Result<(), Error> {
-        let overlap = schedule == CudaCollectiveSchedule::Overlapped && self.kernel.uses_per_shard_launches();
-        if overlap {
+        if schedule == CudaCollectiveSchedule::Overlapped && self.kernel.uses_per_shard_launches() {
             for rank in ranks {
                 rank.select(&self.driver)?;
                 self.compute(rank, rank.shards.as_ref().unwrap().local)?;
             }
-        }
 
-        for rank in ranks {
-            rank.select(&self.driver)?;
-            self.gather(rank, overlap)?;
-        }
-        Ok(())
-    }
+            for (rank, index, last) in Rank::transfer_rounds(ranks) {
+                rank.select(&self.driver)?;
+                let stream = rank.shards.as_ref().unwrap().stream;
+                self.copy(rank, index, stream)?;
 
-    /// Enqueues each remote range as soon as its copy finishes. A stream wait captures the latest
-    /// [event record](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EVENT.html) at submission time.
-    /// Reusing the event for the next copy leaves earlier waits intact. The final record covers both streams.
-    fn gather(&self, rank: &Rank, overlap: bool) -> Result<(), Error> {
-        let api = self.driver.api();
-        let stream = if overlap { rank.shards.as_ref().unwrap().stream } else { rank.stream };
-        for &(shard, destination, source, bytes) in &rank.transfers {
-            // SAFETY: Uploads finished. Every source shard stays immutable until all ranks finish. Only this stream
-            // writes the other shards. Stream order or the event below protects the following reads.
-            api.validate_status(
-                unsafe { (api.memory_copy_async())(destination, source, bytes, stream) },
-                "cuMemcpyDtoDAsync",
-            )?;
-            if overlap {
-                // SAFETY: The copy stream, event and compute stream belong to this retained context.
-                api.validate_status(unsafe { (api.event_record())(rank.completed, stream) }, "cuEventRecord")?;
-                // SAFETY: The record above precedes this wait. Neither stream depends on the peer's launch.
-                api.validate_status(
+                // A wait captures the latest event record at submission time. The next round can reuse the event
+                // without changing this dependency. The final record on the compute stream covers both streams.
+                self.record(rank, stream)?;
+
+                // SAFETY: Both streams and the event belong to this retained context. The copy precedes its record.
+                self.driver.api().validate_status(
                     unsafe { (self.cuda.stream_wait())(rank.stream, rank.completed, 0) },
                     "cuStreamWaitEvent",
                 )?;
-                self.compute(rank, shard)?;
-            }
-        }
 
-        if !overlap {
-            if let Some(shards) = &rank.shards {
-                self.compute(rank, shards.local)?;
-                for &(shard, ..) in &rank.transfers {
-                    self.compute(rank, shard)?;
+                self.compute(rank, rank.transfers[index].0)?;
+
+                if last {
+                    self.record(rank, rank.stream)?;
                 }
-            } else {
-                self.compute(rank, 0)?;
+            }
+        } else {
+            for rank in ranks {
+                rank.select(&self.driver)?;
+                for index in 0..rank.transfers.len() {
+                    self.copy(rank, index, rank.stream)?;
+                }
+
+                if let Some(shards) = &rank.shards {
+                    self.compute(rank, shards.local)?;
+                    for &(shard, ..) in &rank.transfers {
+                        self.compute(rank, shard)?;
+                    }
+                } else {
+                    self.compute(rank, 0)?;
+                }
+
+                self.record(rank, rank.stream)?;
             }
         }
 
-        // SAFETY: All work precedes this record. Neither stream can be reused until all ranks complete.
-        api.validate_status(unsafe { (api.event_record())(rank.completed, rank.stream) }, "cuEventRecord")
+        Ok(())
+    }
+
+    /// Copies a remote shard into its logical slot on the rank's copy or compute stream.
+    fn copy(&self, rank: &Rank, index: usize, stream: *mut CUstream_st) -> Result<(), Error> {
+        let (_, destination, source, bytes) = rank.transfers[index];
+        let api = self.driver.api();
+
+        // SAFETY: Uploads finished. Every source shard stays immutable until all ranks finish. Only this stream
+        // writes the remote slot. Stream order or an event protects the following reads.
+        api.validate_status(
+            unsafe { (api.memory_copy_async())(destination, source, bytes, stream) },
+            "cuMemcpyDtoDAsync",
+        )
+    }
+
+    /// Records a copy dependency or final completion in the selected rank's context.
+    fn record(&self, rank: &Rank, stream: *mut CUstream_st) -> Result<(), Error> {
+        let api = self.driver.api();
+
+        // SAFETY: The rank owns the stream and event until all queued work finishes.
+        api.validate_status(unsafe { (api.event_record())(rank.completed, stream) }, "cuEventRecord")
     }
 
     /// Bind the original arrays and, for a partitioned grid, the first logical index of this launch.
@@ -895,6 +911,20 @@ impl Rank {
                 }
             }
         }
+    }
+
+    /// Yields the receiving rank, transfer index and whether this is its last copy. Each round starts one read
+    /// from every source in a full group. A delayed subset still needs all the remote shards of the original group.
+    fn transfer_rounds(ranks: &[Self]) -> impl Iterator<Item = (&Self, usize, bool)> {
+        let count = ranks.first().map_or(0, |rank| rank.transfers.len());
+        (0..count).flat_map(move |round| {
+            ranks.iter().map(move |rank| {
+                // The local shard is absent from the sorted transfer list. Starting at its index therefore selects
+                // the next rank, wrapping back to rank zero for the last receiver.
+                let local = rank.shards.as_ref().unwrap().local;
+                (rank, (local + round) % count, round + 1 == count)
+            })
+        })
     }
 
     /// Appends one group of four pointers per staged input. Each kernel reads its local copy and publishes into the
@@ -1622,6 +1652,36 @@ mod tests {
         assert_eq!(ranks[0].transfers, [(1, 0x3010, 0x1010, 16), (2, 0x3020, 0x2020, 16)]);
         assert_eq!(ranks[1].transfers, [(0, 0x1000, 0x3000, 16), (2, 0x1020, 0x2020, 16)]);
         assert_eq!(ranks[2].transfers, [(0, 0x2000, 0x3000, 16), (1, 0x2010, 0x1010, 16)]);
+    }
+
+    #[test]
+    fn test_rank_transfer_rounds() {
+        // Logical ranks, rather than device ordinals or positions in a partial submission, determine the sources.
+        for count in 2..=8 {
+            let mut ranks = (0..count)
+                .map(|local| Rank {
+                    device: (count - local - 1) as i32,
+                    addresses: vec![0, (local + 1) as u64 * 16],
+                    shards: Some(ShardLaunches { stream: ptr::null_mut(), local }),
+                    ..Rank::default()
+                })
+                .collect::<Vec<_>>();
+            Rank::bind_gather(&mut ranks, 0, 1, 16);
+
+            for receivers in [&ranks[..], &ranks[..1], &ranks[1..]] {
+                let mut transfers = Rank::transfer_rounds(receivers);
+                for distance in 1..count {
+                    for receiver in receivers {
+                        let (rank, index, last) = transfers.next().unwrap();
+                        let local = receiver.shards.as_ref().unwrap().local;
+                        assert_eq!(rank.device, receiver.device);
+                        assert_eq!(rank.transfers[index].0, (local + distance) % count);
+                        assert_eq!(last, distance == count - 1);
+                    }
+                }
+                assert!(transfers.next().is_none());
+            }
+        }
     }
 
     #[test]
