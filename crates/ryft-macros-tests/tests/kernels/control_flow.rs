@@ -4,14 +4,79 @@ use pretty_assertions::assert_eq;
 use ryft_macros::kernel;
 
 use core_alias::{
-    Array, ArrayElement, ArrayType, DataType, DifferentiationError, Operation, PartialEvaluationOutput, PartialValue,
-    ProgramError, StagingContext, TracingContext, TypeError, Typed, WHILE_OPERATION_NAME, bf16,
+    ADD_OPERATION_NAME, Array, ArrayElement, ArrayType, DOT_OPERATION_NAME, DataType, DifferentiationError, Operation,
+    PartialEvaluationOutput, PartialValue, ProgramError, StagingContext, TracingContext, TypeError, Typed,
+    WHILE_OPERATION_NAME, bf16,
 };
 use kernels_alias::{
     ASYNC_COPY_OPERATION_NAME, KernelDefinition, KernelError, KernelInitializationError, KernelMemoryError, KernelRead,
     SCRATCH_OPERATION_NAME, WAIT_OPERATION_NAME,
 };
 use ryft::xla::{Constant, Operation as XlaOperation, trace_with_context};
+
+/// The attribute resolves this path from the generated definition module.
+const MATRIX_UNROLL: usize = 2;
+
+#[test]
+fn test_kernel_partially_unrolled_matmul() {
+    /// Start with the first product. The five remaining tiles form two pairs and a final half-full tile.
+    #[kernel(crate = "kernels_alias")]
+    fn matmul(
+        #[input(data_type = F32, rank = 2)] left: &Array,
+        #[input(data_type = F32, rank = 2)] right: &Array,
+        #[output(data_type = F32, shape = [2, 2])] output: &mut Array,
+    ) {
+        let lhs = left.tiles([2, 2]).pad(0.0);
+        let rhs = right.tiles([2, 2]).pad(0.0);
+        let mut total = lhs.load([0, 0]).dot(rhs.load([0, 0]));
+        #[unroll(self::MATRIX_UNROLL)]
+        for k in 1..left.shape()[1].div_ceil(2) {
+            total += lhs.load([0, k]).dot(rhs.load([k, 0]));
+        }
+        output.store(total);
+    }
+
+    let values = (1..=11).map(|value| value as f32).collect::<Vec<_>>();
+    let left = Array::matrix(2, 11, [values.clone(), vec![1.0; 11]].concat()).unwrap();
+    let right = Array::matrix(11, 2, values.into_iter().flat_map(|value| [1.0, value]).collect()).unwrap();
+    let definition = matmul::definition(&left.r#type(), &right.r#type()).unwrap();
+    definition.verify().unwrap();
+    let loops = definition.body().instructions().iter().filter(|op| op.operation().name() == WHILE_OPERATION_NAME);
+    assert_eq!(loops.count(), 2);
+    assert_eq!(matmul(&left, &right), Ok(Array::matrix(2, 2, vec![66.0f32, 506.0, 11.0, 66.0]).unwrap()));
+}
+
+/// Append each index as a digit so that both the absolute index and the order of updates are observable.
+#[kernel(inline, crate = "kernels_alias")]
+fn append<const FACTOR: usize>(input: &Array) -> Array {
+    let mut value = input;
+    #[unroll(FACTOR)]
+    for digit in 2..7 {
+        value = value * 10i64 + digit;
+    }
+    value
+}
+
+#[test]
+fn test_kernel_partially_unrolled_inline() {
+    /// A factor supplied by the caller also specializes the staged loop inside the helper.
+    #[kernel(crate = "kernels_alias")]
+    fn digits<const FACTOR: usize>(#[inout(data_type = I64, rank = 0)] value: &mut Array) {
+        value.store(append::<FACTOR, _, _>(value.load()));
+        // A reference keeps its identity across the groups and the tail. Its writes still have to take effect.
+        #[unroll(FACTOR)]
+        for digit in 7..10 {
+            value.store(value.load() * 10i64 + digit);
+        }
+    }
+
+    let initial = Array::scalar(1i64).unwrap();
+    assert_eq!(digits::<2, _>(&initial), Ok(Array::scalar(123456789i64).unwrap()));
+    assert_eq!(
+        digits::definition::<0>(&initial.r#type()).unwrap_err(),
+        KernelError::Program(ProgramError::Type(TypeError::invalid("kernel loop unroll factor must be positive"))),
+    );
+}
 
 /// Maximum number of rows in a weighted sum. The definition resolves this path from inside the attribute.
 const MAX_ROWS: usize = 8;
@@ -89,6 +154,100 @@ fn test_kernel_tile_pipeline() {
             "kernel tile pipeline requires 9 tiles but its bound is 8",
         ))),
     );
+}
+
+#[test]
+fn test_kernel_tile_pipeline_chunks() {
+    #[kernel(crate = "kernels_alias")]
+    fn product<const STAGES: usize, const RESULTS: usize>(
+        #[input(data_type = F32, rank = 2)] a: &Array,
+        #[input(data_type = F32, rank = 2)] b: &Array,
+        #[output(data_type = F32, shape = [2, 1])] output: &mut Array,
+    ) {
+        let mut sum = zeros::<f32>([2, 1]);
+        #[pipeline(4, stages = STAGES, results = RESULTS)]
+        for (_, (x, y)) in (a.chunks(1, 2), b.chunks(0, 2)) {
+            let partial = x.dot::<f32>(y);
+            sum += partial;
+        }
+        output.store(sum);
+    }
+
+    let a = Array::matrix(2, 8, (1..=16).map(|x| x as f32).collect::<Vec<_>>()).unwrap();
+    let b = Array::matrix(8, 1, vec![1.0f32, -1.0, 2.0, 3.0, 1.0, 2.0, 1.0, 2.0]).unwrap();
+    let definition = product::definition::<3, 2>(&a.r#type(), &b.r#type()).unwrap();
+    let operations = definition.body().instructions().iter().map(|op| op.operation().name()).collect::<Vec<_>>();
+    for (name, count) in [(SCRATCH_OPERATION_NAME, 6), (ASYNC_COPY_OPERATION_NAME, 8), (WAIT_OPERATION_NAME, 8)] {
+        assert_eq!(operations.iter().filter(|&&operation| operation == name).count(), count);
+    }
+    let first_wait = operations.iter().position(|&op| op == WAIT_OPERATION_NAME).unwrap();
+    assert_eq!(operations[..first_wait].iter().filter(|&&op| op == ASYNC_COPY_OPERATION_NAME).count(), 6);
+    let compute = operations
+        .iter()
+        .copied()
+        .filter(|&name| name == DOT_OPERATION_NAME || name == ADD_OPERATION_NAME)
+        .collect::<Vec<_>>();
+    let (dot, add) = (DOT_OPERATION_NAME, ADD_OPERATION_NAME);
+    assert_eq!(compute, [dot, dot, add, dot, add, dot, add, add]);
+    let expected = Array::matrix(2, 1, vec![57.0f32, 145.0]).unwrap();
+    assert_eq!(product::<3, 2, _>(&a, &b), Ok(expected.clone()));
+    assert_eq!(product::<1, 5, _>(&a, &b), Ok(expected.clone()));
+    assert_eq!(product::<3, 1, _>(&a, &b), Ok(expected));
+    assert!(product::definition::<3, 0>(&a.r#type(), &b.r#type()).is_err());
+    for k in [0, 5, 6, 10] {
+        let invalid = ArrayType::new_static(DataType::F32, [k, 1]);
+        assert!(product::definition::<3, 2>(&a.r#type(), &invalid).is_err());
+    }
+}
+
+#[test]
+fn test_kernel_tile_pipeline_groups() {
+    #[kernel(crate = "kernels_alias")]
+    fn combine(
+        #[input(data_type = I32, rank = 2)] rows: &Array,
+        #[input(data_type = I32, rank = 1)] weights: &Array,
+        #[output(data_type = I32, shape = [2])] output: &mut Array,
+    ) {
+        let mut total = zeros::<i32>([2]);
+        #[pipeline(3)]
+        for (_, (row, weight)) in (rows, weights.chunks(0, 2)) {
+            total += row * weight;
+        }
+        #[pipeline(3, results = 2)]
+        for (_, pair) in weights.chunks(0, 2) {
+            let square = pair * pair;
+            total -= square;
+        }
+        output.store(total);
+    }
+
+    let rows = Array::matrix(3, 2, vec![1i32, 2, 3, 4, 5, 6]).unwrap();
+    let weights = Array::vector(vec![1i32, 2, 2, 3, 3, 4]).unwrap();
+    assert_eq!(combine(&rows, &weights), Ok(Array::vector(vec![8i32, 11]).unwrap()));
+}
+
+#[test]
+fn test_kernel_tile_pipeline_group_loop() {
+    #[kernel(crate = "kernels_alias")]
+    fn combine(
+        #[input(data_type = I32, rank = 1)] a: &Array,
+        #[input(data_type = I32, rank = 1)] b: &Array,
+        #[output(data_type = I32, shape = [])] output: &mut Array,
+    ) {
+        let mut total = 0i32;
+        #[pipeline(8, window = 3, stages = 2)]
+        for (_, (x, y)) in (a, b) {
+            total += x * y;
+        }
+        output.store(total);
+    }
+
+    let a = Array::vector(vec![1i32, 2, 3, 4, 5]).unwrap();
+    let b = Array::vector(vec![5i32, 4, 3, 2, 1]).unwrap();
+    assert_eq!(combine(&a, &b), Ok(Array::scalar(35i32).unwrap()));
+    let empty = Array::vector(Vec::<i32>::new()).unwrap();
+    assert_eq!(combine(&empty, &empty), Ok(Array::scalar(0i32).unwrap()));
+    assert!(combine(&a, &empty).is_err());
 }
 
 #[test]

@@ -23,7 +23,7 @@ use crate::compilation::profiling::{ProfileGuidedOptimizationOptions, ProfileGui
 use crate::execution::{ExecutionMetadata, validate_input_reduction};
 use crate::lowering::programs::{BoundaryMapping, MlirProgram};
 use crate::sessions::targets::TargetIdentity;
-use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
+use crate::{Array, Error, KernelRuntime, RetainedArray, RuntimeRequirement, Session, Target, Type};
 
 /// StableHLO lowering and metadata of the call boundary produced before PJRT compilation. A [`Session`] lowers a
 /// staged program into this artifact with its effective compilation options and the mapping between logical values and
@@ -689,6 +689,9 @@ pub struct InvocationMetadata {
     /// Canonical runtime contracts resolved against the invoking session.
     runtime_requirements: Arc<[RuntimeRequirement]>,
 
+    /// Authority for a locally selected kernel. Decoding an invocation never reconstructs this from its requirements.
+    kernel_runtime: Option<KernelRuntime>,
+
     /// Donation declaration of each public input. Captures are never donatable.
     donation_flags: Arc<[bool]>,
 
@@ -781,6 +784,7 @@ impl InvocationMetadata {
             reference_states,
             boundary_mapping,
             runtime_requirements,
+            kernel_runtime: None,
             donation_flags,
             automatic_input_layouts: Arc::default(),
             automatic_output_layouts: Arc::default(),
@@ -788,6 +792,13 @@ impl InvocationMetadata {
             output_device_assignment,
             kernel_execution_key,
         }
+    }
+
+    /// Carries a locally selected runtime through compilation, without changing the portable contract.
+    #[inline]
+    pub(crate) fn with_kernel_runtime(mut self, runtime: Option<KernelRuntime>) -> Self {
+        self.kernel_runtime = runtime;
+        self
     }
 
     /// Records validated automatic layout requests in flat public boundary order.
@@ -901,6 +912,12 @@ impl InvocationMetadata {
     #[inline]
     pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
         &self.runtime_requirements
+    }
+
+    /// Returns the program's private runtime for the registry's per-invocation provider lookup.
+    #[inline]
+    pub fn kernel_runtime(&self) -> Option<&KernelRuntime> {
+        self.kernel_runtime.as_ref()
     }
 
     /// Returns the default donation flag of each public input.
@@ -1122,6 +1139,10 @@ impl InvocationMetadata {
             Some("executable signature")
         } else if self.runtime_requirements != other.runtime_requirements {
             Some("runtime requirements")
+        } else if self.kernel_runtime().map(|runtime| runtime.provider().identifier())
+            != other.kernel_runtime().map(|runtime| runtime.provider().identifier())
+        {
+            Some("kernel runtime")
         } else if self.donation_flags != other.donation_flags {
             Some("donation flags")
         } else if self.automatic_input_layouts != other.automatic_input_layouts {
@@ -1307,18 +1328,24 @@ impl RemoteEagerOutputs {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
 
     use ryft_core::{
-        ArrayType, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
-        LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead, ReferenceSource, ReferenceType, Shape,
-        ShardingDimension, Sin,
+        ArrayType, CompilationCacheDomain, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable,
+        DiskCache, ExternalReferenceBinding, LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead,
+        ReferenceSource, ReferenceType, Shape, ShardingDimension, Sin,
     };
 
+    use crate::compilation::authentication::{CacheKey, Purpose};
     use crate::compilation::functions::{compile_statefully, stage};
     use crate::lowering::programs::BoundaryMapping;
     use crate::sessions::tests::{domain_mesh, f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
-    use crate::{Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction};
+    use crate::{
+        Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction,
+        ordered_io_runtime_provider,
+    };
 
     use super::*;
 
@@ -1378,6 +1405,7 @@ mod tests {
             reference_states: [].into(),
             boundary_mapping: BoundaryMapping::new(&[], &[]),
             runtime_requirements: [].into(),
+            kernel_runtime: None,
             donation_flags: [].into(),
             automatic_input_layouts: [].into(),
             automatic_output_layouts: [].into(),
@@ -1414,6 +1442,64 @@ mod tests {
         .unwrap()
         .into_inner();
         (staged.lower(session).unwrap(), split)
+    }
+
+    #[test]
+    fn test_session_deserialize_disk_entry_private_runtime() {
+        let client = cpu_client(1);
+        let directory = tempdir().unwrap();
+        let disk = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let session = || Session::builder().client(client).disk_cache(disk()).build().unwrap();
+        let writer = session();
+        let staged = stage::<ArrayType, ArrayType, _>(
+            |x| x.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [4]),
+            CompilationOptions::new(domain_mesh(client, "x", 1)),
+        )
+        .unwrap()
+        .into_inner();
+        let lowered = staged.lower(&writer).unwrap();
+        let ordinary = lowered.lowered_program();
+        let managed = || {
+            let mut program = ordinary.clone();
+            // SAFETY: This CPU program has no custom calls. The provider only identifies a private runtime, and
+            // neither unit type can compile kernels or produce a custom call.
+            let runtime = unsafe { KernelRuntime::new::<(), ()>(ordered_io_runtime_provider(["cpu"])) };
+            program.invocation_metadata.kernel_runtime = Some(runtime);
+            program
+        };
+
+        let source = managed();
+        assert!(writer.supports_artifact_exchange(ordinary));
+        assert!(!writer.supports_artifact_exchange(&source));
+        assert_ne!(source.compilation_key().unwrap(), ordinary.compilation_key().unwrap());
+        assert_ne!(source.persistent_compilation_key().unwrap(), ordinary.persistent_compilation_key().unwrap());
+        let compiled = writer.compilation_cache().compile(&writer, &source).unwrap();
+        assert_eq!(writer.compilation_cache().statistics().compilations, 1);
+
+        // A fresh session can recover the executable but must use its own provider.
+        let reader = session();
+        let request = managed();
+        let restored = reader.compilation_cache().compile(&reader, &request).unwrap();
+        let statistics = reader.compilation_cache().statistics();
+        assert_eq!((statistics.persistent_hits, statistics.compilations), (1, 0));
+        let provider = restored.invocation().kernel_runtime().unwrap().provider();
+        assert!(Arc::ptr_eq(provider, request.invocation().kernel_runtime().unwrap().provider()));
+        assert!(!Arc::ptr_eq(provider, source.invocation().kernel_runtime().unwrap().provider()));
+
+        // An external envelope, a valid record for another request and a modified executable must all miss.
+        let bytes = writer.serialize_program(&compiled).unwrap().unwrap();
+        assert!(reader.deserialize_program(&request, &bytes).unwrap().is_none());
+        let cache = disk();
+        let miss = |bytes: &[u8]| reader.deserialize_disk_entry(&request, &cache, bytes).unwrap().is_none();
+        assert!(miss(&bytes));
+        let key = CacheKey::for_test();
+        let digest = Sha256::digest(ordinary.persistent_compilation_key().unwrap());
+        assert!(miss(&key.seal(Purpose::Executable, &digest, &bytes)));
+        let digest = Sha256::digest(request.persistent_compilation_key().unwrap());
+        let mut entry = key.seal(Purpose::Executable, &digest, &bytes);
+        *entry.last_mut().unwrap() ^= 1;
+        assert!(miss(&entry));
     }
 
     #[test]

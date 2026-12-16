@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `with_default_f32_dot_precision` to `SessionCompilationOptions`, `CompilationOptions` and `LoweringOptions`.
   Ordinary dots with two `F32` inputs and default precision can now request full `F32` products for a kernel reference.
   Changing the effective precision separates tuning records. The backend default reuses existing records.
+- Added `KernelStagingContext::stage_peer_kernel` to execute peer kernels over a checked manual axis. XLA gathers,
+  sums or exchanges the arrays around an ordinary local kernel call and owns all intermediate buffers.
+- Added `Array::from_host_reader` to read only the elements needed by local shards and upload them in bounded chunks.
+  `Array::from_host_chunk_reader` supplies the ranges of each upload together so readers can combine storage requests.
+- Added `Array::with_addressable_buffers` to import fresh buffers with an existing array's type and placement.
+- Added `PreparedKernel::bind` and `LoadedKernel::bind` to reuse placed input buffers across `BoundKernel::submit`
+  calls. A binding never donates an input. Each call tracks its own completion and producer failures.
+- Added `SessionBuilder::kernel_compiler` and `KernelTarget::runtime`. A `KernelCompilerBinding` can supply a
+  private `KernelRuntime` for locally compiled calls without granting access to handwritten or restored native code.
+- Added authenticated disk caching for XLA executables and managed Triton and cuTile kernels on Unix. The live
+  compiler binding supplies the launcher on a cache hit. Adapters can opt in through
+  `KernelCustomCallAdapter::accepts_cached_call`.
 
 ### Changed
 
@@ -42,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   lowerings. The tuner measures the alternatives again on first use.
 - `PreparedKernel::upload` and `PreparedKernel::submit_host` now queue independent input transfers together.
   Both still wait for every upload before the kernel can run.
+- Unsigned executable cache entries now cause a miss. If Ryft cannot access a private key outside the disk cache,
+  it skips native disk reuse and continues to support local compilation and in-memory caching.
 
 ## [0.0.1] - 2026-12-14
 

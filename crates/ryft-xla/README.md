@@ -174,14 +174,34 @@ synchronization later fails. Without that entry point the callback reports `Unav
 
 ### Native Kernels
 
-The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher. The session starts without
-a platform kernel runtime. For a custom CUDA kernel, add `ryft::cuda::xla::runtime_provider()` through
-[`RuntimeExtensions::with_provider`][runtimes].
+The `cuda-12` and `cuda-13` features of `ryft` include the [CUDA][cuda-xla] launcher, and `rocm-10` includes the
+[ROCm][rocm-xla] launcher. Select a Triton or cuTile compiler with `Session::builder().kernel_compiler(binding)` or
+`CompilationOptions::with_kernel_compiler_binding`. Ryft supplies the launcher automatically for locally compiled
+`#[kernel]` calls. The private launcher comes from the live compiler binding and does not survive serialization.
 
-Installing the provider is unsafe. The caller must control every program submitted through the provider, including
+For handwritten native calls, custom lowering rules or executables restored from bytes, add
+`ryft::cuda::xla::runtime_provider()` or `ryft::rocm::xla::runtime_provider()` through
+[`RuntimeExtensions::with_provider`][runtimes]. An explicit provider takes precedence over the compiler's launcher.
+
+Both providers are unsafe to install. The caller must control every program submitted through the provider, including
 restored executables and programs submitted through session clones. Check each kernel's calling convention, buffer
 bounds, alignment, aliasing, and ordering. Keep resources alive until the device finishes. Exclude graph capture in
 shared contexts during launch and module cleanup, including session teardown.
+
+### Reusing Compilations Across Processes
+
+Sessions cache programs in memory by default. To reuse work after a restart, pass a `ryft::DiskCache` to
+`Session::builder().disk_cache(cache)` or call `disk_cache_from_env()` with `RYFT_COMPILATION_CACHE_DIR` set.
+Ryft first looks up the compiled Triton or cuTile kernel while lowering a managed call. It then looks up the complete
+XLA executable. A change to the surrounding program can reuse the same kernel. The default disk cache stores XLA
+executables that took at least one second to compile. Use `cache.with_write_thresholds(std::time::Duration::ZERO, 0)`
+to include fast compilations. Kernel artifacts use the separate 64 MiB auxiliary entry limit.
+
+On Unix, Ryft creates a private key at `~/.ryft/cache.key` outside the cache. It authenticates each native entry with
+HMAC-SHA-256 over its purpose, compilation key, and contents. Older unsigned entries, modified records, and entries
+from a different key cause a cache miss. If private key storage is unavailable, Ryft can still compile locally.
+Keep the key private and use a cache directory you control. Authentication does not encrypt code, limit the resources
+needed to read files, or cover tuning and profiling records. A peer cannot provide an executable to a private launcher.
 
 ## Kernel Rules
 
@@ -285,7 +305,7 @@ source to the compiler's concrete `KernelCompilationError` to inspect the reques
 
 XLA uses the portable `KernelEffects` classification to decide when a custom call needs an ordering token.
 Confined reference accesses need no token. An ordered assertion in the body or a window mapping requires one.
-The CUDA adapter's assertion setting must match the kernel.
+The CUDA adapter's assertion setting must match the kernel. The ROCm adapter rejects ordered assertions.
 
 `KernelCompilerBinding::report` returns a `KernelCompilerReport` describing which settings the compiler will apply.
 `KernelCompilerBinding::admit` checks the live target and compiler without emitting a custom call. After standalone
@@ -314,7 +334,8 @@ executable and replacing a running program's executable both require a matching 
 For a single process, use [`SessionKernelTuningRunner`][tuning] to time a finite set of schedules for a verified kernel.
 The runner keeps the first equivalent schedule. `KernelTuningBudget` limits the candidates, warmups, samples and
 elapsed time. Use `with_seed_inputs` to replace the default zeros with representative data. Give that workload its
-own identity so a cached measurement for different inputs cannot win. Measure execution separately from transfers and readback.
+own identity so a cached measurement for different inputs cannot win. Measure execution separately from transfers and
+readback.
 
 ### Selecting an Implementation
 
@@ -329,13 +350,16 @@ computation and all alternatives share this `KernelEnvironment`. It pairs the su
 both against the session before qualification. Each native kernel's compiler target implements `KernelTarget`
 to check whether the devices and plugin support it.
 
-Create a [`KernelRegion`][selection] for the ordinary computation and one for each alternative.
-Supply each kernel's verified compiler configuration through its `CompilationOptions`. A region can call several
-kernels and expose only the final results. Declare every public state change as an output-to-input pair. Supply
-concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes.
-Use `KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated
-state bit for bit and compares other results using the contract's numerical policy. It rejects custom policies
-before measurement. Passing this finite check is evidence for the supplied cases only.
+Use [`KernelRegion::new`][selection] for the ordinary computation and for each alternative that combines several
+operations or kernel calls. Use `KernelRegion::kernel` for a single portable definition. Pass each alternative's
+compiler binding through its `CompilationOptions`. To compare schedules for the same kernel, supply a separate region
+and binding for each schedule. The ordinary computation wins ties, followed by the alternatives in declaration order.
+
+A region can keep intermediate values private. Declare every public state change as an output-to-input pair. Supply
+concrete seeds for every case that must be correct, including inactive rows, routing choices and rejected writes. Use
+`KernelSelectionOptions::with_expected` for an independent check of the reference. The tuner checks updated state bit
+for bit and compares other results using the contract's numerical policy. It rejects custom policies before measurement.
+Passing this finite check is evidence for the supplied cases only. The search never retries a failed submission.
 
 Call `KernelTuner::prepare_contract` once for the entire search. Qualification copies every output to the host.
 Timing excludes these readbacks. It measures submission through completion on resident read-only inputs and
@@ -420,6 +444,7 @@ check when the contract describes unplaced host inputs.
 [pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
+[rocm-xla]: https://docs.rs/crate/ryft-rocm/latest/source/src/xla.rs
 [runtimes]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/runtimes.rs
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

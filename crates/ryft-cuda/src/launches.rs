@@ -21,6 +21,9 @@ use ryft_core::{
 use crate::artifacts::CudaInputSnapshots;
 use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, ffi};
 
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use crate::CudaKernelParameterBinding;
+
 /// Scalar value supplied in one CUDA kernel launch frame.
 ///
 /// Low-precision values carry their exact storage bits so launch packing never performs a numeric conversion or
@@ -385,7 +388,7 @@ macro_rules! impl_cuda_scalar_from {
         }
 
         #[cfg(any(feature = "cutile", feature = "xla"))]
-        impl From<$source> for crate::CudaKernelParameterBinding {
+        impl From<$source> for CudaKernelParameterBinding {
             fn from(value: $source) -> Self {
                 Self::Scalar(CudaScalarValue::from(value))
             }
@@ -409,7 +412,7 @@ macro_rules! impl_cuda_scalar_from {
         }
 
         #[cfg(any(feature = "cutile", feature = "xla"))]
-        impl From<$source> for crate::CudaKernelParameterBinding {
+        impl From<$source> for CudaKernelParameterBinding {
             fn from(value: $source) -> Self {
                 Self::Scalar(CudaScalarValue::from(value))
             }

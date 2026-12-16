@@ -754,8 +754,8 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The six-bit formats evaluate in F32 and order their values and signed zeros like the wider types.
-        // The inputs are 0.5 and -0 against 1 and +0.
+        // The six-bit formats evaluate in `F32` and order their values and signed zeros like the wider types. The
+        // inputs are 0.5 and -0 against 1 and +0.
         let left = replicated_array(&session, &mesh, DataType::F6E2M3FN, &[2], &[0x04, 0x20]);
         let right = replicated_array(&session, &mesh, DataType::F6E2M3FN, &[2], &[0x08, 0x00]);
         assert_eq!(left.max(&right)?.copy_to_host_bytes()?, [0x08, 0x00]);

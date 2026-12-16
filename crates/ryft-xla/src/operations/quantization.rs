@@ -43,8 +43,8 @@ impl LowerableOperation for ScaledDotOperation {
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, 1, ProgramError);
 
-        // Keep conversions to narrow floating-point inputs visible to XLA. The portable decomposition converts
-        // these inputs to BF16, and folding both conversions into one would erase quantization before contraction.
+        // Keep conversions to narrow floating-point inputs visible to XLA. The portable decomposition converts these
+        // inputs to `BF16`, and folding both conversions into one would erase quantization before contraction.
         let narrow = input_types
             .iter()
             .map(|r#type| r#type.data_type().is_floating_point() && r#type.data_type().bit_width() <= 8)
@@ -510,8 +510,8 @@ mod tests {
 
     use super::*;
 
-    /// Builds the NVFP4 scaled dot program shared by the platform-dependent lowering tests below, with
-    /// `f4e2m1fn [2, 16]` inputs and `f8e4m3fn [2, 1]` scales over blocks of 16.
+    /// Builds the `NVFP4` scaled dot program shared by the platform-dependent lowering tests below, with `f4e2m1fn [2,
+    /// 16]` inputs and `f8e4m3fn [2, 1]` scales over blocks of 16.
     fn scaled_dot_fixture_program() -> Result<FlatProgram<Session>, Error> {
         let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 16]);
         let scale_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 1]);
@@ -680,9 +680,9 @@ mod tests {
 
     #[test]
     fn test_scaled_dot_operation_lower_matches_reference_backend() -> Result<(), Error> {
-        // NVFP4 inputs (`f4e2m1fn [2, 16]` elements with one `f8e4m3fn` scale per block of 16) produce the same
-        // `f32` product on both backends. Every element, scale, product, and sum is exact, so the comparison is exact
-        // whether XLA runs the portable decomposition of the `xla.scaled_dot` composite or a native kernel.
+        // `NVFP4` inputs (`f4e2m1fn [2, 16]` elements with one `f8e4m3fn` scale per block of 16) produce the same `f32`
+        // product on both backends. Every element, scale, product, and sum is exact, so the comparison is exact whether
+        // XLA runs the portable decomposition of the `xla.scaled_dot` composite or a native kernel.
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -720,10 +720,10 @@ mod tests {
 
     #[test]
     fn test_scaled_dot_operation_lower_emits_block_scaled_dot_custom_call_on_cuda() -> Result<(), Error> {
-        // On CUDA, NVFP4 inputs lower to the `__op$block_scaled_dot` custom call, which XLA hands to cuDNN's
+        // On CUDA, `NVFP4` inputs lower to the `__op$block_scaled_dot` custom call, which XLA hands to cuDNN's
         // block-scaled matrix product on capable devices, instead of the composite. The narrow inputs still pass
-        // through the optimization barrier, because XLA's dequantized fallback for other devices would otherwise
-        // expose foldable conversion pairs.
+        // through the optimization barrier, because XLA's dequantized fallback for other devices would otherwise expose
+        // foldable conversion pairs.
         let module = scaled_dot_fixture_program()?
             .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn test_scaled_dot_operation_lower_preserves_composite_for_unsupported_formats_on_cuda() -> Result<(), Error> {
-        // MXFP4 (i.e., `f4e2m1fn` elements with `f8e8m0fnu` scales over blocks of 32) is not a format pair that cuDNN
+        // `MXFP4` (i.e., `f4e2m1fn` elements with `f8e8m0fnu` scales over blocks of 32) is not a format pair that cuDNN
         // accepts, so CUDA lowering keeps the named composite and its private decomposition.
         let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 32]);
         let scale_type = ArrayType::new_static(DataType::F8E8M0FNU, [2, 1]);
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn test_scaled_dot_operation_lower_physicalizes_dynamic_inputs_on_cuda() -> Result<(), Error> {
         // XLA's block-scaling expansion requires a static boundary. Ryft masks the bounded physical inputs of the
-        // MXFP8 custom call, padding elements with zeros and scales with ones, and restores the logical row extent on
+        // `MXFP8` custom call, padding elements with zeros and scales with ones, and restores the logical row extent on
         // the result.
         let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(5))?));
         let input_types = vec![
@@ -1152,9 +1152,9 @@ mod tests {
 
     #[test]
     fn test_compile_block_scaled_dot_gradients_match_reference_backend() -> Result<(), Error> {
-        // The compiled NVIDIA NVFP4 training recipe matches the reference backend on values off the NVFP4 grid. This
-        // also shows that the compiled program keeps every quantization step rather than folding the conversions to
-        // and from the narrow types away, and that random draws agree across backends.
+        // The compiled NVIDIA `NVFP4` training recipe matches the reference backend on values off the `NVFP4` grid.
+        // This also shows that the compiled program keeps every quantization step rather than folding the conversions
+        // to and from the narrow types away, and that random draws agree across backends.
         let client = execution_client();
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;

@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn test_select_differentiation_dynamic_widened_tangent() {
-        // This primal format cannot represent zero. Its F32 tangent exemplar must be used for the missing tangent.
+        // This primal format cannot represent zero. Its `F32` tangent exemplar must be used for the missing tangent.
         let context = TracingContext::<Array, ArrayOperation<Array>>::new();
         let size = DimensionVariable::new("size", DimensionBounds::non_negative(Some(8)).unwrap());
         let shape = Shape::new(vec![Dimension::Dynamic(size)]);

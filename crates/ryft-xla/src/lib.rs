@@ -19,7 +19,8 @@
 //!
 //! Clones of a session share its [`CompilationCache`](ryft_core::CompilationCache) and runtime extensions. By default,
 //! a new session has its own cache, even on the same client. The session initializes each extension the first time a
-//! program needs it, using the providers configured through [`RuntimeExtensions`].
+//! program needs it. A [`KernelCompilerBinding`] can supply a private launcher for locally compiled kernels.
+//! Providers configured through [`RuntimeExtensions`] take precedence.
 //!
 //! A [`Value`] holds a device [`Array`], a runtime [`Dimension`], or a mutable array [`Reference`]. All three retain
 //! their session, so eager operations and transforms recover their execution context from their inputs. The session
@@ -100,12 +101,12 @@ pub use errors::Error;
 pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
-    ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension, DistributedKernel,
-    DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
+    BoundKernel, ClientKernelExtension, CompiledKernel, CompiledKernelError, CustomCallOperationKernelExtension,
+    DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelCallError, KernelCallOperationExtension,
     KernelCandidateReport, KernelCompilationReport, KernelCompilerBinding, KernelCustomCall, KernelCustomCallAdapter,
-    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelSelectionOptions,
-    KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget, KernelTuningError,
-    KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PreparedKernel,
+    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRegion, KernelRuntime,
+    KernelSelectionOptions, KernelSelectionReport, KernelStagingContext, KernelTarget, KernelTuner, KernelTuningBudget,
+    KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel, PreparedKernel,
     SessionKernelTuningRunner,
 };
 pub use lowering::{

@@ -3,9 +3,11 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
+use crate::kernels::views::is_view;
+
 use super::{
     BinaryFunction, Boundary, GeneratedValue, KernelCodeGenerator, Parameter, Scope, VIEW_ACCESSES_ERROR, ValueKind,
-    identifier, is_reserved, is_scalar_literal, unparen, unparen_type, views,
+    identifier, is_reserved, is_scalar_literal, unparen, unparen_type,
 };
 
 /// Elementwise unary capability functions of kernel body values (e.g., `value.exp()`), each paired with the
@@ -57,9 +59,9 @@ const REDUCTION_FUNCTIONS: [(&str, &str); 9] = [
 ];
 
 impl KernelCodeGenerator {
-    /// Validates a method and its argument count. An access through a [`views::TileView`] or [`views::View`]
-    /// generates the selected reference directly. Binary math functions share the dimension and scalar literal
-    /// rules of arithmetic operators.
+    /// Validates a method and its argument count. An access through a [`TileView`](crate::kernels::views::TileView)
+    /// or [`View`](crate::kernels::views::View) generates the selected reference directly. Binary math functions
+    /// share the dimension and scalar literal rules of arithmetic operators.
     pub(super) fn generate_method_call(
         &self,
         call: &syn::ExprMethodCall,
@@ -94,8 +96,8 @@ impl KernelCodeGenerator {
             ));
         }
 
-        let view = views::is_view(&call.receiver)
-            || identifier(&call.receiver).is_some_and(|name| scope.view(&name).is_some());
+        let view =
+            is_view(&call.receiver) || identifier(&call.receiver).is_some_and(|name| scope.view(&name).is_some());
         let tokens = match (method, view) {
             (KernelMethod::Reference(access), _) => {
                 let receiver = self.generate_reference_target(&call.receiver, scope)?;

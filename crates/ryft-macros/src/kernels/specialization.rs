@@ -3,7 +3,7 @@ use quote::quote;
 
 use super::{GeneratedValue, KernelCodeGenerator, Scope, ValueKind};
 
-/// Accepts a single bare `#[specialize]` or `#[unroll]`, or a parenthesized `#[bound(...)]` or `#[pipeline(...)]`.
+/// Accepts a single `#[specialize]`, `#[unroll]`, `#[unroll(...)]`, `#[bound(...)]` or `#[pipeline(...)]`.
 /// The body validator rejects all subsequent attributes, including a duplicate of the first.
 pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
     let (attributes, expected) = match statement {
@@ -22,7 +22,8 @@ pub(super) fn has_directive(statement: &syn::Stmt) -> bool {
             && match &attribute.meta {
                 syn::Meta::Path(_) => matches!(expected, "specialize" | "unroll"),
                 syn::Meta::List(list) => {
-                    matches!(expected, "bound" | "pipeline") && matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
+                    matches!(expected, "unroll" | "bound" | "pipeline")
+                        && matches!(list.delimiter, syn::MacroDelimiter::Paren(_))
                 }
                 syn::Meta::NameValue(_) => false,
             }
@@ -165,6 +166,10 @@ mod tests {
                 for i in 0..2 {}
             ),
             parse_quote!(
+                #[unroll(2)]
+                for i in 0..5 {}
+            ),
+            parse_quote!(
                 #[pipeline(8)]
                 for (_, tile) in input {}
             ),
@@ -183,7 +188,11 @@ mod tests {
                 if true {}
             ),
             parse_quote!(
-                #[unroll(2)]
+                #[unroll = 2]
+                for i in 0..2 {}
+            ),
+            parse_quote!(
+                #[unroll[2]]
                 for i in 0..2 {}
             ),
             parse_quote!(
@@ -229,10 +238,11 @@ mod tests {
         );
         for (options, expected) in [
             (quote!(), "kernel `#[pipeline(...)]` requires one static extent"),
-            (quote!(4, depth = 2), "expected `window` or `stages` in kernel pipeline"),
+            (quote!(4, depth = 2), "expected `window`, `stages` or `results` in kernel pipeline"),
             (quote!(4, window = 2, window = 3), "duplicate kernel pipeline option `window`"),
             (quote!(4, stages = 1, stages = 2), "duplicate kernel pipeline option `stages`"),
             (quote!(4, window = size!()), "kernel body macros are unsupported"),
+            (quote!(4, results = 1 + size!()), "kernel body macros are unsupported"),
             (quote!(4, stages = 1 + size!()), "kernel body macros are unsupported"),
             (
                 quote!(
@@ -256,7 +266,7 @@ mod tests {
         assert_eq!(
             error(parse_quote!(
                 fn example() {
-                    #[unroll]
+                    #[unroll(2)]
                     #[pipeline(8)]
                     for (_, tile) in input {}
                 }
@@ -266,12 +276,12 @@ mod tests {
         assert_eq!(
             error(parse_quote!(
                 fn example() {
-                    #[unroll]
+                    #[unroll(2)]
                     #[unroll]
                     for i in 0..2 {}
                 }
             )),
-            "use a single `#[unroll]` on a `for` loop",
+            "use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop",
         );
         assert_eq!(
             error(parse_quote!(
@@ -285,6 +295,30 @@ mod tests {
             )),
             "kernel body attributes are unsupported",
         );
+    }
+
+    #[test]
+    fn test_has_directive_unroll_arguments() {
+        for (factor, expected) in [
+            (quote!(), "kernel `#[unroll(...)]` requires one static factor"),
+            (quote!(2, 3), "kernel `#[unroll(...)]` requires one static factor"),
+            (quote!(size!()), "kernel body macros are unsupported"),
+            (
+                quote!(
+                    #[cfg(any())]
+                    2
+                ),
+                "kernel body attributes are unsupported",
+            ),
+        ] {
+            let function = parse_quote! {
+                fn example() {
+                    #[unroll(#factor)]
+                    for i in 0..2 {}
+                }
+            };
+            assert_eq!(KernelParser::validate_body(&function).unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]

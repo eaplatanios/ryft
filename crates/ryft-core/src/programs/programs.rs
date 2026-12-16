@@ -1351,12 +1351,12 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                     Atom::Variable(_) if is_input[atom_id] => {}
                     Atom::Variable(_) => {
                         if let Some(instruction_index) = instructions_by_first_output[atom_id] {
-                            for pending_index in next_instruction_index..instruction_index {
-                                let pending = &region.instructions[pending_index];
+                            let preceding = &region.instructions[..instruction_index];
+                            for (index, pending) in preceding.iter().enumerate().skip(next_instruction_index) {
                                 if pending.outputs.is_empty() {
                                     render_instruction(
                                         regions,
-                                        InstructionId::new(id, pending_index),
+                                        InstructionId::new(id, index),
                                         formatter,
                                         indentation,
                                         statement_count,

@@ -4456,7 +4456,8 @@ mod tests {
                 }],
             );
             assert_eq!(
-                PlaceOperation::new(with_layout(&overlapping), None).infer_output_types(&[input_type.clone()], &[]),
+                PlaceOperation::new(with_layout(&overlapping), None)
+                    .infer_output_types(std::slice::from_ref(&input_type), &[]),
                 Err(TypeError::invalid(format!(
                     "`{PLACE_OPERATION_NAME}` target layout is invalid: strided layout stride 4 on axis 1 is smaller \
                      than the 16-byte span occupied by more minor axes and may alias array elements",
@@ -4932,7 +4933,7 @@ mod tests {
                     )))
                 };
                 let operation = PlaceOperation::new(target, None);
-                assert_eq!(operation.infer_output_types(&[input_type.clone()], &[]), expected);
+                assert_eq!(operation.infer_output_types(std::slice::from_ref(&input_type), &[]), expected);
                 assert_eq!(
                     operation.infer_output_type_requiring_even_splits(&input_type, None).map(|output| vec![output]),
                     expected,
@@ -7021,7 +7022,9 @@ mod tests {
         let context = BatchingContext::<_, ArrayBatchingPolicy>::new(EagerContext::<Array>::new(), 2);
         for target in [replicated, split] {
             let operation = PlaceOperation::new(target, source.clone());
-            let direct = operation.infer_output_types(&[item_type.clone()], &[]).map_err(|error| error.to_string());
+            let direct = operation
+                .infer_output_types(std::slice::from_ref(&item_type), &[])
+                .map_err(|error| error.to_string());
             assert_eq!(
                 direct,
                 Err(format!(
@@ -8147,7 +8150,7 @@ mod tests {
                 let cotangent_type = output.r#type().cotangent()?;
                 assert!(cotangent_type.accepts_cotangent_seed(seed.r#type().as_ref()));
                 assert!(!cotangent_type.is_refined_by(seed.r#type().as_ref()));
-                Ok(pullback.apply_materialized(seed)?)
+                pullback.apply_materialized(seed)
             },
             (input_type, seed_type),
         )
@@ -9344,7 +9347,7 @@ mod tests {
         let reduced = Sharding::replicated(mesh_x().logical_mesh().clone(), 1).with_reduced_axes(["x"]).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(reduced).unwrap();
         let operation = PlaceOperation::new(Device::new(1, 0), None);
-        let output_type = operation.infer_output_types(&[input_type.clone()], &[]).unwrap().remove(0);
+        let output_type = operation.infer_output_types(std::slice::from_ref(&input_type), &[]).unwrap().remove(0);
         let transpose = |needed: bool| {
             let context = TracingContext::<Array, ArrayOperation<Array>>::new();
             let mut rule_context = TranspositionContext::new(context.clone());
@@ -9590,7 +9593,7 @@ mod tests {
         let target = PlacementRequest::from(Placement::new(mesh_x(), columns).unwrap().with_layout(strides.clone()));
         let output_type = input_type.clone().with_layout(strides);
         assert_eq!(
-            PlaceOperation::new(target.clone(), None).infer_output_types(&[input_type.clone()], &[]),
+            PlaceOperation::new(target.clone(), None).infer_output_types(std::slice::from_ref(&input_type), &[]),
             Ok(vec![output_type.clone()]),
         );
         let error = ProgramError::UnsupportedOperation {

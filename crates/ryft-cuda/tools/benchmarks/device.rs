@@ -130,7 +130,7 @@ impl Device {
         let mut pool = ptr::null_mut();
         let mut threshold = 0u64;
 
-        // SAFETY: Device zero has a live context. The release threshold attribute takes a pointer to a u64.
+        // SAFETY: Device zero has a live context. The release threshold attribute takes a pointer to a `u64`.
         unsafe {
             assert_eq!(cuDeviceGetMemPool(&mut pool, 0), 0);
             assert_eq!(cuMemPoolGetAttribute(pool, RELEASE_THRESHOLD, ptr::from_mut(&mut threshold).cast()), 0);

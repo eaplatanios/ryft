@@ -9,8 +9,8 @@
 //!
 //! Tracing records the call without acquiring native runtime resources. During lowering, XLA uses the
 //! [`KernelCompilerBinding`] from the compilation options or session to compile the body and replace the call with
-//! a custom call. The resulting program uses the same executable caching, persistence, and PJRT completion fences
-//! as other XLA programs. A live [`Session`](crate::Session) can also execute the call directly.
+//! a custom call. The resulting program shares the in-memory cache and PJRT completion fences of other XLA
+//! programs. A live [`Session`](crate::Session) can also execute the call directly.
 //!
 //! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
 //! validate and translate those outputs into custom calls. [`KernelCustomCall::from_compiler`] and
@@ -34,14 +34,22 @@
 //! collectives. Verification rejects unsupported operations in portable kernel bodies, including SPMD collectives,
 //! before native compilation.
 //!
-//! Platform crates also supply the [`RuntimeProvider`](crate::RuntimeProvider) implementations that execute their
-//! custom calls. Register the platform's provider, such as `ryft_cuda::xla::runtime_provider`, with
-//! [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider) when configuring the session.
+//! A [`PeerKernel`](ryft_kernels::PeerKernel) can still run inside [`shard_map`](ryft_core::shard_map()) through
+//! [`KernelStagingContext::stage_peer_kernel`]. It records ordinary XLA collectives around the local kernel, so the
+//! communication pattern and participant axis are part of the enclosing program. Pass the local inputs in declaration
+//! order. Give a gathered input or multicast output a replicated result sharding on the participant axis. A result
+//! that varies by rank needs a sharded result on that axis.
+//!
+//! A compiler binding can supply a private [`KernelRuntime`] for locally compiled calls. The session initializes
+//! it on first use. With a [disk cache](ryft_core::DiskCache), the binding can reuse authenticated local kernel
+//! artifacts and executables. It still checks the live target, kernel, and compiler configuration. A cache entry or
+//! peer cannot supply the launcher. To execute trusted [`KernelCustomCall`]s or restore serialized executables,
+//! register the platform's provider with [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider).
 //!
 //! ## Example
 //!
-//! Given a portable kernel with at least one array input and a session configured with the corresponding runtime
-//! provider, stage a function, compile it for the selected mesh, and await its outputs.
+//! Given a portable kernel with at least one array input, stage a function, compile it for the selected mesh,
+//! and await its outputs. The binding supplies the launcher when the target requires one.
 //!
 //! ```no_run
 //! # use ryft_core::{DeviceMesh, StagedFunction};
@@ -98,6 +106,10 @@
 //! If compatibility changes, callers can explicitly recompile the retained definition. Only load compiled kernels from
 //! trusted sources because their checksums detect corruption and provide no producer authentication.
 //!
+//! To reuse the same inputs across calls, use [`LoadedKernel::bind`] or [`PreparedKernel::bind`] to create a
+//! [`BoundKernel`]. Each [submission](BoundKernel::submit) retains the original inputs and produces independent
+//! outputs. Bind a fresh snapshot when the inputs change.
+//!
 //! # Distributed Execution
 //!
 //! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
@@ -151,19 +163,22 @@ use ryft_pjrt::{Client, Error as PjrtError};
 
 use crate::{CompilationOptions, FromPjrt, Type};
 
+pub mod caching;
 pub mod compilation;
 pub mod distributed;
+pub mod execution;
 pub mod selection;
 pub mod staging;
 pub mod tuning;
 
 pub use compilation::{CompiledKernel, CompiledKernelError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
+pub use execution::BoundKernel;
 pub use selection::{
     KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelSelectionReport, PreparedKernel,
 };
 pub use staging::{
-    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation,
+    KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelRuntime,
     KernelStagingContext, KernelTarget,
 };
 pub use tuning::{
@@ -309,6 +324,15 @@ pub trait KernelCustomCallAdapter<Output, Extension: PortableKernelExtension = N
         kernel: &VerifiedKernel<'_, Extension>,
         output: &Output,
     ) -> Result<CustomCallOperation, KernelCallError>;
+
+    /// Checks whether an authenticated custom call still has a valid native payload and launch ABI for `kernel`.
+    /// An adapter opts into local artifact caching by validating the platform envelope against the live kernel.
+    /// The default declines reuse. Only a binding with a matching [`KernelRuntime`] can use this path, and it
+    /// verifies the compiler, adapter, and kernel identities independently. Returning `true` grants no runtime access.
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, Extension>, call: &CustomCallOperation) -> bool {
+        let _ = (kernel, call);
+        false
+    }
 }
 
 impl<Output, Extension, A> KernelCustomCallAdapter<Output, Extension> for Arc<A>
@@ -328,6 +352,11 @@ where
         output: &Output,
     ) -> Result<CustomCallOperation, KernelCallError> {
         self.as_ref().custom_call(kernel, output)
+    }
+
+    #[inline]
+    fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_, Extension>, call: &CustomCallOperation) -> bool {
+        self.as_ref().accepts_cached_call(kernel, call)
     }
 }
 
@@ -739,25 +768,36 @@ impl<Extension: PortableKernelExtension> VerifiedKernelCompilationExtension for 
             )
             .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration_digest(configuration, adapter_configuration));
 
-        let provenance = self
-            .definition()
-            .body()
-            .regions()
-            .iter()
-            .flat_map(|region| region.instructions())
-            .filter(|instruction| !instruction.provenance().is_unknown())
-            .map(|instruction| instruction.provenance().to_string())
-            .filter(|origin| !origin.is_empty())
-            .collect::<BTreeSet<_>>();
-        if !provenance.is_empty() {
-            custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
-        }
+        custom_call = with_kernel_provenance(self, custom_call)?;
 
         let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
 
         Ok(custom_call)
     }
+}
+
+/// Attaches the current source locations after compilation or a cache hit. Locations do not identify the artifact.
+fn with_kernel_provenance<Extension: PortableKernelExtension>(
+    kernel: &VerifiedKernel<'_, Extension>,
+    mut call: CustomCallOperation,
+) -> Result<CustomCallOperation, KernelCallError> {
+    let provenance = kernel
+        .definition()
+        .body()
+        .regions()
+        .iter()
+        .flat_map(|region| region.instructions())
+        .filter(|instruction| !instruction.provenance().is_unknown())
+        .map(|instruction| instruction.provenance().to_string())
+        .filter(|origin| !origin.is_empty())
+        .collect::<BTreeSet<_>>();
+
+    if !provenance.is_empty() {
+        call = call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
+    }
+
+    Ok(call)
 }
 
 /// Returns the custom call for `operation` adapted to the placement of `input_types`. The output of a read-write
@@ -935,6 +975,7 @@ pub(crate) mod tests {
     use std::convert::Infallible;
     use std::error::Error as StandardError;
     use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
@@ -954,7 +995,10 @@ pub(crate) mod tests {
     };
 
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
-    use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
+    use crate::{
+        Constant, CustomCallOperationExtension, Error, LoweringOptions, ORDERED_IO_RUNTIME_IDENTIFIER, Operation,
+        ProgramLoweringExtension, RuntimeRequirement,
+    };
 
     use super::*;
 
@@ -1072,6 +1116,45 @@ pub(crate) mod tests {
                 call = call.with_input_output_alias(input, output)?;
             }
             Ok(call)
+        }
+    }
+
+    /// Produces an inert image and counts calls that actually consumed a compiler output.
+    #[derive(Default)]
+    pub(super) struct ImageAdapter {
+        /// The warm path validates the existing image without consuming a new output.
+        builds: AtomicUsize,
+    }
+
+    impl ImageAdapter {
+        /// Returns how many compiler outputs were used to construct a new call.
+        pub(super) fn builds(&self) -> usize {
+            self.builds.load(Ordering::Relaxed)
+        }
+    }
+
+    impl KernelCustomCallAdapter<()> for ImageAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok(ORDERED_IO_RUNTIME_IDENTIFIER.as_bytes().to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            Ok(FixtureAdapter::new(ORDERED_IO_RUNTIME_IDENTIFIER)
+                .custom_call(kernel, output)?
+                .with_input_layouts([None])
+                .with_runtime_requirements([RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER)])
+                .unwrap()
+                .with_attribute("image", vec![0u8, 1, 2, 255]))
+        }
+
+        fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_>, call: &CustomCallOperation) -> bool {
+            let _ = kernel;
+            call.target_name() == ORDERED_IO_RUNTIME_IDENTIFIER && call.has_kernel_attribute()
         }
     }
 

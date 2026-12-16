@@ -11,7 +11,7 @@ fn duplicate(#[output(data_type = I32, shape = [])] output: &mut Array) {
 
 #[kernel(crate = "ryft_kernels")]
 fn arguments(#[output(data_type = I32, shape = [])] output: &mut Array) {
-    #[unroll(2)]
+    #[unroll(2, 3)]
     for i in 0..2 {
         output.store(0);
     }

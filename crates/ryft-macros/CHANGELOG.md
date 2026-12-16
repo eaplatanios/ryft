@@ -2,17 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/)
-and this project adheres to [Semantic Versioning](https://semver.org/).
+The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
+[Semantic Versioning](https://semver.org/).
 
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
 ### Added
 
+- Added `sources_sha256!(rust, ...)` to hash Rust tokens while ignoring comments and whitespace between tokens.
 - Enhanced the `#[kernel]` macro:
-  - Added `grid(task = cyclic(workers, rounds))` to distribute independent tasks over a bounded number of workers.
-    An optional third argument sets the number of consecutive tasks per worker per round.
   - Added `name::Binder::contract` to check alternative implementations against a versioned reference using the
     specialization's placed signature and `inout` aliases.
   - Added `Binder::prepare_inputs` on batched kernels to borrow validated inputs across dispatch attempts.
@@ -22,9 +21,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     supplied for inactive lanes.
   - Added `#[pipeline(limit)]` to process a bounded sequence of tiles from a read-only input. The loop issues copies
     into alternating scratch buffers and waits for each tile before making it available to the body. Set `stages` to
-    choose the number of buffers and `window` to trace a compact loop with a staged tile index.
-  - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`.
-    Each element participates in the same alias checks as the other arguments.
+    choose the number of buffers and `window` to trace a compact loop with a staged tile index. Group inputs with a
+    tuple. Static pipelines can select `chunks(axis, width)` and buffer the first binding with `results`.
+  - Rust helpers can take arrays of shared references in calls such as `combine([&first, &second], &mut output)`. Each
+    element participates in the same alias checks as the other arguments.
+  - Added `#[input(peer = local)]` to read an input on the other device of a pair and `#[output(peer, ...)]` to write a
+    result for that device. The generated `definition` function takes only local input types and returns a `PeerKernel`.
+  - Added `#[input(peer = local, chunk_elements = N)]` to stage immutable peer inputs in chunks of `N` elements. Each
+    input can use a different chunk size. If any required chunk is missing, the program reads all staged inputs directly
+    from the peer.
+  - Added `#[input(gather = local, ranks = N)]` to read inputs from two to eight devices in rank order. Each device
+    receives the gathered array as its first result, followed by the declared outputs. The default group has two
+    devices. Copies run before the kernel by default. A pair can use `chunk_elements` to stage a copy during execution.
+  - Added `#[input(sum = local, ranks = N)]` to read the elementwise sum of `I32` or `U32` inputs on two to eight
+    devices. Addition wraps modulo `2^32`. The sum keeps the local shape and adds no extra result.
+  - Added `#[output(multicast, ranks = N, ...)]` to write one `I32` or `U32` shard on each of two to eight devices.
+    Every device receives the shards in rank order after all writes complete.
+  - Added `#[unroll(N)]` to group consecutive iterations of a staged `for` loop in kernels and inline helpers. The index
+    stays a scalar array through the final group. Bare `#[unroll]` still expands the whole range.
+  - Added `grid(row = grouped(rows, size), ...)` to place adjacent rows together in a parallel launch. The group size
+    must be positive and evenly divide the row count. A group size of one leaves the grid unchanged.
+  - Added `grid(task = cyclic(workers, rounds))` to distribute independent tasks over a bounded number of workers. An
+    optional third argument sets the number of consecutive tasks per worker per round.
 
 ### Changed
 

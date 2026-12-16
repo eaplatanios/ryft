@@ -119,6 +119,9 @@ individual crates directly.
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-cuda.svg"
     alt="" width="20" height="20" align="absmiddle">
   [`ryft-cuda`][ryft-cuda] loads and launches CUDA kernels and can compile Ryft kernels with cuTile.
+- <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton.svg"
+    alt="" width="20" height="20" align="absmiddle">
+  [`ryft-triton`][ryft-triton] compiles Ryft kernels for NVIDIA and AMD GPUs through Triton.
 - <img src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-rocm.svg"
     alt="" width="20" height="20" align="absmiddle">
   [`ryft-rocm`][ryft-rocm] loads AMD GPU kernels and launches them through HIP.
@@ -138,6 +141,9 @@ the core APIs and macros at the crate root. If you only need the built-in arrays
 - **`rocm-10`** enables `rocm` and `xla` and selects the ROCm PJRT plugin.
 - **`tpu`, `neuron`, `metal` and `mps`** enable XLA and request the corresponding device plugins.
 - **`cutile`** enables `cuda` and `xla` and exposes the cuTile kernel compiler through `ryft::cuda::kernels::cutile`.
+- **`triton`** exposes [`ryft::triton`][ryft-triton]. Enable `cuda`, `rocm` or both to select the artifact backends.
+  With `xla`, Triton can embed their artifacts in XLA programs. On Linux, `triton,cuda-13,rocm` uses the CUDA 13
+  archive to compile for both target families without installing the ROCm PJRT plugin.
 
 To run a compiled kernel through XLA, enable the matching platform feature alongside the compiler feature. For
 example, `cargo add ryft --no-default-features --features cutile,cuda-13` includes the cuTile compiler, CUDA
@@ -181,7 +187,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [kernel-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
 [kernel-inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [kernel-loop]:
-  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#combining-a-generic-helper-with-a-runtime-loop
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
 [kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
@@ -195,6 +201,7 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
 [ryft-pjrt]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md
 [ryft-rocm]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md
+[ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
 [stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs

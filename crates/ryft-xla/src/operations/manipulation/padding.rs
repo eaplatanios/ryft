@@ -466,8 +466,8 @@ mod tests {
         // Padding only moves bits, so the compiled results must equal the reference backend byte for byte for every
         // data type, including one-bit integers on the shared `i1` carrier, sub-byte formats, and the float format
         // without a zero. Every element is finite because XLA canonicalizes NaN payloads of some 8-bit float formats,
-        // as it does for JAX. XLA CPU crashes on every empty FP6 array, so FP6 skips the configuration that crops all
-        // elements.
+        // as it does for JAX. XLA CPU crashes on every empty `FP6` array, so `FP6` skips the configuration that crops
+        // all elements.
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);

@@ -12,8 +12,10 @@
 //! the [`KernelCompilerBinding`] and live [`KernelExecutionFacts`] before restoring the executable, then validates the
 //! mesh and stateless signature. Use [`LoadedKernel::execute`] or [`LoadedKernel::execute_async`] to run the kernel.
 //!
-//! Only load compiled kernels from trusted sources. The SHA-256 checksum detects corruption, and a producer can
-//! recompute it for any executable. Errors across this lifecycle are reported as [`CompiledKernelError`].
+//! A locally compiled kernel can carry a private launcher. Serialized kernels lose that launcher, so the receiving
+//! session must install the corresponding provider explicitly. Only load compiled kernels from trusted sources.
+//! The SHA-256 checksum detects corruption, and a producer can recompute it for any executable. Errors across this
+//! lifecycle are reported as [`CompiledKernelError`].
 //!
 //! # Example
 //!
@@ -60,13 +62,14 @@ use ryft_core::{
 use ryft_kernels::{KernelCompilerReport, KernelDefinition, KernelExecutionKey, KernelInitializationError};
 use ryft_pjrt::Execution;
 
+use crate::kernels::execution::BoundKernel;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, kernel_program};
 use crate::kernels::{
     KernelCallError, validate_kernel_effects, validate_kernel_input_placements, validate_kernel_input_sharding,
 };
 use crate::{
-    Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type, encode_bounded_metadata,
-    with_input_shardings,
+    Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, KernelRuntime, RuntimeRequirement, Session,
+    Type, encode_bounded_metadata, with_input_shardings,
 };
 
 /// Represents errors produced while compiling, serializing, deserializing, or loading a [`CompiledKernel`] or
@@ -231,6 +234,9 @@ impl KernelCompilationReport {
 /// validates the checksum over all three section lengths and their contents. Only load code from trusted producers.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
+    /// A runtime for this locally compiled executable. Serialization deliberately drops this authority.
+    runtime: Option<KernelRuntime>,
+
     /// Decoded canonical source, which callers cannot mutate behind its executable.
     definition: KernelDefinition,
 
@@ -374,7 +380,14 @@ impl CompiledKernel {
             return Err(CompiledKernelError::Invalid { message: "report configuration identity mismatch".to_owned() });
         }
 
-        Ok(Self { definition, effects, source: sections[1].to_vec(), executable: sections[2].to_vec(), manifest })
+        Ok(Self {
+            runtime: None,
+            definition,
+            effects,
+            source: sections[1].to_vec(),
+            executable: sections[2].to_vec(),
+            manifest,
+        })
     }
 
     /// Computes the canonical source identity independently of its transport encoding and diagnostic provenance.
@@ -557,11 +570,14 @@ impl Session {
 
         CompiledKernel::validate_serialized_size(&manifest, &source, &executable)?;
 
-        Ok(CompiledKernel { definition: definition.clone(), effects, source, executable, manifest })
+        let runtime = compiled.invocation().kernel_runtime().cloned();
+        Ok(CompiledKernel { runtime, definition: definition.clone(), effects, source, executable, manifest })
     }
 
     /// Loads the executable stored in `kernel` into this session. The compiled kernel can come directly from
-    /// [`Self::compile_kernel`] or from [`CompiledKernel::deserialize`]. Only load kernels from trusted producers.
+    /// [`Self::compile_kernel`] or from [`CompiledKernel::deserialize`]. A locally compiled kernel retains its runtime.
+    /// For serialized native kernels, the session must explicitly install the platform provider after establishing
+    /// trust in the producer. Neither a checksum nor a matching binding authorizes execution.
     ///
     /// This session checks the configuration of `binding` and the live environment before restoring the executable.
     /// It uses `binding` only for identity and never invokes its compiler. XLA validates its build identity, flags,
@@ -591,9 +607,17 @@ impl Session {
 
         // Without a live lowering to bind the executable to, restore its stored invocation and devices and check
         // them against the requested mesh and the kernel definition below.
-        let program = self.load_compiled_program(&kernel.executable)?.ok_or_else(|| CompiledKernelError::Invalid {
-            message: "the plugin does not support executable deserialization or rejected the stored executable"
-                .to_owned(),
+        if kernel.runtime.is_none()
+            && let Some(runtime) = binding.runtime()
+        {
+            self.runtimes().ensure(&[RuntimeRequirement::builtin(runtime.provider().identifier())])?;
+        }
+
+        let program = self.load_compiled_program(&kernel.executable, kernel.runtime.clone())?.ok_or_else(|| {
+            CompiledKernelError::Invalid {
+                message: "the plugin does not support executable deserialization or rejected the stored executable"
+                    .to_owned(),
+            }
         })?;
 
         let boundary_mismatch = || CompiledKernelError::Invalid {
@@ -706,6 +730,17 @@ impl LoadedKernel {
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         self.program.output_types()
+    }
+
+    /// Binds resident inputs for repeated calls to [`BoundKernel::submit`]. The binding retains the input buffers
+    /// and never donates them. Use [`Self::execute_async`] for calls with different inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompiledKernelError::Xla`] for invalid inputs, unavailable runtime resources or failed placement.
+    #[inline]
+    pub fn bind(&self, inputs: Vec<Array>) -> Result<BoundKernel<'_>, CompiledKernelError> {
+        Ok(BoundKernel::new(&self.session, &self.program, inputs)?)
     }
 
     /// Submits ordinary array inputs and blocks until the whole execution completes, returning its output arrays.
@@ -969,6 +1004,7 @@ pub(super) mod tests {
         let configuration = binding(1).configuration().to_vec();
         let report = report_for(&definition, &configuration);
         CompiledKernel {
+            runtime: None,
             source: serde_json::to_vec(&definition).unwrap(),
             effects: verified.effects(),
             manifest: Manifest {
@@ -1263,9 +1299,13 @@ pub(super) mod tests {
 
     #[test]
     fn test_compiled_kernel_deserialize() {
-        let original = compiled_kernel(definition());
+        let mut original = compiled_kernel(definition());
         let bytes = original.serialize().unwrap();
+        // SAFETY: The fixture only checks serialization. Its provider checks token support and launches no code.
+        original.runtime = Some(unsafe { KernelRuntime::new::<(), ()>(crate::ordered_io_runtime_provider(["cpu"])) });
+        assert_eq!(original.serialize().unwrap(), bytes);
         let decoded = CompiledKernel::deserialize(&bytes, 1).unwrap();
+        assert!(decoded.runtime.is_none());
         assert_eq!(decoded.serialize().unwrap(), bytes);
         assert_eq!(decoded.definition().semantic_key().unwrap(), original.definition().semantic_key().unwrap());
         assert_eq!(decoded.source, original.source);
@@ -1912,6 +1952,22 @@ pub(super) mod tests {
     #[test]
     fn test_loaded_kernel_output_types() {
         assert_eq!(loaded_identity().output_types(), &[ArrayType::scalar(DataType::I32)]);
+    }
+
+    #[test]
+    fn test_loaded_kernel_bind() {
+        let loaded = loaded_identity();
+        let input = Array::from_host_buffer(
+            loaded.session(),
+            ArrayType::scalar(DataType::I32),
+            loaded.mesh().clone(),
+            None,
+            17i32.to_ne_bytes(),
+        )
+        .unwrap();
+        let bound = loaded.bind(vec![input]).unwrap();
+        let outputs = bound.submit().r#await().unwrap();
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![17]);
     }
 
     #[test]

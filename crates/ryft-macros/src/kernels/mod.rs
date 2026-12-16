@@ -16,9 +16,10 @@ use crate::helpers::idents::{IdentHelpers, same_name};
 use crate::helpers::symbols::Symbol;
 use crate::helpers::tokens::TokensHelpers;
 use crate::kernels::functions::CallResults;
-use crate::kernels::generics::InlineHelper;
+use crate::kernels::generics::{InlineHelper, parse_data_type};
 use crate::kernels::shapes::{integer_literal, parse_integer};
-use crate::kernels::views::{TileView, View};
+use crate::kernels::specialization::has_directive;
+use crate::kernels::views::{TileView, View, is_view};
 
 mod capabilities;
 mod control_flow;
@@ -43,6 +44,12 @@ const INOUT_ANNOTATION: Symbol = Symbol::new("inout");
 const PREFETCH_ANNOTATION: Symbol = Symbol::new("prefetch");
 
 const DATA_TYPE_METADATA: Symbol = Symbol::new("data_type");
+const PEER_METADATA: Symbol = Symbol::new("peer");
+const GATHER_METADATA: Symbol = Symbol::new("gather");
+const SUM_METADATA: Symbol = Symbol::new("sum");
+const MULTICAST_METADATA: Symbol = Symbol::new("multicast");
+const RANKS_METADATA: Symbol = Symbol::new("ranks");
+const CHUNK_ELEMENTS_METADATA: Symbol = Symbol::new("chunk_elements");
 const RANK_METADATA: Symbol = Symbol::new("rank");
 const SHAPE_METADATA: Symbol = Symbol::new("shape");
 const TILE_METADATA: Symbol = Symbol::new("tile");
@@ -95,11 +102,10 @@ const VIEW_ACCESSES_ERROR: &str = "kernel views only support the accesses `load`
     `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, `atomic_accumulate_where`, `window_mask`, \
     and `copy_to`";
 
-/// Generates the definition module for the [`kernel`](crate::kernel) attribute and a callable for portable kernels
-/// with concrete grids. The generator holds the validated parameter annotations and grid. It evaluates shape
-/// metadata from the argument types in `definition` and lowers the body into staging calls, tracking the visible
-/// bindings in a [`Scope`] for each region. An inline helper uses the same body generator with array bindings
-/// supplied by its caller.
+/// Generates the definition module for the [`kernel`](crate::kernel) attribute and a callable for portable kernels with
+/// concrete grids. The generator holds the validated parameter annotations and grid. It evaluates shape metadata from
+/// the argument types in `definition` and lowers the body into staging calls, tracking the visible bindings in a
+/// [`Scope`] for each region. An inline helper uses the same body generator with array bindings supplied by its caller.
 pub(crate) struct KernelCodeGenerator {
     /// [`syn::Path`] of the kernel namespace (i.e., `::ryft::kernels` unless overridden by the `crate = "..."`
     /// argument), through which generated code names the kernel API.
@@ -133,8 +139,8 @@ pub(crate) struct KernelCodeGenerator {
     /// [`Parameter`]s of the kernel, in declaration order.
     parameters: Vec<Parameter>,
 
-    /// Unique scratch origins within this expansion. Aliases carried into a nested region receive distinct input
-    /// atoms even when they still refer to the same allocation.
+    /// Unique scratch origins within this expansion. Aliases carried into a nested region receive distinct input atoms
+    /// even when they still refer to the same allocation.
     next_scratch: Cell<usize>,
 }
 
@@ -298,8 +304,8 @@ impl KernelCodeGenerator {
             }
 
             fn visit_meta_list_mut(&mut self, list: &mut syn::MetaList) {
-                // Attribute arguments are opaque tokens. Loop bounds and pipeline options can all mention paths.
-                if (list.path.is_ident("bound") || list.path.is_ident("pipeline"))
+                // Loop bounds, unroll factors and pipeline options can use paths inside opaque attribute tokens.
+                if (list.path.is_ident("bound") || list.path.is_ident("unroll") || list.path.is_ident("pipeline"))
                     && let Ok(mut arguments) =
                         list.parse_args_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
                 {
@@ -353,15 +359,33 @@ impl KernelCodeGenerator {
         for axis in grid.iter_mut().flatten() {
             match &mut axis.extent {
                 GridExtent::Static(extent) => paths.visit_expr_mut(extent),
-                GridExtent::Cyclic(call) => paths.visit_expr_call_mut(call),
+                GridExtent::Cyclic(call) | GridExtent::Grouped(call) => paths.visit_expr_call_mut(call),
                 GridExtent::Symbolic(_) => {}
             }
         }
 
         for parameter in parameters {
+            if let Some(
+                Peer::Input { chunk_elements: Some(elements), .. }
+                | Peer::GatheredInput { chunk_elements: Some(elements), .. },
+            ) = &mut parameter.peer
+            {
+                paths.visit_expr_mut(elements);
+            }
+
+            if let Some(
+                Peer::GatheredInput { ranks: Some(ranks), .. }
+                | Peer::SummedInput { ranks: Some(ranks), .. }
+                | Peer::MulticastOutput { ranks: Some(ranks) },
+            ) = &mut parameter.peer
+            {
+                paths.visit_expr_mut(ranks);
+            }
+
             if let ShapeAnnotation::Shape(shape) = &mut parameter.shape {
                 paths.visit_expr_mut(shape);
             }
+
             match &mut parameter.window {
                 Window::WholeArray => {}
                 Window::Tiled(tiling) => paths.visit_expr_mut(&mut tiling.tile),
@@ -377,8 +401,8 @@ impl KernelCodeGenerator {
         paths.visit_block_mut(block);
     }
 
-    /// Returns the [`Parameter`]s that are arguments of the kernel callable and of the `definition` function (i.e.,
-    /// every parameter except the `output` parameters), in declaration order.
+    /// Returns the physical inputs in declaration order. The `definition` function derives the types of any peer
+    /// references from their local sources.
     fn arguments(&self) -> impl Iterator<Item = &Parameter> {
         self.parameters.iter().filter(|parameter| parameter.access != Access::Output)
     }
@@ -399,24 +423,26 @@ impl KernelCodeGenerator {
         self.grid.as_deref().unwrap_or_default()
     }
 
-    /// A cyclic axis expands to two or three physical axes when the definition evaluates its chunk size.
-    fn has_cyclic_axis(&self) -> bool {
-        self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Cyclic(_)))
+    /// The definition evaluates the number of physical axes needed for each cyclic or grouped assignment.
+    fn has_expanded_axis(&self) -> bool {
+        self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Cyclic(_) | GridExtent::Grouped(_)))
     }
 
-    /// Returns a physical index or cyclic assignment. Ordinary grids have fixed indices at macro expansion time.
+    /// Returns a physical index or an assignment. Ordinary grids have fixed indices at macro expansion time.
     fn axis_binding(&self, index: usize) -> TokenStream {
-        if self.has_cyclic_axis() { format_ident!("__kernel_axis_{index}").to_token_stream() } else { quote!(#index) }
+        if self.has_expanded_axis() { format_ident!("__kernel_axis_{index}").to_token_stream() } else { quote!(#index) }
     }
 
-    /// The portable callable accepts neither a target-specific operation family nor symbolic launch arguments.
+    /// The portable callable accepts only local kernels with concrete grids and the portable operation family.
     fn definition_only(&self) -> bool {
-        self.extension.is_some() || self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
+        self.extension.is_some()
+            || self.axes().iter().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
+            || self.parameters.iter().any(|parameter| parameter.peer.is_some())
     }
 
-    /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import.
-    /// Inline helpers stay in the author's module and only portable kernels generate `prepare` and `specialize`.
-    /// A const parameter or an unrolled index already resolves inside the definition.
+    /// Functions in the generated module hide same-named constants and helpers from its `use super::*` import. Inline
+    /// helpers stay in the author's module and only portable kernels generate `prepare` and `specialize`. A const
+    /// parameter or an unrolled index already resolves inside the definition.
     fn shadows_parent_item(&self, name: &syn::Ident, scope: Option<&Scope>) -> bool {
         let name = name.unraw();
         self.inline.is_none()
@@ -441,12 +467,12 @@ impl KernelCodeGenerator {
     /// function, takes the kernel arguments as values of any `KernelCall` type, builds the kernel definition for their
     /// types without their shardings, and invokes or stages it through `KernelCall::call_kernel`. Kernel parameter
     /// types are physical because a kernel runs on one device, so the placement of the arguments belongs to the call,
-    /// which receives the `input` and `inout` arguments in declaration order followed by the `prefetch` arguments,
-    /// each with its own sharding. The callable returns its one result directly and several results as a tuple, in
-    /// the declaration order of the `output` and `inout` parameters. It allows the Clippy lint that passing a single
-    /// cloned argument triggers. For custom dispatch, `specialize` traces once for the placed argument types and
-    /// `prepare` also binds the supplied values. Generate these companions after rebasing paths because they belong
-    /// to the definition module.
+    /// which receives the `input` and `inout` arguments in declaration order followed by the `prefetch` arguments, each
+    /// with its own sharding. The callable returns its one result directly and several results as a tuple, in the
+    /// declaration order of the `output` and `inout` parameters. It allows the Clippy lint that passing a single cloned
+    /// argument triggers. For custom dispatch, `specialize` traces once for the placed argument types and `prepare`
+    /// also binds the supplied values. Generate these companions after rebasing paths because they belong to the
+    /// definition module.
     fn generate_callable(&self, function: &syn::ItemFn, companions: bool) -> TokenStream {
         let Self { kernels, core, .. } = self;
 
@@ -466,8 +492,8 @@ impl KernelCodeGenerator {
             .collect::<Vec<_>>();
         let count = self.parameters.iter().filter(|parameter| parameter.is_result()).count();
 
-        // Destructure the owned outputs in declaration order. Converting the vector to an array checks its length
-        // and moves each result once, even for kernels with many outputs.
+        // Destructure the owned outputs in declaration order. Converting the vector to an array checks its length and
+        // moves each result once, even for kernels with many outputs.
         let outputs = (0..count).map(|index| format_ident!("__kernel_output_{index}")).collect::<Vec<_>>();
         let (result, results) = Self::result_tuple(&outputs);
         let count = Literal::usize_unsuffixed(count);
@@ -589,9 +615,9 @@ impl KernelCodeGenerator {
                 impl Binder {
                     #signature_method
 
-                    /// Describes a named, versioned reference computation with this specialization's placed
-                    /// signature and in-place updates. Qualify each implementation against the reference before
-                    /// selecting it. Change the version when the reference semantics change.
+                    /// Describes a named, versioned reference computation with this specialization's placed signature
+                    /// and in-place updates. Qualify each implementation against the reference before selecting it.
+                    /// Change the version when the reference semantics change.
                     ///
                     /// # Errors
                     ///
@@ -607,13 +633,13 @@ impl KernelCodeGenerator {
                             .contract(__kernel_name, __kernel_version, __kernel_environment, __kernel_numerics)
                     }
 
-                    /// Binds values in declaration order without retracing or invoking the kernel. Returns owned
-                    /// inputs in call order and an independent result checker, as in [`prepare`].
+                    /// Binds values in declaration order without retracing or invoking the kernel. Returns owned inputs
+                    /// in call order and an independent result checker, as in [`prepare`].
                     ///
                     /// # Errors
                     ///
-                    /// Rejects a change to any argument type, including its placement. The result function checks
-                    /// types and count before returning the kernel's single result or tuple.
+                    /// Rejects a change to any argument type, including its placement. The result function checks types
+                    /// and count before returning the kernel's single result or tuple.
                     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
                     pub fn bind<__KernelValue: #kernels::KernelCall>(
                         &self,
@@ -647,9 +673,9 @@ impl KernelCodeGenerator {
                     ))
                 }
 
-                /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs
-                /// and `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs
-                /// as `()`. Supply the outputs and `inout`s in declaration order.
+                /// Returns the definition, owned inputs and a function that checks and packs the results. Inputs and
+                /// `inout`s precede prefetches. One input is passed directly, several as a tuple and no inputs as `()`.
+                /// Supply the outputs and `inout`s in declaration order.
                 ///
                 /// # Errors
                 ///
@@ -715,8 +741,8 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Generates the binder methods that work with a declared input batch. Keep the `KernelInputBatch` methods
-    /// in declaration order, followed by the `KernelPipeline` methods for submitting independent requests.
+    /// Generates the binder methods that work with a declared input batch. Keep the `KernelInputBatch` methods in
+    /// declaration order, followed by the `KernelPipeline` methods for submitting independent requests.
     fn generate_batch_methods(&self) -> TokenStream {
         let Self { batch, kernels, core, .. } = self;
         let count = batch.len();
@@ -730,10 +756,10 @@ impl KernelCodeGenerator {
                 &self.batch
             }
 
-            /// Groups a fixed number of requests in one packet. Prepare each request with [`Self::prepare_inputs`]
-            /// and pass them to the group's `try_pack` function in the same order as the staged calls. Use
-            /// `try_pack_partial` to fill any vacant lanes and [`Self::unpack_group`] to recover the inputs.
-            /// Pass the required field alignment in bytes. Use `1` for dense packing.
+            /// Groups a fixed number of requests in one packet. Prepare each request with [`Self::prepare_inputs`] and
+            /// pass them to the group's `try_pack` function in the same order as the staged calls. Use
+            /// `try_pack_partial` to fill any vacant lanes and [`Self::unpack_group`] to recover the inputs. Pass the
+            /// required field alignment in bytes. Use `1` for dense packing.
             ///
             /// # Errors
             ///
@@ -771,8 +797,8 @@ impl KernelCodeGenerator {
                 self.batch.pack_into(__kernel_destination, &[#(#batch),*])
             }
 
-            /// Packs the host arrays into a reusable buffer. Returns `Ok(None)` if no buffer is available.
-            /// Keep the returned bytes alive until the transfer has finished reading them.
+            /// Packs the host arrays into a reusable buffer. Returns `Ok(None)` if no buffer is available. Keep the
+            /// returned bytes alive until the transfer has finished reading them.
             ///
             /// # Errors
             ///
@@ -803,8 +829,8 @@ impl KernelCodeGenerator {
                 self.batch.prepare_inputs([#(#batch),*])
             }
 
-            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple.
-            /// Pass the recovered values to [`Self::bind`] in the kernel's argument order.
+            /// Recovers the inputs in batch order, returning a single value directly or several as a tuple. Pass the
+            /// recovered values to [`Self::bind`] in the kernel's argument order.
             ///
             /// # Errors
             ///
@@ -821,8 +847,8 @@ impl KernelCodeGenerator {
                 ::core::result::Result::Ok(#results)
             }
 
-            /// Recovers the inputs of each lane in batch order, including padding in vacant lanes.
-            /// Each element has the same form as the result of [`Self::unpack`].
+            /// Recovers the inputs of each lane in batch order, including padding in vacant lanes. Each element has the
+            /// same form as the result of [`Self::unpack`].
             ///
             /// # Errors
             ///
@@ -841,14 +867,14 @@ impl KernelCodeGenerator {
                 ::core::result::Result::Ok(__kernel_inputs.map(|[#(#fields),*]| #results))
             }
 
-            /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)`
-            /// without invoking the callback if the key is pending, the pipeline is full or every buffer is in
-            /// use. Give the transport ownership of the bytes until the transfer finishes reading them.
+            /// Packs the inputs in batch order and submits one request to the pipeline. Returns `Ok(false)` without
+            /// invoking the callback if the key is pending, the pipeline is full or every buffer is in use. Give the
+            /// transport ownership of the bytes until the transfer finishes reading them.
             ///
             /// # Errors
             ///
-            /// Propagates input validation and submission errors. The callback must drain any work it enqueued
-            /// before returning an error. The pipeline reports the outcome of accepted requests with their keys.
+            /// Propagates input validation and submission errors. The callback must drain any work it enqueued before
+            /// returning an error. The pipeline reports the outcome of accepted requests with their keys.
             #[allow(clippy::too_many_arguments)]
             pub fn try_submit<__KernelKey, __KernelSubmission, __KernelError>(
                 &self,
@@ -866,14 +892,14 @@ impl KernelCodeGenerator {
                 __kernel_pipeline.try_submit(&self.batch, __kernel_key, &[#(#batch),*], __kernel_submit)
             }
 
-            /// Packs the inputs in batch order and hands the callback to the scoped dispatcher. Returns
-            /// `Ok(false)` without invoking the callback when the key, pipeline, packet or queue is busy.
-            /// The pipeline returns callback and device errors with the request key.
+            /// Packs the inputs in batch order and hands the callback to the scoped dispatcher. Returns `Ok(false)`
+            /// without invoking the callback when the key, pipeline, packet or queue is busy. The pipeline returns
+            /// callback and device errors with the request key.
             ///
             /// # Errors
             ///
-            /// Propagates input validation and dispatch errors. The callback must drain any work it enqueued
-            /// before returning an error.
+            /// Propagates input validation and dispatch errors. The callback must drain any work it enqueued before
+            /// returning an error.
             #[allow(clippy::too_many_arguments)]
             pub fn try_dispatch<'__kernel_thread, __KernelKey, __KernelSubmission>(
                 &self,
@@ -900,31 +926,99 @@ impl KernelCodeGenerator {
         }
     }
 
-    /// Generates the definition module of the kernel, which has the name and visibility of the kernel function and
-    /// the `#[cfg]` attributes that select it. Its `definition` function validates the argument types against their
+    /// Generates the definition module of the kernel, which has the name and visibility of the kernel function and the
+    /// `#[cfg]` attributes that select it. Its `definition` function validates the argument types against their
     /// annotations and the shape requirement, builds the kernel call operation for the grid and the parameter
-    /// annotations, and traces the lowered kernel body, in which the parameter names are bound to their references
-    /// and prefetched values and the grid axis names to the grid coordinates. The module imports the items of its
-    /// parent, so that paths in the kernel (e.g., a relative kernel namespace path or an element type in `zeros::<T>`)
-    /// resolve as they would next to the function. The `definition` function allows the Clippy lints that the
-    /// uniform lowering triggers (e.g., `Ok(value?)` in the provenance scopes of fallible expressions).
+    /// annotations, and traces the lowered kernel body, in which the parameter names are bound to their references and
+    /// prefetched values and the grid axis names to the grid coordinates. The module imports the items of its parent,
+    /// so that paths in the kernel (e.g., a relative kernel namespace path or an element type in `zeros::<T>`) resolve
+    /// as they would next to the function. The `definition` function allows the Clippy lints that the uniform lowering
+    /// triggers (e.g., `Ok(value?)` in the provenance scopes of fallible expressions).
     fn generate_definition(&self, function: &syn::ItemFn) -> syn::Result<TokenStream> {
         let (generics, _, constraints) = self.generics.split_for_impl();
         let Self { kernels, core, .. } = self;
         let visibility = &function.vis;
         let name = &function.sig.ident;
 
-        // Without a callable the module owns the kernel documentation and `definition` is the only function
-        // that can receive the remaining attributes (e.g., `#[allow(...)]`, `#[deprecated]`, and `#[inline]`).
+        // Without a callable the module owns the kernel documentation and `definition` is the only function that can
+        // receive the remaining attributes (e.g., `#[allow(...)]`, `#[deprecated]`, and `#[inline]`).
         let (module_attributes, definition_attributes): (Vec<_>, Vec<_>) = function
             .attrs
             .iter()
             .filter(|attribute| self.definition_only() || attribute.path().is_ident("cfg"))
             .partition(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("doc"));
-        let extension = self.extension.as_ref().map(|path| quote!(<#path>));
 
-        // The caller supplies each variable once, in first-use order. Cloning that variable at each use preserves
-        // its identity even across different names that the caller chooses to bind to the same extent.
+        let mut peers = Vec::new();
+        let mut rank_count = None;
+        let mut gathered_type = TokenStream::new();
+        for (index, parameter) in self.parameters.iter().enumerate() {
+            let Some(peer) = &parameter.peer else { continue };
+            if let Peer::GatheredInput { ranks: Some(ranks), .. }
+            | Peer::SummedInput { ranks: Some(ranks), .. }
+            | Peer::MulticastOutput { ranks: Some(ranks) } = peer
+            {
+                if rank_count.is_some() {
+                    return Err(syn::Error::new_spanned(ranks, "only one kernel parameter can specify `ranks`"));
+                }
+                let ranks = self.generate_peer_ranks(ranks)?;
+                rank_count = Some(quote!(let __kernel_ranks = #ranks;));
+            }
+            peers.push(match peer {
+                Peer::Input { source, chunk_elements: None } => {
+                    quote!(#kernels::PeerBinding::Input { parameter: #index, source: #source })
+                }
+                Peer::Input { source, chunk_elements: Some(elements) } => {
+                    let elements = self.generate_size(elements, None)?;
+                    quote!(#kernels::PeerBinding::StagedInput {
+                        parameter: #index, source: #source, chunk_elements: #elements,
+                    })
+                }
+                Peer::GatheredInput { source, ranks, chunk_elements } => {
+                    let name = &parameter.name;
+                    let local = &self.parameters[*source].name;
+                    gathered_type = if ranks.is_some() {
+                        quote!(let #name = &#kernels::PeerKernel::gathered_type_for_ranks(#local, __kernel_ranks)?;)
+                    } else {
+                        quote!(let #name = &#kernels::PeerKernel::gathered_type(#local)?;)
+                    };
+                    let elements = if let Some(elements) = chunk_elements {
+                        let elements = self.generate_size(elements, None)?;
+                        quote!(::core::option::Option::Some(#elements))
+                    } else {
+                        quote!(::core::option::Option::None)
+                    };
+                    quote!(#kernels::PeerBinding::GatheredInput {
+                        parameter: #index, source: #source, chunk_elements: #elements,
+                    })
+                }
+                Peer::SummedInput { source, .. } => {
+                    quote!(#kernels::PeerBinding::SummedInput { parameter: #index, source: #source })
+                }
+                Peer::Output => quote!(#kernels::PeerBinding::Output { parameter: #index }),
+                Peer::MulticastOutput { .. } => quote!(#kernels::PeerBinding::MulticastOutput { parameter: #index }),
+            });
+        }
+
+        let (definition, bind_peers) = if peers.is_empty() {
+            let extension = self.extension.as_ref().map(|path| quote!(<#path>));
+            (quote!(#kernels::KernelDefinition #extension), TokenStream::new())
+        } else {
+            let peer_constructor = if rank_count.is_some() {
+                quote!(#kernels::PeerKernel::new_with_ranks(__kernel_definition, __kernel_peers, __kernel_ranks))
+            } else {
+                quote!(#kernels::PeerKernel::new(__kernel_definition, __kernel_peers))
+            };
+            (
+                quote!(#kernels::PeerKernel),
+                quote!(.and_then(|__kernel_definition| {
+                    let __kernel_peers = ::std::vec![#(#peers),*];
+                    #peer_constructor
+                })),
+            )
+        };
+
+        // The caller supplies each variable once, in first-use order. Cloning that variable at each use preserves its
+        // identity even across different names that the caller chooses to bind to the same extent.
         let mut variables = Vec::<&syn::Ident>::new();
         for axis in self.axes() {
             if let GridExtent::Symbolic(name) = &axis.extent
@@ -938,6 +1032,8 @@ impl KernelCodeGenerator {
             format!(" Definition of the `{name}` kernel. Call `specialize_grid` before verifying the launch.")
         } else if self.extension.is_some() {
             format!(" Definition of the `{name}` kernel for verification and compilation with its operation family.")
+        } else if !peers.is_empty() {
+            format!(" Definition of the `{name}` kernel on multiple devices. Supply only the local input types.")
         } else {
             format!(
                 " Definition of the `{name}` kernel, which can be inspected, verified, and compiled independently of \
@@ -960,11 +1056,22 @@ impl KernelCodeGenerator {
 
         let inputs = self
             .arguments()
+            .filter(|parameter| parameter.peer.is_none())
             .map(|Parameter { name, .. }| quote!(#name: &#core::ArrayType))
             .chain(variables.iter().map(|name| quote!(#name: &#core::DimensionVariable)));
 
+        // A rank count can read input shapes. Check all types before indexing dimensions.
         let checks = self.arguments().map(|parameter| {
             let Parameter { name, access, data_type, shape, .. } = parameter;
+            match &parameter.peer {
+                Some(Peer::Input { source, .. } | Peer::SummedInput { source, .. }) => {
+                    let source = &self.parameters[*source].name;
+                    return quote!(let #name = #source;);
+                }
+                Some(Peer::GatheredInput { .. }) => return TokenStream::new(),
+                Some(Peer::Output | Peer::MulticastOutput { .. }) => unreachable!(),
+                None => {}
+            }
             let ShapeAnnotation::Rank(rank) = shape else { unreachable!() };
             let annotation = match access {
                 Access::Prefetch => "prefetch",
@@ -1042,7 +1149,7 @@ impl KernelCodeGenerator {
         let coordinates = self.axes().iter().enumerate().map(|(index, axis)| {
             let binding = self.axis_binding(index);
             match axis.extent {
-                GridExtent::Cyclic(_) => quote!(#binding.coordinate(&__kernel_coordinates)?),
+                GridExtent::Cyclic(_) | GridExtent::Grouped(_) => quote!(#binding.coordinate(&__kernel_coordinates)?),
                 _ => quote!(__kernel_coordinates[#binding].clone()),
             }
         });
@@ -1076,10 +1183,12 @@ impl KernelCodeGenerator {
                 #[allow(clippy::cloned_ref_to_slice_refs, clippy::needless_question_mark)]
                 #(#definition_attributes)*
                 pub fn definition #generics(#(#inputs),*)
-                    -> ::core::result::Result<#kernels::KernelDefinition #extension, #kernels::KernelError>
+                    -> ::core::result::Result<#definition, #kernels::KernelError>
                 #constraints
                 {
                     #(#checks)*
+                    #rank_count
+                    #gathered_type
                     #requirement
                     #(#output_types)*
                     #grid_bindings
@@ -1110,18 +1219,18 @@ impl KernelCodeGenerator {
 
                             ::core::result::Result::Ok(())
                         },
-                    )
+                    ) #bind_peers
                 }
             }
         })
     }
 
-    /// Generates the physical grid axes and any bindings needed by both block mappings and the body. A cyclic
-    /// assignment may add an offset axis depending on specialization, so bind every axis position as we build the grid.
-    /// Without cyclic assignments, emit the fixed axes directly.
+    /// Generates the physical axes and bindings for both mappings and the body. Cyclic assignments expand in place.
+    /// Append group offsets in declaration order after all other axes have their physical positions.
     fn generate_grid_axes(&self) -> syn::Result<(TokenStream, TokenStream)> {
         let Self { core, kernels, .. } = self;
-        let expanded = self.has_cyclic_axis();
+        let expanded = self.has_expanded_axis();
+        let mut groups = TokenStream::new();
         let axes = self
             .axes()
             .iter()
@@ -1148,6 +1257,16 @@ impl KernelCodeGenerator {
                             )?;
                         });
                     }
+                    GridExtent::Grouped(call) => {
+                        let extent = self.generate_size(&call.args[0], None)?;
+                        let group = self.generate_size(&call.args[1], None)?;
+                        groups.extend(quote! {
+                            let #binding = #kernels::__private::GroupedAxis::split(
+                                &mut __kernel_axes, #binding, #group,
+                            )?;
+                        });
+                        quote!(#core::Dimension::Static(#extent))
+                    }
                 };
                 let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
                 let axis = quote! {
@@ -1168,7 +1287,7 @@ impl KernelCodeGenerator {
             })
             .collect::<syn::Result<Vec<_>>>()?;
         Ok(if expanded {
-            (quote! { let mut __kernel_axes = ::std::vec::Vec::new(); #(#axes)* }, quote!(__kernel_axes))
+            (quote! { let mut __kernel_axes = ::std::vec::Vec::new(); #(#axes)* #groups }, quote!(__kernel_axes))
         } else {
             (TokenStream::new(), quote!(::std::vec![#(#axes),*]))
         })
@@ -1177,9 +1296,9 @@ impl KernelCodeGenerator {
     /// Generates the shared grid bindings and kernel call operation. For a tiled output,
     /// `KernelCallOperation::from_tiled_output` constructs a parallel grid over the output tiles with whole array
     /// inputs. A kernel without a grid, block windows, or `prefetch` parameters runs a single program over whole
-    /// arrays. Every other kernel constructs its call with `KernelCallOperation::from_windows` over its grid, with
-    /// one window per reference parameter and the types of its `prefetch` parameters. The generated expression
-    /// uses the `definition` function parameters and the `__kernel_<output>_type` bindings.
+    /// arrays. Every other kernel constructs its call with `KernelCallOperation::from_windows` over its grid, with one
+    /// window per reference parameter and the types of its `prefetch` parameters. The generated expression uses the
+    /// `definition` function parameters and the `__kernel_<output>_type` bindings.
     fn generate_operation(&self) -> syn::Result<(TokenStream, TokenStream)> {
         let kernels = &self.kernels;
 
@@ -1314,12 +1433,6 @@ impl KernelCodeGenerator {
             syn::Expr::Assign(assignment) => {
                 return self.generate_assignment(&assignment.left, &assignment.right, scope);
             }
-            syn::Expr::ForLoop(loop_expression) if !loop_expression.attrs.is_empty() => {
-                if loop_expression.attrs[0].path().is_ident("pipeline") {
-                    return self.generate_tile_pipeline(loop_expression, scope);
-                }
-                return self.generate_unrolled_loop(loop_expression, scope);
-            }
             syn::Expr::ForLoop(loop_expression) => return self.generate_loop(loop_expression, scope),
             syn::Expr::While(loop_expression) => return self.generate_while_loop(loop_expression, scope),
             syn::Expr::If(condition) if !condition.attrs.is_empty() => {
@@ -1411,8 +1524,8 @@ impl KernelCodeGenerator {
         })
     }
 
-    /// Generates a staged local or a view. Static bounds, tile shapes, and padding are evaluated once when the view
-    /// is declared. Accesses still use the original reference so that subsequent writes remain visible.
+    /// Generates a staged local or a view. Static bounds, tile shapes, and padding are evaluated once when the view is
+    /// declared. Accesses still use the original reference so that subsequent writes remain visible.
     fn generate_local(&self, local: &syn::Local, scope: &mut Scope) -> syn::Result<TokenStream> {
         let Some(initializer) = &local.init else {
             return Err(syn::Error::new_spanned(local, "kernel locals require an initializer"));
@@ -1442,7 +1555,7 @@ impl KernelCodeGenerator {
         };
 
         if let syn::Expr::MethodCall(call) = unparen(&initializer.expr)
-            && (call.method == "pad" || call.method == "tiles" || views::is_view(&initializer.expr))
+            && (call.method == "pad" || call.method == "tiles" || is_view(&initializer.expr))
         {
             return self.declare_view(pattern, &initializer.expr, scope);
         }
@@ -1487,10 +1600,10 @@ impl KernelCodeGenerator {
     }
 
     /// Generates the lowering of a kernel body expression without the provenance scope that
-    /// [`KernelCodeGenerator::generate_value`] adds. The supported expressions are bindings, parenthesized
-    /// expressions, value-producing `if` expressions, capability calls (e.g., `load`, `store`, `dot`, `exp`, and tile
-    /// view loads), helper calls (e.g., `zeros::<T>(shape)` and `select(mask, on_true, on_false)`), arithmetic, logic,
-    /// comparisons, negation, casts, and literals.
+    /// [`KernelCodeGenerator::generate_value`] adds. The supported expressions are bindings, parenthesized expressions,
+    /// value-producing `if` expressions, capability calls (e.g., `load`, `store`, `dot`, `exp`, and tile view loads),
+    /// helper calls (e.g., `zeros::<T>(shape)` and `select(mask, on_true, on_false)`), arithmetic, logic, comparisons,
+    /// negation, casts, and literals.
     fn generate_unscoped_value(&self, expression: &syn::Expr, scope: &Scope) -> syn::Result<GeneratedValue> {
         let core = &self.core;
         let tokens = match unparen(expression) {
@@ -1560,10 +1673,10 @@ impl KernelCodeGenerator {
     /// Generates an ordinary Rust call or one of the built-in functions recognized by its unqualified name (i.e.,
     /// `zeros::<T>(shape)`, `ones::<T>(shape)`, `full(shape, literal)`, `scalar::<T>(size)`, `iota::<T>(extent)`,
     /// `iota_nd::<T>(shape, axis)`, `scratch::<T>(shape)`, `scratch_aligned::<T>(shape, alignment)`,
-    /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments
-    /// are shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
-    /// `full::<f32>(shape, 0.5)`) instead of taking it from its literal. `iota` counts along the only axis of a
-    /// vector, `iota_nd` counts along the selected axis of a tile, and `scratch` uses the natural alignment of `T`.
+    /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments are
+    /// shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
+    /// `full::<f32>(shape, 0.5)`) instead of taking it from its literal. `iota` counts along the only axis of a vector,
+    /// `iota_nd` counts along the selected axis of a tile, and `scratch` uses the natural alignment of `T`.
     fn generate_call(&self, call: &syn::ExprCall, scope: &Scope, results: CallResults) -> syn::Result<GeneratedValue> {
         /// Helpers supported in kernel expressions, in lowering order.
         enum Helper {
@@ -1719,8 +1832,8 @@ impl KernelCodeGenerator {
                     .collect::<syn::Result<Vec<_>>>()?;
                 let axis = self.generate_size(&call.args[1], Some(scope))?;
 
-                // Kernel concatenation has a static result extent and validates the axis even for a single input.
-                // The mixed array IR capability computes an extent and skips a singleton concatenation.
+                // Kernel concatenation has a static result extent and validates the axis even for a single input. The
+                // mixed array IR capability computes an extent and skips a singleton concatenation.
                 quote!({
                     let __kernel_inputs = ::std::vec![#(#values),*];
                     let __kernel_first_type = #core::Typed::r#type(&__kernel_inputs[0usize]);
@@ -1932,8 +2045,8 @@ impl KernelCodeGenerator {
     fn generate_unary(&self, unary: &syn::ExprUnary, scope: &Scope) -> syn::Result<TokenStream> {
         let core = &self.core;
 
-        // Keep the sign on a signed integer literal. Its magnitude alone can exceed the type's maximum
-        // (e.g., `128i8` in `-128i8`). Unsigned negation still uses the staged wrapping operation.
+        // Keep the sign on a signed integer literal. Its magnitude alone can exceed the type's maximum (e.g., `128i8`
+        // in `-128i8`). Unsigned negation still uses the staged wrapping operation.
         if let syn::UnOp::Neg(_) = unary.op
             && let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(integer), .. }) = unparen(&unary.expr)
             && matches!(integer.suffix(), "" | "i8" | "i16" | "i32" | "i64")
@@ -2046,8 +2159,8 @@ impl KernelCodeGenerator {
     }
 
     /// Generates a rank-0 host array for `literal`. For an unsuffixed numeric literal, `KernelFill::into_scalar`
-    /// converts its spelling directly to `data_type`, using the same rounding as an input or a masked fill.
-    /// Every other literal keeps its own type.
+    /// converts its spelling directly to `data_type`, using the same rounding as an input or a masked fill. Every other
+    /// literal keeps its own type.
     fn generate_scalar(&self, literal: &syn::Expr, data_type: &TokenStream) -> TokenStream {
         let Self { kernels, core, .. } = self;
         match unsuffixed_literal(literal) {
@@ -2065,9 +2178,9 @@ impl KernelCodeGenerator {
     }
 
     /// Passes the lowered inputs to `generate` in source order. An unsuffixed numeric literal next to a non-literal
-    /// input takes its element type and memory placement from the first such input. Bind that input exactly once
-    /// before generating the literals, so that effectful inputs keep their relative evaluation order. Passing each
-    /// literal by its spelling avoids rounding through `f64` or restricting an integer to the range of `i32`.
+    /// input takes its element type and memory placement from the first such input. Bind that input exactly once before
+    /// generating the literals, so that effectful inputs keep their relative evaluation order. Passing each literal by
+    /// its spelling avoids rounding through `f64` or restricting an integer to the range of `i32`.
     fn generate_inputs<const N: usize>(
         &self,
         inputs: [(&syn::Expr, GeneratedValue); N],
@@ -2124,8 +2237,8 @@ impl KernelCodeGenerator {
     /// macros carry `span`, so that the rest of the generated code keeps call-site spans, which keeps lints that target
     /// user code from firing on generated code.
     fn generate_provenance_scope(&self, span: Span, scope: &Scope) -> TokenStream {
-        // Every staged expression calls `invoke_with_provenance_scope`. An inline helper's generic context
-        // already has the trait bound. Definitions and nested regions call the method on a concrete context.
+        // Every staged expression calls `invoke_with_provenance_scope`. An inline helper's generic context already has
+        // the trait bound. Definitions and nested regions call the method on a concrete context.
         if self.inline.is_none() || scope.captures.is_some() {
             scope.needs_context_import.set(true);
         }
@@ -2170,10 +2283,10 @@ impl KernelParser {
     /// Creates a new [`KernelParser`] from the arguments of the [`kernel`](crate::kernel) attribute. The `crate`
     /// argument selects the kernel namespace (defaulting to `::ryft::kernels`), and `inline` selects helper generation.
     /// Both modes support `inline_helpers(...)` and an explicit operation family in `extension`. For a launch,
-    /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the
-    /// grid axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`,
-    /// or `name = sequential(extent)`, where `extent` is shape metadata or `symbolic(name)`. Argument errors are
-    /// collected for [`Self::extract_code_generator`] to report alongside errors in the function.
+    /// `batch(...)` selects read-only arguments, `requires` sets a shape constraint and `grid(...)` declares the grid
+    /// axes. Each [`GridAxis`] has a unique name and is written as `name = extent`, `name = parallel(extent)`, or
+    /// `name = sequential(extent)`, where `extent` is shape metadata or `symbolic(name)`. Argument errors are collected
+    /// for [`Self::extract_code_generator`] to report alongside errors in the function.
     fn new(attributes: TokenStream) -> Self {
         let mut kernels = Attribute::<syn::Path>::new(CRATE_ARGUMENT);
         let mut inline = Attribute::<bool>::new(INLINE_ARGUMENT);
@@ -2271,6 +2384,11 @@ impl KernelParser {
                             "kernel `cyclic` already specifies parallel workers and sequential rounds",
                         ));
                     }
+                    if let GridExtent::Grouped(call) = &extent
+                        && execution == Some(true)
+                    {
+                        return Err(syn::Error::new_spanned(call, "kernel `grouped` requires a parallel grid axis"));
+                    }
                     axes.push(GridAxis { name, extent, sequential: execution.unwrap_or(false) });
 
                     Ok(())
@@ -2331,13 +2449,31 @@ impl KernelParser {
         self.validate_generics(&function.sig, parameters.iter().map(|parameter| &parameter.name));
         self.errors.extend(Self::validate_body(function).err());
 
-        // An invalid annotation can hide a result or a grid axis. Only check relationships between declarations
-        // once all of them have been parsed, to avoid spurious errors about missing or incompatible parameters.
+        // An invalid annotation can hide a result or a grid axis. Only check relationships between declarations once
+        // all of them have been parsed, to avoid spurious errors about missing or incompatible parameters.
         if let Some(error) = self.combined_error() {
             return Err(error);
         }
 
         Self::validate_grid(self.grid.as_deref(), &parameters, &function.sig.generics)?;
+
+        if let Some(peer) = parameters.iter().find(|parameter| parameter.peer.is_some()) {
+            if let Some(parameter) = parameters.iter().find(|p| matches!(p.access, Access::Inout | Access::Prefetch)) {
+                return Err(syn::Error::new_spanned(
+                    &parameter.name,
+                    "peer kernels do not accept `inout` or `prefetch` parameters",
+                ));
+            }
+            if self.extension.is_some()
+                || self.batch.is_some()
+                || self.grid.iter().flatten().any(|axis| matches!(axis.extent, GridExtent::Symbolic(_)))
+            {
+                return Err(syn::Error::new_spanned(
+                    &peer.name,
+                    "peer bindings cannot be combined with `extension`, `batch`, or symbolic grid axes",
+                ));
+            }
+        }
 
         let mut generator = KernelCodeGenerator::new(self.kernels, self.requirement, self.grid, parameters);
 
@@ -2413,7 +2549,8 @@ impl KernelParser {
                         match PipelineArguments::parse(attribute) {
                             Ok(arguments) => {
                                 self.visit_expr(&arguments.bound);
-                                for option in arguments.window.iter().chain(&arguments.stages) {
+                                for option in arguments.window.iter().chain(&arguments.stages).chain(&arguments.results)
+                                {
                                     self.visit_expr(option);
                                 }
                             }
@@ -2421,15 +2558,17 @@ impl KernelParser {
                                 self.error.get_or_insert(error);
                             }
                         }
-                    } else if attribute.path().is_ident("bound") {
+                    } else if matches!(attribute.meta, syn::Meta::List(_)) {
                         match attribute.parse_args::<syn::Expr>() {
                             Ok(expression) => self.visit_expr(&expression),
                             Err(_) => {
                                 self.error.get_or_insert_with(|| {
-                                    syn::Error::new_spanned(
-                                        attribute,
-                                        "kernel `#[bound(...)]` requires one static extent",
-                                    )
+                                    let message = if attribute.path().is_ident("unroll") {
+                                        "kernel `#[unroll(...)]` requires one static factor"
+                                    } else {
+                                        "kernel `#[bound(...)]` requires one static extent"
+                                    };
+                                    syn::Error::new_spanned(attribute, message)
                                 });
                             }
                         }
@@ -2441,7 +2580,7 @@ impl KernelParser {
                     let message = if attribute.path().is_ident("specialize") {
                         "use a single `#[specialize]` on an `if` statement or a `let` initialized by an `if`"
                     } else if attribute.path().is_ident("unroll") {
-                        "use a single `#[unroll]` on a `for` loop"
+                        "use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("pipeline") {
                         "use a single `#[pipeline(...)]` on a `for` loop"
                     } else if attribute.path().is_ident("bound") {
@@ -2459,7 +2598,7 @@ impl KernelParser {
             }
 
             fn visit_stmt(&mut self, statement: &'ast syn::Stmt) {
-                self.directive = specialization::has_directive(statement);
+                self.directive = has_directive(statement);
                 syn::visit::visit_stmt(self, statement);
             }
         }
@@ -2489,7 +2628,7 @@ impl KernelParser {
                 continue;
             };
 
-            match Self::extract_parameter(argument, &signature.generics) {
+            match Self::extract_parameter(argument, &signature.generics, &parameters) {
                 Ok(parameter) => {
                     if parameters.iter().any(|existing| same_name(&existing.name, &parameter.name)) {
                         self.add_error(&parameter.name, "kernel parameter names must be unique");
@@ -2570,7 +2709,11 @@ impl KernelParser {
     /// Extracts one kernel [`Parameter`] from a parameter of the kernel function, which must be a named `&Array` with
     /// an `#[input(...)]` or `#[prefetch(...)]` annotation, or a named `&mut Array` with an `#[output(...)]` or
     /// `#[inout(...)]` annotation.
-    fn extract_parameter(argument: &syn::PatType, generics: &syn::Generics) -> syn::Result<Parameter> {
+    fn extract_parameter(
+        argument: &syn::PatType,
+        generics: &syn::Generics,
+        previous: &[Parameter],
+    ) -> syn::Result<Parameter> {
         let (name, reference) = Self::extract_array_binding(argument, false)?;
         let [annotation] = argument.attrs.as_slice() else {
             return Err(syn::Error::new_spanned(
@@ -2603,6 +2746,13 @@ impl KernelParser {
 
         let is_output = access == Access::Output;
         let mut data_type = Attribute::<syn::Expr>::new(DATA_TYPE_METADATA);
+        let mut peer_input = Attribute::<syn::Expr>::new(PEER_METADATA);
+        let mut gather = Attribute::<syn::Expr>::new(GATHER_METADATA);
+        let mut sum = Attribute::<syn::Expr>::new(SUM_METADATA);
+        let mut ranks = Attribute::<syn::Expr>::new(RANKS_METADATA);
+        let mut chunk_elements = Attribute::<syn::Expr>::new(CHUNK_ELEMENTS_METADATA);
+        let mut peer_output = Attribute::<bool>::new(PEER_METADATA);
+        let mut multicast = Attribute::<bool>::new(MULTICAST_METADATA);
         let mut rank = Attribute::<syn::Expr>::new(RANK_METADATA);
         let mut shape = Attribute::<syn::Expr>::new(SHAPE_METADATA);
         let mut tile = Attribute::<syn::Expr>::new(TILE_METADATA);
@@ -2612,6 +2762,22 @@ impl KernelParser {
         let mut start = Attribute::<syn::Expr>::new(START_METADATA);
         annotation.parse_nested_meta(|meta| match &meta.path {
             path if path == &DATA_TYPE_METADATA => data_type.set(&meta),
+            path if path == &PEER_METADATA && access == Access::Input => peer_input.set(&meta),
+            path if path == &GATHER_METADATA && access == Access::Input => gather.set(&meta),
+            path if path == &SUM_METADATA && access == Access::Input => sum.set(&meta),
+            path if path == &RANKS_METADATA => ranks.set(&meta),
+            path if path == &CHUNK_ELEMENTS_METADATA && access == Access::Input => chunk_elements.set(&meta),
+            path if is_output && (path == &PEER_METADATA || path == &MULTICAST_METADATA) => {
+                if meta.input.peek(syn::Token![=]) {
+                    let flag = path.to_compact_string();
+                    return Err(meta.error(format_args!("output `{flag}` is a flag and takes no value")));
+                }
+                if path == &PEER_METADATA { peer_output.set(&meta) } else { multicast.set(&meta) }
+            }
+            path if path == &PEER_METADATA => Err(meta.error("only kernel inputs and outputs accept `peer`")),
+            path if path == &GATHER_METADATA => Err(meta.error("only kernel inputs accept `gather`")),
+            path if path == &SUM_METADATA => Err(meta.error("only kernel inputs accept `sum`")),
+            path if path == &MULTICAST_METADATA => Err(meta.error("only kernel outputs accept `multicast`")),
             _ if access == Access::Prefetch => Err(meta.error(format_args!(
                 "unsupported `prefetch` metadata `{}` (expected `data_type`)",
                 meta.path.to_compact_string(),
@@ -2628,8 +2794,20 @@ impl KernelParser {
                 Err(meta.error("`shape` and `tile` metadata are only supported for kernel outputs"))
             }
             _ => {
-                let supported = if is_output {
+                let supported = if multicast.is_set() {
+                    "`ranks`, `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
+                } else if is_output && !peer_output.is_set() && !data_type.is_set() {
+                    "`peer`, `multicast`, `data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
+                } else if is_output {
                     "`data_type`, `shape`, `tile`, `block`, `index`, `start`, or `boundary`"
+                } else if gather.is_set() {
+                    "`ranks`, `chunk_elements`, `block`, `index`, `start`, or `boundary`"
+                } else if sum.is_set() {
+                    "`ranks`, `block`, `index`, `start`, or `boundary`"
+                } else if peer_input.is_set() {
+                    "`chunk_elements`, `block`, `index`, `start`, or `boundary`"
+                } else if access == Access::Input && !data_type.is_set() && !rank.is_set() {
+                    "`data_type`, `rank`, `peer`, `gather`, `sum`, `block`, `index`, `start`, or `boundary`"
                 } else {
                     "`data_type`, `rank`, `block`, `index`, `start`, or `boundary`"
                 };
@@ -2642,10 +2820,76 @@ impl KernelParser {
         })?;
 
         let name = name.clone();
+        let window =
+            Self::extract_window(annotation, tile.get(), block.get(), index.get(), start.get(), boundary.get())?;
+        let gathered = gather.is_set();
+        let summed = sum.is_set();
+        let binding = match (peer_input.get(), gather.get(), sum.get()) {
+            (None, None, None) => None,
+            (Some(source), None, None) => Some((PEER_METADATA, source)),
+            (None, Some(source), None) => Some((GATHER_METADATA, source)),
+            (None, None, Some(source)) => Some((SUM_METADATA, source)),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    annotation,
+                    "a kernel input accepts only one of `peer`, `gather`, or `sum`",
+                ));
+            }
+        };
+        if peer_output.is_set() && multicast.is_set() {
+            return Err(syn::Error::new_spanned(annotation, "a kernel output cannot combine `peer` and `multicast`"));
+        }
+        if is_output && !multicast.is_set() && ranks.is_set() {
+            return Err(syn::Error::new_spanned(ranks.tokens(), "output `ranks` requires `multicast`"));
+        }
+        if !is_output && !gathered && !summed && ranks.is_set() {
+            return Err(syn::Error::new_spanned(ranks.tokens(), "`ranks` requires `gather` or `sum`"));
+        }
+        if summed && chunk_elements.is_set() {
+            return Err(syn::Error::new_spanned(chunk_elements.tokens(), "`sum` does not accept `chunk_elements`"));
+        }
+        if gathered && previous.iter().any(|input| matches!(input.peer, Some(Peer::GatheredInput { .. }))) {
+            return Err(syn::Error::new_spanned(annotation, "only one kernel input can be gathered"));
+        }
+        if let Some((key, peer)) = binding {
+            if data_type.is_set() || rank.is_set() {
+                return Err(syn::Error::new_spanned(
+                    annotation,
+                    "a peer input inherits `data_type` and `rank` from its source",
+                ));
+            }
+            let source = identifier(&peer)
+                .and_then(|name| previous.iter().position(|parameter| same_name(&parameter.name, &name)))
+                .filter(|&index| previous[index].access == Access::Input && previous[index].peer.is_none())
+                .ok_or_else(|| syn::Error::new_spanned(peer, format!("`{key}` must name an earlier local `input`")))?;
+            let input = &previous[source];
+            let ShapeAnnotation::Rank(rank) = input.shape else { unreachable!() };
+            let ranks = ranks.get().map(Box::new);
+            let chunk_elements = chunk_elements.get().map(Box::new);
+            let peer = if gathered {
+                Peer::GatheredInput { source, ranks, chunk_elements }
+            } else if summed {
+                Peer::SummedInput { source, ranks }
+            } else {
+                Peer::Input { source, chunk_elements }
+            };
+            return Ok(Parameter {
+                name,
+                access,
+                peer: Some(peer),
+                data_type: input.data_type.clone(),
+                generic_element: input.generic_element,
+                shape: ShapeAnnotation::Rank(rank),
+                window,
+            });
+        }
+        if chunk_elements.is_set() {
+            return Err(syn::Error::new_spanned(chunk_elements.tokens(), "`chunk_elements` requires a peer input"));
+        }
         let data_type = data_type
             .get()
             .ok_or_else(|| syn::Error::new_spanned(annotation, "kernel parameters require `data_type` metadata"))?;
-        let (data_type, generic_element) = generics::parse_data_type(&data_type, generics)?;
+        let (data_type, generic_element) = parse_data_type(&data_type, generics)?;
         let shape = match access {
             Access::Output => ShapeAnnotation::Shape(
                 shape
@@ -2664,16 +2908,18 @@ impl KernelParser {
             }
         };
 
-        let window =
-            Self::extract_window(annotation, tile.get(), block.get(), index.get(), start.get(), boundary.get())?;
-
-        Ok(Parameter { name, access, data_type, generic_element, shape, window })
+        let peer = if multicast.is_set() {
+            Some(Peer::MulticastOutput { ranks: ranks.get().map(Box::new) })
+        } else {
+            peer_output.is_set().then_some(Peer::Output)
+        };
+        Ok(Parameter { name, access, peer, data_type, generic_element, shape, window })
     }
 
     /// Extracts the [`Window`] of a kernel parameter from the `tile`, `block`, `index`, `start`, and `boundary`
-    /// metadata of its `annotation`. A `tile` requires an explicit `boundary` and excludes the other metadata.
-    /// A `block` array requires exactly one of the `index` and `start` arrays, whose length must equal that of
-    /// the `block` array, and `boundary` defaults to `in_bounds`. Without either, the window is the whole array.
+    /// metadata of its `annotation`. A `tile` requires an explicit `boundary` and excludes the other metadata. A
+    /// `block` array requires exactly one of the `index` and `start` arrays, whose length must equal that of the
+    /// `block` array, and `boundary` defaults to `in_bounds`. Without either, the window is the whole array.
     fn extract_window(
         annotation: &syn::Attribute,
         tile: Option<syn::Expr>,
@@ -2766,8 +3012,8 @@ impl KernelParser {
     }
 
     /// Validates the grid against the kernel signature. Axis names bind the coordinates in the body and symbolic
-    /// extents bind dimension variables in the definition. The output `tile` shorthand infers a parallel grid from
-    /// the single result, so it cannot be combined with `grid(...)`, other results, prefetches, or input windows.
+    /// extents bind dimension variables in the definition. The output `tile` shorthand infers a parallel grid from the
+    /// single result, so it cannot be combined with `grid(...)`, other results, prefetches, or input windows.
     fn validate_grid(grid: Option<&[GridAxis]>, parameters: &[Parameter], generics: &syn::Generics) -> syn::Result<()> {
         let axes = grid.unwrap_or_default();
         for axis in axes {
@@ -2829,6 +3075,9 @@ struct Parameter {
 
     /// [`Access`] that the annotation of the parameter declares.
     access: Access,
+
+    /// Binding to a group of devices, if present.
+    peer: Option<Peer>,
 
     /// `DataType` variant (e.g., `F32`) or element type parameter (e.g., `T`).
     data_type: syn::Ident,
@@ -2893,6 +3142,24 @@ impl Parameter {
             "kernel fill literals require a data type with a Rust scalar element type",
         ))
     }
+}
+
+/// A `peer`, `gather`, `sum`, or `multicast` annotation on a kernel [`Parameter`].
+enum Peer {
+    /// Read the other device's input. An optional chunk size requests staging.
+    Input { source: usize, chunk_elements: Option<Box<syn::Expr>> },
+
+    /// Concatenate the devices' inputs in rank order. A pair can stage the remote half in chunks.
+    GatheredInput { source: usize, ranks: Option<Box<syn::Expr>>, chunk_elements: Option<Box<syn::Expr>> },
+
+    /// Read the elementwise integer sum of the devices' inputs with the same type as the local source.
+    SummedInput { source: usize, ranks: Option<Box<syn::Expr>> },
+
+    /// Write an output for the other device.
+    Output,
+
+    /// Write this device's shard of an output that every device receives in rank order.
+    MulticastOutput { ranks: Option<Box<syn::Expr>> },
 }
 
 /// Access of a kernel [`Parameter`] that its annotation declares.
@@ -2966,8 +3233,8 @@ struct Block {
     /// Mapping expression per block axis, which is a block index or an element start.
     expressions: Vec<syn::Expr>,
 
-    /// Indicates whether the expressions are element starts (i.e., `start` metadata) rather than block indices
-    /// (i.e., `index` metadata).
+    /// Indicates whether the expressions are element starts (i.e., `start` metadata) rather than block indices (i.e.,
+    /// `index` metadata).
     starts: bool,
 }
 
@@ -3012,6 +3279,9 @@ enum GridExtent {
     /// Checked worker and round counts, with an optional size for each contiguous chunk of tasks.
     Cyclic(syn::ExprCall),
 
+    /// Checked logical extent and the number of consecutive coordinates per parallel group.
+    Grouped(syn::ExprCall),
+
     /// A caller-supplied dimension variable whose identity can be shared across axes.
     Symbolic(syn::Ident),
 }
@@ -3029,6 +3299,14 @@ impl GridExtent {
                 ));
             }
             return Ok(Self::Cyclic(call.clone()));
+        }
+        if let syn::Expr::Call(call) = unparen(&expression)
+            && identifier(&call.func).is_some_and(|name| name == "grouped")
+        {
+            if call.args.len() != 2 {
+                return Err(syn::Error::new_spanned(call, "kernel `grouped` requires an extent and a group size"));
+            }
+            return Ok(Self::Grouped(call.clone()));
         }
         if let syn::Expr::Call(call) = unparen(&expression)
             && identifier(&call.func).is_some_and(|name| name == "symbolic")
@@ -3058,15 +3336,18 @@ struct PipelineArguments {
 
     /// Maximum number of scratch slots, defaulting to two.
     stages: Option<syn::Expr>,
+
+    /// Maximum number of outstanding results when the first binding is a separate producer.
+    results: Option<syn::Expr>,
 }
 
 impl PipelineArguments {
-    /// Parse a single positional bound followed by named options in either order.
+    /// Parse a single positional bound followed by named options in any order.
     fn parse(attribute: &syn::Attribute) -> syn::Result<Self> {
         let invalid = || syn::Error::new_spanned(attribute, "kernel `#[pipeline(...)]` requires one static extent");
         attribute.parse_args_with(|input: syn::parse::ParseStream| {
             let bound = input.parse().map_err(|_| invalid())?;
-            let mut arguments = Self { bound, window: None, stages: None };
+            let mut arguments = Self { bound, window: None, stages: None, results: None };
             while !input.is_empty() {
                 input.parse::<syn::Token![,]>().map_err(|_| invalid())?;
                 if input.is_empty() {
@@ -3076,7 +3357,13 @@ impl PipelineArguments {
                 let option = match name.unraw().to_string().as_str() {
                     "window" => &mut arguments.window,
                     "stages" => &mut arguments.stages,
-                    _ => return Err(syn::Error::new_spanned(name, "expected `window` or `stages` in kernel pipeline")),
+                    "results" => &mut arguments.results,
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            name,
+                            "expected `window`, `stages` or `results` in kernel pipeline",
+                        ));
+                    }
                 };
                 if option.is_some() {
                     return Err(syn::Error::new_spanned(&name, format!("duplicate kernel pipeline option `{name}`")));
@@ -3090,8 +3377,8 @@ impl PipelineArguments {
 }
 
 /// Lexical scope of a kernel body, which tracks the bindings that staged loops and conditions carry and the tile and
-/// slice views that can be accessed. Scopes of nested regions are copies, so that their declarations do not leak out
-/// of them.
+/// slice views that can be accessed. Scopes of nested regions are copies, so that their declarations do not leak out of
+/// them.
 #[derive(Clone)]
 struct Scope {
     /// [`Binding`]s that are visible in this scope, in declaration order.
@@ -3103,22 +3390,22 @@ struct Scope {
     /// Named [`View`]s that are visible in this scope.
     views: Vec<(syn::Ident, View)>,
 
-    /// Unrolled loop indices are host `usize` bindings available to shape expressions. They shadow no staged names
-    /// and do not participate in the input lists of nested regions.
+    /// Unrolled loop indices are host `usize` bindings available to shape expressions. They shadow no staged names and
+    /// do not participate in the input lists of nested regions.
     static_indices: Vec<syn::Ident>,
 
     /// Number of enclosing bindings whose assignments leave a specialized branch or unrolled iteration.
     static_boundary: usize,
 
-    /// Each top-level binding gets one flag shared by all regions. A shape read needs the original input type
-    /// even when the region never captures the staged value.
+    /// Each top-level binding gets one flag shared by all regions. A shape read needs the original input type even when
+    /// the region never captures the staged value.
     metadata: Rc<[Cell<bool>]>,
 
     /// Whether any region calls a trait method on a concrete tracing context.
     needs_context_import: Rc<Cell<bool>>,
 
-    /// One flag per binding inherited from the enclosing staged scope. The two branches of a condition and
-    /// all lexical blocks within a region share these flags. Each nested region starts its own capture set.
+    /// One flag per binding inherited from the enclosing staged scope. The two branches of a condition and all lexical
+    /// blocks within a region share these flags. Each nested region starts its own capture set.
     captures: Option<Rc<[Cell<bool>]>>,
 }
 
@@ -3213,8 +3500,8 @@ impl Scope {
 
     /// Validates that `pattern` declares a new name in this [`Scope`] and returns that name. New names cannot use the
     /// reserved prefix of generated identifiers, bind by reference, have subpatterns, or shadow other [`Binding`]s or
-    /// views, because staged regions carry bindings by name, and they can be mutable only if `mutable` is `true`.
-    /// The provided `kind` (e.g., `"locals"`) names the declared bindings in diagnostics.
+    /// views, because staged regions carry bindings by name, and they can be mutable only if `mutable` is `true`. The
+    /// provided `kind` (e.g., `"locals"`) names the declared bindings in diagnostics.
     fn validate_new_name<'o>(
         &self,
         pattern: &'o syn::PatIdent,
@@ -3260,8 +3547,8 @@ impl Scope {
     }
 }
 
-/// Binding of a kernel body to a staged value (e.g., a parameter reference, a grid coordinate, a loop index,
-/// or a local).
+/// Binding of a kernel body to a staged value (e.g., a parameter reference, a grid coordinate, a loop index, or a
+/// local).
 #[derive(Clone)]
 struct Binding {
     /// Name of the binding.
@@ -3294,8 +3581,8 @@ impl Binding {
     }
 }
 
-/// Code for one staged expression and the information its consumers need before tracing determines its type.
-/// Keeping these together lets a branch return a local alias without leaking the local into the enclosing scope.
+/// Code for one staged expression and the information its consumers need before tracing determines its type. Keeping
+/// these together lets a branch return a local alias without leaking the local into the enclosing scope.
 #[derive(Debug)]
 struct GeneratedValue {
     /// Expression that stages the value.
@@ -3366,8 +3653,8 @@ fn is_scalar_literal(expression: &syn::Expr) -> bool {
     }
 }
 
-/// Returns the unqualified scalar name or the primitive named through `core::primitive` or `std::primitive`.
-/// Arbitrary paths ending in a primitive name may refer to a different type.
+/// Returns the unqualified scalar name or the primitive named through `core::primitive` or `std::primitive`. Arbitrary
+/// paths ending in a primitive name may refer to a different type.
 fn scalar_type_name(r#type: &syn::Type) -> Option<syn::Ident> {
     let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = unparen_type(r#type) else {
         return None;
@@ -3392,10 +3679,10 @@ fn scalar_type_name(r#type: &syn::Type) -> Option<syn::Ident> {
 }
 
 /// Returns the `ScalarLiteral` variant name (i.e., `Integer` or `FloatingPoint`) and the decimal spelling of
-/// `expression` if it is an integer or floating-point literal without a type suffix, which may be negated. The
-/// spelling has no digit separators and starts with `-` when the literal is negated. An integer literal is spelled in
-/// base 10 whatever its radix, and it may exceed every Rust integer type, because the element type that it takes is
-/// only known where the kernel is staged.
+/// `expression` if it is an integer or floating-point literal without a type suffix, which may be negated. The spelling
+/// has no digit separators and starts with `-` when the literal is negated. An integer literal is spelled in base 10
+/// whatever its radix, and it may exceed every Rust integer type, because the element type that it takes is only known
+/// where the kernel is staged.
 fn unsuffixed_literal(expression: &syn::Expr) -> Option<(&'static str, String)> {
     let (sign, literal) = match unparen(expression) {
         syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => ("-", unparen(expr)),
@@ -3582,8 +3869,8 @@ mod tests {
     }
 
     /// Returns the lowering of the unsuffixed literal with spelling `literal` of the provided `kind` (i.e., `Integer`
-    /// or `FloatingPoint`), which takes the type of the other input of its operation, under the provenance scope of
-    /// its expression.
+    /// or `FloatingPoint`), which takes the type of the other input of its operation, under the provenance scope of its
+    /// expression.
     pub(super) fn scoped_input_literal(kind: &str, literal: TokenStream) -> TokenStream {
         let kind = format_ident!("{kind}");
         scoped(quote! {
@@ -3593,8 +3880,7 @@ mod tests {
         })
     }
 
-    /// Returns `operation` evaluated after the input `input`, whose type the unsuffixed literals of `operation`
-    /// take.
+    /// Returns `operation` evaluated after the input `input`, whose type the unsuffixed literals of `operation` take.
     pub(super) fn with_input(input: TokenStream, operation: TokenStream) -> TokenStream {
         quote!({
             let __kernel_input = #input;
@@ -3620,13 +3906,16 @@ mod tests {
     /// Returns the message of the error that extracting a kernel parameter from `argument` reports.
     fn parameter_error(argument: syn::FnArg) -> String {
         let syn::FnArg::Typed(argument) = argument else { panic!("expected a typed function argument") };
-        KernelParser::extract_parameter(&argument, &syn::Generics::default()).err().unwrap().to_string()
+        KernelParser::extract_parameter(&argument, &syn::Generics::default(), &[])
+            .err()
+            .unwrap()
+            .to_string()
     }
 
     /// Returns the [`Parameter`] that is extracted from `argument`.
     fn parameter(argument: syn::FnArg) -> Parameter {
         let syn::FnArg::Typed(argument) = argument else { panic!("expected a typed function argument") };
-        KernelParser::extract_parameter(&argument, &syn::Generics::default()).unwrap()
+        KernelParser::extract_parameter(&argument, &syn::Generics::default(), &[]).unwrap()
     }
 
     #[test]
@@ -3806,6 +4095,69 @@ mod tests {
             }
             .to_compact_string(),
         );
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_kernel_impl_peer() {
+        let module = syn::parse2::<syn::ItemMod>(KernelCodeGenerator::generate_kernel_impl(
+            quote!(crate = "kernels"),
+            quote! {
+                fn copy(
+                    #[input(data_type = F32, rank = 1)] input: &Array,
+                    #[input(peer = input)] remote: &Array,
+                    #[output(data_type = F32, shape = [remote.shape()[0]])] output: &mut Array,
+                ) {
+                    output.store(remote.load());
+                }
+            },
+        ))
+        .unwrap();
+        let (_, items) = module.content.unwrap();
+        let [syn::Item::Use(_), syn::Item::Fn(definition)] = items.as_slice() else {
+            panic!("expected a single definition and its imports");
+        };
+        let signature: syn::Signature = parse_quote! {
+            fn definition(
+                input: &kernels::__private::core::ArrayType
+            ) -> ::core::result::Result<kernels::PeerKernel, kernels::KernelError>
+        };
+        assert_eq!(definition.sig, signature);
+    }
+
+    #[test]
+    fn test_kernel_code_generator_generate_peer_ranks() {
+        for (inputs, expected) in [
+            (
+                quote!(#[input(gather = local, ranks = 2 * combined.shape()[0])] combined: &Array),
+                "`ranks` cannot depend on the gathered shape",
+            ),
+            (
+                quote!(#[input(sum = local, ranks = local.shape()[0] > 2)] combined: &Array),
+                "unsupported shape metadata operator",
+            ),
+            (
+                quote! {
+                    #[input(sum = local, ranks = 2)] combined: &Array,
+                    #[input(sum = local, ranks = 4)] extra: &Array
+                },
+                "only one kernel parameter can specify `ranks`",
+            ),
+        ] {
+            let error = KernelCodeGenerator::generate(
+                quote!(),
+                quote! {
+                    fn copy(
+                        #[input(data_type = I32, rank = 1)] local: &Array,
+                        #inputs,
+                        #[output(data_type = I32, shape = [combined.shape()[0]])] output: &mut Array,
+                    ) {
+                        output.store(combined.load());
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]
@@ -4788,8 +5140,8 @@ mod tests {
             assert_eq!(arithmetic(expression), Ok(quote!(#function(&(#left), &(#accumulator))?).to_string()));
         }
 
-        // Unsuffixed literals take the type of the other input, which is evaluated first, and other literals keep
-        // their own types.
+        // Unsuffixed literals take the type of the other input, which is evaluated first, and other literals keep their
+        // own types.
         let two = scoped_input_literal("FloatingPoint", quote!("2.0"));
         let product = quote!(<_ as #core::Mul>::mul(&(__kernel_input), &(#two))?);
         assert_eq!(arithmetic(parse_quote!(left * 2.0)), Ok(with_input(left.clone(), product).to_string()));
@@ -4887,8 +5239,8 @@ mod tests {
             .to_string()),
         );
 
-        // Comparing a grid coordinate with an integer literal compares a dimension value with a constant. A literal
-        // on the left reverses the comparison direction.
+        // Comparing a grid coordinate with an integer literal compares a dimension value with a constant. A literal on
+        // the left reverses the comparison direction.
         let dimension = |direction: TokenStream, constant: usize| {
             quote! {
                 kernels::KernelContextExtension::compare_dimension(
@@ -5111,6 +5463,10 @@ mod tests {
             error(quote!(grid(task = sequential(cyclic(2, 4))))),
             "kernel `cyclic` already specifies parallel workers and sequential rounds",
         );
+        assert_eq!(
+            error(quote!(grid(row = sequential(grouped(8, 2))))),
+            "kernel `grouped` requires a parallel grid axis",
+        );
         let grid = KernelParser::new(quote!(grid(r#type = 1))).grid;
         assert_eq!(grid.unwrap()[0].name, "r#type");
         assert_eq!(
@@ -5127,6 +5483,10 @@ mod tests {
                 error.to_string(),
                 "kernel `cyclic` requires worker and round counts and an optional chunk size",
             );
+        }
+        for expression in [parse_quote!(grouped()), parse_quote!(grouped(2)), parse_quote!(grouped(1, 2, 3))] {
+            let error = GridExtent::parse(expression).err().unwrap();
+            assert_eq!(error.to_string(), "kernel `grouped` requires an extent and a group size");
         }
         for expression in [
             parse_quote!(symbolic()),
@@ -5182,6 +5542,50 @@ mod tests {
                 "kernel outputs require `shape` metadata",
             ],
         );
+    }
+
+    #[test]
+    fn test_kernel_parser_extract_code_generator_peer() {
+        let function = parse_quote! {
+            fn paired(
+                #[input(data_type = F32, rank = 1)] local: &Array,
+                #[input(peer = local)] remote: &Array,
+                #[output(data_type = F32, shape = [4])] output: &mut Array,
+            ) {}
+        };
+        for attributes in [quote!(grid(i = symbolic(rows))), quote!(extension = Family), quote!(batch(local))] {
+            let error = KernelParser::new(attributes).extract_code_generator(&function).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "peer bindings cannot be combined with `extension`, `batch`, or symbolic grid axes",
+            );
+        }
+
+        let invalid_source = "`peer` must name an earlier local `input`";
+        let invalid_access = "peer kernels do not accept `inout` or `prefetch` parameters";
+        for (extra, expected) in [
+            (quote!(#[input(peer = remote)] chained: &Array), invalid_source),
+            (quote!(#[input(peer = output)] from_result: &Array), invalid_source),
+            (quote!(#[input(peer = unknown)] missing: &Array), invalid_source),
+            (
+                quote!(#[input(gather = remote, chunk_elements = 2)] chained: &Array),
+                "`gather` must name an earlier local `input`",
+            ),
+            (quote!(#[input(sum = remote)] chained: &Array), "`sum` must name an earlier local `input`"),
+            (quote!(#[inout(data_type = F32, rank = 1)] state: &mut Array), invalid_access),
+            (quote!(#[prefetch(data_type = I32)] count: &Array), invalid_access),
+        ] {
+            let mut invalid = function.clone();
+            invalid.sig.inputs.push(parse_quote!(#extra));
+            let error = KernelParser::new(quote!()).extract_code_generator(&invalid).err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
+
+        let mut duplicate = function;
+        duplicate.sig.inputs.push(parse_quote!(#[input(gather = local)] first: &Array));
+        duplicate.sig.inputs.push(parse_quote!(#[input(gather = local, ranks = 4)] second: &Array));
+        let error = KernelParser::new(quote!()).extract_code_generator(&duplicate).err().unwrap();
+        assert_eq!(error.to_string(), "only one kernel input can be gathered");
     }
 
     #[test]
@@ -5420,8 +5824,87 @@ mod tests {
             "unsupported `input` metadata `layout` (expected `data_type`, `rank`, `block`, `index`, `start`, or \
              `boundary`)",
         );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(layout = row_major)] input: &Array)),
+            "unsupported `input` metadata `layout` (expected `data_type`, `rank`, `peer`, `gather`, `sum`, `block`, \
+             `index`, `start`, or `boundary`)",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(peer = x, layout = row_major)] remote: &Array)),
+            "unsupported `input` metadata `layout` (expected `chunk_elements`, `block`, `index`, `start`, or \
+             `boundary`)",
+        );
 
         // Metadata values.
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(data_type = I32, rank = 1, chunk_elements = 4)] input: &Array)),
+            "`chunk_elements` requires a peer input",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(peer = x, chunk_elements = 1, chunk_elements = 2)] input: &Array)),
+            "duplicate ryft attribute `chunk_elements`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(peer = x, rank = 1)] remote: &Array)),
+            "a peer input inherits `data_type` and `rank` from its source",
+        );
+        for parameter in [
+            parse_quote!(#[input(peer = x, gather = x, chunk_elements = 2)] gathered: &Array),
+            parse_quote!(#[input(sum = x, peer = x)] total: &Array),
+            parse_quote!(#[input(gather = x, sum = x)] total: &Array),
+        ] {
+            assert_eq!(parameter_error(parameter), "a kernel input accepts only one of `peer`, `gather`, or `sum`");
+        }
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(gather = x)] gathered: &mut Array)),
+            "only kernel inputs accept `gather`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(sum = x)] total: &mut Array)),
+            "only kernel inputs accept `sum`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(chunk_elements = 8, sum = x)] total: &Array)),
+            "`sum` does not accept `chunk_elements`",
+        );
+        for parameter in [
+            parse_quote!(#[input(data_type = I32, rank = 1, ranks = 4)] local: &Array),
+            parse_quote!(#[input(peer = x, ranks = 4)] remote: &Array),
+        ] {
+            assert_eq!(parameter_error(parameter), "`ranks` requires `gather` or `sum`");
+        }
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(peer, ranks = 4)] output: &mut Array)),
+            "output `ranks` requires `multicast`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(peer, multicast)] output: &mut Array)),
+            "a kernel output cannot combine `peer` and `multicast`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(multicast)] input: &Array)),
+            "only kernel outputs accept `multicast`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(multicast = true)] output: &mut Array)),
+            "output `multicast` is a flag and takes no value",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[input(gather = x, ranks = 2, ranks = 4)] gathered: &Array)),
+            "duplicate ryft attribute `ranks`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(peer = x)] output: &mut Array)),
+            "output `peer` is a flag and takes no value",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[output(peer, peer)] output: &mut Array)),
+            "duplicate ryft attribute `peer`",
+        );
+        assert_eq!(
+            parameter_error(parse_quote!(#[inout(peer)] value: &mut Array)),
+            "only kernel inputs and outputs accept `peer`",
+        );
         assert_eq!(
             parameter_error(parse_quote!(#[input(rank = 1)] input: &Array)),
             "kernel parameters require `data_type` metadata",
@@ -5583,6 +6066,7 @@ mod tests {
         let parameter = |data_type| Parameter {
             name: format_ident!("input"),
             access: Access::Input,
+            peer: None,
             data_type: format_ident!("{data_type}"),
             generic_element: false,
             shape: ShapeAnnotation::Rank(1),

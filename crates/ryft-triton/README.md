@@ -1,0 +1,359 @@
+<p align="center">
+  <img
+    src="https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-triton-wordmark.svg"
+    alt="ryft-triton" width="424">
+</p>
+
+---
+
+<p align="center">
+  Triton kernel loading, compilation, and execution support for Ryft
+</p>
+
+---
+
+`ryft-triton` compiles verified [Ryft kernels][ryft-kernels] to NVIDIA PTX or AMD HSA code objects (HSACO). It builds
+Triton IR (TTIR) with [`ryft-mlir`][ryft-mlir] and calls the [native Triton compiler][xla-sys-triton] through the
+`ryft-xla-sys` C API. Compilation requires neither Python nor JAX Pallas. The optional `xla` feature adds
+[`ryft-xla`][ryft-xla] integration.
+
+Start by [compiling a kernel](#native-compiler-and-selection). Check the [supported operations](#supported-contract)
+before choosing a target, and see [persistence and deployment](#persistence-and-deployment) to reuse a compiled kernel.
+
+## Native Compiler and Selection
+
+For the CUDA example below, run `cargo add ryft --features triton,cuda-13`. The following features apply to
+[`ryft`][ryft] with `triton` enabled and to `ryft-triton` directly.
+
+| Feature                | What it enables                                                           |
+|------------------------|---------------------------------------------------------------------------|
+| `cuda`                 | NVIDIA PTX and the CUDA launcher                                          |
+| `rocm`                 | AMD HSA code objects and the ROCm launcher                                |
+| `xla`                  | XLA adapters for the selected backends, enabled by default only in `ryft` |
+| `cuda-12` or `cuda-13` | `cuda`, `xla`, the matching CUDA PJRT plugin and a CUDA archive on Linux  |
+| `rocm-10`              | `rocm`, `xla`, the ROCm PJRT plugin and a ROCm archive on Linux           |
+
+Without `cuda` or `rocm`, you can still inspect compiler reports and recorded configurations. To compile without XLA
+integration, disable the default features of `ryft`, enable `triton` and the desired backends, and supply a compatible
+native archive through `RYFT_XLA_SYS_ARCHIVE`.
+
+On Linux, `triton,cuda-13,rocm` lets `ryft` emit both PTX and AMD code objects using the CUDA 13 archive. You can
+compile for AMD without an AMD GPU or a ROCm plugin. The CUDA 12 archive also supports both targets. The ROCm archive
+supports only AMD compilation. Enabling just the target backend at deployment preserves the XLA binding identity of a
+kernel compiled with both backends enabled.
+
+GPU archives retain CPU PJRT support. A CPU archive reports that native Triton compilation is unavailable. See the
+[`ryft-xla-sys` README][xla-sys-triton] for the archive and platform requirements.
+
+`Compiler::new()` requires no executable path and does not initialize a GPU runtime. It captures the linked toolchain
+versions once. With a CUDA archive, it can run `ptxas --version` during this step. Subsequent configuration queries
+reuse the captured versions.
+
+### Compiling a Kernel
+
+On Linux with a [supported NVIDIA GPU](#supported-contract), put the following example in `src/main.rs` and run
+`cargo run`.
+
+The kernel squares 1,003 samples in four tiles of 256. The final tile holds 235 samples. The load pads the remaining
+21 positions with zeros, and the masked store writes only the 235 valid results.
+
+```rust,no_run
+use ryft::cuda::xla::DeviceExtension;
+use ryft::kernels::{DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS, KernelSchedule};
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::triton::xla::TritonCustomCallAdapter;
+use ryft::xla::{FromPjrt, KernelCompilerBinding, PlacementOptions, Platform, Session};
+use ryft::{Array, Device, kernel};
+
+#[kernel]
+fn square(
+    #[input(data_type = F32, rank = 1)] samples: &Array,
+    #[output(data_type = F32, shape = [samples.shape()[0]], tile = [256], boundary = masked)] squares: &mut Array,
+) {
+    let [i] = squares.tile_index();
+    let tiles = samples.tiles([256]).pad(0.0);
+    let tile = tiles.load([i]);
+    squares.store(tile * tile);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Platform::Cuda.client(None)?;
+    let device = client.addressable_devices()?.into_iter().next().ok_or("no CUDA device available")?;
+    let capability = device.cuda_compute_capability()?;
+    let binding = KernelCompilerBinding::new(
+        Compiler::new(),
+        Target::Cuda { major: capability.major(), minor: capability.minor() },
+        Options::default(),
+        KernelSchedule::default(),
+        TritonCustomCallAdapter,
+        DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
+    )?;
+
+    let session = Session::builder().client(client).kernel_compiler(binding).build()?;
+
+    let samples = Array::vector((0..1003).map(|i| i as f32).collect())?;
+    let expected = square(&samples)?;
+    let input = session.place(samples, PlacementOptions::to(Device::from_pjrt(&device)?))?;
+    let output = square(&input)?;
+    assert_eq!(output.copy_to_host()?, expected);
+    Ok(())
+}
+```
+
+`square(&samples)` runs the reference interpreter on a host `Array`. `session.place` copies the samples to the first
+available CUDA device. The example uses that device's compute capability to select the Triton target. Calling
+`square(&input)` on the resulting `ryft::xla::Array` compiles the kernel with Triton and runs it on the GPU.
+`copy_to_host` waits for the result and copies it back so the assertion can compare all 1,003 values.
+
+Change `0..1003` to `0..1024` and run the example again. The grid still has four tiles, but every position in the last
+tile now holds a sample.
+
+### Selecting Triton for XLA
+
+`KernelCompilerBinding::new` pairs the Triton compiler, target, options and schedule with `TritonCustomCallAdapter`,
+which embeds the generated code in an XLA custom call. The last argument, `maximum_programs`, limits the verifier's
+work. `Session::builder().kernel_compiler(binding)` selects Triton for the session. Use
+`CompilationOptions::with_kernel_compiler_binding` to override that choice for a single compilation.
+
+Ryft automatically supplies the [CUDA][cuda-adapter] or [ROCm][rocm-adapter] launcher for kernels compiled with this
+binding. To run the same kernel on AMD, enable `triton,rocm-10`, select `Platform::Rocm` and use `Target::Rocm` with the
+GPU's architecture.
+
+Handwritten native calls, custom lowering rules and executables restored from bytes require an explicit provider in
+`RuntimeExtensions`. Only install one if you control every submitted kernel and its buffer ABI. Keep external resources
+alive until device work finishes, even after an error. Coordinate all users of shared contexts to exclude graph capture
+during launch and cleanup, including session teardown.
+
+### Compiling Without a GPU
+
+To compile without a GPU, keep the `square` definition and replace the imports and `main` with the code below. This
+version targets CUDA compute capability `12.1` directly. It needs a CUDA archive and the type and shape of `samples`.
+
+```rust,no_run
+use ryft::kernels::KernelSchedule;
+use ryft::triton::kernels::{Compiler, Options, Target};
+use ryft::{ArrayType, DataType, kernel};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let samples = ArrayType::new_static(DataType::F32, [1003]);
+    let definition = square::definition(&samples)?;
+    let verified = definition.verify()?;
+    let compiler = Compiler::new();
+    let target = Target::Cuda { major: 12, minor: 1 };
+    let options = Options::default();
+    let schedule = KernelSchedule::default();
+    let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
+    assert_eq!(compiled.parameter_types().len(), 2);
+    Ok(())
+}
+```
+
+The compiled kernel owns the artifact and records the input and output buffer types in launch order. Inspect the
+generated code with `compiled.artifact()`. The sample values can change on every launch.
+
+## Supported Contract
+
+`ryft-triton` supports CUDA compute capabilities `8.0`, `10.0` and `12.1` and ROCm processors `gfx90a` and `gfx942`. The
+HIP launcher can also load prebuilt `gfx908` images, but the compiler rejects that target before native lowering.
+
+The GPU adapter checks distinguish IR verification, native compilation and execution against numerical
+references. The table summarizes earlier results, including inspection of `gfx908` code objects. See
+[Verification and Examples](#verification-and-examples) for the commands and their hardware requirements.
+
+| Target                            | Earlier compiler checks         | Hardware checks                   |
+|-----------------------------------|---------------------------------|-----------------------------------|
+| CUDA `8.0`                        | PTX, pointer ABI, resources     | No SM80 run                       |
+| CUDA `12.1`                       | PTX, pointer ABI, resources     | DGX Spark GB10, driver 580.173.02 |
+| ROCm `gfx908`, `gfx90a`, `gfx942` | HSACO and descriptor inspection | No AMD execution                  |
+
+### Native Toolchain
+
+`ryft-xla-sys` pins the XLA and JAX revisions in `ryft_xla_sys::XLA_COMMIT` and `ryft_xla_sys::JAX_COMMIT`.
+`ryft_xla_sys::TRITON_COMMIT` records the Triton revision that XLA selects. The build applies Ryft's XLA patches, and
+the runtime requires the pinned PJRT FFI contract.
+
+The CUDA 12 archive uses CUDA 12.9 headers and assembler 12.9.86 for PTX 8.8. The CUDA 13 archive uses CUDA 13.4 headers
+and assembler 13.0.88 for PTX 9.0. TheRock 10.2 uses HIP 7.17. The native compiler embeds ROCm device bitcode at
+revision `53996464fa8d94b182ac4aaa7dc3a109ab524f45`. See the [native source contract in `ryft-rocm`][rocm-contract] for
+the exact ABI. A full native build with CUDA disabled has yet to be qualified.
+
+### Parameters and Control Flow
+
+The compiler accepts static, unsharded device arrays in dense row-major order with `F16`, `BF16`, `F32`, `I32` or `U32`
+elements. Each logical parameter corresponds to a global pointer of the same element type. Tiles have at most four axes.
+AMD kernels accept between 1 and 64 physical parameters. Intermediate values can also use `I64` and Boolean elements.
+
+The compiler supports static parallel and sequential grid axes, conditionals and bounded loops with scalar
+[runtime predicates][loop]. It rejects loops with a separate termination decision for each batch element.
+
+### Array Operations
+
+The compiler supports arithmetic, comparisons, selection, broadcasting, transpose and power-of-two reshapes. A reshape
+can also insert or remove singleton axes when other axes need padding. Before generating code, the compiler checks each
+operation's element types and precision.
+
+- Division, exponential and reciprocal square root use the target's default `F32` accuracy. Division does not guarantee
+  correctly rounded results. Floating-point maximum propagates NaNs and orders negative zero below positive zero. The
+  target may canonicalize NaN payloads.
+- Elementwise minimum and maximum compare `I32` inputs as signed and `U32` inputs as unsigned. Use matching element
+  types for both operands. For example, `route.max(0i32).min(2i32) as u32` clips a signed route to one of three tiles.
+  Converting between `I32` and `U32` preserves the bits.
+- A sum can explicitly widen `F32` tiles to `F64` and narrow the result back to `F32`. Reductions mask physical padding
+  before combining values, even when an exponential has turned padded zeros into ones. A sum over one or more axes
+  includes positive zero in its accumulator even when the tile needs no padding.
+- On a non-empty `F32` axis, `argmax` returns the `I32` index of the first NaN. If the axis has no NaNs, it returns the
+  lowest index of a maximum, treating positive and negative zero as equal. Padding never wins.
+- `F16` tiles support masked loads and stores, comparisons, conversions to and from `F32`, sums and maxima. Reductions
+  widen to `F32` and narrow once after reducing all requested axes. To keep an `F32` sum, cast the tile to `F32` first.
+- Rank-2 matrix products with matching `F16`, `BF16` or `F32` operands accumulate in `F32`. `F32` products use IEEE
+  precision. For `F16` and `BF16`, the physical extent of the contracting dimension and the output width must each be at
+  least 16. The [paged decoder][decoder] multiplies four query rows at a time. The compiler repeats those rows to make a
+  16-row tile, computes the product and selects the four result rows. The extra rows contribute nothing to those sums.
+
+### Windows and Copies
+
+A flat block index such as `worker + workers * step` assigns consecutive blocks to parallel workers at each sequential
+step. Triton uses the shared mixed-radix tiling proof to check that every grid point addresses a distinct window. Masked
+windows allow a partial last block and idle workers in the last step.
+
+Masked loads and stores intersect the explicit mask with the valid part of the window. A dynamic reference index of type
+`I32`, `I64` or `U32` selects a position relative to the current view. A negative index adds the axis extent once before
+clamping. Tile coordinates are checked separately. For example, an `inout` row of six elements can receive two tile
+stores of width four. The second store writes only its first two lanes.
+
+Repeated direct stores require a fully parallel grid and provably disjoint intervals along a common axis of the same
+view. They must use identical dynamic bindings and be the only accesses to that mutable parameter.
+
+Triton can keep private, unaliased, dense `F32` scratch windows in local values. Each access must use a whole window in
+the entry region. A copy from a read-only parameter must stay within bounds. It captures the source when issued and
+makes the value available at the matching wait. A static index selecting the only element of a mapped batch axis
+preserves the source window's offsets and strides. The hardware may execute the copy and computation serially.
+
+Scratch alignment is limited to 16 bytes. The compiler rounds each logical allocation up to its requested alignment.
+Both the sum of these rounded sizes and the native shared memory requirement must fit the schedule's scratch budget.
+
+In a parallel grid with straight-line code and no assertions, Triton can read a slice of a write-only window after
+writing the whole window. It can also store the old value of a masked swap on a promoted read-write window directly into
+a separate write-only window. That store must cover the entire destination. Both cases require a workgroup barrier that
+orders global reads and writes. The compiler rejects them if the native archive lacks that operation. Other accesses
+follow the usual promotion and admission rules.
+
+The compiler rejects physical parameters with zero elements, unspecialized scalar prefetch, dynamic array extents,
+unsupported sharding, block-scaled dot products and backend extensions. CUDA retains assertions for checked dimensions.
+AMD assertion hostcalls remain outside the qualified runtime contract.
+
+Batched indexed references use the portable transform. Custom derivatives, rematerialization, tuning and distributed
+composition follow the same verification and target checks. Selecting Triton preserves the transform policy and never
+silently switches to another backend.
+
+### Compilation and Diagnostics
+
+The compiler checks portable semantics before native compilation. [Compiler diagnostics][diagnostics] can identify the
+failing instruction and the enclosing inline helper calls.
+
+The compiler borrows the typed MLIR module under an exclusive guard on its context. Native lowering works on a clone,
+preserving the caller's module. The compiler limits the size of the returned artifact and diagnostics and releases
+native outputs on success, failure or cancellation.
+
+The compiler checks for cancellation before and after the synchronous native call. Once started, the call runs to
+completion. As with ordinary XLA compilation in the same process, there is no hard deadline and a native abort
+terminates the host process.
+
+## Persistence and Deployment
+
+The compiler configuration records the validated source and toolchain versions, linked compiler capabilities, target
+architecture, warp count, pipeline stages, scratch budget, construction limits and output limits. The lowering digest
+covers the compiler and the shared kernel analyses for private scratch, counted loops and block mappings. In both cases
+it ignores comments and whitespace between Rust tokens. Changes to literal contents, including spaces in strings, still
+change the digest. The configuration contains no executable hash or subprocess protocol.
+
+Triton accepts one to eight pipeline stages and defaults to two. It rejects an explicit buffering depth and ignores
+`KernelSchedule::with_producer_warps`, which requests dedicated copy warps. To compare schedules, try one and three
+stages alongside the default. Use `Options::default().with_warp_count(8)?` with the default schedule to request eight
+warps per program instead of four.
+
+The schema stays at version 1 until the first release. Restoration checks the contents of each record, including all
+limits. Regenerate incompatible records from earlier builds along with any ahead-of-time (AOT) bundles and tuning
+records that depend on them.
+
+The tuning key omits construction limits because the compiler enforces them during admission. Native output limits can
+still cause compilation to fail, so they distinguish trials. Compiler clones share a cancellation signal. It has no
+effect on the persisted identity.
+
+Before constructing a custom call, Ryft validates the artifact's entry symbol, pointer arguments, target format and
+resource requirements. When checking compiler bindings and AOT bundles, XLA also checks the runtime, device properties
+and custom call adapter's ABI.
+
+To save a configuration, import `ryft::kernels::KernelCompilerConfiguration` and store the bytes returned by
+`compiler.configuration_key(&target, &options, &schedule)?` alongside the serialized `ryft::xla::CompiledKernel`.
+
+At deployment, `Compiler::from_configuration` validates those bytes without querying the linked compiler. Use it with
+the original target, options and schedule to reconstruct the binding for `Session::load_kernel`. The restored compiler
+cannot compile new kernels. Deployment still requires the matching PJRT plugin and CUDA or HIP runtime.
+
+`Session::load_kernel` can use the private launcher on the original `CompiledKernel`. Serialization drops that launcher.
+For a restored kernel, explicitly install `ryft::cuda::xla::runtime_provider` or `ryft::rocm::xla::runtime_provider` in
+the receiving session. Only import serialized kernels from trusted sources. Their digests detect corruption but cannot
+authenticate the producer.
+
+For repeated local runs, configure the session with `Session::builder().disk_cache(cache)`. On Unix, Ryft authenticates
+the compiled Triton kernel and the enclosing XLA executable separately. A fresh process with the same private key and
+a compatible compiler binding can reuse both. The live binding supplies the launcher. A recorded compiler configuration
+can serve a kernel cache hit, but a miss requires a compiler that can build the kernel.
+
+## Verification and Examples
+
+Run the following commands from the root of a Ryft checkout.
+
+### Host Checks
+
+Both commands run without a GPU. The first checks typed lowering, admission, compiler identity, cancellation, adapters
+and rejection of malformed artifacts. The second checks HSACO metadata and simulates resource ownership failures.
+
+```sh
+cargo test -p ryft-triton --lib --features cuda,rocm,xla
+cargo test -p ryft-rocm --lib
+```
+
+### Native Compilation
+
+Set `RYFT_RUN_TRITON_COMPILER_TESTS=1` to test an archive that supports the selected backends. On Linux, the following
+tests use the CUDA 13 archive to compile for both NVIDIA and AMD without running the kernels. Both tests produced
+`gfx942` artifacts on the DGX Spark, covering private scratch, arithmetic and memory ordering.
+
+```sh
+RYFT_RUN_TRITON_COMPILER_TESTS=1 timeout 600 cargo test -p ryft-triton --lib --features cuda-13,rocm -- \
+  test_lower_private_scratch_and_arithmetic_native test_lower_read_written_slice_native --nocapture
+```
+
+To run these two tests with a ROCm archive, set `RYFT_XLA_SYS_ARCHIVE` to its path and replace `--features cuda-13,rocm`
+with `--features rocm`. Compiling code objects and inspecting their metadata does not verify execution on AMD hardware.
+
+[cuda-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[diagnostics]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
+[loop]:
+  https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
+[rocm-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#xla-integration
+[rocm-contract]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-rocm/README.md#native-source-contract
+[ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
+[ryft-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md
+[ryft-mlir]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md
+[ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
+[xla-sys-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#native-triton-compiler
+
+#### License
+
+<sup>
+Licensed under either
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a> or
+<a href="https://github.com/eaplatanios/ryft/blob/main/LICENSE-MIT">MIT license</a> at your option.
+</sup>
+
+<br>
+
+<sub>
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+</sub>

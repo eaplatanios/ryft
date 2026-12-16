@@ -772,7 +772,7 @@ mod tests {
         // The default sink attaches nothing, so an execution that prints needs no execution context.
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(None))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let mut resources = registry.prepare(&requirements, &mesh, None)?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
@@ -782,7 +782,7 @@ mod tests {
         let sink: Arc<dyn PrintSink> = Arc::new(PrintCapture::new());
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(Some(sink)))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let mut resources = registry.prepare(&requirements, &mesh, None)?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
@@ -1485,7 +1485,7 @@ mod tests {
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
         assert_eq!(format_print_buffer("p", None, &predicates, FfiBufferMemory::Host)?, "p: [false, true]");
 
-        // Hand-written FFI calls can contain f32 values that require rounding or saturation in the logical format.
+        // Hand-written FFI calls can contain `f32` values that require rounding or saturation in the logical format.
         let dimensions = [2, 2];
         let bytes = values_to_bytes(&[0.75f32, -0.0, f32::NAN, -10.0]);
         let floats = ffi_buffer(FfiBufferType::F32, &bytes, &dimensions);

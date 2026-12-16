@@ -33,8 +33,8 @@ impl LowerableOperation for DotOperation {
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
 
-        // Algorithms also report default input precisions. Check the complete request before applying the
-        // module default, and distinguish F32 inputs from narrower inputs accumulated into F32.
+        // Algorithms also report default input precisions. Check the complete request before applying the module
+        // default, and distinguish `F32` inputs from narrower inputs accumulated into `F32`.
         let precision = self.precision();
         let precision = if precision.is_default() && input_types.iter().all(|input| input.data_type() == DataType::F32)
         {
@@ -526,7 +526,7 @@ fn lower_dot_general<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         return Ok(result);
     }
 
-    // Integer narrowing retains the low bit of a one-bit result and real narrowing saturates FP4 and FP6 overflow.
+    // Integer narrowing retains the low bit of a one-bit result and real narrowing saturates `FP4` and `FP6` overflow.
     Ok(ConvertElementTypeOperation::new(output_data_type, false).lower(
         context,
         &[result],
@@ -1017,7 +1017,7 @@ mod tests {
             );
         }
 
-        // An F32 accumulator alone does not request F32 input precision.
+        // An `F32` accumulator alone does not request `F32` input precision.
         let small = ArrayType::new_static(DataType::BF16, [2, 2]);
         let operation = DotOperation::matmul().with_accumulation_type(DataType::F32);
         assert_eq!(
@@ -1128,7 +1128,7 @@ mod tests {
             "},
         );
 
-        // The TensorFloat-32 presets lower to the `tf32` precision type, which no array element type represents.
+        // The `TensorFloat-32` presets lower to the `tf32` precision type, which no array element type represents.
         assert_eq!(
             lowered_dot_module(
                 DotOperation::matmul().with_precision(DotAlgorithmPreset::TF32_TF32_F32_X3),
@@ -2091,9 +2091,9 @@ mod tests {
 
     #[test]
     fn test_lower_dot_general_with_fp4_and_fp6() -> Result<(), Error> {
-        // FP4 and FP6 inputs contract at `f32`, which XLA compiles where it rejects some of those contractions, and an
-        // FP4 or FP6 result rounds once from `f32`, saturating values that overflow (e.g., `13` becomes `7.5` for
-        // `f6e2m3fn` and `7` becomes `6` for `f4e2m1fn`) where XLA would produce zero.
+        // `FP4` and `FP6` inputs contract at `f32`, which XLA compiles where it rejects some of those contractions, and
+        // an `FP4` or `FP6` result rounds once from `f32`, saturating values that overflow (e.g., `13` becomes `7.5`
+        // for `f6e2m3fn` and `7` becomes `6` for `f4e2m1fn`) where XLA would produce zero.
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);

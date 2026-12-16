@@ -1048,7 +1048,7 @@ mod tests {
             Err(TypeError::invalid("declared type count 1 does not match actual type count 2")),
         );
 
-        // Implicit promotion does not make a differently typed value a valid input to an f32 program.
+        // Implicit promotion does not make a differently typed value a valid input to an `f32` program.
         assert!(DataType::F16.is_convertible_to(&DataType::F32));
         assert_eq!(
             <() as TypeRefinements<DataType>>::new([DataType::F32], [DataType::F16]),

@@ -30,7 +30,6 @@ use crate::operations::control_flow::{
     lower_refined_region_outputs, lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
     threaded_effect_token_values, validate_unthreaded_effect_tokens,
 };
-use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
@@ -216,7 +215,7 @@ impl LowerableOperation for WhileOperation<Type> {
                     predicate_dimensions.as_slice(),
                     carried_predicate,
                     &ArrayType::scalar(DataType::Boolean),
-                    FloatExtremumForm::TotalOrder,
+                    None,
                     &mut condition_block_ref,
                     mlir_context,
                     location,

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- next-header -->
 ## [Unreleased] - Release Date
 
+### Added
+
+- Added `CompilationCacheDomain` hooks for encoding fresh `LocalCompilation`s, verifying disk entries before
+  deserialization, and restricting artifact exchange independently of local caching. Exchange leaders share the
+  serialized program without its local disk envelope.
+
 ## [0.0.3] - 2026-12-14
 
 ### Added

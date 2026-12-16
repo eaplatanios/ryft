@@ -1328,7 +1328,7 @@ where
     for ((input, input_type), target_type) in inputs.iter_mut().zip(input_types).zip(target_types) {
         if input_type.data_type() == DataType::BF16 && matches!(target_type.data_type(), DataType::F64 | DataType::C128)
         {
-            // Native widening can flush the smallest BF16 values before they reach a real or complex `F64` component.
+            // Native widening can flush the smallest `BF16` values before they reach a real or complex `F64` component.
             *input = lower_bf16_to_f64(*input, input_type, &mut block.as_ref(), mlir_context, location.as_ref())?;
         }
 
@@ -1917,9 +1917,9 @@ mod tests {
                     std::slice::from_ref(size),
                 );
 
-                // The runtime row extent of `scaled_dot` is not contracted. Both dynamic element and scale inputs
-                // share it, while the static right-hand side input fixes one output column and the static block shape
-                // fixes `k` to the block size of the element type (i.e., 32 for FP8 elements and 16 otherwise).
+                // The runtime row extent of `scaled_dot` is not contracted. Both dynamic element and scale inputs share
+                // it, while the static right-hand side input fixes one output column and the static block shape fixes
+                // `k` to the block size of the element type (i.e., 32 for `FP8` elements and 16 otherwise).
                 let scaled_lhs =
                     bind(size, OneOperation::new(scaled_lhs_type.clone()), std::slice::from_ref(&dimension));
                 let scaled_lhs_scales =
@@ -2671,9 +2671,9 @@ mod tests {
             [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
         );
         assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
-        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes
-        // `dS[j] = (1 / 3) * 8 * (j - 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)`
-        // and `dV[j] = 3 * (1 / 3) = 1`. The rounded BF16 residual must not rescale these probabilities.
+        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes `dS[j] = (1 / 3) * 8 * (j -
+        // 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)` and `dV[j] = 3 * (1 / 3) = 1`. The rounded
+        // `BF16` residual must not rescale these probabilities.
         assert_eq!(
             read_bf16s(client, &at_bound[3]),
             [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
@@ -2801,8 +2801,8 @@ mod tests {
                 AttentionImplementation::Fused,
             );
             let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
-            // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
-            // not `f8e5m2` on both sides, which keeps the composite.
+            // cuDNN accepts the `NVFP4` and `f8e4m3fn` `MXFP8` pairs, which lower to the block-scaled-dot custom call,
+            // but not `f8e5m2` on both sides, which keeps the composite.
             let uses_custom_call = scaled_element_type != DataType::F8E5M2;
             assert_eq!(lowered.stable_hlo().contains("stablehlo.custom_call @__op$block_scaled_dot"), uses_custom_call);
             assert_eq!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""), !uses_custom_call);
@@ -2845,8 +2845,8 @@ mod tests {
             let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
             let expected_query_gradient =
                 [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
-            // cuDNN's fused BF16 backward-attention kernel is not bit-identical to the unfused reference
-            // composition, so compare its gradients with an explicit reduced-precision tolerance.
+            // cuDNN's fused `BF16` backward-attention kernel is not bit-identical to the unfused reference composition,
+            // so compare its gradients with an explicit reduced-precision tolerance.
             actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
                 assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
             });
@@ -2985,7 +2985,7 @@ mod tests {
 
     #[test]
     fn test_operation_lower_rejects_wrong_member_input_and_output_types() {
-        // Both descriptors lower to tensor<i64>. The array payload requires an array at each end of its boundary.
+        // Both descriptors lower to `tensor<i64>`. The array payload requires an array at each end of its boundary.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let array = ArrayType::scalar(DataType::I64);
@@ -4465,8 +4465,8 @@ mod tests {
             [true, false],
         );
 
-        // An integer rounds once to a promoted floating-point type. This one lies just above the midpoint of two
-        // BF16 values, which rounding to F32 first would turn into a tie.
+        // An integer rounds once to a promoted floating-point type. This one lies just above the midpoint of two `BF16`
+        // values, which rounding to `F32` first would turn into a tie.
         let integer = (1u64 << 60) + (1u64 << 52) + 1;
         let integer = replicated_array(&session, &mesh, DataType::U64, &[1], &values_to_bytes(&[integer]));
         let rounded = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[0x5d81u16]));

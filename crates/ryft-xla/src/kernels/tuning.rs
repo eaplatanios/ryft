@@ -363,13 +363,15 @@ impl KernelTuningRequest {
         Compiler::Target: KernelTarget,
         Adapter: KernelCustomCallAdapter<Compiler::Output, Extension>,
     {
-        /// Preserve the original four-element tuple for searches without an explicit producer warp count.
+        /// Omit trailing hints to preserve existing identities. If only workers are specified, encode the absent
+        /// producer warp count as `null` so the two counts always occupy different positions.
         #[derive(Serialize)]
         struct CandidateKey<'o>(
             Option<NonZeroUsize>,
             Option<NonZeroUsize>,
             Option<usize>,
             &'o [u8],
+            #[serde(skip_serializing_if = "Option::is_none")] Option<Option<NonZeroUsize>>,
             #[serde(skip_serializing_if = "Option::is_none")] Option<NonZeroUsize>,
         );
 
@@ -426,12 +428,15 @@ impl KernelTuningRequest {
             .iter()
             .zip(&compiler_configurations)
             .map(|(schedule, key)| {
+                let warps = schedule.producer_warps();
+                let workers = schedule.persistent_workers();
                 CandidateKey(
                     schedule.pipeline_stages(),
                     schedule.buffering_depth(),
                     schedule.maximum_scratch_bytes(),
                     key,
-                    schedule.producer_warps(),
+                    (warps.is_some() || workers.is_some()).then_some(warps),
+                    workers,
                 )
             })
             .collect::<Vec<_>>();
@@ -1034,7 +1039,7 @@ impl Debug for SessionKernelTuningRunner {
 impl Session {
     /// Combines this session's defaults with `compilation_options` and encodes the effective options and
     /// `sharded_input_types` alongside `environment`. Changes to XLA flags, sharding overrides, layout directives,
-    /// default F32 dot precision, ragged dot lowering strategy, or a feedback directed profile change the persistent
+    /// default `F32` dot precision, ragged dot lowering strategy, or a feedback directed profile change the persistent
     /// [`KernelTuningRequest`] identity.
     ///
     /// The encoding uses serialized wire representations, JSON, and length-prefixed fields fed to SHA-256.
@@ -1374,7 +1379,7 @@ impl ReferenceCompletionBackend for TrialCompletion {
 
 /// Shares a compiler, its target and its options across candidate bindings without requiring `Clone`. Forwards both
 /// [configuration keys](KernelCompilerConfiguration) so tuning preserves the compiler's treatment of ignored settings.
-struct SharedKernelCompiler<Compiler>(Arc<Compiler>);
+pub(super) struct SharedKernelCompiler<Compiler>(Arc<Compiler>);
 
 impl<Compiler: KernelCompilerConfiguration> KernelCompilerConfiguration for SharedKernelCompiler<Compiler> {
     type Target = Arc<Compiler::Target>;
@@ -2179,12 +2184,22 @@ pub(super) mod tests {
         assert_eq!(identity[4], serde_json::json!(execution.as_slice()));
         assert_eq!(identity[7], serde_json::json!([[null, null, null, [1]], [null, null, 0, [1]]]));
 
-        // The compiler key is constant even when the requested warp count differs.
-        let mut candidates = baseline.candidates.clone();
-        candidates[0] = candidates[0].with_producer_warps(NonZeroUsize::MIN);
-        let changed = request_with(1, 2, "1", b"empty-workload", candidates).unwrap();
-        assert_ne!(baseline.identity, changed.identity);
-        assert_eq!(measurements(&baseline).best_schedule(&changed), None);
+        // The compiler key is constant even when the requested warp or worker count differs.
+        let first = baseline.candidates[0];
+        let warps = first.with_producer_warps(NonZeroUsize::MIN);
+        let workers = first.with_persistent_workers(NonZeroUsize::MIN);
+        for (schedule, expected) in [
+            (warps, serde_json::json!([null, null, null, [1], 1])),
+            (workers, serde_json::json!([null, null, null, [1], null, 1])),
+            (warps.with_persistent_workers(NonZeroUsize::MIN), serde_json::json!([null, null, null, [1], 1, 1])),
+        ] {
+            let mut candidates = baseline.candidates.clone();
+            candidates[0] = schedule;
+            let changed = request_with(1, 2, "1", b"empty-workload", candidates).unwrap();
+            let identity: serde_json::Value = serde_json::from_slice(&changed.identity).unwrap();
+            assert_eq!(identity[7][0], expected);
+            assert_eq!(measurements(&baseline).best_schedule(&changed), None);
+        }
 
         for (options, adapter, platform, environment) in [
             (3, 2, "1", b"empty-workload".as_slice()),

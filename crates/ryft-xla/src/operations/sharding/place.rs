@@ -2130,6 +2130,7 @@ mod tests {
                         pullback.apply_materialized(lift(seed.clone())).map(into_array).map(observe_placement);
                     assert_eq!(gradient, Ok((vec![source], vec![5., 6., 7., 8.], true)));
                 }
+
                 let gradient = pullback
                     .apply_materialized(lift(mismatched_seed.clone()))
                     .map(into_array)

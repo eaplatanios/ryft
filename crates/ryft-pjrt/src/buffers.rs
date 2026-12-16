@@ -1339,16 +1339,10 @@ impl Buffer<'_> {
     /// optional [`Layout`]. This is similar to [`Self::copy_to_host_buffer`], except that it allocates a buffer of the
     /// required size for the result instead of taking one in. Refer to the documentation of that function for more
     /// information.
-    #[allow(clippy::uninit_vec)]
+    #[inline]
     pub fn copy_to_host(&self, layout: Option<Layout>) -> Result<Event<Vec<u8>>, Error> {
         let size = self.host_size_in_bytes(layout.as_ref())?;
-        let mut buffer = Vec::with_capacity(size);
-
-        // SAFETY: the copy writes all `size` bytes before the returned event completes, and the event returns the
-        // buffer only once it has completed successfully.
-        unsafe { buffer.set_len(size) };
-
-        self.copy_to_retained_host_buffer(layout.as_ref(), buffer)
+        self.copy_to_retained_host_buffer(layout.as_ref(), vec![0u8; size])
     }
 
     /// Copies the underlying data of this [`Buffer`] into the provided host `buffer`, with the provided optional
@@ -1382,15 +1376,8 @@ impl Buffer<'_> {
     /// Copies a slice of the raw underlying data of this [`Buffer`] into a [`Vec`] that is allocated on host memory.
     /// This is similar to [`Self::copy_raw_to_host_buffer`], except that it allocates a buffer for the result with
     /// the provided `size` instead of taking one in. Refer to the documentation of that function for more information.
-    #[allow(clippy::uninit_vec)]
     pub fn copy_raw_to_host(&self, offset: usize, size: usize) -> Result<Event<Vec<u8>>, Error> {
-        let mut buffer = Vec::with_capacity(size);
-
-        // SAFETY: the copy writes all `size` bytes before the returned event completes, and the event returns the
-        // buffer only once it has completed successfully.
-        unsafe { buffer.set_len(size) };
-
-        self.copy_raw_to_host_buffer(buffer, offset)
+        self.copy_raw_to_host_buffer(vec![0u8; size], offset)
     }
 
     /// Copies a slice of the raw underlying data of this [`Buffer`] into the provided host `buffer`, returning an

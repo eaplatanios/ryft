@@ -131,6 +131,8 @@ ownership, and synchronization. These shared rules also apply to test code; deta
     `ArrayType` from `crate::arrays::types::arrays::ArrayType`, not from `crate::arrays::ArrayType`. Items defined
     directly in the shared top-level module remain imported from that module. When the defining module is private to
     a sibling, use its nearest accessible intentional facade instead of widening module visibility solely for imports.
+  - Keep a private sealing module's name visible in bounds and implementations outside that module. Write
+    `sealed::Sealed` or `private::Sealed` inline and omit the import of the sealing trait.
   - Group compatible leaf imports from the same exact module path into one brace group (aliased items such as
     `Complex as ComplexNumber` participate in the group). Keep imports that descend into nested module paths in separate
     `use` statements, and never merge imports across different `#[cfg]`, visibility, or other attribute boundaries.
@@ -149,8 +151,9 @@ ownership, and synchronization. These shared rules also apply to test code; deta
   - Public API module facades (e.g., `ryft_core::compilation` and `ryft_xla::sessions`) declare their owned API
     submodules with `pub mod` and re-export their public items with `pub use`. Keep internal helpers and fields at
     their narrowest visibility independently of the module's public visibility.
-  - Test modules follow the same rules for their `crate::...` imports; `use super::*` remains the standard way to
-    bring in the owning module's items.
+  - Test modules follow the same import rules. Use `use super::*` for the owning module's items. Import other items
+    at the top of the test module and refer to them by name in the tests (e.g., `DimensionType` after
+    `use ryft_core::DimensionType;`). Use an alias when names would otherwise collide.
   - `rustfmt.toml` sets `imports_granularity = "Module"`, which enforces the grouping rule under nightly `rustfmt`
     but is inert on stable; it cannot choose the semantically correct facade or defining descendant path, so treat it
     as grouping assistance only. Do not add `group_imports = "StdExternalCrate"`: it merges `crate` and `super`

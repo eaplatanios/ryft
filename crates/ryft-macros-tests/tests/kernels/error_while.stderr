@@ -16,7 +16,7 @@ error: use a single `#[bound(...)]` on a `while` loop
 17 |     #[bound(2)]
    |     ^^^^^^^^^^^
 
-error: use a single `#[unroll]` on a `for` loop
+error: use a single `#[unroll]` or `#[unroll(...)]` on a `for` loop
   --> tests/kernels/error_while.rs:24:5
    |
 24 |     #[unroll]

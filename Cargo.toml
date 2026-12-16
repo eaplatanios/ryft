@@ -10,6 +10,7 @@ members = [
     "crates/ryft-mlir",
     "crates/ryft-pjrt",
     "crates/ryft-rocm",
+    "crates/ryft-triton",
     "crates/ryft-xla",
     "crates/ryft-xla-sys",
 ]
@@ -41,6 +42,7 @@ ryft-macros = { path = "crates/ryft-macros", version = "0.0.4", default-features
 ryft-mlir = { path = "crates/ryft-mlir", version = "0.0.4", default-features = false }
 ryft-pjrt = { path = "crates/ryft-pjrt", version = "0.0.4", default-features = false }
 ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = false }
+ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
 ryft-xla = { path = "crates/ryft-xla", version = "0.0.2", default-features = false }
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.4", default-features = false }
 anyhow = "1.0.105"
@@ -54,8 +56,10 @@ dyn-hash = "1.0.0"
 fancy-regex = "0.21.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
+getrandom = "0.4.1"
 half = "2.7.1"
 hex = "0.4.3"
+hmac = "0.13.0"
 indoc = "2.0.8"
 libc = "0.2.191"
 libloading = "0.9.1"

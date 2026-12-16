@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn test_array_lower_attribute() {
         // Every byte-aligned integer family preserves signedness, magnitude, and source order without floating-point
-        // conversion. The `u64` case deliberately exceeds f64's exact-integer range.
+        // conversion. The `u64` case deliberately exceeds `f64`'s exact-integer range.
         let integer_cases = vec![
             (Array::vector(vec![-127i8, 126]).unwrap(), values_to_bytes(&[-127i8, 126])),
             (Array::vector(vec![-0x1234i16, 0x2345]).unwrap(), values_to_bytes(&[-0x1234i16, 0x2345])),

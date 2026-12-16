@@ -717,7 +717,7 @@ mod tests {
         let key = context.input(key_type.clone().into());
         let accumulator = context.input(accumulator_type.clone().into());
         let primal_values = vec![key, accumulator.clone()];
-        let primal_types = vec![key_type.clone().into(), accumulator_type.into()];
+        let primal_types = [key_type.clone().into(), accumulator_type.into()];
 
         // Capture retains the key's dynamic extent and records that only the accumulator tangent remains live in the
         // compact output boundary. Rebuild must recover the omitted key tangent from that stored plan.
@@ -742,7 +742,7 @@ mod tests {
     fn test_zero_boundary_reconstruction_rebuild() {
         // The boundary interleaves live leaves (`f64`) with zero-space leaves (`bool` and `i32`).
         let context = TracingContext::<Array, ArrayOperation<Array>>::new();
-        let primal_types = vec![
+        let primal_types = [
             ArrayType::scalar(DataType::F64),
             ArrayType::scalar(DataType::Boolean),
             ArrayType::scalar(DataType::F64),
@@ -784,7 +784,7 @@ mod tests {
         let stopped = context.input(value_type.clone().into());
         let live = context.input(value_type.clone().into());
         let primal_values = vec![stopped, live.clone()];
-        let primal_types = vec![ArrayIrType::from(value_type.clone()), ArrayIrType::from(value_type.clone())];
+        let primal_types = [ArrayIrType::from(value_type.clone()), ArrayIrType::from(value_type.clone())];
 
         // A leaf without a tangent slot is omitted even though its tangent space is not a zero space (e.g., the output
         // of `stop_gradient`). Capture reads its extent from the primal value and rebuild materializes a sized zero.

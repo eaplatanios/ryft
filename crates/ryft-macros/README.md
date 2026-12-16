@@ -271,6 +271,22 @@ by key. For concurrent host dispatch, create `let workers = pipeline.dispatcher(
 and call `binder.try_dispatch(&mut pipeline, &workers, key, &samples, &offsets, submit)?`. See
 [overlapping independent requests][overlap] for callback lifetimes and cancellation.
 
+When several devices hold equal parts of the samples, use `#[input(gather = samples, ranks = 4)]` to read the
+[combined vector][gather] from four devices in rank order. The macro generates only the definition module. Pass the type
+of one part to `definition` to build a `PeerKernel`. Every device receives the full vector followed by its squares, so
+the body only needs to store the squares. Each submission copies the remote inputs before the kernel runs.
+
+The group can have two to eight devices. For two devices, omit `ranks` and write `#[input(gather = samples)]`. In this
+case, you can add `chunk_elements = N` to stage the copy during execution when each window fits within one half.
+
+When each device counts observations in the same histogram bins, use `#[input(sum = counts, ranks = 4)]` to read the
+[totals across all four devices][sum]. The sum has one entry per bin and the same `I32` or `U32` type as `counts`.
+Addition wraps modulo `2^32`. Each device receives only the outputs declared by the kernel.
+
+When each device owns a different set of bins, use `#[output(multicast, ranks = 4, ...)]` to [share the counts][share]
+across four devices. Declare the shape of one device's shard. After all devices finish, each receives every shard in
+rank order.
+
 ### Calling a Rust Helper
 
 Suppose you also need the total signal energy, the sum of the squared samples. Extract the calculation into a Rust
@@ -384,16 +400,25 @@ a nested kernel call. An ordinary Rust function can still call the two kernels i
   limit of 1,024 unrolled iterations across nested loops and helpers. Use a plain `for` to stage one loop body or a
   plain `if` to choose a branch at execution time. Staged regions capture the values and references their operations
   depend on, so an independent computation can run between `source.copy_to(buffer)` and the matching `token.wait()`.
+- Use `#[unroll(2)]` on a staged `for` loop to expose pairs of consecutive iterations to the compiler. The index
+  remains an absolute `I64` scalar. For `1..6`, Ryft traces one body for the pairs and another for the last step,
+  so three steps count toward the limit. The factor can be any positive static size, including a const parameter.
 - Use [`#[pipeline(8)] for (i, tile) in input`][pipeline] to process up to eight tiles along the first axis of a
   read-only input or static view. Each iteration receives a static index and a loaded array. Ryft alternates between
   two scratch buffers and charges each tile to the same unrolling limit. Use `(_, tile)` to omit the index.
+- Bind `for (_, (a, b)) in (left, right)` to process equally long inputs together. In a static pipeline,
+  `left.chunks(1, 128)` selects complete groups of 128 columns. Add `results = 2` to buffer up to two results of the
+  first immutable `let` binding. Its initializer uses the current tiles. The rest of the body consumes results in order.
 - Use `#[pipeline(4096, window = 4, stages = 2)]` for longer sequences. The body receives an absolute staged `I64` index
   and a loaded tile. Each window rotates two buffers and drains its copies before the next window. Only one complete
   window and any shorter final window count toward the unrolling limit. Both settings are positive static integers.
   The default is two buffers, including when you omit `window`.
 - A `const AXIS: usize` parameter can select a reduction axis (e.g., `values.sum([AXIS])`), a dimension of
-  `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product.
-  The [attribute reference][kernel] lists the operations and their argument forms.
+  `samples.shape()`, or an axis in a permutation, reversal, broadcast or dot product. The [attribute reference][kernel]
+  lists the operations and their argument forms.
+- Use `grid(row = grouped(8, 2), column = 4)` to place pairs of rows of the same column next to each other in the grid.
+  The body and mappings still use `row` and `column`. The group size must be positive and divide the static extent of
+  the parallel axis. Grouping can help adjacent programs reuse input tiles through the cache.
 - To distribute independent tasks over a fixed set of workers, use `#[kernel(grid(task = cyclic(4, 3)))]`. Worker zero
   handles tasks 0, 4 and 8. Use `task` directly in window mappings and in the body. An optional third argument sets the
   number of consecutive tasks per worker per round. Mask partial windows in the last round.
@@ -406,7 +431,7 @@ Static expressions respect local bindings. A view called `WIDTH` hides a constan
 `zeros::<f32>([WIDTH])`. Use `self::WIDTH` to refer to the constant. The macro still checks names and permissions
 inside an inactive static branch, but a binding used only there adds no input to an enclosing staged loop.
 
-### Combining a Generic Helper with a Runtime Loop
+### Using a Generic Helper in a Runtime Loop
 
 Suppose the signal buffer holds up to three samples and the number of live samples arrives at runtime. The kernel below
 reads one live sample at a time. Its inline helper computes a small integer power, here the square of a single sample.
@@ -548,9 +573,14 @@ without reading the files at runtime.
 Run the program twice, changing only the comment inside `mod tests` between runs. The digest stays the same.
 Change `"ir-v1"` to `"ir-v2"` and it changes.
 
-The macro hashes each input in order, including its length so that file boundaries matter. It normalizes CRLF line
-endings to LF and stops at the first recognized test module in each input. Keep all production code above that module.
-Comments and whitespace in the production code count toward the digest.
+The macro hashes each input in order and preserves file boundaries. It normalizes CRLF line endings to LF and stops at
+the first recognized test module in each input. Keep all production code above that module. By default, comments and
+whitespace in production code count toward the digest.
+
+Use `sources_sha256!(rust, include_str!("main.rs"))` to ignore comments, including documentation comments, and
+whitespace between Rust tokens. For example, `a + b` and `a+b` have the same digest. Spaces inside string literals still
+matter, as does the difference between `a && b` and `a & &b`. Keep the default mode for inputs such as version strings
+or code that depends on source positions.
 
 ## Further Examples
 
@@ -564,6 +594,7 @@ Comments and whitespace in the production code count toward the digest.
 [capability]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.capability.html
 [dot]: https://docs.rs/crate/ryft-core/latest/source/src/operations/dot.rs
 [families]: https://docs.rs/crate/ryft-core/latest/source/src/arrays/operations.rs
+[gather]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#gathering-inputs-across-devices
 [grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [index]: https://docs.rs/ryft-macros/latest/ryft_macros/
 [kernel]: https://docs.rs/ryft-macros/latest/ryft_macros/attr.kernel.html
@@ -581,6 +612,8 @@ Comments and whitespace in the production code count toward the digest.
 [rules]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#kernel-rules
 [ryft]: https://github.com/eaplatanios/ryft/blob/main/README.md
 [sources]: https://docs.rs/ryft-macros/latest/ryft_macros/macro.sources_sha256.html
+[sum]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#summing-inputs-across-devices
+[share]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#sharing-an-output-across-devices
 
 #### License
 

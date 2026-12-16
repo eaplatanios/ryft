@@ -337,7 +337,7 @@ pub struct SessionCompilationOptions {
     /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
-    /// Default operand precision for ordinary F32 dots, or `None` to inherit the session setting.
+    /// Default operand precision for ordinary `F32` dots, or `None` to inherit the session setting.
     default_f32_dot_precision: Option<DotInputPrecision>,
 
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
@@ -400,14 +400,14 @@ impl SessionCompilationOptions {
         self
     }
 
-    /// Requests `precision` for both operands of ordinary [dots](ryft_core::DotOperation) with two F32 inputs and
-    /// default precision. An explicit algorithm or a non-default precision on either operand takes precedence.
-    /// A session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering
-    /// behavior, including when decomposed into dense dots.
+    /// Requests `precision` for both operands of ordinary [dots](ryft_core::DotOperation) with two `F32` inputs and
+    /// default precision. An explicit algorithm or a non-default precision on either operand takes precedence. A
+    /// session without this setting uses [`DotInputPrecision::Default`]. Ragged dots keep their own lowering behavior,
+    /// including when decomposed into dense dots.
     ///
-    /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires
-    /// full F32 products. A separately compiled kernel keeps its own `dot` precision. Matching operand precision
-    /// alone does not fix the order in which a backend sums products.
+    /// Set this to [`DotInputPrecision::Highest`] when comparing an ordinary reference with a kernel that requires full
+    /// `F32` products. A separately compiled kernel keeps its own `dot` precision. Matching operand precision alone
+    /// does not fix the order in which a backend sums products.
     #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
         self.default_f32_dot_precision = Some(precision);
@@ -456,7 +456,7 @@ impl SessionCompilationOptions {
         self.kernel_compiler_binding.as_ref()
     }
 
-    /// Returns the requested default precision of F32 dots, or [`None`] when unset.
+    /// Returns the requested default precision of `F32` dots, or [`None`] when unset.
     #[inline]
     pub fn default_f32_dot_precision(&self) -> Option<DotInputPrecision> {
         self.default_f32_dot_precision
@@ -774,7 +774,7 @@ impl CompilationOptions {
         self
     }
 
-    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary F32
+    /// Overrides the [session default](SessionCompilationOptions::with_default_f32_dot_precision) for ordinary `F32`
     /// dots in this compilation. Use [`DotInputPrecision::Default`] to restore the backend default.
     #[inline]
     pub fn with_default_f32_dot_precision(mut self, precision: DotInputPrecision) -> Self {
@@ -902,7 +902,7 @@ impl CompilationOptions {
         self.session_options.kernel_compiler_binding()
     }
 
-    /// Returns the requested default precision of F32 dots, or [`None`] to inherit the session setting.
+    /// Returns the requested default precision of `F32` dots, or [`None`] to inherit the session setting.
     #[inline]
     pub fn default_f32_dot_precision(&self) -> Option<DotInputPrecision> {
         self.session_options.default_f32_dot_precision()

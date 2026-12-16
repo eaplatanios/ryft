@@ -1,13 +1,18 @@
 //! Raw CUDA Driver API bindings and version-aware dynamic loading.
 //!
 //! Signatures follow the [CUDA 12.0 Driver API](https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/).
-//! Operational entry points retain that ABI even when the installed driver supports newer CUDA versions.
+//! Only the optional [multicast API] uses CUDA 12.3 signatures. Each table retains its ABI even on newer drivers.
+//!
+//! [multicast API]: https://docs.nvidia.com/cuda/archive/12.3.0/cuda-driver-api/group__CUDA__MULTICAST.html
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 use std::sync::OnceLock;
 
 use libloading::Library;
+
+#[cfg(feature = "cutile")]
+use ryft_core::DataType;
 
 use crate::{CudaVersion, Error};
 
@@ -78,10 +83,14 @@ pub(crate) struct CUgraphNode_st {
 /// `CUDA_SUCCESS` from the CUDA Driver API result enumeration.
 pub(crate) const SUCCESS: i32 = 0;
 
-/// CUDA API version matching every function pointer typedef in this module.
+/// CUDA API version for ordinary driver functions.
 ///
 /// This must remain tied to the typedefs rather than to the version reported by the loaded driver.
 pub(crate) const ENTRY_POINT_ABI_VERSION: i32 = 12_000;
+
+/// CUDA API version for the optional multicast functions, including the original five-argument bind by address.
+#[cfg(feature = "cutile")]
+pub(crate) const MULTICAST_ABI_VERSION: i32 = 12_030;
 
 /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK` from `CUdevice_attribute`.
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
@@ -94,6 +103,18 @@ pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 
 /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` from `CUdevice_attribute`.
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
+
+/// `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` from `CUdevice_attribute`.
+#[cfg(feature = "cutile")]
+pub(crate) const DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: i32 = 102;
+
+/// `CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED` from `CUdevice_attribute`.
+#[cfg(feature = "cutile")]
+pub(crate) const DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED: i32 = 132;
+
+/// `CU_MULTICAST_GRANULARITY_MINIMUM` requests the required alignment for a multicast object and its members.
+#[cfg(feature = "cutile")]
+pub(crate) const MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
 
 /// `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` from `CUfunction_attribute`.
 pub(crate) const FUNCTION_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
@@ -115,6 +136,18 @@ pub(crate) const MEMORY_ALLOCATION_TYPE_PINNED: u32 = 1;
 
 /// `CU_MEM_LOCATION_TYPE_DEVICE` identifies a device by its ordinal.
 pub(crate) const MEMORY_LOCATION_TYPE_DEVICE: u32 = 1;
+
+/// `CU_MEM_ALLOC_GRANULARITY_MINIMUM` requests the minimum physical allocation and mapping alignment.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ALLOCATION_GRANULARITY_MINIMUM: u32 = 0;
+
+/// `CU_MEM_ACCESS_FLAGS_PROT_READ` grants read-only access at one location.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ACCESS_READ: u32 = 1;
+
+/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE` grants read and write access at one location.
+#[cfg(feature = "cutile")]
+pub(crate) const MEMORY_ACCESS_READ_WRITE: u32 = 3;
 
 /// Context that allocated a device address.
 pub(crate) const POINTER_ATTRIBUTE_CONTEXT: i32 = 1;
@@ -142,6 +175,10 @@ pub(crate) const NOT_SUPPORTED: i32 = 801;
 
 /// Signature of `cuDeviceGetAttribute` at the selected CUDA ABI version.
 pub(crate) type CuDeviceGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, device: i32) -> i32;
+
+/// Signature of `cuDeviceCanAccessPeer` for checking a directed peer mapping.
+#[cfg(feature = "collectives")]
+pub(crate) type CuDeviceCanAccessPeer = unsafe extern "C" fn(accessible: *mut i32, device: i32, peer: i32) -> i32;
 
 /// Signature of `cuCtxGetCurrent` at the selected CUDA ABI version.
 pub(crate) type CuCtxGetCurrent = unsafe extern "C" fn(context: *mut *mut CUctx_st) -> i32;
@@ -237,6 +274,62 @@ pub(crate) type CuStreamBeginCapture = unsafe extern "C" fn(stream: *mut CUstrea
 
 /// Signature of `cuStreamEndCapture` at the selected CUDA ABI version.
 pub(crate) type CuStreamEndCapture = unsafe extern "C" fn(stream: *mut CUstream_st, graph: *mut *mut CUgraph_st) -> i32;
+
+/// Storage for one `CUtensorMap`. The driver requires at least 64-byte alignment when encoding its 128 bytes.
+#[cfg(feature = "cutile")]
+#[repr(C, align(128))]
+struct CudaTensorMap([u8; 128]);
+
+/// Signature of `cuTensorMapEncodeTiled` at the selected CUDA ABI version.
+#[cfg(feature = "cutile")]
+type CuTensorMapEncodeTiled = unsafe extern "C" fn(
+    map: *mut CudaTensorMap,
+    data_type: u32,
+    rank: u32,
+    address: *mut c_void,
+    dimensions: *const u64,
+    strides: *const u64,
+    tile: *const u32,
+    steps: *const u32,
+    interleave: u32,
+    swizzle: u32,
+    l2_promotion: u32,
+    out_of_bounds_fill: u32,
+) -> i32;
+
+/// `CUmemAllocationProp_v1` with the device location inlined. The final eight bytes hold the optional compression,
+/// GPUDirect RDMA and usage flags and four reserved bytes. Ordinary allocations leave them all zero.
+#[cfg(feature = "cutile")]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct CudaMemoryAllocationProperties {
+    pub(crate) allocation_type: u32,
+    pub(crate) handle_types: u32,
+    pub(crate) location_type: u32,
+    pub(crate) device: i32,
+    pub(crate) windows_security_attributes: *mut c_void,
+    pub(crate) allocation_flags: [u8; 8],
+}
+
+/// `CUmulticastObjectProp_v1` for an object confined to this process. Only the device count and size are set.
+#[cfg(feature = "cutile")]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct CudaMulticastProperties {
+    pub(crate) devices: u32,
+    pub(crate) bytes: usize,
+    pub(crate) handle_types: u64,
+    pub(crate) flags: u64,
+}
+
+/// `CUmemAccessDesc_v1` with the device location inlined.
+#[cfg(feature = "cutile")]
+#[repr(C)]
+pub(crate) struct CudaMemoryAccessDescriptor {
+    pub(crate) location_type: u32,
+    pub(crate) device: i32,
+    pub(crate) flags: u32,
+}
 
 /// `CUDA_MEM_ALLOC_NODE_PARAMS_v1` with the fields of `CUmemPoolProps_v1` and its location inlined. CUDA 12.0 reserves
 /// 64 bytes after the Windows security attributes. Later drivers use part of that space for additional pool properties,
@@ -381,11 +474,11 @@ pub(crate) type CuGetErrorString = unsafe extern "C" fn(error: i32, message: *mu
 
 /// Declares typed CUDA driver tables and their version-pinned resolution from lists of entry points.
 macro_rules! driver_api {
-    // Resolve an optional group of graph functions on demand from the same library.
-    (@optional $table:ident, $load:ident,
+    // Resolve an optional group of functions on demand from the same library.
+    (@optional $table:ident, $load:ident, $version:expr,
         $(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?
     ) => {
-        /// Additional CUDA functions for direct graph execution. The owning [`Api`] keeps the driver loaded.
+        /// Additional CUDA functions. The owning [`Api`] keeps the driver loaded.
         pub(crate) struct $table {
             $(
                 #[doc = $description]
@@ -403,12 +496,12 @@ macro_rules! driver_api {
         }
 
         impl Api {
-            /// Resolves the graph functions. Ordinary launches and the XLA provider do not require these symbols.
+            /// Resolves a group of optional functions. Ordinary launches do not require these symbols.
             pub(crate) fn $load(&self) -> Result<$table, Error> {
                 Ok($table {
                     $(
-                        // SAFETY: Each signature matches its CUDA 12.0 symbol. The graph retains this API and library.
-                        $field: unsafe { self.bootstrap.resolve($name)? },
+                        // SAFETY: Each signature matches this table's ABI. The caller retains the API and library.
+                        $field: unsafe { self.bootstrap.resolve_version($name, $version)? },
                     )+
                 })
             }
@@ -570,7 +663,7 @@ driver_api! {
 }
 
 driver_api! {
-    @optional GraphApi, graph_api,
+    @optional GraphApi, graph_api, ENTRY_POINT_ABI_VERSION,
 
     /// Queries the attributes of a single device pointer.
     pointer_get_attributes: CuPointerGetAttributes = "cuPointerGetAttributes",
@@ -604,7 +697,7 @@ driver_api! {
 }
 
 driver_api! {
-    @optional GraphNodeApi, graph_node_api,
+    @optional GraphNodeApi, graph_node_api, ENTRY_POINT_ABI_VERSION,
 
     /// Creates an empty source graph.
     graph_create: CuGraphCreate = "cuGraphCreate",
@@ -628,6 +721,101 @@ driver_api! {
     graph_update_kernel: CuGraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams",
 }
 
+#[cfg(feature = "collectives")]
+driver_api! {
+    @optional CollectiveApi, collective_api, ENTRY_POINT_ABI_VERSION,
+
+    /// Checks whether a device can access another device's memory.
+    can_access_peer: CuDeviceCanAccessPeer = "cuDeviceCanAccessPeer",
+
+    /// Retains the primary context for a device.
+    retain: unsafe extern "C" fn(*mut *mut CUctx_st, i32) -> i32 = "cuDevicePrimaryCtxRetain",
+
+    /// Drops a reference to a primary context.
+    release: unsafe extern "C" fn(i32) -> i32 = "cuDevicePrimaryCtxRelease",
+
+    /// Creates a private stream.
+    stream_create: unsafe extern "C" fn(*mut *mut CUstream_st, u32) -> i32 = "cuStreamCreate",
+
+    /// Makes subsequent work depend on an event.
+    stream_wait: unsafe extern "C" fn(*mut CUstream_st, *mut CUevent_st, u32) -> i32 = "cuStreamWaitEvent",
+
+    /// Waits for staged host transfers on the default stream.
+    stream_synchronize: CuStreamSynchronize = "cuStreamSynchronize",
+
+    /// Destroys a private stream.
+    stream_destroy: unsafe extern "C" fn(*mut CUstream_st) -> i32 = "cuStreamDestroy",
+
+    /// Reserves device storage.
+    allocate: unsafe extern "C" fn(*mut u64, usize) -> i32 = "cuMemAlloc",
+
+    /// Releases device storage.
+    free: unsafe extern "C" fn(u64) -> i32 = "cuMemFree",
+
+    /// Copies a host slice to device storage.
+    upload: unsafe extern "C" fn(u64, *const c_void, usize) -> i32 = "cuMemcpyHtoD",
+
+    /// Copies device storage into a host slice.
+    download: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32 = "cuMemcpyDtoH",
+}
+
+#[cfg(feature = "cutile")]
+driver_api! {
+    @optional VirtualMemoryApi, virtual_memory_api, ENTRY_POINT_ABI_VERSION,
+
+    /// Checks whether a device can access another device's memory.
+    can_access_peer: CuDeviceCanAccessPeer = "cuDeviceCanAccessPeer",
+
+    /// Queries the allocation granularity for a device and its memory properties.
+    granularity: unsafe extern "C" fn(*mut usize, *const CudaMemoryAllocationProperties, u32) -> i32 =
+        "cuMemGetAllocationGranularity",
+
+    /// Reserves a range of virtual addresses.
+    reserve: unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> i32 = "cuMemAddressReserve",
+
+    /// Frees a previously reserved and unmapped virtual address range.
+    free: unsafe extern "C" fn(u64, usize) -> i32 = "cuMemAddressFree",
+
+    /// Creates physical storage and returns a generic allocation handle.
+    create: unsafe extern "C" fn(*mut u64, usize, *const CudaMemoryAllocationProperties, u64) -> i32 = "cuMemCreate",
+
+    /// Releases a handle without disturbing any outstanding mappings.
+    release: unsafe extern "C" fn(u64) -> i32 = "cuMemRelease",
+
+    /// Maps physical storage at a reserved address.
+    map: unsafe extern "C" fn(u64, usize, usize, u64, u64) -> i32 = "cuMemMap",
+
+    /// Sets access permissions for the mapped range on each listed device.
+    set_access: unsafe extern "C" fn(u64, usize, *const CudaMemoryAccessDescriptor, usize) -> i32 = "cuMemSetAccess",
+
+    /// Clears the active bytes of a mapped flag array on the owning device's stream.
+    fill: unsafe extern "C" fn(u64, u8, usize, *mut CUstream_st) -> i32 = "cuMemsetD8Async",
+
+    /// Removes the mapping and returns the range to the reserved state.
+    unmap: unsafe extern "C" fn(u64, usize) -> i32 = "cuMemUnmap",
+}
+
+#[cfg(feature = "cutile")]
+driver_api! {
+    @optional MulticastApi, multicast_api, MULTICAST_ABI_VERSION,
+
+    /// Queries the minimum alignment of the multicast object and its participating allocations.
+    granularity: unsafe extern "C" fn(*mut usize, *const CudaMulticastProperties, u32) -> i32 =
+        "cuMulticastGetGranularity",
+
+    /// Creates one multicast object for a fixed number of devices.
+    create: unsafe extern "C" fn(*mut u64, *const CudaMulticastProperties) -> i32 = "cuMulticastCreate",
+
+    /// Adds a member before any storage is bound.
+    add_device: unsafe extern "C" fn(u64, i32) -> i32 = "cuMulticastAddDevice",
+
+    /// Associates a local virtual address with part of the multicast object.
+    bind: unsafe extern "C" fn(u64, usize, u64, usize, u64) -> i32 = "cuMulticastBindAddr",
+
+    /// Removes a member's binding before releasing its local storage.
+    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> i32 = "cuMulticastUnbind",
+}
+
 impl Api {
     /// Caches optional graph support per driver. Missing symbols select ordinary submission. A CUDA failure during
     /// lookup can report earlier asynchronous work and must reach the caller.
@@ -643,6 +831,65 @@ impl Api {
         };
 
         Ok(self.section_graphs.get_or_init(|| api).as_deref())
+    }
+
+    /// Encodes a [tensor map] for a dense, row-major floating-point matrix. Transfer shapes use row and column
+    /// order. The map swizzles 128 bytes at a time in shared memory. Upload it unchanged to aligned device memory.
+    ///
+    /// # Safety
+    ///
+    /// The current context must own a 16-byte aligned mapping at `address` covering `[rows, columns]` with positive
+    /// `i32` extents and a row stride divisible by 16 bytes. Keep it readable through the last use of the map.
+    ///
+    /// [tensor map]: https://docs.nvidia.com/cuda/archive/12.0.1/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html
+    #[cfg(feature = "cutile")]
+    pub(crate) unsafe fn encode_tensor_map(
+        &self,
+        address: u64,
+        data_type: DataType,
+        [rows, columns]: [usize; 2],
+        [height, width]: [u32; 2],
+    ) -> Result<[u8; 128], Error> {
+        const SWIZZLE_128B: u32 = 3;
+        const L2_PROMOTION_256B: u32 = 3;
+
+        // CUtensorMapDataType discriminant and element width in bytes.
+        let (element, bytes) = match data_type {
+            DataType::F16 => (6, 2),
+            DataType::F32 => (7, 4),
+            DataType::BF16 => (9, 2),
+            _ => return Err(Error::invalid_argument("unsupported tensor map data type")),
+        };
+        // SAFETY: The signature matches CUDA 12.0 and this API retains the driver through the call.
+        let encode = unsafe { self.bootstrap.resolve::<CuTensorMapEncodeTiled>("cuTensorMapEncodeTiled")? };
+
+        // CUDA lists the contiguous dimension first. Only the outer dimension has an explicit byte stride.
+        let dimensions = [columns as u64, rows as u64];
+        let strides = [bytes * columns as u64];
+        let mut map = CudaTensorMap([0; 128]);
+
+        // SAFETY: The caller supplies the live mapping. The aligned output and rank-2 arguments remain valid throughout
+        // encoding. Zero disables interleaving and selects zero fill outside the matrix.
+        let status = unsafe {
+            encode(
+                &mut map,
+                element,
+                2,
+                address as *mut c_void,
+                dimensions.as_ptr(),
+                strides.as_ptr(),
+                [width, height].as_ptr(),
+                [1, 1].as_ptr(),
+                0,
+                SWIZZLE_128B,
+                L2_PROMOTION_256B,
+                0,
+            )
+        };
+
+        self.validate_status(status, "cuTensorMapEncodeTiled")?;
+
+        Ok(map.0)
     }
 }
 
@@ -685,6 +932,16 @@ impl BootstrapApi {
     /// library must remain loaded while the returned pointer is used. CUDA exposes untyped symbols, so this unchecked
     /// correspondence is necessary to construct the typed table.
     unsafe fn resolve<T: Copy>(&self, name: &str) -> Result<T, Error> {
+        // SAFETY: The caller requires the ordinary driver ABI for this symbol.
+        unsafe { self.resolve_version(name, ENTRY_POINT_ABI_VERSION) }
+    }
+
+    /// Resolves a symbol at the version selected by its typed table.
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply the exact signature `T` at `version` and keep the driver loaded while using it.
+    unsafe fn resolve_version<T: Copy>(&self, name: &str, version: i32) -> Result<T, Error> {
         if size_of::<T>() != size_of::<*mut c_void>() {
             return Err(Error::internal(format!(
                 "the CUDA entry point `{name}` has an unsupported function pointer representation",
@@ -702,7 +959,7 @@ impl BootstrapApi {
                 (self.get_procedure_address)(
                     name.as_ptr(),
                     &mut function,
-                    ENTRY_POINT_ABI_VERSION,
+                    version,
                     GET_PROCEDURE_ADDRESS_DEFAULT,
                     &mut symbol_status,
                 )
@@ -714,13 +971,13 @@ impl BootstrapApi {
             return Err(Error::unavailable(format!(
                 "the CUDA driver could not resolve entry point `{}` at API version {}: {}",
                 name.to_string_lossy(),
-                CudaVersion::display_encoded(ENTRY_POINT_ABI_VERSION),
+                CudaVersion::display_encoded(version),
                 procedure_address_status_description(symbol_status),
             )));
         }
 
         // SAFETY: `size_of::<T>()` was verified to equal `size_of::<*mut c_void>()`, `function` is non-null, and the
-        // caller guarantees `T` matches `name` at `ENTRY_POINT_ABI_VERSION`.
+        // caller guarantees `T` matches `name` at `version`.
         Ok(unsafe { std::mem::transmute_copy(&function) })
     }
 
@@ -1017,6 +1274,40 @@ pub(crate) mod tests {
 
             state.diagnostic_result
         })
+    }
+
+    #[cfg(all(feature = "cutile", target_pointer_width = "64"))]
+    #[test]
+    fn test_cuda_memory_allocation_properties_layout() {
+        assert_eq!(size_of::<CudaMemoryAllocationProperties>(), 32);
+        assert_eq!(align_of::<CudaMemoryAllocationProperties>(), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, allocation_type), 0);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, handle_types), 4);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, location_type), 8);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, device), 12);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, windows_security_attributes), 16);
+        assert_eq!(offset_of!(CudaMemoryAllocationProperties, allocation_flags), 24);
+    }
+
+    #[cfg(all(feature = "cutile", target_pointer_width = "64"))]
+    #[test]
+    fn test_cuda_multicast_properties_layout() {
+        assert_eq!(size_of::<CudaMulticastProperties>(), 32);
+        assert_eq!(align_of::<CudaMulticastProperties>(), 8);
+        assert_eq!(offset_of!(CudaMulticastProperties, devices), 0);
+        assert_eq!(offset_of!(CudaMulticastProperties, bytes), 8);
+        assert_eq!(offset_of!(CudaMulticastProperties, handle_types), 16);
+        assert_eq!(offset_of!(CudaMulticastProperties, flags), 24);
+    }
+
+    #[cfg(all(feature = "cutile", target_pointer_width = "64"))]
+    #[test]
+    fn test_cuda_memory_access_descriptor_layout() {
+        assert_eq!(size_of::<CudaMemoryAccessDescriptor>(), 12);
+        assert_eq!(align_of::<CudaMemoryAccessDescriptor>(), 4);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, location_type), 0);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, device), 4);
+        assert_eq!(offset_of!(CudaMemoryAccessDescriptor, flags), 8);
     }
 
     #[cfg(target_pointer_width = "64")]

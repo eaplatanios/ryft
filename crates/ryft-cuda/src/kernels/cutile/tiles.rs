@@ -17,14 +17,15 @@
 //!
 //! The builder applies five passes before emitting the verified module.
 //!
-//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads, unused
-//!      loops and conditions that perform no memory writes, and unused loop-carried values and condition results.
+//!   1. **Dead code elimination** keeps stores and atomics and whatever they depend on. It removes unused loads,
+//!      unused loops and conditions that perform no memory writes, and unused loop-carried values and condition
+//!      results.
 //!   2. **Token ordering** then orders the remaining memory operations, which Tile IR orders only through tokens. A
 //!      caller therefore states no ordering. One pair of tokens orders accesses within a block, conservatively treating
-//!      all parameters as potentially aliased. A load waits for the last store and joins the last operation. A store or
-//!      atomic read-modify-write waits for the last operation and becomes both. A loop or a condition that accesses
-//!      memory carries the token of the last operation after its other values, followed by the token of the last store
-//!      when it writes memory.
+//!      all parameters as potentially aliased. A load waits for the last store or acquire and joins the last operation.
+//!      An acquire also orders all subsequent reads of the published data. A store or atomic read-modify-write waits
+//!      for the last operation and becomes both. A loop or a condition that accesses memory carries the token of the
+//!      last operation after its other values, followed by the token of the last store when it writes memory.
 //!   3. **Multiply-add fusion** contracts a floating-point product and the sum or difference that alone uses it. The
 //!      fused operation rounds once, so even an overflowing intermediate product can yield a finite result.
 //!   4. **Loop-invariant code motion** moves pure, side-effect-free operations of a loop body whose operands are
@@ -40,8 +41,8 @@ use cutile_ir::capabilities::TargetCapabilities;
 use cutile_ir::ir::{
     AtomicRMWMode, Attribute, BlockId, Bounded, ComparisonOrdering, ComparisonPredicate, DYNAMIC, DenseElements, DivBy,
     FuncType, IntegerOverflow, Location, MemoryOrdering, MemoryScope, Module, OptimizationHints, PaddingValue,
-    PartitionViewType, PointerType, RoundingMode, ScalarType, Signedness, TensorViewType, TileElementType, TileType,
-    Type,
+    PartitionViewType, PointerAttribute, PointerType, RoundingMode, ScalarType, Signedness, TensorViewType,
+    TileElementType, TileType, Type,
 };
 
 use ryft_core::{ComparisonDirection, DataType};
@@ -93,6 +94,12 @@ pub(super) struct Function {
     /// Blocks under construction, from the entry block to the innermost nested one, which receives appended operations.
     blocks: Vec<Block>,
 
+    /// Whether ordinary partition stores may use shared memory for a TMA transfer.
+    tma_stores: bool,
+
+    /// Optional cooperating blocks per tile block.
+    cluster_size: Option<u32>,
+
     /// Number of operations recorded so far.
     operations: usize,
 }
@@ -102,7 +109,19 @@ impl Function {
     pub(super) fn new(inputs: Vec<Type>) -> (Self, Vec<Value>) {
         let arguments = (0..inputs.len()).map(Value).collect::<Vec<_>>();
         let entry = Block { arguments: arguments.clone(), operations: vec![] };
-        (Self { types: inputs, blocks: vec![entry], operations: 0 }, arguments)
+        (Self { types: inputs, blocks: vec![entry], tma_stores: true, cluster_size: None, operations: 0 }, arguments)
+    }
+
+    /// Selects the store policy before emitting the body. Publication flags always use a system release.
+    pub(super) fn with_tma_stores(mut self, enabled: bool) -> Self {
+        self.tma_stores = enabled;
+        self
+    }
+
+    /// Sets the number of cooperating thread blocks per tile block. With `None`, the compiler chooses the size.
+    pub(super) fn with_cluster_size(mut self, size: Option<u32>) -> Self {
+        self.cluster_size = size;
+        self
     }
 
     /// Returns the type of `value`.
@@ -118,10 +137,11 @@ impl Function {
     /// Appends the assumption that the integer or pointer tile `value` is a multiple of `divisor` and returns the
     /// constrained value.
     pub(super) fn assume_divisible_by(&mut self, value: Value, divisor: u64) -> Result<Value, Error> {
+        let r#type = self.r#type(value).without_pointer_attribute();
         if !matches!(
-            self.r#type(value),
+            r#type,
             Type::Tile(TileType { element_type: TileElementType::Scalar(element), .. }) if element.is_integer(),
-        ) && !matches!(self.r#type(value), Type::Tile(TileType { element_type: TileElementType::Pointer(_), .. }))
+        ) && !matches!(r#type, Type::Tile(TileType { element_type: TileElementType::Pointer(_), .. }))
         {
             return Err(invalid("divisibility assumptions require an integer or pointer tile"));
         }
@@ -162,7 +182,31 @@ impl Function {
             TensorViewType { element_type: element, shape: vec![DYNAMIC; extents.len()], strides: strides.to_vec() };
         let operands = [&[pointer], extents].concat();
         let attributes = vec![("operandSegmentSizes", operand_segments(&[1, extents.len(), 0]))];
-        Ok(self.append(Opcode::MakeTensorView, operands, vec![Type::TensorView(r#type)], attributes)[0])
+        let result = self.preserve_pointer_attribute(pointer, Type::TensorView(r#type));
+        Ok(self.append(Opcode::MakeTensorView, operands, vec![result], attributes)[0])
+    }
+
+    /// Creates a view with the positive dimensions of a verified static array. The entry still takes every shape
+    /// and stride argument, but the view has no dynamic dimension inputs.
+    pub(super) fn static_tensor_view(
+        &mut self,
+        pointer: Value,
+        extents: &[i32],
+        strides: &[i64],
+    ) -> Result<Value, Error> {
+        let (shape, element_type) = self.pointee(pointer)?;
+        if !shape.is_empty()
+            || extents.len() != strides.len()
+            || extents.iter().any(|&size| size <= 0)
+            || strides.iter().any(|&stride| stride <= 0)
+        {
+            return Err(invalid("static tensor views require a scalar pointer, positive dimensions and strides"));
+        }
+        let shape = extents.iter().map(|&size| i64::from(size)).collect();
+        let view = TensorViewType { element_type, shape, strides: strides.to_vec() };
+        let result = self.preserve_pointer_attribute(pointer, Type::TensorView(view));
+        let segments = vec![("operandSegmentSizes", operand_segments(&[1, 0, 0]))];
+        Ok(self.append(Opcode::MakeTensorView, vec![pointer], vec![result], segments)[0])
     }
 
     /// Appends a view of the tensor view `view` as a grid of tiles with shape `tile_shape`. Elements of a tile that lie
@@ -173,7 +217,7 @@ impl Function {
         tile_shape: &[i32],
         padding: Option<PaddingValue>,
     ) -> Result<Value, Error> {
-        let Type::TensorView(tensor_view) = self.r#type(view) else {
+        let Type::TensorView(tensor_view) = self.r#type(view).without_pointer_attribute() else {
             return Err(invalid("partition views require a tensor view"));
         };
         if tile_shape.is_empty() || tile_shape.len() != tensor_view.shape.len() {
@@ -193,23 +237,72 @@ impl Function {
             dim_map: (0..rank).collect(),
             padding_value: padding,
         };
-        Ok(self.append(Opcode::MakePartitionView, vec![view], vec![Type::PartitionView(r#type)], vec![])[0])
+        let result = self.preserve_pointer_attribute(view, Type::PartitionView(r#type));
+        Ok(self.append(Opcode::MakePartitionView, vec![view], vec![result], vec![])[0])
     }
 
-    /// Appends a weakly ordered load of the tile at grid position `indices` of the partition view `view`.
+    /// Reads a complete tile. A multicast view represents the sum of immutable `I32` or `U32` inputs. The driver
+    /// finishes every upload before launching any consumer, so relaxed system ordering suffices for the sum.
     pub(super) fn load(&mut self, view: Value, indices: &[Value]) -> Result<Value, Error> {
         let tile = self.partition_tile(view, indices)?;
+        let operands = [&[view], indices].concat();
+        if self.r#type(view).pointer_attribute() == Some(PointerAttribute::Multicast) {
+            // Tile IR 13.5 encodes addition as reduction zero. Integer addition has the same low 32 bits for signed and
+            // unsigned inputs. A multicast address must never reach an ordinary load.
+            let mut attributes = multicast_attributes(indices.len());
+            attributes.push(("reduction", Attribute::i32(0)));
+            return Ok(self.append(Opcode::MultimemLoadReduceViewTko, operands, vec![tile], attributes)[0]);
+        }
         let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
-        Ok(self.append(Opcode::LoadViewTko, [&[view], indices].concat(), vec![tile], attributes)[0])
+        Ok(self.append(Opcode::LoadViewTko, operands, vec![tile], attributes)[0])
     }
 
-    /// Appends a weakly ordered store of `tile` at grid position `indices` of the partition view `view`.
+    /// Stores a complete tile. A multicast view covers one rank's exclusive shard of every replica. The driver waits
+    /// for all writers before exposing any result, so stores need no in-kernel publication.
     pub(super) fn store(&mut self, view: Value, indices: &[Value], tile: Value) -> Result<(), Error> {
         if self.partition_tile(view, indices)? != *self.r#type(tile) {
             return Err(invalid("stores require a tile of the partition view"));
         }
-        let attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
+        if self.r#type(view).pointer_attribute() == Some(PointerAttribute::Multicast) {
+            // Tile IR takes the multicast view before the tile, reversing the order of an ordinary store.
+            let operands = [&[view, tile], indices].concat();
+            self.append(Opcode::MultimemStoreViewTko, operands, vec![], multicast_attributes(indices.len()));
+            return Ok(());
+        }
+
+        let mut attributes = vec![("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Weak as i64))];
+        if !self.tma_stores {
+            let hints = vec![("allow_tma".into(), Attribute::Bool(false))];
+            attributes.push((
+                "optimization_hints",
+                Attribute::OptimizationHints(OptimizationHints { entries: vec![("default".into(), hints)] }),
+            ));
+        }
         self.append(Opcode::StoreViewTko, [&[tile, view], indices].concat(), vec![], attributes);
+        Ok(())
+    }
+
+    /// Loads the publication flags of a complete input window. The resulting token also orders later loads.
+    pub(super) fn acquire(&mut self, flags: Value, window: &[Value]) -> Result<Value, Error> {
+        let tile = self.partition_tile(flags, window)?;
+        let attributes = vec![
+            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)),
+            ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ];
+        Ok(self.append(Opcode::LoadViewTko, [&[flags], window].concat(), vec![tile], attributes)[0])
+    }
+
+    /// Publishes a completed copy to a reader on another device after all preceding memory operations.
+    pub(super) fn release(&mut self, flags: Value, chunk: Value) -> Result<(), Error> {
+        let ready = self.full(&[1], ScalarType::I32, 1)?;
+        if self.partition_tile(flags, &[chunk])? != *self.r#type(ready) {
+            return Err(invalid("publication requires one `i32` flag per chunk"));
+        }
+        let attributes = vec![
+            ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Release as i64)),
+            ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ];
+        self.append(Opcode::StoreViewTko, vec![ready, flags, chunk], vec![], attributes);
         Ok(())
     }
 
@@ -278,7 +371,8 @@ impl Function {
         }
 
         let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type: source.element_type.clone() });
-        Ok(self.append(Opcode::Reshape, vec![value], vec![r#type], vec![])[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Reshape, vec![value], vec![result], vec![])[0])
     }
 
     /// Appends the broadcast of `value` to `shape`, which repeats it along the leading axes that it lacks and along its
@@ -309,7 +403,8 @@ impl Function {
             }
         }
         let r#type = Type::Tile(TileType { shape: shape.to_vec(), element_type });
-        Ok(self.append(Opcode::Broadcast, vec![value], vec![r#type], vec![])[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Broadcast, vec![value], vec![result], vec![])[0])
     }
 
     /// Appends the tile whose axis `axis` is axis `permutation[axis]` of `value`, or returns `value` when `permutation`
@@ -334,7 +429,8 @@ impl Function {
         let r#type = Type::Tile(TileType { shape, element_type: source.element_type.clone() });
         let permutation = permutation.iter().map(|&axis| axis as i32).collect();
         let attributes = vec![("permutation", Attribute::DenseI32Array(permutation))];
-        Ok(self.append(Opcode::Permute, vec![value], vec![r#type], attributes)[0])
+        let result = self.preserve_pointer_attribute(value, r#type);
+        Ok(self.append(Opcode::Permute, vec![value], vec![result], attributes)[0])
     }
 
     /// Appends the reinterpretation of the bits of `value` as elements of type `element`, which must have the width of
@@ -751,6 +847,19 @@ impl Function {
         Ok(self.append_nested(Opcode::Scan, vec![value], vec![result], attributes, vec![body])[0])
     }
 
+    /// Emits an explicitly fused operation independently of the optional contraction pass.
+    pub(super) fn fused_multiply_add(&mut self, left: Value, right: Value, addend: Value) -> Result<Value, Error> {
+        let r#type = self.r#type(addend).clone();
+        if self.r#type(left) != &r#type
+            || self.r#type(right) != &r#type
+            || self.scalar_tile(addend)?.1 != ScalarType::F32
+        {
+            return Err(invalid("fused multiply-add requires three identical F32 tiles"));
+        }
+        let attributes = vec![("rounding_mode", Attribute::i32(RoundingMode::NearestEven as i64))];
+        Ok(self.append(Opcode::Fma, vec![left, right, addend], vec![r#type], attributes)[0])
+    }
+
     /// Appends the sum of the floating-point tile `accumulator` and the matrix product of the floating-point tiles
     /// `left` and `right` (i.e., either rank-2 matrices or rank-3 batched matrices).
     pub(super) fn multiply_matrices(&mut self, left: Value, right: Value, accumulator: Value) -> Result<Value, Error> {
@@ -1024,9 +1133,18 @@ impl Function {
         })
     }
 
+    /// A pointer or view retains the classification of its base through changes of shape. Loaded data has no pointer
+    /// classification, even when it came from the other rank.
+    fn preserve_pointer_attribute(&self, base: Value, result: Type) -> Type {
+        match self.r#type(base).pointer_attribute() {
+            Some(attribute) => result.with_pointer_attribute(attribute),
+            None => result,
+        }
+    }
+
     /// Returns the tile type of `value`.
     fn tile_type(&self, value: Value) -> Result<&TileType, Error> {
-        match self.r#type(value) {
+        match self.r#type(value).without_pointer_attribute() {
             Type::Tile(tile) => Ok(tile),
             _ => Err(invalid("expected a tile")),
         }
@@ -1042,7 +1160,7 @@ impl Function {
 
     /// Returns the shape of `pointers` and the element type that they point to.
     fn pointee(&self, pointers: Value) -> Result<(Vec<i64>, ScalarType), Error> {
-        match self.r#type(pointers) {
+        match self.r#type(pointers).without_pointer_attribute() {
             Type::Tile(TileType { shape, element_type: TileElementType::Pointer(pointer) }) => {
                 Ok((shape.clone(), pointer.pointee))
             }
@@ -1068,7 +1186,7 @@ impl Function {
 
     /// Returns the type of the tiles of the partition view `view`, which must take `indices` as its grid indices.
     fn partition_tile(&self, view: Value, indices: &[Value]) -> Result<Type, Error> {
-        let Type::PartitionView(partition) = self.r#type(view) else {
+        let Type::PartitionView(partition) = self.r#type(view).without_pointer_attribute() else {
             return Err(invalid("loads and stores require a partition view"));
         };
         if partition.tile_shape.len() != indices.len() {
@@ -1265,7 +1383,7 @@ impl Function {
         let mut operations = Vec::with_capacity(block.operations.len());
         for mut operation in std::mem::take(&mut block.operations) {
             match operation.opcode {
-                Opcode::LoadViewTko | Opcode::LoadPtrTko => {
+                Opcode::LoadViewTko | Opcode::MultimemLoadReduceViewTko | Opcode::LoadPtrTko => {
                     let groups: &[usize] = if operation.opcode == Opcode::LoadPtrTko {
                         &[1, 1, 1, 1]
                     } else {
@@ -1273,8 +1391,14 @@ impl Function {
                     };
                     operation.attributes.push(("operandSegmentSizes", operand_segments(groups)));
                     operation.operands.push(tokens.last_store);
+
                     let token = self.value(Type::Token);
                     operation.results.push(token);
+
+                    if operation.is_acquire() {
+                        tokens.last_store = token;
+                    }
+
                     operations.push(operation);
 
                     let join = self.operation(
@@ -1287,10 +1411,10 @@ impl Function {
                     tokens.last_operation = join.results[0];
                     operations.push(join);
                 }
-                Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => {
-                    let groups: &[usize] = match operation.opcode {
+                opcode if operation.writes_memory() => {
+                    let groups: &[usize] = match opcode {
                         Opcode::StorePtrTko => &[1, 1, 1, 1],
-                        Opcode::StoreViewTko => &[1, 1, operation.operands.len() - 2, 1],
+                        Opcode::StoreViewTko | Opcode::MultimemStoreViewTko => &[1, 1, operation.operands.len() - 2, 1],
                         Opcode::AtomicRMW => {
                             let mask = usize::from(operation.operands.len() == 3);
                             if mask == 1 { &[1, 1, 1, 1] } else { &[1, 1, 0, 1] }
@@ -1451,6 +1575,9 @@ impl Function {
             .attr("function_type", Attribute::Type(Type::Func(FuncType { inputs, results: vec![] })))
             .region(region);
         let mut hints = Vec::new();
+        if let Some(size) = self.cluster_size {
+            hints.push(("num_cta_in_cga".into(), Attribute::i32(i64::from(size))));
+        }
         if let Some(warps) = worker_warps {
             hints.push(("num_worker_warps_per_cta".into(), Attribute::i32(i64::from(warps))));
         }
@@ -1546,16 +1673,16 @@ pub(super) fn pointer(element: ScalarType) -> Type {
     Type::Tile(TileType { shape: vec![], element_type: TileElementType::Pointer(Box::new(pointer)) })
 }
 
-/// Validates `module` against the Tile IR `13.3` specification and `architecture` capabilities.
-pub(super) fn validate_module(module: &Module, architecture: &str) -> Result<(), Error> {
-    TargetCapabilities::new(BytecodeVersion::V13_3, architecture)
+/// Validates `module` against the selected Tile IR version and `architecture` capabilities.
+pub(super) fn validate_module(module: &Module, architecture: &str, version: BytecodeVersion) -> Result<(), Error> {
+    TargetCapabilities::new(version, architecture)
         .validate_module(module)
         .map_err(|error| Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason: error.to_string() })
 }
 
-/// Encodes `module` as Tile IR bytecode of version `13.3`.
-pub(super) fn bytecode(module: &Module) -> Result<Vec<u8>, Error> {
-    write_bytecode_version(module, BytecodeVersion::V13_3).map_err(|error| invalid(&error.to_string()))
+/// Encodes `module` for the Tile IR version used during validation.
+pub(super) fn bytecode(module: &Module, version: BytecodeVersion) -> Result<Vec<u8>, Error> {
+    write_bytecode_version(module, version).map_err(|error| invalid(&error.to_string()))
 }
 
 /// Returns the shape that two tiles of the shapes `left` and `right` broadcast to, which aligns their trailing axes and
@@ -1598,6 +1725,22 @@ struct Operation {
 
     /// Nested blocks of a loop, a condition, a reduction, or a scan.
     blocks: Vec<Block>,
+}
+
+impl Operation {
+    /// Writes must survive dead code elimination and order later memory operations, even inside a loop or branch.
+    fn writes_memory(&self) -> bool {
+        matches!(
+            self.opcode,
+            Opcode::StoreViewTko | Opcode::MultimemStoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW
+        )
+    }
+
+    /// An acquire orders subsequent reads, including those reached through a loop or condition.
+    fn is_acquire(&self) -> bool {
+        self.attributes
+            .contains(&("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Acquire as i64)))
+    }
 }
 
 /// Loop that encloses the operations that [`Dependencies::visit`] walks.
@@ -1700,7 +1843,7 @@ impl Dependencies {
                     let dependencies =
                         operation.operands.iter().map(|value| value.0).chain(control).collect::<Vec<_>>();
 
-                    if matches!(operation.opcode, Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW) {
+                    if operation.writes_memory() {
                         self.used.extend(&dependencies);
                     }
                     for result in &operation.results {
@@ -1721,7 +1864,7 @@ enum Access {
     /// Loads only.
     Load,
 
-    /// At least one store or atomic update.
+    /// At least one store, atomic update or acquire that orders later loads.
     Store,
 }
 
@@ -1731,7 +1874,7 @@ struct Tokens {
     /// Token that is ready once every memory operation so far has completed.
     last_operation: Value,
 
-    /// Token that is ready once every store or atomic update so far has completed.
+    /// Token that is ready once every store, atomic update and acquire so far has completed.
     last_store: Value,
 }
 
@@ -1765,6 +1908,15 @@ fn operand_segments(sizes: &[usize]) -> Attribute {
     Attribute::Array(sizes.iter().map(|&size| Attribute::i32(size as i64)).collect())
 }
 
+/// The peer launcher orders all accesses to multicast storage across launches. Each partition has complete tiles.
+fn multicast_attributes(rank: usize) -> Vec<(&'static str, Attribute)> {
+    vec![
+        ("memory_ordering_semantics", Attribute::i32(MemoryOrdering::Relaxed as i64)),
+        ("memory_scope", Attribute::i32(MemoryScope::System as i64)),
+        ("inbounds", Attribute::dense_bool_array(std::iter::repeat_n(true, rank))),
+    ]
+}
+
 /// Validates that `shape` consists of positive powers of two whose product fits within [`MAXIMUM_TILE_ELEMENTS`].
 fn validate_tile_shape(shape: &[i64]) -> Result<usize, Error> {
     let mut count = 1i64;
@@ -1790,7 +1942,7 @@ fn is_arithmetic_float(element: ScalarType) -> bool {
     matches!(element, ScalarType::F16 | ScalarType::BF16 | ScalarType::F32 | ScalarType::F64)
 }
 
-/// Returns whether `element` is a supported floating-point scalar type, including FP8 and `tf32` storage and
+/// Returns whether `element` is a supported floating-point scalar type, including `FP8` and `tf32` storage and
 /// conversion types.
 fn is_float(element: ScalarType) -> bool {
     matches!(
@@ -1857,7 +2009,7 @@ fn prune(block: &mut Block, used: &[bool], controls: &HashMap<usize, usize>, car
             }
             Opcode::Continue => keep(&mut operation.operands, carried, 0),
             Opcode::Yield => keep(&mut operation.operands, yielded, 0),
-            Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => {}
+            _ if operation.writes_memory() => {}
             _ => {
                 if !operation.results.iter().any(|result| used[result.0]) {
                     continue;
@@ -1876,8 +2028,9 @@ fn access(block: &Block) -> Access {
         .operations
         .iter()
         .map(|operation| match operation.opcode {
-            Opcode::LoadViewTko | Opcode::LoadPtrTko => Access::Load,
-            Opcode::StoreViewTko | Opcode::StorePtrTko | Opcode::AtomicRMW => Access::Store,
+            Opcode::LoadViewTko if operation.is_acquire() => Access::Store,
+            Opcode::LoadViewTko | Opcode::MultimemLoadReduceViewTko | Opcode::LoadPtrTko => Access::Load,
+            _ if operation.writes_memory() => Access::Store,
             _ => operation.blocks.iter().map(access).max().unwrap_or(Access::None),
         })
         .max()
@@ -2101,7 +2254,7 @@ mod tests {
     fn appended(mut function: Function) -> String {
         let entry = function.blocks.pop().unwrap();
         let module = function.module(&entry, "kernel", None, None).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         body(&module)
     }
 
@@ -2113,7 +2266,7 @@ mod tests {
     /// Returns the operations of `function` after its passes and target capability validation.
     fn finished(function: Function) -> String {
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         body(&module)
     }
 
@@ -2150,7 +2303,7 @@ mod tests {
         assert_eq!(arguments, vec![Value(0), Value(1)]);
         assert_eq!(function.r#type(arguments[1]), &tile(&[], ScalarType::I32));
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -3202,8 +3355,8 @@ mod tests {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3267,8 +3420,8 @@ mod tests {
             let entry = function.blocks.pop().unwrap();
             function.module(&entry, "kernel", None, None).unwrap()
         };
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3424,8 +3577,8 @@ mod tests {
         );
 
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             body(&module),
             indoc! {"
@@ -3567,7 +3720,7 @@ mod tests {
         let loaded = function.load(source, &[index]).unwrap();
         function.store(target, &[index], loaded).unwrap();
         let module = finish(function).unwrap();
-        validate_module(&module, "sm_121").unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -3592,8 +3745,8 @@ mod tests {
 
         let (function, _) = Function::new(vec![]);
         let module = function.finish_with_hints("kernel", Some(8), Some(2)).unwrap();
-        validate_module(&module, "sm_121").unwrap();
-        bytecode(&module).unwrap();
+        validate_module(&module, "sm_121", BytecodeVersion::V13_3).unwrap();
+        bytecode(&module, BytecodeVersion::V13_3).unwrap();
         assert_eq!(
             module.to_mlir_text(),
             indoc! {"
@@ -4008,8 +4161,8 @@ mod tests {
     #[test]
     fn test_function_hoist_loop_invariants() {
         // Constants and pure operations independent of all loops move ahead of the outer loop, pure operations
-        // depending on the outer counter move ahead of the inner loop, and operations inside condition branches stay
-        // in place.
+        // depending on the outer counter move ahead of the inner loop, and operations inside condition branches
+        // stay in place.
         let (mut function, _, target, index, _) = views();
         let value = function.full(&[4], ScalarType::F32, 0).unwrap();
         let [start, end, step] = [0, 3, 1].map(|bound| function.scalar(ScalarType::I32, bound).unwrap());
@@ -4269,9 +4422,9 @@ mod tests {
         function.float_to_float(Value(0), ScalarType::F16).unwrap();
         let entry = function.blocks.pop().unwrap();
         let module = function.module(&entry, "kernel", None, None).unwrap();
-        validate_module(&module, "sm_90").unwrap();
+        validate_module(&module, "sm_90", BytecodeVersion::V13_3).unwrap();
         assert!(matches!(
-            validate_module(&module, "sm_80"),
+            validate_module(&module, "sm_80", BytecodeVersion::V13_3),
             Err(Error::Unsupported { operation: KERNEL_CALL_OPERATION_NAME, reason }) if reason.contains("sm_90"),
         ));
     }
@@ -4284,10 +4437,10 @@ mod tests {
             function.store(target, &[index], loaded).unwrap();
             finish(function).unwrap()
         };
-        let encoded = bytecode(&module()).unwrap();
+        let encoded = bytecode(&module(), BytecodeVersion::V13_3).unwrap();
         assert_eq!(&encoded[..8], b"\x7fTileIR\0");
         assert_eq!(&encoded[8..12], &[13, 3, 0, 0]);
-        assert_eq!(encoded, bytecode(&module()).unwrap());
+        assert_eq!(encoded, bytecode(&module(), BytecodeVersion::V13_3).unwrap());
     }
 
     #[test]

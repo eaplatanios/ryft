@@ -1,24 +1,25 @@
 //! Composition of reference transforms, dynamic tile accesses, and their verification.
 
 use pretty_assertions::assert_eq;
+
 use ryft_core::{
     Array, ArrayIrValue, ArrayType, Context, DIMENSION_FROM_SCALAR_OPERATION_NAME, DataType, DimensionError,
     InstructionId, Operation, ProgramError, ReferenceRead, ReferenceRoot, ReferenceView, TypeError,
 };
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, KernelContextExtension, KernelDefinition, KernelError, KernelInitializationError,
-    KernelMemoryError, KernelReferenceTarget, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
+    KernelMemoryError, KernelReferenceTarget, PeerBinding, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME,
 };
 use ryft_macros::kernel;
 
-/// Width of one tile in the lexical metadata test.
+/// Width of one tile in the shape metadata tests.
 const WIDTH: usize = 2;
 
 #[test]
 #[allow(non_snake_case)] // The view deliberately uses the exact spelling of the constant.
 fn test_view_shape_scope() {
-    /// The definition resolves `WIDTH` before the body introduces its view. Inside the body a qualified path
-    /// still names the Rust constant, and the bare name selects the view.
+    /// The definition resolves `WIDTH` before the body introduces its view. Inside the body a qualified path still
+    /// names the Rust constant, and the bare name selects the view.
     #[kernel(crate = "kernels_alias", requires = input.shape()[AXIS] == 2 * WIDTH)]
     fn sum_tiles<const AXIS: usize>(
         #[input(data_type = I32, rank = 1)] input: &Array,
@@ -36,6 +37,140 @@ fn test_view_shape_scope() {
 
     let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
     assert_eq!(sum_tiles::<0, _>(&input), Ok(Array::vector(vec![4i32, 6]).unwrap()));
+}
+
+#[test]
+fn test_kernel_staged_inputs() {
+    /// The output separates the sources from the staged inputs, which use different chunk sizes in reverse order.
+    #[kernel(crate = "kernels_alias", grid(row = 2, column = 2))]
+    fn subtract<const CHUNK: usize>(
+        #[input(data_type = I32, rank = 2)] left: &Array,
+        #[input(data_type = I32, rank = 2)] right: &Array,
+        #[output(data_type = I32, shape = [4, 8], block = [2, 4], index = [row, column])] output: &mut Array,
+        #[input(peer = right, chunk_elements = CHUNK, block = [2, 4], index = [row, column])] second: &Array,
+        #[input(peer = left, chunk_elements = CHUNK / 2, block = [2, 4], index = [row, column])] first: &Array,
+    ) {
+        output.store(first.load() - second.load());
+    }
+
+    let matrix = ArrayType::new_static(DataType::I32, [4, 8]);
+    let kernel = subtract::definition::<4>(&matrix, &matrix).unwrap();
+    assert_eq!(
+        kernel.peers(),
+        &[
+            PeerBinding::StagedInput { parameter: 3, source: 1, chunk_elements: 4 },
+            PeerBinding::StagedInput { parameter: 4, source: 0, chunk_elements: 2 },
+        ],
+    );
+}
+
+#[test]
+fn test_kernel_gathered_input_shape() {
+    /// The full gathered shape determines the grid and output even when the output precedes both inputs.
+    #[kernel(crate = "kernels_alias", grid(row = gathered.shape()[0]))]
+    fn double(
+        #[output(data_type = I32, shape = [gathered.shape()[0], WIDTH], block = [1, WIDTH], index = [row, 0])]
+        output: &mut Array,
+        #[input(data_type = I32, rank = 2)] local: &Array,
+        #[input(gather = local, chunk_elements = self::WIDTH, block = [1, WIDTH], index = [row, 0])] gathered: &Array,
+    ) {
+        output.store(gathered.load() * 2i32);
+    }
+
+    let local = ArrayType::new_static(DataType::I32, [3, WIDTH]);
+    let kernel = double::definition(&local).unwrap();
+    assert_eq!(kernel.ranks(), 2);
+    assert_eq!(kernel.peers(), &[PeerBinding::GatheredInput { parameter: 2, source: 1, chunk_elements: Some(WIDTH) }]);
+    assert_eq!(kernel.definition().operation().grid().static_extents(), Some(vec![6]));
+    kernel.definition().verify_with_limit(0).unwrap();
+}
+
+#[test]
+fn test_kernel_gathered_input_ranks() {
+    /// Each device holds one tile of samples and offsets for every tile in the group.
+    #[kernel(crate = "kernels_alias", grid(tile = gathered.shape()[0] / WIDTH))]
+    fn shift<const AXIS: usize>(
+        #[input(data_type = I32, rank = 1)] local: &Array,
+        #[input(gather = local, ranks = offsets.shape()[AXIS] / self::WIDTH, block = [WIDTH], index = [tile])]
+        gathered: &Array,
+        #[input(data_type = I32, rank = 1, block = [WIDTH], index = [tile])] offsets: &Array,
+        #[output(data_type = I32, shape = [gathered.shape()[0]], block = [WIDTH], index = [tile])] output: &mut Array,
+    ) {
+        output.store(gathered.load() + offsets.load());
+    }
+
+    let local = ArrayType::new_static(DataType::I32, [WIDTH]);
+    let offsets = ArrayType::new_static(DataType::I32, [4 * WIDTH]);
+    let kernel = shift::definition::<0>(&local, &offsets).unwrap();
+    assert_eq!(kernel.ranks(), 4);
+    assert_eq!(kernel.peers(), &[PeerBinding::GatheredInput { parameter: 1, source: 0, chunk_elements: None }]);
+    assert_eq!(kernel.definition().operation().grid().static_extents(), Some(vec![4]));
+
+    let inputs = [1i32, 3, 5, 7]
+        .map(|first| [Array::vector(vec![first, first + 1]).unwrap(), Array::vector(vec![10i32; 8]).unwrap()]);
+    let gathered = Array::vector((1i32..=8).collect()).unwrap();
+    let shifted = Array::vector((11i32..=18).collect()).unwrap();
+    assert_eq!(
+        kernel.interpret(inputs.each_ref().map(|rank| rank.as_slice()), 4),
+        Ok(std::array::from_fn(|_| vec![gathered.clone(), shifted.clone()])),
+    );
+
+    assert_eq!(
+        shift::definition::<0>(&local, &local).unwrap_err(),
+        KernelError::Type(TypeError::invalid("peer kernels require 2 to 8 ranks but got 1")),
+    );
+    assert_eq!(
+        shift::definition::<0>(&local, &ArrayType::new_static(DataType::I32, [])).unwrap_err(),
+        KernelError::Type(TypeError::invalid("kernel input `offsets` requires data type `I32` and rank `1`")),
+    );
+}
+
+#[test]
+fn test_kernel_summed_input() {
+    /// All devices use the same histogram bins. Return only the contributions from the other devices.
+    #[kernel(crate = "kernels_alias", grid(tile = total.shape()[0] / WIDTH))]
+    fn other_counts<const PAIRS: usize>(
+        #[input(data_type = U32, rank = 1, block = [WIDTH], index = [tile])] counts: &Array,
+        #[input(sum = counts, ranks = PAIRS * self::WIDTH, block = [WIDTH], index = [tile])] total: &Array,
+        #[output(data_type = U32, shape = [total.shape()[0]], block = [WIDTH], index = [tile])] others: &mut Array,
+    ) {
+        others.store(total.load() - counts.load());
+    }
+
+    let counts = ArrayType::new_static(DataType::U32, [4]);
+    let kernel = other_counts::definition::<2>(&counts).unwrap();
+    assert_eq!(kernel.ranks(), 4);
+    assert_eq!(kernel.peers(), &[PeerBinding::SummedInput { parameter: 1, source: 0 }]);
+    assert_eq!(kernel.definition().operation().grid().static_extents(), Some(vec![2]));
+
+    let inputs = [1u32, 2, 3, 4].map(|count| [Array::vector(vec![count; 4]).unwrap()]);
+    let expected = [9u32, 8, 7, 6].map(|count| vec![Array::vector(vec![count; 4]).unwrap()]);
+    assert_eq!(kernel.interpret(inputs.each_ref().map(|rank| rank.as_slice()), 2), Ok(expected));
+}
+
+#[test]
+fn test_kernel_multicast_output() {
+    /// The rank count depends on the input shape and a constant resolved at the definition site.
+    #[kernel(crate = "kernels_alias")]
+    fn publish(
+        #[input(data_type = U32, rank = 2)] local: &Array,
+        #[output(multicast, ranks = local.shape()[0] + self::WIDTH, data_type = U32, shape = [1, WIDTH])]
+        shared: &mut Array,
+    ) {
+        shared.store(local.load());
+    }
+
+    let shard = ArrayType::new_static(DataType::U32, [1, WIDTH]);
+    let kernel = publish::definition(&shard).unwrap();
+    assert_eq!(kernel.ranks(), 3);
+    assert_eq!(kernel.peers(), &[PeerBinding::MulticastOutput { parameter: 1 }]);
+
+    let inputs = [[3u32, 1], [0, 2], [5, 4]].map(|row| [Array::matrix(1, WIDTH, row.to_vec()).unwrap()]);
+    let result = Array::matrix(3, WIDTH, vec![3u32, 1, 0, 2, 5, 4]).unwrap();
+    assert_eq!(
+        kernel.interpret(inputs.each_ref().map(|rank| rank.as_slice()), 1),
+        Ok(std::array::from_fn(|_| vec![result.clone()])),
+    );
 }
 
 /// Updates six elements of one cache row. Both accesses to the second tile cross the end of their view.
@@ -63,8 +198,8 @@ fn composed_selection(
     output.store(row.slice([1..4]).slice([1..3]).load());
 }
 
-/// Captures the temporary reference and its runtime index before both are rebound. Inside a staged loop and
-/// condition, the selected row first receives a clipped write and then reads through the same view.
+/// Captures the temporary reference and its runtime index before both are rebound. Inside a staged loop and condition,
+/// the selected row first receives a clipped write and then reads through the same view.
 #[kernel(crate = "kernels_alias")]
 fn captured_row(
     #[input(data_type = I32, rank = 0)] row: &Array,

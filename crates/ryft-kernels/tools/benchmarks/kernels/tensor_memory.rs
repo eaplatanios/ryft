@@ -1,23 +1,28 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
-//! use identical BF16 matrices, F32 accumulation and an independently computed integer reference.
+//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. A separate device
+//! test checks two-block `MXFP8` and `NVFP4` products.
 
 use std::env;
 use std::num::NonZeroUsize;
 
 use serde_json::json;
 
-use ryft::kernels::{KernelCallContext, KernelCompiler, KernelOperation, KernelSchedule};
+use ryft::kernels::{
+    Grid, KernelCallContext, KernelCallOperation, KernelCompiler, KernelDefinition, KernelOperation, KernelParameter,
+    KernelParameterAccess, KernelSchedule,
+};
 use ryft::mosaic::kernels::gpu::{
-    Compiler, GpuOperation, Options, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
+    Compiler, GpuOperation, Options, Target, TmemOperation, tmem_matmul, tmem_matmul_sum, with_tmem_accumulator,
 };
 use ryft::mosaic::xla::MosaicGpuCustomCallAdapter;
 use ryft::xla::KernelCompilerBinding;
 use ryft::{
-    Add, Array, ArrayElement, ArrayIrType, ArrayType, DataType, Dot, DotDimensionNumbers, ParameterProjection,
-    ProgramError, ProjectedValue, StagingContext, Tracer, bf16, f16, kernel,
+    Add, Array, ArrayElement, ArrayIrType, ArrayType, Context, DataType, Dot, DotDimensionNumbers, ParameterProjection,
+    ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, StagingContext, Tracer, Typed, bf16, f4e2m1fn,
+    f8e4m3fn, f16, kernel,
 };
 
-use super::execution::{Backend, DeviceRunner, run, sample_digest};
+use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
 use super::matrix::{check_product, measure_products};
 use super::qualification::Sample;
 
@@ -43,7 +48,7 @@ where
 
 /// Allocate, issue, wait, load and release a single product.
 #[kernel(extension = GpuOperation)]
-fn product(
+pub(super) fn product(
     #[input(data_type = BF16, rank = 2)] left: &Array,
     #[input(data_type = BF16, rank = 2)] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]])] output: &mut Array,
@@ -90,7 +95,7 @@ fn series<T: ArrayElement>(
 }
 
 /// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most 7 × 16 × 125²,
-/// well inside the exact F32 integer range.
+/// well inside the exact `F32` integer range.
 fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
     let [rows, columns] = shape;
     let mut inputs = Vec::with_capacity(counts.len() * 2);
@@ -201,6 +206,31 @@ fn measure(runner: &DeviceRunner, reverse: bool) {
     }
 }
 
+/// Compile and reload one native product before checking it on successive inputs.
+fn compile_product(
+    runner: &DeviceRunner,
+    name: &str,
+    definition: &KernelDefinition<GpuOperation>,
+    target: Target,
+    schedule: KernelSchedule,
+) -> Program {
+    let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
+        Compiler,
+        target,
+        Options::default(),
+        schedule,
+        MosaicGpuCustomCallAdapter,
+        1024,
+    )
+    .unwrap();
+
+    runner
+        .compile_inputs(name, definition.operation().input_types(), binding, |inputs| {
+            inputs[0].context().call_kernel(definition, &inputs)
+        })
+        .unwrap()
+}
+
 /// Exercise both half-precision encodings under the same bounded storage and warp schedules.
 fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
     let target = runner.mosaic_target().with_threads_per_block(128).unwrap();
@@ -215,27 +245,159 @@ fn check_series<T: ArrayElement>(runner: &DeviceRunner, convert: fn(f32) -> T) {
             .with_producer_warps(NonZeroUsize::new(warps).unwrap())
             .with_buffering_depth(NonZeroUsize::new(2).unwrap())
             .with_maximum_scratch_bytes(16 * 1024);
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-            Compiler,
-            target.clone(),
-            Options::default(),
-            schedule,
-            MosaicGpuCustomCallAdapter,
-            1024,
-        )
-        .unwrap();
-
-        let program = runner
-            .compile_inputs("series", definition.operation().input_types(), binding, |inputs| {
-                inputs[0].context().call_kernel(&definition, &inputs)
-            })
-            .unwrap();
+        let program = compile_product(runner, "series", &definition, target.clone(), schedule);
 
         for seed in [0, 1, 0] {
             let sample = sample([rows, columns], &[4, 3], seed, convert);
             check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
         }
     }
+}
+
+/// Trace the two scale copies and the product with a separate completion wait for each operation.
+fn scaled_product(sample: &Sample) -> KernelDefinition<GpuOperation> {
+    let mut parameters = sample
+        .inputs()
+        .iter()
+        .map(|input| {
+            KernelParameter::whole_array(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let output = sample.expected()[0].r#type().into_owned();
+    parameters.push(KernelParameter::whole_array(output, KernelParameterAccess::WriteOnly).unwrap());
+    let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+
+    KernelDefinition::trace(call, |(references, _)| {
+        let context = references[0].context();
+        let bind = |operation, inputs: &[_]| {
+            context.bind(KernelOperation::Extension(GpuOperation::Tmem(operation)), vec![], inputs)
+        };
+        let complete = |operation, inputs: &[_]| -> Result<(), ProgramError> {
+            let token = bind(operation, inputs)?.remove(0);
+            bind(TmemOperation::Commit, std::slice::from_ref(&token))?;
+            bind(TmemOperation::Wait, &[token])?;
+            Ok(())
+        };
+
+        let mut operands = vec![references[0].read()?, references[1].read()?];
+        let scale_type = sample.inputs()[2].r#type();
+        let data_type = scale_type.data_type();
+        let blocks = scale_type.static_shape().unwrap().dimensions()[1] as u16;
+        for (index, rows) in [(2, 2 * ROWS), (3, COLUMNS)] {
+            let source = references[index].read()?;
+            let allocation = TmemOperation::AllocateScales { rows: rows as u16, blocks, data_type };
+            let scales = bind(allocation, &[])?.remove(0);
+            complete(TmemOperation::CopyScales, &[source, scales.clone()])?;
+            operands.push(scales);
+        }
+
+        let allocation = TmemOperation::Allocate { rows: (2 * ROWS) as u16, columns: COLUMNS as u16 };
+        operands.push(bind(allocation, &[])?.remove(0));
+        let product = if data_type == DataType::F8E4M3FN {
+            TmemOperation::MmaNvfp4 { accumulate: false }
+        } else {
+            TmemOperation::MmaBlockScaled { accumulate: false }
+        };
+        complete(product, &operands)?;
+
+        let result = bind(TmemOperation::Load, &operands[4..])?.remove(0);
+        references[4].write(&result)?;
+        for allocation in &operands[2..] {
+            bind(TmemOperation::Release, std::slice::from_ref(allocation))?;
+        }
+        Ok(())
+    })
+    .unwrap()
+}
+
+/// Unit operands isolate the change in left scale at row 128. The second sample varies both operands and scales across
+/// rows, columns and contraction blocks. Each term is an exact multiple of 1/16, with magnitude at most 64.
+fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
+    let packed = scale_type == DataType::F8E4M3FN;
+    let (contraction, width) = if packed { (128, 16) } else { (64, 32) };
+    let blocks = contraction / width;
+    let operand = |rows: usize, right: bool| {
+        let mut values = Vec::with_capacity(rows * contraction);
+        let mut scales = Vec::with_capacity(rows * blocks);
+        let mut bytes = vec![0; rows * if packed { contraction / 2 } else { contraction }];
+        let side = usize::from(right);
+
+        for row in 0..rows {
+            for block in 0..blocks {
+                let mut scale = if mixed {
+                    [0.5, 1.0, 2.0][(row + block + side) % 3]
+                } else if row >= ROWS {
+                    2.0
+                } else {
+                    1.0
+                };
+                if packed && mixed && (row / 5 + block + side) % 5 < 2 {
+                    scale = -scale;
+                }
+                scales.push(scale);
+
+                for k in block * width..(block + 1) * width {
+                    let value = if mixed {
+                        let index = (row * 3 + k * (5 + side) + row * k / 37) % 7;
+                        [-3.0f32, 0.5, -1.0, 2.0, 1.5, -0.5, 4.0][index]
+                    } else {
+                        1.0
+                    };
+                    values.push(value * scale);
+
+                    // `NVFP4` stores the contraction axis last in both operands, with the even element in the low
+                    // nibble.
+                    if packed {
+                        let nibble = f4e2m1fn::from_f64(value.into()).unwrap().to_bits();
+                        bytes[(row * contraction + k) / 2] |= nibble << (4 * (k % 2));
+                    } else {
+                        let index = if right { k * rows + row } else { row * contraction + k };
+                        bytes[index] = f8e4m3fn::from_f64(value.into()).unwrap().to_bits();
+                    }
+                }
+            }
+        }
+
+        let matrix = if packed {
+            Array::matrix(rows, contraction / 2, bytes).unwrap()
+        } else {
+            let shape = if right { [contraction, rows] } else { [rows, contraction] };
+            Array::new(ArrayType::new_static(DataType::F8E4M3FN, shape), bytes).unwrap()
+        };
+        let scales = Array::matrix(rows, blocks, scales).unwrap().converted_to(scale_type).unwrap();
+        (matrix, scales, values)
+    };
+
+    let (left, left_scales, a) = operand(2 * ROWS, false);
+    let (right, right_scales, b) = operand(COLUMNS, true);
+    let mut expected = Vec::with_capacity(2 * ROWS * COLUMNS);
+    for row in a.chunks_exact(contraction) {
+        for column in b.chunks_exact(contraction) {
+            expected.push(row.iter().zip(column).map(|(x, y)| x * y).sum::<f32>());
+        }
+    }
+    let output = Array::matrix(2 * ROWS, COLUMNS, expected).unwrap();
+    Sample::new(vec![left, right, left_scales, right_scales], vec![output])
+}
+
+#[test]
+#[ignore = "requires a CUDA 13 device with two-block tensor memory products"]
+fn test_tensor_memory_block_scaled_on_cuda() {
+    let mut launched = false;
+    run(Backend::Mosaic, |runner| {
+        let target = runner.mosaic_target().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
+        for (name, scale_type) in [("MXFP8", DataType::F8E8M0FNU), ("NVFP4", DataType::F8E4M3FN)] {
+            let samples = [false, true].map(|mixed| scaled_sample(scale_type, mixed));
+            let definition = scaled_product(&samples[0]);
+            let program = compile_product(runner, name, &definition, target.clone(), KernelSchedule::default());
+
+            for sample in samples {
+                check_product(&program, &program.upload_inputs(sample.inputs()), &sample);
+            }
+        }
+        launched = true;
+    });
+    assert!(launched, "enable `RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1` for tensor memory");
 }
 
 #[test]

@@ -1653,8 +1653,8 @@ define_elementwise_operation!(
         let data_types = [input_types[0].data_type(), input_types[1].data_type()];
         let result = PowOperation::<DataType>::new().infer_output_types(&data_types, &[])?[0];
 
-        // Broadcast the shapes and placement independently of dtype promotion. In particular, integer exponents
-        // also convert to base types such as FP6 that have no ordinary promotion with an integer.
+        // Broadcast the shapes and placement independently of dtype promotion. In particular, integer exponents also
+        // convert to base types such as `FP6` that have no ordinary promotion with an integer.
         let types = [input_types[0].clone().with_data_type(result), input_types[1].clone().with_data_type(result)];
         Ok(vec![PowOperation::<ArrayType>::new().infer_elementwise_broadcast_type(&types)?])
     },
@@ -2191,7 +2191,7 @@ mod tests {
         assert_eq!(signs[3].to_bits(), 0x7ff8_0000_0000_1234);
         let narrow = Array::from_elements(ArrayType::new_static(DataType::I2, [3]), &[i2::MIN, i2::new(0)?, i2::MAX])?;
         assert_eq!(narrow.sign()?.elements::<i2>(), Ok(vec![i2::new(-1)?, i2::new(0)?, i2::new(1)?]),);
-        // Unsigned signs preserve their element width, including sub-byte values and U64's top bit.
+        // Unsigned signs preserve their element width, including sub-byte values and `U64`'s top bit.
         assert_eq!(
             Array::vector(vec![u2::MIN, u2::new(1)?, u2::MAX])?.sign()?,
             Array::vector(vec![u2::MIN, u2::new(1)?, u2::new(1)?])?,
@@ -4966,7 +4966,8 @@ mod tests {
 
     #[test]
     fn test_div_differentiation_mixed_precision_coefficients() {
-        // The denominator's square underflows in f16, while both the f32 primal and directional derivative are exact.
+        // The denominator's square underflows in `f16`, while both the `f32` primal and directional derivative are
+        // exact.
         let small = 2f32.powi(-13);
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -5013,8 +5014,8 @@ mod tests {
 
     #[test]
     fn test_div_differentiation_promotes_extreme_mixed_precision_coefficients() {
-        // Squaring in f32 overflows at 2^80 and underflows at 2^-80. The promoted f64 computation is exact in both
-        // cases, including the denominator's f32 cotangent.
+        // Squaring in `f32` overflows at 2^80 and underflows at 2^-80. The promoted `f64` computation is exact in both
+        // cases, including the denominator's `f32` cotangent.
         for exponent in [80, -80] {
             let numerator = Array::scalar(2f64.powi(2 * exponent)).unwrap();
             let denominator = Array::scalar(2f32.powi(exponent)).unwrap();
@@ -5599,8 +5600,8 @@ mod tests {
             (MaybeZero::Value(Array::scalar(3.0f32)?), MaybeZero::Zero(zero_type)),
         );
 
-        // The exponent 5 first rounds to 4 in the base's exponent-only representation. The F32 derivative must
-        // therefore use the coefficient 4, even though 5 itself is exactly representable in F32.
+        // The exponent 5 first rounds to 4 in the base's exponent-only representation. The `F32` derivative must
+        // therefore use the coefficient 4, even though 5 itself is exactly representable in `F32`.
         let base = Array::scalar(2.0f32)?.converted_to(DataType::F8E8M0FNU)?;
         let zero = Array::from_logical_bytes(ArrayType::scalar(DataType::Zero), &[])?;
         let (value, tangent) = differentiate_at((base, Array::scalar(5i32)?))
@@ -5702,7 +5703,7 @@ mod tests {
         let exponents = Array::matrix(1, 3, vec![1.0f64, 2.0, 3.0])?;
         assert_eq!(bases.pow(&exponents), Array::matrix(2, 3, vec![2.0f64, 4.0, 8.0, 3.0, 9.0, 27.0]));
 
-        // Integer exponents convert to the base type, including when an odd exponent rounds to an even F32.
+        // Integer exponents convert to the base type, including when an odd exponent rounds to an even `F32`.
         assert_eq!(
             Array::vector(vec![-2.0f32, -1.0])?.pow(&Array::vector(vec![-3i64, (1 << 24) + 1])?),
             Array::vector(vec![-0.125f32, 1.0]),

@@ -207,7 +207,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Every pair of bits is compared in every direction. I1 interprets the set bit as -1, while U1 and Boolean
+        // Every pair of bits is compared in every direction. `I1` interprets the set bit as -1, while `U1` and Boolean
         // interpret it as +1.
         for data_type in [DataType::Boolean, DataType::I1, DataType::U1] {
             let left = replicated_array(&session, &mesh, data_type, &[4], &[0, 0, 1, 1]);
@@ -325,8 +325,8 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // An integer rounds once to the promoted BF16 type. Rounding through a nearest-even F32 midpoint would make
-        // the third integer equal to the smaller BF16 neighbor instead.
+        // An integer rounds once to the promoted `BF16` type. Rounding through a nearest-even `F32` midpoint would make
+        // the third integer equal to the smaller `BF16` neighbor instead.
         let midpoint = (1u64 << 60) + (1u64 << 52);
         let integers = [midpoint - 1, midpoint, midpoint + 1];
         let integers = replicated_array(&session, &mesh, DataType::U64, &[3], &values_to_bytes(&integers));

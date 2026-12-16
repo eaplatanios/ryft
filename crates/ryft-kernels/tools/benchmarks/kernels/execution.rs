@@ -1,4 +1,4 @@
-//! Compile kernels once, reload them in a fresh session and time synchronized calls on one CUDA device.
+//! Compile kernels once, reload them in a fresh session and time synchronized calls on CUDA.
 
 use std::borrow::Cow;
 use std::env;
@@ -18,7 +18,7 @@ use ryft::triton::kernels as triton;
 use ryft::triton::xla::TritonCustomCallAdapter;
 use ryft::xla::{
     Array as XlaArray, CompilationOptions, Error, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter,
-    KernelTarget, RuntimeExtensions, Session, Value,
+    KernelTarget, RuntimeExtensions, Session, SessionBuilder, Value,
 };
 use ryft::{
     Array, ArrayIrType, ArrayType, CompilationCacheDomain, CompilationTracer, Device, DeviceMesh, ExecutableFunction,
@@ -43,7 +43,7 @@ pub(super) struct DeviceRunner {
     backend: Backend,
     capability: (u32, u32),
     client: &'static Client<'static>,
-    mesh: DeviceMesh,
+    pub(super) mesh: DeviceMesh,
 }
 
 impl DeviceRunner {
@@ -56,6 +56,12 @@ impl DeviceRunner {
     pub(super) fn mosaic_target(&self) -> gpu::Target {
         let (major, minor) = self.capability;
         gpu::Target::new(major, minor).unwrap()
+    }
+
+    /// Use the same target when bypassing XLA for standalone cuTile calls.
+    pub(super) fn cutile_target(&self) -> cutile::Target {
+        let (major, minor) = self.capability;
+        cutile::Target::new(major, minor).unwrap()
     }
 
     /// Admit every kernel in a program with the same target, options and schedule.
@@ -81,7 +87,7 @@ impl DeviceRunner {
                 binding(
                     definitions,
                     cutile::Compiler::new(PathBuf::from(assembler)),
-                    cutile::Target::new(major, minor).unwrap(),
+                    self.cutile_target(),
                     cutile::Options::default(),
                     schedule,
                     CuTileCustomCallAdapter,
@@ -98,7 +104,7 @@ impl DeviceRunner {
         }
     }
 
-    /// Compile a complete program and restore it in a separate session on the same device.
+    /// Compile a complete program and restore it in a separate session on the same mesh.
     pub(super) fn compile_inputs(
         &self,
         name: &str,
@@ -106,7 +112,7 @@ impl DeviceRunner {
         binding: KernelCompilerBinding,
         function: impl FnOnce(Vec<CompilationTracer<Session>>) -> Result<Vec<CompilationTracer<Session>>, ProgramError>,
     ) -> Result<Program, Error> {
-        let producer = self.session()?;
+        let producer = self.session_builder()?.build()?;
         let options = CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding);
 
         let start = Instant::now();
@@ -128,7 +134,7 @@ impl DeviceRunner {
 
         let start = Instant::now();
         let bytes = producer.serialize_program(compiled.program()).unwrap().expect("PJRT executable serialization");
-        let session = self.session()?;
+        let session = self.session_builder()?.build()?;
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().expect("PJRT reload");
         let reload = start.elapsed();
 
@@ -154,7 +160,7 @@ impl DeviceRunner {
     }
 
     /// Triton and cuTile execute through the Ryft CUDA launcher. Mosaic uses the native XLA provider.
-    fn session(&self) -> Result<Session, Error> {
+    pub(super) fn session_builder(&self) -> Result<SessionBuilder, Error> {
         let mut builder = Session::builder().client(self.client);
         if matches!(self.backend, Backend::Triton | Backend::CuTile) {
             // SAFETY: Only verified local images and their matching buffer ABIs run on this client. The fixtures keep
@@ -163,7 +169,7 @@ impl DeviceRunner {
             let provider = unsafe { runtime_provider() };
             builder = builder.runtime_extensions(RuntimeExtensions::new().with_provider(provider)?);
         }
-        builder.build()
+        Ok(builder)
     }
 }
 
@@ -203,30 +209,24 @@ impl Program {
     /// serial control for the matrix comparison.
     pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
         let placed = self.session.with_device_mesh(self.mesh.clone());
-        arrays
-            .iter()
-            .map(|array| {
-                // Dense inputs, including packed byte vectors, are already in upload order.
-                let r#type = array.r#type().into_owned();
-                let bytes = if r#type.layout().is_none() {
-                    Cow::Borrowed(array.storage_bytes())
-                } else {
-                    Cow::Owned(array.logical_bytes())
-                };
-
-                let input = XlaArray::from_host_buffer(&placed, r#type, None, None, bytes).unwrap();
-                input.block_until_ready().unwrap();
-                input
-            })
-            .collect()
+        upload_inputs(&placed, arrays)
     }
 
     /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference to the bytes
     /// until its host transfer callback runs. The returned device array can still be pending.
     pub(super) fn upload_packet(&self, packet: Arc<[u8]>, r#type: &ArrayType) -> XlaArray {
-        let [device] = self.mesh.devices() else { panic!("expected a single device") };
-        XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, [(device.id(), packet)])
-            .unwrap()
+        self.upload_shards(r#type, [packet]).unwrap()
+    }
+
+    /// Submit one dense packet per device in logical rank order without waiting for the transfers.
+    pub(super) fn upload_shards<const N: usize>(
+        &self,
+        r#type: &ArrayType,
+        packets: [Arc<[u8]>; N],
+    ) -> Result<XlaArray, Error> {
+        assert!(N <= self.mesh.devices().len());
+        let shards = self.mesh.devices().iter().map(Device::id).zip(packets);
+        XlaArray::from_host_shards(&self.session, r#type.clone(), self.mesh.clone(), None, shards)
     }
 
     /// Keep the inputs alive through asynchronous completion.
@@ -252,35 +252,76 @@ impl Program {
     }
 }
 
+/// Upload the entire snapshot and finish every transfer before timing.
+pub(super) fn upload_inputs(session: &Session, arrays: &[Array]) -> Vec<XlaArray> {
+    arrays
+        .iter()
+        .map(|array| {
+            // Dense inputs, including packed byte vectors, are already in upload order.
+            let r#type = array.r#type().into_owned();
+            let bytes = if r#type.layout().is_none() {
+                Cow::Borrowed(array.storage_bytes())
+            } else {
+                Cow::Owned(array.logical_bytes())
+            };
+
+            let input = XlaArray::from_host_buffer(session, r#type, None, None, bytes).unwrap();
+            input.block_until_ready().unwrap();
+            input
+        })
+        .collect()
+}
+
 /// Run only the selected adapters, with command buffers disabled throughout the process.
 pub(super) fn run(backend: Backend, test: impl FnOnce(&DeviceRunner)) {
+    if let Some(runner) = runner(backend, MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()) {
+        test(&runner);
+    }
+}
+
+/// Check the visible device group before staging a program for its common target.
+pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
     let switch = match backend {
         Backend::Triton => "RYFT_PJRT_RUN_TRITON_KERNELS",
         Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
         Backend::Mosaic => "RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS",
     };
+
     if env::var(switch).as_deref() != Ok("1") {
-        return;
+        return None;
     }
-    assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+
+    // Profiling runs can also request an optimized HLO dump. Keep all other settings identical to timed runs.
+    let mut flags = String::from("--xla_gpu_enable_command_buffer=");
+    if let Ok(directory) = env::var("RYFT_BENCHMARK_HLO") {
+        assert!(!directory.is_empty() && !directory.contains(char::is_whitespace));
+        flags.push_str(" --xla_dump_to=");
+        flags.push_str(&directory);
+    }
+
+    assert_eq!(env::var("XLA_FLAGS").unwrap(), flags);
 
     let client = cuda_client();
     let devices = client.addressable_devices().unwrap();
-    let [device] = devices.as_slice() else { panic!("expected one visible CUDA device") };
-    let PjrtValue::String(capability) = device.attribute("compute_capability").unwrap() else {
+    assert_eq!(devices.len(), axis.size(), "unexpected number of visible CUDA devices");
+    let capability = devices[0].attribute("compute_capability").unwrap();
+    for device in &devices[1..] {
+        assert_eq!(device.attribute("compute_capability").unwrap(), capability, "expected a homogeneous device group");
+    }
+
+    let PjrtValue::String(capability) = capability else {
         panic!("the CUDA device must report its compute capability")
     };
-
     let (major, minor) = capability.split_once('.').unwrap();
     let capability = (major.parse().unwrap(), minor.parse().unwrap());
     let mesh = DeviceMesh::new(
-        LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
-        vec![Device::from_pjrt(device).unwrap()],
+        LogicalMesh::new(vec![axis]).unwrap(),
+        devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
     )
     .unwrap();
     eprintln!("adapter {backend:?}, CUDA 13, compute capability {major}.{minor}");
 
-    test(&DeviceRunner { backend, capability, client, mesh });
+    Some(DeviceRunner { backend, capability, client, mesh })
 }
 
 /// Use a process-wide client with the asynchronous GPU allocator across producer and reload sessions.

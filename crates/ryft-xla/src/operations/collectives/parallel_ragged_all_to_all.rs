@@ -12,7 +12,6 @@ use ryft_mlir::{
 
 use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::operations::collectives::axis_index::lower_axis_index;
-use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
@@ -473,15 +472,7 @@ fn lower_unbatched_ragged_all_to_all<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOpera
     let copy_type = (input_types[1].clone().with_shape(Shape::new(copy_dimensions))).lower(mlir_context, location)?;
     let copies = block.append_operation(stable_hlo::reshape_with_output_type(expanded, copy_type, location)?)?;
     let copies = copies.result(0)?.as_ref();
-    let contribution = ReductionKind::Sum.lower(
-        &[0],
-        copies,
-        &input_types[1],
-        FloatExtremumForm::TotalOrder,
-        block,
-        mlir_context,
-        location,
-    )?;
+    let contribution = ReductionKind::Sum.lower(&[0], copies, &input_types[1], None, block, mlir_context, location)?;
 
     let sum = block.append_operation(stable_hlo::add(input_values[1], contribution, location)?)?;
     Ok(vec![sum.result(0)?.as_ref()])

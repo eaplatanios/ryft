@@ -33,7 +33,7 @@
 //! a lift whose copy the index of the captured array still holds).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::{Debug, Display};
 use std::sync::{Arc, OnceLock};
 
@@ -313,6 +313,28 @@ impl Array {
         )
     }
 
+    /// Creates a new committed [`Array`] with this array's session, type, mesh and runtime sharding. Use this when
+    /// repeatedly importing results with the same placement. The arrays share immutable placement metadata. Each
+    /// result has its own storage, placement cache and identity and inherits no completion fences.
+    ///
+    /// As in [`Self::from_addressable_buffers`], the order of `buffers` is arbitrary. A shard without a supplied
+    /// buffer is non-addressable, even if the corresponding shard of this array is addressable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same buffer validation errors as [`Self::from_addressable_buffers`], including duplicate devices,
+    /// buffers owned by a different client, incompatible shard types or memory and noncanonical zero-space carriers.
+    pub fn with_addressable_buffers(&self, buffers: Vec<Buffer<'static>>) -> Result<Self, Error> {
+        let descriptors = self.shards().iter().map(|shard| shard.descriptor().clone()).collect();
+        Self::from_buffers_internal(
+            self.session(),
+            Arc::clone(&self.parts.metadata),
+            descriptors,
+            buffers.into_iter().map(Arc::new).collect(),
+            true,
+        )
+    }
+
     /// Creates an [`Array`] from buffers produced by the backend whose zero-space carriers are known to be canonical.
     /// This is the trusted internal counterpart of [`Self::from_addressable_buffers`]. It avoids synchronizing device
     /// buffers back to the host solely to revalidate an invariant already enforced by Ryft's lowering and input
@@ -360,10 +382,21 @@ impl Array {
         if imported {
             validate_mesh_devices(session, metadata.mesh())?;
         }
+        Self::from_buffers_internal(session, Arc::new(metadata), descriptors, buffers, imported)
+    }
 
-        // Index the provided `Buffer`s by device while rejecting duplicate local buffers for the same device and
-        // buffers that the session's client does not own.
-        let mut buffers_by_device = HashMap::with_capacity(buffers.len());
+    /// Validates buffers against a resolved placement. Both constructors for external buffers check zero-space
+    /// carriers, including when the placement came from a trusted execution output.
+    fn from_buffers_internal(
+        session: &Session,
+        metadata: Arc<ArrayMetadata>,
+        descriptors: Vec<ShardDescriptor>,
+        buffers: Vec<Arc<Buffer<'static>>>,
+        imported: bool,
+    ) -> Result<Self, Error> {
+        // The placement already maps each device to its global shard index. Use that index even when the caller
+        // supplies only some of the local buffers or supplies them in a different order.
+        let mut buffers_by_shard = vec![None; descriptors.len()];
         for buffer in buffers {
             let device_id = validate_addressable_buffer(
                 session.client(),
@@ -373,10 +406,10 @@ impl Array {
                 &buffer,
                 imported,
             )?;
-            if buffers_by_device.contains_key(&device_id) {
+            let index = metadata.shard_index_by_device()[&device_id];
+            if buffers_by_shard[index].replace(buffer).is_some() {
                 return Err(Error::from(ArrayError::MultipleBuffersOnDevice { device_id }));
             }
-            buffers_by_device.insert(device_id, buffer);
         }
 
         // Materialize the global shard list with local storage attached to the shards addressable from this process.
@@ -384,8 +417,8 @@ impl Array {
         let zero_space = metadata.r#type().data_type().is_zero();
         let shards = descriptors
             .into_iter()
-            .map(|descriptor| {
-                let buffer = buffers_by_device.remove(&descriptor.device().id());
+            .zip(buffers_by_shard)
+            .map(|(descriptor, buffer)| {
                 if zero_space && buffer.is_some() {
                     ArrayShard::zero(descriptor)
                 } else {
@@ -395,7 +428,7 @@ impl Array {
             .collect::<Vec<_>>();
 
         Ok(Self {
-            parts: Arc::new(ArrayParts::new(session, Arc::new(metadata), shards)),
+            parts: Arc::new(ArrayParts::new(session, metadata, shards)),
             execution_fence: None,
             send_fence: None,
             session: session.clone(),
@@ -2100,6 +2133,45 @@ mod tests {
             "array type sharding `{mesh<['x'=4:explicit]>, [{}, {}]}` does not match the placement \
              `{mesh<['x'=4:explicit]>, [{'x'}, {}]}` over the non-auto mesh axes",
         );
+    }
+
+    #[test]
+    fn test_array_with_addressable_buffers() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let (array, mesh, sharding) = sharded_vector(&session);
+        let (event, promise) = client.event(()).unwrap();
+        let array = array.with_execution_fence(ExecutionFence::new(vec![event]));
+        let devices = client.addressable_devices().unwrap();
+        let upload = |index: usize, values: &[f32]| {
+            client
+                .buffer(values_to_bytes(values).as_slice(), BufferType::F32, [2u64], None, devices[index].clone(), None)
+                .unwrap()
+        };
+
+        let result = array.with_addressable_buffers(vec![upload(1, &[6., 7.]), upload(0, &[4., 5.])]).unwrap();
+        assert!(Arc::ptr_eq(&result.parts.metadata, &array.parts.metadata));
+        assert!(result.is_committed());
+        assert_eq!(result.mesh(), &mesh);
+        assert_eq!(result.sharding(), &sharding);
+        assert!(result.execution_fence().is_none());
+        promise.set(None).unwrap();
+        assert_eq!(result.copy_to_host_bytes().unwrap(), values_to_bytes(&[4f32, 5., 6., 7.]));
+        assert_eq!(array.copy_to_host_bytes().unwrap(), values_to_bytes(&[0f32, 1., 2., 3.]));
+
+        let partial = array.with_addressable_buffers(vec![upload(1, &[8., 9.])]).unwrap();
+        assert!(!partial.shards()[0].is_addressable());
+        assert_eq!(partial.shards()[1].copy_to_host_bytes().unwrap(), values_to_bytes(&[8f32, 9.]));
+
+        let error = array.with_addressable_buffers(vec![upload(0, &[0., 1.]), upload(0, &[2., 3.])]).unwrap_err();
+        let id = devices[0].id().unwrap();
+        assert!(matches!(
+            &error,
+            Error::Array(error) if matches!(
+                error.as_ref(), ArrayError::MultipleBuffersOnDevice { device_id } if *device_id == id,
+            ),
+        ));
+        assert_eq!(error.to_string(), format!("got multiple buffers for device {id}"));
     }
 
     #[test]

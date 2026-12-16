@@ -229,7 +229,7 @@ pub trait RealArrayElement: NumericArrayElement {
 /// [`NumericArrayElement`] type that supports transcendental arithmetic operations on real floating-point and complex
 /// values. Integer and Boolean elements do not implement this trait. Native real elements compute in their own
 /// precision, half-precision elements compute in `f32`, and smaller formats compute in `f64` with results rounded back
-/// to the original element format. [`log_add_exp`](Self::log_add_exp) uses `f64` for BF16 to preserve its subnormal
+/// to the original element format. [`log_add_exp`](Self::log_add_exp) uses `f64` for `BF16` to preserve its subnormal
 /// tails and `f32` for the other narrower formats. The error function uses a separate double-precision approximation.
 /// Complex functions use their component precision and principal branches where applicable. Results remain fallible
 /// because some formats cannot represent zero or NaN.
@@ -290,11 +290,11 @@ pub trait FloatingPointArrayElement: NumericArrayElement {
     fn ln_1p(self) -> Result<Self, ProgramError>;
 
     /// Computes `log(exp(self) + exp(other))` without forming the potentially overflowing exponentials. Equal-sign
-    /// infinities return that infinity, opposite-sign infinities return positive infinity, and NaNs propagate,
-    /// subject to the destination format's representability rules. Complex inputs factor out the one `p` with the
-    /// larger real component, as `p + ln_1p(exp(q - p))`. A compensated half-phase difference retains widely
-    /// separated phases and resolves nearly opposite exponentials. The imaginary output lies in `[-π, π]`.
-    /// BF16 evaluates the composition in `f64`, and the other real formats narrower than `f32` use `f32`.
+    /// infinities return that infinity, opposite-sign infinities return positive infinity, and NaNs propagate, subject
+    /// to the destination format's representability rules. Complex inputs factor out the one `p` with the larger real
+    /// component, as `p + ln_1p(exp(q - p))`. A compensated half-phase difference retains widely separated phases and
+    /// resolves nearly opposite exponentials. The imaginary output lies in `[-π, π]`. `BF16` evaluates the composition
+    /// in `f64`, and the other real formats narrower than `f32` use `f32`.
     fn log_add_exp(self, other: Self) -> Result<Self, ProgramError>;
 
     /// Computes the logistic function `1 / (1 + exp(-self))`, extended to complex elements by the same expression.
@@ -3105,7 +3105,7 @@ mod tests {
         assert_eq!(f16::from_real(midpoint).unwrap().to_bits(), 0);
         assert_eq!(f16::from_real(midpoint.next_up()).unwrap().to_bits(), 1);
 
-        // Large integer values immediately around a BF16 midpoint must retain their discarded low bits.
+        // Large integer values immediately around a `BF16` midpoint must retain their discarded low bits.
         let midpoint = (1_u64 << 60) + (1_u64 << 52);
         assert_eq!(bf16::from_unsigned(midpoint - 1).unwrap().to_bits(), 0x5d80);
         assert_eq!(bf16::from_unsigned(midpoint).unwrap().to_bits(), 0x5d80);

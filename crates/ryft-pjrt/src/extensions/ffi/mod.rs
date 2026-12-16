@@ -592,7 +592,7 @@ pub(crate) mod tests {
     #[test]
     fn test_api_register_ffi_type() {
         unsafe extern "C" fn destroy(object: *mut std::ffi::c_void) {
-            // SAFETY: The test passes a writable i64 as the object to destroy.
+            // SAFETY: The test passes a writable `i64` as the object to destroy.
             unsafe { *object.cast::<i64>() = 42 };
         }
 

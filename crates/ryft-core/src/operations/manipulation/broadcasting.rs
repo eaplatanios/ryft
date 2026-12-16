@@ -6469,7 +6469,7 @@ mod tests {
             0,
         );
 
-        // A representable single-item span may still be too large for an isize batch stride.
+        // A representable single-item span may still be too large for an `isize` batch stride.
         let layout = Layout::Strided(StridedLayout::new(vec![isize::MAX]));
         let item_type = ArrayType::new_static(DataType::I8, [2]).with_layout(layout.clone());
         assert_eq!(

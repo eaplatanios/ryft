@@ -1067,7 +1067,7 @@ pub(crate) mod tests {
         assert!((f64::from(hard_gradient[2]) - expected).abs() < 1e-13);
         assert!((hard_gradient.iter().map(|&value| f64::from(value)).sum::<f64>()).abs() < 1e-13);
 
-        // Use the represented f32 logits in the f64 oracle so the comparison measures probability cancellation,
+        // Use the represented `f32` logits in the `f64` oracle so the comparison measures probability cancellation,
         // rather than a discrepancy between intended and representable student perturbations.
         let student_denominator = student_values.iter().map(|&value| (f64::from(value) - 2.0).exp()).sum::<f64>();
         let teacher_denominator = 1.0 + (-1.0f64).exp() + (-2.0f64).exp();

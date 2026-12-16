@@ -143,9 +143,9 @@ use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
     Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompilationOptions, CompositeReplacement,
-    Constant, Dimension, DistributedRuntime, Error, FromPjrt, LiveArray, Operation, PRINT_CUSTOM_CALL_TARGET,
-    PrintSink, ProfileGuidedOptimizationOptions, ProgramLoweringOperation, RetainedArray, SessionCompilationOptions,
-    Type, Value,
+    Constant, Dimension, DistributedRuntime, Error, FromPjrt, KernelCompilerBinding, LiveArray, Operation,
+    PRINT_CUSTOM_CALL_TARGET, PrintSink, ProfileGuidedOptimizationOptions, ProgramLoweringOperation, RetainedArray,
+    SessionCompilationOptions, Type, Value,
 };
 
 pub mod effects;
@@ -2987,6 +2987,15 @@ impl SessionBuilder {
         self
     }
 
+    /// Selects the compiler for portable kernel calls in this session. Locally compiled calls use the target's
+    /// [runtime](crate::KernelTarget::runtime) when available. An explicit runtime provider takes precedence.
+    /// A later call to [`Self::compilation_options`] replaces this selection along with the other defaults.
+    #[inline]
+    pub fn kernel_compiler(mut self, binding: KernelCompilerBinding) -> Self {
+        self.compilation_options = self.compilation_options.with_kernel_compiler_binding(binding);
+        self
+    }
+
     /// Supplies the compilation cache of the session in place of the default one, which keeps up to its default
     /// number of compiled programs in memory. Refer to [`CompilationCache`] for information on its tiers, its
     /// artifact exchange, and its event reporting.
@@ -2999,15 +3008,23 @@ impl SessionBuilder {
     /// Makes the compilation cache of the session also write through to `disk_cache`, with its size cap and write
     /// thresholds, so that later processes restart warm. This replaces the disk cache of a context that was supplied
     /// through [`Self::compilation_cache`].
+    ///
+    /// On Unix, Ryft authenticates locally compiled executables and supported kernel artifacts with a per-user key
+    /// in `~/.ryft/cache.key`. Keep the home directory and key private and the cache separate. The key directory must
+    /// have mode `0700` and the key file must have mode `0600`. Missing authentication, an incompatible entry, or an
+    /// unavailable key store results in a cache miss. A managed kernel still requires its live compiler binding.
+    ///
+    /// Executable writes follow [`DiskCache::with_write_thresholds`]. Kernel artifacts are auxiliary entries with
+    /// a separate size limit. Authentication does not extend to arbitrary auxiliary entries, explicit imports or peer
+    /// exchange. Use a trusted directory for the cache and protect its contents from disclosure.
     #[inline]
     pub fn disk_cache(mut self, disk_cache: DiskCache) -> Self {
         self.disk_cache = Some(DiskCacheSource::Explicit(disk_cache));
         self
     }
 
-    /// Opts the session into the persistent [`DiskCache`] that the environment configures. Sessions never read the
-    /// environment unless this function is called, so that a variable in the shell of a user cannot change how a
-    /// program that did not ask for it compiles.
+    /// Opts the session into the persistent [`DiskCache`] that the environment configures. The same authentication
+    /// rules as [`Self::disk_cache`] apply. Sessions read the cache configuration variables only when requested.
     ///
     /// When the session is built, it reads [`DiskCache::ENV_VAR`] (i.e., `RYFT_COMPILATION_CACHE_DIR`):
     ///
@@ -3082,8 +3099,9 @@ impl SessionBuilder {
     ///
     /// The default is [`RuntimeExtensions::new`], which contains the built-in providers. Call this function to
     /// add providers of your own to them, or to start from [`RuntimeExtensions::empty`] and choose every provider
-    /// yourself. A program that needs an extension whose provider is missing fails to compile, load, or execute
-    /// in the session with [`RuntimeError::MissingProvider`].
+    /// yourself. The [kernel compiler](Self::kernel_compiler) can also supply a private runtime for locally compiled
+    /// kernels. If neither source supplies a required provider, compilation, loading, or execution fails with
+    /// [`RuntimeError::MissingProvider`].
     ///
     /// Building the session sets up none of the extensions. The session sets each one up the first time that a
     /// program needs it and then keeps it for later programs, so a provider for an accelerator that is never used,
@@ -9208,6 +9226,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_session_builder_kernel_compiler() {
+        let binding = crate::kernels::tests::binding(1);
+        let options = SessionCompilationOptions::new().with_pjrt_compilation_options(PjrtCompilationOptions {
+            compile_portable_executable: true,
+            ..Default::default()
+        });
+        let session = Session::builder()
+            .client(execution_client())
+            .compilation_options(options.clone())
+            .kernel_compiler(binding.clone())
+            .build()
+            .unwrap();
+        assert_eq!(session.compilation_options(), &options.with_kernel_compiler_binding(binding));
+    }
+
+    #[test]
     fn test_session_builder_compilation_cache() {
         // The session compiles through the supplied context, whose in-memory tier here retains a single program.
         let client = execution_client();
@@ -9443,13 +9477,13 @@ pub(crate) mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
         let session = Session::builder().client(client).build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
         let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         assert!(retained.is_none());
         let session = Session::builder().client(client).print_sink(PrintCapture::new()).build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
         let (context, options, _) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options.len(), 1);
@@ -9467,7 +9501,7 @@ pub(crate) mod tests {
             .runtime_extensions(RuntimeExtensions::empty())
             .print_sink(PrintCapture::new())
             .build()?;
-        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let mut resources = session.runtimes().prepare(&requirements, &mesh, None)?;
         let (context, _, _) = resources.take_for_submission();
         assert!(context.is_some());
         Ok(())

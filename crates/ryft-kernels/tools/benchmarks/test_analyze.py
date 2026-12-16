@@ -12,8 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import analyze
+import analyze_boundary
 import cuda
 import run
+import workers
 import workloads
 
 DIGEST = "a" * 64
@@ -493,6 +495,74 @@ class BenchmarkTest(unittest.TestCase):
                          ["--exact", "kernels::tensor_memory::test_tensor_memory_on_cuda", "--nocapture",
                           "--test-threads=1", "--include-ignored"])
         self.assertEqual(launch.call_args.kwargs["env"]["RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS"], "1")
+
+    def test_boundary_comparison(self):
+        # A provider with one bad held-out result cannot set the performance target.
+        shared = dict(seeds=DIGEST, held_out="b" * 64)
+        providers = [
+            dict(provider=name, visible="GPU-1", device="B200", jax="1", jaxlib="1",
+                 errors=[0, 0, failures, 0], samples_ns=[latency] * 96, **shared)
+            for name, latency, failures in (("xla", 80, 0), ("cudnn", 20, 1))
+        ]
+        rows = []
+        for backend in ("Triton", "CuTile"):
+            for name, latency in (("scores", 105), ("fused", 70), ("unrolled", 80)):
+                ordinary = dict(name="ordinary", samples_ns=[100] * 96)
+                explicit = dict(name=name, samples_ns=[latency] * 96, compiler_reports=[{}])
+                rows.append(dict(backend=backend, workload=name, candidates=[ordinary, explicit],
+                                 identity=backend + name, winner=name if latency < 100 else "ordinary",
+                                 cache_hit=True, held_out_hits=2, persistent_hits=2 if latency < 100 else 1,
+                                 prepare_ns=101, **shared))
+        for i in range(6):
+            suffix = f"{i}{'fr'[i % 2]}"
+            order = -1 if i % 2 else 1
+            log = "".join(f"boundary {json.dumps(row)}\n" for row in rows[::order])
+            (self.output / f"bs-{suffix}").write_text(log + SUCCESS)
+            path = self.output / f"jax-{suffix}"
+            path.write_text("\n".join(map(json.dumps, providers[::order])))
+
+        report = analyze_boundary.analyze(self.output)
+        self.assertEqual(report["control"], "xla")
+        self.assertEqual(report["rejected"], ["cudnn"])
+        fused = report["results"]["Triton/fused"]
+        self.assertEqual(fused["break_even_calls"], 11)
+        self.assertEqual(fused["interval"], [0.125, 0.125])
+        self.assertIsNone(report["results"]["CuTile/unrolled"]["break_even_calls"])
+        schedule = report["results"]["CuTile/unrolled"]["against_bounded_loop"]
+        self.assertEqual(schedule["saving_ns"], -10)
+
+        original = path.read_text()
+        for malformed in (original.replace(DIGEST, "c" * 64), original.splitlines()[0],
+                          original.replace("80, 80", "80", 1)):
+            path.write_text(malformed)
+            with self.assertRaises(ValueError):
+                analyze_boundary.analyze(self.output)
+
+    def test_worker_control(self):
+        for order in workers.ORDERS:
+            lines = ["tasks,workers,mode,round,generation,policy,elapsed_ns"]
+            policies = workers.POLICIES[::-1] if order.startswith("reverse") else workers.POLICIES
+            for tasks in (17, 77):
+                for mode in ("resident", "fresh"):
+                    for iteration in range(40):
+                        first = iteration % 8
+                        for policy in policies[first:] + policies[:first]:
+                            elapsed = 99 if policy in ("tickets", "continuous") else 100
+                            if policy == "tickets" and mode == "fresh" and order == "forward2":
+                                elapsed = 100
+                            lines.append(f"{tasks},4,{mode},{iteration},{iteration % 2},{policy},{elapsed}")
+            path = self.output / f"workers-{order}.csv"
+            path.write_text("\n".join(lines))
+
+        results = workers.compare(self.output)
+        self.assertTrue(results["17/resident"]["tickets_improved"])
+        self.assertFalse(results["17/fresh"]["tickets_improved"])
+        self.assertTrue(results["77/fresh"]["continuous_improved"])
+
+        for malformed in (lines[:-1], [lines[0], lines[2], lines[1], *lines[3:]]):
+            path.write_text("\n".join(malformed))
+            with self.assertRaises(ValueError):
+                workers.compare(self.output)
 
 
 if __name__ == "__main__":
