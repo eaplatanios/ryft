@@ -79,6 +79,9 @@ CUDA device and uses its compute capability to construct the Mosaic GPU target. 
 to that device, `square(&input)` runs the compiled kernel. The assertion checks all 1,003 results against the host
 computation.
 
+Change `0..1003` to `0..1025` and run the example again. Four full tiles now cover the first 1,024 samples. Only one
+lane in the fifth tile writes a result.
+
 `Session::builder().kernel_compiler(binding)` selects Mosaic for the session. Use
 `CompilationOptions::with_kernel_compiler_binding` to select it for a single compilation. `MosaicGpuCustomCallAdapter`
 embeds the source in a `mosaic_gpu_v2` call. The CUDA PJRT plugin provides this handler, so the session needs no
@@ -323,7 +326,7 @@ instruction and the source locations of enclosing inline helper calls.
 
 From a Ryft checkout, run `cargo test -p ryft-mosaic --lib --features xla` to check lowering, serialization and the XLA
 adapter without a GPU. The [GPU checks][results] cover native compilation and execution. The
-[shared examples][experimental-kernels] include vector operations, reductions, matrix multiplication and copies.
+[earlier examples][experimental-kernels] include vector operations, reductions, matrix multiplication and copies.
 
 ## Further Reading
 
@@ -335,7 +338,8 @@ upstream ABI remains experimental.
 [decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
-[experimental-kernels]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/src/kernels/mod.rs
+[experimental-kernels]:
+  https://github.com/eaplatanios/ryft/blob/16620ac374eccd9a9c968bf43b10f51372a5369f/crates/experimental/src/kernels.rs
 [gpu]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/mod.rs
 [pallas]: https://docs.jax.dev/en/latest/pallas/index.html
 [results]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#checking-gpu-results
