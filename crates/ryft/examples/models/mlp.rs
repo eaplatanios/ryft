@@ -1,39 +1,45 @@
-//! Trains a small multi-layer perceptron with reverse-mode automatic differentiation.
+//! Trains a multilayer perceptron to learn XOR using reverse mode automatic differentiation.
 //!
 //! The model, its loss, and its training loop are written once over [`ArrayOperations`], which both homogeneous array
 //! values and array IR values implement. The default runner uses the transparent `ryft-core` reference array backend,
-//! and the `core-ir` runner trains the same model over array IR values with reference array members:
+//! and the `core-ir` runner trains the same model over array IR values with reference array members.
 //!
 //! ```sh
-//! cargo run -p ryft --no-default-features --example mlp
-//! cargo run -p ryft --no-default-features --example mlp -- core-ir
+//! cargo run -p ryft --no-default-features --example models_mlp
+//! cargo run -p ryft --no-default-features --example models_mlp -- core-ir
 //! ```
 //!
-//! Enabling `xla` adds XLA runners over XLA arrays (`xla`) and over array IR values with XLA array members (`xla-ir`):
+//! Enabling `xla` adds XLA runners over XLA arrays (`xla`) and over array IR values with XLA array members (`xla-ir`).
 //!
 //! ```sh
-//! cargo run -p ryft --features xla --example mlp -- xla
-//! cargo run -p ryft --features xla --example mlp -- xla-ir
+//! cargo run -p ryft --features xla --example models_mlp -- xla
+//! cargo run -p ryft --features xla --example models_mlp -- xla-ir
 //! ```
 //!
 //! If the crate is built with `cuda-12` or `cuda-13`, the XLA runner tries the corresponding CUDA PJRT plugin before
-//! falling back to the built-in XLA CPU plugin:
+//! falling back to the built-in XLA CPU plugin.
 //!
 //! ```sh
-//! cargo run -p ryft --no-default-features --features cuda-13 --example mlp -- xla
+//! cargo run -p ryft --no-default-features --features cuda-13 --example models_mlp -- xla
 //! ```
 //!
-//! Replace `cuda-13` with `cuda-12` to use the CUDA 12 plugin. All runners optimize the same two-layer MLP and XOR
-//! dataset. The differentiated closure takes only the model as its active argument; the dataset and loss scale are
-//! supplied separately as nondifferentiated runtime captures. The `parity` argument runs every available runner and
-//! checks that each array IR runner matches its homogeneous counterpart at every step:
+//! Replace `cuda-13` with `cuda-12` to use the CUDA 12 plugin. The `parity` mode checks that each array IR runner
+//! matches its homogeneous counterpart on the same backend, comparing each step's loss and the final predictions.
 //!
 //! ```sh
-//! cargo run -p ryft --features xla --example mlp -- parity
+//! cargo run -p ryft --features xla --example models_mlp -- parity
 //! ```
 
-use ryft::*;
+use std::error::Error;
 
+use ryft::{
+    Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayOperations, Context, DifferentiableOperation, Domain,
+    DotDimensionNumbers, EagerContext, LinearizationTracer, OneOperation, OperationProvider, Parameter, Parameterized,
+    Parameterwise, PartialEvaluationContext, ProgramError, ReductionKind, ReferenceFreezeOperation,
+    ReferenceMemberType, ReferenceNewOperation, ReverseModeDifferentiate, Value, Zero, differentiate_at,
+};
+
+/// A linear layer with a weight matrix and an optional bias vector.
 #[derive(Clone, Parameterized)]
 struct Linear<P: Parameter> {
     weights: P,
@@ -41,14 +47,13 @@ struct Linear<P: Parameter> {
 }
 
 impl<P: Parameter> Linear<P> {
-    fn new(weights: P, bias: Option<P>) -> Self {
-        Self { weights, bias }
-    }
-
+    /// Projects each row of the batch into the layer's output space.
     fn forward(&self, inputs: &P) -> Result<P, ProgramError>
     where
         P: ArrayOperations,
     {
+        // The first layer maps four rows of two XOR inputs to four rows of four hidden features. The bias
+        // has one entry per feature, so Ryft broadcasts it over the four rows.
         let outputs = inputs.dot(&self.weights, &DotDimensionNumbers::matmul())?;
         Ok(match &self.bias {
             Some(bias) => outputs + bias.clone(),
@@ -57,6 +62,7 @@ impl<P: Parameter> Linear<P> {
     }
 }
 
+/// A sequence of linear layers with a nonlinear activation between consecutive layers.
 #[derive(Clone, Parameterized)]
 struct Mlp<P: Parameter> {
     layers: Vec<Linear<P>>,
@@ -82,10 +88,12 @@ impl<P: Parameter> Mlp<P> {
 const STEP_COUNT: usize = 300;
 
 /// Result type used by backend adapters in this example.
-type ExampleResult<T> = Result<T, Box<dyn std::error::Error>>;
+type ExampleResult<T> = Result<T, Box<dyn Error>>;
 
 /// Computes the mean squared error of the MLP predictions.
 fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A, mean_scale: &A) -> Result<A, ProgramError> {
+    // Reverse mode starts from a scalar loss. Sum over the batch and output axes of the [4, 1] residuals
+    // after squaring them, then multiply by 1/4 to give each XOR example equal weight.
     let residuals = model.forward(inputs)? - targets.clone();
     Ok((residuals.clone() * residuals).reduce(&[0, 1], ReductionKind::Sum)? * mean_scale.clone())
 }
@@ -96,6 +104,8 @@ fn gradient_descent_step<A: ArrayOperations>(
     gradients: impl Into<Parameterwise<A, Mlp<A>>>,
     learning_rate: &A,
 ) -> Mlp<A> {
+    // Deriving `Parameterized` on both structs gives the gradients the same nested structure as the model.
+    // `Parameterwise` applies this update to each weight matrix and each bias that is present.
     (model.into() - gradients.into() * learning_rate.clone()).into_inner()
 }
 
@@ -136,7 +146,7 @@ where
 {
 }
 
-/// Full-precision results of one training run, which the `parity` mode compares across runners.
+/// Losses and predictions that the `parity` mode compares across runners.
 struct Training {
     /// Loss of the model before each gradient-descent step.
     losses: Vec<f64>,
@@ -169,16 +179,22 @@ where
 {
     let mut losses = Vec::with_capacity(STEP_COUNT);
     for step in 0..STEP_COUNT {
+        // Only the model is active. Captures supply the other runtime inputs to the loss without asking Ryft
+        // for their gradients. The same call gives us the loss at the current weights and its gradient.
         let (step_loss, gradients) = differentiate_at(model.clone())
             .in_context(context)
             .with_captures((inputs.clone(), targets.clone(), mean_scale.clone()))
             .value_and_gradient(|model, (inputs, targets, mean_scale)| loss(&model, &inputs, &targets, &mean_scale))?;
-        let step_loss =
-            read_values(&step_loss)?.first().copied().ok_or_else(|| format!("{backend} loss has no values"))?;
+
+        let &[step_loss] = read_values(&step_loss)?.as_slice() else {
+            return Err(format!("expected a scalar loss from `{backend}`").into());
+        };
         if step % 50 == 0 || step + 1 == STEP_COUNT {
             println!("{backend} step {step:>3}: loss = {step_loss:.6}");
         }
         losses.push(step_loss);
+
+        // Each loss above describes the model before the update. The final predictions use the updated weights.
         model = gradient_descent_step(model, gradients, &learning_rate);
     }
 
@@ -226,30 +242,12 @@ fn check_parity(
     Ok(())
 }
 
-/// Returns deterministic layer dimensions, weights, and optional biases shared by all runners.
-fn initial_layer_values() -> [(usize, usize, Vec<f32>, Option<Vec<f32>>); 2] {
-    [
-        (2, 4, vec![0.5, -0.4, 0.3, 0.2, -0.3, 0.6, 0.2, -0.5], Some(vec![0.1, -0.1, 0.05, 0.0])),
-        (4, 1, vec![0.4, -0.5, 0.3, 0.2], Some(vec![0.0])),
-    ]
-}
-
-/// Returns the four XOR input examples in row-major order.
-fn input_values() -> Vec<f32> {
-    vec![-1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0]
-}
-
-/// Returns the XOR targets in the output range centered around zero.
-fn target_values() -> Vec<f32> {
-    vec![-1.0, 1.0, 1.0, -1.0]
-}
-
-/// Runs MLP training with the `ryft-core` reference CPU array backend in `context`, over arrays lifted into the value
-/// family `A` by `lift` (e.g., array IR values) and read back to the host by `read_values`.
-fn run_core<A, C, ReadValues>(
+/// Builds the same model and dataset for each runner. `lift` converts a host array into the value type that
+/// `context` operates on, and `read_values` brings the losses and predictions back to the host.
+fn run<A, C, ReadValues>(
     backend: &str,
     context: &C,
-    lift: impl Fn(Array) -> A,
+    lift: impl Fn(Array) -> ExampleResult<A>,
     read_values: ReadValues,
 ) -> ExampleResult<Training>
 where
@@ -259,135 +257,96 @@ where
     <PartialEvaluationContext<C> as Domain>::Operation: DifferentiableOperation<PartialEvaluationContext<C>>,
     ReadValues: FnMut(&A) -> ExampleResult<Vec<f64>>,
 {
+    // Fix the initial weights so that each runner starts from the same point. The hidden layer expands
+    // each pair of inputs to four features and the output layer combines them into one prediction.
     let model = Mlp {
-        layers: initial_layer_values()
-            .into_iter()
-            .map(|(input_size, output_size, weights, bias)| {
-                let weights = lift(Array::matrix(input_size, output_size, weights)?);
-                let bias = bias.map(Array::vector).transpose()?.map(&lift);
-                Ok(Linear::new(weights, bias))
-            })
-            .collect::<Result<Vec<_>, ProgramError>>()?,
+        layers: vec![
+            Linear {
+                weights: Array::matrix(2, 4, vec![0.5f32, -0.4, 0.3, 0.2, -0.3, 0.6, 0.2, -0.5])?,
+                bias: Some(Array::vector(vec![0.1f32, -0.1, 0.05, 0.0])?),
+            },
+            Linear {
+                weights: Array::matrix(4, 1, vec![0.4f32, -0.5, 0.3, 0.2])?,
+                bias: Some(Array::vector(vec![0.0f32])?),
+            },
+        ],
     };
-    let inputs = lift(Array::matrix(4, 2, input_values())?);
-    let targets = lift(Array::matrix(4, 1, target_values())?);
-    let learning_rate = lift(Array::scalar(0.1f32)?);
-    let mean_scale = lift(Array::scalar(0.25f32)?);
+
+    // The derived traversal visits each weight matrix and bias while preserving the layer structure. Encode
+    // false as −1 and true as 1, so XOR is positive exactly when the signs of the two inputs differ.
+    let model = model.try_map_parameters(&lift)?;
+    let inputs = lift(Array::matrix(4, 2, vec![-1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])?)?;
+    let targets = lift(Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?)?;
+    let learning_rate = lift(Array::scalar(0.1f32)?)?;
+    let mean_scale = lift(Array::scalar(0.25f32)?)?;
+
     train(backend, context, model, inputs, targets, learning_rate, mean_scale, read_values)
 }
 
 /// Runs MLP training with the `ryft-core` reference CPU array backend over homogeneous arrays.
 fn run_core_arrays() -> ExampleResult<Training> {
-    run_core("core", &EagerContext::<Array, ArrayOperation<Array>>::new(), |array| array, |array| Ok(array.to_f64s()))
+    run("core", &EagerContext::<Array, ArrayOperation<Array>>::new(), Ok, |array| Ok(array.to_f64s()))
 }
 
 /// Runs MLP training with the `ryft-core` reference CPU array backend over array IR values.
 fn run_core_ir() -> ExampleResult<Training> {
     let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-    run_core("core-ir", &context, ArrayIrValue::Array, |value| match value {
-        ArrayIrValue::Array(array) => Ok(array.to_f64s()),
-        _ => Err("core-ir result is not an array".into()),
-    })
+    run(
+        "core-ir",
+        &context,
+        |array| Ok(ArrayIrValue::Array(array)),
+        |value| match value {
+            ArrayIrValue::Array(array) => Ok(array.to_f64s()),
+            _ => Err("core-ir result is not an array".into()),
+        },
+    )
 }
 
+/// Runs the same training loop on XLA arrays or on array IR values that contain XLA arrays.
 #[cfg(feature = "xla")]
-mod xla_backend {
-    use ryft::xla::{Array, Session, Value};
-    use ryft::{
-        ArrayType, DataType, DeviceMesh, Dimension, MeshAxis, MeshAxisType, Parameterized, ProjectedContext, Shape,
-        Sharding,
-    };
+fn run_xla(array_ir: bool) -> ExampleResult<Training> {
+    use ryft::ProjectedContext;
+    use ryft::xla::{PlacementOptions, Session, Value as XlaValue};
 
-    use super::{ExampleResult, Linear, Mlp, Training, initial_layer_values, input_values, target_values};
+    let session = Session::new()?;
+    println!("XLA platform: {}", session.target()?.platform_name());
 
-    /// Converts a slice of `f32` values into native-endian host bytes for PJRT transfer.
-    fn values_to_bytes(values: &[f32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_ne_bytes()).collect()
-    }
+    // `place` transfers each host array to the session's default device. The training loop reads back only
+    // scalar losses and the final predictions.
+    let upload = |array: Array| Ok(session.place(array, PlacementOptions::default())?);
 
-    /// Constructs a replicated `f32` array on the selected XLA device.
-    fn array(session: &Session, mesh: &DeviceMesh, dimensions: &[usize], values: &[f32]) -> ExampleResult<Array> {
-        let shape = Shape::new(dimensions.iter().copied().map(Dimension::Static).collect());
-        let r#type = ArrayType::new(DataType::F32, shape)
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), dimensions.len()))?;
-        Ok(Array::from_host_buffer(session, r#type, mesh.clone(), None, values_to_bytes(values))?)
-    }
-
-    /// Copies a replicated `f32` XLA array back to the host.
-    fn read_f32s(array: &Array) -> ExampleResult<Vec<f32>> {
-        let shard =
-            array.addressable_shards().next().ok_or_else(|| "xla result has no addressable shard".to_string())?;
-        let bytes = shard
-            .buffer()
-            .ok_or_else(|| "xla result shard has no materialized buffer".to_string())?
-            .copy_to_host(None)?
-            .r#await()?;
-        Ok(bytes.as_chunks::<{ size_of::<f32>() }>().0.iter().map(|bytes| f32::from_ne_bytes(*bytes)).collect())
-    }
-
-    /// Runs MLP training through XLA on the selected PJRT platform, over XLA arrays or, if `array_ir` is set, over
-    /// array IR values with XLA array members.
-    pub(super) fn run(array_ir: bool) -> ExampleResult<Training> {
-        // The session creates its own client on the best available platform, which is a CUDA GPU when a CUDA feature
-        // is enabled and a GPU is present, and the CPU otherwise.
-        let session = Session::new()?;
-        println!("XLA platform: {}", session.target()?.platform_name());
-        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto)?])?;
-
-        let model = Mlp {
-            layers: initial_layer_values()
-                .into_iter()
-                .map(|(input_size, output_size, weights, bias)| -> ExampleResult<_> {
-                    Ok(Linear::new(
-                        array(&session, &mesh, &[input_size, output_size], &weights)?,
-                        bias.map(|bias| array(&session, &mesh, &[output_size], &bias)).transpose()?,
-                    ))
-                })
-                .collect::<Result<_, _>>()?,
-        };
-        let inputs = array(&session, &mesh, &[4, 2], &input_values())?;
-        let targets = array(&session, &mesh, &[4, 1], &target_values())?;
-        let learning_rate = array(&session, &mesh, &[], &[0.1])?;
-        let mean_scale = array(&session, &mesh, &[], &[0.25])?;
-        if !array_ir {
-            return super::train(
-                "xla",
-                &ProjectedContext::new(session.clone()),
-                model,
-                inputs,
-                targets,
-                learning_rate,
-                mean_scale,
-                |array| Ok(read_f32s(array)?.into_iter().map(f64::from).collect()),
-            );
-        }
-
-        // Array IR values over XLA arrays train in the session-backed array IR session itself.
-        super::train(
+    // The session works with array IR values, which can also represent dimensions and references. Projecting
+    // the session onto arrays lets the same training loop work directly with XLA arrays.
+    if array_ir {
+        run(
             "xla-ir",
             &session,
-            model.map_parameters(Value::Array)?,
-            Value::Array(inputs),
-            Value::Array(targets),
-            Value::Array(learning_rate),
-            Value::Array(mean_scale),
+            |array| upload(array).map(XlaValue::Array),
             |value| match value {
-                Value::Array(array) => Ok(read_f32s(array)?.into_iter().map(f64::from).collect()),
+                XlaValue::Array(array) => Ok(array.copy_to_host()?.to_f64s()),
                 _ => Err("xla-ir result is not an array".into()),
             },
         )
+    } else {
+        run("xla", &ProjectedContext::new(session.clone()), upload, |array| Ok(array.copy_to_host()?.to_f64s()))
     }
 }
 
 /// Selects and runs the requested backend, or every available backend for `parity`.
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match std::env::args().nth(1).as_deref().unwrap_or("core") {
+fn main() -> ExampleResult<()> {
+    let mut arguments = std::env::args().skip(1);
+    let backend = arguments.next();
+    if let Some(extra) = arguments.next() {
+        return Err(format!("unexpected argument `{extra}`").into());
+    }
+
+    match backend.as_deref().unwrap_or("core") {
         "core" => run_core_arrays().map(|_| ()),
         "core-ir" => run_core_ir().map(|_| ()),
         #[cfg(feature = "xla")]
-        "xla" => xla_backend::run(false).map(|_| ()),
+        "xla" => run_xla(false).map(|_| ()),
         #[cfg(feature = "xla")]
-        "xla-ir" => xla_backend::run(true).map(|_| ()),
+        "xla-ir" => run_xla(true).map(|_| ()),
         #[cfg(not(feature = "xla"))]
         "xla" | "xla-ir" => Err("the XLA backends require building this example with the `xla` feature".into()),
         "parity" => {
@@ -396,14 +355,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             check_parity("core-ir", &core_ir, "core", &core)?;
             #[cfg(feature = "xla")]
             {
-                let xla = xla_backend::run(false)?;
-                let xla_ir = xla_backend::run(true)?;
+                let xla = run_xla(false)?;
+                let xla_ir = run_xla(true)?;
                 check_parity("xla-ir", &xla_ir, "xla", &xla)?;
             }
             Ok(())
         }
         backend => {
-            Err(format!("unknown backend `{backend}`; expected `core`, `core-ir`, `xla`, `xla-ir`, or `parity`").into())
+            Err(format!("unknown backend `{backend}`, expected `core`, `core-ir`, `xla`, `xla-ir`, or `parity`").into())
         }
     }
 }

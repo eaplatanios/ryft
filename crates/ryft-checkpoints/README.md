@@ -103,13 +103,14 @@ a time.
 
 ## Example
 
-The `examples/hugging_face.rs` example imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
+The [Hugging Face example][hugging-face] imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
 latest two, and reloads the last one. The run directory must be empty or absent so that the retention policy cannot
 delete checkpoints from a previous run. Run these commands from a Ryft checkout.
 
 ```sh
 hf download openai-community/gpt2 model.safetensors --local-dir gpt2
-cargo run --release -p ryft-checkpoints --example hugging_face -- gpt2/model.safetensors runs/gpt2
+cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_hugging_face -- \
+  gpt2/model.safetensors runs/gpt2
 ```
 
 In your own project, add `ryft` with `default-features = false` and `features = ["checkpoints"]`. The example uses host
@@ -186,6 +187,7 @@ Every checkpoint is a directory of named checkpointables that is finalized atomi
 checkpoints outside a training run and `save_checkpointables` to store additional named values (e.g., a JSON
 configuration).
 
+[hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 

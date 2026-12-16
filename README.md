@@ -186,13 +186,18 @@ launcher, XLA and CUDA 13 PJRT plugin. Check the [platform requirements][xla-sys
 
 ## Further Examples
 
-- The [multilayer perceptron][mlp] uses a generic training function and 300 steps of gradient descent. It shows how to
-  run the same computation on arrays and record it as an array program.
+- The [multilayer perceptron][mlp] learns XOR by differentiating a loss with respect to the model parameters. Its
+  `parity` mode compares the losses and predictions for arrays and array IR values on each backend.
+- The [Transformer benchmark][transformer-benchmark] compares eager execution with a compiled forward pass.
 - The [optimizer example][optimizer-example] uses AdamW to minimize a quadratic with a known solution.
+- The [Hugging Face example][hugging-face] imports a safetensors file, keeps the two most recent training checkpoints
+  and restores the latest one.
 - The [cuTile example][cutile-example] compares a kernel's host and GPU results.
 - The [kernel rules example][kernel-rules] uses a projected composite to differentiate a native kernel in an XLA trace.
-- The [paged attention example][paged-decode] uses a page table to read keys and values. It compares a fixed number
-  of loop iterations with a loop that stops at the last live page.
+- The [kernel selection example][kernel-selection] shows how Ryft selects an implementation on a CPU without a native
+  kernel compiler.
+- The [paged attention example][paged-decode] splits a sequence into page ranges, then merges the partial attention
+  results. Run it with `--fused` to see how one kernel can do both steps without storing intermediate arrays.
 - The [StableHLO matrix multiplication example][stablehlo-matmul] builds a matrix product operation directly in MLIR,
   compiles it through PJRT and checks the result on the CPU.
 
@@ -204,22 +209,24 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 
 [core-composites]: https://docs.rs/crate/ryft-core/latest/source/src/operations/composites/
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [experiments]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-experiments/README.md
+[hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [kernel-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#example
 [kernel-grid]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#specializing-a-grid
 [kernel-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
 [kernel-inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [kernel-loop]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
-[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
+[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
+[kernel-selection]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
 [kernels-compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [lib]: https://docs.rs/crate/ryft/latest/source/src/lib.rs
 [macros-parameters]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#parameters
-[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
 [optimizer-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-optimizers/README.md#example
 [optimizers-lib]: https://docs.rs/crate/ryft-optimizers/latest/source/src/lib.rs
-[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
 [ryft-checkpoints]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-checkpoints/README.md
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md
 [ryft-cuda]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md
@@ -234,7 +241,8 @@ differentiation and just-in-time compilation. That suggested **`rift`**. Since t
 [ryft-triton]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-triton/README.md
 [ryft-xla]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md
 [ryft-xla-sys]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md
-[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/stable_hlo_matmul.rs
+[stablehlo-matmul]: https://docs.rs/crate/ryft/latest/source/examples/mlir/stable_hlo_matmul.rs
+[transformer-benchmark]: https://docs.rs/crate/ryft/latest/source/examples/models/transformer_benchmark.rs
 [xla-accelerators]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#running-on-an-accelerator
 [xla-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla/README.md#example
 [xla-lowering-rules]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/rules.rs

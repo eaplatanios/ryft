@@ -1,27 +1,28 @@
-//! Imports the arrays of a Hugging Face safetensors checkpoint and keeps step checkpoints of a training run that starts
-//! from them.
+//! Imports a Hugging Face safetensors file into Ryft, saves three checkpoints, and restores the most recent one.
+//! The example keeps the parameters fixed so you can inspect how the saved steps and their metrics change.
 //!
 //! Start with an empty or missing run directory and a single `model.safetensors` file. For example, download GPT-2 from
 //! the Hugging Face Hub and save three steps under `runs/gpt2`.
 //!
 //! ```sh
 //! hf download openai-community/gpt2 model.safetensors --local-dir gpt2
-//! cargo run --release -p ryft-checkpoints --example hugging_face -- gpt2/model.safetensors runs/gpt2
+//! cargo run --release -p ryft --no-default-features --features checkpoints --example checkpoints_hugging_face -- \
+//!   gpt2/model.safetensors runs/gpt2
 //! ```
 //!
-//! The example imports every array of the file into a map from array names to host arrays. A model can describe its
-//! parameters as a struct that derives [`Parameterized`](ryft_core::Parameterized) and use an
-//! [`Importer`](ryft_checkpoints::Importer) to map stored names to parameters and decode packed arrays.
+//! Here the parameter structure is a map from stored names to host arrays. A model can instead derive
+//! [`Parameterized`](ryft::Parameterized) on a struct and use an [`Importer`](ryft::checkpoints::Importer) to map
+//! stored names to parameters and decode packed arrays.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 
-use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-use ryft_checkpoints::{
+use ryft::checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
+use ryft::checkpoints::{
     ArraySpecification, Checkpoint, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
-use ryft_core::{Array, ArrayType};
+use ryft::{Array, ArrayType};
 
 // TODO(eaplatanios): Review this module.
 
@@ -29,7 +30,7 @@ use ryft_core::{Array, ArrayType};
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments = std::env::args().collect::<Vec<_>>();
     let [_, model_path, run_directory] = arguments.as_slice() else {
-        return Err("usage: hugging_face <model.safetensors> <run directory>".into());
+        return Err("usage: checkpoints_hugging_face <model.safetensors> <run directory>".into());
     };
     let (model_path, run_directory) = (model_path.as_str(), run_directory.as_str());
 
@@ -44,21 +45,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("{:<48} {:<5} {:?}", array.name(), array.data_type().to_string(), array.shape());
     }
 
-    // Each specification names a stored array and gives its expected type. `import_arrays` reads and checks one array
-    // at a time. The last function keeps it on the host here, but could upload it to an accelerator instead.
+    // The map key names a parameter in Ryft. Its specification names the source tensor and the type we expect to
+    // read. Using the same name for both preserves the checkpoint's names, even when they contain dots.
     let specifications = checkpoint
         .arrays()
         .iter()
         .map(|array| (array.name().to_string(), ArraySpecification::new(array.name(), array.array_type())))
         .collect::<BTreeMap<_, _>>();
+
+    // `import_arrays` reads and checks one tensor at a time. The last closure chooses where each validated array
+    // lives. Returning it directly keeps it on the host.
     let state: BTreeMap<String, Array> = import_arrays(
         specifications,
         |specification| checkpoint.read(specification.name()),
         |_path, array| Ok::<_, CheckpointError>(array),
     )?;
 
-    // A training checkpointer keeps one checkpoint per saved step in the run directory. Its policies decide which steps
-    // are saved and which checkpoints are kept, and every checkpoint is finalized atomically.
+    // Saving and retention are separate decisions. The default policy saves every step. Once step 3 is committed,
+    // `LatestN` keeps steps 2 and 3 and removes step 1, regardless of the recorded loss.
     let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
     let mut checkpointer = Checkpointer::new(run_directory, Context::default(), options)?;
 
@@ -69,10 +73,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("saved the checkpoint of step {step}");
         }
     }
-    drop(state);
 
-    // The abstract state has the same structure as the saved state, with an array type for each parameter. Passing
-    // `None` for the step loads the latest checkpoint.
+    // Release the imported arrays before allocating the restored ones. Ryft can rebuild the same map from its
+    // abstract state, which has an `ArrayType` in place of each `Array`. Passing `None` selects the latest step.
+    drop(state);
     let abstract_state = checkpoint
         .arrays()
         .iter()

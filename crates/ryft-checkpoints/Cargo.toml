@@ -52,7 +52,3 @@ tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
 metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
-
-[[example]]
-name = "hugging_face"
-required-features = ["safetensors"]

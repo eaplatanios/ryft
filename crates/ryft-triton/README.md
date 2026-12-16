@@ -373,7 +373,7 @@ The separate `kernels::tuning::test_triton_on_cuda` test compares schedules with
 numerical result and includes host readback in its timings. Those timings cannot rank different backends.
 
 [cuda-adapter]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#xla-integration
-[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [loop]:

@@ -195,7 +195,7 @@ model-agnostic. The Muse-specific per-role mapping:
 ## 3. Target `ryft` Implementation (deltas from the Gemma 4 plan)
 
 Written in the current idiom (generic `A: ArrayOperations`, per
-[crates/ryft/examples/mlp.rs](../ryft/examples/mlp.rs)); the same caveats as
+[crates/ryft/examples/models/mlp.rs](../ryft/examples/models/mlp.rs)); the same caveats as
 [gemma_4_plan.md §3](gemma_4_plan.md) apply — helpers like `constant_like`/`slice_axis` are
 R2/M1 conveniences, and the model crate does not exist yet. Components identical to the Gemma
 plan (`rms_norm`, `apply_rope`, `logsumexp`, loss, `train_step`, driver) are not repeated.
@@ -424,4 +424,4 @@ amax tracker) are tracked in the Gemma plan §4.2 and apply here identically.
   core a single call.
 - [crates/ryft-core/src/operations/exponential.rs](src/operations/exponential.rs) — the
   `Logistic` primitive underlying both SwiGLU and the attention output gate.
-- [crates/ryft/examples/mlp.rs](../ryft/examples/mlp.rs) — the training-loop idiom §3 follows.
+- [crates/ryft/examples/models/mlp.rs](../ryft/examples/models/mlp.rs) — the training-loop idiom §3 follows.

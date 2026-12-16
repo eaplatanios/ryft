@@ -21,6 +21,8 @@ use crate::{
 
 use super::conversion_error;
 
+// TODO(eaplatanios): Review this module.
+
 /// Agrees on ownership before writing disjoint ranges, then waits for every writer before publication.
 pub(super) fn save(
     directory: &CheckpointPath,

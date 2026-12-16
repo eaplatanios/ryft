@@ -655,11 +655,11 @@ RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
 [capture]: https://docs.rs/ryft-cuda/latest/ryft_cuda/struct.CudaKernelGraph.html#method.capture
 [cutile-ir]: https://crates.io/crates/cutile-ir
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
-[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
-[example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [graph-memory]:
   https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#physical-memory-footprint
 [launch]: https://github.com/NVIDIA/cuda-tile

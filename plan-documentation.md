@@ -53,20 +53,21 @@ Use [Cargo metadata](Cargo.toml) to enumerate packages, targets, features and RE
 on every documentation build. The workspace has 15 publishable libraries and three internal members. The
 [facade](crates/ryft/src/lib.rs) exports core APIs, macros and the `core`, `macros` and `kernels` namespaces.
 Its default `xla` feature adds `xla`, `mlir` and `pjrt`. The `cutile` feature adds `cuda` and turns on XLA.
-Models, checkpoints and optimizers are separate dependencies. Document these paths as they ship. A change to
-the facade deserves its own API review.
+The `checkpoints` and `optimizers` features expose their respective crates through the facade. The
+[Hugging Face example](crates/ryft/examples/checkpoints/hugging_face.rs) needs only `checkpoints`. Models use a
+separate dependency. Document these paths as they ship. A change to the facade deserves its own API review.
 
 Use the built-in `Array` for small, transparent examples. It executes eagerly and supports tracing and program
 interpretation. XLA adds device arrays, lowering, compilation and execution. The
-[MLP example](crates/ryft/examples/mlp.rs) exercises two backends with two value representations each.
+[MLP example](crates/ryft/examples/models/mlp.rs) exercises two backends with two value representations each.
 The array IR representations let a program also carry dimensions and references. XLA on the CPU and built-in
 arrays on the same machine still take different paths.
 
-Keep the distinction between examples and products clear. [Paged decode](crates/ryft/examples/paged_decode/main.rs)
-demonstrates two attention kernels. The [Mini importer](crates/ryft-models/src/inkling2/importer.rs) reads
-decoder parameters into FP32 masters and skips the vision tower. The [trainer](crates/ryft-experiments/src/inkling2.rs)
-runs supervised updates and checkpoints. Document each at its actual boundary. The [inference engine](plan-inference.md)
-has its own implementation and acceptance plan.
+Keep the distinction between examples and products clear.
+[Paged decode](crates/ryft/examples/kernels/paged_decode/main.rs) demonstrates two attention kernels. The
+[Mini importer](crates/ryft-models/src/inkling2/importer.rs) reads decoder parameters into FP32 masters and skips the
+vision tower. The [trainer](crates/ryft-experiments/src/inkling2.rs) runs supervised updates and checkpoints. Document
+each at its actual boundary. The [inference engine](plan-inference.md) has its own implementation and acceptance plan.
 
 ## 2. READMEs
 
@@ -168,10 +169,10 @@ start with either one.
 | [`ryft`](README.md) | Evaluate and trace `energy`, compute its gradient and compile a batched version with XLA. Check one energy per recording. | Show how the same function works on arrays and tracers and how `batch` composes with `jit`. Link to the core and XLA examples for details. |
 | [`ryft-core`](crates/ryft-core/README.md) | Evaluate, trace, differentiate and batch one sum of squares. Check the replay on a new vector and the gradient against `2x`. | Explain how capability bounds let arrays and tracers use the same function. Compare reducing a matrix directly with mapping over its rows. |
 | [`ryft-macros`](crates/ryft-macros/README.md) | Introduce the [seven macros](crates/ryft-macros/src/lib.rs) by input and purpose. Group examples under Parameters, Operations, Kernels, Documentation and Sources. | Explain how Ryft preserves the layer's structure in its gradients, forwards operations and projects capabilities. Check both kernel entry points, the rendered diagram and which edits change the digest. |
-| [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/cutile_kernel.rs) and [paged attention](crates/ryft/examples/paged_decode/main.rs). |
+| [`ryft-kernels`](crates/ryft-kernels/README.md) | Keep `square_samples`, including the five values, padding, masked store and checked vector. | Preserve the tile table, definition diagram, verification budget and two execution paths. Follow with blocked multiplication, [cuTile](crates/ryft/examples/kernels/cutile.rs) and [paged attention](crates/ryft/examples/kernels/paged_decode/main.rs). |
 | [`ryft-xla`](crates/ryft-xla/README.md) | Place three recordings on the CPU and run `energy` through one dispatcher. Change the data, then the shape. Check energies, hits and misses. | Follow the array and the [compiled function](crates/ryft-xla/src/compilation/mod.rs) to the same device. Explain placement, lowering, specialization, session caching and readback. |
 | [`ryft-optimizers`](crates/ryft-optimizers/README.md) | Minimize the existing quadratic with AdamW and check how close both parameters get to three. | Follow gradient, update, parameters and optimizer state through one step. Link to [schedules](crates/ryft-optimizers/src/schedules.rs) and the training loop. |
-| [`ryft-checkpoints`](crates/ryft-checkpoints/README.md) | Save and reload a small parameter structure in a temporary directory and assert equality. List `tempfile` and the chosen array and format dependencies. | Show parameter paths and what a successful save commits. Follow with [training checkpoints](crates/ryft-checkpoints/src/training) and the optional [remote importer](crates/ryft-checkpoints/examples/hugging_face.rs). |
+| [`ryft-checkpoints`](crates/ryft-checkpoints/README.md) | Save and reload a small parameter structure in a temporary directory and assert equality. List `tempfile` and the chosen array and format dependencies. | Show parameter paths and what a successful save commits. Follow with [training checkpoints](crates/ryft-checkpoints/src/training) and the optional [Hugging Face example](crates/ryft/examples/checkpoints/hugging_face.rs). |
 | [`ryft-models`](crates/ryft-models/README.md) | Use a seeded [reduced decoder](crates/ryft-models/src/inkling2/configuration.rs) and check the logits for a short sequence. | Follow token IDs through repeated layer visits to a prediction. Distinguish a reduced fixture from [importing the release](crates/ryft-models/examples/inkling2_import.rs). |
 | [`ryft-cuda`](crates/ryft-cuda/README.md) | Construct and validate a typed kernel artifact on the host. Identify which launch arguments it expects. | Explain the ABI, module ownership and completion. Connect the optional [cuTile compiler](crates/ryft-cuda/src/kernels/cutile/mod.rs) to the same launch path. |
 | [`ryft-triton`](crates/ryft-triton/README.md) | Define and verify a complete kernel before selecting a target. Show exactly which operation requires a compiler-enabled archive. | Trace admission, lowering, artifact validation and runtime selection. Keep native compiler and deployment limitations visible. |
@@ -203,8 +204,8 @@ in the contributor path.
 - Replace the missing `plan-pallas.md` references in Mosaic and the experimental package with the substantive
   qualification rules and tests. Preserve the constraints they referred to. Keep the kernel README's accurate
   description of traced calls and its explanation of derivative rules.
-- Replace the Astro, MDX and deleted workflow instructions in `CONTRIBUTING.md` with commands that exist at the
-  time the change lands. Add deployment instructions only when publication is enabled.
+- Keep the [contributor instructions](CONTRIBUTING.md#adding-a-runnable-example) aligned with Cargo's example
+  targets. Add deployment instructions only when publication is enabled.
 
 ## 3. Training a Network on XOR
 
@@ -400,7 +401,7 @@ model. The two calls to `copy_to_host` make the cost of inspecting results visib
 can make the host wait on every step. This example exercises eager XLA operations. Just-In-Time Compilation
 moves the whole step into a compiled function and keeps logging outside it.
 
-End with **Further Examples**. Link to the [MLP program](crates/ryft/examples/mlp.rs) for a generic training
+End with **Further Examples**. Link to the [MLP program](crates/ryft/examples/models/mlp.rs) for a generic training
 function, plain arrays and array IR values. It uses its own 300-step gradient descent loop. Link to
 [the optimizer crate](crates/ryft-optimizers/README.md) to change the update rule and to Architecture and
 Extension Points for the interfaces behind the example.
@@ -452,7 +453,7 @@ where they prevent a concrete misunderstanding.
 |---|---|---|---|
 | Parameter Structures | Derive `Parameterized`, inspect leaf paths, map and filter parameters and use `Parameterwise` arithmetic. Locate the four gradient arrays in the [XOR model](#3-training-a-network-on-xor). | Built-in | 2a |
 | Backends and Contexts | Compare eager and traced execution. Infer the context from inputs, then use `in_context` when inference is insufficient, including an example with no inputs. | Both | 2a |
-| Writing Backend-Independent Code | Move the forward pass behind `A: ArrayOperations`. Explain why a generic transform needs more bounds using `TrainingDomain` in `mlp.rs`. | Both | 2b |
+| Writing Backend-Independent Code | Move the forward pass behind `A: ArrayOperations`. Explain why a generic transform needs more bounds using `TrainingDomain` in `models/mlp.rs`. | Both | 2b |
 | Errors and Operators | Compare an invalid fallible call with the operator form. Explain ownership, clones, panics, a poisoned tracer and where the error surfaces. | Built-in | 2a |
 | Transforms and Programs | Use `trace`, read the program, call `interpret` and compare with eager results. Compose a second transform and find the new inputs. | Built-in | 2b |
 | Arrays and Array IR Values | Repeat a computation with `ArrayIrValue` and `ryft::xla::Value`. Show when dimensions and references must travel with arrays. | Both | 3 |
@@ -569,7 +570,7 @@ where they prevent a concrete misunderstanding.
 | Glossary | Give each Ryft term a short definition, an example and a link to the guide or contract that introduces it. | Reference | 2a |
 | Sharp Edges | Reproduce and correct common mistakes with moves, contexts, shape specialization, synchronization, random state, effects and donation. | Reference | 3 |
 | Crates | Find a crate by task. Inspect dependencies, feature gates, README and API links. Distinguish public libraries and contributor tools. | Reference | 2b |
-| Low-Level Bindings | Follow `stable_hlo_matmul.rs` from an MLIR context through StableHLO and PJRT to checked host values. Show which resources must outlive each call. | Reference | 4 |
+| Low-Level Bindings | Follow `mlir/stable_hlo_matmul.rs` from an MLIR context through StableHLO and PJRT to checked host values. Show which resources must outlive each call. | Reference | 4 |
 | API Reference | Choose the API for the displayed commit or a released package. Expose coverage, feature profile and the complete downloadable reference. | Reference | 2b |
 
 ## 5. Architecture and extension points
@@ -777,7 +778,7 @@ masking even when a target cannot admit it.
 
 | Path | What to show | Evidence required for a device example |
 |---|---|---|
-| cuTile | [`cutile_kernel.rs`](crates/ryft/examples/cutile_kernel.rs), `ryft` features `cutile` and `cuda-13`, `CuTileCustomCallAdapter` and the CUDA runtime. The [Rust lowering](crates/ryft-cuda/README.md) uses CUDA 13.3 or newer `tileiras`, matching `ptxas` and `libnvvm`. Show `RYFT_CUTILE_TILEIRAS` for explicit selection. Python is unnecessary. | Record tool and device identities. Compile and launch, then compare with the interpreter. Keep loading a precompiled image separate from installing a compiler. |
+| cuTile | [`kernels/cutile.rs`](crates/ryft/examples/kernels/cutile.rs), `ryft` features `cutile` and `cuda-13`, `CuTileCustomCallAdapter` and the CUDA runtime. The [Rust lowering](crates/ryft-cuda/README.md) uses CUDA 13.3 or newer `tileiras`, matching `ptxas` and `libnvvm`. Show `RYFT_CUTILE_TILEIRAS` for explicit selection. Python is unnecessary. | Record tool and device identities. Compile and launch, then compare with the interpreter. Keep loading a precompiled image separate from installing a compiler. |
 | Triton | [`ryft-triton`](crates/ryft-triton/README.md), a compiler-enabled native archive for the target, `TritonCustomCallAdapter` and the matching CUDA or ROCm launch path. Start with static dense F32 inputs. | Verify the specific target, compilation and actual hardware result separately. Validate each architecture and runtime combination before advertising it. |
 | Mosaic GPU | [`ryft-mosaic`](crates/ryft-mosaic/README.md), its GPU target, `MosaicGpuCustomCallAdapter` and PJRT execution. Label the path experimental. | Require a compatible GPU and matching plugin. Keep compiler-specific extension operations on the dedicated page. |
 
@@ -785,7 +786,7 @@ Follow the [staging API](crates/ryft-xla/src/kernels/staging.rs) used in the pro
 kernel call can use a session binding. The cuTile example demonstrates `context.call_kernel`. Show the
 appropriate `context.stage_kernel_with_*` method for custom derivatives or a pure fallback. A device comparison must
 verify that a fallback did not satisfy the test. Extend the lesson with
-[paged decode](crates/ryft/examples/paged_decode/main.rs).
+[paged decode](crates/ryft/examples/kernels/paged_decode/main.rs).
 A zero query gives equal weights to 19 live values. The result `(16 × 1 + 3 × 20) / 19 = 4` lets a reader
 check the page table, tail mask and split reduction independently of timing.
 

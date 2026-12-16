@@ -301,7 +301,7 @@ for the Mosaic GPU compiler. The [Mosaic GPU contract][xla-sys-mosaic] describes
 upstream ABI remains experimental.
 
 [authoring]: https://docs.rs/crate/ryft-mosaic/latest/source/src/kernels/gpu/authoring.rs
-[decoder]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[decoder]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [experimental-kernels]:

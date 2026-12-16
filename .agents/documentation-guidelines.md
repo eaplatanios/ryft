@@ -23,6 +23,9 @@ code comments. Preserve the documented contract, technical rationale, and links 
   documentation on the trait or implementing type, and explain implementation mechanics and invariants with ordinary
   code comments (i.e., `//`) at the beginning of the implementation or relevant method body.
 - Prefer descriptive documentation that explains semantics and edge cases and includes examples where appropriate.
+- In runnable examples, use code comments to teach Ryft concepts where the reader encounters them. Follow a concrete
+  value through the important steps, explaining why each step matters and what the reader can expect to observe.
+  Leave self-explanatory Rust statements uncommented.
 - Write module overviews in the explanatory style of `ryft-core`'s arrays, programs, and compilation modules. Lead
   with the module's purpose, then explain its conceptual model, ownership relationships, lifecycle, and entry points
   as applicable, linking to the APIs that implement them.

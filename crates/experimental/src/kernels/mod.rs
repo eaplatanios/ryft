@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use crate::tests::cuda_compute_capability;
 
-#[path = "../../../ryft/examples/paged_decode/kernels.rs"]
+#[path = "../../../ryft/examples/kernels/paged_decode/kernels.rs"]
 mod attention;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod attention_xla;

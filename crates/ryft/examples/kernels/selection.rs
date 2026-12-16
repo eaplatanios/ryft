@@ -1,8 +1,9 @@
-//! Qualifies two alternative ways to double an input against ordinary XLA. This example intentionally
-//! uses a CPU session without a native kernel compiler. Both definitions can run on the portable interpreter.
-//! The report explains why the published CPU executable uses the ordinary reference.
+//! Compares two kernels for doubling a vector with an ordinary XLA addition. Both kernels run in the host
+//! interpreter. The CPU session has no native kernel compiler, so [`KernelTuner`] selects the XLA addition.
 //!
-//! `cargo run -p ryft --example kernel_selection`
+//! ```sh
+//! cargo run -p ryft --example kernels_selection
+//! ```
 
 use std::error::Error;
 use std::sync::atomic::AtomicBool;
@@ -11,9 +12,11 @@ use std::time::Duration;
 use ryft::kernels::{KernelCatalog, KernelNumerics, KernelRequest};
 use ryft::xla::{
     CompilationOptions, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget, PreparedKernel, Session,
+    Value,
 };
 use ryft::{Add, Array, ArrayType, ParameterProjection, Typed, kernel};
 
+/// Doubles each element by adding the vector to itself.
 #[kernel]
 fn double(
     #[input(data_type = F32, rank = 1)] input: &Array,
@@ -23,6 +26,7 @@ fn double(
     output.store(x + x);
 }
 
+/// Implements the same operation with a scalar multiplier.
 #[kernel]
 fn scale(
     #[input(data_type = F32, rank = 1)] input: &Array,
@@ -31,21 +35,27 @@ fn scale(
     output.store(input.load() * 2.0f32);
 }
 
+/// Prepares the alternatives once and submits two requests using the selected executable.
 fn main() -> Result<(), Box<dyn Error>> {
     let session = Session::builder().plugin(ryft::pjrt::load_cpu_plugin()?).build()?;
     let mesh = session.mesh([])?;
     let environment = session.kernel_environment(&mesh)?;
 
-    // Use the generated binder to declare a single public contract for independently authored definitions.
+    // On host arrays the generated functions interpret the kernels. This checks their arithmetic independently
+    // of whether the device can compile them.
     let input = Array::vector(vec![-3.0f32, 0.0, 2.0])?;
     let expected = Array::vector(vec![-6.0f32, 0.0, 4.0])?;
     assert_eq!(double(&input)?, expected);
     assert_eq!(scale(&input)?, expected);
+
+    // Specialization fixes the input type, including the vector length. The binder describes what a caller sees,
+    // so both implementations can share one contract even though their instructions differ.
     let (sum, binder) = double::specialize(&input.r#type())?;
     let product = scale::definition(&input.r#type())?;
     let contract = binder.contract("double", 1, environment, KernelNumerics::Exact)?;
 
-    // On a supported device supply each kernel's compiler binding in its own compilation options.
+    // XLA can lower the ordinary addition directly. An explicit kernel also needs a compiler binding in its
+    // compilation options. Leaving those bindings out lets us see the reasons for rejection in the report.
     let compilation = CompilationOptions::new(mesh);
     let reference = KernelRegion::new("ordinary", compilation.clone(), |inputs| {
         let inputs = inputs.project_parameters::<ArrayType>()?;
@@ -55,6 +65,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         KernelRegion::kernel("add", compilation.clone(), &sum),
         KernelRegion::kernel("multiply", compilation, &product),
     ];
+
+    // Try up to three candidates with one warmup and five timed calls each. The expected output gives the tuner
+    // an independent check on the reference as well as the alternatives.
     let budget = KernelTuningBudget::new(3, 1, 5, Duration::from_secs(30))?;
     let options = KernelSelectionOptions::new(budget, b"doubling-v1").with_expected(vec![vec![expected.clone()]]);
     let mut catalog = KernelCatalog::new(0);
@@ -69,6 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &mut catalog,
         1,
     )?;
+
     for candidate in report.candidates() {
         if let Some(reason) = candidate.rejection() {
             println!("Skipped {} at {} because {reason}", candidate.name(), candidate.location());
@@ -76,11 +90,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     println!("Selected {}", report.winner());
 
-    // Selection and submission need no tracing closure, compiler or tuning pass.
+    // Each request asks for generation 1 and one active work item. The catalog can reuse the prepared executable
+    // without tracing again. Waiting on the submission gives us device outputs to read back.
     for _ in 0..2 {
         let selected = catalog.select(&contract, KernelRequest::new(1, 1))?;
         let outputs = selected.submit(vec![input.clone()], PreparedKernel::submit_host)?.r#await()?;
-        let actual = outputs[0].as_array().unwrap().copy_to_host()?;
+        let [Value::Array(output)] = outputs.as_slice() else {
+            return Err("expected one output array".into());
+        };
+        let actual = output.copy_to_host()?;
         assert_eq!(actual, expected);
         println!("{actual}");
     }

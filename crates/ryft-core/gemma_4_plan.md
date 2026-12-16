@@ -194,7 +194,7 @@ The transform stack was rebuilt around a single builder entry point:
 `differentiate_at(primal).with_captures(..).with_auxiliary_output().value_and_gradient(f)`
 (likewise `.jvp`, `.linearize`, `.vjp`, `.gradient`, `.jacobian_forward`, `.jacobian_reverse`,
 `.hessian`), with nondifferentiated runtime captures as a first-class concept — see
-[crates/ryft/examples/mlp.rs](crates/ryft/examples/mlp.rs) for the canonical usage.
+[crates/ryft/examples/models/mlp.rs](../ryft/examples/models/mlp.rs) for the canonical usage.
 
 | Capability | Used by | State | Notes |
 |---|---|---|---|
@@ -378,7 +378,7 @@ With the primitives done, the remaining work re-scopes to five focused phases:
   gradients, state, hyper)`, `clip_by_global_norm(gradients, max_norm)`, and a cosine/linear
   learning-rate schedule helper. Pure functions over parameter trees; every ingredient
   (`reduce`, `sqrt`, `min`, elementwise ops, `map_parameters`) exists. Follow the shape of
-  `gradient_descent_step` in [crates/ryft/examples/mlp.rs](crates/ryft/examples/mlp.rs).
+  `gradient_descent_step` in [crates/ryft/examples/models/mlp.rs](../ryft/examples/models/mlp.rs).
 - **R2 — Model crate + NN helpers.** Create `crates/ryft-models` with `common::nn` (RMSNorm,
   RoPE, GeGLU, `softmax`/`logsumexp`, one-hot/`take_along_axis` conveniences) written against
   the `ArrayOperations` bundle so they run eagerly on the reference backend, eagerly on XLA,
@@ -401,7 +401,7 @@ With the primitives done, the remaining work re-scopes to five focused phases:
 ## 3. Target `ryft` Model Implementation
 
 The code below is written in the **current** `ryft` idiom, modeled on
-[crates/ryft/examples/mlp.rs](crates/ryft/examples/mlp.rs): model code is generic over a value
+[crates/ryft/examples/models/mlp.rs](../ryft/examples/models/mlp.rs): model code is generic over a value
 type `A: ArrayOperations` (the capability bundle in
 [crates/ryft-core/src/arrays/operations.rs](crates/ryft-core/src/arrays/operations.rs)),
 so the same functions run eagerly on the reference `Array` backend, eagerly op-by-op on
@@ -884,12 +884,9 @@ pub fn loss<A: ArrayOperations>(
 }
 ```
 
-The training step follows the MLP example's pattern exactly: the model is the only active
-(differentiated) argument, and the batch rides along as nondifferentiated runtime captures.
-The bounds on `A` are the same ones `train` in
-[crates/ryft/examples/mlp.rs](crates/ryft/examples/mlp.rs) states —
-`A: ArrayOperations` with `A::ExecutionDomain: ReverseModeDifferentiate` and
-`LinearizationTracer<A::ExecutionDomain>: ArrayOperations`.
+As in the [MLP example](../ryft/examples/models/mlp.rs), differentiate only with respect to the model and pass the
+batch as runtime captures. The example passes an explicit context `C` to `train` and requires `TrainingDomain<A>` on
+that context and `ArrayOperations` on `LinearizationTracer<C>`. The sketch below uses the array's execution domain.
 
 ```rust
 // crates/ryft-models/src/gemma_4/train.rs
@@ -904,16 +901,15 @@ where
     A::ExecutionDomain: ReverseModeDifferentiate<Operation: From<OneOperation<ArrayType>>> + Zero<A>,
     LinearizationTracer<A::ExecutionDomain>: ArrayOperations,
 {
-    // 1. Loss and gradients: the model is the active argument; the batch is captured.
+    // Differentiate the loss with respect to the model and capture the batch as runtime inputs.
     let (loss_value, gradients) = differentiate_at(model.clone())
         .with_captures((batch.tokens.clone(), batch.positions.clone(), batch.loss_mask.clone()))
         .value_and_gradient(|model, (tokens, positions, loss_mask)| {
             loss(config, &model, &tokens, &positions, &loss_mask)
         })?;
 
-    // 2. Clip-by-global-norm, then AdamW (both R1; pure functions over `Parameterized` trees,
-    //    built with `map_parameters` / `into_parameters` like `gradient_descent_step` in the
-    //    MLP example).
+    // Clip the gradient tree before applying AdamW. As in the MLP example's `gradient_descent_step`,
+    // each gradient leaf corresponds to one parameter of the model.
     let gradients = clip_by_global_norm(gradients, hyper.max_global_norm)?;
     let (model, optimizer_state) = adamw_step(model, gradients, optimizer_state, hyper)?;
 
@@ -938,7 +934,7 @@ use ryft_models::gemma_4::{AdamWHyper, AdamWState, Gemma4Config, Gemma4Params, t
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Gemma4Config::e2b();
 
-    // PJRT client + mesh, following the mlp.rs xla_backend setup (CUDA plugin with CPU fallback).
+    // Choose the CUDA plugin when available, fall back to the CPU, and build the mesh from the client devices.
     let (plugin, client_options) = load_xla_plugin()?;
     let client = plugin.client(client_options)?;
     let mesh = single_axis_mesh(&client)?; // LogicalMesh::new(vec![MeshAxis::new("data", n, MeshAxisType::Auto)?])?
@@ -1786,6 +1782,6 @@ A consolidated list of every external source cited in this document, grouped by 
 - [`crates/ryft-xla/src/compilation.rs`](crates/ryft-xla/src/compilation.rs) and
   [`crates/ryft-xla/src/eager.rs`](crates/ryft-xla/src/eager.rs) — XLA compile/stage/jit
   surface and eager op-by-op dispatch with the shared executable cache.
-- [`crates/ryft/examples/mlp.rs`](crates/ryft/examples/mlp.rs) — the canonical end-to-end
+- [`crates/ryft/examples/models/mlp.rs`](../ryft/examples/models/mlp.rs) — the canonical end-to-end
   training example whose idioms §3 follows (generic `A: ArrayOperations` model code,
   `differentiate_at(..).with_captures(..).value_and_gradient(..)`, dual core/XLA runners).

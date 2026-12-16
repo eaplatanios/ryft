@@ -52,7 +52,7 @@ separately from the adapter tests.
 
 The [additional cases](src/kernels/qualification.rs) cover a loop independent of private scratch, the same loop
 with a disabled branch or empty unroll, two 67-element copies in one batch, `argmax`, a dynamic cache update,
-[paged attention](../ryft/examples/paged_decode/kernels.rs) and a bounded `while` loop. The eight source cases
+[paged attention](../ryft/examples/kernels/paged_decode/kernels.rs) and a bounded `while` loop. The eight source cases
 have six distinct semantic keys. The attention tests compare the three `F32` outputs and the final `BF16` merge
 with a scalar calculation. They exercise 16, 32 and 64 tokens per page, indirect and repeated pages, empty splits
 and NaNs outside the live tokens. For the remaining cases, every output bit must match.

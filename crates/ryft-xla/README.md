@@ -223,7 +223,7 @@ let program = trace_with_context(|_, x| function.call(x), ArrayType::scalar(Data
 println!("{}", program.into_flat_program().jvp()?);
 ```
 
-Run `cargo run -p ryft --example kernel_rules` from a Ryft checkout. It needs the default `xla` feature and
+Run `cargo run -p ryft --example kernels_rules` from a Ryft checkout. It needs the default `xla` feature and
 [native libraries][xla-sys-example]. The example checks the value 9 and tangent 12 for `x = 3` and `dx = 2` on the host
 and prints the differentiated program. It needs no GPU.
 
@@ -340,7 +340,7 @@ how to measure execution separately from transfers and readback.
 ### Selecting an Implementation
 
 The [CPU example][selection-example] uses `binder.contract(...)` to give two kernel definitions and an ordinary
-implementation one `KernelContract`. Run it from the workspace with `cargo run -p ryft --example kernel_selection`.
+implementation one `KernelContract`. Run it from the workspace with `cargo run -p ryft --example kernels_selection`.
 It shows the reason each native kernel was excluded on a session without a compiler binding. Both subsequent
 submissions use the warmed ordinary executable.
 
@@ -426,12 +426,12 @@ check when the contract describes unplaced host inputs.
 [core-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md#example
 [core-programs]: https://docs.rs/crate/ryft-core/latest/source/src/programs/mod.rs
 [cuda-xla]: https://docs.rs/crate/ryft-cuda/latest/source/src/xla/mod.rs
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [devices]: https://docs.rs/crate/ryft-xla/latest/source/src/devices.rs
 [diagnostics]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-kernels/README.md#diagnosing-a-compiler-rejection
 [dispatcher]: https://docs.rs/crate/ryft-xla/latest/source/src/compilation/functions.rs
-[example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
+[example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
 [host]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/host.rs
 [kernel-definition]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#choosing-what-to-specialize
@@ -440,7 +440,7 @@ check when the contract describes unplaced host inputs.
 [kernel-calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [lowering]: https://docs.rs/crate/ryft-xla/latest/source/src/lowering/
 [mlir-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mlir/README.md#example
-[mlp]: https://docs.rs/crate/ryft/latest/source/examples/mlp.rs
+[mlp]: https://docs.rs/crate/ryft/latest/source/examples/models/mlp.rs
 [pjrt-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-pjrt/README.md#example
 [placement]: https://docs.rs/crate/ryft-xla/latest/source/src/arrays/placement.rs
 [platforms]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/platforms.rs
@@ -452,7 +452,7 @@ check when the contract describes unplaced host inputs.
 [schedules]: https://github.com/eaplatanios/ryft/blob/main/crates/experimental/README.md#comparing-schedules
 [sessions]: https://docs.rs/crate/ryft-xla/latest/source/src/sessions/mod.rs
 [selection]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/selection.rs
-[selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernel_selection.rs
+[selection-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/selection.rs
 [tuning]: https://docs.rs/crate/ryft-xla/latest/source/src/kernels/tuning.rs
 [xla-sys-dependencies]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#dependencies
 [xla-sys-example]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-xla-sys/README.md#example

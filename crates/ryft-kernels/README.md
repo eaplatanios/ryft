@@ -1145,24 +1145,24 @@ independent calculation after the launch completes.
   same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
 - The [cuTile example][cutile-example] runs the same kernel on the host and an NVIDIA GPU and compares the results.
 - The [kernel rules example][kernel-rules] traces a square kernel with a forward derivative. Run
-  `cargo run -p ryft --example kernel_rules` from a Ryft checkout with the default XLA feature.
+  `cargo run -p ryft --example kernels_rules` from a Ryft checkout with the default XLA feature.
 - The [paged attention example][paged-decode] uses a [shared kernel][paged-kernels] for four query heads at a time.
   `paged_decode::definition::<0>` uses a fixed range with guarded loads. `paged_decode::definition::<1>` stops at the
-  last live page. Compare both with `cargo test -p ryft --no-default-features --example paged_decode`.
+  last live page. Compare both with `cargo test -p ryft --no-default-features --example kernels_paged_decode`.
 
 [authoring]: https://docs.rs/crate/ryft-kernels/latest/source/src/authoring/mod.rs
 [calls]: https://docs.rs/crate/ryft-kernels/latest/source/src/calls.rs
 [compiler]: https://docs.rs/crate/ryft-kernels/latest/source/src/compilation.rs
 [contracts]: https://docs.rs/crate/ryft-kernels/latest/source/src/contracts.rs
 [cutile]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-cuda/README.md#cutile-compilation
-[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/cutile_kernel.rs
+[cutile-example]: https://docs.rs/crate/ryft/latest/source/examples/kernels/cutile.rs
 [execution]: https://docs.rs/crate/ryft-core/latest/source/src/compilation/functions.rs
 [helper]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#calling-a-rust-helper
 [initialization]: https://docs.rs/crate/ryft-kernels/latest/source/src/initialization.rs
 [inline]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#writing-an-inline-helper
 [inputs]: https://docs.rs/crate/ryft-kernels/latest/source/src/inputs.rs
 [interpretation]: https://docs.rs/crate/ryft-kernels/latest/source/src/interpretation.rs
-[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernel_rules.rs
+[kernel-rules]: https://docs.rs/crate/ryft/latest/source/examples/kernels/rules.rs
 [lib]: https://docs.rs/crate/ryft-kernels/latest/source/src/lib.rs
 [loop]:
   https://github.com/eaplatanios/ryft/blob/main/crates/ryft-macros/README.md#using-a-generic-helper-in-a-runtime-loop
@@ -1171,8 +1171,8 @@ independent calculation after the launch completes.
 [mosaic]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md
 [mosaic-helpers]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-mosaic/README.md#staging-gpu-operations
 [operations]: https://docs.rs/crate/ryft-kernels/latest/source/src/operations.rs
-[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/main.rs
-[paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/paged_decode/kernels.rs
+[paged-decode]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/main.rs
+[paged-kernels]: https://docs.rs/crate/ryft/latest/source/examples/kernels/paged_decode/kernels.rs
 [pages]: https://docs.rs/crate/ryft-kernels/latest/source/src/pages.rs
 [pipeline]: https://docs.rs/crate/ryft-kernels/latest/source/src/pipeline.rs
 [readback]: https://docs.rs/crate/ryft-kernels/latest/source/src/readback.rs
