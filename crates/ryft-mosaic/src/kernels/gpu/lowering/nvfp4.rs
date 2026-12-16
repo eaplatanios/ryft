@@ -15,8 +15,6 @@ use ryft_mlir::{Attribute, Block, DetachedBlock, Operation, Type, TypeRef, Unkno
 use crate::kernels::gpu::Error;
 use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, append, shape};
 
-// TODO(eaplatanios): Review this module.
-
 /// LLVM intrinsic for the dense `E2M1` instruction with unsigned `E4M3` scales. Mosaic's stable dialect decoder cannot
 /// reconstruct `mma.block_scale` attributes. The intrinsic retains the same typed operands and results.
 const NVFP4_INTRINSIC: &str = "llvm.nvvm.mma.block.scale.m16n8k64.row.col.mxf4nvf4.scale.4x.f32.e2m1.e2m1.f32.ue4m3";
@@ -79,6 +77,7 @@ impl<'c, 't> Lowering<'c, 't> {
             (float_type, self.location),
             (float_type, self.location),
         ]);
+
         let operands = self.nvfp4_operands(&mut contraction_body, inputs, metadata, row, column, within)?;
         let result_type = self.mlir_context.llvm_literal_struct_type(&[float_type; 4], false)?.as_ref();
         let result = append(
@@ -226,6 +225,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             base
         };
+
         for register in 0..if sparse { 4 } else { 2 } {
             let offset = self.index(block, register * 32)?;
             let source_base = append(block, arith::addi(base, offset, self.location)?)?;
@@ -326,6 +326,7 @@ impl<'c, 't> Lowering<'c, 't> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{ArrayType, Context as CoreContext, ReferenceRead, ReferenceWrite};
     use ryft_kernels::{
         Grid, KernelCallOperation, KernelDefinition, KernelOperation, KernelParameter, KernelParameterAccess,

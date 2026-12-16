@@ -23,8 +23,6 @@ use crate::kernels::gpu::lowering::validation::validate_array;
 use crate::kernels::gpu::lowering::{KernelValue, append};
 use crate::kernels::gpu::{Error, Target};
 
-// TODO(eaplatanios): Review this module.
-
 /// Size in bytes of one CUDA tensor map passed by value to the outlined kernel.
 pub(super) const TMA_DESCRIPTOR_BYTES: usize = 128;
 
@@ -69,9 +67,11 @@ where
     {
         return Err(Error::Invalid { message: "buffer layout or launch grid exceeds native ABI limits".to_owned() });
     }
+
     if !grid[0].is_multiple_of(target.blocks_per_cluster() as usize) {
         return Err(Error::Invalid { message: "physical grid must be divisible by the cluster dimensions".to_owned() });
     }
+
     if shared_alignments.len() != shared_storage_types.len()
         || shared_alignments.iter().any(|alignment| !matches!(alignment, 16 | 128 | 256))
     {
@@ -81,6 +81,7 @@ where
     }
 
     mlir_context.load_dialect(DialectHandle::mosaic_gpu()?)?;
+
     let compute_capability = target.compute_capability();
     let clustered = target.blocks_per_cluster() != 1;
     let block = [target.threads_per_block() as usize, 1, 1];
@@ -99,8 +100,8 @@ where
     module_operation
         .set_attribute("mosaic_gpu.arch_minor", mlir_context.integer_attribute(i32_type, compute_capability.1 as i64));
 
-    // Every kernel declares the TMA descriptor initializer and a scratch global in constant memory. The runtime
-    // supplies its size.
+    // Every kernel declares the TMA descriptor initializer and a scratch global in constant memory.
+    // The runtime supplies its size.
     let descriptor_initializer_arguments =
         [pointer_type, pointer_type, i64_type, i64_type, pointer_type, pointer_type, i64_type, pointer_type];
     module.body()?.append_operation(func::func(
@@ -154,6 +155,7 @@ where
         let size = mlir_context.integer_attribute(index_type, size as i64);
         dimensions.push(append(&mut function_block, arith::constant(size, location)?)?);
     }
+
     let dynamic_shared_memory_size =
         append(&mut function_block, arith::constant(mlir_context.integer_attribute(i32_type, 0), location)?)?;
 
@@ -165,6 +167,7 @@ where
                 arith::constant(mlir_context.integer_attribute(index_type, size as i64), location)?,
             )?);
         }
+
         Some(Dim3 { x: dimensions[0], y: dimensions[1], z: dimensions[2] })
     } else {
         None
@@ -176,6 +179,7 @@ where
         let (memref, _) = memref_type(mlir_context, r#type, true)?;
         launch_types.push((memref, location));
     }
+
     let mut launch_block = mlir_context.block(&launch_types);
     let shared = (configuration_count..launch_types.len())
         .map(|index| launch_block.argument(index).map(|argument| argument.as_ref()))
@@ -190,6 +194,7 @@ where
         tma_sources,
         location,
     )?;
+
     body(&mut launch_block, &globals, &shared, &descriptors)?;
     launch_block.append_operation(gpu::terminator(location)?)?;
 
@@ -233,6 +238,7 @@ where
         function_block.try_into()?,
         location,
     )?)?;
+
     Ok(module)
 }
 
@@ -284,6 +290,7 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
         }
         WalkResult::Advance
     });
+
     let launch_alignments = launch_alignments.into_iter().collect::<Result<Vec<_>, _>>()?;
     if launch_alignments.len() > 1 {
         return Err(ryft_mlir::Error::internal("the Mosaic GPU source must contain at most one launch").into());
@@ -302,6 +309,7 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
         }
         WalkResult::Advance
     });
+
     for mut function in functions {
         if let Some(Some(alignments)) = launch_alignments.first() {
             function.set_attribute(gpu::WORKGROUP_ATTRIBUTION_ATTRIBUTES_ATTRIBUTE, *alignments);
@@ -313,9 +321,11 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
     // recover WGMMA shape, layout and scale attributes, so lower WGMMA to inline PTX while they are still typed.
     let mut lowering = mlir_context.pass_manager()?;
     lowering.add_pass(builtin::create_conversion_nvgpu_to_nvvm_pass()?);
+
     if has_wgmma {
         lowering.add_pass(builtin::create_conversion_nvvm_to_llvm_pass()?);
     }
+
     if !lowering.run(&module.as_operation()?).is_success() {
         return Err(ryft_mlir::Error::internal("failed to lower Mosaic GPU operations before serialization").into());
     }
@@ -329,6 +339,7 @@ pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<
     if !module.verify()? {
         return Err(ryft_mlir::Error::internal("serialized Mosaic GPU module failed verification").into());
     }
+
     if mosaic_gpu_serde_version(module)? != Some(i64::from(MOSAIC_GPU_SERDE_VERSION)) {
         return Err(ryft_mlir::Error::internal("serialized Mosaic GPU module has an unexpected serde version").into());
     }
@@ -347,8 +358,8 @@ const KERNEL_ARGUMENT_INDEX_ATTRIBUTE: &str = "mosaic_gpu.from_kernel_arg_idx";
 /// Attribute identifying the original host memref cast before native lowering.
 const ORIGINAL_KERNEL_ARGUMENT_ATTRIBUTE: &str = "mosaic_gpu.original_kernel_arg";
 
-/// Loads the pointer at `buffers[index]` and wraps it in a rank-1 memref descriptor for the array's elements in
-/// row-major order. The native lowering uses the original argument index to identify the buffer.
+/// Loads the pointer at `buffers[index]` and wraps it in a rank-1 memref descriptor for the array's elements
+/// in row-major order. The native lowering uses the original argument index to identify the buffer.
 fn kernel_argument<'c, 't>(
     mlir_context: &'c Context<'t>,
     block: &mut DetachedBlock<'c, 't>,
@@ -373,6 +384,7 @@ fn kernel_argument<'c, 't>(
             location,
         )?,
     )?;
+
     let pointer = append(block, llvm::load(slot, pointer_type, None, false, location)?)?;
 
     // The flat memref has one size and a unit stride. Both pointers refer to the start of the allocation.
@@ -380,10 +392,12 @@ fn kernel_argument<'c, 't>(
     let descriptor_type = mlir_context
         .llvm_literal_struct_type(&[pointer_type, pointer_type, i64_type.as_ref(), array_type, array_type], false)?
         .as_ref();
+
     let insert = |block: &mut DetachedBlock<'c, 't>, descriptor, value, position: &[i64]| {
         let position = mlir_context.dense_i64_array_attribute(position)?.as_ref();
         append(block, llvm::insert_value(descriptor, value, descriptor_type, position, location)?)
     };
+
     let i64_constant = |block: &mut DetachedBlock<'c, 't>, value: usize| {
         append(block, llvm::constant(mlir_context.integer_attribute(i64_type, value as i64), i64_type, location)?)
     };
@@ -422,12 +436,14 @@ fn tma_descriptors<'c, 't>(
     let integer_type = mlir_context.signless_integer_type(64);
     let byte = mlir_context.signless_integer_type(8).as_ref();
     let storage_type = mlir_context.llvm_array_type(byte, (TMA_DESCRIPTOR_BYTES * sources.len()) as u64)?.as_ref();
+
     let constant = |block: &mut DetachedBlock<'c, 't>, value: usize| {
         append(
             block,
             llvm::constant(mlir_context.integer_attribute(integer_type, value as i64), integer_type, location)?,
         )
     };
+
     let address = |block: &mut DetachedBlock<'c, 't>, base, element_type: TypeRef<'c, 't>, index: usize| {
         append(
             block,
@@ -504,6 +520,7 @@ fn tma_descriptors<'c, 't>(
 
     let maps = append(block, llvm::load(storage, storage_type, Some(64), false, location)?)?;
     let base = append(launch, builtin::unrealized_conversion_cast(&[maps], &[pointer_type], location)?)?;
+
     (0..sources.len()).map(|index| address(launch, base, byte, TMA_DESCRIPTOR_BYTES * index)).collect()
 }
 
@@ -529,6 +546,7 @@ fn memref_type<'c, 't>(
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{Layout, StridedLayout, TiledLayout};
     use ryft_mlir::BlockArgumentRef;
     use ryft_mlir::dialects::nvgpu;

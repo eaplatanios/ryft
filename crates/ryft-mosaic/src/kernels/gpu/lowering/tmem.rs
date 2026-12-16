@@ -25,8 +25,6 @@ use crate::kernels::gpu::lowering::{Buffer, KernelValue, Lowering, Participants,
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Target};
 
-// TODO(eaplatanios): Review this module.
-
 /// Number of bytes in one native scale tile of 128 rows by four scale blocks.
 const SCALE_TILE_BYTES: usize = 128 * 4;
 
@@ -64,12 +62,14 @@ pub(super) fn admit(target: &Target) -> Result<(), Error> {
             reason: "`tcgen05` requires compute capability 10.0, 10.1, or 11.0 in the pinned compiler".to_owned(),
         });
     }
+
     if target.threads_per_block() != 128 {
         return Err(Error::Unsupported {
             operation: "mosaic_gpu.tmem",
             reason: "`tcgen05` requires exactly 128 threads per block".to_owned(),
         });
     }
+
     Ok(())
 }
 
@@ -118,6 +118,7 @@ pub(super) fn scale_requirements(source: &ArrayType, partition_rows: bool) -> Re
 
     scale_columns(dimensions[0], dimensions[1])?;
     let row_tiles = if partition_rows { 1 } else { dimensions[0].div_ceil(128) };
+
     Ok(ArrayType::new_static(DataType::U8, [row_tiles * dimensions[1].div_ceil(4) * SCALE_TILE_BYTES]))
 }
 
@@ -161,7 +162,9 @@ impl<'c, 't> Lowering<'c, 't> {
                 self.location,
             )?,
         )?;
+
         let address = append(block, llvm::inttoptr(address, self.mlir_context.llvm_pointer_type(6)?, self.location)?)?;
+
         Ok(Tmem { owner, address, columns, scale_signs })
     }
 
@@ -207,8 +210,8 @@ impl<'c, 't> Lowering<'c, 't> {
         ];
 
         // Both instruction descriptors encode N in units of 8 and M in units of 16. Bits 7 and 10 select the two input
-        // formats. Bit 4 selects `F32` accumulation in the ordinary form. The scaled form uses bit 23 for
-        // `UE8M0` and bits 4 and 29 for the right and left scale indices within a group of four.
+        // formats. Bit 4 selects `F32` accumulation in the ordinary form. The scaled form uses bit 23 for `UE8M0` and
+        // bits 4 and 29 for the right and left scale indices within a group of four.
         let formats = if scales.is_some() {
             if packed { (1 << 7) | (1 << 10) } else { 1 << 23 }
         } else {
@@ -245,9 +248,12 @@ impl<'c, 't> Lowering<'c, 't> {
                     arguments.push(lowering.integer(body, 32, 0)?);
                     "llvm.nvvm.tcgen05.mma.shared"
                 };
+
                 arguments.push(lowering.integer(body, 32, if collective { 2 } else { 1 })?);
+
                 let discard = lowering.integer(body, 32, 0)?;
                 arguments.extend([discard, discard]);
+
                 body.append_operation(llvm::call_intrinsic(
                     &arguments,
                     &[],
@@ -261,6 +267,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.location,
                 )?)?;
             }
+
             Ok(())
         })?;
 
@@ -293,6 +300,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 },
             )?;
         }
+
         Ok(TmemToken { owner, barrier })
     }
 
@@ -336,6 +344,7 @@ impl<'c, 't> Lowering<'c, 't> {
             } else {
                 append(body, arith::divui(tile, block_tiles, lowering.location)?)?
             };
+
             let block_tile = append(body, arith::remui(tile, block_tiles, lowering.location)?)?;
             let row_base = append(body, arith::muli(row_tile, tile_rows, lowering.location)?)?;
             let quarter_base = append(body, arith::muli(quarter, thirty_two, lowering.location)?)?;
@@ -350,6 +359,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 body,
                 arith::cmpi(row, row_bound, arith::IntegerComparisonPredicate::UnsignedLessThan, lowering.location)?,
             )?;
+
             let valid_column = append(
                 body,
                 arith::cmpi(
@@ -359,6 +369,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.location,
                 )?,
             )?;
+
             let valid = append(body, arith::andi(valid_row, valid_column, lowering.location)?)?;
 
             let integer = lowering.mlir_context.signless_integer_type(8);
@@ -375,6 +386,7 @@ impl<'c, 't> Lowering<'c, 't> {
             } else {
                 value
             };
+
             present.append_operation(scf::r#yield(&[value], lowering.location)?)?;
 
             let mut absent = lowering.mlir_context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
@@ -391,7 +403,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.location,
                 )?,
             )?;
+
             body.append_operation(memref::store(value, transport, &[index], false, None, lowering.location)?)?;
+
             Ok(())
         })?;
 
@@ -429,6 +443,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?)?;
                 }
             }
+
             Ok(())
         })?;
 
@@ -439,13 +454,16 @@ impl<'c, 't> Lowering<'c, 't> {
                 axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(0, blocks, 1)],
             },
         );
+
         let destination = destination.owner;
+
         if self.cluster_rank.is_some() {
             let event = SynchronizationEvent::CopyTensorMemoryCluster { token: owner, source, destination };
             self.record_synchronization(Some(0), 0, event)?;
         } else {
             self.tmem_event(0, SynchronizationEvent::CopyTensorMemory { token: owner, source, destination })?;
         }
+
         Ok(TmemToken { owner, barrier })
     }
 
@@ -461,6 +479,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 // Multicast one arrival to each CTA's matching barrier using mask bits 0 and 1.
                 operands.push(lowering.integer(body, 16, 0b11)?);
             }
+
             body.append_operation(nvvm::tcgen05_commit(
                 &operands,
                 &[],
@@ -468,6 +487,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 lowering.location,
             )?)?;
+
             Ok(())
         })?;
 
@@ -480,6 +500,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             self.tmem_event(0, SynchronizationEvent::CommitTensorMemory { token: token.owner })?;
         }
+
         Ok(())
     }
 
@@ -503,13 +524,16 @@ impl<'c, 't> Lowering<'c, 't> {
             )?)?;
             lowering.tmem_fence(body, nvvm::Tcgen05FenceKind::Before)
         })?;
+
         self.barrier(block)?;
+
         self.tmem_fence(block, nvvm::Tcgen05FenceKind::After)?;
 
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[token.barrier], &[], &[], false, lowering.location)?)?;
             Ok(())
         })?;
+
         self.barrier(block)
     }
 
@@ -672,6 +696,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             4
         };
+
         self.distributed(block, local_major * contraction / vector_width, |lowering, body, index| {
             let index = if vector_width == 1 {
                 index
@@ -679,6 +704,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 let stride = lowering.index(body, vector_width)?;
                 append(body, arith::muli(index, stride, lowering.location)?)?
             };
+
             let width = lowering.index(body, local_columns)?;
             let row = append(body, arith::divui(index, width, lowering.location)?)?;
             let column = append(body, arith::remui(index, width, lowering.location)?)?;
@@ -708,6 +734,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     &[VectorTypeDimension::Fixed(vector_width)],
                     lowering.location,
                 )?;
+
                 let values = append(
                     body,
                     vector::load(
@@ -742,6 +769,7 @@ impl<'c, 't> Lowering<'c, 't> {
                             lowering.location,
                         )?)?;
                     }
+
                     return Ok(());
                 }
 
@@ -755,6 +783,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     },
                     lowering.location,
                 )?)?;
+
                 return Ok(());
             }
 
@@ -773,7 +802,9 @@ impl<'c, 't> Lowering<'c, 't> {
             } else {
                 value
             };
+
             body.append_operation(memref::store(value, transport, &[swizzled], false, None, lowering.location)?)?;
+
             Ok(())
         })
     }
@@ -873,11 +904,15 @@ impl<'c, 't> Lowering<'c, 't> {
                     lowering.location,
                 )?,
             )?;
+
             lowering.store(&mut copy, buffer, index, value)?;
+
             copy.append_operation(scf::r#yield(&[], lowering.location)?)?;
             body.append_operation(scf::r#for(zero, row_width, one, &[], false, copy.try_into()?, lowering.location)?)?;
+
             Ok(())
         })?;
+
         self.barrier(block)
     }
 
@@ -986,6 +1021,7 @@ mod tests {
     use std::num::{NonZeroU32, NonZeroUsize};
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, Array, ArrayElement, ArrayIrType, ArrayIrValue, ArrayOperation, AtomId, Context as CoreContext,
         InstructionId, MulOperation, ProgramError, ProjectedValue, ReferenceRead, ReferenceWrite, RegionId,
