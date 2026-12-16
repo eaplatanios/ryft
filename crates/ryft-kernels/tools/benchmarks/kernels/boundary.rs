@@ -2,12 +2,18 @@
 //! resident. The active page indices and lengths vary without specializing the program to a particular request.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use pretty_assertions::assert_eq;
+use serde_json::json;
 
-use ryft::kernels::{KernelCallContext, KernelDefinition, KernelNumerics, KernelSchedule};
-use ryft::xla::{KernelRegion, Session};
+use ryft::cuda::kernels::cutile;
+use ryft::cuda::xla::CuTileBinding;
+use ryft::kernels::{
+    KernelCallContext, KernelCompiler, KernelDefinition, KernelNumerics, KernelPending, KernelSchedule,
+};
+use ryft::xla::{Array as XlaArray, CompilationOptions, KernelRegion, Session};
 use ryft::{
     Array, ArrayIrType, ArrayType, Broadcast, BroadcastLike, Compare, CompilationTracer, ConvertElementType, DataType,
     Div, Dot, DotDimensionNumbers, Exp, FillLike, Gather, GatherMode, IotaLike, Max, Mul, OneLike, ParameterProjection,
@@ -16,7 +22,7 @@ use ryft::{
 };
 
 use super::attention::fused_paged_decode;
-use super::execution::{Backend, DeviceRunner, run};
+use super::execution::{Backend, DeviceRunner, run, upload_inputs};
 use super::qualification::{BF16_ATTENTION_RELATIVE_TOLERANCE, Sample, compare_attention};
 use super::selection::compare;
 
@@ -253,6 +259,10 @@ fn test_export_boundary_samples() {
 fn test_boundary_on_cuda() {
     let samples = samples();
     let mut variants = ["scores", "fused", "unrolled"];
+    let workload = env::var("RYFT_RESUBMISSION").ok();
+    if let Some(name) = &workload {
+        assert!(variants.contains(&name.as_str()), "unknown attention workload");
+    }
     let mut backends = [Backend::Triton, Backend::CuTile];
     if env::var("RYFT_BOUNDARY_ORDER").as_deref() == Ok("reverse") {
         variants.reverse();
@@ -262,6 +272,9 @@ fn test_boundary_on_cuda() {
     for backend in backends {
         run(backend, |runner| {
             for variant in variants {
+                if workload.as_deref().is_some_and(|name| name != variant) {
+                    continue;
+                }
                 let scores_only = variant == "scores";
                 let define = |inputs: &[ArrayType]| definition(variant, inputs);
                 let tolerance = Tolerance::new(0.0, f64::from(BF16_ATTENTION_RELATIVE_TOLERANCE), 0).unwrap();
@@ -292,4 +305,96 @@ fn test_boundary_on_cuda() {
         });
     }
     assert!(checked, "enable the Triton or cuTile adapter for this check");
+}
+
+/// Include output release and the last wait. Every request must finish before the next one starts.
+fn measure_completion(
+    path: &str,
+    binding: Duration,
+    mut call: impl FnMut(usize, Instant) -> (Duration, Vec<XlaArray>),
+) {
+    for i in 0..32 {
+        drop(call(i % 2, Instant::now()));
+    }
+    let mut calls = Vec::with_capacity(512);
+    let start = Instant::now();
+    for i in 0..512 {
+        let begin = Instant::now();
+        let (submit, results) = call(i % 2, begin);
+        let ready = begin.elapsed();
+        drop(results);
+        let elapsed = begin.elapsed();
+        calls.push([submit, ready - submit, elapsed - ready, elapsed].map(|time| time.as_nanos()));
+    }
+    let elapsed = start.elapsed();
+    let fields = json!({
+        "path": path,
+        "binding_ns": binding.as_nanos(),
+        "elapsed_ns": elapsed.as_nanos(),
+        "calls_ns": calls,
+    });
+    eprintln!("completion {fields}");
+}
+
+/// Keep selection out of the comparison. Both paths use the same authored kernel, schedule and resident inputs.
+#[test]
+#[ignore = "requires the CUDA 13 PJRT plugin and one GPU"]
+fn test_single_completion_on_cuda() {
+    let mut checked = false;
+    run(Backend::CuTile, |runner| {
+        let samples = samples();
+        let types = samples[0].inputs().iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+        let definition = definition("fused", &types);
+        let session = runner.session_builder().unwrap().build().unwrap().with_device_mesh(runner.mesh.clone());
+        let schedule = KernelSchedule::default();
+        let binding = runner.binding_for(&[&definition], schedule).unwrap();
+        let options = CompilationOptions::new(runner.mesh.clone()).with_kernel_compiler_binding(binding.clone());
+        let compiled = session.compile_kernel(&definition, options, 128).unwrap();
+        let loaded = session.load_kernel(&compiled, &binding, &runner.mesh).unwrap();
+        let verified = definition.verify().unwrap();
+        let target = runner.cutile_target();
+        let compiled = cutile::Compiler::from_env()
+            .compile(&verified, &target, &cutile::Options::default(), &schedule)
+            .unwrap();
+        let snapshots = samples.each_ref().map(|sample| upload_inputs(&session, sample.inputs()));
+        let start = Instant::now();
+        let calls = snapshots.clone().map(|inputs| loaded.bind(inputs).unwrap());
+        let pjrt = start.elapsed();
+        let start = Instant::now();
+        let mut direct = snapshots.map(|inputs| {
+            // SAFETY: The local compiler generated this exact, fully writing program. The three snapshots have
+            // valid page indices and lengths. We keep the primary context and inputs live without donation or capture.
+            unsafe { CuTileBinding::new(&verified, compiled.clone(), inputs) }.unwrap()
+        });
+        let native = start.elapsed();
+        let mut paths = ["pjrt", "direct"];
+        if env::var("RYFT_BOUNDARY_ORDER").as_deref() == Ok("reverse") {
+            paths.reverse();
+        }
+        for path in paths {
+            if path == "direct" {
+                measure_completion(path, native, |i, start| {
+                    let pending = direct[i].submit().unwrap();
+                    (start.elapsed(), pending.r#await().unwrap())
+                });
+            } else {
+                measure_completion(path, pjrt, |i, start| {
+                    let pending = calls[i].submit();
+                    (start.elapsed(), pending.r#await().unwrap())
+                });
+            }
+        }
+
+        for ((mut binding, call), sample) in direct.into_iter().zip(calls).zip(samples) {
+            let expected = call.submit().r#await().unwrap();
+            let outputs = binding.submit().unwrap().r#await().unwrap();
+            binding.shutdown().unwrap();
+            let reference = expected[0].copy_to_host().unwrap().logical_bytes();
+            compare_attention("pjrt", &reference, &sample.expected()[0]);
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].copy_to_host().unwrap().logical_bytes(), reference);
+        }
+        checked = true;
+    });
+    assert!(checked, "enable cuTile for the single-request benchmark");
 }

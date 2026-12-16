@@ -1014,6 +1014,34 @@ The [explicit tracing API][authoring] offers the same operation as `KernelContex
 issue and wait in the current program and region. A compiler may serialize these operations, so measure the effect of
 buffering on the intended device.
 
+### Coordinating Multiple Inputs
+
+A tuple of sources advances one step at a time. Each step waits for every copy in that group. For example, a matrix
+product can advance along the columns of the left matrix and the rows of the right matrix.
+
+```rust
+let mut total = zeros::<f32>([128, 128]);
+#[pipeline(32, stages = 3, results = 2)]
+for (_, (a, b)) in (left.chunks(1, 128), right.chunks(0, 128)) {
+    let product = a.dot::<f32>(b);
+    total += product;
+}
+output.store(total);
+```
+
+Here the mapped input shapes are `[128, K]` and `[K, 128]`. Each stream yields up to 32 complete tiles, so `K` must be
+a multiple of 128 no larger than 4,096. The pipeline reserves up to three pairs of input buffers. Its first statement
+produces an immutable array using only the current tiles and static indices. Once two products are pending, the consumer
+adds the oldest to `total`. It drains the remaining products in order. The compiler may overlap a copy, a product and an
+addition without changing which additions round separately.
+
+Omit `results` to use the input tiles throughout the body. For a source without `chunks` the leading axis supplies the
+step count and disappears from each tile. Sources can have different ranks, shapes and element types. The step counts
+must agree. Windowed pipelines accept groups of leading-axis streams without explicit result buffering.
+
+The tracing API uses `TileStream::rows` and `TileStream::chunks` with `KernelContextExtension::tile_pipeline_group`,
+`tile_pipeline_group_loop` or `tile_pipeline_map`. The last accepts separate producer and consumer closures.
+
 ### Carrying State Across Tile Windows
 
 To group ordinary loads without allocating scratch buffers, use `#[unroll(N)]` on a bounded loop. For example, a matrix
@@ -1078,9 +1106,9 @@ are `KernelContextExtension::tile_pipeline_loop` and, for the fully unrolled for
 - Call `window_mask()` on a view to get its validity mask. Given a readable view `source` and a writable view `buffer`,
   use `let token = source.slice([0..2]).copy_to(buffer.slice([2..4]));` to start a copy. Ryft returns a token so you can
   do independent work before calling `token.wait();`. Wait in the same region that started the copy. Leave the source
-  unchanged and the destination untouched until the wait. Verification tracks both through aliases. When batching a copy
-  into private scratch, a static selection of the only element on a mapped axis still covers the full source window.
-  Selecting just part of a longer axis can prevent the compiler from keeping the copy private to each program.
+  unchanged and the destination untouched until the wait. Verification tracks both through aliases. A copy from a
+  read-only window can select static indices and unit-stride slices while keeping the destination private. It must
+  still fill the whole scratch slot.
 - To update a matrix, declare `cache` as an `inout` parameter and supply a row index `index` and four new `values`.
   After `let row = cache.dynamic_index(0, index);` and `let tiles = row.tiles([4]);`, `tiles.store([1], values);` writes
   columns 4 through 7 of the chosen row, clipped at the edge. Such a store leaves the other elements untouched and

@@ -537,7 +537,7 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallOperationFamily, KernelContextExtension, KernelFill, KernelRead,
-    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow,
+    KernelReferenceTarget, KernelWrite, MappingExpression, ParameterWindow, TileStream,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

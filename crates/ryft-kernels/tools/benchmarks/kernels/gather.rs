@@ -51,7 +51,7 @@ enum Product {
     Exchange,
 }
 
-/// Small integer entries give exact BF16 operands and F32 sums for either reduction order.
+/// Small integer entries give exact `BF16` operands and `F32` sums for either reduction order.
 fn matrix(rows: usize, columns: usize, seed: usize) -> Array {
     let data = (0..rows * columns).map(|i| bf16::from_f32(((i * 7 + seed) % 13) as f32 - 6.0)).collect();
     Array::matrix(rows, columns, data).unwrap()

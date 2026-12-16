@@ -1,5 +1,5 @@
 //! The two-row page workloads compare whole-pool attention with a fused update of one private tail. Both paths use the
-//! same masked page update and F32 softmax accumulators.
+//! same masked page update and `F32` softmax accumulators.
 
 use ryft::{
     Add, ConvertElementType, DataType, Dot, DotDimensionNumbers, Exp, Max, Mul, ProgramError, Reduce, ReductionKind,
@@ -109,8 +109,8 @@ pub(super) fn attend_page(
     (next, sum, partial)
 }
 
-/// Brings two contributions onto a common F32 scale only after their page dots. Using a previous split's maximum when
-/// rounding a page's weights to BF16 would change the result.
+/// Brings two contributions onto a common `F32` scale only after their page dots. Using a previous split's maximum when
+/// rounding a page's weights to `BF16` would change the result.
 #[kernel(inline)]
 fn merge_split(
     merged_maximum: &Array,
@@ -146,7 +146,7 @@ where
     let scale = maximum.sub(&next)?.exp()?;
     let weights = scores.sub(&next)?.exp()?;
 
-    // BF16 inputs let both matrix products use tensor cores. Keep their accumulators and the sums in FP32.
+    // `BF16` inputs let both matrix products use tensor cores. Keep their accumulators and the sums in `FP32`.
     let rescaled = weighted.mul(&scale)?;
     let contribution = weights.convert_element_type(DataType::BF16)?.dot_with_accumulation_type(
         valid_values,

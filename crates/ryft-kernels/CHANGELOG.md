@@ -76,6 +76,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
   device. All participants receive the combined output in rank order after every writer completes successfully.
 - Added `KernelPipeline::resident` and `try_submit_resident` for bounded submission of independent calls on device
   inputs. Resident calls can also share a pipeline with uploads.
+- Added `TileStream`, `tile_pipeline_group` and `tile_pipeline_group_loop` for coordinated copies from multiple inputs.
+  `tile_pipeline_map` buffers completed arrays independently of the input tiles. `VerifiedKernel::private_scratch`
+  now accepts static indices and unit-stride slices of read-only source windows.
 
 ### Changed
 

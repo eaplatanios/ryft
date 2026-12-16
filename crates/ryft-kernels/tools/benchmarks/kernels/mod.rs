@@ -1,5 +1,6 @@
 //! Workloads that compare the same checked inputs across independently built kernel implementations.
 
+mod artifacts;
 mod attention;
 mod boundary;
 mod cache;

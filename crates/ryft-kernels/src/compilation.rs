@@ -637,15 +637,14 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
 
     /// Returns the allocation at `instruction` if a single program can represent its contents as a local value. The
     /// scratch must be statically shaped and used directly in the entry region through whole reads, writes, or copies
-    /// from in-bounds read-only parameter windows. A copy may drop singleton axes by selecting index zero on the
-    /// source. The compiler must apply those selections to the mapped window before publishing its contents at the
-    /// matching wait. The snapshot is taken at issue. The verifier already rules out conflicting accesses and
-    /// repeated waits.
+    /// from in-bounds read-only parameter windows. A copy may select static indices and unit-stride slices on the
+    /// source. The compiler must apply those selections at issue and publish the snapshot at the matching wait. The
+    /// verifier already rules out conflicting accesses and repeated waits.
     ///
-    /// Returns [`None`] for other instructions, unproved initialization, aliases, partial accesses, or uses across
-    /// regions. The analysis also declines bodies with effects beyond structured reference state. A compiler must still
-    /// check the actual type, alignment, resource budget and target support before promoting the allocation. Include
-    /// [`KERNEL_ANALYSIS_SHA256`] in its configuration key when relying on this result.
+    /// Returns [`None`] for other instructions, unproved initialization, aliases, partial scratch accesses, or uses
+    /// across regions. The analysis also declines bodies with effects beyond structured reference state. A compiler
+    /// must still check the actual type, alignment, resource budget and target support before promoting the allocation.
+    /// Include [`KERNEL_ANALYSIS_SHA256`] in its configuration key when relying on this result.
     pub fn private_scratch(&self, instruction: InstructionId) -> Option<&'o ScratchOperation> {
         let body = self.definition.body().entry_region_ref();
         if instruction.region() != body.id() {
@@ -705,21 +704,15 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
                         return None;
                     }
 
-                    // Batching inserts a singleton axis in the mapped window and indexes it away inside each program.
-                    // Follow successive projections in the current window's coordinates. The global parameter can have
-                    // many items on that axis, each at a different offset.
-                    let path = references.path(id, 0)?;
-
-                    if !path.is_root() {
-                        let mut shape = parameter.mapping().block_shape().to_vec();
-                        for transform in path.transforms() {
-                            let ArrayReferenceTransform::Index { axis, index } = transform else {
-                                return None;
-                            };
-                            if !matches!(index, ArrayReferenceTransformIndex::Static(0)) || *shape.get(*axis)? != 1 {
-                                return None;
-                            }
-                            shape.remove(*axis);
+                    // Verification checks each static selection against its mapped window and requires equal source
+                    // and destination shapes. A partial source is safe when the copy fills the entire private slot.
+                    for transform in references.path(id, 0)?.transforms() {
+                        match transform {
+                            ArrayReferenceTransform::Index {
+                                index: ArrayReferenceTransformIndex::Static(_), ..
+                            } => {}
+                            ArrayReferenceTransform::Slice { axes } if axes.iter().all(|axis| axis.stride() == 1) => {}
+                            _ => return None,
                         }
                     }
 
@@ -1704,7 +1697,7 @@ mod tests {
     }
 
     #[test]
-    fn test_verified_kernel_private_scratch_partial_copy() {
+    fn test_verified_kernel_private_scratch_static_source() {
         let source =
             KernelParameter::whole_array(ArrayType::new_static(DataType::F32, [2, 3]), KernelParameterAccess::ReadOnly)
                 .unwrap();
@@ -1716,18 +1709,18 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
             let context = references[0].context();
             let staging = context.scratch::<f32>([3], 16)?;
-            let first = ReferenceView::new(references[0].clone())?.index(0, 0)?;
-            let token = context.async_copy(&first, &staging)?;
+            let row = ReferenceView::new(references[0].clone())?.index(0, 1)?;
+            let token = context.async_copy(&row, &staging)?;
             context.wait(&token)?;
             references[1].write(&staging.read()?)
         })
         .unwrap();
 
         let slot = InstructionId::new(definition.body().entry_region_ref().id(), 0);
-        assert_eq!(definition.verify().unwrap().private_scratch(slot), None);
+        assert!(definition.verify().unwrap().private_scratch(slot).is_some());
         let batched = definition.batched(2, &[Some(0), Some(0)], 10).unwrap();
         let slot = InstructionId::new(batched.body().entry_region_ref().id(), 0);
-        assert_eq!(batched.verify().unwrap().private_scratch(slot), None);
+        assert!(batched.verify().unwrap().private_scratch(slot).is_some());
     }
 
     #[test]
@@ -1759,10 +1752,10 @@ mod tests {
         })
         .unwrap();
 
-        for definition in [sliced, source_view, destination_view] {
+        for (definition, private) in [(sliced, false), (source_view, true), (destination_view, false)] {
             let region = definition.body().entry_region_ref().id();
             let kernel = definition.verify().unwrap();
-            assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)), None);
+            assert_eq!(kernel.private_scratch(InstructionId::new(region, 0)).is_some(), private);
 
             let input = Array::vector(vec![1.0f32, 2.0]).unwrap();
             assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));

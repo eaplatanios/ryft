@@ -71,7 +71,8 @@ use ryft_core::{
     Value, ValueDomainDispatch, ValueProjection, WhileOperation, ZeroOperation, infer_reference_view_type,
 };
 
-use crate::authoring::control_flow::{bind_loop, range_bounds, tile_pipeline, tile_pipeline_loop, unrolled_for_loop};
+use crate::authoring::control_flow::{bind_loop, range_bounds, unrolled_for_loop};
+use crate::authoring::pipelines::{tile_pipeline, tile_pipeline_loop, tile_pipeline_map};
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter, KernelTracer};
 use crate::contracts::{KernelContract, KernelContractError, KernelEnvironment, KernelNumerics};
 use crate::grids::{Grid, GridAxis, GridExecution};
@@ -86,8 +87,10 @@ use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::validation::KernelParameterAccess;
 
 pub mod control_flow;
+pub mod pipelines;
 pub mod references;
 
+pub use pipelines::TileStream;
 pub use references::{KernelRead, KernelWrite};
 
 /// Operation family over [`ArrayIrType`] that represents a [`KernelDefinition`] as a call operation and an attached
@@ -1519,7 +1522,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         self.tile_pipeline_with_stages(source, maximum_tiles, 2, consume)
     }
 
-    /// Like [`Self::tile_pipeline`], with a caller-selected number of private scratch buffers. A single stage erializes
+    /// Like [`Self::tile_pipeline`], with a chosen number of private scratch buffers. One stage serializes
     /// each copy with its consumer. With more stages, Ryft issues up to `min(stages, count)` copies before the first
     /// wait and reuses a slot only after its previous consumer has returned.
     ///
@@ -1532,7 +1535,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         source: &impl KernelReferenceTarget<Self::Value>,
         maximum_tiles: usize,
         stages: usize,
-        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+        mut consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
     ) -> Result<(), ProgramError>
     where
         Self: StagingContext,
@@ -1541,7 +1544,32 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             + From<WaitOperation>
             + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
     {
-        tile_pipeline(self, source, maximum_tiles, stages, consume)
+        self.tile_pipeline_group([TileStream::rows(source)], maximum_tiles, stages, |i, [value]| consume(i, value))
+    }
+
+    /// Stages one copy per [stream](TileStream) at each step. Each of the `stages` slots owns a separate scratch
+    /// buffer for every stream. The consumer receives all tiles in source order after their copies finish. The
+    /// slot becomes available for reuse only when the consumer returns.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty groups, unequal tile counts, partial chunks and errors from [`Self::tile_pipeline_with_stages`].
+    #[inline]
+    fn tile_pipeline_group<const N: usize>(
+        &self,
+        sources: [TileStream<'_, Self::Value>; N],
+        maximum_tiles: usize,
+        stages: usize,
+        consume: impl FnMut(usize, [Self::Value; N]) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        tile_pipeline(self, sources, maximum_tiles, stages, consume)
     }
 
     /// Stages a bounded [`WhileOperation`] over fixed windows of tiles. The body is traced once for a full window and
@@ -1570,7 +1598,7 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
         window: usize,
         stages: usize,
         inputs: Vec<Self::Value>,
-        consume: F,
+        mut consume: F,
     ) -> Result<Vec<Self::Value>, ProgramError>
     where
         Self: StagingContext<Constant = ArrayIrValue<Array>>,
@@ -1585,7 +1613,75 @@ pub trait KernelContextExtension: Context<Type = ArrayIrType> {
             Vec<Tracer<NestedTracingContext<Self>>>,
         ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
     {
-        tile_pipeline_loop(self, source, maximum_tiles, window, stages, inputs, consume)
+        self.tile_pipeline_group_loop(
+            [TileStream::rows(source)],
+            maximum_tiles,
+            window,
+            stages,
+            inputs,
+            |i, [value], state| consume(i, value, state),
+        )
+    }
+
+    /// Produces one immutable array per group of input tiles and consumes the results in order. Up to `results`
+    /// arrays can be outstanding. The input slot is free after `produce` returns, independently of the result's
+    /// lifetime. For example, the next matrix product can start before the preceding product is added to a sum.
+    /// A compiler may use the data dependency between producer and consumer to synchronize asynchronous work.
+    ///
+    /// # Errors
+    ///
+    /// Rejects zero result capacity and non-array products. Propagates errors from [`Self::tile_pipeline_group`],
+    /// the producer and the consumer.
+    #[inline]
+    fn tile_pipeline_map<const N: usize>(
+        &self,
+        sources: [TileStream<'_, Self::Value>; N],
+        maximum_tiles: usize,
+        stages: usize,
+        results: usize,
+        produce: impl FnMut(usize, [Self::Value; N]) -> Result<Self::Value, ProgramError>,
+        consume: impl FnMut(usize, Self::Value) -> Result<(), ProgramError>,
+    ) -> Result<(), ProgramError>
+    where
+        Self: StagingContext,
+        Self::Operation: From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+    {
+        tile_pipeline_map(self, sources, maximum_tiles, stages, results, produce, consume)
+    }
+
+    /// Combines [`Self::tile_pipeline_group`] with the bounded windows of [`Self::tile_pipeline_loop`]. Every
+    /// stream selects tiles along its leading axis. The last window may contain fewer than `window` steps.
+    ///
+    /// # Errors
+    ///
+    /// Rejects [`TileStream::chunks`] and propagates group validation, window and loop state errors.
+    #[inline]
+    fn tile_pipeline_group_loop<F, const N: usize>(
+        &self,
+        sources: [TileStream<'_, Self::Value>; N],
+        maximum_tiles: usize,
+        window: usize,
+        stages: usize,
+        inputs: Vec<Self::Value>,
+        consume: F,
+    ) -> Result<Vec<Self::Value>, ProgramError>
+    where
+        Self: StagingContext<Constant = ArrayIrValue<Array>>,
+        Self::Operation: From<ArrayIrOperation<Array>>
+            + From<ScratchOperation>
+            + From<AsyncCopyOperation>
+            + From<WaitOperation>
+            + From<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>,
+        F: FnMut(
+            Tracer<NestedTracingContext<Self>>,
+            [Tracer<NestedTracingContext<Self>>; N],
+            Vec<Tracer<NestedTracingContext<Self>>>,
+        ) -> Result<Vec<Tracer<NestedTracingContext<Self>>>, ProgramError>,
+    {
+        tile_pipeline_loop(self, sources, maximum_tiles, window, stages, inputs, consume)
     }
 
     /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices

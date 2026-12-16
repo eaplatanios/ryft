@@ -9,26 +9,28 @@ use std::{env, fs};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
-use ryft::kernels::{KernelCatalog, KernelContract, KernelDefinition, KernelNumerics, KernelRequest, KernelSchedule};
+use ryft::kernels::{
+    KernelCatalog, KernelContract, KernelDefinition, KernelNumerics, KernelPipeline, KernelRequest, KernelSchedule,
+};
 use ryft::xla::{
-    CompilationOptions, KernelCandidateReport, KernelCompilerBinding, KernelRegion, KernelSelectionOptions,
-    KernelTuner, KernelTuningBudget, PreparedKernel,
+    Array as XlaArray, CompilationOptions, Error, KernelCandidateReport, KernelCompilerBinding, KernelRegion,
+    KernelSelectionOptions, KernelTuner, KernelTuningBudget, PreparedKernel,
 };
 use ryft::{
-    Array, ArrayType, DataType, DiskCache, Dot, DotDimensionNumbers, Mul, ParameterProjection, ProgramError, Transpose,
-    Typed, bf16, kernel,
+    Array, ArrayType, DataType, DiskCache, Dot, DotDimensionNumbers, Execution, Mul, ParameterProjection, ProgramError,
+    Transpose, Typed, bf16, kernel,
 };
 
 use super::execution::{Backend, DeviceRunner, run, sample_digest};
 use super::qualification::Sample;
 
-/// Reads one complete contraction window from each matrix for every output tile. Both kernels use 32 rows so the
-/// default Triton lowering on SM100 can emit a dot without architecture-specific tensor memory instructions.
-#[kernel(grid(row = left.shape()[0] / 32, column = right.shape()[1] / 64))]
-fn matrix_product(
-    #[input(data_type = BF16, rank = 2, block = [32, left.shape()[1]], index = [row, 0])] left: &Array,
+/// Reads the complete contraction window for each tile. Use 32 rows for the selection comparison so Triton can
+/// lower the dot on SM100 without tensor memory. Hopper WGMMA requires 64 rows.
+#[kernel(grid(row = left.shape()[0] / ROWS, column = right.shape()[1] / 64))]
+fn matrix_product<const ROWS: usize>(
+    #[input(data_type = BF16, rank = 2, block = [ROWS, left.shape()[1]], index = [row, 0])] left: &Array,
     #[input(data_type = BF16, rank = 2, block = [right.shape()[0], 64], index = [0, column])] right: &Array,
-    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], block = [32, 64], index = [row, column])]
+    #[output(data_type = F32, shape = [left.shape()[0], right.shape()[1]], block = [ROWS, 64], index = [row, column])]
     output: &mut Array,
 ) {
     output.store(left.load().dot::<f32>(right.load()));
@@ -57,13 +59,13 @@ impl Workload {
     /// Trace the alternative on the same inputs as the ordinary region.
     fn definition(self, inputs: &[ArrayType]) -> KernelDefinition {
         match self {
-            Self::MatrixProduct => matrix_product::definition(&inputs[0], &inputs[1]).unwrap(),
+            Self::MatrixProduct => matrix_product::definition::<32>(&inputs[0], &inputs[1]).unwrap(),
             Self::ScaledScores => scaled_scores::definition(&inputs[0], &inputs[1], &inputs[2]).unwrap(),
         }
     }
 }
 
-/// Generate two sets of rows with small signed values. The integer products and sums fit exactly in F32, and all
+/// Generate two sets of rows with small signed values. The integer products and sums fit exactly in `F32`, and all
 /// fractional inputs and scales are multiples of powers of two. Compute each answer independently of Ryft's dot.
 fn sample(workload: Workload, size: usize, depth: usize, seed: usize) -> Sample {
     let unit = [1.0, 0.25, 0.125][seed];
@@ -95,6 +97,13 @@ fn sample(workload: Workload, size: usize, depth: usize, seed: usize) -> Sample 
         }
     }
     Sample::new(inputs, vec![Array::matrix(size, size, expected).unwrap()])
+}
+
+/// The same product with changing input values for checking reuse of a reloaded executable.
+pub(super) fn product_samples<const ROWS: usize>() -> (KernelDefinition, [Sample; 3]) {
+    let samples = [0, 1, 2].map(|seed| sample(Workload::MatrixProduct, 64, 32, seed));
+    let [left, right] = samples[0].inputs() else { unreachable!() };
+    (matrix_product::definition::<ROWS>(&left.r#type(), &right.r#type()).unwrap(), samples)
 }
 
 /// Use ordinary operations both eagerly and inside the tuner. Only the alternative can call a kernel.
@@ -228,6 +237,14 @@ pub(super) fn compare(
         if report.cache_hit() {
             let selected = catalog.select(&contract, KernelRequest::new(generation, 1)).unwrap();
             assert_eq!(selected.variant().name(), report.winner());
+            if env::var("RYFT_RESUBMISSION").as_deref() == Ok(name) {
+                for mut row in measure_resubmission(selected.program(), &contract, seeds, held_out) {
+                    row["backend"] = json!(backend);
+                    row["workload"] = json!(name);
+                    row["winner"] = json!(report.winner());
+                    eprintln!("resubmission {row}");
+                }
+            }
             let pending = selected.submit(held_out.inputs().to_vec(), PreparedKernel::submit_host).unwrap();
             let outputs = pending.r#await().unwrap();
             let [output] = outputs.as_slice() else { panic!("expected one output") };
@@ -264,6 +281,100 @@ pub(super) fn compare(
         "winner": report.winner(), "identity": report.identity(),
         "candidates": report.candidates().iter().map(candidate).collect::<Vec<_>>(),
     })
+}
+
+/// Compare both paths on the same reloaded winner. Only the two tuning seeds contribute to timed calls.
+fn measure_resubmission(
+    program: &PreparedKernel,
+    contract: &KernelContract,
+    seeds: &[Sample],
+    held_out: &Sample,
+) -> Vec<Value> {
+    let snapshots = seeds.iter().chain([held_out]).collect::<Vec<_>>();
+    let resident = snapshots.iter().map(|row| program.upload(row.inputs()).unwrap()).collect::<Vec<_>>();
+    let start = Instant::now();
+    let bound = resident.iter().map(|inputs| program.bind(inputs.clone()).unwrap()).collect::<Vec<_>>();
+    let binding = start.elapsed();
+    let mut cases = [
+        (1, false, 0),
+        (1, true, 0),
+        (1, true, 25),
+        (2, false, 0),
+        (2, true, 0),
+        (2, true, 25),
+        (4, false, 0),
+        (4, true, 0),
+    ];
+    if env::var("RYFT_BOUNDARY_ORDER").as_deref() == Ok("reverse") {
+        cases.reverse();
+    }
+    let mut rows = Vec::new();
+    for (depth, reuse, poll_us) in cases {
+        let budget = Duration::from_micros(poll_us);
+        let mut row = if reuse {
+            resubmit(depth, budget, &snapshots, contract, |i| bound[i].submit(), |array| array)
+        } else {
+            resubmit(
+                depth,
+                budget,
+                &snapshots,
+                contract,
+                |i| program.submit(resident[i].clone()),
+                |value| value.as_array().unwrap(),
+            )
+        };
+        row["poll_us"] = json!(poll_us);
+        row["bound"] = json!(reuse);
+        row["binding_ns"] = json!(binding.as_nanos());
+        rows.push(row);
+    }
+    rows
+}
+
+/// Measure the full stream including its final drain. The last pass checks all snapshots by request key after
+/// timing. Submission and collection can both include device work. Only the residence time is per-request latency.
+fn resubmit<T>(
+    depth: usize,
+    budget: Duration,
+    snapshots: &[&Sample],
+    contract: &KernelContract,
+    submit: impl Fn(usize) -> Execution<Vec<T>, Error>,
+    array: impl Fn(&T) -> &XlaArray,
+) -> Value {
+    let mut pipeline = KernelPipeline::resident(depth).unwrap();
+    let mut result = Value::Null;
+    for (count, timed, check) in [(32, false, false), (512, true, false), (snapshots.len() * depth, false, true)] {
+        let rows = if check { snapshots.len() } else { snapshots.len() - 1 };
+        let mut stamps = Vec::with_capacity(count);
+        let mut calls = Vec::with_capacity(count);
+        let start = Instant::now();
+        for _ in 0..count {
+            while stamps.len() < count && pipeline.len() < depth {
+                let key = stamps.len();
+                let begin = Instant::now();
+                assert!(pipeline.try_submit_resident(key, || submit(key % rows)));
+                stamps.push((begin, begin.elapsed().as_nanos()));
+            }
+            let collect = Instant::now();
+            let (key, output) = pipeline.complete_with_polling(budget).unwrap();
+            let output = output.unwrap();
+            let ready = Instant::now();
+            if check {
+                let outputs = output.iter().map(|v| array(v).copy_to_host().unwrap()).collect::<Vec<_>>();
+                contract.validate_outputs(snapshots[key % rows].expected(), &outputs).unwrap();
+            }
+            drop(output);
+            let end = Instant::now();
+            let (begin, submission) = stamps[key];
+            calls.push([submission, (ready - collect).as_nanos(), (end - ready).as_nanos(), (end - begin).as_nanos()]);
+        }
+        let elapsed = start.elapsed();
+        assert!(pipeline.is_empty());
+        if timed {
+            result = json!({"depth": depth, "elapsed_ns": elapsed.as_nanos(), "calls_ns": calls});
+        }
+    }
+    result
 }
 
 #[test]

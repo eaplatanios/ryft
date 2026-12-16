@@ -1126,8 +1126,8 @@ mod tests {
 
     #[test]
     fn test_peer_kernel_new_staging_storage() {
-        // The U8 flags and the F32 copies exceed the host array limit. With several staged inputs each fits
-        // individually, but their sum exceeds the limit and can even overflow usize.
+        // The `U8` flags and the `F32` copies exceed the host array limit. With several staged inputs each fits
+        // individually, but their sum exceeds the limit and can even overflow `usize`.
         let length = isize::MAX as usize / size_of::<u32>() + 1;
         for (data_type, chunk_elements) in [(DataType::U8, 1), (DataType::F32, 4)] {
             for (copies, size) in [(1, length), (2, length / 2), (4, length / 2)] {

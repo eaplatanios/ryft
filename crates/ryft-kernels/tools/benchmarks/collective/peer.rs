@@ -1,4 +1,4 @@
-//! Gather and multiply two BF16 shards using cuTile on each rank.
+//! Gather and multiply two `BF16` shards using cuTile on each rank.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{Array, ArrayType, DataType, Typed, bf16};
 use ryft_cuda::collectives::{CudaCollectiveGeneration, CudaCollectiveSchedule, CudaPeerKernel};
-use ryft_cuda::kernels::cutile::{CompiledPeerKernel, Compiler, Options, Target};
+use ryft_cuda::kernels::cutile::{CompiledPeerKernel, Compiler, Options, PtxKernel, Target};
 use ryft_kernels::{KernelPending, KernelSchedule, PeerBinding, PeerKernel};
 use ryft_macros::kernel;
 
@@ -134,8 +134,8 @@ fn local_product<const GROUP: usize, const UNROLL: usize>(
 
 /// Packing the right operand by whole column panels turns the second tile coordinate into a constant.
 /// The gathered input retains its original row order for readback.
-#[kernel(crate = "ryft_kernels", grid(row = grouped(2 * ROW_TILES, 2), column = WIDTH / COLUMNS))]
-fn packed_gather(
+#[kernel(crate = "ryft_kernels", grid(row = grouped(2 * ROW_TILES, GROUP), column = WIDTH / COLUMNS))]
+fn packed_gather<const GROUP: usize>(
     #[input(data_type = BF16, rank = 2)] left: &Array,
     #[input(data_type = BF16, rank = 2, block = [WIDTH, COLUMNS], index = [column, 0])] right: &Array,
     #[input(gather = left, block = [ROWS, WIDTH], index = [row, 0])] gathered: &Array,
@@ -194,9 +194,16 @@ fn panel_product(
     product.store(total);
 }
 
-/// Convert both host generations before measuring the cost of a device upload.
-fn shards(inputs: &Inputs, matrix: &ArrayType) -> [[[Array; 2]; 2]; 2] {
-    let right = inputs.right.each_ref().map(|values| Array::from_elements(matrix.clone(), values).unwrap());
+/// Convert both host generations before measuring the cost of a device upload. Both use the same weights, so pack
+/// each rank's columns only once and record that cost separately from repeated calls.
+fn shards(inputs: &Inputs, matrix: &ArrayType, pack: bool) -> [[[Array; 2]; 2]; 2] {
+    let mut right = inputs.right.each_ref().map(|values| Array::from_elements(matrix.clone(), values).unwrap());
+    if pack {
+        let start = Instant::now();
+        let packed = right.each_ref().map(|weights| pack_matrix_tiles(weights, [WIDTH, COLUMNS]).unwrap());
+        println!("peer pack_ns {}", start.elapsed().as_nanos());
+        right = packed;
+    }
     inputs.left.each_ref().map(|left| {
         let (first, second) = left.split_at(WIDTH * WIDTH);
         [0, 1].map(|rank| [Array::from_elements(matrix.clone(), [first, second][rank]).unwrap(), right[rank].clone()])
@@ -215,13 +222,17 @@ enum Case {
     PackedGather,
     PanelLocal,
     PanelGather { schedule: CudaCollectiveSchedule, persistent: bool },
+    PipelineGather { schedule: CudaCollectiveSchedule },
     TileGather { schedule: CudaCollectiveSchedule, persistent: bool },
 }
 
 impl Case {
     /// Select the schedule before starting the clock. Validation and timing submit the same work.
     fn submit(self, kernel: &mut CudaPeerKernel, generation: CudaCollectiveGeneration) -> Duration {
-        if let Self::PanelGather { schedule, .. } | Self::TileGather { schedule, .. } = self {
+        if let Self::PanelGather { schedule, .. }
+        | Self::PipelineGather { schedule }
+        | Self::TileGather { schedule, .. } = self
+        {
             let start = Instant::now();
             kernel.submit_with_schedule(generation, schedule).unwrap().r#await().unwrap();
             start.elapsed()
@@ -257,6 +268,7 @@ fn validate<const N: usize>(
                 | Case::Gather
                 | Case::PackedGather
                 | Case::PanelGather { .. }
+                | Case::PipelineGather { .. }
                 | Case::TileGather { .. },
                 [gathered],
             ) => {
@@ -272,7 +284,7 @@ fn validate<const N: usize>(
 fn measure_gather(case: Case) {
     let inputs = Inputs::read();
     let matrix = ArrayType::new_static(DataType::BF16, [WIDTH, WIDTH]);
-    let shards = shards(&inputs, &matrix).map(|pair| {
+    let shards = shards(&inputs, &matrix, false).map(|pair| {
         let [[first, a], [second, b]] = pair;
         [[first, a, Array::scalar(0i32).unwrap()], [second, b, Array::scalar(1i32).unwrap()]]
     });
@@ -294,9 +306,11 @@ fn measure<const N: usize>(
     shards: &[[[Array; N]; 2]; 2],
     define: impl FnOnce(bool, bool) -> PeerKernel,
 ) {
-    let panels = matches!(case, Case::PanelLocal | Case::PanelGather { .. });
+    let pipeline = matches!(case, Case::PipelineGather { .. });
+    let panels = pipeline || matches!(case, Case::PanelLocal | Case::PanelGather { .. });
     let tile = matches!(case, Case::TileGather { .. });
     let variant = if tile { env::var("RYFT_COLLECTIVE_TILE").unwrap() } else { String::new() };
+    let grouped = matches!(variant.as_str(), "group8_2" | "packed8_2");
     let tuned = !tile && !panels && env::var("RYFT_COLLECTIVE_TUNED").as_deref() == Ok("1");
     let unroll = variant.ends_with("_2") || (tuned && !matches!(case, Case::Direct | Case::Staged));
     let reuse = tuned && unroll && env::var("RYFT_COLLECTIVE_REUSE").as_deref() == Ok("1");
@@ -316,6 +330,8 @@ fn measure<const N: usize>(
             "ordinary" | "static" | "cluster2" | "cluster4" | "flat2" | "flat4" => options,
             "mixed" => options.with_pointer_loads([1]),
             "tuned" => options.with_pointer_loads([1]).with_occupancy(Some(2)).unwrap(),
+            // The gathered rows use pointer loads. Keep the weights eligible for TMA across eight row tiles.
+            _ if grouped => options.with_pointer_loads([2]).with_occupancy(Some(2)).unwrap(),
             _ => panic!("unknown tile schedule"),
         }
     } else if tuned {
@@ -328,14 +344,20 @@ fn measure<const N: usize>(
         Options::new()
     };
     let mut schedule = KernelSchedule::default();
-    if matches!(case, Case::PanelGather { persistent: true, .. } | Case::TileGather { persistent: true, .. }) {
+    if pipeline
+        || matches!(case, Case::PanelGather { persistent: true, .. } | Case::TileGather { persistent: true, .. })
+    {
         schedule = schedule.with_persistent_workers(NonZeroUsize::new(PERSISTENT_WORKERS).unwrap());
         println!("peer persistent_workers {PERSISTENT_WORKERS}");
     }
 
     let start = Instant::now();
     let definition = define(unroll, reuse);
-    let native = panels.then(|| products::bind(&definition, &schedule));
+    let native = if pipeline {
+        Some(PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&definition, &schedule).unwrap())
+    } else {
+        panels.then(|| products::bind(&definition, &schedule))
+    };
     let options = if let Some(binding) = &native { options.with_ptx(binding.clone()) } else { options };
     let compiled = Compiler::from_env()
         .compile_peer_with_options(&definition, Target::new(10, 0).unwrap(), &options, &schedule)
@@ -355,10 +377,14 @@ fn measure<const N: usize>(
         .unwrap();
         println!("peer restore_ns {}", start.elapsed().as_nanos());
         let launch = restored.artifact().launch_dimensions();
-        assert_eq!(restored.uses_per_shard_launches(), matches!(case, Case::PanelGather { .. }));
+        assert_eq!(restored.uses_per_shard_launches(), !matches!(case, Case::PanelLocal));
         assert_eq!(launch.block(), [192, 1, 1]);
-        if let Case::PanelGather { persistent, .. } = case {
-            let blocks = if persistent { PERSISTENT_WORKERS } else { ROW_TILES * (WIDTH / COLUMNS) };
+        if restored.uses_per_shard_launches() {
+            let blocks = if pipeline || matches!(case, Case::PanelGather { persistent: true, .. }) {
+                PERSISTENT_WORKERS
+            } else {
+                ROW_TILES * (WIDTH / COLUMNS)
+            };
             assert_eq!(launch.grid(), [blocks as u32, 1, 1]);
             println!("peer blocks_per_shard {}", launch.grid()[0]);
         }
@@ -424,6 +450,11 @@ fn measure<const N: usize>(
             println!("peer gather_overlap {}", schedule == CudaCollectiveSchedule::Overlapped);
             "ryft_tile"
         }
+        Case::PipelineGather { schedule } => {
+            let overlap = schedule == CudaCollectiveSchedule::Overlapped;
+            println!("peer gather_overlap {overlap}");
+            if overlap { "ryft_pipeline_gather" } else { "ryft_pipeline_serial" }
+        }
         Case::PanelGather { schedule, persistent } => {
             let overlap = schedule == CudaCollectiveSchedule::Overlapped;
             println!("peer gather_overlap {overlap}");
@@ -436,7 +467,14 @@ fn measure<const N: usize>(
         }
     };
     println!("peer unroll {}", if unroll { 2 } else { 1 });
-    println!("peer row_group {}", if reuse || panels || tile { 2 } else { 1 });
+    let row_group = if grouped {
+        8
+    } else if reuse || panels || tile {
+        2
+    } else {
+        1
+    };
+    println!("peer row_group {row_group}");
     println!("peer pointer_loads {:?}", options.pointer_loads());
     println!("peer occupancy {}", options.occupancy().unwrap_or(0));
     println!("peer tma_stores {}", options.tma_stores());
@@ -470,15 +508,17 @@ fn test_tile() {
     let persistent = env::var("RYFT_COLLECTIVE_WORKERS").unwrap() == "148";
     let inputs = Inputs::read();
     let matrix = ArrayType::new_static(DataType::BF16, [WIDTH, WIDTH]);
-    let shards = shards(&inputs, &matrix);
+    let shards = shards(&inputs, &matrix, variant == "packed8_2");
     measure(Case::TileGather { schedule, persistent }, &inputs, &shards, |unroll, _| {
         let define = match variant.as_str() {
             "flat2_1" => flat_product::definition::<2>,
             "flat4_1" => flat_product::definition::<4>,
+            "group8_2" => shared_product::definition::<8, 2>,
+            "packed8_2" => packed_gather::definition::<8>,
             _ if unroll => shared_product::definition::<2, 2>,
             _ => shared_product::definition::<2, 1>,
         };
-        define(&matrix, &matrix).unwrap()
+        define(&matrix, &shards[0][0][1].r#type()).unwrap()
     });
 }
 
@@ -486,20 +526,13 @@ fn test_tile() {
 fn measure_shared(case: Case) {
     let inputs = Inputs::read();
     let matrix = ArrayType::new_static(DataType::BF16, [WIDTH, WIDTH]);
-    let mut shards = shards(&inputs, &matrix);
-    if case == Case::PackedGather {
-        let start = Instant::now();
-        let right = shards[0].each_ref().map(|pair| pack_matrix_tiles(&pair[1], [WIDTH, COLUMNS]).unwrap());
-        println!("peer pack_ns {}", start.elapsed().as_nanos());
-        for generation in &mut shards {
-            for (pair, weights) in generation.iter_mut().zip(&right) {
-                pair[1] = weights.clone();
-            }
-        }
-    }
+    let shards = shards(&inputs, &matrix, case == Case::PackedGather);
     measure(case, &inputs, &shards, |unroll, reuse| {
         if case == Case::PackedGather {
-            return packed_gather::definition(&matrix, &shards[0][0][1].r#type()).unwrap();
+            return packed_gather::definition::<2>(&matrix, &shards[0][0][1].r#type()).unwrap();
+        }
+        if matches!(case, Case::PipelineGather { .. }) {
+            return products::pipeline_product::definition::<3, 3>(&matrix, &matrix).unwrap();
         }
         if matches!(case, Case::PanelGather { .. }) {
             return shared_product::definition::<2, 1>(&matrix, &matrix).unwrap();
@@ -544,6 +577,16 @@ fn test_panel_serial() {
 #[test]
 fn test_panel_gather() {
     measure_shared(Case::PanelGather { schedule: CudaCollectiveSchedule::Overlapped, persistent: false });
+}
+
+#[test]
+fn test_pipeline_serial() {
+    measure_shared(Case::PipelineGather { schedule: CudaCollectiveSchedule::Serial });
+}
+
+#[test]
+fn test_pipeline_gather() {
+    measure_shared(Case::PipelineGather { schedule: CudaCollectiveSchedule::Overlapped });
 }
 
 #[test]

@@ -58,6 +58,12 @@ impl DeviceRunner {
         gpu::Target::new(major, minor).unwrap()
     }
 
+    /// Use the same target when bypassing XLA for standalone cuTile calls.
+    pub(super) fn cutile_target(&self) -> cutile::Target {
+        let (major, minor) = self.capability;
+        cutile::Target::new(major, minor).unwrap()
+    }
+
     /// Admit every kernel in a program with the same target, options and schedule.
     pub(super) fn binding_for(
         &self,
@@ -81,7 +87,7 @@ impl DeviceRunner {
                 binding(
                     definitions,
                     cutile::Compiler::new(PathBuf::from(assembler)),
-                    cutile::Target::new(major, minor).unwrap(),
+                    self.cutile_target(),
                     cutile::Options::default(),
                     schedule,
                     CuTileCustomCallAdapter,
@@ -203,22 +209,7 @@ impl Program {
     /// serial control for the matrix comparison.
     pub(super) fn upload_inputs(&self, arrays: &[Array]) -> Vec<XlaArray> {
         let placed = self.session.with_device_mesh(self.mesh.clone());
-        arrays
-            .iter()
-            .map(|array| {
-                // Dense inputs, including packed byte vectors, are already in upload order.
-                let r#type = array.r#type().into_owned();
-                let bytes = if r#type.layout().is_none() {
-                    Cow::Borrowed(array.storage_bytes())
-                } else {
-                    Cow::Owned(array.logical_bytes())
-                };
-
-                let input = XlaArray::from_host_buffer(&placed, r#type, None, None, bytes).unwrap();
-                input.block_until_ready().unwrap();
-                input
-            })
-            .collect()
+        upload_inputs(&placed, arrays)
     }
 
     /// Submits a single dense packet to this fixture's one device. PJRT keeps its own strong reference to the bytes
@@ -259,6 +250,26 @@ impl Program {
             .collect();
         (outputs, submitted.elapsed())
     }
+}
+
+/// Upload the entire snapshot and finish every transfer before timing.
+pub(super) fn upload_inputs(session: &Session, arrays: &[Array]) -> Vec<XlaArray> {
+    arrays
+        .iter()
+        .map(|array| {
+            // Dense inputs, including packed byte vectors, are already in upload order.
+            let r#type = array.r#type().into_owned();
+            let bytes = if r#type.layout().is_none() {
+                Cow::Borrowed(array.storage_bytes())
+            } else {
+                Cow::Owned(array.logical_bytes())
+            };
+
+            let input = XlaArray::from_host_buffer(session, r#type, None, None, bytes).unwrap();
+            input.block_until_ready().unwrap();
+            input
+        })
+        .collect()
 }
 
 /// Run only the selected adapters, with command buffers disabled throughout the process.

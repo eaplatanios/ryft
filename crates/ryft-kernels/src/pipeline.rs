@@ -1,4 +1,8 @@
-//! Bounded submission of independent requests with reusable host input buffers.
+//! Bounded submission of independent requests with resident inputs or reusable host input buffers.
+//!
+//! When inputs are already on the device, use [`KernelPipeline::resident`] and [`KernelPipeline::try_submit_resident`].
+//! Submit independent calls up to the capacity, collect one result and refill the free slot. Drain the remaining
+//! results with [`KernelPipeline::complete`]. Increasing the capacity can improve throughput at the cost of latency.
 //!
 //! Create one [`KernelPipeline`] per input batch signature. Use a request key that identifies a chain of dependent
 //! steps. Once the request arrives, the generated batch binder can pack its inputs and enqueue the kernel and a
@@ -190,9 +194,9 @@ impl<'o, V, const N: usize, P, T, E> KernelPending for KernelPageSubmission<'o, 
     }
 }
 
-/// A fixed number of upload slots and outstanding submissions. Keys must be unique among outstanding requests. A key
-/// becomes available when its result is collected or cancelled. A packet becomes writable independently, once the
-/// transport releases all its handles.
+/// A fixed limit on outstanding submissions, optionally with upload slots. Each outstanding request has a unique
+/// key that becomes available when its result is collected or cancelled. A packet becomes writable independently,
+/// once the transport releases all its handles.
 ///
 /// Dropping the pipeline waits for outstanding work and discards results and errors. Call [`Self::complete`] until it
 /// returns [`None`] to observe every outcome.
@@ -200,8 +204,8 @@ pub struct KernelPipeline<K, S: KernelPending> {
     /// The logical limit is independent of the allocator's queue capacity.
     capacity: usize,
 
-    /// Staging storage shared with asynchronous uploads.
-    buffers: KernelInputBuffers,
+    /// Staging storage shared with asynchronous uploads, absent for a resident pipeline.
+    buffers: Option<KernelInputBuffers>,
 
     /// Submission order breaks ties between ready requests.
     pending: VecDeque<(K, Request<S>)>,
@@ -218,11 +222,30 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     /// Rejects invalid capacity or packet sizes as in [`KernelInputBuffers::new`] and an unrepresentable queue.
     pub fn new(batch: &KernelInputBatch, capacity: usize) -> Result<Self, ProgramError> {
         let buffers = KernelInputBuffers::new(batch, capacity)?;
+        let mut pipeline = Self::resident(capacity)?;
+        pipeline.buffers = Some(buffers);
+        Ok(pipeline)
+    }
+
+    /// Reserves space for `capacity` outstanding submissions without allocating host input packets. Use
+    /// [`Self::try_submit_resident`] to admit calls. Operations that require packing return an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for zero capacity or if the queue allocation fails.
+    pub fn resident(capacity: usize) -> Result<Self, ProgramError> {
+        if capacity == 0 {
+            return Err(ProgramError::InvalidArgument {
+                message: "kernel pipeline capacity must be positive".to_string(),
+            });
+        }
+
         let mut pending = VecDeque::new();
         pending.try_reserve_exact(capacity).map_err(|_| ProgramError::InvalidArgument {
             message: "cannot allocate the requested kernel pipeline capacity".to_string(),
         })?;
-        Ok(Self { capacity, buffers, pending, slots: Vec::new() })
+
+        Ok(Self { capacity, buffers: None, pending, slots: Vec::new() })
     }
 
     /// Returns the maximum number of outstanding submissions.
@@ -254,8 +277,9 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     ///
     /// # Errors
     ///
-    /// Once the key and queue slot are available, propagates [`KernelInputBatch::try_pack`] and callback failures
-    /// without occupying a queue position. The callback must drain any work it submits before returning an error.
+    /// Once the key and queue slot are available, rejects a pipeline without upload buffers and propagates
+    /// [`KernelInputBatch::try_pack`] and callback failures without occupying a queue position. The callback must
+    /// drain any work it submits before returning an error.
     #[inline]
     pub fn try_submit<E: From<ProgramError>>(
         &mut self,
@@ -267,9 +291,23 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
         if !self.available(&key) {
             return Ok(false);
         }
-        let Some(packet) = batch.try_pack(&mut self.buffers, inputs)? else { return Ok(false) };
+        let Some(packet) = batch.try_pack(self.upload_buffers()?, inputs)? else { return Ok(false) };
         self.pending.push_back((key, Request::Submitted(submit(packet)?)));
         Ok(true)
+    }
+
+    /// Admits a call with inputs already on the device. Returns `false` without calling `submit` if the queue is
+    /// full or `key` is already outstanding. Otherwise, calls `submit` once and queues its outcome, including any
+    /// immediate execution failure. The submission must cover all work enqueued for this request.
+    ///
+    /// Pipelines created with [`Self::new`] can mix resident and uploaded requests. Both share the same limit and keys.
+    #[inline]
+    pub fn try_submit_resident(&mut self, key: K, submit: impl FnOnce() -> S) -> bool {
+        if !self.available(&key) {
+            return false;
+        }
+        self.pending.push_back((key, Request::Submitted(submit())));
+        true
     }
 
     /// Collects the oldest ready request without waiting, even if an earlier submission is pending. Returns [`None`]
@@ -319,6 +357,13 @@ impl<K: Eq, S: KernelPending> KernelPipeline<K, S> {
     /// Checks key and capacity before packing. Only a successful handoff consumes a queue entry.
     fn available(&self, key: &K) -> bool {
         self.len() < self.capacity && !self.pending.iter().any(|(other, _)| other == key)
+    }
+
+    /// Rejects a packing request on a pipeline created without host storage.
+    fn upload_buffers(&mut self) -> Result<&mut KernelInputBuffers, ProgramError> {
+        self.buffers.as_mut().ok_or_else(|| ProgramError::InvalidArgument {
+            message: "a resident kernel pipeline has no upload buffers".to_string(),
+        })
     }
 }
 
@@ -398,7 +443,8 @@ where
     ///
     /// # Errors
     ///
-    /// Propagates [`KernelInputBatch::try_pack`] errors after the key and queue slot are available.
+    /// After the key and queue slot are available, rejects a pipeline without upload buffers and propagates
+    /// [`KernelInputBatch::try_pack`] errors.
     pub fn try_pack(
         &mut self,
         batch: &KernelInputBatch,
@@ -408,8 +454,9 @@ where
         if !self.available(&key) {
             return Ok(None);
         }
-
-        Ok(batch.try_pack(&mut self.buffers, inputs)?.map(|bytes| KernelPacket { pipeline: self, key, bytes }))
+        Ok(batch
+            .try_pack(self.upload_buffers()?, inputs)?
+            .map(|bytes| KernelPacket { pipeline: self, key, bytes }))
     }
 
     /// Packs validated inputs into an independent transport slot. Each attempt checks the key and queue capacity.
@@ -417,8 +464,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] if the prepared signature differs from this pipeline's batch once a key and queue
-    /// slot are available.
+    /// Once the key and queue slot are available, returns a [`ProgramError`] for missing upload buffers or if the
+    /// prepared signature differs from this pipeline's batch.
     pub fn try_prepare<const N: usize>(
         &mut self,
         key: K,
@@ -427,8 +474,7 @@ where
         if !self.available(&key) {
             return Ok(None);
         }
-
-        Ok(inputs.try_pack(&mut self.buffers)?.map(|bytes| KernelPacket { pipeline: self, key, bytes }))
+        Ok(inputs.try_pack(self.upload_buffers()?)?.map(|bytes| KernelPacket { pipeline: self, key, bytes }))
     }
 
     /// Packs the inputs on this thread and hands the packet to a [`KernelDispatcher`]. As with [`Self::try_submit`], an
@@ -442,7 +488,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid inputs or a disconnected dispatcher. No work was accepted in either case.
+    /// Returns an error for missing upload buffers, invalid inputs or a disconnected dispatcher. No work was accepted.
     pub fn try_dispatch<'t>(
         &mut self,
         dispatcher: &KernelDispatcher<'t>,
@@ -906,6 +952,24 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_pipeline_resident() {
+        assert!(matches!(
+            Pipeline::resident(0),
+            Err(ProgramError::InvalidArgument { message }) if message == "kernel pipeline capacity must be positive",
+        ));
+        let mut pipeline = Pipeline::resident(2).unwrap();
+        assert_eq!(pipeline.capacity(), 2);
+        let (batch, input) = batch();
+        assert_eq!(
+            pipeline.try_submit(&batch, 1, &[&input], ready),
+            Err(ProgramError::InvalidArgument {
+                message: "a resident kernel pipeline has no upload buffers".to_string(),
+            }),
+        );
+        assert!(pipeline.is_empty());
+    }
+
+    #[test]
     fn test_kernel_pipeline_capacity() {
         let (batch, _) = batch();
         assert_eq!(Pipeline::new(&batch, 3).unwrap().capacity(), 3);
@@ -998,6 +1062,35 @@ mod tests {
         });
         assert_eq!(accepted, Ok(true));
         assert_eq!(pipeline.complete(), Some((1, Ok(9))));
+    }
+
+    #[test]
+    fn test_kernel_pipeline_try_submit_resident() {
+        let mut pipeline = KernelPipeline::resident(2).unwrap();
+        let delayed = ReferenceCompletion::new(Delayed::default());
+        let pending = || Execution::pending(Ok(1), delayed.clone(), |error| error);
+        assert!(pipeline.try_submit_resident(1, pending));
+        assert!(!pipeline.try_submit_resident(1, || panic!("duplicate key")));
+        assert!(pipeline.try_submit_resident(2, || Execution::ready(Err("failed".into()))));
+        assert!(!pipeline.try_submit_resident(3, || panic!("full queue")));
+        assert_eq!(pipeline.complete(), Some((2, Err("failed".into()))));
+        assert_eq!(delayed.is_ready(), Ok(false));
+        assert!(pipeline.try_submit_resident(2, || Execution::ready(Ok(2))));
+        assert_eq!(pipeline.cancel(&2), Some(Ok(())));
+        drop(pipeline);
+        assert_eq!(delayed.is_ready(), Ok(true));
+    }
+
+    #[test]
+    fn test_kernel_pipeline_try_submit_resident_with_uploads() {
+        let (batch, input) = batch();
+        let mut pipeline = Pipeline::new(&batch, 1).unwrap();
+        assert!(pipeline.try_submit_resident(1, || ready(Arc::from([5])).unwrap()));
+        assert_eq!(pipeline.try_submit(&batch, 2, &[&input], ready), Ok(false));
+        assert_eq!(pipeline.complete(), Some((1, Ok(5))));
+        assert_eq!(pipeline.try_submit(&batch, 1, &[&input], ready), Ok(true));
+        assert!(!pipeline.try_submit_resident(1, || panic!("outstanding upload")));
+        assert_eq!(pipeline.complete(), Some((1, Ok(7))));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Compare a native tensor-memory product and an accumulated pair against ordinary XLA on the same device. Both paths
-//! use identical BF16 matrices, F32 accumulation and an independently computed integer reference. A separate device
-//! test checks two-block MXFP8 and NVFP4 products.
+//! use identical `BF16` matrices, `F32` accumulation and an independently computed integer reference. A separate device
+//! test checks two-block `MXFP8` and `NVFP4` products.
 
 use std::env;
 use std::num::NonZeroUsize;
@@ -95,7 +95,7 @@ fn series<T: ArrayElement>(
 }
 
 /// A prime period of 251 gives adjacent tiles distinct inputs. Every partial sum has magnitude at most 7 × 16 × 125²,
-/// well inside the exact F32 integer range.
+/// well inside the exact `F32` integer range.
 fn sample<T: ArrayElement>(shape: [usize; 2], counts: &[i32], seed: usize, convert: fn(f32) -> T) -> Sample {
     let [rows, columns] = shape;
     let mut inputs = Vec::with_capacity(counts.len() * 2);
@@ -345,7 +345,8 @@ fn scaled_sample(scale_type: DataType, mixed: bool) -> Sample {
                     };
                     values.push(value * scale);
 
-                    // NVFP4 stores the contraction axis last in both operands, with the even element in the low nibble.
+                    // `NVFP4` stores the contraction axis last in both operands, with the even element in the low
+                    // nibble.
                     if packed {
                         let nibble = f4e2m1fn::from_f64(value.into()).unwrap().to_bits();
                         bytes[(row * contraction + k) / 2] |= nibble << (4 * (k % 2));

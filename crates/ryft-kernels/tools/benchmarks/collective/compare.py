@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-rank BF16 all-gather plus FP32 product on one host. Run XLA and native controls in separate processes."""
+"""Two-rank `BF16` all-gather plus `FP32` product on one host. Run XLA and native controls in separate processes."""
 
 import argparse
 import ctypes as ct
@@ -63,7 +63,7 @@ def operands(size):
 
     The 251-column period in each right-hand shard cuts the CPU oracle's work. Independent draws for all K
     entries and both ranks exercise different products on the two devices.
-    Every partial sum has magnitude at most 9K, well within the integer range of FP32.
+    Every partial sum has magnitude at most 9K, well within the integer range of `FP32`.
     """
     rng = np.random.default_rng(669)
 

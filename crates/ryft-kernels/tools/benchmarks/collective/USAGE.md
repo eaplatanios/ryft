@@ -78,8 +78,9 @@ To include cuTile on two NVLink-connected B200s, add one flag to the first comma
 - `--panels` includes `--packed` and adds the three-stage resident matrix product.
 - `--overlap` includes `--panels` and compares two schedules for gathering A during a three-stage product.
 - `--persistent` includes `--overlap` and repeats both copy schedules with 148 persistent workers per GPU.
+- `--pipeline` includes `--persistent` and generates a second implementation using the same persistent grid.
 - `--tile-schedules` includes `--persistent` and compares ordinary Tile IR against the explicit native implementations.
-  Supply mode names to restrict the comparison, for example `--tile-schedules ordinary cluster2 flat2`.
+  Supply mode names to restrict the comparison, for example `--tile-schedules tuned group8 packed8`.
 
 Use `RYFT_CUTILE_TILEIRAS` to select a CUDA 13.5 or newer assembler with matching `ptxas` and NVVM. Each flag enables
 `cutile` for the temporary target. The runner checks the physical UUIDs against `nvidia-smi topo -m`. With `--local` it
@@ -146,10 +147,20 @@ launches one block per tile. The persistent grid launches 148 blocks and each bl
 `ryft_persistent_serial` with `ryft_panel_serial` and `ryft_persistent_gather` with `ryft_panel_gather` to hold the copy
 schedule fixed. Compare the two persistent cases to measure the effect of overlap for that grid.
 
-On Linux, `--panels` runs both native GPU tests before timing. They check short contractions, incomplete waves and
-bitwise agreement with the ordinary Tile IR implementation on two B200s.
+Use `--pipeline` to compare [the coordinated kernel](products.rs) against [the handwritten PTX](product.ptx).
+The kernel pairs 128-column slices of A with 128-row slices of B. The first binding produces a separately rounded
+product and the second statement adds it to the accumulator. Both input and result queues have depth three.
+`PtxKernel::matrix_pipeline` generates the native instructions for this verified definition. Both entries use
+`ptxas` and can produce byte-identical cubins. To include the dense and packed Tile IR controls in a fresh run, use
+`--pipeline --tile-schedules group8 packed8`. These Tile IR controls use compact loops. On two B200s, `tileiras`
+13.5.79 exceeded the 120-second compiler timeout for the fully unrolled 32-step coordinated definition with 148
+workers. The short GPU tests compile that definition with both assemblers.
 
-The three-stage cases explicitly bind [the PTX entry](product.ptx) to their verified [definitions](products.rs).
+On Linux, `--panels` runs both native GPU tests before timing. They check short contractions, incomplete waves and
+bitwise agreement with the ordinary Tile IR implementation on two B200s. The generated path also checks all
+combinations of one to three input slots and one to four result slots.
+
+Each native case explicitly binds its PTX entry to a verified definition.
 The runner restores the compiled kernel from its manifest, cubin and binding before launching it. It checks the block
 dimensions `[192, 1, 1]` to reject an ordinary Tile IR fallback. Each order records `pipeline_stages`, `block_threads`
 and the separate restoration cost `restore_ns`. For the dense gathers the runner also checks the physical grid size.
@@ -157,14 +168,22 @@ Offline analysis checks `blocks_per_shard`, `gather_overlap` and, for the persis
 orders. The compiler options describe the request. In particular, `tma_stores` allows the compiler to select TMA stores
 without requiring their use.
 
-The Tile IR comparison runs the same logical gather and ordered F32 additions with two rows per group. The
-`ordinary` and `static` modes compare runtime and constant view shapes. The `mixed` mode uses constant shapes and
-pointer loads for B. The `tuned` mode uses pointer loads for B with an occupancy hint of two. The `cluster2` and
-`cluster4` modes use constant shapes and request cooperating groups of two or four thread blocks. Each runs with
-unroll factors one and two, with the full grid and with 148 persistent workers. The `flat2` and `flat4` modes combine
-two or four output columns of tiles and their contractions into a single loop. They include the initial zero fill for
-dynamic stores and use one block per combined window. The full comparison runs 26 Tile IR programs in both serial
-and overlapped order. Each pair must use identical cubins. Replay the results with `summarize.py --provider` as above.
+The Tile IR comparison runs the same logical gather and ordered F32 additions. The `ordinary` and `static` modes compare
+runtime and constant view shapes. The `mixed` mode uses constant shapes and pointer loads for B. The `tuned` mode uses
+pointer loads for B with an occupancy hint of two. The `cluster2` and `cluster4` modes use constant shapes and request
+cooperating groups of two or four thread blocks. These six modes group two row tiles, use unroll factors one and two,
+and run with the full grid and with 148 persistent workers. The `flat2` and `flat4` modes combine two or four output
+columns of tiles and their contractions into a single loop. They include the initial zero fill for dynamic stores and
+use one block per combined window.
+
+The `group8` and `packed8` modes group eight row tiles that share a weight tile. Both use constant shapes, pointer loads
+for gathered A, an occupancy hint of two, an unroll factor of two and the full grid. This leaves B eligible for TMA.
+`group8` keeps B in its original layout. `packed8` packs each rank's B into 128-column panels once on the host, then
+reuses those panels for both input generations. The resident byte count stays the same. Compare the two modes to
+isolate the effect of packing. For weights reused across N calls, add `pack_ns / N` to the per-call time.
+
+The full comparison runs 28 Tile IR programs in both serial and overlapped order. Each pair must use identical
+cubins. Replay the results with `summarize.py --provider` as above.
 
 The runner overrides inherited `RYFT_COLLECTIVE_TUNED` and `RYFT_COLLECTIVE_REUSE` values. Offline analysis checks
 `unroll`, `occupancy`, `tma_stores`, `row_group` and `pointer_loads` in both orders for each cuTile case. A row group of
@@ -217,6 +236,8 @@ payload.
 | `ryft_panel_gather` | The product waits for the peer copy only before computing the remote shard. |
 | `ryft_persistent_serial` | 148 workers per GPU compute the two products after the peer copy. |
 | `ryft_persistent_gather` | 148 workers per GPU can compute the local product during the peer copy. |
+| `ryft_pipeline_serial` | The generated pipeline waits for the peer copy before computing either product. |
+| `ryft_pipeline_gather` | The generated pipeline can compute the local product during the peer copy. |
 | `ryft_gather` | Each GPU copies the missing half of A on the launch stream and runs the product on local data. |
 
 All cuTile cases use 128-row, 128-column tiles and a reduction depth of 128. With direct reads, each of the 32 product

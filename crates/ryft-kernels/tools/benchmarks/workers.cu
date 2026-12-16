@@ -100,8 +100,8 @@ __global__ void statistics(Buffers data, unsigned tasks) {
     }
 }
 
-// Long segments repeat periodically, creating long runs on selected cyclic workers. A changed generation shifts
-// the costly rows to different owners. All integer sums and squares fit exactly in F32.
+// Long segments repeat periodically, creating long runs on selected cyclic workers. A changed generation shifts the
+// costly rows to different owners. All integer sums and squares fit exactly in `F32`.
 struct Input {
     std::vector<int> offsets{0};
     std::vector<float> rows;

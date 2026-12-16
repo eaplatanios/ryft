@@ -136,8 +136,8 @@ impl Step {
     }
 
     /// Only channel zero contributes to each score. The shared prefix has zero keys and the appends have strictly
-    /// negative keys, so the maximum is zero. Round the weights to BF16 before the value product and accumulate the
-    /// normalization factor in F32.
+    /// negative keys, so the maximum is zero. Round the weights to `BF16` before the value product and accumulate the
+    /// normalization factor in `F32`.
     fn attention(&self, queries: &[bf16], state: &[Vec<bf16>; 2]) -> Array {
         let mut output = vec![bf16::ZERO; 2 * 32 * 128];
         for (row, &length) in self.lengths.iter().enumerate() {

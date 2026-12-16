@@ -351,20 +351,51 @@ class CollectiveTest(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     replay(**controls, persistent_serial=first, persistent_gather=invalid)
 
-            # Current native entries map both shards of A together. Flat Tile IR uses no additional storage.
+            # Current native entries map both shards of A together. Tile IR uses no additional device storage.
             dense = 224 * 1024**2
             native = dict(controls, persistent_serial=first, persistent_gather=second, tensor_maps_per_rank=2)
             for name in summarize.SHARD_GATHERS:
                 native[name] = dict(native[name], resident_bytes_per_rank=dense + 256)
-            tiles = dict(tile_modes=["flat2"])
-            for name in summarize.tile_cases(tiles["tile_modes"]):
+            generated = {}
+            for name in summarize.PIPELINE_GATHERS:
+                control = name.replace("pipeline", "persistent")
+                rows = [dict(row, **{"ryft_" + name: times}) for row in native[control]["trials"]]
+                for row in rows:
+                    del row["ryft_" + control]
+                generated[name] = dict(native[control], trials=rows)
+            report = replay(**native, **generated)
+            self.assertEqual(report["pipeline_gather"]["pipeline_stages"], 3)
+            with self.assertRaisesRegex(ValueError, "generated pipelines"):
+                replay(**native, pipeline_gather=generated["pipeline_gather"])
+            for row in generated["pipeline_gather"]["trials"]:
+                row["cubin_sha256"] = "2" * 64
+            with self.assertRaisesRegex(ValueError, "same cubin"):
+                replay(**native, **generated)
+
+            tiles = dict(tile_modes=["flat2", "group8", "packed8"])
+            for name, (mode, *_) in summarize.tile_cases(tiles["tile_modes"]).items():
                 rows = [dict(reverse=reverse, setup_ns=3, first_call_ns=4, close_ns=5, compile_ns=6,
                              cubin_sha256="3" * 64, **summarize.schedule({}, name), **{"ryft_" + name: times})
                         for reverse in (False, True)]
+                if mode == "packed8":
+                    for row in rows:
+                        row["pack_ns"] = 17
                 tiles[name] = dict(resident_bytes_per_rank=dense, trials=rows)
             report = replay(**native, **tiles)
             self.assertEqual(report["tile_flat2_1_0_serial"]["blocks_per_shard"], 512)
-            self.assertEqual(len(summarize.TILE_CASES), 52)
+            self.assertEqual(len(summarize.TILE_CASES), 56)
+            for mode in ("group8", "packed8"):
+                name = f"tile_{mode}_2_0_overlap"
+                self.assertEqual(report[name]["row_group"], 8)
+                self.assertEqual(report[name]["pointer_loads"], [2])
+                self.assertEqual(report[name]["occupancy"], 2)
+                self.assertIs(report[name]["static_shapes"], True)
+            self.assertEqual(report["processes"]["tile_packed8_2_0_overlap"]["pack_ns"], 17)
+            packed = tiles["tile_packed8_2_0_serial"]["trials"][1]
+            elapsed = packed.pop("pack_ns")
+            with self.assertRaisesRegex(ValueError, "missing matrix packing time"):
+                replay(**native, **tiles)
+            packed["pack_ns"] = elapsed
             overlap = tiles.pop("tile_flat2_1_0_overlap")
             with self.assertRaisesRegex(ValueError, "missing or unexpected"):
                 replay(**native, **tiles)

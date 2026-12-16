@@ -16,7 +16,10 @@ CASES = {"xla": ["xla", "xla_split"], "native": ["whole", "serial", "overlap"], 
 PANEL_GATHERS = ("panel_serial", "panel_gather")
 PERSISTENT_GATHERS = ("persistent_serial", "persistent_gather")
 SHARD_GATHERS = PANEL_GATHERS + PERSISTENT_GATHERS
-TILE_MODES = ("ordinary", "static", "tuned", "mixed", "cluster2", "cluster4", "flat2", "flat4")
+PIPELINE_GATHERS = ("pipeline_serial", "pipeline_gather")
+NATIVE_GATHERS = SHARD_GATHERS + PIPELINE_GATHERS
+GROUPED_MODES = ("group8", "packed8")
+TILE_MODES = ("ordinary", "static", "tuned", "mixed", "cluster2", "cluster4", "flat2", "flat4") + GROUPED_MODES
 
 
 def tile_cases(modes):
@@ -25,9 +28,14 @@ def tile_cases(modes):
     for mode in modes:
         if mode not in TILE_MODES:
             raise ValueError("unknown Tile IR schedule")
-        flat = mode.startswith("flat")
-        for unroll in (1,) if flat else (1, 2):
-            for workers in (0,) if flat else (0, 148):
+        if mode in GROUPED_MODES:
+            factors, grids = (2,), (0,)
+        elif mode.startswith("flat"):
+            factors, grids = (1,), (0,)
+        else:
+            factors, grids = (1, 2), (0, 148)
+        for unroll in factors:
+            for workers in grids:
                 for copy in ("serial", "overlap"):
                     label = f"tile_{mode}_{unroll}_{workers}_{copy}"
                     cases[label] = (mode, unroll, workers, copy)
@@ -99,7 +107,7 @@ def add_provider(directory, summary):
         if "peer" not in result:
             raise ValueError("staged reads require a direct comparison")
         staged = result["staged"]
-        # The copy retains one BF16 per element and one 32-bit publication flag per chunk.
+        # The copy retains one `BF16` per element and one 32-bit publication flag per chunk.
         if staged["resident_bytes_per_rank"] != summary["peer"]["resident_bytes_per_rank"] + staging_bytes:
             raise ValueError("unexpected staged resident storage")
         summary["staged"] = dict(resident_bytes_per_rank=staged["resident_bytes_per_rank"],
@@ -111,7 +119,7 @@ def add_provider(directory, summary):
         if "staged" not in result:
             raise ValueError("the local product requires direct and staged comparisons")
         local = result["local"]
-        # Full BF16 left, one BF16 right shard and one full-height F32 product per rank.
+        # Full `BF16` left, one `BF16` right shard and one full-height `F32` product per rank.
         if local["resident_bytes_per_rank"] != (4 + 2 + 8) * elements:
             raise ValueError("unexpected local resident storage")
         summary["local"] = dict(resident_bytes_per_rank=local["resident_bytes_per_rank"])
@@ -144,6 +152,10 @@ def add_provider(directory, summary):
         if not all(label in result for label in SHARD_GATHERS):
             raise ValueError("persistent workers require both copy schedules with and without persistence")
         comparisons += PERSISTENT_GATHERS
+    if any(label in result for label in PIPELINE_GATHERS):
+        if not all(label in result for label in NATIVE_GATHERS) or result.get("tensor_maps_per_rank") != 2:
+            raise ValueError("generated pipelines require both native controls and two tensor maps")
+        comparisons += PIPELINE_GATHERS
     if any(label in result for label in comparisons):
         if "gather" not in result or not all(label in result for label in comparisons):
             raise ValueError("packing requires the packed controls and the original gather comparison")
@@ -153,18 +165,22 @@ def add_provider(directory, summary):
             maps = result.get("tensor_maps_per_rank", 3)
             if "tensor_maps_per_rank" in result and (type(maps) is not int or maps != 2):
                 raise ValueError("unexpected tensor map count")
-            storage = 14 * elements + (maps * 128 if label in SHARD_GATHERS else 0)
+            storage = 14 * elements + (maps * 128 if label in NATIVE_GATHERS else 0)
             if record["resident_bytes_per_rank"] != storage:
                 raise ValueError(f"unexpected {label} resident storage")
             summary[label] = dict(resident_bytes_per_rank=storage)
             add_trials(summary, record["trials"], label, [f"ryft_{label}"])
         cases = ("peer", "staged", "local", "chunked", "gather", *comparisons)
         # Within each pair only the timing of the copy changes. The two grid schedules need distinct cubins.
-        for serial, overlap in (PANEL_GATHERS, PERSISTENT_GATHERS):
+        for serial, overlap in (PANEL_GATHERS, PERSISTENT_GATHERS, PIPELINE_GATHERS):
             if serial in result:
                 if summary[serial]["cubin_sha256"] != summary[overlap]["cubin_sha256"]:
                     raise ValueError(f"{serial} and {overlap} must run the same cubin")
                 cases = tuple(label for label in cases if label != serial)
+        # The assembler can produce identical machine code for handwritten and generated implementations.
+        if ("pipeline_gather" in cases and
+                summary["pipeline_gather"]["cubin_sha256"] == summary["persistent_gather"]["cubin_sha256"]):
+            cases = tuple(label for label in cases if label != "pipeline_gather")
         if len({summary[label]["cubin_sha256"] for label in cases}) != len(cases):
             raise ValueError("different products require distinct cubins")
 
@@ -177,7 +193,7 @@ def add_provider(directory, summary):
     for label, (_, _, _, copy) in cases.items():
         record = result[label]
         if "persistent_gather" not in summary or record["resident_bytes_per_rank"] != 14 * elements:
-            raise ValueError("Tile IR comparisons require native controls and dense arrays")
+            raise ValueError("Tile IR comparisons require native controls and the same resident byte count")
         summary[label] = dict(resident_bytes_per_rank=14 * elements)
         add_trials(summary, record["trials"], label, ["ryft_" + label])
         if copy == "overlap":
@@ -196,16 +212,18 @@ def schedule(provider, label):
                         cluster_size={"cluster2": 2, "cluster4": 4}.get(mode, 0),
                         static_shapes=mode not in ("ordinary", "tuned"),
                         blocks_per_shard=workers or tiles, gather_overlap=copy == "overlap")
+        if mode in GROUPED_MODES:
+            expected.update(occupancy=2, row_group=8, pointer_loads=[2])
         if workers:
             expected["persistent_workers"] = workers
         return expected
-    if label == "panel_local" or label in SHARD_GATHERS:
+    if label == "panel_local" or label in NATIVE_GATHERS:
         expected = dict(unroll=1, occupancy=0, tma_stores=True, row_group=2, pointer_loads=[],
                         pipeline_stages=3, block_threads=192)
         if label in PANEL_GATHERS:
             expected.update(blocks_per_shard=(4096 // 128) ** 2, gather_overlap=label == "panel_gather")
-        if label in PERSISTENT_GATHERS:
-            expected.update(persistent_workers=148, blocks_per_shard=148, gather_overlap=label == "persistent_gather")
+        if label in PERSISTENT_GATHERS + PIPELINE_GATHERS:
+            expected.update(persistent_workers=148, blocks_per_shard=148, gather_overlap=label.endswith("_gather"))
         return expected
     expected = {}
     local = label in ("local", "chunked", "gather", "packed_local", "packed_gather")
@@ -224,13 +242,13 @@ def add_trials(summary, trials, label, names):
     for reverse, trial in zip((False, True), trials, strict=True):
         process = label + ("-reverse" if reverse else "")
         costs = {key: trial[key] for key in ("setup_ns", "first_call_ns", "close_ns")}
-        if label in ("packed_local", "packed_gather", "panel_local"):
+        if label in ("packed_local", "packed_gather", "panel_local") or label.startswith("tile_packed8_"):
             if "pack_ns" not in trial:
                 raise ValueError("missing matrix packing time")
             costs["pack_ns"] = trial["pack_ns"]
         elif "pack_ns" in trial:
             raise ValueError("unexpected matrix packing time")
-        if label == "panel_local" or label in SHARD_GATHERS:
+        if label == "panel_local" or label in NATIVE_GATHERS:
             costs["restore_ns"] = trial["restore_ns"]
         elif "restore_ns" in trial:
             raise ValueError("unexpected manifest restoration time")

@@ -116,6 +116,8 @@ def main():
     parser.add_argument("--panels", action="store_true", help="add the three-stage resident product (implies --packed)")
     parser.add_argument("--overlap", action="store_true", help="compare copy schedules (implies --panels)")
     parser.add_argument("--persistent", action="store_true", help="also use 148 persistent workers (implies --overlap)")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="also generate the native pipeline (implies --persistent)")
     parser.add_argument("--tile-schedules", nargs="*", choices=summarize.TILE_MODES,
                         help="compare selected Tile IR schedules or all modes if omitted (implies --persistent)")
     args = parser.parse_args()
@@ -124,6 +126,8 @@ def main():
         args.tile_schedules = args.tile_schedules or list(summarize.TILE_MODES)
         if len(set(args.tile_schedules)) != len(args.tile_schedules):
             parser.error("repeated Tile IR schedule")
+    if args.pipeline:
+        args.persistent = True
     if args.persistent:
         args.overlap = True
     if args.overlap:
@@ -188,6 +192,8 @@ def main():
             # Each rank maps all of A and its own shard of B.
             result["tensor_maps_per_rank"] = 2
             gathers = summarize.SHARD_GATHERS if args.persistent else summarize.PANEL_GATHERS
+            if args.pipeline:
+                gathers += summarize.PIPELINE_GATHERS
             storage = 14 * elements + result["tensor_maps_per_rank"] * 128
             for case in gathers:
                 result[case] = dict(trials=[], resident_bytes_per_rank=storage)

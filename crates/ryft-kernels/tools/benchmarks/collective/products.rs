@@ -1,4 +1,4 @@
-//! Three-stage PTX implementation of independently rounded BF16 panel products on Blackwell.
+//! Three-stage PTX implementation of independently rounded `BF16` panel products on Blackwell.
 //!
 //! Match the entire portable definition, including the grid, mappings, initial value, loop, precision and final store.
 //! Checking for a dot inside a loop would also match programs that add bias or accumulate into the previous dot. A
@@ -26,7 +26,7 @@ use ryft_macros::kernel;
 /// Six warps, with the first four owning the rows of the output tile.
 pub(super) const BLOCK: [u32; 3] = [192, 1, 1];
 
-/// Three pairs of BF16 tiles, nine barriers and an eight-byte slot for the tensor-memory address.
+/// Three pairs of `BF16` tiles, nine barriers and an eight-byte slot for the tensor-memory address.
 pub(super) const SHARED_MEMORY_BYTES: u32 = 3 * 2 * 128 * 128 * 2 + 10 * 8;
 
 /// Portable specification for the matching program, with or without an additional peer parameter.
@@ -86,6 +86,30 @@ pub(super) fn gathered_product(
         total += tiles.load([0, step]).dot::<f32>(weights.load([step, column]));
     }
     product.store(total);
+}
+
+/// Use a pair of coordinated streams for the same arithmetic and output ownership as `gathered_product`.
+#[kernel(
+    crate = "ryft_kernels",
+    grid(row = grouped(2 * (left.shape()[0] / 128), 2), column = right.shape()[1] / 128),
+)]
+pub(super) fn pipeline_product<const STAGES: usize, const RESULTS: usize>(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2, block = [right.shape()[0], 128], index = [0, column])] right: &Array,
+    #[input(gather = left, block = [128, left.shape()[1]], index = [row, 0])] gathered: &Array,
+    #[output(
+        data_type = F32, shape = [2 * left.shape()[0], right.shape()[1]],
+        block = [128, 128], index = [row, column],
+    )]
+    output: &mut Array,
+) {
+    let mut total = zeros::<f32>([128, 128]);
+    #[pipeline(left.shape()[1] / 128, stages = STAGES, results = RESULTS)]
+    for (_, (a, b)) in (gathered.chunks(1, 128), right.chunks(0, 128)) {
+        let partial = a.dot::<f32>(b);
+        total += partial;
+    }
+    output.store(total);
 }
 
 /// Returns the loop trip count and column tile count if the canonical program agrees exactly. Bound all offsets used by
@@ -516,8 +540,8 @@ mod tests {
             if let Some(count) = workers {
                 schedule = schedule.with_persistent_workers(NonZeroUsize::new(count).unwrap());
             }
-            let run = |options, schedule| {
-                let compiled = compiler.compile_peer_with_options(&peer, target, &options, &schedule).unwrap();
+            let run = |program: &PeerKernel, options, schedule| {
+                let compiled = compiler.compile_peer_with_options(program, target, &options, &schedule).unwrap();
                 // SAFETY: The test owns the NVLink pair and uses a checked definition and trusted local compiler.
                 let mut session = unsafe { CudaPeerKernel::new([1, 0], compiled) }.unwrap();
                 let generation = session.upload([&inputs[0], &inputs[1]]).unwrap();
@@ -528,14 +552,42 @@ mod tests {
                 session.shutdown().unwrap();
                 outputs
             };
-            let expected = run(Options::new(), KernelSchedule::new());
-            let actual = run(Options::new().with_ptx(bind(&peer, &schedule)), schedule);
-            for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
-                assert_eq!(actual.len(), 2);
-                for (output, reference) in actual.iter().zip(expected) {
-                    assert_eq!(output.r#type(), reference.r#type());
-                    assert!(output.storage_bytes() == reference.storage_bytes());
+            let expected = run(&peer, Options::new(), KernelSchedule::new());
+            let check = |program: &PeerKernel, options, schedule| {
+                let actual = run(program, options, schedule);
+                for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                    assert_eq!(actual.len(), 2);
+                    for (output, reference) in actual.iter().zip(expected) {
+                        assert_eq!(output.r#type(), reference.r#type());
+                        assert!(output.storage_bytes() == reference.storage_bytes());
+                    }
                 }
+            };
+            check(&peer, Options::new().with_ptx(bind(&peer, &schedule)), schedule.clone());
+            let pipeline =
+                pipeline_product::definition::<3, 3>(&inputs[0][0].r#type(), &inputs[0][1].r#type()).unwrap();
+            let binding = PtxKernel::matrix_pipeline::<2, 2, 3, 3>(&pipeline, &schedule).unwrap();
+            check(&pipeline, Options::new().with_ptx(binding), schedule.clone());
+            check(&pipeline, Options::new(), KernelSchedule::new());
+
+            // Exercise independent input and product slot reuse on the partial final wave.
+            if workers == Some(4) {
+                macro_rules! check_depths {
+                    ($stages:literal, $($results:literal),+) => {
+                        $({
+                            let pipeline = pipeline_product::definition::<$stages, $results>(
+                                &inputs[0][0].r#type(), &inputs[0][1].r#type(),
+                            ).unwrap();
+                            let binding = PtxKernel::matrix_pipeline::<2, 2, $stages, $results>(
+                                &pipeline, &schedule,
+                            ).unwrap();
+                            check(&pipeline, Options::new().with_ptx(binding), schedule.clone());
+                        })+
+                    };
+                }
+                check_depths!(1, 1, 2, 3, 4);
+                check_depths!(2, 1, 2, 3, 4);
+                check_depths!(3, 1, 2, 4);
             }
         }
     }

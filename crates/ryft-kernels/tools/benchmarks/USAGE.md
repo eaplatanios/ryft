@@ -177,6 +177,48 @@ CUDA_VISIBLE_DEVICES="$first,$second" timeout 600 "$build/test-A" --ignored --ex
     kernels::gather::test_mosaic_gather_on_cuda
 ```
 
+### Check Matrix Artifacts on Hopper and AMD
+
+The [artifact checks](kernels/artifacts.rs) compile a `BF16` product with `F32` accumulation, serialize it and load
+it in a fresh session on the same client. One loaded executable processes three distinct input pairs and then the
+first pair again. Each call checks every result against an independent integer calculation and every input against
+its original bytes. These are correctness checks. Run each hardware test in its own process with one visible device,
+graph capture disabled and no other work using that GPU in the process.
+
+For Hopper, reuse the [CUDA build](#check-tensor-memory-on-b200). The first test checks the interpreter and the two
+WGMMA instructions emitted for a 64 × 64 tile with contraction depth 32. It runs without a GPU. The second requires
+compute capability 9.0 and executes that tile on the device. The third exercises Triton on a supported CUDA GPU
+using the selection comparison's 32-row tile.
+
+```sh
+export XLA_FLAGS=--xla_gpu_enable_command_buffer=
+timeout 600 "$build/test-A" --exact kernels::artifacts::test_wgmma_product
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_wgmma_product_on_cuda
+CUDA_VISIBLE_DEVICES="$first" RYFT_PJRT_RUN_TRITON_KERNELS=1 \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_triton_product_on_cuda
+```
+
+For AMD, build the private target with the ROCm 10 PJRT plugin on a supported Linux host. Use a single HIP runtime
+for the plugin and launcher. Set `device` to the assigned device ordinal. The test reads the architecture from PJRT
+and requires a supported Triton target (`gfx90a` or `gfx942`). The ordinary CUDA benchmark build omits this test.
+Check that the test runner reports one passing test for each command.
+
+```sh
+build=$(mktemp -d)
+PYTHONPATH="$tools" python3 -B - "$build" <<'PY'
+import sys
+from pathlib import Path
+import run
+
+build = Path(sys.argv[1])
+run.snapshot(build, None, run.ROOT)
+run.build(build, "A", False, "benchmark-rocm")
+PY
+ROCR_VISIBLE_DEVICES="$device" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+    timeout 600 "$build/test-A" --ignored --exact kernels::artifacts::test_triton_product_on_rocm
+```
+
 ## Compare Explicit Kernels With Ordinary XLA
 
 Use the [CUDA benchmark build](#check-tensor-memory-on-b200) and one GPU. The [selection test](kernels/selection.rs)
@@ -205,6 +247,70 @@ covers repeating the search with a fresh session and the same private disk cache
 deserialization on reload. The test checks reuse of the selection and executable artifacts, submits a held-out sample to
 the deployed winner, then checks both executables on that sample in a separate search. These checks run outside the
 reported durations.
+
+## Measure Resident Kernel Resubmission
+
+Set `RYFT_RESUBMISSION` to a workload name to compare fresh submission and binding on the **same reloaded winner**.
+For [paged attention](#measure-the-paged-attention-boundary) this selects just one of `scores`, `fused` or `unrolled`.
+Use the [CUDA benchmark build](#check-tensor-memory-on-b200), an idle GPU and a fresh cache for each process. The
+example assumes `first` is the GPU UUID, `cpu` is a nearby CPU and `RYFT_CUTILE_TILEIRAS` points to the assembler.
+
+```sh
+results=$(mktemp -d)
+for order in forward reverse; do
+    CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+        RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_PJRT_RUN_TRITON_KERNELS=0 RYFT_SELECTION_CACHE="$(mktemp -d)" \
+        RYFT_RESUBMISSION=fused RYFT_BOUNDARY_ORDER="$order" \
+        timeout 600 taskset -c "$cpu" "$build/test-A" --ignored --exact --nocapture \
+        kernels::boundary::test_boundary_on_cuda 2>"$results/$order.log"
+    tr -d '\000' < "$results/$order.log" | sed -n 's/^resubmission //p' > "$results/$order.jsonl"
+done
+```
+
+Each process runs both paths at queue depths 1, 2 and 4. For bound calls at depths 1 and 2 it also tries polling
+for up to 25 µs before blocking. Reverse order reverses the eight cases. The timer starts after 32 warmups and
+covers 512 calls alternating between two independent snapshots. Check `winner` before pooling runs. Each case
+checks all snapshots, including the held-out sample, against the host answers outside timing.
+
+Divide `elapsed_ns` by 512 for elapsed time per result, including the final drain. Each `calls_ns` row records
+submission, collection, output release and total time from submission start to release, in completion order. The
+last column measures individual request latency. Collection may wait for another request. `binding_ns` records
+the one-time cost for all three snapshots together and excludes upload. The same value appears in every row.
+
+## Measure Single-Request Completion
+
+To compare the same standalone cuTile program through PJRT and on a private CUDA stream, use the
+[CUDA benchmark build](#check-tensor-memory-on-b200) and the variables from the
+[resubmission experiment](#measure-resident-kernel-resubmission). The test fixes the bounded fused attention kernel,
+target and schedule. Both paths use the same resident XLA inputs and return independent XLA arrays. This comparison
+does not run candidate selection.
+
+```sh
+results=$(mktemp -d)
+for i in 1 2 3 4 5 6; do
+    order=forward
+    if [ "$((i % 2))" = 0 ]; then order=reverse; fi
+    CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer= \
+        RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_BOUNDARY_ORDER="$order" \
+        timeout 600 taskset -c "$cpu" "$build/test-A" --ignored --exact --nocapture \
+        kernels::boundary::test_single_completion_on_cuda 2>"$results/$i.log" || exit 1
+    tr -d '\000' < "$results/$i.log" | sed -n 's/^completion //p' > "$results/$i.jsonl"
+done
+```
+
+Each process emits one row for `pjrt` and one for `direct`. Each path warms up 32 times, then times 512 calls
+alternating between two snapshots. Each call ends before the next submission starts. The timed loop releases
+each result, allowing the direct binding to reuse its allocation once PJRT releases the view. Keeping a result
+alive can require another allocation. Outside timing, the test compares all three snapshots, including the held-out
+one, with the host reference and requires byte equality between the two paths after direct binding shutdown.
+
+Each `calls_ns` entry contains submission, waiting through publication, release and total latency in nanoseconds.
+Compare `elapsed_ns / 512` within each process. Report the median paired reduction and the distribution of total
+latency separately. `binding_ns` covers all three bindings, including loading the private modules and allocating
+initial outputs for `direct`. Upload and compilation are outside both timers. Keep CPU affinity fixed within a
+comparison because it also affects PJRT worker threads. For changes to XLA or CUDA runtime sources, build the
+entire private target from each checkout separately. The ordinary A/B runner shares those sources. Alternate which
+binary runs first and keep `RYFT_BOUNDARY_ORDER` the same within each pair.
 
 ## Measure the Paged Attention Boundary
 
@@ -301,6 +407,12 @@ assignment in all four processes. With one block per task, the `pair`, `eight` a
 slots per channel and drain every two rows, every eight rows or only at the end. The `continuous_improved` flag requires
 the same margin against both shorter windows and ordinary direct loads. These comparisons measure synchronized host
 time. They do not count concurrent copy and arithmetic cycles.
+
+For a physical overlap measurement, identify the actual copy and arithmetic instructions in each build. Require a
+counter that observes both active on the same cycle in the same execution unit. Compare the pipelined kernel with a
+serialized control doing the same work, record the counter definition and scope, and report joint and total cycles.
+Separate byte counts, active-cycle totals, pending copies and intersections of stream timelines cannot establish
+that joint count.
 
 The corresponding [authored kernel](kernels/workers.rs) checks the cyclic and two-task assignments with masked tails.
 Reuse the [benchmark build](#check-tensor-memory-on-b200) for a small host interpretation and a reloaded Triton
