@@ -1,9 +1,6 @@
 //! A finite, statically assigned decode region. Hold the input layouts, page arithmetic and final output fixed
 //! while varying how workers divide the splits and whether they materialize partial results.
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use std::env;
-
 use pretty_assertions::assert_eq;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_core::{CompilationTracer, ProgramError};
@@ -21,8 +18,6 @@ use super::attention_xla;
 use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::execution::{Backend, DeviceRunner, Program, run};
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::qualification::compare_attention;
 use super::qualification::{Case, Sample, attention, pages};
 
 /// Builds the original two-split comparison with one extra sample whose first split is empty.
@@ -114,8 +109,7 @@ fn test_compiler_admission() {
     }
 }
 
-/// Expose only normalized attention as the public result. Returning the partial arrays would bias measurements
-/// against the two-kernel implementation. The separate qualification suite checks those values.
+/// Return the normalized output. The qualification tests separately check each intermediate array.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 pub(super) fn decode(
     case: &Case,
@@ -129,9 +123,9 @@ pub(super) fn decode(
     }
 }
 
-/// Compile the same final-output-only programs for numerical qualification and host timeline measurements.
+/// All implementations share the same inputs and return one normalized attention array.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-pub(super) fn compile(runner: &DeviceRunner, cases: &[Case; 3]) -> Vec<(&'static str, Program)> {
+pub(super) fn compile(runner: &DeviceRunner, cases: &[Case]) -> Vec<(&'static str, Program)> {
     let mut programs = vec![("xla", runner.compile_program("xla", &cases[0], None, attention_xla::decode).unwrap())];
     for case in cases {
         let binding = runner.binding(case, KernelSchedule::default(), false).unwrap();
@@ -144,56 +138,16 @@ pub(super) fn compile(runner: &DeviceRunner, cases: &[Case; 3]) -> Vec<(&'static
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
 fn test_decode_on_cuda() {
-    let measure = env::var("RYFT_KERNEL_COMPARE_MEGAKERNELS").as_deref() == Ok("1");
-    let mut launched = false;
     for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
         run(backend, |runner| {
             for size in [16, 32, 64] {
                 let cases = implementations(size);
-                let programs = compile(runner, &cases);
-                for sample in &cases[2].samples {
-                    let lengths = sample.inputs[4].elements::<u32>().unwrap();
-                    eprintln!("decode {backend:?} size {size} lengths {lengths:?}");
-                    let inputs = programs.iter().map(|(_, program)| program.upload(sample)).collect::<Vec<_>>();
-                    let validate = || {
-                        for ((name, program), inputs) in programs.iter().zip(&inputs) {
-                            let (outputs, _) = program.invoke(inputs);
-                            let [output] = &outputs[..] else { panic!("expected one output from {name}") };
-                            let expected = &sample.expected[0];
-                            assert_eq!(output.data_type(), expected.r#type().data_type());
-                            assert_eq!(output.r#type().static_dimensions(), expected.r#type().static_dimensions());
-                            compare_attention(name, &output.copy_to_host_bytes().unwrap(), expected);
-                            for (input, original) in inputs.iter().zip(&sample.inputs) {
-                                assert_eq!(input.copy_to_host_bytes().unwrap(), original.logical_bytes(), "{name}");
-                            }
-                        }
-                    };
-                    validate();
-                    launched = true;
-                    if measure {
-                        // Each implementation appears once in each position and follows every other one once
-                        // per cycle. Warm all four, then retain raw paired samples for repeated-run comparisons.
-                        let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
-                        let mut times = [const { Vec::new() }; 4];
-                        for round in 0..68 {
-                            for index in orders[round % orders.len()] {
-                                let (_, elapsed) = programs[index].1.invoke(&inputs[index]);
-                                if round >= orders.len() {
-                                    times[index].push(elapsed.as_nanos());
-                                }
-                            }
-                        }
-                        for ((name, _), mut samples) in programs.iter().zip(times) {
-                            eprintln!("decode_ns {backend:?} {size} {lengths:?} {name} {samples:?}");
-                            samples.sort_unstable();
-                            let median = (samples[31] + samples[32]) / 2;
-                            eprintln!("decode {name} n=64 median {median} ns p95 {} ns", samples[60]);
-                        }
+                for (name, program) in compile(runner, &cases) {
+                    for sample in &cases[2].samples {
+                        program.check_attention(name, &sample.inputs, &sample.expected[0]);
                     }
-                    validate();
                 }
             }
         });
     }
-    assert!(!measure || launched, "enable a CUDA 13 adapter for the megakernel comparison");
 }

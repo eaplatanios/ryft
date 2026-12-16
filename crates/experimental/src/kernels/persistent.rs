@@ -62,7 +62,7 @@ fn scan<const WORKERS: usize, const CHUNK: usize>(
     delta.store((current - previous).reshape([1, 128]));
 }
 
-/// Use the same packed rows and changed requests as the Triton controls in `megakernel_workers.py`.
+/// Shift the packed sequence lengths between calls without changing the input capacity.
 /// Compute the reference one channel at a time, independently of the launch geometry.
 fn samples(count: usize, ragged: bool) -> Vec<Sample> {
     let lengths = [0, 1].map(|phase| {

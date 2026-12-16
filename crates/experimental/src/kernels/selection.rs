@@ -125,7 +125,7 @@ fn qualify(session: &Session, runner: Option<&DeviceRunner>, reload: bool) {
 
 #[test]
 fn test_attention_fallback() {
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if platform == TestPlatform::Cpu {
             let session = Session::builder().client(client).build().unwrap();
             let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();

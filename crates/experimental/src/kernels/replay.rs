@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::attention_xla;
 use super::cache::{self, STEPS, Step, TABLE};
-use super::execution::{Backend, DeviceRunner, Program, run};
+use super::execution::{Backend, DeviceRunner, Program, input_types, run};
 use super::qualification::{Sample, compare_attention};
 
 /// A control run disables every command type. Use an exact allowlist so additional flags cannot enable
@@ -154,11 +154,6 @@ fn samples() -> Vec<Sample> {
         }
     }
     result
-}
-
-/// All ten inputs, including page metadata and weights, remain executable parameters.
-fn input_types(sample: &Sample) -> Vec<ArrayIrType> {
-    sample.inputs.iter().map(|array| ArrayIrType::Array(array.r#type().into_owned())).collect()
 }
 
 /// Validate metadata, both entire pools including poison bytes, and every weighted query channel.
@@ -314,7 +309,8 @@ fn test_region_stage() {
     assert_ne!(first.inputs[9], samples[STEPS.len()].inputs[9]);
     assert_ne!(first.inputs[7], samples[STEPS.len() - 1].inputs[7]);
     assert_ne!(first.expected[2], samples[STEPS.len()].expected[2]);
-    let types = input_types(first);
+    // All ten inputs, including page metadata and weights, remain executable parameters.
+    let types = input_types(&first.inputs);
     for region in [Region::Xla, Region::Triton, Region::CuTile, Region::Mosaic] {
         let stage = |inputs| region.stage(inputs, &append, &decode);
         let (outputs, _) = DomainTracingContext::<Session, XlaValue>::trace(stage, types.clone()).unwrap();
@@ -333,7 +329,7 @@ fn test_replay_on_cuda() {
     run(region.backend(), |runner| {
         let samples = samples();
         let start = Instant::now();
-        let program = region.compile(runner, input_types(&samples[0]));
+        let program = region.compile(runner, input_types(&samples[0].inputs));
         let compile = start.elapsed();
         let policy = match (mode, region) {
             ("control", _) => "uncaptured",

@@ -2,20 +2,22 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::{env, fs};
 
-use ryft_cuda::xla::{ClientExtension, FfiBufferExtension, FfiExecutionContextExtension};
+use ryft_cuda::xla::{ClientExtension, DeviceExtension, FfiBufferExtension, FfiExecutionContextExtension};
 use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelLauncher, CudaKernelParameterType, CudaScalarType, CudaScalarValue, Error,
 };
+use ryft_pjrt::extensions::ffi::{
+    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
+    FfiOutput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+};
+use ryft_pjrt::{
+    BufferType, Client, Device, ExecutionDeviceInputs, ExecutionInput, LoadOptions, LoadedExecutable, Program,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::extensions::ffi::{
-    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
-    FfiOutput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
-};
 use crate::tests::{TestPlatform, test_compilation_options, test_for_each_platform};
-use crate::{BufferType, ExecutionDeviceInputs, ExecutionInput, LoadOptions, LoadedExecutable, Program, Value};
 
 const EXPECTED_SUM: i32 = 42;
 const TARGET_NAME: &str = "ryft.test.cutile.aot_add";
@@ -263,7 +265,7 @@ unsafe extern "C" fn cutile_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut 
 }
 
 /// Executes the cuTile vector-add program on `7 + 35` and asserts the exact device result.
-fn execute_cutile_add(client: &crate::Client<'_>, executable: &LoadedExecutable<'_>, device: &crate::Device<'_>) {
+fn execute_cutile_add(client: &Client<'_>, executable: &LoadedExecutable<'_>, device: &Device<'_>) {
     let lhs = client
         .buffer(7i32.to_ne_bytes().as_slice(), BufferType::I32, &[1], None, device.clone(), None)
         .unwrap();
@@ -319,7 +321,7 @@ fn test_cutile_cubin_on_xla_ffi_cuda_stream() {
     let artifact = parse_cutile_artifact(metadata_json.as_str(), Path::new(cubin_path.as_str()), cubin)
         .unwrap_or_else(|error| panic!("failed to validate cuTile export metadata: {error}"));
     let mut tested_cuda = false;
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if platform == TestPlatform::Cuda13 {
             tested_cuda = true;
             let launcher =
@@ -330,7 +332,7 @@ fn test_cutile_cubin_on_xla_ffi_cuda_stream() {
                 client.register_ffi_handler(
                     TARGET_NAME,
                     platform_name.as_ref(),
-                    FfiHandler::from(cutile_handler as crate::extensions::ffi::XLA_FFI_Handler),
+                    FfiHandler::from(cutile_handler as XLA_FFI_Handler),
                     FfiHandlerTraits::NONE,
                 ),
                 Ok(()),
@@ -338,12 +340,10 @@ fn test_cutile_cubin_on_xla_ffi_cuda_stream() {
 
             // The cubin's ELF architecture must agree with both the export metadata and the device the plugin exposes.
             let device = client.addressable_devices().unwrap().remove(0);
-            let Value::String(compute_capability) = device.attribute("compute_capability").unwrap() else {
-                panic!("the CUDA PJRT device does not report a string `compute_capability` attribute");
-            };
+            let capability = device.cuda_compute_capability().unwrap();
+            assert_eq!(capability.architecture(), artifact.target_architecture());
             let target_sm = artifact.target_architecture().strip_prefix("sm_").unwrap().parse::<u32>().unwrap();
             assert_eq!(artifact.cubin_architecture(), Some(target_sm));
-            assert_eq!(compute_capability.replace('.', ""), target_sm.to_string());
 
             let options = test_compilation_options();
             // Repeated executable and module lifetimes let the sanitizer observe allocation and cleanup across

@@ -15,7 +15,7 @@ use ryft_xla::Session;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use super::execution::{Backend, DeviceRunner, Program, run};
+use super::execution::{Backend, DeviceRunner, Program, check_inputs, run};
 use super::qualification::{Case, Sample, compare_attention};
 use super::workloads::{Pattern, Workload};
 use super::{attention_xla, matmul, megakernel};
@@ -175,9 +175,7 @@ fn measure(case: &Case, program: Program, start: Instant, profile: bool) -> Json
         assert_eq!(delivered, first);
         samples.push(json!([index, elapsed.as_nanos(), delivery.as_nanos()]));
     }
-    for (array, expected) in inputs.iter().zip(&sample.inputs) {
-        assert_eq!(array.copy_to_host_bytes().unwrap(), expected.logical_bytes());
-    }
+    check_inputs(case.name, &inputs, &sample.inputs);
     json!({
         "output": hex::encode(first), "samples": samples, "first_ns": first_ns,
         "compile_ns": program.compilation_duration().as_nanos(), "reload_ns": program.reload_duration().as_nanos(),

@@ -100,6 +100,25 @@ mean B took longer.
   the submitter changes across processes for each metric. The 95% Student t interval (`low_pct`, `high_pct`) applies
   only to the mean. A high `paired_same_winner` count means the same capture stayed faster after exchanging submitters.
 
+## Checking Graph Replay
+
+Build the [direct graph test](../../README.md#verification) on Linux with `RYFT_CUTILE_TILEIRAS` set to the compatible
+assembler. Set `test_binary` to the executable printed by the first command. Profile the test process separately from
+the build.
+
+```sh
+timeout 600 cargo test --locked -p ryft-cuda --features cutile --lib --no-run
+timeout 600 nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none \
+  --export=sqlite -o native "$test_binary" --exact graphs::tests::test_cuda_kernel_graph_launch_gpu \
+  --ignored --nocapture --test-threads=1 > native.log 2>&1
+python3 crates/ryft-cuda/tools/benchmarks/replay.py native.log --trace native.sqlite \
+  --kernels kernels.csv --api api.csv > phases.csv
+```
+
+The [analyzer](replay.py) uses readbacks to identify phases. It counts a graph launch only when a successful CUDA call
+has linked kernel nodes. Check `observed` and `order` for each phase. Repeat without the profiler and pass the log alone
+to measure completion times. The log alone cannot establish whether a graph replayed.
+
 ## Checking Changes Without a GPU
 
 The build check type-checks the ordinary example and then the instrumented crossover variant. The offline tests check

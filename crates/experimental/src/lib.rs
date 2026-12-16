@@ -1,125 +1,76 @@
-//! Test-only prototypes for proving integration seams before they become supported Ryft APIs.
+//! Cross-adapter kernel tests, independent GPU interoperability probes and workload experiments.
 
-pub use ryft_pjrt::*;
+#![cfg(test)]
 
-#[cfg(test)]
 mod jax;
-
-#[cfg(test)]
 mod kernels;
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::collections::HashMap;
+mod tests {
+    use ryft_cuda::xla::DeviceExtension;
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13", feature = "rocm-10"))]
+    use ryft_pjrt::GpuClientOptions;
+    use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
+    use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, Device, Plugin, load_cpu_plugin};
+    use ryft_xla::Session;
 
-    use crate::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
-
-    /// Returns single-device compilation options shared by the prototype seam probes.
+    /// Returns single-device compilation options shared by the interoperability probes.
     pub(crate) fn test_compilation_options() -> CompilationOptions {
         CompilationOptions {
-            argument_layouts: Vec::new(),
-            parameter_is_tupled_arguments: false,
             executable_build_options: Some(ExecutableCompilationOptions {
                 device_ordinal: -1,
                 replica_count: 1,
                 partition_count: 1,
                 ..Default::default()
             }),
-            compile_portable_executable: false,
-            profile_version: 0,
-            individually_defined_output_indices: Vec::new(),
-            serialized_multi_slice_configuration: Vec::new(),
-            environment_option_overrides: HashMap::new(),
-            target_config: None,
-            allow_in_place_mlir_modification: false,
-            matrix_unit_operand_precision: Precision::Default as i32,
             ..Default::default()
         }
     }
 
-    /// Platform identifier used by [`test_for_each_platform`] in prototype tests.
+    /// Returns the major and minor CUDA revisions used to select a compiler target.
+    pub(crate) fn cuda_compute_capability(device: &Device<'_>) -> (u32, u32) {
+        let capability = device.cuda_compute_capability().unwrap();
+        (capability.major(), capability.minor())
+    }
+
+    /// Platform selected by [`test_for_each_platform`]. Host builds check GPU test bodies without loading GPU plugins.
     #[allow(dead_code)]
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub(crate) enum TestPlatform {
         Cpu,
         Cuda12,
         Cuda13,
         Rocm10,
-        Tpu,
-        Neuron,
-        Metal,
     }
 
-    /// Executes a prototype test once for CPU and once for each enabled GPU backend.
-    macro_rules! test_for_each_platform {
-        (|$plugin:ident, $client:ident, $platform:ident| $body:block) => {{
-            {
-                let $plugin = $crate::load_cpu_plugin().expect("failed to load the PJRT CPU plugin");
-                // Clients live for the rest of the process and are shared by the tests that request the same options.
-                let $client = ryft_xla::Session::builder()
-                    .plugin($plugin.clone())
-                    .client_options($crate::ClientOptions::CPU($crate::CpuClientOptions {
-                        device_count: Some(8),
-                        ..Default::default()
-                    }))
-                    .build()
-                    .expect("failed to create a PJRT CPU client")
-                    .client();
-                let $platform = $crate::tests::TestPlatform::Cpu;
-                $body
-            }
+    /// Runs a test on CPU and each enabled GPU backend, sharing clients with the same options across tests.
+    pub(crate) fn test_for_each_platform(mut test: impl FnMut(&Plugin, &'static Client<'static>, TestPlatform)) {
+        let mut run = |plugin: Plugin, options, platform| {
+            let session = Session::builder().plugin(plugin.clone()).client_options(options).build().unwrap();
+            test(&plugin, session.client(), platform);
+        };
 
-            #[cfg(feature = "cuda-12")]
-            {
-                let $plugin = $crate::load_cuda_12_plugin().expect("failed to load the PJRT CUDA 12 plugin");
-                // Clients live for the rest of the process and are shared by the tests that request the same options.
-                let $client = ryft_xla::Session::builder()
-                    .plugin($plugin.clone())
-                    .client_options($crate::ClientOptions::GPU($crate::GpuClientOptions {
-                        allocator: $crate::GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                        ..Default::default()
-                    }))
-                    .build()
-                    .expect("failed to create a PJRT CUDA 12 client")
-                    .client();
-                let $platform = $crate::tests::TestPlatform::Cuda12;
-                $body
-            }
+        let cpu = ClientOptions::CPU(CpuClientOptions { device_count: Some(8), ..Default::default() });
+        run(load_cpu_plugin().unwrap(), cpu, TestPlatform::Cpu);
 
-            #[cfg(feature = "cuda-13")]
-            {
-                let $plugin = $crate::load_cuda_13_plugin().expect("failed to load the PJRT CUDA 13 plugin");
-                // Clients live for the rest of the process and are shared by the tests that request the same options.
-                let $client = ryft_xla::Session::builder()
-                    .plugin($plugin.clone())
-                    .client_options($crate::ClientOptions::GPU($crate::GpuClientOptions {
-                        allocator: $crate::GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                        ..Default::default()
-                    }))
-                    .build()
-                    .expect("failed to create a PJRT CUDA 13 client")
-                    .client();
-                let $platform = $crate::tests::TestPlatform::Cuda13;
-                $body
-            }
+        #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+        let cuda = || {
+            ClientOptions::GPU(GpuClientOptions {
+                allocator: ryft_pjrt::GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })
+        };
+        #[cfg(feature = "cuda-12")]
+        run(ryft_pjrt::load_cuda_12_plugin().unwrap(), cuda(), TestPlatform::Cuda12);
+        #[cfg(feature = "cuda-13")]
+        run(ryft_pjrt::load_cuda_13_plugin().unwrap(), cuda(), TestPlatform::Cuda13);
 
-            #[cfg(feature = "rocm-10")]
-            {
-                let $plugin = $crate::load_rocm_10_plugin().expect("failed to load the PJRT ROCm 10 plugin");
-                let $client = ryft_xla::Session::builder()
-                    .plugin($plugin.clone())
-                    .client_options($crate::ClientOptions::GPU($crate::GpuClientOptions {
-                        platform: Some($crate::GpuPlatform::ROCm),
-                        ..Default::default()
-                    }))
-                    .build()
-                    .expect("failed to create a PJRT ROCm 10 client")
-                    .client();
-                let $platform = $crate::tests::TestPlatform::Rocm10;
-                $body
-            }
-        }};
+        #[cfg(feature = "rocm-10")]
+        {
+            let rocm = ClientOptions::GPU(GpuClientOptions {
+                platform: Some(ryft_pjrt::GpuPlatform::ROCm),
+                ..Default::default()
+            });
+            run(ryft_pjrt::load_rocm_10_plugin().unwrap(), rocm, TestPlatform::Rocm10);
+        }
     }
-
-    pub(crate) use test_for_each_platform;
 }

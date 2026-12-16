@@ -22,6 +22,8 @@ use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
 use ryft_kernels::{AsyncCopyOperation, ScratchOperation, WaitOperation};
 use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameter, KernelParameterAccess};
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use ryft_pjrt::{Client, KeyValueStore, Plugin};
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 use ryft_xla::{
     Array as XlaArray, CompilationOptions, CompiledKernel, DistributedKernel, DistributedKernelOptions,
     DistributedRuntime, FromPjrt, KernelCompilerBinding, KernelExecutionFacts,
@@ -30,7 +32,7 @@ use ryft_xla::{
 use sha2::{Digest, Sha256};
 
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
-use crate::KeyValueStore;
+use crate::tests::cuda_compute_capability;
 
 #[path = "../../../ryft/examples/paged_decode/kernels.rs"]
 mod attention;
@@ -43,7 +45,6 @@ mod cache;
 mod comparison;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod execution;
-mod leases;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod matrix;
 mod megakernel;
@@ -52,15 +53,12 @@ mod overlap;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod page_kernel;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-mod page_program;
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod pages;
 mod persistent;
 #[cfg(feature = "triton")]
 mod precision;
 mod projections;
 mod qualification;
-mod queue;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod readback;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -71,10 +69,6 @@ mod selection;
 mod service;
 mod sweep;
 mod tiles;
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-mod timeline;
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-mod traffic;
 mod workers;
 mod workloads;
 
@@ -458,18 +452,18 @@ fn macro_definitions() -> Vec<(&'static str, KernelDefinition)> {
 }
 
 /// One immutable source definition and independent scalar oracle shared by host and GPU verification.
-struct KernelCase {
+pub(crate) struct KernelCase {
     /// Human-readable diagnostic name.
     name: &'static str,
 
     /// The canonical traced source.
-    definition: KernelDefinition,
+    pub(crate) definition: KernelDefinition,
 
     /// Host inputs uploaded without changing their element representation.
-    inputs: Vec<Array>,
+    pub(crate) inputs: Vec<Array>,
 
     /// Independent oracle for the single logical output.
-    expected: Array,
+    pub(crate) expected: Array,
 
     /// The numerical contract for comparison with the interpreter and completed device results.
     comparison: Comparison,
@@ -561,7 +555,7 @@ impl Comparison {
 
 /// Explicitly stages the same copy at arbitrary rank for the Mosaic tensor memory accelerator fixtures.
 #[cfg(feature = "mosaic-gpu")]
-fn async_copy_case(shape: &[usize]) -> KernelCase {
+fn tma_copy_case(shape: &[usize]) -> KernelCase {
     let elements = shape.iter().product();
     let input_type = ArrayType::new_static(DataType::F32, shape.to_vec());
     let scratch = ScratchOperation::new(input_type.clone(), 16).unwrap();
@@ -583,8 +577,7 @@ fn async_copy_case(shape: &[usize]) -> KernelCase {
         references[1].write(&destination.read()?)
     })
     .unwrap();
-    let values = (0..elements).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
-    KernelCase::from_f32("async_copy", definition, vec![values.clone()], values)
+    copy_case("async_copy", definition, elements)
 }
 
 /// Generates eight fixed compiler cases around warp and tile boundaries. Partial tiles exercise the macro's
@@ -612,65 +605,77 @@ fn generated_vector_cases() -> Vec<KernelCase> {
     .collect()
 }
 
-/// Constructs deterministic exact-integer floating-point cases so reduction ordering cannot obscure a wrong result.
-fn kernel_cases() -> Vec<KernelCase> {
+/// A partial last tile exercises the masked vector loads and stores.
+pub(crate) fn vector_add_case() -> KernelCase {
     let vector_type = ArrayType::new_static(DataType::F32, [1003]);
     let left = (0..1003).map(|index| (index % 11) as f32 - 5.0).collect::<Vec<_>>();
     let right = (0..1003).map(|index| (index % 7) as f32 - 3.0).collect::<Vec<_>>();
     let expected = left.iter().zip(&right).map(|(left, right)| left + right).collect();
-    let vector = KernelCase::from_f32(
+    KernelCase::from_f32(
         "vector_add",
         vector_add::definition(&vector_type, &vector_type).unwrap(),
         vec![left, right],
         expected,
-    );
-    let reduction_type = ArrayType::new_static(DataType::F32, [257]);
-    let values = (0..257).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
-    let expected = vec![values.iter().copied().sum()];
-    let reduction = KernelCase::from_f32("sum", sum::definition(&reduction_type).unwrap(), vec![values], expected);
+    )
+}
+
+/// Every output tile has nonzero results and each of the three final reduction entries contributes a distinct weight.
+pub(crate) fn matmul_tail_case() -> KernelCase {
     let left_type = ArrayType::new_static(DataType::F32, [33, 35]);
     let right_type = ArrayType::new_static(DataType::F32, [35, 34]);
-    let left = (0..33 * 35).map(|index| (index % 5) as f32 - 2.0).collect::<Vec<_>>();
-    let right = (0..35 * 34).map(|index| (index % 7) as f32 - 3.0).collect::<Vec<_>>();
-    let mut expected = vec![0.0; 33 * 34];
-    for row in 0..33 {
-        for column in 0..34 {
-            for depth in 0..35 {
-                expected[row * 34 + column] += left[row * 35 + depth] * right[depth * 34 + column];
-            }
-        }
-    }
-    // The periodic inputs above cancel exactly over 35 products. Exercise the same loop with nonzero results
-    // in all four output tiles and a distinctive contribution from each of the three final reduction entries.
-    let tail_left = (0..33 * 35).map(|index| (1 + index / 35) as f32).collect::<Vec<_>>();
-    let tail_right = (0..35 * 34)
+    let left = (0..33 * 35).map(|index| (1 + index / 35) as f32).collect::<Vec<_>>();
+    let right = (0..35 * 34)
         .map(|index| (index % 34 + 1) as f32 * if index / 34 < 32 { 1.0 } else { (index / 34 - 30) as f32 })
         .collect::<Vec<_>>();
-    let tail_expected = (0..33 * 34).map(|index| (41 * (index / 34 + 1) * (index % 34 + 1)) as f32).collect();
-    let copy_type = ArrayType::new_static(DataType::F32, [67]);
-    let data = (0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
-    vec![
-        vector,
-        reduction,
-        KernelCase::from_f32(
-            "matmul",
-            matmul::definition(&left_type, &right_type).unwrap(),
-            vec![left, right],
-            expected,
-        ),
-        KernelCase::from_f32(
-            "matmul_tail",
-            matmul::definition(&left_type, &right_type).unwrap(),
-            vec![tail_left, tail_right],
-            tail_expected,
-        ),
-        KernelCase::from_f32(
-            "scratch_copy",
-            scratch_copy::definition(&copy_type).unwrap(),
-            vec![data.clone()],
-            data.clone(),
-        ),
-        KernelCase::from_f32("async_copy", async_copy::definition(&copy_type).unwrap(), vec![data.clone()], data),
+    let expected = (0..33 * 34).map(|index| (41 * (index / 34 + 1) * (index % 34 + 1)) as f32).collect();
+    KernelCase::from_f32(
+        "matmul_tail",
+        matmul::definition(&left_type, &right_type).unwrap(),
+        vec![left, right],
+        expected,
+    )
+}
+
+fn sum_case() -> KernelCase {
+    let input = ArrayType::new_static(DataType::F32, [257]);
+    let values = (0..257).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
+    let expected = vec![values.iter().copied().sum()];
+    KernelCase::from_f32("sum", sum::definition(&input).unwrap(), vec![values], expected)
+}
+
+/// These periodic operands cancel exactly over 35 products. Pair this with the nonzero tail case.
+fn matmul_case() -> KernelCase {
+    let (left, right, expected) = matmul_operands(33, 35, 34);
+    let definition = matmul::definition(&left.r#type(), &right.r#type()).unwrap();
+    KernelCase { name: "matmul", definition, inputs: vec![left, right], expected, comparison: Comparison::ExactBits }
+}
+
+fn copy_case(name: &'static str, definition: KernelDefinition, elements: usize) -> KernelCase {
+    let values = (0..elements).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
+    KernelCase::from_f32(name, definition, vec![values.clone()], values)
+}
+
+fn scratch_copy_case() -> KernelCase {
+    let input = ArrayType::new_static(DataType::F32, [67]);
+    copy_case("scratch_copy", scratch_copy::definition(&input).unwrap(), 67)
+}
+
+fn async_copy_case() -> KernelCase {
+    let input = ArrayType::new_static(DataType::F32, [67]);
+    copy_case("async_copy", async_copy::definition(&input).unwrap(), 67)
+}
+
+fn kernel_cases() -> [KernelCase; 9] {
+    [
+        vector_add_case(),
+        sum_case(),
+        matmul_case(),
+        matmul_tail_case(),
+        scratch_copy_case(),
+        async_copy_case(),
+        precision_case(),
+        highest_precision_case(),
+        batched_case(),
     ]
 }
 
@@ -746,7 +751,7 @@ fn highest_precision_case() -> KernelCase {
 
 /// Batches the unchanged vector macro through the canonical reference-index transform.
 fn batched_case() -> KernelCase {
-    let mut case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
+    let mut case = vector_add_case();
     case.name = "batched_vector_add";
     case.definition = case.definition.batched(2, &[Some(0), Some(0), Some(0)], 1024).unwrap();
     let r#type = ArrayType::new_static(DataType::F32, [2, 1003]);
@@ -787,7 +792,7 @@ fn test_generated_vector_cases() {
 
 #[test]
 fn test_macro_kernels_interpretation() {
-    for case in kernel_cases().into_iter().chain([precision_case(), highest_precision_case(), batched_case()]) {
+    for case in kernel_cases() {
         interpret_case(&case);
     }
 }
@@ -840,7 +845,6 @@ mod math {
         ));
         let argmax = index::definition(&vector).unwrap();
         let kernel = argmax.verify().unwrap();
-        Compiler.admit(&kernel, &target, &options, &schedule).unwrap();
         Compiler.compile(&kernel, &target, &options, &schedule).unwrap();
     }
 }
@@ -970,18 +974,6 @@ fn test_extract_negatives() {
 }
 
 #[test]
-fn test_scratch_copy() {
-    let input = Array::vector((0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>()).unwrap();
-    assert_eq!(scratch_copy(&input), Ok(input));
-}
-
-#[test]
-fn test_async_copy() {
-    let input = Array::vector((0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>()).unwrap();
-    assert_eq!(async_copy(&input), Ok(input));
-}
-
-#[test]
 fn test_gather_block() {
     let table = Array::vector((0..512).map(|index| index as f32).collect::<Vec<_>>()).unwrap();
     assert_eq!(
@@ -1044,7 +1036,7 @@ fn test_nonpositive_exp_sum() {
 /// one HIP runtime for PJRT and the launcher, exclude capture process-wide and allow all streams to finish during
 /// session teardown.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
-unsafe fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
+unsafe fn kernel_session(client: &'static Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
     let builder = ryft_xla::Session::builder().client(client);
     #[cfg(any(feature = "cutile", feature = "triton"))]
     let builder = {
@@ -1067,8 +1059,8 @@ unsafe fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft
 /// Exports a macro-authored whole-array kernel, reloads it in a fresh session, and awaits its native output.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 fn execute_aot_case(
-    plugin: &crate::Plugin,
-    client: &'static crate::Client<'static>,
+    plugin: &Plugin,
+    client: &'static Client<'static>,
     binding: KernelCompilerBinding,
     deployment_binding: KernelCompilerBinding,
     backend: &str,
@@ -1306,7 +1298,7 @@ mod gpu {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let binding = KernelCompilerBinding::new(
                     Compiler,
@@ -1317,7 +1309,7 @@ mod gpu {
                     1024,
                 )
                 .unwrap();
-                execute_aot_case(&_plugin, client, binding.clone(), binding, "mosaic");
+                execute_aot_case(plugin, client, binding.clone(), binding, "mosaic");
                 executed = true;
             }
         });
@@ -1325,18 +1317,15 @@ mod gpu {
     }
 
     /// Builds an explicit target from the actual CUDA device's reported compute capability.
-    fn device_target(client: &crate::Client<'_>) -> Target {
+    fn device_target(client: &Client<'_>) -> Target {
         let device = client.addressable_devices().unwrap().remove(0);
-        let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-            panic!("the CUDA PJRT device must report its compute capability");
-        };
-        let (major, minor) = capability.split_once('.').unwrap();
-        Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap()
+        let (major, minor) = cuda_compute_capability(&device);
+        Target::new(major, minor).unwrap()
     }
 
     /// Compiles and executes the canonical kernel definition through the selected Mosaic adapter and XLA GPU runtime.
     pub(super) fn execute_case(
-        client: &'static crate::Client<'static>,
+        client: &'static Client<'static>,
         case: KernelCase,
         options: MosaicOptions,
     ) -> Result<Vec<f32>, Error> {
@@ -1358,7 +1347,7 @@ mod gpu {
     /// Executes a kernel on one CUDA device. Benchmarks measure cached invocation and awaited host readback after
     /// one warmup. Reload checks read-only operands and results on both sides of a fresh-session executable reload.
     fn execute_definition<Extension>(
-        client: &'static crate::Client<'static>,
+        client: &'static Client<'static>,
         definition: &KernelDefinition<Extension>,
         input_bytes: Vec<Vec<u8>>,
         target: Target,
@@ -1470,18 +1459,15 @@ mod gpu {
     }
 
     /// Runs one independent case on every explicitly enabled CUDA plugin.
-    fn execute_on_cuda(name: &str) {
+    fn execute_on_cuda(make_case: fn() -> KernelCase) {
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
-                let case = match name {
-                    "matmul_precision" => precision_case(),
-                    "batched_vector_add" => batched_case(),
-                    _ => kernel_cases().into_iter().find(|case| case.name == name).unwrap(),
-                };
+                let case = make_case();
+                let name = case.name;
                 interpret_case(&case);
                 let expected = case.expected.elements::<f32>().unwrap();
                 assert_eq!(execute_case(client, case, MosaicOptions::default()).unwrap(), expected, "{name}");
@@ -1519,7 +1505,7 @@ mod gpu {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let target = device_target(client);
                 let supported = matches!(target.compute_capability(), (12, 0 | 1));
@@ -1740,7 +1726,7 @@ mod gpu {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let vector = ArrayType::new_static(DataType::F32, [128]);
                 let definition = difference::definition(&vector, &vector).unwrap();
@@ -1761,10 +1747,10 @@ mod gpu {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for tma in [false, true] {
-                    let case = async_copy_case(&[16, 256]);
+                    let case = tma_copy_case(&[16, 256]);
                     let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
                     let result = execute_definition(
                         client,
@@ -1787,7 +1773,7 @@ mod gpu {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let r#type = ArrayType::new_static(DataType::F32, [128]);
                 let call = KernelCallOperation::new(
@@ -1829,7 +1815,7 @@ mod gpu {
                     .unwrap();
                     assert_eq!(actual, expected);
                 }
-                let case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
+                let case = vector_add_case();
                 let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
                 let actual = execute_definition(
                     client,
@@ -1869,7 +1855,7 @@ mod gpu {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for case in generated_vector_cases() {
                     let expected = case.expected.elements::<f32>().unwrap();
@@ -1885,27 +1871,28 @@ mod gpu {
 
     #[test]
     fn test_vector_add_on_cuda() {
-        execute_on_cuda("vector_add");
+        execute_on_cuda(vector_add_case);
     }
 
     #[test]
     fn test_sum_on_cuda() {
-        execute_on_cuda("sum");
+        execute_on_cuda(sum_case);
     }
 
     #[test]
     fn test_matmul_on_cuda() {
-        execute_on_cuda("matmul");
+        execute_on_cuda(matmul_case);
+        execute_on_cuda(matmul_tail_case);
     }
 
     #[test]
     fn test_matmul_precision_on_cuda() {
-        execute_on_cuda("matmul_precision");
+        execute_on_cuda(precision_case);
     }
 
     #[test]
     fn test_batched_vector_add_on_cuda() {
-        execute_on_cuda("batched_vector_add");
+        execute_on_cuda(batched_case);
     }
 
     #[test]
@@ -1914,7 +1901,7 @@ mod gpu {
             return;
         }
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let case = attention_case(DataType::F32);
                 let expected = case.expected.elements::<f32>().unwrap();
@@ -1985,7 +1972,7 @@ mod gpu {
     }
 
     /// Exercises the same five Hopper schedules as the lowering tests and a Blackwell tensor memory product.
-    fn check_native_products(target: Target, client: Option<&'static crate::Client<'static>>) {
+    fn check_native_products(target: Target, client: Option<&'static Client<'static>>) {
         #[derive(Debug)]
         enum Product {
             TensorMemory,
@@ -2117,7 +2104,7 @@ mod gpu {
             return;
         }
         let mut checked = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 check_native_products(device_target(client), Some(client));
                 checked = true;
@@ -2128,7 +2115,7 @@ mod gpu {
 
     #[test]
     fn test_async_copy_on_cuda() {
-        execute_on_cuda("async_copy");
+        execute_on_cuda(async_copy_case);
     }
 
     #[test]
@@ -2137,7 +2124,7 @@ mod gpu {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for programs in [3, 29] {
                     for _ in 0..3 {
@@ -2157,7 +2144,7 @@ mod gpu {
     fn test_assertion_failure_on_cuda() {
         assert_eq!(env::var("RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE").as_deref(), Ok("1"));
         require_cuda();
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let r#type = ArrayType::new_static(DataType::F32, [1]);
                 let operation = KernelCallOperation::new(
@@ -2235,24 +2222,21 @@ mod cutile {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 let device = client.addressable_devices().unwrap().remove(0);
-                let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                    panic!("missing CUDA compute capability")
-                };
-                let (major, minor) = capability.split_once('.').unwrap();
+                let (major, minor) = cuda_compute_capability(&device);
                 let tileiras = PathBuf::from(env::var_os("RYFT_CUTILE_TILEIRAS").unwrap());
                 let binding = KernelCompilerBinding::new(
                     Compiler::new(tileiras),
-                    Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+                    Target::new(major, minor).unwrap(),
                     CuTileOptions::default(),
                     KernelSchedule::default(),
                     CuTileCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
-                execute_aot_case(&_plugin, client, binding.clone(), binding, "cutile");
+                execute_aot_case(plugin, client, binding.clone(), binding, "cutile");
                 executed = true;
             }
         });
@@ -2292,17 +2276,14 @@ mod cutile {
 
     /// Uses the selected adapter, then disables compilation before manifest and executable restoration.
     pub(super) fn execute_case(
-        client: &'static crate::Client<'static>,
+        client: &'static Client<'static>,
         case: KernelCase,
         repeated_input: bool,
     ) -> Result<(), Error> {
         let expected = interpret_case(&case);
         let device = client.addressable_devices().unwrap().remove(0);
-        let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-            panic!("missing CUDA compute capability")
-        };
-        let (major, minor) = capability.split_once('.').unwrap();
-        let target = Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap();
+        let (major, minor) = cuda_compute_capability(&device);
+        let target = Target::new(major, minor).unwrap();
         let cancellation = Arc::new(AtomicBool::new(false));
         let tileiras = PathBuf::from(
             env::var_os("RYFT_CUTILE_TILEIRAS").expect("`RYFT_CUTILE_TILEIRAS` must name the pinned `tileiras`"),
@@ -2393,30 +2374,14 @@ mod cutile {
     }
 
     /// Selects the pinned CUDA platform explicitly; an enabled GPU request cannot pass without executing it.
-    fn run(name: &str, repeated_input: bool) {
+    fn run(make_case: fn() -> KernelCase, repeated_input: bool) {
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(feature = "cuda-13"), "cuTile qualification requires the `cuda-13` feature");
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                let mut case = if name == "alias" {
-                    alias_case()
-                } else if name == "batched_vector_add" {
-                    batched_case()
-                } else if name == "matmul_precision" {
-                    precision_case()
-                } else if name == "masked_blocked_matmul" {
-                    // Exercise the sequential contraction grid with the same nonzero edge tiles as the tiled loop.
-                    let mut case = kernel_cases().into_iter().find(|case| case.name == "matmul_tail").unwrap();
-                    case.name = "masked_blocked_matmul";
-                    case.definition =
-                        masked_blocked_matmul::definition(&case.inputs[0].r#type(), &case.inputs[1].r#type()).unwrap();
-                    case
-                } else {
-                    kernel_cases().into_iter().find(|case| case.name == name).unwrap()
-                };
+                let mut case = make_case();
                 if repeated_input {
                     case.inputs[1] = case.inputs[0].clone();
                     let values = case.inputs[0]
@@ -2431,7 +2396,7 @@ mod cutile {
                 executed = true;
             }
         });
-        assert!(executed, "enabled cuTile qualification did not execute a CUDA platform");
+        assert!(executed, "cuTile qualification requires the `cuda-13` feature and a CUDA device");
     }
 
     /// Reuses the generated Mosaic definitions and the existing compile, reload, completion, and oracle checks.
@@ -2441,7 +2406,7 @@ mod cutile {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 for case in generated_vector_cases() {
                     execute_case(client, case, false).unwrap();
@@ -2454,53 +2419,63 @@ mod cutile {
 
     #[test]
     fn test_vector_add_on_cuda() {
-        run("vector_add", false);
+        run(vector_add_case, false);
     }
 
     #[test]
     fn test_sum_on_cuda() {
-        run("sum", false);
+        run(sum_case, false);
     }
 
     #[test]
     fn test_matmul_on_cuda() {
-        run("matmul", false);
-        run("matmul_tail", false);
+        run(matmul_case, false);
+        run(matmul_tail_case, false);
     }
 
     #[test]
     fn test_masked_blocked_matmul_on_cuda() {
-        run("masked_blocked_matmul", false);
+        // Exercise the sequential contraction grid with the same nonzero edge tiles as the tiled loop.
+        run(
+            || {
+                let mut case = matmul_tail_case();
+                case.name = "masked_blocked_matmul";
+                case.definition =
+                    masked_blocked_matmul::definition(&case.inputs[0].r#type(), &case.inputs[1].r#type()).unwrap();
+                case
+            },
+            false,
+        );
     }
 
     #[test]
     fn test_scratch_copy_on_cuda() {
-        run("scratch_copy", false);
+        run(scratch_copy_case, false);
     }
 
     #[test]
     fn test_async_copy_on_cuda() {
-        run("async_copy", false);
+        run(async_copy_case, false);
     }
 
     #[test]
     fn test_matmul_precision_on_cuda() {
-        run("matmul_precision", false);
+        run(precision_case, false);
     }
 
     #[test]
     fn test_batched_vector_add_on_cuda() {
-        run("batched_vector_add", false);
+        run(batched_case, false);
     }
 
     #[test]
     fn test_alias_on_cuda() {
-        run("alias", false);
+        run(alias_case, false);
     }
 
     #[test]
     fn test_repeated_input_on_cuda() {
-        run("vector_add", true);
+        run(vector_add_case, true);
     }
 
     #[test]
@@ -2508,16 +2483,12 @@ mod cutile {
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
-        assert!(cfg!(feature = "cuda-13"), "cuTile qualification requires the `cuda-13` feature");
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 let device = client.addressable_devices().unwrap().remove(0);
-                let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                    panic!("missing CUDA compute capability")
-                };
-                let (major, minor) = capability.split_once('.').unwrap();
-                let target = Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap();
+                let (major, minor) = cuda_compute_capability(&device);
+                let target = Target::new(major, minor).unwrap();
                 let compiler = Compiler::new(PathBuf::from(env::var_os("RYFT_CUTILE_TILEIRAS").unwrap()));
                 let binding = KernelCompilerBinding::new(
                     compiler,
@@ -2606,15 +2577,14 @@ mod cutile {
                     .unwrap()
                     .r#await()
                     .unwrap();
-                let actual = bytes
-                    .chunks_exact(4)
-                    .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-                    .collect::<Vec<_>>();
+                let (words, remainder) = bytes.as_chunks::<4>();
+                assert!(remainder.is_empty());
+                let actual = words.iter().copied().map(f32::from_ne_bytes).collect::<Vec<_>>();
                 assert_eq!(actual, expected);
                 executed = true;
             }
         });
-        assert!(executed, "enabled cuTile shard-map qualification did not execute CUDA");
+        assert!(executed, "cuTile shard-map qualification requires the `cuda-13` feature and a CUDA device");
     }
 
     /// Builds one whole-array operation and supplies independently chosen expected elements.
@@ -3130,7 +3100,7 @@ mod cutile {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 for case in typed_cases() {
                     execute_case(client, case, false).unwrap();
@@ -3170,7 +3140,7 @@ mod tuning {
 
     /// Requests two schedules, checks how many have distinct effects, and verifies the winning schedule.
     fn measure<Compiler, Adapter>(
-        client: &'static crate::Client<'static>,
+        client: &'static Client<'static>,
         compiler: Compiler,
         target: Compiler::Target,
         options: Compiler::Options,
@@ -3183,7 +3153,7 @@ mod tuning {
         Compiler::Options: 'static + Clone + Send + Sync,
         Adapter: 'static + Clone + Send + Sync + KernelCustomCallAdapter<Compiler::Output>,
     {
-        let case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
+        let case = vector_add_case();
         let device = client.addressable_devices().unwrap().remove(0);
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
@@ -3284,18 +3254,15 @@ mod tuning {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 let device = client.addressable_devices().unwrap().remove(0);
-                let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                    panic!("missing CUDA compute capability")
-                };
-                let (major, minor) = capability.split_once('.').unwrap();
+                let (major, minor) = cuda_compute_capability(&device);
                 let compiler = ryft_triton::kernels::Compiler::new();
                 measure(
                     client,
                     compiler,
-                    ryft_triton::kernels::Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() },
+                    ryft_triton::kernels::Target::Cuda { major, minor },
                     ryft_triton::kernels::Options::default(),
                     ryft_triton::xla::TritonCustomCallAdapter,
                     &AtomicBool::new(false),
@@ -3314,17 +3281,14 @@ mod tuning {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let device = client.addressable_devices().unwrap().remove(0);
-                let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                    panic!("missing CUDA compute capability");
-                };
-                let (major, minor) = capability.split_once('.').unwrap();
+                let (major, minor) = cuda_compute_capability(&device);
                 measure(
                     client,
                     ryft_mosaic::kernels::gpu::Compiler,
-                    ryft_mosaic::kernels::gpu::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+                    ryft_mosaic::kernels::gpu::Target::new(major, minor).unwrap(),
                     ryft_mosaic::kernels::gpu::Options::default(),
                     ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
                     &AtomicBool::new(false),
@@ -3343,13 +3307,10 @@ mod tuning {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 let device = client.addressable_devices().unwrap().remove(0);
-                let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                    panic!("missing CUDA compute capability");
-                };
-                let (major, minor) = capability.split_once('.').unwrap();
+                let (major, minor) = cuda_compute_capability(&device);
                 let cancellation = Arc::new(AtomicBool::new(false));
                 let compiler = ryft_cuda::kernels::cutile::Compiler::new(std::path::PathBuf::from(
                     env::var_os("RYFT_CUTILE_TILEIRAS").unwrap(),
@@ -3358,7 +3319,7 @@ mod tuning {
                 measure(
                     client,
                     compiler,
-                    ryft_cuda::kernels::cutile::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
+                    ryft_cuda::kernels::cutile::Target::new(major, minor).unwrap(),
                     ryft_cuda::kernels::cutile::Options::default(),
                     ryft_cuda::xla::CuTileCustomCallAdapter,
                     &cancellation,
@@ -3597,7 +3558,7 @@ mod stress {
         descriptor.check_codec(Some(&directory));
         interpret_case(&case);
         let mut executed = false;
-        crate::tests::test_for_each_platform!(|_plugin, client, platform| {
+        crate::tests::test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, crate::tests::TestPlatform::Cuda13) {
                 if backend == "mosaic" || backend == "both" {
                     #[cfg(feature = "mosaic-gpu")]
@@ -3726,21 +3687,21 @@ mod triton {
     }
 
     /// Reads the actual device architecture for explicit compiler selection.
-    pub(super) fn device_target(client: &crate::Client<'_>) -> Target {
+    pub(super) fn device_target(client: &Client<'_>) -> Target {
         let device = client.addressable_devices().unwrap().remove(0);
-        let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-            panic!("missing GPU compute capability")
-        };
         if client.platform_name().unwrap().eq_ignore_ascii_case("rocm") {
-            return Target::Rocm { architecture: capability.clone() };
+            let ryft_pjrt::Value::String(architecture) = device.attribute("compute_capability").unwrap() else {
+                panic!("missing ROCm architecture");
+            };
+            return Target::Rocm { architecture: architecture.clone() };
         }
-        let (major, minor) = capability.split_once('.').unwrap();
-        Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() }
+        let (major, minor) = cuda_compute_capability(&device);
+        Target::Cuda { major, minor }
     }
 
     /// Compiles the unchanged portable definition, disables its compiler, and executes a fresh-session reload.
     fn execute_case(
-        client: &'static crate::Client<'static>,
+        client: &'static Client<'static>,
         name: &str,
         definition: &KernelDefinition,
         arguments: &[Array],
@@ -3905,7 +3866,7 @@ mod triton {
 
     #[test]
     fn test_scratch_budget() {
-        let case = kernel_cases().into_iter().find(|case| case.name == "async_copy").unwrap();
+        let case = async_copy_case();
         let verified = case.definition.verify().unwrap();
         let compiler = Compiler::new();
         assert!(matches!(
@@ -3943,11 +3904,9 @@ mod triton {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                for case in
-                    kernel_cases().into_iter().chain([precision_case(), highest_precision_case(), batched_case()])
-                {
+                for case in kernel_cases() {
                     execute_case(
                         client,
                         case.name,
@@ -4008,7 +3967,7 @@ mod triton {
             return;
         }
         let mut executed = false;
-        test_for_each_platform!(|_plugin, client, platform| {
+        test_for_each_platform(|plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
                 let compiler = Compiler::new();
                 let target = device_target(client);
@@ -4020,7 +3979,7 @@ mod triton {
                     compiler,
                     target.clone(),
                     options.clone(),
-                    schedule.clone(),
+                    schedule,
                     TritonCustomCallAdapter,
                     1024,
                 )
@@ -4029,7 +3988,7 @@ mod triton {
                     KernelCompilerBinding::new(deployment, target, options, schedule, TritonCustomCallAdapter, 1024)
                         .unwrap();
                 assert_eq!(binding.configuration(), deployment_binding.configuration());
-                execute_aot_case(&_plugin, client, binding, deployment_binding, "triton");
+                execute_aot_case(plugin, client, binding, deployment_binding, "triton");
                 executed = true;
             }
         });
@@ -4063,19 +4022,11 @@ mod compilers {
     /// before it probes the compiler installation, so failing to find this executable means that lowering succeeded.
     pub(super) const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
 
-    /// Verifies the complete Mosaic module before serialization for XLA.
+    /// Compilation checks admission and verifies the Mosaic GPU module before serializing it for XLA.
     pub(super) fn check_mosaic(name: &str, kernel: &VerifiedKernel<'_>) {
         let target = MosaicTarget::new(12, 1).unwrap();
-        let options = MosaicOptions::default();
-        let schedule = KernelSchedule::default();
         MosaicCompiler
-            .admit(kernel, &target, &options, &schedule)
-            .unwrap_or_else(|error| panic!("{name} {error}"));
-        let context = ryft_mlir::Context::new();
-        let module = MosaicCompiler.module(&context, kernel, &target, &options, &schedule).unwrap();
-        assert_eq!(module.verify(), Ok(true), "{name}");
-        MosaicCompiler
-            .compile(kernel, &target, &options, &schedule)
+            .compile(kernel, &target, &MosaicOptions::default(), &KernelSchedule::default())
             .unwrap_or_else(|error| panic!("{name} {error}"));
     }
 

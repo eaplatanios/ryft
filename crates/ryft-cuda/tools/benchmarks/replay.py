@@ -101,7 +101,7 @@ def category(name: str) -> str:
     return ""
 
 
-def extract(db: sqlite3.Connection, source: Path, *, requests=False) -> None:
+def extract(db: sqlite3.Connection, source: Path) -> None:
     """Build a minimal re-readable trace. Exclude process information, addresses and unrelated strings."""
     db.execute("ATTACH DATABASE ? AS raw", (source.resolve().as_uri() + "?mode=ro",))
     tables = {r[0] for r in db.execute("SELECT name FROM raw.sqlite_master WHERE type='table'")}
@@ -135,21 +135,6 @@ def extract(db: sqlite3.Connection, source: Path, *, requests=False) -> None:
     db.execute("CREATE UNIQUE INDEX symbols ON StringIds(id)")
     if "ENUM_CUDA_MEMCPY_OPER" in tables:
         db.execute("CREATE TABLE ENUM_CUDA_MEMCPY_OPER AS SELECT id,name FROM raw.ENUM_CUDA_MEMCPY_OPER")
-    if requests:
-        # Match the submitting thread in an instrumented request log. Keep only the local TID and
-        # API intervals linked to device activities, discarding the other fields packed into globalTid.
-        if "RequestAPI" in tables:
-            links = ["SELECT start,end,correlation,tid FROM raw.RequestAPI"]
-        else:
-            links = [f"""
-                SELECT start,end,correlationId AS correlation,globalTid & 0xffffff AS tid FROM raw.{table}
-                WHERE returnValue=0 AND correlationId IN (
-                    SELECT correlationId FROM CUPTI_ACTIVITY_KIND_KERNEL
-                    UNION SELECT correlationId FROM CUPTI_ACTIVITY_KIND_MEMCPY
-                    UNION SELECT correlationId FROM CUPTI_ACTIVITY_KIND_MEMSET
-                )
-            """ for table in API_TABLES if table in tables]
-        db.execute("CREATE TABLE RequestAPI AS " + " UNION ".join(links))
     db.execute("DETACH DATABASE raw")
 
 

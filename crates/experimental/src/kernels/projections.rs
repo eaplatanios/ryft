@@ -1,21 +1,27 @@
 //! Compare paged attention followed by an ordinary output projection with projecting each KV group locally.
 //! Both paths round the normalized context to BF16 before reading the same prepared BF16 weights. Each local
 //! projection repeats attention for one output tile. A second launch sums the F32 partials across KV groups.
-//! No worker waits for another block and no partially reduced output crosses the measured boundary.
+//! The host reference checks both the partials and the final projection independently.
 
 use pretty_assertions::assert_eq;
 use ryft::bf16;
 use ryft_core::{Array, ArrayIrType, ArrayType, DataType, Typed};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use ryft_kernels::{KernelCallContext, KernelSchedule};
 use ryft_kernels::{KernelDefinition, KernelParameterAccess};
 
 use super::attention::{PROJECTION_TILE, merge_projection, projected_paged_decode};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use super::execution::{DeviceRunner, Program};
 use super::megakernel::schedules;
 use super::qualification::{Sample, compare_attention, decoder};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::sweep::label;
 use super::workloads::{Pattern, Workload};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use super::{attention_xla, megakernel};
 
 /// The small cases exercise masked output tiles. At hidden width 2304, six groups match Mini's context
 /// width and eight match its KV head count. The example uses four query heads per group throughout.
@@ -188,170 +194,62 @@ fn test_projection_admission() {
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
 fn test_projections_on_cuda() {
-    device::measure();
+    use super::execution::{Backend, run};
+
+    if std::env::var("RYFT_KERNEL_PROJECTIONS").as_deref() != Ok("1") {
+        return;
+    }
+    let mut launched = false;
+    for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
+        run(backend, |runner| {
+            for (shape, hidden) in SHAPES {
+                let weights = weights(shape.groups(), hidden);
+                let programs = compile(runner, shape, &weights);
+                for pattern in Pattern::ALL {
+                    let mut sample = shape.sample(pattern);
+                    let (_, expected) = reference(&sample.expected[3], &weights);
+                    sample.inputs.push(weights.clone());
+                    for (name, program) in &programs {
+                        program.check_attention(name, &sample.inputs, &expected);
+                    }
+                }
+            }
+            launched = true;
+        });
+    }
+    assert!(launched, "enable a CUDA 13 adapter for the projection checks");
 }
 
-/// Reload each candidate once and leave input upload, validation and logging outside the measured calls.
+/// Vary the implementation of the projection while retaining one six-input signature.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-mod device {
-    use std::env;
-
-    use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Typed};
-    use ryft_kernels::{KernelCallContext, KernelSchedule};
-
-    use super::super::execution::{Backend, DeviceRunner, Program, run};
-    use super::super::sweep::{label, orders};
-    use super::super::{attention_xla, megakernel};
-    use super::{Pattern, SHAPES, Workload, compare_attention, decoder, definitions, reference, schedules, weights};
-
-    /// One complete attention and output projection, including any partials and their consumer.
-    struct Candidate {
-        /// Stable label for the paired timings and trace.
-        name: &'static str,
-
-        /// Reloaded executable taking all six resident inputs.
-        program: Program,
-
-        /// Number of explicit Ryft kernels. XLA chooses all additional fusions and library calls.
-        launches: usize,
-    }
-
-    /// Vary the implementation of the projection boundary while retaining one six-input signature.
-    fn compile(runner: &DeviceRunner, label: &str, shape: Workload, weights: &Array) -> Vec<Candidate> {
-        let backend = runner.backend;
-        let sample = shape.sample(Pattern::Empty);
-        let [projected, merge] = definitions(&sample, &weights.r#type());
-        let inputs = projected.operation().input_types();
-        eprintln!("projection_config {backend:?} {label} xla");
-        let xla = runner.compile_inputs("xla", inputs.clone(), None, None, attention_xla::decode_and_project).unwrap();
-        let mut programs = vec![Candidate { name: "xla", program: xla, launches: 0 }];
-        let guarded = decoder::<0>("guarded", vec![sample.clone()]);
-        let [bounded, _, fused] = schedules(decoder::<1>("bounded", vec![sample]));
-        for case in [guarded, bounded, fused] {
-            eprintln!("projection_config {backend:?} {label} {}", case.name);
-            let binding = runner.binding(&case, KernelSchedule::default(), false).unwrap();
-            let program = runner
-                .compile_inputs(case.name, inputs.clone(), Some(binding), None, |mut inputs| {
-                    let weights = inputs.pop().unwrap();
-                    let mut outputs = megakernel::decode(&case, inputs)?;
-                    outputs.push(weights);
-                    attention_xla::project(outputs)
-                })
-                .unwrap();
-            programs.push(Candidate { name: case.name, program, launches: if case.merge.is_some() { 2 } else { 1 } });
-        }
-        eprintln!("projection_config {backend:?} {label} projected");
-        let binding = runner
-            .binding_for(&[&projected, &merge], KernelSchedule::default(), false)
-            .unwrap_or_else(|error| panic!("{backend:?} {label} projected admission failed, {error}"));
+fn compile(runner: &DeviceRunner, shape: Workload, weights: &Array) -> Vec<(&'static str, Program)> {
+    let sample = shape.sample(Pattern::Empty);
+    let [projected, merge] = definitions(&sample, &weights.r#type());
+    let inputs = projected.operation().input_types();
+    let xla = runner.compile_inputs("xla", inputs.clone(), None, None, attention_xla::decode_and_project).unwrap();
+    let mut programs = vec![("xla", xla)];
+    let guarded = decoder::<0>("guarded", vec![sample.clone()]);
+    let [bounded, _, fused] = schedules(decoder::<1>("bounded", vec![sample]));
+    for case in [guarded, bounded, fused] {
+        let binding = runner.binding(&case, KernelSchedule::default(), false).unwrap();
         let program = runner
-            .compile_inputs("projected", inputs, Some(binding), None, |inputs| {
-                let context = inputs[0].context();
-                let partials = context.call_kernel(&projected, &inputs)?;
-                context.call_kernel(&merge, &partials)
+            .compile_inputs(case.name, inputs.clone(), Some(binding), None, |mut inputs| {
+                let weights = inputs.pop().unwrap();
+                let mut outputs = megakernel::decode(&case, inputs)?;
+                outputs.push(weights);
+                attention_xla::project(outputs)
             })
             .unwrap();
-        programs.push(Candidate { name: "projected", program, launches: 2 });
-        programs
+        programs.push((case.name, program));
     }
-
-    /// The outer readback intervals identify each candidate's launch sequence in a CUDA trace. Only the
-    /// middle interval contains paired rounds. Host and device clocks can have unrelated origins.
-    fn compare(id: &str, programs: &[Candidate], inputs: &[Array], expected: &Array, index: usize, reverse: bool) {
-        let first = &programs[0].program;
-        let resident = first.upload_inputs(inputs);
-        let marker = first.upload_inputs(&[Array::vector(vec![0u32; 257 + index]).unwrap()]);
-        let bytes = 4 * (257 + index);
-        let mark = || assert_eq!(marker[0].copy_to_host_bytes().unwrap().len(), bytes);
-        let validate = |phase: &str| {
-            for candidate in programs {
-                let name = candidate.name;
-                let (outputs, _) = candidate.program.invoke(&resident);
-                let [output] = outputs.as_slice() else { panic!("expected one output from {name}") };
-                assert_eq!(output.data_type(), expected.r#type().data_type());
-                assert_eq!(output.r#type().static_dimensions(), expected.r#type().static_dimensions());
-                let bytes = output.copy_to_host_bytes().unwrap();
-                eprintln!("projection_validate {id} {phase} {name} {}", bytes.len());
-                compare_attention(name, &bytes, expected);
-            }
-        };
-        let cycle = orders(programs.len(), reverse);
-        let warmups = 2 * cycle.len();
-        let rounds = 40usize.div_ceil(cycle.len()) * cycle.len();
-        let names = programs.iter().map(|candidate| candidate.name).collect::<Vec<_>>();
-        let counts = programs.iter().map(|candidate| candidate.launches).collect::<Vec<_>>();
-        let mut times = vec![vec![0u128; rounds]; programs.len()];
-        eprintln!("projection_begin {id} {rounds} {warmups} {names:?}");
-        eprintln!("projection_order {id} {cycle:?}");
-        eprintln!("projection_marker {id} {bytes} {counts:?}");
-        mark();
-        validate("before");
-        mark();
-        for round in 0..warmups + rounds {
-            for &candidate in &cycle[round % cycle.len()] {
-                let (_, elapsed) = programs[candidate].program.invoke(&resident);
-                if round >= warmups {
-                    times[candidate][round - warmups] = elapsed.as_nanos();
-                }
-            }
-        }
-        mark();
-        validate("after");
-        mark();
-        for (index, (input, original)) in resident.iter().zip(inputs).enumerate() {
-            assert!(input.copy_to_host_bytes().unwrap() == original.storage_bytes(), "{id} changed input {index}");
-        }
-        eprintln!("projection_end {id}");
-        for (name, samples) in names.into_iter().zip(times) {
-            eprintln!("projection_ns {id} {name} {samples:?}");
-        }
-    }
-
-    /// Keep compiled schedules and weights fixed across the runtime length and page permutations.
-    pub(super) fn measure() {
-        let Ok(direction) = env::var("RYFT_KERNEL_PROJECTIONS") else { return };
-        let reverse = match direction.as_str() {
-            "forward" => false,
-            "reverse" => true,
-            _ => panic!("expected forward or reverse"),
-        };
-        let mut backends = [Backend::Triton, Backend::CuTile, Backend::Mosaic];
-        let mut shapes = SHAPES;
-        let mut patterns = Pattern::ALL;
-        if reverse {
-            backends.reverse();
-            shapes.reverse();
-            patterns.reverse();
-        }
-        let shape_filter = env::var("RYFT_KERNEL_PROJECTIONS_SHAPE").ok();
-        let pattern_filter = env::var("RYFT_KERNEL_PROJECTIONS_PATTERN").ok();
-        let mut series = 0;
-        for backend in backends {
-            run(backend, |runner| {
-                for (shape, hidden) in shapes {
-                    let label = format!("{}h{hidden}", label(shape));
-                    if shape_filter.as_ref().is_some_and(|name| name != &label) {
-                        continue;
-                    }
-                    let weights = weights(shape.groups(), hidden);
-                    let programs = compile(runner, &label, shape, &weights);
-                    for pattern in patterns {
-                        if pattern_filter.as_ref().is_some_and(|name| name != pattern.name()) {
-                            continue;
-                        }
-                        let id = format!("{backend:?} {label} {}", pattern.name());
-                        eprintln!("projection_lengths {id} {:?}", shape.lengths(pattern));
-                        let mut sample = shape.sample(pattern);
-                        let (_, expected) = reference(&sample.expected[3], &weights);
-                        sample.inputs.push(weights.clone());
-                        compare(&id, &programs, &sample.inputs, &expected, series, reverse);
-                        series += 1;
-                    }
-                }
-            });
-        }
-        assert!(series > 0, "enable a CUDA 13 adapter and select a registered shape and pattern");
-        eprintln!("projection_series {series}");
-    }
+    let binding = runner.binding_for(&[&projected, &merge], KernelSchedule::default(), false).unwrap();
+    let program = runner
+        .compile_inputs("projected", inputs, Some(binding), None, |inputs| {
+            let context = inputs[0].context();
+            let partials = context.call_kernel(&projected, &inputs)?;
+            context.call_kernel(&merge, &partials)
+        })
+        .unwrap();
+    programs.push(("projected", program));
+    programs
 }

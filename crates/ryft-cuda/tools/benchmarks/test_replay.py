@@ -7,7 +7,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from megakernel_replay import activities, analyze, category, extract, phases
+from replay import activities, analyze, category, extract, phases
 
 
 def fixture(db: sqlite3.Connection, native=False) -> str:
@@ -107,23 +107,6 @@ class ReplayTest(unittest.TestCase):
             self.assertNotIn("virtualAddress", copy_fields)
             self.assertEqual(len(activities(db)[0]), 82)
             self.assertEqual(analyze(db, text)[0][-1]["verified_launches"], 32)
-
-    def test_extract_submission_threads(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "trace.sqlite"
-            with closing(sqlite3.connect(path)) as source:
-                fixture(source)
-                source.execute("UPDATE CUPTI_ACTIVITY_KIND_RUNTIME SET globalTid=0x34000029")
-                source.commit()
-            for name in ("reduced", "reread"):
-                with closing(sqlite3.connect(":memory:", uri=True)) as db:
-                    extract(db, path, requests=True)
-                    links = list(db.execute("SELECT correlation,tid FROM RequestAPI ORDER BY start"))
-                    self.assertEqual(len(links), 40)
-                    self.assertEqual(links[0], (10, 41))
-                    self.assertEqual(links[-1], (127, 41))
-                    path = Path(temporary) / name
-                    path.write_bytes(db.serialize())
 
     def test_preparation(self):
         with closing(sqlite3.connect(":memory:")) as db:

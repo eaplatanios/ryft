@@ -8,7 +8,7 @@ use std::time::Duration;
 use ryft_kernels::KernelSchedule;
 
 use super::execution::{Backend, DeviceRunner, Timings, run};
-use super::kernel_cases;
+use super::matmul_tail_case;
 use super::qualification::{Case, attention, cases};
 
 /// Sorted samples are reported as the median and the observed range. The odd sample count gives an exact median.
@@ -117,7 +117,7 @@ fn test_schedules_on_cuda() {
     for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
         run(backend, |runner| {
             enabled = true;
-            let product = kernel_cases().into_iter().find(|case| case.name == "matmul_tail").unwrap();
+            let product = matmul_tail_case();
             measure(runner, &[Case::new(product.name, product.definition, product.inputs, product.expected)]);
             for case in cases() {
                 match case.name {

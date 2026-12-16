@@ -17,8 +17,8 @@ use ryft_pjrt::Layout;
 use ryft_xla::{Array as DeviceArray, Value};
 
 use super::compilers::{TritonResult, check_triton};
-use super::execution::{Backend, run};
-use super::{readback, traffic};
+use super::execution::{Backend, placed_types, run};
+use super::readback;
 
 /// Advances one binary recurrence. A zero length leaves the page untouched.
 #[kernel(batch(token, length))]
@@ -144,8 +144,8 @@ fn test_service_on_cuda() {
                 1,
                 padding.session().kernel_environment(padding.mesh()).unwrap(),
                 KernelNumerics::Custom("exact pages and IDs, selected scores within 1e-6".into()),
-                traffic::types(&inputs),
-                traffic::types(&outputs),
+                placed_types(&inputs),
+                placed_types(&outputs),
                 vec![],
             )
             .unwrap();

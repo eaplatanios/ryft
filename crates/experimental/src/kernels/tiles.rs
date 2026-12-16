@@ -2,8 +2,6 @@
 //! The host oracle uses scalar arithmetic. The CUDA comparison also runs the double-buffered definition
 //! with a forced drain to isolate the effect of the wait policy from the extra scratch allocation.
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use std::env;
 #[cfg(feature = "mosaic-gpu")]
 use std::num::NonZeroUsize;
 
@@ -129,65 +127,14 @@ fn schedules([scalar, single, double]: &[Case; 3]) -> [(&str, &Case, KernelSched
     ]
 }
 
-/// Compile once per configuration and reload in a fresh session. Keep the four input allocations resident.
-/// An untimed readback before and after the series checks the output and the original input bytes.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn compare(runner: &DeviceRunner, cases: [Case; 3], measure: bool, reverse: bool) {
-    let input = &cases[0].samples[0].inputs[0];
-    let element = input.r#type().data_type();
-    let shape = input.r#type().static_dimensions().unwrap();
-    let bytes = input.storage_bytes().len();
-    let [rows, tiles, width] = shape[..] else { unreachable!() };
-    let mut variants = schedules(&cases);
-    if reverse {
-        variants.reverse();
-    }
-    let programs = variants.map(|(name, case, schedule)| {
+fn compare(runner: &DeviceRunner, cases: [Case; 3]) {
+    for (_, case, schedule) in schedules(&cases) {
         let binding = runner.binding(case, schedule, false).unwrap();
         let program = runner.compile(case, binding).unwrap();
-        let inputs = program.upload(&case.samples[0]);
-        let temporary = program.scratch_bytes();
-        eprintln!("tiles_program {element} {rows} {tiles} {width} {name} input_bytes={bytes} temporary={temporary}");
-        (name, case, program, inputs)
-    });
-    let validate = || {
-        for (name, case, program, inputs) in &programs {
-            let (outputs, _) = program.invoke(inputs);
-            assert_eq!(outputs.len(), 1, "{name}");
-            let output = &outputs[0];
-            assert_eq!(output.data_type(), DataType::F32);
-            assert_eq!(output.r#type().static_dimensions(), Some(vec![rows, width]));
-            case.compare(&output.copy_to_host_bytes().unwrap(), &case.samples[0].expected[0]);
-            assert!(inputs[0].copy_to_host_bytes().unwrap() == input.logical_bytes(), "{name} changed its input");
+        for sample in &case.samples {
+            program.execute(case, sample);
         }
-    };
-    validate();
-    if measure {
-        // Each program occupies every position and follows each of the other programs once per cycle.
-        let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
-        let mut times = [const { Vec::new() }; 4];
-        let names = programs.each_ref().map(|(name, ..)| *name);
-        eprintln!("tiles_begin {element} {rows} {tiles} {width} {names:?} warmup=4 samples=64");
-        for round in 0..68 {
-            for index in orders[round % orders.len()] {
-                let (_, _, program, inputs) = &programs[index];
-                let (_, elapsed) = program.invoke(inputs);
-                if round >= orders.len() {
-                    times[index].push(elapsed.as_nanos());
-                }
-            }
-        }
-        for (name, mut samples) in names.into_iter().zip(times) {
-            eprintln!("tiles_ns {element} {rows} {tiles} {width} {name} {samples:?}");
-            samples.sort_unstable();
-            let median = (samples[31] + samples[32]) / 2;
-            let p95 = samples[60];
-            eprintln!("tiles {element} {rows} {tiles} {width} {name} median_ns={median} p95_ns={p95}");
-        }
-        validate();
-    }
-    for (_, case, program, _) in programs {
-        program.execute(case, &case.samples[1]);
     }
 }
 
@@ -310,25 +257,16 @@ fn test_mosaic_bf16_alignment() {
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
 fn test_tiles_on_cuda() {
-    let (measure, reverse) = match env::var("RYFT_KERNEL_TILES").as_deref() {
-        Err(_) => (false, false),
-        Ok("1") => (true, false),
-        Ok("reverse") => (true, true),
-        _ => panic!("set RYFT_KERNEL_TILES to 1 or reverse"),
-    };
-    let mut launched = false;
     run(Backend::Mosaic, |runner| {
         // A BF16 tail of one element cannot be served by an aligned pair.
         let case = row(1, bf16::from_f32);
         let binding = runner.binding(&case, KernelSchedule::default(), false).unwrap();
         runner.compile(&case, binding).unwrap().execute(&case, &case.samples[0]);
-        compare(runner, cases::<f32, 1>(3, f32::from), false, reverse);
-        compare(runner, cases::<bf16, 2>(3, bf16::from_f32), false, reverse);
+        compare(runner, cases::<f32, 1>(3, f32::from));
+        compare(runner, cases::<bf16, 2>(3, bf16::from_f32));
         for rows in [64, 8192] {
-            compare(runner, cases::<f32, 8>(rows, f32::from), measure, reverse);
-            compare(runner, cases::<bf16, 8>(rows, bf16::from_f32), measure, reverse);
+            compare(runner, cases::<f32, 8>(rows, f32::from));
+            compare(runner, cases::<bf16, 8>(rows, bf16::from_f32));
         }
-        launched = true;
     });
-    assert!(!measure || launched, "enable RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 for tile timings");
 }

@@ -5,13 +5,8 @@
 //! The control launches one parallel program per task. The flat assignment launches one per worker, with
 //! sequential steps. Neither implementation needs scratch, a queue or synchronization between workers.
 
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use std::env;
-
 use pretty_assertions::assert_eq;
 use ryft::kernel;
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_core::Typed;
 use ryft_core::{Array, ArrayType, DataType, DimensionBounds, DimensionVariable};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use ryft_kernels::KernelSchedule;
@@ -155,83 +150,16 @@ fn buffering() -> [(usize, Case); 2] {
         .map(|(name, definition)| (128, Case { name, definition, merge: None, samples: samples.clone() }))
 }
 
-/// Compiles and reloads every program before validation. Every timed invocation starts with resident
-/// inputs and ends at device completion. The second input exercises the same executables after measurement.
+/// Exercise two different inputs on the same reloaded executable for each assignment.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn qualify<const N: usize>(runner: &DeviceRunner, cases: [(usize, Case); N], orders: [[usize; N]; 4], measure: bool) {
-    let backend = runner.backend;
-    let width = cases[0].1.definition.operation().parameters()[0].mapping().block_shape()[0];
-    let lengths = cases[0].1.samples[0].inputs.iter().map(|input| input.r#type().static_dimensions().unwrap()[0]);
-    let length = lengths.clone().sum::<usize>();
-    let tasks = lengths.map(|length| length.div_ceil(width)).sum::<usize>();
-    let programs = cases.each_ref().map(|(workers, case)| {
-        let streams = case.samples[0].inputs.len();
-        let extents = case.definition.operation().grid().static_extents().unwrap();
-        let steps = extents.get(1).copied().unwrap_or(1);
-        eprintln!(
-            "workers {backend:?} {} length {length} width {width} tasks {tasks} workers {workers} steps {steps} \
-             streams {streams} masked tasks {} masked final lanes {}",
-            case.name,
-            workers * steps * streams - tasks,
-            tasks * width - length,
-        );
-        let binding = runner.binding(case, KernelSchedule::default(), false).unwrap();
-        let program = runner.compile(case, binding).unwrap();
-        let inputs = program.upload(&case.samples[0]);
-        (program, inputs)
-    });
-    let validate = || {
-        for ((_, case), (program, inputs)) in cases.iter().zip(&programs) {
-            let (outputs, _) = program.invoke(inputs);
-            let sample = &case.samples[0];
-            assert_eq!(outputs.len(), sample.expected.len());
-            for (actual, expected) in outputs.iter().zip(&sample.expected).chain(inputs.iter().zip(&sample.inputs)) {
-                assert_eq!(actual.data_type(), DataType::U32);
-                assert_eq!(actual.r#type().static_dimensions(), expected.r#type().static_dimensions());
-                case.compare(&actual.copy_to_host_bytes().unwrap(), expected);
-            }
+fn qualify<const N: usize>(runner: &DeviceRunner, cases: [(usize, Case); N]) {
+    for (_, case) in cases {
+        let binding = runner.binding(&case, KernelSchedule::default(), false).unwrap();
+        let program = runner.compile(&case, binding).unwrap();
+        for sample in &case.samples {
+            program.execute(&case, sample);
         }
-    };
-    validate();
-    if measure {
-        // Discard the first balanced cycle. Preserve raw paired samples in collection order before sorting.
-        let mut times = [const { Vec::new() }; N];
-        for round in 0..68 {
-            for index in orders[round % orders.len()] {
-                let (program, inputs) = &programs[index];
-                let (_, elapsed) = program.invoke(inputs);
-                if round >= orders.len() {
-                    times[index].push(elapsed.as_nanos());
-                }
-            }
-        }
-        for ((workers, case), mut samples) in cases.iter().zip(times) {
-            let name = case.name;
-            eprintln!("workers_ns {backend:?} {length} {width} {name} {workers} {samples:?}");
-            samples.sort_unstable();
-            let median = (samples[31] + samples[32]) / 2;
-            let p95 = samples[60];
-            eprintln!("workers {backend:?} {length} {width} {name} {workers} n=64 median {median} ns p95 {p95} ns");
-        }
-        validate();
     }
-    for ((_, case), (program, _)) in cases.iter().zip(&programs) {
-        program.execute(case, &case.samples[1]);
-    }
-}
-
-/// Requires a real CUDA launch whenever measurement is requested.
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-fn compare(mut test: impl FnMut(&DeviceRunner, bool)) {
-    let measure = env::var("RYFT_KERNEL_WORKERS").as_deref() == Ok("1");
-    let mut launched = false;
-    for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
-        run(backend, |runner| {
-            test(runner, measure);
-            launched = true;
-        });
-    }
-    assert!(!measure || launched, "enable a CUDA 13 adapter for the worker comparison");
 }
 
 #[test]
@@ -307,17 +235,12 @@ fn test_compiler_admission() {
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 #[test]
 fn test_workers_on_cuda() {
-    compare(|runner, measure| {
-        // Each program appears once in each position and follows every other program once per cycle.
-        let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
-        qualify(runner, assignments::<32>(SMALL), orders, measure);
-        qualify(runner, assignments::<32>(LARGE), orders, measure);
-        qualify(runner, assignments::<128>(LARGE), orders, measure);
-    });
-}
-
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-#[test]
-fn test_buffering_on_cuda() {
-    compare(|runner, measure| qualify(runner, buffering(), [[0, 1], [1, 0], [1, 0], [0, 1]], measure));
+    for backend in [Backend::Triton, Backend::CuTile, Backend::Mosaic] {
+        run(backend, |runner| {
+            qualify(runner, assignments::<32>(SMALL));
+            qualify(runner, assignments::<32>(LARGE));
+            qualify(runner, assignments::<128>(LARGE));
+            qualify(runner, buffering());
+        });
+    }
 }

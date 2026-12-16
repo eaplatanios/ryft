@@ -10,17 +10,15 @@ use ryft_core::{
     CompilationCacheDomain, CompilationTracer, DiskCache, ExecutableFunction, Execution, ProgramError, StagedFunction,
 };
 use ryft_cuda::kernels::cutile;
-use ryft_kernels::{
-    KernelCallContext, KernelCompiler, KernelDefinition, KernelInputBatch, KernelPending, KernelSchedule,
-};
+use ryft_kernels::{KernelCallContext, KernelCompiler, KernelDefinition, KernelPending, KernelSchedule};
 use ryft_mosaic::kernels::gpu;
-use ryft_pjrt::{BufferType, Event, HostToDeviceTransferManager};
+use ryft_pjrt::Client;
 use ryft_triton::kernels as triton;
-use ryft_xla::{ArrayTypeExtension, KernelCustomCallAdapter, KernelTarget, PreparedKernel, Session, Value};
+use ryft_xla::{KernelCustomCallAdapter, KernelTarget, PreparedKernel, Session, Value};
 
-use crate::tests::{TestPlatform, test_for_each_platform};
+use crate::tests::{TestPlatform, cuda_compute_capability, test_for_each_platform};
 
-use super::qualification::{Case, Sample};
+use super::qualification::{Case, Sample, compare_attention};
 use super::*;
 
 /// A CUDA 13 adapter selected by its existing test switch.
@@ -42,20 +40,16 @@ pub(super) fn run(backend: Backend, mut test: impl FnMut(&DeviceRunner)) {
         return;
     }
     let mut executed = false;
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Cuda13) {
             let device = client.addressable_devices().unwrap().remove(0);
-            let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
-                panic!("the CUDA device must report its compute capability")
-            };
-            let (major, minor) = capability.split_once('.').unwrap();
-            let capability = (major.parse().unwrap(), minor.parse().unwrap());
+            let (major, minor) = cuda_compute_capability(&device);
             let mesh = DeviceMesh::new(
                 LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
                 vec![Device::from_pjrt(&device).unwrap()],
             )
             .unwrap();
-            let runner = DeviceRunner { backend, capability, client, mesh };
+            let runner = DeviceRunner { backend, capability: (major, minor), client, mesh };
             eprintln!("adapter {backend:?}, CUDA 13, compute capability {major}.{minor}");
             test(&runner);
             executed = true;
@@ -68,8 +62,26 @@ pub(super) fn run(backend: Backend, mut test: impl FnMut(&DeviceRunner)) {
 pub(super) struct DeviceRunner {
     pub(super) backend: Backend,
     capability: (u32, u32),
-    client: &'static crate::Client<'static>,
+    client: &'static Client<'static>,
     mesh: DeviceMesh,
+}
+
+/// Derive the staged input types from every host array, including runtime metadata.
+pub(super) fn input_types(inputs: &[Array]) -> Vec<ArrayIrType> {
+    inputs.iter().map(|input| ArrayIrType::Array(input.r#type().into_owned())).collect()
+}
+
+/// Preserve the actual device sharding and memory when constructing a kernel contract.
+pub(super) fn placed_types(arrays: &[XlaArray]) -> Vec<ArrayType> {
+    arrays.iter().map(|array| array.r#type().into_owned()).collect()
+}
+
+/// Check the original inputs after all outputs have been read back, outside any timed interval.
+pub(super) fn check_inputs(name: &str, placed: &[XlaArray], inputs: &[Array]) {
+    assert_eq!(placed.len(), inputs.len(), "{name}");
+    for (actual, original) in placed.iter().zip(inputs) {
+        Comparison::ExactBits.check(name, &actual.copy_to_host_bytes().unwrap(), original);
+    }
 }
 
 /// Verifies support for both the partial outputs and their consumer before compiling a candidate.
@@ -273,52 +285,6 @@ pub(super) struct Program {
     reload_duration: Duration,
 }
 
-/// Reserve the next group of device inputs together. Allocating each input separately on the Spark
-/// ordered its upload behind the preceding kernel even when the host had submitted both ahead of time.
-pub(super) struct PacketUploads<'a> {
-    program: &'a Program,
-    batch: &'a KernelInputBatch,
-    depth: usize,
-    manager: Option<HostToDeviceTransferManager<'static>>,
-    pending: Vec<Event<()>>,
-}
-
-impl PacketUploads<'_> {
-    /// Allocate only on admission. Each PJRT destination accepts one complete packet. PJRT keeps the host
-    /// bytes alive through the transfer, and the pending buffer orders its consumer after the upload.
-    pub(super) fn upload(&mut self, packet: Arc<[u8]>) -> XlaArray {
-        if self.pending.len() == self.depth {
-            self.drain();
-        }
-        let Program { session, mesh, .. } = self.program;
-        let r#type = self.batch.packed_type();
-        let bytes = r#type.dense_size_in_bytes().unwrap();
-        assert_eq!(packet.len(), bytes);
-        let manager = self.manager.get_or_insert_with(|| {
-            let [device] = mesh.devices() else { panic!("expected a single device") };
-            let client = session.client();
-            let devices = client.addressable_devices().unwrap();
-            let target = devices.iter().find(|d| d.id().unwrap() == device.id()).unwrap();
-            let buffers = vec![(BufferType::U8, [bytes as u64]); self.depth];
-            client
-                .host_to_device_transfer_manager_with_default_layouts(buffers, target.default_memory().unwrap())
-                .unwrap()
-        });
-        let index = self.pending.len();
-        self.pending.push(manager.transfer_data(index, Arc::new(packet), 0, true).unwrap());
-        let buffer = manager.retrieve_buffer(index).unwrap();
-        XlaArray::from_addressable_buffers(session, r#type.clone(), mesh.clone(), None, vec![buffer]).unwrap()
-    }
-
-    /// Observe transport errors even for cancelled calls. Drop the manager before reserving the next group.
-    pub(super) fn drain(&mut self) {
-        for event in self.pending.drain(..) {
-            event.r#await().unwrap();
-        }
-        self.manager = None;
-    }
-}
-
 /// Synchronized host timings for one invocation. End-to-end includes allocation, transfers and readback.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timings {
@@ -389,11 +355,6 @@ impl Program {
             .unwrap()
     }
 
-    /// Group packet allocations for independent calls to this executable. Charge allocation and drain to the trial.
-    pub(super) fn packet_uploads<'a>(&'a self, batch: &'a KernelInputBatch, depth: usize) -> PacketUploads<'a> {
-        PacketUploads { program: self, batch, depth, manager: None, pending: Vec::with_capacity(depth) }
-    }
-
     /// Moves input handles into the call so that an unshared state buffer can be donated.
     pub(super) fn submit(&self, inputs: Vec<XlaArray>) -> Execution<Vec<Value>, ryft_xla::Error> {
         self.executable.execute_async(&self.session, inputs.into_iter().map(Value::Array).collect())
@@ -428,13 +389,25 @@ impl Program {
         (outputs, submitted.elapsed())
     }
 
+    /// Check a normalized attention or projection result against its independent reference, including
+    /// inactive rows. These programs expose only the final array and leave every input untouched.
+    pub(super) fn check_attention(&self, name: &str, inputs: &[Array], expected: &Array) {
+        let placed = self.upload_inputs(inputs);
+        let (outputs, _) = self.invoke(&placed);
+        let [output] = outputs.as_slice() else { panic!("expected one output from {name}") };
+        assert_eq!(output.data_type(), expected.r#type().data_type(), "{name}");
+        assert_eq!(output.r#type().static_dimensions(), expected.r#type().static_dimensions(), "{name}");
+        compare_attention(name, &output.copy_to_host_bytes().unwrap(), expected);
+        check_inputs(name, &placed, inputs);
+    }
+
     /// Uploads fresh buffers even for the inout case. Keep input handles alive through execution and check their
     /// original bytes after the last readback, outside every measured interval.
     pub(super) fn execute(&self, case: &Case, sample: &Sample) -> Timings {
         self.execute_with_transfers(case, sample, None, None)
     }
 
-    /// Measures upload order independently of the completion policy, with the same checks for every call.
+    /// Check both ordinary and prepared uploads under the selected completion policy.
     pub(super) fn execute_with_transfers(
         &self,
         case: &Case,
@@ -453,12 +426,12 @@ impl Program {
         let bytes = outputs.iter().map(|output| output.copy_to_host_bytes().unwrap()).collect::<Vec<_>>();
         let timings = Timings { upload, execution, readback: read.elapsed(), total: start.elapsed() };
         assert_eq!(bytes.len(), sample.expected.len());
-        for (actual, expected) in bytes.iter().zip(&sample.expected) {
+        for ((array, actual), expected) in outputs.iter().zip(&bytes).zip(&sample.expected) {
+            assert_eq!(array.data_type(), expected.r#type().data_type(), "{}", case.name);
+            assert_eq!(array.r#type().static_dimensions(), expected.r#type().static_dimensions(), "{}", case.name);
             case.compare(actual, expected);
         }
-        for (input, original) in inputs.iter().zip(&sample.inputs) {
-            assert_eq!(input.copy_to_host_bytes().unwrap(), original.logical_bytes(), "{}", case.name);
-        }
+        check_inputs(case.name, &inputs, &sample.inputs);
         timings
     }
 }

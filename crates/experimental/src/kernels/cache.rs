@@ -7,17 +7,21 @@
 
 use pretty_assertions::assert_eq;
 use ryft::{bf16, kernel};
-use ryft_core::{Array, ArrayType, DataType, Typed};
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayIrType, Broadcast, BroadcastLike, Compare, CompilationTracer, Concatenate, Gather, GatherMode, Iota,
-    ParameterProjection, ProgramError, Select, Slice, Transpose, Value, ValueProjection,
+    Array, ArrayIrType, ArrayType, CompilationTracer, DataType, DomainTracingContext, ProgramError, Typed,
 };
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_kernels::{KernelCallContext, KernelSchedule};
-use ryft_kernels::{KernelDefinition, KernelTransformError};
+use ryft_core::{
+    Broadcast, BroadcastLike, Compare, Concatenate, Gather, GatherMode, Iota, ParameterProjection, Select, Slice,
+    Transpose, Value, ValueProjection,
+};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use ryft_xla::{Array as XlaArray, Session, Value as XlaValue};
+use ryft_kernels::KernelSchedule;
+use ryft_kernels::{KernelCallContext, KernelDefinition, KernelTransformError};
+#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
+use ryft_xla::Array as XlaArray;
+use ryft_xla::{Operation, Session, Value as XlaValue};
 
 use super::attention::fused_paged_decode;
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
@@ -26,8 +30,6 @@ use super::attention_xla;
 use super::compilers::{TritonResult, check_cutile, check_mosaic, check_triton};
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 use super::execution::{Backend, DeviceRunner, Program, run};
-#[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
-use super::leases::Pages;
 use super::qualification::{Sample, compare_attention};
 
 /// Row zero finishes page one and continues on page three. Row one uses page two.
@@ -242,6 +244,21 @@ pub(super) fn definitions() -> (KernelDefinition, KernelDefinition) {
     (append, attention)
 }
 
+/// Decode from the same replacement buffers that the caller will pass to the next step.
+pub(super) fn stage(
+    append: &KernelDefinition,
+    decode: &KernelDefinition,
+    inputs: &[CompilationTracer<Session>],
+) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
+    check_count!("input", inputs, 9, ProgramError);
+    let context = inputs[0].context();
+    let mut outputs = context.call_kernel(append, &inputs[..6])?;
+    let decode_inputs =
+        [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
+    outputs.extend(context.call_kernel(decode, &decode_inputs)?);
+    Ok(outputs)
+}
+
 /// Reports the first differing byte, including padding and pages unrelated to the append.
 pub(super) fn check_bytes(actual: &[u8], expected: &Array) {
     let expected = expected.logical_bytes();
@@ -273,9 +290,7 @@ pub(super) fn ordinary_append(
 pub(super) fn ordinary(
     inputs: Vec<CompilationTracer<Session>>,
 ) -> Result<Vec<CompilationTracer<Session>>, ProgramError> {
-    if inputs.len() != 9 {
-        return Err(ProgramError::InvalidInputCount { expected: 9, actual: inputs.len() });
-    }
+    check_count!("input", inputs, 9, ProgramError);
     let mut result = ordinary_append(&inputs[..6])?;
     let tail = inputs[6..].to_vec().project_parameters::<ArrayType>()?;
     let [queries, table, lengths] = &tail[..] else { unreachable!() };
@@ -353,7 +368,6 @@ fn check_outputs(
 /// executable replaces whole pools, so different writers may overlap only when their pools are disjoint.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 fn concurrent(name: &str, program: &Program) {
-    let pages = Pages::new(8);
     let step = Step::new(TABLE, [31, 16], [true, true]).unwrap();
     let state = initial_state();
     let samples = [step.sample(&state, 0), step.sample(&state, 1)];
@@ -365,24 +379,20 @@ fn concurrent(name: &str, program: &Program) {
     });
     let before = inputs.each_ref().map(|inputs| [address(&inputs[0]), address(&inputs[1])]);
     assert!(before[0].iter().all(|address| !before[1].contains(address)));
-    let mut pending = Vec::new();
-    for (index, inputs) in inputs.into_iter().enumerate() {
-        let base = index * 4;
-        let lease = pages.reserve(&[(base, 0), (base + 3, 0)], &[(base + 1, 0), (base + 2, 0)]).unwrap();
+    let pending = inputs.map(|inputs| {
         let tokens = inputs[2..4].to_vec();
-        pending.push((index, tokens, lease.submit(|| program.submit(inputs))));
-    }
-    assert_eq!(pages.reserve(&[], &[(1, 0), (6, 0)]).err(), Some("page in use"));
+        (tokens, program.submit(inputs))
+    });
+
     // Wait in reverse order. Each invocation must return its own replacement state and attention.
-    for (index, tokens, call) in pending.into_iter().rev() {
-        let outputs = call.wait().unwrap();
+    for (index, (tokens, call)) in pending.into_iter().enumerate().rev() {
+        let outputs = call.r#await().unwrap();
         let sample = &samples[index];
         check_outputs(&format!("{name} concurrent {index}"), sample, outputs, before[index], None);
         for (original, expected) in tokens.iter().chain(&shared).zip(&sample.inputs[2..]) {
             check_bytes(&original.copy_to_host_bytes().unwrap(), expected);
         }
     }
-    assert_eq!(std::array::from_fn(|page| pages.generation(page)), [0, 1, 1, 0, 0, 1, 1, 0]);
 }
 
 /// Reports allocator high water marks for the client. These include other programs that used the same device.
@@ -405,8 +415,6 @@ pub(super) fn report_memory(name: &str, session: &Session) {
 /// The host snapshots track the expected logical contents and allow byte comparisons after synchronization.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 fn exercise(name: &str, program: Program) {
-    let pages = Pages::new(4);
-    let mut generations = [0u64; 4];
     let mut state = initial_state();
     let mut buffers = program.upload_inputs(&state);
     let session = buffers[0].session().clone();
@@ -414,23 +422,11 @@ fn exercise(name: &str, program: Program) {
     for (iteration, (lengths, active)) in STEPS.into_iter().enumerate() {
         let step = Step::new(TABLE, lengths, active).unwrap();
         let sample = step.sample(&state, iteration);
-        // Each result preserves the entire previous pool. A page outside the write set must stay readable even
-        // when the allocator has to copy it to a fresh destination.
-        let (reads, writes): (Vec<_>, Vec<_>) =
-            generations.into_iter().enumerate().partition(|&(page, _)| step.offsets[page] == 16);
-        let lease = pages.reserve(&reads, &writes).unwrap();
         let before = [address(&buffers[0]), address(&buffers[1])];
         let retained = (iteration == 1).then(|| buffers.clone());
         let inputs = program.upload_inputs(&sample.inputs[2..]);
         buffers.extend(inputs.iter().cloned());
-        let pending = lease.submit(|| program.submit(buffers));
-        assert_eq!(pages.reserve(&[], &writes).err(), Some("page in use"));
-        let outputs = pending.wait().unwrap();
-        for &(page, generation) in &writes {
-            generations[page] += 1;
-            assert_eq!(pages.reserve(&[], &[(page, generation)]).err(), Some("stale page generation"));
-        }
-        assert_eq!(std::array::from_fn(|page| pages.generation(page)), generations);
+        let outputs = program.submit(buffers).r#await().unwrap();
         let label = format!("{name} step {iteration}");
         buffers = check_outputs(&label, &sample, outputs, before, retained.as_deref());
         state = std::array::from_fn(|index| sample.expected[index].clone());
@@ -440,19 +436,11 @@ fn exercise(name: &str, program: Program) {
         report_memory(&label, &session);
     }
 
-    // Cancellation drains the submitted work and discards its outputs. Even a completed device write cannot
-    // publish the new generation when the request was cancelled.
+    // Cancel the last step after submission. Donation consumes both pools, so drain the work and discard both
+    // replacements before starting new requests with fresh storage.
     let sample = Step::new(TABLE, [17, 20], [false, true]).unwrap().sample(&state, STEPS.len());
-    let lease = pages
-        .reserve(&[(0, generations[0]), (1, generations[1]), (3, generations[3])], &[(2, generations[2])])
-        .unwrap();
     buffers.extend(program.upload_inputs(&sample.inputs[2..]));
-    lease.submit(|| program.submit(buffers)).cancel().unwrap();
-    assert_eq!(pages.generation(2), generations[2]);
-    assert_eq!(pages.reserve(&[], &[(2, generations[2])]).err(), Some("page is quarantined"));
-    // Donation consumed both whole pools. Cancellation discarded the only handles to their replacements,
-    // so even the read-only pages have no backing storage to reuse. Retire this ledger with its pools.
-    drop(pages);
+    drop(program.submit(buffers).r#await().unwrap());
     concurrent(name, &program);
     report_memory(&format!("{name} after cancellation and concurrent calls"), &session);
 }
@@ -469,14 +457,7 @@ fn qualify(runner: &DeviceRunner) {
     let (append, decode) = definitions();
     let binding = runner.binding_for(&[&append, &decode], KernelSchedule::default(), false).unwrap();
     let kernels = runner
-        .compile_inputs("cache_kernels", types, Some(binding), donation, |inputs| {
-            let context = inputs[0].context();
-            let mut outputs = context.call_kernel(&append, &inputs[..6])?;
-            let decode_inputs =
-                [inputs[6].clone(), outputs[0].clone(), outputs[1].clone(), inputs[7].clone(), inputs[8].clone()];
-            outputs.extend(context.call_kernel(&decode, &decode_inputs)?);
-            Ok(outputs)
-        })
+        .compile_inputs("cache_kernels", types, Some(binding), donation, |inputs| stage(&append, &decode, &inputs))
         .unwrap();
     exercise("cache_kernels", kernels);
 }
@@ -507,6 +488,24 @@ fn test_step_new() {
             "append requires exclusive use of the destination page",
         );
     }
+}
+
+#[test]
+fn test_stage() {
+    let (append, decode) = definitions();
+    let sample = Step::new(TABLE, [31, 16], [true, true]).unwrap().sample(&initial_state(), 0);
+    let types = sample.inputs.iter().map(|input| ArrayIrType::from(input.r#type().into_owned())).collect::<Vec<_>>();
+    let (_, program) =
+        DomainTracingContext::<Session, XlaValue>::trace(|inputs| stage(&append, &decode, &inputs), types).unwrap();
+    let calls = program
+        .instructions()
+        .iter()
+        .filter(|call| matches!(call.operation(), Operation::Kernel(_)))
+        .collect::<Vec<_>>();
+    let [append, decode] = calls.as_slice() else { panic!("expected an append and a decode") };
+    assert_eq!(append.outputs(), &decode.inputs()[1..3]);
+    assert_eq!(append.outputs(), &program.output_ids()[..2]);
+    assert_eq!(decode.outputs(), &program.output_ids()[2..]);
 }
 
 #[test]

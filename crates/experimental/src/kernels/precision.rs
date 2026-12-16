@@ -135,7 +135,7 @@ fn test_f16_compiler() {
 }
 
 /// Executes only a deserialized bundle. A binding for another architecture must fail before executable loading.
-fn execute(client: &'static crate::Client<'static>, cases: &[KernelCase]) {
+fn execute(client: &'static Client<'static>, cases: &[KernelCase]) {
     let device = client.addressable_devices().unwrap().remove(0);
     let mesh = DeviceMesh::new(
         LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
@@ -213,7 +213,7 @@ fn test_f16_on_cuda() {
         return;
     }
     let mut executed = false;
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Cuda13) {
             execute(client, &cases());
             executed = true;
@@ -229,10 +229,10 @@ fn test_f32_on_rocm() {
     }
 
     let mut executed = false;
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Rocm10) {
             assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
-            let vector = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
+            let vector = vector_add_case();
             execute(client, &[vector]);
             executed = true;
         }
@@ -247,7 +247,7 @@ fn test_f16_on_rocm() {
         return;
     }
     let mut executed = false;
-    test_for_each_platform!(|_plugin, client, platform| {
+    test_for_each_platform(|_plugin, client, platform| {
         if matches!(platform, TestPlatform::Rocm10) {
             execute(client, &cases());
             executed = true;

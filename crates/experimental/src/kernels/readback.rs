@@ -8,15 +8,10 @@ use ryft_kernels::KernelReadback;
 use ryft_pjrt::{Event, Layout};
 use ryft_xla::{Error, ExecutionError, Value};
 
-/// One reusable destination for both rows of the attention result.
-const BYTE_COUNT: usize = 2 * 32 * 128 * size_of::<bf16>();
+/// One row of attention values in head and channel order.
+pub(super) const ROW_BYTES: usize = 32 * 128 * size_of::<bf16>();
 
-pub(super) type Readback = KernelReadback<Vec<u8>>;
-
-/// Queues a single device-to-host transfer without first waiting on the pending kernel outputs.
-pub(super) fn readback(values: Vec<Value>, bytes: Vec<u8>) -> Execution<(Vec<Value>, Readback), Error> {
-    readback_rows(values, bytes, 2)
-}
+type Readback = KernelReadback<Vec<u8>>;
 
 /// Read a dense group of rows with one transfer after checking the full shape and byte count.
 pub(super) fn readback_rows(
@@ -69,7 +64,7 @@ fn copy(values: &[Value], bytes: Vec<u8>, rows: usize, direct: bool) -> Result<(
     if attention.data_type() != DataType::BF16 || attention.shape().as_slice() != [rows, 32, 128] {
         return Err(TypeError::invalid(format!("expected a `bf16[{rows}, 32, 128]` attention result")).into());
     }
-    let expected = rows * BYTE_COUNT / 2;
+    let expected = rows * ROW_BYTES;
     if bytes.len() != expected {
         return Err(TypeError::invalid(format!("expected {expected} attention readback bytes")).into());
     }
@@ -102,22 +97,22 @@ mod tests {
 
     use crate::tests::test_for_each_platform;
 
-    use super::{BYTE_COUNT, readback, readback_row, readback_rows, readback_with_layout, transfer};
+    use super::{ROW_BYTES, readback_row, readback_rows, readback_with_layout, transfer};
 
     #[test]
     fn test_readback() {
-        test_for_each_platform!(|_plugin, client, _platform| {
+        test_for_each_platform(|_plugin, client, _platform| {
             let session = Session::builder().client(client).build().unwrap();
             let expected = (0..8192_u16).flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
             let r#type = ArrayType::new_static(DataType::BF16, [2, 32, 128]);
             let attention = Array::from_host_buffer(&session, r#type, None, None, &expected).unwrap();
             let values = vec![Value::Array(attention)];
             assert_eq!(
-                readback(values.clone(), vec![0; BYTE_COUNT + 1]).r#await().err(),
+                readback_rows(values.clone(), vec![0; 2 * ROW_BYTES + 1], 2).r#await().err(),
                 Some(Error::from(TypeError::invalid("expected 16384 attention readback bytes"))),
             );
             for direct in [false, true] {
-                let bytes = vec![0; BYTE_COUNT];
+                let bytes = vec![0; 2 * ROW_BYTES];
                 let destination = bytes.as_ptr();
                 let (values, result, raw) = readback_with_layout(values.clone(), bytes, direct).r#await().unwrap();
                 assert!(!raw || direct);
@@ -131,21 +126,21 @@ mod tests {
 
     #[test]
     fn test_readback_rows() {
-        test_for_each_platform!(|_plugin, client, _platform| {
+        test_for_each_platform(|_plugin, client, _platform| {
             let session = Session::builder().client(client).build().unwrap();
             let expected = (0..32768u16).flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
             let r#type = ArrayType::new_static(DataType::BF16, [8, 32, 128]);
             let output = Array::from_host_buffer(&session, r#type, None, None, &expected).unwrap();
             let values = vec![Value::Array(output)];
             assert_eq!(
-                readback_rows(values.clone(), vec![0; BYTE_COUNT], 2).r#await().err(),
+                readback_rows(values.clone(), vec![0; 2 * ROW_BYTES], 2).r#await().err(),
                 Some(Error::from(TypeError::invalid("expected a `bf16[2, 32, 128]` attention result"))),
             );
             assert_eq!(
-                readback_rows(values.clone(), vec![0; BYTE_COUNT], 8).r#await().err(),
+                readback_rows(values.clone(), vec![0; 2 * ROW_BYTES], 8).r#await().err(),
                 Some(Error::from(TypeError::invalid("expected 65536 attention readback bytes"))),
             );
-            let bytes = vec![0; 4 * BYTE_COUNT];
+            let bytes = vec![0; 8 * ROW_BYTES];
             let destination = bytes.as_ptr();
             let (_, result) = readback_rows(values, bytes, 8).r#await().unwrap();
             let bytes = result.into_buffer().unwrap();
@@ -156,16 +151,16 @@ mod tests {
 
     #[test]
     fn test_readback_row() {
-        test_for_each_platform!(|_plugin, client, _platform| {
+        test_for_each_platform(|_plugin, client, _platform| {
             let session = Session::builder().client(client).build().unwrap();
             let expected = (0..4096u16).flat_map(u16::to_ne_bytes).collect::<Vec<_>>();
             let r#type = ArrayType::new_static(DataType::BF16, [1, 32, 128]);
             let row = Value::Array(Array::from_host_buffer(&session, r#type, None, None, &expected).unwrap());
             assert_eq!(
-                readback_row(&row, vec![0; BYTE_COUNT]).r#await().err(),
+                readback_row(&row, vec![0; 2 * ROW_BYTES]).r#await().err(),
                 Some(Error::from(TypeError::invalid("expected 8192 attention readback bytes"))),
             );
-            let bytes = vec![0; BYTE_COUNT / 2];
+            let bytes = vec![0; ROW_BYTES];
             let destination = bytes.as_ptr();
             let result = readback_row(&row, bytes).r#await().unwrap().into_buffer().unwrap();
             assert_eq!(result.as_ptr(), destination);

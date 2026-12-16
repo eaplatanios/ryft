@@ -136,11 +136,12 @@ expected cases, order, reference policy, environment and sample counts.
   three warmed page programs. Both workloads use 39 ticks with 66 active rows. Validation checks the published cache,
   retained inputs, replacements and generations, cancellation and attention. Cache bytes and zero results must match
   exactly. The `BF16` attention relative error limit is 1/128.
-- [Matrix](kernels/matrix.rs) runs 1,024 `BF16` products per launch on Mosaic GPU across six contraction lengths. The
+- [Matrix](kernels/matrix/mod.rs) runs 1,024 `BF16` products per launch on Mosaic GPU for six contraction lengths. The
   scalar `F32` oracle must agree exactly on the original inputs and a second sample with a padded tail. Four warmups
   precede 32 synchronized calls per schedule. Each round rotates the first schedule. A finite schedule that exceeds
   shared memory at 32 tiles must report its required bytes and the device limit. Such a case is unsupported and receives
-  no ratio.
+  no ratio. The [matrix fixtures](kernels/matrix/products.rs) also supply the inputs, scalar reference and kernels for
+  the experimental storage and precision tests.
 
 Selecting the [tensor memory workload](kernels/tensor_memory.rs) enables `benchmark-tensor-memory` in both builds. Both
 revisions must support producer warps. Other workloads can still compare earlier revisions. Use `--check` to type-check
