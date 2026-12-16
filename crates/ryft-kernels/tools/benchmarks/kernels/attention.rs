@@ -6,29 +6,26 @@ use ryft::{
     Reshape, Sub, kernel,
 };
 
-/// A worker owns the four queries of one key/value head. Each of the two splits holds two page indices. The host checks
-/// every live index and length before submission. Empty splits contribute nothing.
+/// A worker owns the four queries of one key/value head. Each split holds two page indices. The host checks
+/// every live index and length before submission. Empty splits contribute nothing. The unrolled schedule also
+/// needs valid indices for inactive slots because it visits both pages and masks their contents.
 #[kernel(
     grid(row = queries.shape()[0], head = keys.shape()[0]),
-    requires = queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128
+    requires = (UNROLL == 0 || UNROLL == table.shape()[2])
+        && queries.shape()[1] == 4 * keys.shape()[0] && queries.shape()[2] == 128
         && keys.shape()[0] > 0 && keys.shape()[3] == 128
         && keys.shape()[2] == 16
         && values.shape()[0] == keys.shape()[0] && values.shape()[1] == keys.shape()[1]
         && values.shape()[2] == keys.shape()[2] && values.shape()[3] == 128
         && table.shape()[0] == queries.shape()[0] && lengths.shape()[0] == queries.shape()[0]
-        && lengths.shape()[1] == 2 && table.shape()[1] == 2 && table.shape()[2] == 2,
+        && lengths.shape()[1] == table.shape()[1] && table.shape()[1] > 0 && table.shape()[2] == 2,
 )]
-pub(super) fn fused_paged_decode(
-    #[input(data_type = BF16, rank = 3, block = [1, 4, 128], index = [row, head, 0])]
-    queries: &Array,
-    #[input(data_type = BF16, rank = 4)]
-    keys: &Array,
-    #[input(data_type = BF16, rank = 4)]
-    values: &Array,
-    #[input(data_type = U32, rank = 3)]
-    table: &Array,
-    #[input(data_type = U32, rank = 2)]
-    lengths: &Array,
+pub(super) fn fused_paged_decode<const UNROLL: usize>(
+    #[input(data_type = BF16, rank = 3, block = [1, 4, 128], index = [row, head, 0])] queries: &Array,
+    #[input(data_type = BF16, rank = 4)] keys: &Array,
+    #[input(data_type = BF16, rank = 4)] values: &Array,
+    #[input(data_type = U32, rank = 3)] table: &Array,
+    #[input(data_type = U32, rank = 2)] lengths: &Array,
     #[output(
         data_type = BF16,
         shape = [queries.shape()[0], queries.shape()[1], 128],
@@ -55,23 +52,39 @@ pub(super) fn fused_paged_decode(
         let mut weighted = zeros::<f32>([4, 128]);
         let score_scale = 128.0f32.rsqrt();
         let page_size = scalar::<u32>(keys.shape()[2]);
-        let mut slot = 0u32;
 
-        #[bound(table.shape()[2])]
-        while slot * page_size < length {
-            let start = slot * page_size;
-            let page = pages.load([row, split, slot]).reshape([]);
-            let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
-            let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
-            let live = iota::<u32>(keys.shape()[2]) + start < length;
-            (maximum, normalizer, weighted) =
-                attend_page(query, key, value, live, score_scale, maximum, normalizer, weighted);
-            slot += 1u32;
+        #[specialize]
+        if UNROLL == 0 {
+            let mut slot = 0u32;
+            #[bound(table.shape()[2])]
+            while slot * page_size < length {
+                let start = slot * page_size;
+                let page = pages.load([row, split, slot]).reshape([]);
+                let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
+                let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
+                let live = iota::<u32>(keys.shape()[2]) + start < length;
+                (maximum, normalizer, weighted) =
+                    attend_page(query, key, value, live, score_scale, maximum, normalizer, weighted);
+                slot += 1u32;
+            }
+        } else {
+            #[unroll]
+            for index in 0..UNROLL {
+                let slot = scalar::<u32>(index);
+                let start = slot * page_size;
+                let page = pages.load([row, split, slot]).reshape([]);
+                let key = key_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
+                let value = value_pages.load([head, page, 0u32, 0u32]).reshape([keys.shape()[2], 128]);
+                let live = iota::<u32>(keys.shape()[2]) + start < length;
+                (maximum, normalizer, weighted) =
+                    attend_page(query, key, value, live, score_scale, maximum, normalizer, weighted);
+            }
         }
 
         (merged_maximum, merged_normalizer, merged_weighted) =
             merge_split(merged_maximum, merged_normalizer, merged_weighted, maximum, normalizer, weighted);
     }
+
     output.store(((merged_weighted / merged_normalizer.max(1.0)) as bf16).reshape([1, 4, 128]));
 }
 

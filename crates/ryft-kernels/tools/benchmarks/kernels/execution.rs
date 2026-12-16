@@ -275,10 +275,20 @@ pub(super) fn runner(backend: Backend, axis: MeshAxis) -> Option<DeviceRunner> {
         Backend::CuTile => "RYFT_PJRT_RUN_CUTILE_KERNELS",
         Backend::Mosaic => "RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS",
     };
+
     if env::var(switch).as_deref() != Ok("1") {
         return None;
     }
-    assert_eq!(env::var("XLA_FLAGS").as_deref(), Ok("--xla_gpu_enable_command_buffer="));
+
+    // Profiling runs can also request an optimized HLO dump. Keep all other settings identical to timed runs.
+    let mut flags = String::from("--xla_gpu_enable_command_buffer=");
+    if let Ok(directory) = env::var("RYFT_BENCHMARK_HLO") {
+        assert!(!directory.is_empty() && !directory.contains(char::is_whitespace));
+        flags.push_str(" --xla_dump_to=");
+        flags.push_str(&directory);
+    }
+
+    assert_eq!(env::var("XLA_FLAGS").unwrap(), flags);
 
     let client = cuda_client();
     let devices = client.addressable_devices().unwrap();

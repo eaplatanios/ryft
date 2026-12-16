@@ -178,9 +178,10 @@ impl CudaPeerKernel {
     }
 
     /// Selects when to copy incoming shards for a kernel compiled with one launch per shard. The default
-    /// [overlapped schedule](CudaCollectiveSchedule::Overlapped) can run copies during the local launch. The
-    /// [serial schedule](CudaCollectiveSchedule::Serial) finishes all copies before the first launch. Other kernels
-    /// retain their compiled execution order with either schedule.
+    /// [overlapped schedule](CudaCollectiveSchedule::Overlapped) starts local computation on every rank,
+    /// then submits one incoming copy per rank in each round. Each remote launch waits for its own copy. The
+    /// [serial schedule](CudaCollectiveSchedule::Serial) finishes all copies on a rank before its first launch.
+    /// Other kernels retain their compiled execution order with either schedule.
     ///
     /// # Errors
     ///

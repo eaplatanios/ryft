@@ -206,6 +206,73 @@ deserialization on reload. The test checks reuse of the selection and executable
 the deployed winner, then checks both executables on that sample in a separate search. These checks run outside the
 reported durations.
 
+## Measure the Paged Attention Boundary
+
+Start with the [CUDA benchmark build](#check-tensor-memory-on-b200). The [Rust comparison](kernels/boundary.rs) uses
+the same two-way search as the matrix controls. It compares ordinary XLA separately with a scores-only call, fused
+paged attention and the same fused kernel with both visits unrolled. Each adapter uses its default schedule. Inspect
+`compiler_reports` for requested and effective settings. The ordinary reference always runs first within a search.
+Reversing the order reverses both adapters and explicit cases.
+
+The caller reads two post-append snapshots. Queries are `BF16[2,32,128]`, and each `BF16[8,4,16,128]` pool stores a
+head, physical page, token and feature in that order. A `U32[2,1,2]` page table and `U32[2,1]` lengths describe one
+split per row. The output has the query type. Both slots have valid indices, including masked slots. Only the query
+result escapes the call. Append, publication, transfer and readback stay outside the timed interval.
+
+The first two seeds share a prefix and alternate lengths `[17,32]` and `[31,21]`. The third changes membership to
+`[0,25]`. It is reserved for qualification. Padding contains NaNs. A scalar host calculation accumulates in F32,
+rounds unnormalized weights to BF16 for the value dot, then rounds the normalized result to BF16. Validate every
+caller against this reference with relative tolerance 1/128 and exact zeros on the inactive row. The unrolled
+schedule can read both pages even for an inactive row. Use it only with addressable slots.
+
+The optional [provider process](attention.py) needs JAX with GPU support and cuDNN. It measures both implementations
+of `jax.nn.dot_product_attention` with the page gather and masking inside the compiled call. Export the Rust inputs
+and answers once. Select an idle GPU and a fixed set of nearby CPUs for **both** processes. In Bash, with `first`
+set to the GPU UUID, `cpu` to an available CPU number and `RYFT_CUTILE_TILEIRAS` set, run
+
+```bash
+set -eu
+
+results=$(mktemp -d)
+
+export CUDA_VISIBLE_DEVICES="$first" XLA_FLAGS=--xla_gpu_enable_command_buffer=
+export RYFT_PJRT_RUN_TRITON_KERNELS=1 RYFT_PJRT_RUN_CUTILE_KERNELS=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_COMPILATION_CACHE=false OPENBLAS_NUM_THREADS=1
+export RYFT_BOUNDARY_INPUTS="$results/inputs"
+
+timeout 600 "$build/test-A" --ignored --exact kernels::boundary::test_export_boundary_samples
+
+for trial in bs-0f jax-0f jax-1r bs-1r jax-2f bs-2f bs-3r jax-3r bs-4f jax-4f jax-5r bs-5r; do
+    export RYFT_SELECTION_CACHE="$(mktemp -d "$results/cache-XXXXXX")"
+    export CUDA_CACHE_PATH="$RYFT_SELECTION_CACHE/cuda"
+    export RYFT_BOUNDARY_ORDER=forward
+    if [[ $trial == *r ]]; then export RYFT_BOUNDARY_ORDER=reverse; fi
+    if [[ $trial == bs-* ]]; then
+        cmd=("$build/test-A" --ignored --exact --nocapture kernels::boundary::test_boundary_on_cuda)
+    else
+        cmd=(python3 "$tools/attention.py")
+    fi
+    taskset -c "$cpu" timeout 600 "${cmd[@]}" >"$results/$trial" 2>&1
+done
+
+python3 "$tools/analyze_boundary.py" "$results"
+```
+
+The [offline comparison](analyze_boundary.py) checks the process order within each log, sample digests, cache
+reports and recorded quantiles. A provider with any failed comparison or unsupported call is ineligible. Each
+process contributes one median and p95 per case. The ordinary control uses the median of the repeated ordinary
+measurements in that process. The fastest eligible control is fixed across all six pairs. Gains are fractions
+of its latency saved in each pair. The interval is the observed range of those six gains. `break_even_calls`
+charges the entire cold search against the median paired time saved per call, rounded up. A null value means
+there was no positive saving. Compare this estimate with the expected number of calls per prepared executable.
+Use `against_bounded_loop` to isolate unrolling from the gain of fusing the caller.
+
+Profile separately. For a fresh Rust process set `RYFT_BENCHMARK_HLO` to an empty absolute directory without spaces,
+append ` --xla_dump_to=$RYFT_BENCHMARK_HLO` to `XLA_FLAGS` and use a new cache. Run the same Rust test under
+`nsys profile -t cuda --sample=none --cpuctxsw=none`. Inspect the optimized entry computations, CUDA launches,
+memory copies and host callbacks. The trace includes compilation, qualification and reload. Isolate the repeated
+calls before interpreting device timings. PJRT temporary bytes exclude on-chip shared memory and registers.
+
 ## Worker Control
 
 Use this standalone CUDA [control](workers.cu) to test whether a more complex worker assignment or longer copy window

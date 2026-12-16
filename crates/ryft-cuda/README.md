@@ -224,9 +224,12 @@ support one such gather without any other peer bindings.
 For one unchunked gather, use `Options::with_per_shard_launches(true)` to overlap computation with communication.
 `PeerKernel::programs_per_shard()` checks that the parallel grid partitions into equal ranges in rank order and that
 each declared gather window stays inside its range's shard. Each GPU starts with its local range while a second
-stream copies missing shards. Each remaining launch waits only for its own transfer and can run during the next
-copy. Select `submit_with_schedule(inputs, CudaCollectiveSchedule::Serial)` to compare the same compiled kernel with all
-copies issued first. Compilation rejects the option if it cannot prove that the ranges are independent.
+stream copies missing shards. The launcher submits one copy per GPU per round. Each GPU starts with the next rank in
+device-list order and wraps around, so each round reads from every source once. Each remaining launch waits only for
+its own transfer and can run during the next copy. The gathered array keeps its original rank order.
+
+Use `submit_with_schedule(inputs, CudaCollectiveSchedule::Serial)` to compare the same kernel with all copies issued
+first on each GPU. Compilation rejects per-shard launches if it cannot prove that the ranges are independent.
 
 On a pair, add `chunk_elements` to copy during execution, for example
 `#[input(gather = left, chunk_elements = 4096, block = [16, 4096], index = [row, 0])]`. Each shard must contain complete

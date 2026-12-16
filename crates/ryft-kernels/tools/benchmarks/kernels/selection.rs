@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use ryft::kernels::{KernelCatalog, KernelContract, KernelDefinition, KernelNumerics, KernelRequest, KernelSchedule};
 use ryft::xla::{
-    CompilationOptions, KernelCandidateReport, KernelRegion, KernelSelectionOptions, KernelTuner, KernelTuningBudget,
-    PreparedKernel,
+    CompilationOptions, KernelCandidateReport, KernelCompilerBinding, KernelRegion, KernelSelectionOptions,
+    KernelTuner, KernelTuningBudget, PreparedKernel,
 };
 use ryft::{
     Array, ArrayType, DataType, DiskCache, Dot, DotDimensionNumbers, Mul, ParameterProjection, ProgramError, Transpose,
@@ -130,24 +130,63 @@ fn candidate(report: &KernelCandidateReport) -> Value {
 fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize) {
     let seeds = [sample(workload, size, depth, 0), sample(workload, size, depth, 1)];
     let held_out = sample(workload, size, depth, 2);
+    let mut row = compare(
+        runner,
+        &format!("{workload:?}-{size}-{depth}"),
+        &seeds,
+        &held_out,
+        KernelNumerics::Exact,
+        |inputs| workload.definition(inputs),
+        |options, binding, definition| {
+            let reference = KernelRegion::new("ordinary", options.clone(), |inputs| {
+                let inputs = inputs.project_parameters::<ArrayType>()?;
+                Ok(vec![ordinary(&inputs)?.into_value()])
+            });
+            let alternative =
+                KernelRegion::kernel("explicit", options.with_kernel_compiler_binding(binding), definition);
+            (reference, alternative)
+        },
+    );
+    row["workload"] = json!(format!("{workload:?}"));
+    row["size"] = json!(size);
+    row["depth"] = json!(depth);
+    eprintln!("selection {row}");
+}
+
+/// Compare two complete callers. Retrace the definition on reload and requalify both candidates on an unseen sample.
+pub(super) fn compare(
+    runner: &DeviceRunner,
+    name: &str,
+    seeds: &[Sample],
+    held_out: &Sample,
+    numerics: KernelNumerics,
+    define: impl Fn(&[ArrayType]) -> KernelDefinition,
+    regions: impl for<'a> Fn(
+        CompilationOptions,
+        KernelCompilerBinding,
+        &'a KernelDefinition,
+    ) -> (KernelRegion<'a>, KernelRegion<'a>),
+) -> Value {
     let inputs = seeds[0].inputs().iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
+    let outputs = seeds[0].expected().iter().map(|array| array.r#type().into_owned()).collect::<Vec<_>>();
     let options = CompilationOptions::new(runner.mesh.clone());
     let backend = format!("{:?}", runner.backend());
     let root =
         PathBuf::from(env::var_os("RYFT_SELECTION_CACHE").expect("set RYFT_SELECTION_CACHE to a private directory"));
-    let directory = root.join(format!("{backend}-{workload:?}-{size}-{depth}"));
+    let directory = root.join(format!("{backend}-{name}"));
     fs::create_dir(&directory).unwrap();
 
-    let prepare = |samples: &[Sample], warmups, repeats| {
+    let mut catalog = KernelCatalog::new(0);
+    let mut prepare = |samples: &[Sample], warmups, repeats, generation| {
         let cache = DiskCache::open(&directory).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let session = runner.session_builder().unwrap().disk_cache(cache).build().unwrap();
         let contract = KernelContract::new(
-            format!("{workload:?}"),
+            name,
             1,
             session.kernel_environment(&runner.mesh).unwrap(),
-            KernelNumerics::Exact,
+            numerics.clone(),
             inputs.clone(),
-            vec![ArrayType::new_static(DataType::F32, [size, size])],
+            outputs.clone(),
             vec![],
         )
         .unwrap();
@@ -155,17 +194,11 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
         let selection = KernelSelectionOptions::new(budget, format!("{backend}-cuda13-uncaptured-v1"))
             .with_expected(samples.iter().map(|sample| sample.expected().to_vec()).collect());
         let arguments = samples.iter().map(|sample| sample.inputs().to_vec()).collect::<Vec<_>>();
-        let mut catalog = KernelCatalog::new(0);
 
         let start = Instant::now();
-        let reference = KernelRegion::new("ordinary", options.clone(), |inputs| {
-            let inputs = inputs.project_parameters::<ArrayType>()?;
-            Ok(vec![ordinary(&inputs)?.into_value()])
-        });
         let binding = runner.binding_for(&[], KernelSchedule::default()).unwrap();
-        let definition = workload.definition(&inputs);
-        let alternative =
-            KernelRegion::kernel("explicit", options.clone().with_kernel_compiler_binding(binding), &definition);
+        let definition = define(&inputs);
+        let (reference, alternative) = regions(options.clone(), binding, &definition);
         let report = KernelTuner::for_session(&session)
             .prepare_contract(
                 &session,
@@ -176,7 +209,7 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
                 &selection,
                 &AtomicBool::new(false),
                 &mut catalog,
-                1,
+                generation,
             )
             .unwrap();
         let elapsed = start.elapsed();
@@ -193,7 +226,7 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
 
         // A warm selection can retain just the ordinary executable. Check the actual deployed winner either way.
         if report.cache_hit() {
-            let selected = catalog.select(&contract, KernelRequest::new(1, 1)).unwrap();
+            let selected = catalog.select(&contract, KernelRequest::new(generation, 1)).unwrap();
             assert_eq!(selected.variant().name(), report.winner());
             let pending = selected.submit(held_out.inputs().to_vec(), PreparedKernel::submit_host).unwrap();
             let outputs = pending.r#await().unwrap();
@@ -204,11 +237,11 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
         (report, elapsed, statistics)
     };
 
-    let (report, prepare_time, cold) = prepare(&seeds, 8, 96);
+    let (report, prepare_time, cold) = prepare(seeds, 8, 96, 1);
     assert!(!report.cache_hit());
     assert_eq!(cold.compilations, 2);
     assert_eq!(cold.persistent_hits, 0);
-    let (restored, reload_time, warm) = prepare(&seeds, 8, 96);
+    let (restored, reload_time, warm) = prepare(seeds, 8, 96, 2);
     assert!(restored.cache_hit());
     assert_eq!(restored.candidates(), report.candidates());
     assert_eq!(restored.winner(), report.winner());
@@ -216,12 +249,13 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
     assert_eq!(warm.persistent_hits, if restored.winner() == "ordinary" { 1 } else { 2 });
 
     // Requalify both executables on unseen data, including any alternative dropped from the deployed catalog.
-    let (checked, _, validation) = prepare(std::slice::from_ref(&held_out), 0, 1);
+    let (checked, _, validation) = prepare(std::slice::from_ref(held_out), 0, 1, 3);
     assert!(!checked.cache_hit());
     assert_eq!(validation.persistent_hits, 2);
-    let row = json!({
-        "backend": backend, "workload": format!("{workload:?}"), "size": size, "depth": depth,
-        "seeds": sample_digest(&seeds), "held_out": sample_digest([&held_out]),
+    assert_eq!(catalog.generation(), 3);
+    json!({
+        "backend": backend, "workload": name,
+        "seeds": sample_digest(seeds), "held_out": sample_digest([held_out]),
         "prepare_ns": prepare_time.as_nanos(), "reload_ns": reload_time.as_nanos(),
         "backend_compile_ns": cold.compilation_duration.as_nanos(),
         "persistent_lookup_ns": warm.persistent_lookup_duration.as_nanos(),
@@ -229,8 +263,7 @@ fn measure(runner: &DeviceRunner, workload: Workload, size: usize, depth: usize)
         "held_out_hits": validation.persistent_hits,
         "winner": report.winner(), "identity": report.identity(),
         "candidates": report.candidates().iter().map(candidate).collect::<Vec<_>>(),
-    });
-    eprintln!("selection {row}");
+    })
 }
 
 #[test]
