@@ -29,8 +29,6 @@ use crate::kernels::gpu::lowering::{
 use crate::kernels::gpu::synchronization::SynchronizationEvent;
 use crate::kernels::gpu::{Error, Options, Target};
 
-// TODO(eaplatanios): Review this module.
-
 /// One canonical completion token and the full global parameter from which its TMA descriptor is built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TmaCopyPlan {
@@ -90,13 +88,16 @@ impl<'c, 't> Lowering<'c, 't> {
         };
 
         let participants = self.synchronization[0].participants().get();
+
         let count = element_count(&reference.shape);
         if count >= participants as usize {
             return self.record_uniform_synchronization(event);
         }
+
         for thread in 0..count as u32 {
             self.record_synchronization(None, thread, event.clone())?;
         }
+
         Ok(())
     }
 
@@ -130,7 +131,9 @@ impl<'c, 't> Lowering<'c, 't> {
             let shape = axes.iter().map(|axis| axis.size()).collect::<Vec<_>>();
             self.window(block, source, &starts, &shape)?
         };
+
         view.static_transform = Some(ArrayReferenceTransform::Slice { axes });
+
         Ok(view)
     }
 
@@ -159,11 +162,13 @@ impl<'c, 't> Lowering<'c, 't> {
         let Some(ArrayReferenceTransform::Slice { axes: from }) = source.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a verified source selection"));
         };
+
         let Some(ArrayReferenceTransform::Slice { axes: to }) = destination.static_transform.as_ref() else {
             return Err(copy_error("native async copies require a static scratch destination"));
         };
 
         self.copy_destinations.insert(destination.buffer.owner);
+
         if let Some(descriptor) = self.tma_descriptors.get(&token).copied() {
             return self.tma_copy(block, source, destination, token, descriptor);
         }
@@ -178,6 +183,7 @@ impl<'c, 't> Lowering<'c, 't> {
         } else {
             2
         };
+
         let transfers = count / width;
         if transfers != 0 && self.copy_groups.len() == self.copy_depth {
             self.wait_groups(block, self.copy_depth - 1)?;
@@ -251,6 +257,7 @@ impl<'c, 't> Lowering<'c, 't> {
             ] {
                 self.record_synchronization(None, 0, SynchronizationEvent::Access { value: owner, transform, mode })?;
             }
+
             self.with_participants(block, Participants::FirstThread, |lowering, body| {
                 let index = lowering.index(body, count - 1)?;
                 let (source_offset, _) = lowering.address(body, source, index)?;
@@ -270,6 +277,7 @@ impl<'c, 't> Lowering<'c, 't> {
         self.record_uniform_synchronization(SynchronizationEvent::CommitGroup)?;
         let group = append(block, nvgpu::device_async_create_group(&[], self.location)?)?;
         self.copy_groups.push((token, group));
+
         Ok(CopyToken::Group(token))
     }
 
@@ -313,9 +321,11 @@ impl<'c, 't> Lowering<'c, 't> {
             CopyToken::Group(token) => token,
             CopyToken::Tma { barrier, owner } => return self.wait_tma(block, barrier, owner),
         };
+
         if let Some(position) = self.copy_groups.iter().position(|(owner, _)| *owner == token) {
             self.wait_groups(block, self.copy_groups.len() - position - 1)?;
         }
+
         self.barrier(block)
     }
 
@@ -352,7 +362,6 @@ impl<'c, 't> Lowering<'c, 't> {
             SynchronizationEvent::InitializeBarrier { barrier: owner, arrival_count: 1 },
         )?;
         self.initialize_barrier(block, barrier)?;
-
         self.record_synchronization(None, 0, SynchronizationEvent::ArriveExpectTransaction { barrier: owner, bytes })?;
         self.record_synchronization(
             None,
@@ -363,6 +372,7 @@ impl<'c, 't> Lowering<'c, 't> {
                 destination: (destination.buffer.owner, destination.static_transform.clone().unwrap()),
             },
         )?;
+
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             // The barrier address and transaction count are present. This arrival has no multicast mask or predicate.
             let bytes = lowering.integer(body, 32, bytes as u64)?;
@@ -381,6 +391,7 @@ impl<'c, 't> Lowering<'c, 't> {
             operands.push(barrier);
             let segments =
                 lowering.mlir_context.dense_i32_array_attribute(&[1, 1, source.shape.len() as i32, 1, 0, 0, 0, 0])?;
+
             body.append_operation(nvvm::cp_async_bulk_tensor_shared_cluster_global(
                 &operands,
                 &[],
@@ -388,8 +399,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 false,
                 lowering.location,
             )?)?;
+
             Ok(())
         })?;
+
         Ok(CopyToken::Tma { barrier, owner })
     }
 
@@ -414,7 +427,6 @@ impl<'c, 't> Lowering<'c, 't> {
             Ok(())
         })?;
         self.barrier(block)?;
-
         self.record_synchronization(None, 0, SynchronizationEvent::InvalidateBarrier { barrier: owner })?;
         self.with_participants(block, Participants::FirstThread, |lowering, body| {
             body.append_operation(nvvm::mbarrier_inval(&[barrier], &[], &[], false, lowering.location)?)?;
@@ -424,8 +436,8 @@ impl<'c, 't> Lowering<'c, 't> {
     }
 }
 
-/// Validates a copy from a read-only parameter to a private scratch allocation. Only loop bodies may select a
-/// source tile dynamically.
+/// Validates a copy from a read-only parameter to a private scratch allocation. Only loop bodies may select a source
+/// tile dynamically.
 pub(super) fn validate_copy<Extension: KernelExtension>(
     kernel: &VerifiedKernel<'_, Extension>,
     id: InstructionId,
@@ -448,6 +460,7 @@ pub(super) fn validate_copy<Extension: KernelExtension>(
                 && region.instructions()[instruction.index()].outputs()[output_index] == inputs[1]
                 && matches!(region.instructions()[instruction.index()].operation(), KernelOperation::Scratch(_)),
     );
+
     if id.region() != body.entry_region_ref().id() {
         if !scratch || !operation.destination_transforms().is_empty() {
             return Err(copy_error("loop copies require a whole scratch allocation in the body"));
@@ -527,6 +540,7 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
             let error = copy_error("the TMA source must be a full read-only global reference parameter");
             return Err(error.at_instruction(id, instruction.provenance()));
         }
+
         validate_tma_type(&parameter_type).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
 
         copies.push(TmaCopyPlan {
@@ -535,6 +549,7 @@ pub(super) fn plan_tma_copies<Extension: KernelExtension>(
             destination: ValueId::new(entry.id(), instruction.inputs()[1]),
         });
     }
+
     Ok(copies)
 }
 
@@ -560,9 +575,11 @@ pub(super) fn validate_tma_type(r#type: &ArrayType) -> Result<(), Error> {
     if !(shape.dimensions().last().unwrap() * bytes).is_multiple_of(16) {
         return Err(copy_error("the innermost TMA window must span a multiple of 16 bytes"));
     }
+
     if count > ((1 << 20) - 1) / bytes {
         return Err(copy_error("the TMA transfer exceeds the transaction barrier byte count limit"));
     }
+
     Ok(())
 }
 
@@ -613,6 +630,7 @@ pub(super) fn validate_copy_source(
             ));
         }
     }
+
     if axes.iter().any(|axis| axis.size() == 0) || axes.iter().all(|axis| axis.size() == 1) {
         return Ok(());
     }
@@ -629,14 +647,18 @@ pub(super) fn validate_copy_source(
                 aligned_rows = false;
             }
         }
+
         if dimension + 1 != axes.len() && axis.size() > 1 {
             aligned_rows &= !odd_stride && axes.last().unwrap().size().is_multiple_of(2);
         }
+
         odd_stride &= !shape.dimensions()[dimension].is_multiple_of(2);
     }
+
     if odd_origin || !aligned_rows {
         return Err(copy_error("each 16-bit copy row must start at a four-byte boundary in every program"));
     }
+
     Ok(())
 }
 
@@ -672,6 +694,7 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
             _ => {}
         }
     }
+
     if pending != 0 {
         let error = Error::Unsupported {
             operation: ASYNC_COPY_OPERATION_NAME,
@@ -679,6 +702,7 @@ pub(super) fn validate_async_copies<'o, Extension: 'o + KernelExtension>(
         };
         return Err((last_issue, error));
     }
+
     Ok(())
 }
 
@@ -761,8 +785,10 @@ fn validate_loop_copy<Extension: KernelExtension>(
                 ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(_) },
             )),
     );
+
     let shape = parameter.mapping().block_shape();
     let r#type = parameter.r#type();
+
     if !leading
         || inputs.len() != 3
         || transforms.len() > shape.len()
@@ -806,6 +832,7 @@ mod tests {
     use std::num::{NonZeroU32, NonZeroUsize};
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{Array, ArrayOperation, ConstantOperation, Context as CoreContext, ReferenceView, RegionId};
     use ryft_kernels::{
         BoundaryPolicy, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension, KernelDefinition,

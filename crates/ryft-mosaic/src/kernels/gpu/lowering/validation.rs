@@ -29,8 +29,6 @@ use crate::kernels::gpu::operations::GpuOperation;
 use crate::kernels::gpu::tmem::TmemOperation;
 use crate::kernels::gpu::{Error, MAXIMUM_COPY_GROUPS, Mma, Options, Target};
 
-// TODO(eaplatanios): Review this module.
-
 impl Plan {
     /// Plans the storage layout and checks source work, native integer limits, ABI layout and resource budgets.
     pub(super) fn new<Extension: KernelExtension + Into<GpuOperation>>(
@@ -53,11 +51,14 @@ impl Plan {
         }
 
         let mut buffer_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+
         let input_count = buffer_types.len();
         buffer_types.extend(logical.parameter_output_types().cloned());
+
         if buffer_types.len() > i32::MAX as usize {
             return Err(Error::Invalid { message: "native buffer count exceeds the signed index range".to_owned() });
         }
+
         for r#type in &buffer_types {
             validate_array(r#type)?;
         }
@@ -85,6 +86,7 @@ impl Plan {
             matrix: MatrixPlan::default(),
             producers: target.threads_per_block(),
         };
+
         plan.plan_body(kernel, target, options, schedule)?;
 
         if options.tma() {
@@ -105,6 +107,7 @@ impl Plan {
         if (!options.tma() || !plan.matrix.prefetches.is_empty()) && copy_depth(schedule) > MAXIMUM_COPY_GROUPS {
             return Err(Error::CopyDepth);
         }
+
         if !plan.matrix.prefetches.is_empty()
             && let Some(warps) = schedule.producer_warps()
         {
@@ -128,15 +131,15 @@ impl Plan {
     }
 
     /// Returns the snapshots that use copy groups even when TMA handles explicit copies.
-    pub(in crate::kernels::gpu) fn prefetches(&self) -> &HashSet<ValueId> {
+    pub(crate) fn prefetches(&self) -> &HashSet<ValueId> {
         &self.matrix.prefetches
     }
 
     /// Returns whether this instruction drains pending copy groups. Native instructions and nested regions start with
     /// no pending groups. In a cluster, a barrier protecting a shared read or write drains earlier groups before the
-    /// blocks rendezvous. A store forwarded from a tensor memory load and an operation overlapping a matrix product can
-    /// skip their barriers only immediately after a native instruction, when the groups are already empty.
-    pub(in crate::kernels::gpu) fn drains_copy_groups<Extension: KernelExtension>(
+    /// blocks rendezvous. A store forwarded from a tensor memory load and an operation overlapping a matrix product
+    /// can skip their barriers only immediately after a native instruction, when the groups are already empty.
+    pub(crate) fn drains_copy_groups<Extension: KernelExtension>(
         &self,
         target: &Target,
         id: InstructionId,
@@ -145,9 +148,11 @@ impl Plan {
         if !instruction.regions().is_empty() || matches!(instruction.operation(), KernelOperation::Extension(_)) {
             return true;
         }
+
         if target.blocks_per_cluster() == 1 || matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
             return false;
         }
+
         requires_barrier(instruction, |atom| {
             let value = ValueId::new(id.region(), atom);
             !self.accumulators.contains_key(&value) && self.storage.binary_search_by_key(&value, |(id, _)| *id).is_err()
@@ -190,6 +195,7 @@ impl Plan {
                     }
                     .at_instruction(id, instruction.provenance()));
                 }
+
                 if !self.uses_tmem {
                     tmem::admit(target).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
                     self.uses_tmem = true;
@@ -205,6 +211,7 @@ impl Plan {
             for nested in instruction.regions() {
                 uses[nested.index()] += 1;
             }
+
             if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::While(_))) {
                 loop_bodies[instruction.regions()[1].index()] = true;
                 if let Some((position, range)) = kernel.counted_loop(id) {
@@ -276,6 +283,7 @@ impl Plan {
                     .map_err(|error| error.at_instruction(id, instruction.provenance()))?;
             }
         }
+
         Ok(())
     }
 
@@ -300,6 +308,7 @@ impl Plan {
             }
             _ => 0,
         };
+
         if literal_elements != 0 {
             *work = checked_work(*work, literal_elements, options.maximum_instructions())?;
         }
@@ -371,9 +380,11 @@ impl Plan {
                 .and_then(|charge| required.checked_add(charge))
                 .ok_or(Error::SharedMemory { required: usize::MAX, maximum })?;
         }
+
         if required > maximum {
             return Err(Error::SharedMemory { required, maximum });
         }
+
         Ok(required)
     }
 }
@@ -408,9 +419,11 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     let Some(shape) = r#type.static_shape() else {
         return Err(Error::Unsupported { operation: "array", reason: "requires static array shapes".to_owned() });
     };
+
     if r#type.memory() != Memory::Device {
         return Err(Error::Unsupported { operation: "array", reason: "requires device-resident arrays".to_owned() });
     }
+
     if r#type.sharding().is_some() {
         return Err(Error::Unsupported {
             operation: "array",
@@ -442,6 +455,7 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     if shape.dimensions().iter().any(|extent| *extent > i32::MAX as usize) {
         return Err(Error::Invalid { message: "array extent exceeds the native signed index range".to_owned() });
     }
+
     if !r#type.has_contiguous_row_major_layout() {
         return Err(Error::Unsupported {
             operation: "array",
@@ -453,6 +467,7 @@ pub(super) fn validate_array(r#type: &ArrayType) -> Result<usize, Error> {
     if addressing.element_count() > i32::MAX as usize || addressing.storage_byte_len() > i64::MAX as usize {
         return Err(Error::Invalid { message: "array storage exceeds native index limits".to_owned() });
     }
+
     Ok(addressing.element_count())
 }
 
@@ -462,12 +477,14 @@ fn omitted_storage<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     loop_body: bool,
 ) -> Vec<bool> {
-    // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an old input into
-    // another position. Multiple consumers of that input share the same snapshot.
+    // Region inputs borrow the caller's storage. A loop body needs a snapshot only when it forwards an old input
+    // into another position. Multiple consumers of that input share the same snapshot.
     let mut skip_storage = vec![false; region.atoms().len()];
+
     for input in region.input_ids() {
         skip_storage[input.index()] = true;
     }
+
     if loop_body {
         for (input, output) in region.input_ids().iter().zip(region.output_ids()) {
             if input != output {
@@ -487,6 +504,7 @@ fn omitted_storage<Extension: KernelExtension>(
             skip_storage[instruction.outputs()[0].index()] = true;
         }
     }
+
     skip_storage
 }
 
@@ -529,6 +547,7 @@ fn validate_nvfp4(target: &Target, native: GpuOperation, left: &ArrayType, outpu
             .to_owned(),
         });
     }
+
     Ok(())
 }
 
@@ -566,8 +585,8 @@ fn tmem_operation<Extension: KernelExtension + Into<GpuOperation>>(
     }
 }
 
-/// Plans allocations and completion barriers in entry region order. The portable verifier checks token pairing. Native
-/// placement also requires direct inputs and ordered physical allocations.
+/// Plans allocations and completion barriers in entry region order. The portable verifier checks token pairing.
+/// Native placement also requires direct inputs and ordered physical allocations.
 fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
     target: &Target,
@@ -650,10 +669,11 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
                     }
                     _ => unreachable!(),
                 };
+
                 let result = ValueId::new(region.id(), instruction.outputs()[0]);
 
                 // Widths cannot increase even across releases. A repeated sequence must also satisfy this on the
-                // backedge, which makes every allocation in it the same width.
+                // back-edge, which makes every allocation in it the same width.
                 if let Some(previous) = previous_columns
                     && (columns > previous || repeated && columns != previous)
                 {
@@ -731,12 +751,14 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
             }
             TmemOperation::Load | TmemOperation::Release => {
                 let allocation = ValueId::new(region.id(), instruction.inputs()[0]);
+
                 if !allocations.contains_key(&allocation) {
                     return Err(Error::Unsupported {
                         operation: operation.name(),
                         reason: "tensor memory access requires a live direct allocation".to_owned(),
                     });
                 }
+
                 if operation == TmemOperation::Release {
                     allocations.remove(&allocation);
                 }
@@ -745,6 +767,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
 
         Ok(())
     };
+
     for (index, instruction) in region.instructions().iter().enumerate() {
         let id = InstructionId::new(region.id(), index);
         validate(index).map_err(|error| error.at_instruction(id, instruction.provenance()))?;
@@ -759,6 +782,7 @@ fn plan_tensor_memory<Extension: KernelExtension + Into<GpuOperation>>(
         }
         .at_instruction(id, instruction.provenance()));
     }
+
     Ok(())
 }
 
@@ -823,12 +847,14 @@ fn plan_matrix_parameters<Extension: KernelExtension + Into<GpuOperation>>(
         }
 
         let mut remaining = &entry.instructions()[index + 1..];
+
         if let [release, rest @ ..] = remaining
             && tmem_operation(release) == Some(TmemOperation::Release)
             && load.inputs() == release.inputs()
         {
             remaining = rest;
         }
+
         if let Some(store) = remaining.first()
             && let KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(write)) = store.operation()
             && load.outputs() == &store.inputs()[1..]
@@ -915,7 +941,9 @@ fn plan_matrix_prefetches<Extension: KernelExtension + Into<GpuOperation>>(
                 }
             }
         }
+
         let previous_inputs = [0, 1].map(|index| ValueId::new(entry.id(), issue.inputs()[index]));
+
         preceding = Some((next, previous_inputs));
     }
 }
@@ -953,6 +981,7 @@ fn uniform_indices<Extension: KernelExtension>(
             }
             _ => false,
         };
+
         if uniform {
             indices[instruction.outputs()[0].index()] = true;
         }
@@ -962,6 +991,7 @@ fn uniform_indices<Extension: KernelExtension>(
     if let Some(position) = induction {
         indices[region.input_ids()[position].index()] = false;
     }
+
     indices
 }
 
@@ -979,11 +1009,13 @@ fn plan_accumulators<Extension: KernelExtension>(
         for input in instruction.inputs() {
             uses[input.index()] += 1;
         }
+
         if matches!(instruction.operation(), KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))
         {
             sums[instruction.outputs()[0].index()] = Some(instruction.inputs());
         }
     }
+
     for output in region.output_ids() {
         uses[output.index()] += 1;
     }
@@ -1058,10 +1090,12 @@ fn deferred_depths<Extension: KernelExtension>(
                 false
             }
         };
+
         for input in instruction.inputs() {
             uses[input.index()] = if scalar { uses[input.index()].saturating_add(1) } else { 2 };
         }
     }
+
     for output in region.output_ids() {
         uses[output.index()] = 2;
     }
@@ -1071,6 +1105,7 @@ fn deferred_depths<Extension: KernelExtension>(
         if uses[output.index()] != 1 {
             continue;
         }
+
         match instruction.operation() {
             KernelOperation::TileLoad(_)
             | KernelOperation::Portable(ArrayIrOperation::Array(
@@ -1098,11 +1133,13 @@ fn deferred_depths<Extension: KernelExtension>(
             }
             _ => continue,
         }
+
         let inputs = instruction.inputs().iter().map(|input| depth[input.index()]).max().unwrap_or(0);
         if inputs < 8 {
             depth[output.index()] = inputs + 1;
         }
     }
+
     depth
 }
 
@@ -1118,6 +1155,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, ConstantOperation, Context, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, ExpOperation, FillLikeOperation,

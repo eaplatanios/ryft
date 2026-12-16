@@ -269,7 +269,7 @@ pub(super) fn element_type<'c, 't>(
 /// Serializes verified IR with the pinned Mosaic source version. This replaces the module's operations with their
 /// stable serialized forms in place and enables unregistered dialects in the module's context. Callers use a fresh
 /// compilation context and retain the resulting bytecode.
-pub(in crate::kernels::gpu) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
+pub(crate) fn serialize(module: &Module<'_, '_>) -> Result<Vec<u8>, Error> {
     if !module.verify()? {
         return Err(ryft_mlir::Error::internal("the Mosaic GPU source module failed verification").into());
     }
