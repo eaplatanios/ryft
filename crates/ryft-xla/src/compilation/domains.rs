@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use ryft_core::{
     ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
-    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
-    DispatchKeyDifference, Execution, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
-    OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
-    ReferenceDischargeTarget, RegionId, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError,
-    StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
+    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DiskCache,
+    DispatchInputs, DispatchKeyDifference, Execution, ExternalReferenceBinding, FlatProgram, LocalCompilation,
+    LogicalMesh, Operation as CoreOperation, OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized,
+    PlaceOperation, PlacementRequest, ProgramError, ReferenceDischargeTarget, RegionId, SHARD_MAP_OPERATION_NAME,
+    Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
 };
 use ryft_kernels::KernelExecutionKey;
 use ryft_pjrt::Program as PjrtProgram;
@@ -17,6 +17,7 @@ use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpSharding
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
+use crate::compilation::authentication::{CacheKey, Purpose};
 use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
 use crate::compilation::profiling::{ProfileGuidedProgram, validate_profile_guided_client};
@@ -507,11 +508,17 @@ impl Session {
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let kernel_compiler_binding =
             options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
-        let selected =
-            select_kernels(program, kernel_compiler_binding, target_platforms, self.lowering_rules(), || {
+        let selected = select_kernels(
+            program,
+            kernel_compiler_binding,
+            target_platforms,
+            self.lowering_rules(),
+            self.compilation_cache().disk_cache(),
+            || {
                 let target = self.target().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
                 KernelExecutionFacts::from_target(target, options.mesh())
-            })?;
+            },
+        )?;
 
         // A provider is attached to a complete invocation. Inspect the original program before selection erases
         // the distinction between generated calls and user-supplied ones. Custom lowering can also inject native
@@ -1960,11 +1967,13 @@ impl CompilationCacheDomain for Session {
 
     #[inline]
     fn persistent_cache_key(&self, program: &Self::LoweredProgram) -> Result<Option<Vec<u8>>, Self::Error> {
-        // A persistent cache or artifact exchange cannot authenticate native code on behalf of a local compiler.
-        if program.invocation().kernel_runtime().is_some() {
-            return Ok(None);
-        }
         program.persistent_compilation_key().map(Some)
+    }
+
+    #[inline]
+    fn supports_artifact_exchange(&self, program: &Self::LoweredProgram) -> bool {
+        // Peers cannot supply native code to a private launcher, even on a shared filesystem.
+        program.invocation().kernel_runtime().is_none()
     }
 
     #[inline]
@@ -1988,6 +1997,24 @@ impl CompilationCacheDomain for Session {
         bytes: &[u8],
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
         self.restore_compiled_program(program, bytes)
+    }
+
+    #[inline]
+    fn encode_disk_entry<'o>(&self, entry: LocalCompilation<'o, Self>) -> Option<Cow<'o, [u8]>> {
+        // Only the cache can construct this input, immediately after compiling the requested program locally.
+        let key = CacheKey::load(entry.cache())?;
+        Some(Cow::Owned(key.seal(Purpose::Executable, entry.key(), entry.bytes())))
+    }
+
+    #[inline]
+    fn deserialize_disk_entry<'o>(
+        &self,
+        program: &Self::LoweredProgram,
+        cache: &DiskCache,
+        bytes: &'o [u8],
+    ) -> Result<Option<(Self::CompiledProgram, &'o [u8])>, Self::Error> {
+        let Some(key) = CacheKey::load(cache) else { return Ok(None) };
+        self.restore_authenticated_program(program, &key, bytes)
     }
 }
 

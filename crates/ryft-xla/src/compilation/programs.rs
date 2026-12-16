@@ -1328,18 +1328,24 @@ impl RemoteEagerOutputs {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
 
     use ryft_core::{
-        ArrayType, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
-        LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead, ReferenceSource, ReferenceType, Shape,
-        ShardingDimension, Sin,
+        ArrayType, CompilationCacheDomain, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable,
+        DiskCache, ExternalReferenceBinding, LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead,
+        ReferenceSource, ReferenceType, Shape, ShardingDimension, Sin,
     };
 
+    use crate::compilation::authentication::{CacheKey, Purpose};
     use crate::compilation::functions::{compile_statefully, stage};
     use crate::lowering::programs::BoundaryMapping;
     use crate::sessions::tests::{domain_mesh, f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
-    use crate::{Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction};
+    use crate::{
+        Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction,
+        ordered_io_runtime_provider,
+    };
 
     use super::*;
 
@@ -1436,6 +1442,64 @@ mod tests {
         .unwrap()
         .into_inner();
         (staged.lower(session).unwrap(), split)
+    }
+
+    #[test]
+    fn test_session_deserialize_disk_entry_private_runtime() {
+        let client = cpu_client(1);
+        let directory = tempdir().unwrap();
+        let disk = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let session = || Session::builder().client(client).disk_cache(disk()).build().unwrap();
+        let writer = session();
+        let staged = stage::<ArrayType, ArrayType, _>(
+            |x| x.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [4]),
+            CompilationOptions::new(domain_mesh(client, "x", 1)),
+        )
+        .unwrap()
+        .into_inner();
+        let lowered = staged.lower(&writer).unwrap();
+        let ordinary = lowered.lowered_program();
+        let managed = || {
+            let mut program = ordinary.clone();
+            // SAFETY: This CPU program has no custom calls. The provider only identifies a private runtime, and
+            // neither unit type can compile kernels or produce a custom call.
+            let runtime = unsafe { KernelRuntime::new::<(), ()>(ordered_io_runtime_provider(["cpu"])) };
+            program.invocation_metadata.kernel_runtime = Some(runtime);
+            program
+        };
+
+        let source = managed();
+        assert!(writer.supports_artifact_exchange(ordinary));
+        assert!(!writer.supports_artifact_exchange(&source));
+        assert_ne!(source.compilation_key().unwrap(), ordinary.compilation_key().unwrap());
+        assert_ne!(source.persistent_compilation_key().unwrap(), ordinary.persistent_compilation_key().unwrap());
+        let compiled = writer.compilation_cache().compile(&writer, &source).unwrap();
+        assert_eq!(writer.compilation_cache().statistics().compilations, 1);
+
+        // A fresh session can recover the executable but must use its own provider.
+        let reader = session();
+        let request = managed();
+        let restored = reader.compilation_cache().compile(&reader, &request).unwrap();
+        let statistics = reader.compilation_cache().statistics();
+        assert_eq!((statistics.persistent_hits, statistics.compilations), (1, 0));
+        let provider = restored.invocation().kernel_runtime().unwrap().provider();
+        assert!(Arc::ptr_eq(provider, request.invocation().kernel_runtime().unwrap().provider()));
+        assert!(!Arc::ptr_eq(provider, source.invocation().kernel_runtime().unwrap().provider()));
+
+        // An external envelope, a valid record for another request and a modified executable must all miss.
+        let bytes = writer.serialize_program(&compiled).unwrap().unwrap();
+        assert!(reader.deserialize_program(&request, &bytes).unwrap().is_none());
+        let cache = disk();
+        let miss = |bytes: &[u8]| reader.deserialize_disk_entry(&request, &cache, bytes).unwrap().is_none();
+        assert!(miss(&bytes));
+        let key = CacheKey::for_test();
+        let digest = Sha256::digest(ordinary.persistent_compilation_key().unwrap());
+        assert!(miss(&key.seal(Purpose::Executable, &digest, &bytes)));
+        let digest = Sha256::digest(request.persistent_compilation_key().unwrap());
+        let mut entry = key.seal(Purpose::Executable, &digest, &bytes);
+        *entry.last_mut().unwrap() ^= 1;
+        assert!(miss(&entry));
     }
 
     #[test]

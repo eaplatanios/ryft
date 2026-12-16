@@ -311,6 +311,7 @@ use std::fmt::{Display, Formatter};
 use ryft_core::{CALL_OPERATION_NAME, Device, DeviceMesh, PLACE_OPERATION_NAME};
 
 pub mod analysis;
+pub mod authentication;
 pub mod domains;
 pub mod functions;
 pub mod keys;

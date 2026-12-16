@@ -975,6 +975,7 @@ pub(crate) mod tests {
     use std::convert::Infallible;
     use std::error::Error as StandardError;
     use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
@@ -994,7 +995,10 @@ pub(crate) mod tests {
     };
 
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client, hash_of};
-    use crate::{Constant, Error, LoweringOptions, Operation, ProgramLoweringExtension};
+    use crate::{
+        Constant, CustomCallOperationExtension, Error, LoweringOptions, ORDERED_IO_RUNTIME_IDENTIFIER, Operation,
+        ProgramLoweringExtension, RuntimeRequirement,
+    };
 
     use super::*;
 
@@ -1112,6 +1116,45 @@ pub(crate) mod tests {
                 call = call.with_input_output_alias(input, output)?;
             }
             Ok(call)
+        }
+    }
+
+    /// Produces an inert image and counts calls that actually consumed a compiler output.
+    #[derive(Default)]
+    pub(super) struct ImageAdapter {
+        /// The warm path validates the existing image without consuming a new output.
+        builds: AtomicUsize,
+    }
+
+    impl ImageAdapter {
+        /// Returns how many compiler outputs were used to construct a new call.
+        pub(super) fn builds(&self) -> usize {
+            self.builds.load(Ordering::Relaxed)
+        }
+    }
+
+    impl KernelCustomCallAdapter<()> for ImageAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
+            Ok(ORDERED_IO_RUNTIME_IDENTIFIER.as_bytes().to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelCallError> {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            Ok(FixtureAdapter::new(ORDERED_IO_RUNTIME_IDENTIFIER)
+                .custom_call(kernel, output)?
+                .with_input_layouts([None])
+                .with_runtime_requirements([RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER)])
+                .unwrap()
+                .with_attribute("image", vec![0u8, 1, 2, 255]))
+        }
+
+        fn accepts_cached_call(&self, kernel: &VerifiedKernel<'_>, call: &CustomCallOperation) -> bool {
+            let _ = kernel;
+            call.target_name() == ORDERED_IO_RUNTIME_IDENTIFIER && call.has_kernel_attribute()
         }
     }
 

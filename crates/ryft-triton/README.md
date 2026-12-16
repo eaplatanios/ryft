@@ -293,8 +293,13 @@ cannot compile new kernels. Deployment still requires the matching PJRT plugin a
 
 `Session::load_kernel` can use the private launcher on the original `CompiledKernel`. Serialization drops that launcher.
 For a restored kernel, explicitly install `ryft::cuda::xla::runtime_provider` or `ryft::rocm::xla::runtime_provider` in
-the receiving session. Persisted artifacts contain native code. Their digests detect corruption but cannot authenticate
-the producer.
+the receiving session. Only import serialized kernels from trusted sources. Their digests detect corruption but cannot
+authenticate the producer.
+
+For repeated local runs, configure the session with `Session::builder().disk_cache(cache)`. On Unix, Ryft authenticates
+the compiled Triton kernel and the enclosing XLA executable separately. A fresh process with the same private key and
+a compatible compiler binding can reuse both. The live binding supplies the launcher. A recorded compiler configuration
+can serve a kernel cache hit, but a miss requires a compiler that can build the kernel.
 
 ## Verification and Examples
 
