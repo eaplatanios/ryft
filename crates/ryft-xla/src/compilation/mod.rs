@@ -60,8 +60,12 @@
 //!     program before loading native bytes, rebinding the executable to the requesting program's devices when the
 //!     platform identifies devices by position. Envelopes from other schemas, targets, compilers, meshes, or device
 //!     assignments load as [`None`] so callers can recompile, while malformed metadata of a supported schema is an
-//!     error. Persistent cache directories must be trusted sources of executable code. Canonical array signatures from
-//!     persistence also feed compilation keys without diagnostic dimension variable names.
+//!     error. Canonical array signatures from persistence also feed compilation keys without diagnostic dimension
+//!     variable names.
+//!   - **Disk Authentication (i.e., [`authentication`]):** A private key authenticates each locally compiled executable
+//!     and [kernel artifact](crate::kernels::caching) for its intended purpose and compilation key. Verification
+//!     precedes decoding. Only the live compiler binding can supply a private launcher. External imports and peer
+//!     exchange require a trusted source and cannot supply code to that launcher.
 //!   - **Compiler Diagnostics (i.e., [`analysis`]):** [`CompilationAnalysis`] normalizes the cost and memory properties
 //!     reported by PJRT for a [`CompiledProgram`] into typed fields while retaining every raw property as an
 //!     [`AnalysisValue`], and [`MemoryAnalysis`] holds executable and allocator memory statistics. The
