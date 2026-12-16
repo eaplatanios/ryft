@@ -27,11 +27,11 @@
 //! point addresses a distinct window. The last step can leave some or all lanes of a worker masked. Bounded `while`
 //! loops with scalar predicates become `scf.while` loops and conditions become `scf.if` operations.
 //!
-//! Dot products accumulate in F32. The arithmetic lowering checks both operand precision and the requested algorithm.
-//! The exponential takes and produces F32. Explicit conversions can widen an F32 tile for an F64 sum and narrow the
-//! result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
-//! element to a nonzero value (e.g., `exp(0)`). An F32 argmax reduces values paired with I32 indices. It selects the
-//! first NaN, or the first maximum when there are no NaNs.
+//! Dot products accumulate in `F32`. The arithmetic lowering checks both operand precision and the requested algorithm.
+//! The exponential takes and produces `F32`. Explicit conversions can widen an `F32` tile for an `F64` sum and narrow
+//! the result again. A reduction masks physical padding with its identity even when the computation maps a zero padding
+//! element to a nonzero value (e.g., `exp(0)`). An `F32` argmax reduces values paired with `I32` indices. It selects
+//! the first NaN, or the first maximum when there are no NaNs.
 //!
 //! A private scratch window proved by [`VerifiedKernel::private_scratch`] lives in a local SSA value. A whole write
 //! replaces the value and a whole read takes its current value. A copy from a read-only parameter, including one
@@ -41,7 +41,7 @@
 //! # Promoted Windows
 //!
 //! Some windows of mutable parameters live in SSA values instead of global memory, like the accumulator tile of a
-//! hand-written Triton kernel. Admission promotes a window when accessing it through global memory would need ordering
+//! handwritten Triton kernel. Admission promotes a window when accessing it through global memory would need ordering
 //! that Triton does not provide (refer to the next section) and every access of it uses its whole window (i.e., it is a
 //! reference read, write, swap, or add update, or a masked load, store, or swap, without reference transforms). The SSA
 //! value is one tile of the physical window shape that holds the current contents of the window, and every access
@@ -71,10 +71,10 @@
 //! ordinary carries and before the iteration counter of a `while` loop, the bounded condition of a `while` loop yields
 //! it next to its predicate, and both branches of a condition yield it after their ordinary outputs.
 //!
-//! The scope ends with one store of the value under the validity mask, so no padding element and no element beyond the
-//! array is ever stored, and the verifier proves that a write-only window is completely written whenever its scope
-//! ends. When a grid extent is zero, admission promotes nothing (refer to the next section), so the initial zeros of a
-//! write-only window can never be stored.
+//! The scope ends with one store of the value under the validity mask, so no padding element and no element beyond
+//! the array is ever stored, and the verifier proves that a write-only window is completely written whenever its scope
+//! ends. When a grid extent is zero, admission promotes nothing (refer to the next section), so the initial zeros of
+//! a write-only window can never be stored.
 //!
 //! # Memory Ordering
 //!
@@ -159,13 +159,10 @@ use ryft_mlir::{
 use crate::kernels::{Error, Options, Target};
 
 use self::arrays::integer_comparison;
-pub(super) use self::arrays::validate_dot;
 use self::memory::{device_shape, known_scalars, validate_memory_ordering};
 
-mod arrays;
-mod memory;
-
-// TODO(eaplatanios): Review this module.
+pub mod arrays;
+pub mod memory;
 
 /// Verified native module and the exact pointer-only logical argument mapping.
 pub(super) struct Lowered<'c, 't> {
@@ -223,7 +220,10 @@ struct Reference<'c, 't> {
 /// Canonical values keep references distinct from immutable scalar and tile values.
 #[derive(Clone)]
 enum LoweringValue<'c, 't> {
+    /// An immutable scalar or tile represented by a single MLIR SSA value.
     Native(Native<'c, 't>),
+
+    /// A window into global memory that retains the original coordinates and bounds after indexing.
     Reference(Reference<'c, 't>),
 }
 
@@ -232,7 +232,10 @@ impl<'c, 't> LoweringValue<'c, 't> {
     fn native(&self) -> Result<Native<'c, 't>, Error> {
         match self {
             Self::Native(value) => Ok(*value),
-            Self::Reference(_) => Err(unsupported("reference", "reference cannot escape as an ordinary value")),
+            Self::Reference(_) => Err(Error::Unsupported {
+                operation: "reference",
+                reason: "reference cannot escape as an ordinary value".into(),
+            }),
         }
     }
 
@@ -240,7 +243,9 @@ impl<'c, 't> LoweringValue<'c, 't> {
     fn reference(&self) -> Result<&Reference<'c, 't>, Error> {
         match self {
             Self::Reference(value) => Ok(value),
-            Self::Native(_) => Err(unsupported("reference", "expected a global reference")),
+            Self::Native(_) => {
+                Err(Error::Unsupported { operation: "reference", reason: "expected a global reference".into() })
+            }
         }
     }
 }
@@ -304,148 +309,36 @@ struct Lowering<'c, 't> {
     windows: Vec<PromotedWindow<'c, 't>>,
 }
 
-/// Admits and constructs a complete native module without invoking a target compiler.
-pub(super) fn lower_for_target<'c, 't>(
-    context: &'c Context<'t>,
-    kernel: &VerifiedKernel<'_>,
-    target: &Target,
-    options: &Options,
-    schedule: &KernelSchedule,
-) -> Result<Lowered<'c, 't>, Error> {
-    let call = kernel.definition().operation();
-    if !call.prefetch_types().is_empty() {
-        return Err(unsupported("kernel_call", "scalar prefetch must be specialized before Triton compilation"));
-    }
-    if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
-        return Err(unsupported(
-            "kernel_call",
-            "runtime checks in grid or block mappings require native failure propagation",
-        ));
-    }
-
-    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
-    context.load_dialect(DialectHandle::triton_tt()?)?;
-    if let Some(first) = barriers_before.iter().min() {
-        let instruction = kernel.definition().body().instruction(*first)?;
-        let barriers = DialectHandle::triton_ttg().map_err(|_| {
-            unsupported(instruction.operation().name(), "the linked native archive lacks TritonGPU barriers")
-                .at_instruction(*first, instruction.provenance())
-        })?;
-        context.load_dialect(barriers)?;
-    }
-    context.load_dialect(DialectHandle::arith()?)?;
-    context.load_dialect(DialectHandle::scf()?)?;
-
-    let location = context.unknown_location();
-    let module = context.module(location)?;
-    let mut lowering = Lowering {
-        context,
-        location,
-        remaining: options.maximum_instructions(),
-        maximum_tile_elements: options.maximum_tile_elements(),
-        explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
-        promotions,
-        barriers_before,
-        windows: Vec::new(),
-    };
-    lowering.charge(call.parameters().len() + call.grid().rank())?;
-    lowering.validate_scratch(kernel, schedule)?;
-
-    let mut parameter_types = Vec::new();
-    for parameter in call.parameters() {
-        let r#type = parameter.r#type().into_owned();
-        device_shape(&r#type, "parameter")?;
-        parameter_types.push(r#type);
-    }
-
-    let pointer_types = parameter_types
-        .iter()
-        .map(|parameter| {
-            let element = lowering.r#type(parameter.data_type(), &[])?;
-            Ok(context.triton_tt_pointer_type(element, 1)?)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let arguments = pointer_types.iter().map(|pointer| (*pointer, location)).collect::<Vec<_>>();
-    let mut block = context.block(&arguments);
-
-    let count = call
-        .grid()
-        .parallel_count()
-        .ok_or_else(|| unsupported("kernel_call", "grid extents must be static"))?;
-    if count > i32::MAX as usize {
-        return Err(unsupported("kernel_call", "parallel grid exceeds signed 32-bit launch bounds"));
-    }
-
-    let mut coordinate = append(
-        &mut block,
-        tt::get_program_id(tt::ProgramIdDim::X, context.signless_integer_type(32).as_ref(), location)?,
-    )?;
-    coordinate = append(&mut block, arith::extsi(coordinate, context.signless_integer_type(64), location)?)?;
-
-    // Sequential coordinates are placeholders until `Lowering::grid` binds them to loop induction variables.
-    let mut coordinates = vec![coordinate; call.grid().rank()];
-    for (index, axis) in call.grid().axes().iter().enumerate().rev() {
-        let Dimension::Static(extent) = axis.extent() else { unreachable!() };
-        if axis.execution() == GridExecution::Parallel {
-            let extent = lowering.integer(&mut block, (*extent).max(1) as i64)?;
-            coordinates[index] = append(&mut block, arith::remsi(coordinate, extent, location)?)?;
-            coordinate = append(&mut block, arith::divsi(coordinate, extent, location)?)?;
-        }
-    }
-
-    let active = lowering.boolean(&mut block, count != 0)?;
-    let pointers = (0..parameter_types.len())
-        .map(|index| block.argument(index).map(|argument| argument.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
-    block.append_operation(tt::r#return(&[], location)?)?;
-
-    let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
-    module.body()?.append_operation(tt::func(
-        "ryft_kernel",
-        signature.as_ref(),
-        Some("public"),
-        None,
-        None,
-        block.try_into()?,
-        location,
-    )?)?;
-
-    if !module.verify()? {
-        return Err(unsupported("kernel_call", "constructed Triton module failed native verification"));
-    }
-    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types })
-}
-
 impl<'c, 't> Lowering<'c, 't> {
     /// Charges work before growing native construction state.
     fn charge(&mut self, count: usize) -> Result<(), Error> {
-        self.remaining = self
-            .remaining
-            .checked_sub(count)
-            .ok_or_else(|| unsupported("kernel_call", "construction exceeds the instruction budget"))?;
+        self.remaining = self.remaining.checked_sub(count).ok_or_else(|| Error::Unsupported {
+            operation: "kernel_call",
+            reason: "construction exceeds the instruction budget".into(),
+        })?;
         Ok(())
     }
 
     /// Computes a bounded physical tile shape without overflowing padding arithmetic.
     fn physical(&self, shape: &[usize]) -> Result<Vec<usize>, Error> {
         if shape.len() > 4 {
-            return Err(unsupported("array", "tile rank exceeds four"));
+            return Err(Error::Unsupported { operation: "array", reason: "tile rank exceeds four".into() });
         }
 
         let mut count = 1usize;
         let mut physical = Vec::new();
         for extent in shape {
-            let extent = extent
-                .max(&1)
-                .checked_next_power_of_two()
-                .ok_or_else(|| unsupported("array", "physical tile extent overflows"))?;
-            count = count
-                .checked_mul(extent)
-                .filter(|count| *count <= self.maximum_tile_elements)
-                .ok_or_else(|| unsupported("array", "physical tile exceeds the element budget"))?;
+            let extent = extent.max(&1).checked_next_power_of_two().ok_or_else(|| Error::Unsupported {
+                operation: "array",
+                reason: "physical tile extent overflows".into(),
+            })?;
+            count =
+                count.checked_mul(extent).filter(|count| *count <= self.maximum_tile_elements).ok_or_else(|| {
+                    Error::Unsupported { operation: "array", reason: "physical tile exceeds the element budget".into() }
+                })?;
             physical.push(extent);
         }
+
         Ok(physical)
     }
 
@@ -459,12 +352,15 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::I32 | DataType::U32 => self.context.signless_integer_type(32).as_ref(),
             DataType::I64 => self.context.signless_integer_type(64).as_ref(),
             DataType::Boolean => self.context.signless_integer_type(1).as_ref(),
-            _ => return Err(unsupported("array", "unsupported tile element type")),
+            _ => return Err(Error::Unsupported { operation: "array", reason: "unsupported tile element type".into() }),
         };
+
         if shape.is_empty() {
             return Ok(element);
         }
+
         let dimensions = self.physical(shape)?.into_iter().map(Size::Static).collect::<Vec<_>>();
+
         Ok(self.context.tensor_type(element, &dimensions, None, self.location)?.as_ref())
     }
 
@@ -508,18 +404,30 @@ impl<'c, 't> Lowering<'c, 't> {
     fn constant(&mut self, block: &mut DetachedBlock<'c, 't>, value: &Array) -> Result<Native<'c, 't>, Error> {
         let r#type = value.r#type();
         let shape = shape(&r#type)?;
+
         self.physical(&shape)?;
+
         let bytes = value.logical_bytes();
         let size = match r#type.data_type() {
             DataType::F16 | DataType::BF16 => 2,
             DataType::F32 | DataType::I32 | DataType::U32 => 4,
             DataType::I64 => 8,
             DataType::Boolean => 1,
-            _ => return Err(unsupported("constant", "unsupported constant element type")),
+            _ => {
+                return Err(Error::Unsupported {
+                    operation: "constant",
+                    reason: "unsupported constant element type".into(),
+                });
+            }
         };
+
         self.charge(bytes.len() / size)?;
+
         if bytes.chunks_exact(size).any(|chunk| chunk != &bytes[..size]) {
-            return Err(unsupported("constant", "nonuniform array constants are not yet supported"));
+            return Err(Error::Unsupported {
+                operation: "constant",
+                reason: "nonuniform array constants are not yet supported".into(),
+            });
         }
 
         // Bitcast floating literals from integers to preserve signed zeros and NaN payloads.
@@ -527,6 +435,7 @@ impl<'c, 't> Lowering<'c, 't> {
         if !bytes.is_empty() {
             bits[..size].copy_from_slice(&bytes[..size]);
         }
+
         let value = match r#type.data_type() {
             DataType::F16 | DataType::BF16 | DataType::F32 | DataType::I32 | DataType::U32 => {
                 let integer = append(
@@ -549,6 +458,7 @@ impl<'c, 't> Lowering<'c, 't> {
             DataType::I64 => self.integer(block, i64::from_le_bytes(bits))?,
             _ => self.boolean(block, bits[0] != 0)?,
         };
+
         self.splat(block, value, r#type.data_type(), &shape)
     }
 
@@ -571,6 +481,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (id, value) in program.input_ids().iter().zip(inputs) {
             values[id.index()] = Some(*value);
         }
+
         for (index, atom) in program.atoms().iter().enumerate() {
             if let Atom::Constant(ArrayIrValue::Dimension(value)) = atom {
                 values[index] = Some(self.integer(block, value.extent() as i64)?);
@@ -583,6 +494,7 @@ impl<'c, 't> Lowering<'c, 't> {
             let inputs = instruction.inputs().iter().map(|id| values[id.index()].unwrap()).collect::<Vec<_>>();
             values[instruction.outputs()[0].index()] = Some(self.dimension(block, operation, &inputs)?);
         }
+
         Ok(program.output_ids().iter().map(|id| values[id.index()].unwrap()).collect())
     }
 
@@ -594,7 +506,10 @@ impl<'c, 't> Lowering<'c, 't> {
         inputs: &[Native<'c, 't>],
     ) -> Result<Native<'c, 't>, Error> {
         if operation.effects().has_execution_effects() {
-            return Err(unsupported(operation.name(), "dimension arithmetic must be proven total"));
+            return Err(Error::Unsupported {
+                operation: operation.name(),
+                reason: "dimension arithmetic must be proven total".into(),
+            });
         }
 
         let location = self.location;
@@ -613,10 +528,10 @@ impl<'c, 't> Lowering<'c, 't> {
                 append(block, arith::maxsi(difference, zero, location)?)?
             }
             _ => {
-                return Err(unsupported(
-                    operation.name(),
-                    "dimension operation is outside the supported arithmetic subset",
-                ));
+                return Err(Error::Unsupported {
+                    operation: operation.name(),
+                    reason: "dimension operation is outside the supported arithmetic subset".into(),
+                });
             }
         })
     }
@@ -631,7 +546,6 @@ impl<'c, 't> Lowering<'c, 't> {
         let extent = self.physical(shape)?[axis];
         let range_type = self.r#type(DataType::I32, &[extent])?;
         let range = append(block, tt::make_range(0, extent as i64, range_type, self.location)?)?;
-
         let mut expanded = vec![1; shape.len()];
         expanded[axis] = extent;
         let expanded_type = self.r#type(DataType::I32, &expanded)?;
@@ -731,6 +645,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (window, reference) in windows.iter().zip(&opened) {
             self.write(block, reference, window.value, None)?;
         }
+
         Ok(())
     }
 
@@ -752,12 +667,16 @@ impl<'c, 't> Lowering<'c, 't> {
             if let ArrayIrType::Dimension(r#type) = atom.r#type().as_ref() {
                 validate_dimension(r#type)?;
             }
+
             if let Atom::Constant(value) = atom {
                 values[index] = Some(LoweringValue::Native(match value {
                     ArrayIrValue::Array(value) => self.constant(block, value)?,
                     ArrayIrValue::Dimension(value) => self.integer(block, value.extent() as i64)?,
                     ArrayIrValue::Reference(_) => {
-                        return Err(unsupported("constant", "captured references are unsupported"));
+                        return Err(Error::Unsupported {
+                            operation: "constant",
+                            reason: "captured references are unsupported".into(),
+                        });
                     }
                 }));
             }
@@ -787,9 +706,6 @@ impl<'c, 't> Lowering<'c, 't> {
             }
 
             let operation = instruction.operation();
-            let lookup = |id: AtomId| {
-                values[id.index()].as_ref().ok_or_else(|| unsupported(operation.name(), "expected a bound input"))
-            };
             let operands = instruction.inputs();
 
             match operation {
@@ -800,18 +716,32 @@ impl<'c, 't> Lowering<'c, 't> {
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
                     if let Some(slot) = scratch.get_mut(&operands[0]) =>
                 {
-                    *slot = Some(lookup(operands[1])?.native()?);
+                    let value = values[operands[1].index()].as_ref().ok_or_else(|| Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "expected a bound input".into(),
+                    })?;
+                    *slot = Some(value.native()?);
                     return Ok(());
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if let Some(slot) = scratch.get(&operands[0]) =>
                 {
-                    let value = slot.ok_or_else(|| unsupported(operation.name(), "uninitialized scratch"))?;
+                    let value = slot.ok_or_else(|| Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "uninitialized scratch".into(),
+                    })?;
                     values[instruction.outputs()[0].index()] = Some(LoweringValue::Native(value));
                     return Ok(());
                 }
                 KernelOperation::AsyncCopy(copy) if let Some(slot) = scratch.get_mut(&operands[1]) => {
-                    let mut source = lookup(operands[0])?.reference()?.clone();
+                    let mut source = values[operands[0].index()]
+                        .as_ref()
+                        .ok_or_else(|| Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "expected a bound input".into(),
+                        })?
+                        .reference()?
+                        .clone();
                     for transform in copy.source_transforms() {
                         self.apply_transform(block, &mut source, transform, None, operation.name())?;
                     }
@@ -827,7 +757,15 @@ impl<'c, 't> Lowering<'c, 't> {
                 _ => {}
             }
 
-            let mut inputs = operands.iter().map(|&id| lookup(id).cloned()).collect::<Result<Vec<_>, _>>()?;
+            let mut inputs = operands
+                .iter()
+                .map(|id| {
+                    values[id.index()].clone().ok_or_else(|| Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "expected a bound input".into(),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let descriptors = validated_reference_access_descriptors(operation, instruction.inputs().len())?;
             for (input_index, descriptor) in descriptors.iter().enumerate() {
                 let Some(descriptor) = descriptor else { continue };
@@ -840,6 +778,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     descriptor.transforms(),
                     &instruction.inputs()[descriptor.bindings()],
                 );
+
                 let reference = if let Some(reference) = views.get(&key) {
                     reference.clone()
                 } else {
@@ -862,6 +801,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     views.insert(key, reference.clone());
                     reference
                 };
+
                 inputs[input_index] = LoweringValue::Reference(reference);
             }
 
@@ -882,22 +822,30 @@ impl<'c, 't> Lowering<'c, 't> {
                 .collect::<Vec<_>>();
 
             let location = self.location;
-            let native = |position: usize| inputs[position].native();
             let results = match instruction.operation() {
                 KernelOperation::Portable(ArrayIrOperation::Assert(_))
                 | KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Assert(_))) => {
-                    return Err(unsupported("assert", "runtime assertions require native failure propagation"));
+                    return Err(Error::Unsupported {
+                        operation: "assert",
+                        reason: "runtime assertions require native failure propagation".into(),
+                    });
                 }
                 KernelOperation::Portable(ArrayIrOperation::Array(operation)) => {
                     let array_types = input_types
                         .iter()
                         .map(|r#type| match r#type {
                             ArrayIrType::Array(value) => Ok(value.clone()),
-                            _ => Err(unsupported(operation.name(), "expected ordinary array operands")),
+                            _ => Err(Error::Unsupported {
+                                operation: operation.name(),
+                                reason: "expected ordinary array operands".into(),
+                            }),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let [ArrayIrType::Array(output)] = output_types.as_slice() else {
-                        return Err(unsupported(operation.name(), "expected a single array result"));
+                        return Err(Error::Unsupported {
+                            operation: operation.name(),
+                            reason: "expected a single array result".into(),
+                        });
                     };
                     let values = inputs.iter().map(LoweringValue::native).collect::<Result<Vec<_>, _>>()?;
                     vec![LoweringValue::Native(self.array(block, operation, &values, &array_types, output)?)]
@@ -908,16 +856,22 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => vec![LoweringValue::Native(append(
                     block,
-                    arith::cmpi(native(0)?, native(1)?, integer_comparison(operation.direction(), false), location)?,
+                    arith::cmpi(
+                        inputs[0].native()?,
+                        inputs[1].native()?,
+                        integer_comparison(operation.direction(), false),
+                        location,
+                    )?,
                 )?)],
                 KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => vec![inputs[0].clone()],
                 KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
                     let ArrayIrType::Array(input_type) = &input_types[0] else { unreachable!() };
                     let data_type = input_type.data_type();
-                    let range = operation.input_extent_range(data_type).ok_or_else(|| {
-                        unsupported(operation.name(), "no input scalar satisfies the declared dimension bounds")
+                    let range = operation.input_extent_range(data_type).ok_or_else(|| Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "no input scalar satisfies the declared dimension bounds".into(),
                     })?;
-                    let mut value = native(0)?;
+                    let mut value = inputs[0].native()?;
                     let unsigned = data_type.is_unsigned();
                     if data_type.bit_width() < 64 {
                         let wide = self.context.signless_integer_type(64);
@@ -934,6 +888,7 @@ impl<'c, 't> Lowering<'c, 't> {
                     {
                         let minimum = self.integer(block, *range.start() as i64)?;
                         let maximum = self.integer(block, *range.end() as i64)?;
+
                         let above = append(
                             block,
                             arith::cmpi(
@@ -943,6 +898,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                 location,
                             )?,
                         )?;
+
                         let below = append(
                             block,
                             arith::cmpi(
@@ -952,6 +908,7 @@ impl<'c, 't> Lowering<'c, 't> {
                                 location,
                             )?,
                         )?;
+
                         let valid = append(block, arith::andi(above, below, location)?)?;
 
                         // A zero-sized parallel grid still launches one inactive program. Keep validating the region,
@@ -959,6 +916,7 @@ impl<'c, 't> Lowering<'c, 't> {
                         if !empty_grid {
                             block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
                         }
+
                         value = append(block, arith::select(valid, value, minimum, location)?)?;
                     }
                     vec![LoweringValue::Native(value)]
@@ -966,12 +924,12 @@ impl<'c, 't> Lowering<'c, 't> {
                 KernelOperation::Portable(ArrayIrOperation::DimensionSize(_)) => {
                     // The verified operand can refine a symbolic dimension in the original declaration.
                     let ArrayIrType::Dimension(output) = &output_types[0] else { unreachable!() };
-                    let extent = output.extent().ok_or_else(|| {
-                        unsupported(DIMENSION_SIZE_OPERATION_NAME, "dynamic dimensions require specialization")
+                    let extent = output.extent().ok_or_else(|| Error::Unsupported {
+                        operation: DIMENSION_SIZE_OPERATION_NAME,
+                        reason: "dynamic dimensions require specialization".into(),
                     })?;
                     vec![LoweringValue::Native(self.integer(block, extent as i64)?)]
                 }
-
                 KernelOperation::Portable(ArrayIrOperation::ReferenceRead(_))
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
@@ -987,32 +945,35 @@ impl<'c, 't> Lowering<'c, 't> {
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
                     // A write has no outputs, so the previous value binds only the old value of a swap.
-                    vec![LoweringValue::Native(std::mem::replace(&mut self.windows[window].value, native(1)?))]
+                    vec![LoweringValue::Native(std::mem::replace(&mut self.windows[window].value, inputs[1].native()?))]
                 }
-
-                // Empty grids skip promotion. A nested region can still yield a swap result, so bind an unobservable
-                // value of the right type without issuing a load or store.
-                KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) if empty_grid => vec![inputs[1].clone()],
+                KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) if empty_grid => {
+                    // Empty grids skip promotion. A nested region can still yield a swap result, so bind an
+                    // unobservable value of the right type without issuing a load or store.
+                    vec![inputs[1].clone()]
+                }
                 KernelOperation::MaskedSwap(_) if empty_grid => vec![inputs[3].clone()],
                 KernelOperation::Portable(ArrayIrOperation::ReferenceWrite(_))
                 | KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_)) => {
                     // Admission promotes or rejects every window whose swap has a used old value, so a swap through
                     // memory is a store whose dead old value is never bound.
-                    self.write(block, inputs[0].reference()?, native(1)?, None)?;
+                    self.write(block, inputs[0].reference()?, inputs[1].native()?, None)?;
                     vec![]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_))
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
                     let reference = inputs[0].reference()?;
-                    let update = self.update(block, operation.name(), reference, native(1)?, &input_types[1])?;
+                    let update =
+                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
                     let sum = append(block, arith::addf(self.windows[window].value, update, location)?)?;
                     self.windows[window].value = sum;
                     vec![]
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAddUpdate(_)) => {
                     let reference = inputs[0].reference()?;
-                    let update = self.update(block, operation.name(), reference, native(1)?, &input_types[1])?;
+                    let update =
+                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
                     let (pointer, valid) = self.pointers(block, reference)?;
                     let zero = append(
                         block,
@@ -1029,7 +990,8 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 KernelOperation::Portable(ArrayIrOperation::ReferenceAtomicAddUpdate(_)) => {
                     let reference = inputs[0].reference()?;
-                    let update = self.update(block, operation.name(), reference, native(1)?, &input_types[1])?;
+                    let update =
+                        self.update(block, operation.name(), reference, inputs[1].native()?, &input_types[1])?;
                     let (pointer, valid) = self.pointers(block, reference)?;
                     block.append_operation(tt::atomic_rmw(
                         tt::RmwOp::FloatAdd,
@@ -1043,7 +1005,6 @@ impl<'c, 't> Lowering<'c, 't> {
                     )?)?;
                     vec![]
                 }
-
                 KernelOperation::TileLoad(_) | KernelOperation::TileStore(_) => {
                     let (shape, proof) = match operation {
                         KernelOperation::TileLoad(load) => {
@@ -1054,18 +1015,21 @@ impl<'c, 't> Lowering<'c, 't> {
                         }
                         _ => unreachable!(),
                     };
+
                     proof.map_err(|error| match error {
                         TileLoadWindowError::Type(error) => Error::Type(error),
-                        TileLoadWindowError::Unproven { reason } => unsupported(operation.name(), reason),
+                        TileLoadWindowError::Unproven { reason } => {
+                            Error::Unsupported { operation: operation.name(), reason: reason.into() }
+                        }
                     })?;
 
                     let mut reference = inputs[0].reference()?.clone();
                     reference.shape = shape.to_vec();
                     for (axis, start) in reference.starts.iter_mut().enumerate() {
-                        *start = append(block, arith::addi(*start, native(axis + 1)?, location)?)?;
+                        *start = append(block, arith::addi(*start, inputs[axis + 1].native()?, location)?)?;
                     }
 
-                    let value = native(inputs.len() - 1)?;
+                    let value = inputs[inputs.len() - 1].native()?;
                     if matches!(operation, KernelOperation::TileStore(_)) {
                         self.write(block, &reference, value, None)?;
                         vec![]
@@ -1074,44 +1038,47 @@ impl<'c, 't> Lowering<'c, 't> {
                         vec![LoweringValue::Native(self.read(block, &reference, None, other)?)]
                     }
                 }
-
                 KernelOperation::MaskedLoad(_) if let Some(window) = self.promoted(inputs[0].reference()?) => {
-                    let mask = self.intersect_mask(block, inputs[0].reference()?, native(1)?)?;
+                    let mask = self.intersect_mask(block, inputs[0].reference()?, inputs[1].native()?)?;
                     let value = self.windows[window].value;
-                    vec![LoweringValue::Native(append(block, arith::select(mask, value, native(2)?, location)?)?)]
+                    vec![LoweringValue::Native(append(
+                        block,
+                        arith::select(mask, value, inputs[2].native()?, location)?,
+                    )?)]
                 }
                 KernelOperation::MaskedLoad(_) => {
                     vec![LoweringValue::Native(self.read(
                         block,
                         inputs[0].reference()?,
-                        Some(native(1)?),
-                        native(2)?,
+                        Some(inputs[1].native()?),
+                        inputs[2].native()?,
                     )?)]
                 }
                 KernelOperation::MaskedStore(_) | KernelOperation::MaskedSwap(_)
                     if let Some(window) = self.promoted(inputs[0].reference()?) =>
                 {
                     // The old value of a masked swap takes `other` outside the mask, like a masked load.
-                    let mask = self.intersect_mask(block, inputs[0].reference()?, native(2)?)?;
+                    let mask = self.intersect_mask(block, inputs[0].reference()?, inputs[2].native()?)?;
                     let previous = self.windows[window].value;
                     let old = match instruction.operation() {
                         KernelOperation::MaskedSwap(_) => vec![LoweringValue::Native(append(
                             block,
-                            arith::select(mask, previous, native(3)?, location)?,
+                            arith::select(mask, previous, inputs[3].native()?, location)?,
                         )?)],
                         _ => vec![],
                     };
-                    self.windows[window].value = append(block, arith::select(mask, native(1)?, previous, location)?)?;
+                    self.windows[window].value =
+                        append(block, arith::select(mask, inputs[1].native()?, previous, location)?)?;
                     old
                 }
                 KernelOperation::MaskedStore(_) => {
-                    self.write(block, inputs[0].reference()?, native(1)?, Some(native(2)?))?;
+                    self.write(block, inputs[0].reference()?, inputs[1].native()?, Some(inputs[2].native()?))?;
                     vec![]
                 }
                 KernelOperation::MaskedSwap(_) => {
                     // Admission promotes or rejects every window whose swap has a used old value, so a masked swap
                     // through memory is a masked store whose dead old value is never bound.
-                    self.write(block, inputs[0].reference()?, native(1)?, Some(native(2)?))?;
+                    self.write(block, inputs[0].reference()?, inputs[1].native()?, Some(inputs[2].native()?))?;
                     vec![]
                 }
                 KernelOperation::WindowMask(operation) => {
@@ -1123,7 +1090,6 @@ impl<'c, 't> Lowering<'c, 't> {
                     }
                     vec![LoweringValue::Native(self.validity(block, inputs[0].reference()?)?.1)]
                 }
-
                 KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
                     let branches =
                         [region.with_id(instruction.regions()[0])?, region.with_id(instruction.regions()[1])?];
@@ -1132,20 +1098,27 @@ impl<'c, 't> Lowering<'c, 't> {
                 KernelOperation::Portable(ArrayIrOperation::While(operation)) => {
                     let bound =
                         operation.iteration_bound().filter(|bound| *bound <= i64::MAX as usize).ok_or_else(|| {
-                            unsupported(WHILE_OPERATION_NAME, "requires a finite signed 64-bit iteration bound")
+                            Error::Unsupported {
+                                operation: WHILE_OPERATION_NAME,
+                                reason: "requires a finite signed 64-bit iteration bound".into(),
+                            }
                         })?;
                     let condition = region.with_id(instruction.regions()[0])?;
                     let body = region.with_id(instruction.regions()[1])?;
                     self.bounded_while(block, condition, body, &inputs, bound as i64, empty_grid)?
                 }
                 operation => {
-                    return Err(unsupported(operation.name(), "operation is outside the portable Triton subset"));
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "operation is outside the portable Triton subset".into(),
+                    });
                 }
             };
 
             for (id, result) in instruction.outputs().iter().zip(results) {
                 values[id.index()] = Some(result);
             }
+
             Ok(())
         };
 
@@ -1158,9 +1131,10 @@ impl<'c, 't> Lowering<'c, 't> {
             .output_ids()
             .iter()
             .map(|id| {
-                values[id.index()]
-                    .clone()
-                    .ok_or_else(|| unsupported("kernel_call", "expected a bound region output"))
+                values[id.index()].clone().ok_or_else(|| Error::Unsupported {
+                    operation: "kernel_call",
+                    reason: "expected a bound region output".into(),
+                })
             })
             .collect()
     }
@@ -1223,10 +1197,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     results.push(then_output.clone());
                 }
                 _ => {
-                    return Err(unsupported(
-                        CONDITION_OPERATION_NAME,
-                        "branch reference outputs must denote the same window",
-                    ));
+                    return Err(Error::Unsupported {
+                        operation: CONDITION_OPERATION_NAME,
+                        reason: "branch reference outputs must denote the same window".into(),
+                    });
                 }
             }
         }
@@ -1235,6 +1209,7 @@ impl<'c, 't> Lowering<'c, 't> {
             window.value = operation.result(position)?.as_ref();
             position += 1;
         }
+
         Ok(results)
     }
 
@@ -1250,7 +1225,10 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<Vec<LoweringValue<'c, 't>>, Error> {
         let predicate = &condition_region.atoms()[condition_region.output_ids()[0].index()];
         if predicate.r#type().is_batched_while_predicate() {
-            return Err(unsupported(WHILE_OPERATION_NAME, "batched loop predicates require per-item state masking"));
+            return Err(Error::Unsupported {
+                operation: WHILE_OPERATION_NAME,
+                reason: "batched loop predicates require per-item state masking".into(),
+            });
         }
         let location = self.location;
 
@@ -1285,6 +1263,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for (window, value) in self.windows.iter_mut().zip(&entering) {
             window.value = *value;
         }
+
         let mut condition = self.context.block_with_no_arguments();
         let predicate = self.region(&mut condition, condition_region, &before_values, empty_grid)?;
         let mut yielded = vec![predicate[0].native()?];
@@ -1312,6 +1291,7 @@ impl<'c, 't> Lowering<'c, 't> {
         for index in 0..entering.len() {
             forwarded.push(predicate.result(index + 1)?.as_ref());
         }
+
         forwarded.push(counter);
         before.append_operation(scf::condition(predicate.result(0)?.as_ref(), &forwarded, location)?)?;
 
@@ -1328,17 +1308,19 @@ impl<'c, 't> Lowering<'c, 't> {
                 (LoweringValue::Native(_), LoweringValue::Native(value)) => yielded.push(*value),
                 (LoweringValue::Reference(left), LoweringValue::Reference(right)) if left == right => {}
                 _ => {
-                    return Err(unsupported(
-                        WHILE_OPERATION_NAME,
-                        "loop-carried reference windows must remain unchanged",
-                    ));
+                    return Err(Error::Unsupported {
+                        operation: WHILE_OPERATION_NAME,
+                        reason: "loop-carried reference windows must remain unchanged".into(),
+                    });
                 }
             }
         }
 
         yielded.extend(self.windows.iter().map(|window| window.value));
+
         let counter = after.argument(types.len() - 1)?.as_ref();
         let one = self.integer(&mut after, 1)?;
+
         yielded.push(append(&mut after, arith::addi(counter, one, location)?)?);
         after.append_operation(scf::r#yield(&yielded, location)?)?;
 
@@ -1361,6 +1343,136 @@ impl<'c, 't> Lowering<'c, 't> {
             })
             .collect()
     }
+}
+
+/// Admits and constructs a complete native module without invoking a target compiler.
+pub(super) fn lower_for_target<'c, 't>(
+    context: &'c Context<'t>,
+    kernel: &VerifiedKernel<'_>,
+    target: &Target,
+    options: &Options,
+    schedule: &KernelSchedule,
+) -> Result<Lowered<'c, 't>, Error> {
+    let call = kernel.definition().operation();
+    if !call.prefetch_types().is_empty() {
+        return Err(Error::Unsupported {
+            operation: "kernel_call",
+            reason: "scalar prefetch must be specialized before Triton compilation".into(),
+        });
+    }
+    if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
+        return Err(Error::Unsupported {
+            operation: "kernel_call",
+            reason: "runtime checks in grid or block mappings require native failure propagation".into(),
+        });
+    }
+
+    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
+
+    context.load_dialect(DialectHandle::triton_tt()?)?;
+
+    if let Some(first) = barriers_before.iter().min() {
+        let instruction = kernel.definition().body().instruction(*first)?;
+        let barriers = DialectHandle::triton_ttg().map_err(|_| {
+            Error::Unsupported {
+                operation: instruction.operation().name(),
+                reason: "the linked native archive lacks TritonGPU barriers".into(),
+            }
+            .at_instruction(*first, instruction.provenance())
+        })?;
+        context.load_dialect(barriers)?;
+    }
+
+    context.load_dialect(DialectHandle::arith()?)?;
+    context.load_dialect(DialectHandle::scf()?)?;
+
+    let location = context.unknown_location();
+    let module = context.module(location)?;
+    let mut lowering = Lowering {
+        context,
+        location,
+        remaining: options.maximum_instructions(),
+        maximum_tile_elements: options.maximum_tile_elements(),
+        explicit_maximum: matches!(target, Target::Cuda { major: 10, minor: 0 }),
+        promotions,
+        barriers_before,
+        windows: Vec::new(),
+    };
+
+    lowering.charge(call.parameters().len() + call.grid().rank())?;
+    lowering.validate_scratch(kernel, schedule)?;
+
+    let mut parameter_types = Vec::new();
+    for parameter in call.parameters() {
+        let r#type = parameter.r#type().into_owned();
+        device_shape(&r#type, "parameter")?;
+        parameter_types.push(r#type);
+    }
+
+    let pointer_types = parameter_types
+        .iter()
+        .map(|parameter| {
+            let element = lowering.r#type(parameter.data_type(), &[])?;
+            Ok(context.triton_tt_pointer_type(element, 1)?)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let arguments = pointer_types.iter().map(|pointer| (*pointer, location)).collect::<Vec<_>>();
+    let mut block = context.block(&arguments);
+
+    let count = call
+        .grid()
+        .parallel_count()
+        .ok_or_else(|| Error::Unsupported { operation: "kernel_call", reason: "grid extents must be static".into() })?;
+    if count > i32::MAX as usize {
+        return Err(Error::Unsupported {
+            operation: "kernel_call",
+            reason: "parallel grid exceeds signed 32-bit launch bounds".into(),
+        });
+    }
+
+    let mut coordinate = append(
+        &mut block,
+        tt::get_program_id(tt::ProgramIdDim::X, context.signless_integer_type(32).as_ref(), location)?,
+    )?;
+    coordinate = append(&mut block, arith::extsi(coordinate, context.signless_integer_type(64), location)?)?;
+
+    // Sequential coordinates are placeholders until `Lowering::grid` binds them to loop induction variables.
+    let mut coordinates = vec![coordinate; call.grid().rank()];
+    for (index, axis) in call.grid().axes().iter().enumerate().rev() {
+        let Dimension::Static(extent) = axis.extent() else { unreachable!() };
+        if axis.execution() == GridExecution::Parallel {
+            let extent = lowering.integer(&mut block, (*extent).max(1) as i64)?;
+            coordinates[index] = append(&mut block, arith::remsi(coordinate, extent, location)?)?;
+            coordinate = append(&mut block, arith::divsi(coordinate, extent, location)?)?;
+        }
+    }
+
+    let active = lowering.boolean(&mut block, count != 0)?;
+    let pointers = (0..parameter_types.len())
+        .map(|index| block.argument(index).map(|argument| argument.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    lowering.grid(&mut block, kernel, &pointers, &mut coordinates, active, 0)?;
+    block.append_operation(tt::r#return(&[], location)?)?;
+
+    let signature = context.function_type(&pointer_types, &[] as &[TypeRef<'_, '_>]);
+    module.body()?.append_operation(tt::func(
+        "ryft_kernel",
+        signature.as_ref(),
+        Some("public"),
+        None,
+        None,
+        block.try_into()?,
+        location,
+    )?)?;
+
+    if !module.verify()? {
+        return Err(Error::Unsupported {
+            operation: "kernel_call",
+            reason: "constructed Triton module failed native verification".into(),
+        });
+    }
+
+    Ok(Lowered { module, grid: [count.max(1) as u32, 1, 1], parameter_types })
 }
 
 /// Appends one-result operations while preserving context-owned native lifetimes.
@@ -1392,42 +1504,46 @@ fn carried_values<'c, 't>(
 
 /// Checks logical shape and byte-offset bounds without applying tile limits to full global arrays.
 fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
-    let shape = r#type.static_shape().ok_or_else(|| unsupported("array", "static shapes are required"))?;
+    let shape = r#type
+        .static_shape()
+        .ok_or_else(|| Error::Unsupported { operation: "array", reason: "static shapes are required".into() })?;
     let bytes = ArrayAddressing::element_byte_width_for_data_type(r#type.data_type()).max(1);
     let mut count = 1usize;
     for extent in shape.dimensions() {
         if *extent > i32::MAX as usize {
-            return Err(unsupported("array", "array extents exceed signed 32-bit indexing"));
+            return Err(Error::Unsupported {
+                operation: "array",
+                reason: "array extents exceed signed 32-bit indexing".into(),
+            });
         }
-        count = count
-            .checked_mul(*extent)
-            .filter(|count| *count <= i64::MAX as usize / bytes)
-            .ok_or_else(|| unsupported("array", "array byte offsets exceed signed 64-bit indexing"))?;
+        count = count.checked_mul(*extent).filter(|count| *count <= i64::MAX as usize / bytes).ok_or_else(|| {
+            Error::Unsupported { operation: "array", reason: "array byte offsets exceed signed 64-bit indexing".into() }
+        })?;
     }
     Ok(shape.dimensions().to_vec())
 }
 
 /// Bounds symbolic indexing so window-origin additions remain representable before masking.
 fn validate_dimension(r#type: &ryft_core::DimensionType) -> Result<(), Error> {
-    // Indirect tile indices can use the full U32 range before clipping. All offsets and products are I64, with each
+    // Indirect tile indices can use the full `U32` range before clipping. All offsets and products are `I64`, with each
     // checked dimension result validated independently before it becomes another operand.
     if r#type.bounds().upper().is_none_or(|upper| upper as u64 > u64::from(u32::MAX) + 1) {
-        return Err(unsupported("dimension", "dimension bounds must fit the unsigned 32-bit indexing domain"));
+        return Err(Error::Unsupported {
+            operation: "dimension",
+            reason: "dimension bounds must fit the unsigned 32-bit indexing domain".into(),
+        });
     }
     Ok(())
 }
 
-/// Preserves the canonical operation owner in admission diagnostics.
-fn unsupported(operation: &'static str, reason: &str) -> Error {
-    Error::Unsupported { operation, reason: reason.to_owned() }
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     use std::num::NonZeroUsize;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, ArraySliceAxis, Compare, ConditionOperation, Context as CoreContext, DimensionBounds,
         DimensionFromScalarOperation, DimensionSizeOperation, DimensionType, DimensionVariable, DotAlgorithm,
@@ -1436,7 +1552,7 @@ mod tests {
         ReferenceWrite, ReferenceWriteOperation, Shape, TypeError, WhileOperation,
     };
     use ryft_kernels::{
-        BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelContextExtension,
+        BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelContextExtension,
         KernelDefinition, KernelParameter, KernelParameterAccess, KernelReferenceTarget, MappingExpression,
         MaskedSwapOperation, ParameterWindow, TILE_LOAD_OPERATION_NAME, TileLoadOperation,
     };
@@ -1445,6 +1561,12 @@ mod tests {
     use ryft_mlir::dialects::triton::tt::{AtomicRmwOperation, DotOperation as TritonDotOperation, StoreOperation};
     use ryft_mlir::{OpRef, OperationRef, OperationResultRef, Region, WalkOrder, WalkResult};
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use ryft_kernels::KernelCompiler;
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    use crate::kernels::tests::native_targets;
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::kernels::{Artifact, Compiler};
 
     use super::*;
@@ -1730,7 +1852,7 @@ mod tests {
         negatives.store(values.swap_where(zeros::<f32>([128]), value < 0.0f32, 0.0));
     }
 
-    /// Rounds each exponential to F32 before accumulation in F64.
+    /// Rounds each exponential to `F32` before accumulation in `F64`.
     #[kernel(crate = "ryft_kernels")]
     fn nonpositive_exp_sum(
         #[input(data_type = F32, rank = 1)] input: &Array,
@@ -1741,7 +1863,7 @@ mod tests {
         output.store((exponentials as f64).reduce_sum([0]) as f32);
     }
 
-    /// Reads a whole private F32 window after an ordinary write.
+    /// Reads a whole private `F32` window after an ordinary write.
     #[kernel(crate = "ryft_kernels")]
     fn scratch_copy(
         #[input(data_type = F32, rank = 1)] input: &Array,
@@ -2022,8 +2144,8 @@ mod tests {
     }
 
     /// Builds the dot precision fixture, which multiplies its two 32×32 inputs with `operation`, and returns it
-    /// together with the inputs `1.0009765625 · I` and `I`, where `1.0009765625 = 1 + 2⁻¹⁰` is exact in F32 and
-    /// TensorFloat-32 and rounds to 1 in BF16.
+    /// together with the inputs `1.0009765625 · I` and `I`, where `1.0009765625 = 1 + 2⁻¹⁰` is exact in `F32` and
+    /// `TensorFloat-32` and rounds to 1 in `BF16`.
     fn dot_definition(operation: DotOperation) -> (KernelDefinition, Vec<Array>) {
         let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
         let call = KernelCallOperation::new(
@@ -2118,7 +2240,7 @@ mod tests {
         let asynchronous = async_copy::definition(&r#type).unwrap();
         let context = Context::new();
 
-        // The 67 F32 elements occupy 268 bytes. Aligning the copy destination to 16 bytes rounds this up to 272.
+        // The 67 `F32` elements occupy 268 bytes. Aligning the copy destination to 16 bytes rounds this up to 272.
         for (definition, bytes) in [(&synchronous, 268), (&asynchronous, 272)] {
             assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input.clone()]));
             let module = lowered_module(definition);
@@ -2316,7 +2438,7 @@ mod tests {
         ] {
             let expected = values.iter().copied().filter(|x| *x <= 0.0).map(|x| f64::from(x.exp())).sum::<f64>() as f32;
             if values.len() == 3 {
-                // Both contributions are too small to change 1.0 individually when accumulated in F32.
+                // Both contributions are too small to change 1.0 individually when accumulated in `F32`.
                 assert_eq!(values.iter().map(|x| x.exp()).sum::<f32>(), 1.0);
                 assert_eq!(expected, 1.0 + f32::EPSILON);
             }
@@ -2417,6 +2539,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_lower_private_scratch_and_arithmetic_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -2437,26 +2560,29 @@ mod tests {
         ] {
             // The native bridge rejects unresolved device functions, including any external math dependencies.
             let kernel = definition.verify().unwrap();
-            let cuda = compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 }, &options, &schedule).unwrap();
-            assert_eq!(cuda.parameter_types().len(), 2);
-            let Artifact::Cuda(artifact) = cuda.artifact() else { panic!("expected a CUDA artifact") };
-            let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
-            assert!(!ptx.contains(".extern .func"));
-            if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
-                assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
+            for target in native_targets() {
+                let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+                assert_eq!(compiled.parameter_types().len(), 2);
+                match compiled.artifact() {
+                    #[cfg(feature = "cuda")]
+                    Artifact::Cuda(artifact) => {
+                        let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
+                        assert!(!ptx.contains(".extern .func"));
+                        if !validate_memory_ordering(&kernel).unwrap().barriers_before.is_empty() {
+                            assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
+                        }
+                    }
+                    #[cfg(feature = "rocm")]
+                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), 2),
+                }
             }
-            let rocm = compiler
-                .compile(&kernel, &Target::Rocm { architecture: "gfx942".into() }, &options, &schedule)
-                .unwrap();
-            let Artifact::Rocm(artifact) = rocm.artifact() else { panic!("expected a ROCm artifact") };
-            assert_eq!(artifact.parameter_count(), 2);
         }
     }
 
     #[test]
     fn test_lower_dot_precision() {
-        // The host default preserves the diagonal value, and Triton emits one IEEE F32 dot without converting its
-        // operands, which accumulates into an F32 tile.
+        // The host default preserves the diagonal value, and Triton emits one IEEE `F32` dot without converting its
+        // operands, which accumulates into an `F32` tile.
         let (definition, inputs) = dot_definition(DotOperation::matmul());
         assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![inputs[0].clone()]));
         let context = Context::new();
@@ -2475,7 +2601,7 @@ mod tests {
         assert!(operations(&lowered.module, "arith.truncf").is_empty());
         assert!(operations(&lowered.module, "tt.fp_to_fp").is_empty());
 
-        // Every request of full F32 precision computes that same dot.
+        // Every request of full `F32` precision computes that same dot.
         let module = lowered.module.to_string();
         for precision in [
             DotPrecision::from(DotInputPrecision::Highest),
@@ -2487,7 +2613,7 @@ mod tests {
             assert_eq!(lowered_module(&definition), module);
         }
 
-        // Rounding the operands to BF16 rounds the diagonal value to 1 on the host, which the IEEE dot would not.
+        // Rounding the operands to `BF16` rounds the diagonal value to 1 on the host, which the IEEE dot would not.
         let (definition, inputs) =
             dot_definition(DotOperation::matmul().with_precision(DotAlgorithmPreset::BF16_BF16_F32));
         assert_eq!(definition.interpret(inputs.clone(), 1), Ok(vec![inputs[1].clone()]));
@@ -3992,6 +4118,7 @@ mod tests {
         assert!(module.find("ttg.barrier").unwrap() < module.rfind("tt.load").unwrap());
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn test_lower_read_written_slice_native() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
@@ -4003,16 +4130,18 @@ mod tests {
         let options = Options::default();
         for stages in [1, 2, 3] {
             let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(stages).unwrap());
-            let cuda = compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 }, &options, &schedule).unwrap();
-            let Artifact::Cuda(artifact) = cuda.artifact() else { panic!("expected a CUDA artifact") };
-            let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
-            assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
-
-            let rocm = compiler
-                .compile(&kernel, &Target::Rocm { architecture: "gfx942".into() }, &options, &schedule)
-                .unwrap();
-            let Artifact::Rocm(artifact) = rocm.artifact() else { panic!("expected a ROCm artifact") };
-            assert_eq!(artifact.parameter_count(), 3);
+            for target in native_targets() {
+                let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
+                match compiled.artifact() {
+                    #[cfg(feature = "cuda")]
+                    Artifact::Cuda(artifact) => {
+                        let ptx = std::str::from_utf8(artifact.bytes()).unwrap();
+                        assert!(ptx.contains("bar.sync") || ptx.contains("barrier.sync"));
+                    }
+                    #[cfg(feature = "rocm")]
+                    Artifact::Rocm(artifact) => assert_eq!(artifact.parameter_count(), 3),
+                }
+            }
         }
     }
 
@@ -4268,14 +4397,14 @@ mod tests {
 
         // Bounds apply to the selected view `[5, 7, 9]` rather than to the whole source, so the window at element 2 of
         // that view fails even though it lies inside the source.
-        let slice = || vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
-        let definition = tile_load_definition(BoundaryPolicy::InBounds, 1, slice());
+        let slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 3, 1)] }];
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 1, slice.clone());
         assert_eq!(definition.interpret(vec![source.clone()], 1), Ok(vec![Array::vector(vec![7f32, 9.0]).unwrap()]));
         assert_eq!(
             lowered_module(&definition),
-            lowered_module(&tile_load_definition(BoundaryPolicy::Masked, 1, slice())),
+            lowered_module(&tile_load_definition(BoundaryPolicy::Masked, 1, slice.clone())),
         );
-        let definition = tile_load_definition(BoundaryPolicy::InBounds, 2, slice());
+        let definition = tile_load_definition(BoundaryPolicy::InBounds, 2, slice);
         assert_eq!(
             definition.interpret(vec![source.clone()], 1),
             Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 2, limit: 4, extent: 3 })),
