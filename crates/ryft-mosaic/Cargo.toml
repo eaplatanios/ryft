@@ -1,7 +1,7 @@
 [package]
 name = "ryft-mosaic"
 version = "0.0.1"
-description = "Mosaic GPU compiler for Ryft kernels."
+description = "Mosaic kernel loading, compilation, and execution support for Ryft."
 readme = "README.md"
 include = [
     "src/**/*",

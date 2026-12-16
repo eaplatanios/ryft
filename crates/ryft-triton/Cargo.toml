@@ -1,7 +1,7 @@
 [package]
 name = "ryft-triton"
 version = "0.0.1"
-description = "Direct Triton compilation for Ryft kernels."
+description = "Triton kernel loading, compilation, and execution support for Ryft."
 readme = "README.md"
 
 authors.workspace = true

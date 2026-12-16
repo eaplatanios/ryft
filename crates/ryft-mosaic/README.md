@@ -7,7 +7,7 @@
 ---
 
 <p align="center">
-  An Experimental Mosaic GPU Backend for Ryft Kernels
+  Mosaic kernel loading, compilation, and execution support for Ryft
 </p>
 
 ---
