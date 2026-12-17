@@ -26,8 +26,6 @@ pub use json::JsonHandler;
 pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler};
 pub use stateful::StatefulHandler;
 
-// TODO(eaplatanios): Review this module.
-
 /// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement
 /// [`CheckpointableSaver`] to write the value and [`CheckpointableLoader`] to read it.
 pub trait CheckpointableHandler {
@@ -42,6 +40,7 @@ pub trait CheckpointableHandler {
     ///
     /// An error leaves the checkpoint published. The primary still calls the remaining handlers and reports the first
     /// error.
+    #[inline]
     fn finalize(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
         let _ = directory;
         Ok(())
@@ -50,14 +49,14 @@ pub trait CheckpointableHandler {
 
 /// Writes a value of type `T` to its own directory in a checkpoint.
 pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
-    /// Writes `checkpointable` into `directory`. The primary process creates the directory first on file systems with
-    /// real directories. Publication can rename it, so avoid embedding its path in the saved data. Use
+    /// Writes `checkpointable` into `directory`. The primary process creates the directory first on file systems
+    /// with real directories. Publication can rename it, so avoid embedding its path in the saved data. Use
     /// [`CheckpointableHandler::finalize`] for work that needs the final path.
     ///
-    /// Every participating process calls this function with the same directory and its own `multiprocessing` settings.
-    /// Other processes may already be writing there. For a replicated value, let only the primary write.
-    /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`]. See
-    /// [`multiprocessing`](crate::multiprocessing) for the order of operations.
+    /// Every participating process calls this function with the same directory and its own `multiprocessing`
+    /// settings. Other processes may already be writing there. For a replicated value, let only the primary write.
+    /// [`ParameterizedHandler`] can also coordinate distributed writes through [`ParameterHandler::save_shards`].
+    /// See [`multiprocessing`](crate::multiprocessing) for the order of operations.
     ///
     /// # Errors
     ///
@@ -70,10 +69,10 @@ pub trait CheckpointableSaver<T: ?Sized>: CheckpointableHandler {
     ) -> Result<(), CheckpointError>;
 }
 
-/// Restores a named value from a checkpoint. Each handler determines what `Input` the caller supplies.
+/// Loads a named value from a checkpoint. Each handler determines what `Input` the caller supplies.
 ///
-/// [`ParameterizedHandler`] takes a parameterized structure of array types. [`JsonHandler`] takes `()` because the file
-/// describes the entire value. [`StatefulHandler`] takes a mutable reference to the object it will update.
+/// [`ParameterizedHandler`] takes a parameterized structure of array types. [`JsonHandler`] takes `()` because the
+/// file describes the entire value. [`StatefulHandler`] takes a mutable reference to the object it will update.
 pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     /// Result of restoring the value, or `()` if the handler updates an existing object in place.
     type Output;
@@ -86,6 +85,7 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
 }
 
+// TODO(eaplatanios): Why do we need `StatefulCheckpointable`, how does it relate to `Checkpointable`, and is it placed in the right location?
 /// An object that controls how to write and restore its own state. For example, a data loader can save its current
 /// position and resume from there without rebuilding the loader. Use [`StatefulHandler`] to include the object in a
 /// checkpoint.
