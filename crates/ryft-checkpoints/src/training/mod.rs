@@ -56,9 +56,9 @@ use crate::saving::timestamp_nanoseconds;
 use crate::synchronization::Worker;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointMetadata as PathCheckpointMetadata, CheckpointPath, CheckpointableLoader,
-    CheckpointableSaver, Checkpointables, Context, ParameterizedHandler, ParameterizedMetadata, PersistedCheckpointMetadata,
-    STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointables_metadata, load_checkpointable,
-    state_metadata,
+    CheckpointableSaver, Checkpointables, Context, ParameterizedHandler, ParameterizedMetadata,
+    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointables_metadata,
+    load_checkpointable, state_metadata,
 };
 
 pub mod preservation_policies;
@@ -486,12 +486,7 @@ impl<H> Checkpointer<H> {
     /// # Errors
     ///
     /// Propagates errors from [`Self::save_checkpointables`], including any error from the previous background save.
-    pub fn save<S: ?Sized>(
-        &mut self,
-        step: u64,
-        state: &S,
-        options: &SaveOptions,
-    ) -> Result<bool, CheckpointError>
+    pub fn save<S: ?Sized>(&mut self, step: u64, state: &S, options: &SaveOptions) -> Result<bool, CheckpointError>
     where
         H: CheckpointableSaver<S>,
     {

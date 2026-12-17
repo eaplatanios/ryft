@@ -5,8 +5,8 @@
 //! copy for training shares the underlying storage.
 //!
 //! [`Context::load_async`](crate::Context::load_async) and
-//! [`Checkpointer::load_async`](crate::training::Checkpointer::load_async) move the requested structure to a worker and
-//! return the restored state through an [`AsyncResponse`]. Values that cross the thread boundary must be [`Send`] and
+//! [`Checkpointer::load_async`](crate::training::Checkpointer::load_async) move the loader's input to a worker and
+//! return its output through an [`AsyncResponse`]. Values that cross the thread boundary must be [`Send`] and
 //! `'static`.
 //!
 //! Keep the response while you work. Call [`AsyncResponse::result`] when you need the outcome. A timed wait lets you

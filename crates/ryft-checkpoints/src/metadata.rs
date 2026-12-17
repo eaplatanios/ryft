@@ -440,8 +440,8 @@ impl ParameterizedMetadata {
         &self.custom_metadata
     }
 
-    /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a checkpoint written by
-    /// [`Context::save`](crate::Context::save), pass its `state` subdirectory.
+    /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a parameterized structure
+    /// saved with [`Context::save`](crate::Context::save), pass the checkpoint's `state` subdirectory.
     ///
     /// # Errors
     ///

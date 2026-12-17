@@ -30,7 +30,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ryft_checkpoints::{
-    ArrayFormat, CheckpointError, Context, ParameterHandler, ParameterizedHandler, SaveOptions, XlaArrayHandler, training,
+    ArrayFormat, CheckpointError, Context, ParameterHandler, ParameterizedHandler, SaveOptions, XlaArrayHandler,
+    training,
 };
 use ryft_core::{
     Array as HostArray, ArrayType, DataType, Differentiate, MeshAxis, MeshAxisType, Parameter, Parameterized,
@@ -364,7 +365,10 @@ impl<'o> Inkling2Trainer<'o> {
     /// [`ParameterizedHandler`] pairs a clone of the trainer's [`XlaArrayHandler`] with `array_format`. Use this
     /// context to create the [`training::Checkpointer`] for [`Self::save`] and [`Self::load`].
     #[inline]
-    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<ParameterizedHandler<XlaArrayHandler>> {
+    pub fn checkpoint_context(
+        &self,
+        array_format: Arc<dyn ArrayFormat>,
+    ) -> Context<ParameterizedHandler<XlaArrayHandler>> {
         Context::new(ParameterizedHandler::new(self.array_handler.clone(), array_format))
     }
 

@@ -1320,7 +1320,9 @@ mod tests {
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
     use crate::tests::RecordingFileSystem;
-    use crate::{CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler, ParameterizedMetadata};
+    use crate::{
+        CheckpointableLoader, CheckpointableSaver, HostArrayHandler, ParameterizedHandler, ParameterizedMetadata,
+    };
 
     use super::*;
 

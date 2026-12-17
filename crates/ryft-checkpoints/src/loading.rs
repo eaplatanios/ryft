@@ -58,7 +58,7 @@ impl<H> Context<H> {
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the thread cannot start. The response reports errors from [`Self::load`],
-    /// including a missing or unfinished checkpoint and a mismatch between `structure` and the stored arrays.
+    /// including a missing or unfinished checkpoint or an input that does not match the saved state.
     #[inline]
     pub fn load_async<P: Into<CheckpointPath>, Input>(
         &self,

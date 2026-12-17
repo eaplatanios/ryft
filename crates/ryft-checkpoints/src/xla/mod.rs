@@ -660,8 +660,8 @@ mod tests {
                 let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
 
                 // A six-byte readback can span rows or cross the boundary between two eight-byte Zarr chunks.
-                let context =
-                    Context::new(ParameterizedHandler::new(handler.clone(), format.clone())).with_multiprocessing_options(multiprocessing.clone());
+                let context = Context::new(ParameterizedHandler::new(handler.clone(), format.clone()))
+                    .with_multiprocessing_options(multiprocessing.clone());
                 let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
                 assert_eq!(save.result(Some(Duration::from_secs(30))), Ok(()));
 
@@ -743,8 +743,9 @@ mod tests {
             {
                 let path = directory.path().join("inconsistent");
                 let format = ZarrFormat::new().with_chunk_byte_size(Some([5, 15][index]));
-                let context = Context::new(ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(format)))
-                    .with_multiprocessing_options(multiprocessing.clone());
+                let context =
+                    Context::new(ParameterizedHandler::new(XlaArrayHandler::new(&session, mesh), Arc::new(format)))
+                        .with_multiprocessing_options(multiprocessing.clone());
                 let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
                     let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
@@ -805,7 +806,8 @@ mod tests {
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(10)));
             let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(5);
-            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(ZarrFormat::new()))).with_multiprocessing_options(processes);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(ZarrFormat::new())))
+                .with_multiprocessing_options(processes);
             assert_eq!(context.save(&path, &array, &SaveOptions::default()), Ok(()));
             assert_eq!(*barrier.bytes.lock().unwrap(), Some(0));
             assert_eq!(path.join("state/$/c/0/1/1").read(), Ok(vec![14, 15, 0, 0, 0, 0, 29, 30, 0, 0, 0, 0]));
@@ -845,7 +847,8 @@ mod tests {
                 .with_barrier(barrier.clone())
                 .with_barrier_timeout(Some(Duration::from_secs(5)));
             let handler = XlaArrayHandler::new(&session, mesh.clone());
-            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(TestFormat))).with_multiprocessing_options(processes);
+            let context = Context::new(ParameterizedHandler::new(handler, Arc::new(TestFormat)))
+                .with_multiprocessing_options(processes);
             context.save(&path, &array, &SaveOptions::default())
         };
         thread::scope(|scope| {
