@@ -1,26 +1,17 @@
-//! Measures how the reduction length affects a tiled matrix product. Each program multiplies one pair of matrices. Only
-//! the left operand is prefetched. The right operand and accumulation order are fixed.
+//! Matrix kernels, schedules and scalar references shared by the benchmark and the cross-adapter tests.
 
-use std::env;
 use std::num::NonZeroUsize;
 
-use serde_json::{Value, json};
-
-use ryft::kernels::{KernelCallContext, KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule};
-use ryft::mosaic::kernels::gpu::{Compiler, Error, Options};
-use ryft::xla::Array as DeviceArray;
+use ryft::kernels::{KernelDefinition, KernelSchedule};
 use ryft::{Array, ArrayType, DataType, Typed, bf16, kernel};
 
-use super::execution::{Backend, DeviceRunner, Program, run, sample_digest};
-use super::qualification::Sample;
-
 /// One schedule of the same product. Labels and resource reports use the kernel's const parameters.
-struct Variant {
-    name: &'static str,
-    definition: KernelDefinition,
-    window: usize,
-    stages: usize,
-    schedule: KernelSchedule,
+pub(super) struct Variant {
+    pub(super) name: &'static str,
+    pub(super) definition: KernelDefinition,
+    pub(super) window: usize,
+    pub(super) stages: usize,
+    pub(super) schedule: KernelSchedule,
 }
 
 impl Variant {
@@ -82,7 +73,7 @@ fn product<const WINDOW: usize, const STAGES: usize>(
 /// Keep the accumulator inside the loop. Unlike the grid version, the body can use the absolute contracting tile index
 /// and a final window can contain fewer than `WINDOW` complete tiles.
 #[kernel(grid(batch = left.shape()[0]), requires = left.shape()[1] == right.shape()[1])]
-fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
+pub(super) fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
     #[input(data_type = BF16, rank = 4, block = [1, TILES, 8, 16], index = [batch, 0, 0, 0])] left: &Array,
     #[input(data_type = BF16, rank = 4, block = [1, TILES, 16, 16], index = [batch, 0, 0, 0])] right: &Array,
     #[output(data_type = F32, shape = [left.shape()[0], 8, 16], block = [1, 8, 16], index = [batch, 0, 0])]
@@ -106,7 +97,7 @@ fn compact<const TILES: usize, const WINDOW: usize, const STAGES: usize>(
 
 /// Small signed integers keep every partial product and sum exact in `F32`. The second sample changes both operands and
 /// pads the last five contracting positions with zeroes in the left matrix only.
-fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
+pub(super) fn sample(batches: usize, tiles: usize, tail: bool) -> (Vec<Array>, Array) {
     let seed = usize::from(tail);
     let mut left = Vec::with_capacity(batches * tiles * 128);
     let mut right = Vec::with_capacity(batches * tiles * 256);
@@ -144,12 +135,12 @@ fn sample(batches: usize, tiles: usize, tail: bool) -> Sample {
     let left = Array::from_elements(ArrayType::new_static(DataType::BF16, [batches, tiles, 8, 16]), &left).unwrap();
     let right = Array::from_elements(ArrayType::new_static(DataType::BF16, [batches, tiles, 16, 16]), &right).unwrap();
     let output = Array::from_elements(ArrayType::new_static(DataType::F32, [batches, 8, 16]), &expected).unwrap();
-    Sample::new(vec![left, right], vec![output])
+    (vec![left, right], output)
 }
 
 /// Both drained and partially drained cases use identical kernels and differ only in requested buffering depth.
-fn variants<const TILES: usize>(sample: &Sample) -> Vec<Variant> {
-    let [left, right] = sample.inputs() else { unreachable!() };
+pub(super) fn variants<const TILES: usize>(inputs: &[Array]) -> Vec<Variant> {
+    let [left, right] = inputs else { unreachable!() };
     let (left, right) = (&left.r#type(), &right.r#type());
     let serial = KernelSchedule::default();
     let partial = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(2).unwrap());
@@ -181,133 +172,4 @@ fn variants<const TILES: usize>(sample: &Sample) -> Vec<Variant> {
     ]);
 
     variants
-}
-
-/// Check the result and every resident input bit for bit, including signed zeros.
-pub(super) fn check_product(program: &Program, inputs: &[DeviceArray], sample: &Sample) {
-    let (outputs, _) = program.invoke(inputs);
-    let [output] = outputs.as_slice() else { panic!("expected one product") };
-    let [expected] = sample.expected() else { unreachable!() };
-    assert!(output.copy_to_host_bytes().unwrap() == expected.storage_bytes(), "incorrect matrix product");
-    assert_eq!(inputs.len(), sample.inputs().len());
-    for (actual, original) in inputs.iter().zip(sample.inputs()) {
-        assert!(actual.copy_to_host_bytes().unwrap() == original.storage_bytes(), "matrix input changed");
-    }
-}
-
-/// Compile and reload each candidate once. A reverse run reverses compilation and call order.
-fn measure<const TILES: usize>(runner: &DeviceRunner, reverse: bool) {
-    let batches = 1024;
-    let samples = [false, true].map(|tail| sample(batches, TILES, tail));
-    let digest = sample_digest(&samples);
-    let mut variants = variants::<TILES>(&samples[0]);
-    if reverse {
-        variants.reverse();
-    }
-
-    let target = runner.mosaic_target();
-    let programs = variants
-        .into_iter()
-        .filter_map(|Variant { name, definition, window, stages, schedule }| {
-            let kernel = definition.verify().unwrap();
-            let requested_depth = schedule.buffering_depth().map_or(0, NonZeroUsize::get);
-
-            let compiled = match Compiler.compile(&kernel, &target, &Options::default(), &schedule) {
-                Err(KernelCompilationError::Compiler(Error::SharedMemory { required, maximum }))
-                    if window == TILES && TILES >= 32 && required > maximum =>
-                {
-                    let limit = json!({
-                        "tiles": TILES, "batches": batches, "variant": name, "reverse": reverse,
-                        "window": window, "stages": stages, "requested_depth": requested_depth,
-                        "required": required, "maximum": maximum,
-                    });
-                    eprintln!("\nmatrix_limit {limit}");
-                    return None;
-                }
-                result => result.unwrap(),
-            };
-
-            let report = Compiler.report(&kernel, &target, &Options::default(), &schedule);
-            let depth = report.effective_schedule().buffering_depth().map_or(0, NonZeroUsize::get);
-            let binding = runner.binding_for(&[&definition], schedule).unwrap();
-            let program = runner
-                .compile_inputs(name, definition.operation().input_types(), binding, |inputs| {
-                    inputs[0].context().call_kernel(&definition, &inputs)
-                })
-                .unwrap();
-            let inputs = program.upload_inputs(samples[0].inputs());
-
-            // Count the predicate and body of each loop once regardless of its trip count.
-            let instructions: usize =
-                definition.body().regions().iter().map(|region| region.instructions().len()).sum();
-
-            let record = json!({
-                "tiles": TILES, "batches": batches, "variant": name, "window": window, "stages": stages,
-                "requested_depth": requested_depth, "depth": depth, "instructions": instructions,
-                "samples_sha256": digest,
-                "module_bytes": compiled.module().len(), "shared_bytes": compiled.shared_memory_bytes(),
-                "artifact_bytes": program.artifact_bytes(), "compile_ns": program.compilation_duration().as_nanos(),
-                "reload_ns": program.reload_duration().as_nanos(), "temporary_bytes": program.scratch_bytes(),
-                "reverse": reverse, "poll_ns": null,
-            });
-
-            Some((program, inputs, record))
-        })
-        .collect::<Vec<_>>();
-
-    measure_products("matrix_scale", programs, &samples);
-}
-
-/// Alternate the first resident program in each round. Check each result before and after timing, then replace every
-/// input and check the same reloaded executable again before reporting its measurements.
-pub(super) fn measure_products(name: &str, programs: Vec<(Program, Vec<DeviceArray>, Value)>, samples: &[Sample; 2]) {
-    assert!(!programs.is_empty());
-    for (program, inputs, _) in &programs {
-        check_product(program, inputs, &samples[0]);
-    }
-
-    let mut times = vec![Vec::with_capacity(32); programs.len()];
-    for round in 0..36 {
-        for offset in 0..programs.len() {
-            let index = (round + offset) % programs.len();
-            let (program, inputs, _) = &programs[index];
-            let (_, elapsed) = program.invoke(inputs);
-            if round >= 4 {
-                times[index].push(elapsed.as_nanos());
-            }
-        }
-    }
-
-    for (program, inputs, _) in &programs {
-        check_product(program, inputs, &samples[0]);
-    }
-
-    for ((program, _, mut record), times) in programs.into_iter().zip(times) {
-        let replacement = program.upload_inputs(samples[1].inputs());
-        check_product(&program, &replacement, &samples[1]);
-        record["host_ns"] = json!(times);
-        eprintln!("\n{name} {record}");
-    }
-}
-
-#[test]
-fn test_scaling_on_cuda() {
-    let order = env::var("RYFT_KERNEL_MATRIX_SCALE").expect("missing matrix measurement order");
-    let reverse = match order.as_str() {
-        "forward" => false,
-        "reverse" => true,
-        _ => panic!("expected `forward` or `reverse`"),
-    };
-
-    let mut launched = false;
-    run(Backend::Mosaic, |runner| {
-        measure::<2>(runner, reverse);
-        measure::<4>(runner, reverse);
-        measure::<8>(runner, reverse);
-        measure::<16>(runner, reverse);
-        measure::<24>(runner, reverse);
-        measure::<32>(runner, reverse);
-        launched = true;
-    });
-    assert!(launched, "enable RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS=1 for matrix timings");
 }

@@ -2661,7 +2661,7 @@ mod tests {
         );
 
         // An output atom cannot claim an identity that is already in scope, because that would forge an equality
-        // between the sum and one of its operands.
+        // between the sum and one of its inputs.
         let mut invalid = wire.clone();
         invalid.regions[0].atoms[2] =
             SerializedAtom::Variable(SerializedArrayIrType::Dimension(SerializedDimension::Dynamic(0)));

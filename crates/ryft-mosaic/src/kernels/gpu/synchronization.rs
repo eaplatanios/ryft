@@ -1,0 +1,5056 @@
+//! GPU lowering records the communication it emits for a cooperative thread array (CTA) in a [`CtaSynchronization`].
+//! Each thread has an ordered sequence of [`SynchronizationEvent`]s. Each event names the [`InstructionId`] that
+//! emitted it. Calls to [`CtaSynchronization::record`] check participation and resolve static selections to physical
+//! byte ranges. Aliases must use the same canonical [`ValueId`].
+//!
+//! [`CtaSynchronization::simulate`] replays one CTA. [`CtaSynchronization::simulate_cluster`] replays a pair. In each
+//! round, every thread may execute one local operation. Local barriers match by site, kind and pending group count.
+//! Cluster barriers also match the source instruction. A round without progress is a deadlock. The trace records
+//! every participating thread in execution order, even for operations recorded once for the whole CTA.
+//!
+//! Asynchronous work reserves its operands until completion. Replay checks each access against those reservations and
+//! against the history of accesses by other threads. A CTA barrier publishes completed writes and clears their history.
+//! Pending copies retain their history so that a later wait alone cannot make them visible to a peer.
+//!
+//! Replay covers transfers, selected scratch reads, matrix operations and synchronization. Ordinary computation,
+//! packing writes and result stores remain lowering obligations. Portable verification and complete transport writes
+//! establish initialization. Lowering records both branches in sequence and one iteration of a loop. This requires
+//! uniform execution, drained copies at each region exit and publication before storage reuse on every path. A barrier
+//! recorded for another branch or a later iteration cannot establish that ordering.
+//!
+//! Each thread keeps at most eight committed `cp.async` groups in flight. A wait completes a FIFO prefix for that
+//! thread and a CTA barrier publishes the completed writes. The remaining groups retain their reservations across the
+//! barrier, so a later wait still requires a barrier for other threads. The simulator checks relative copy offsets and
+//! widths. Lowering must also prove the global and shared address spaces and base alignment. Refer to the
+//! [NVGPU copy contract](https://mlir.llvm.org/docs/Dialects/NVGPU/#nvgpudevice_async_copy-nvgpudeviceasynccopyop)
+//! and the [PTX memory model](https://docs.nvidia.com/cuda/parallel-thread-execution/#memory-consistency-model)
+//! for more information.
+//!
+//! TMA transaction barriers track the copy token and count the exact bytes transferred. A wait acquires the transfers
+//! of one generation for the waiting thread. A subsequent CTA barrier publishes that completion to the other threads.
+//! Other pending transfers keep their reservations across the CTA barrier. Reuse and invalidation require every thread
+//! to have acquired completion. The simulator distinguishes stale generations even when their native parity matches.
+//! Lowering checks address spaces, descriptors, swizzles and alignment and emits the TMA proxy fence.
+//!
+//! WGMMA requires all 128 threads of one warpgroup to reach the same fence, issue, commit and wait instructions. An
+//! ordinary read or write of the accumulator requires a new register fence before the next issue. The asynchronous
+//! proxy fence orders shared writes to the packed operands. A partial wait releases the oldest completed matrix groups.
+//! The remaining operands stay reserved across unrelated copy waits. All matrix work must finish before a CTA barrier.
+//! Canonical operand owners identify the packed storage. Lowering handles descriptor encoding and accumulation.
+//!
+//! The first warp allocates and releases tensor memory. The elected thread issues, commits and waits for matrix
+//! operations. A CTA barrier publishes each allocation and completed result. Allocation leaves the contents undefined,
+//! so accumulation requires a completed overwrite. Each completion token must be committed and waited on exactly once.
+//! Each warp loads its own checked selections. A CTA barrier must order those reads before an overwrite or release.
+//! Lowering emits the proxy and load fences.
+//!
+//! Cluster replay keeps each CTA's storage and pending resources separate. Each cluster barrier follows a local
+//! completion barrier. Distributed row copies involve both CTAs between these barriers. The simulator compares byte
+//! ranges to detect conflicting accesses to the same physical storage. A tensor instruction recorded in the elected CTA
+//! updates both allocation states. Each CTA acquires its own completion and reads its own half of the result rows.
+//! Shared scale copies initialize both destinations with a single issue in the elected CTA.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU32;
+use std::ops::Range;
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use ryft_core::{
+    ArrayAddressing, ArrayReferenceTransform, ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, InstructionId,
+    ProgramError, ReferenceAccessMode, ValueId,
+};
+
+use crate::kernels::gpu::{MAXIMUM_COPY_GROUPS, WGMMA_MAXIMUM_STAGES};
+
+/// Invalid communication, unsynchronized access or incomplete CTA progress.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
+pub enum SynchronizationError {
+    #[error("synchronization exceeds the supported {resource} limit {maximum}")]
+    Limit { resource: &'static str, maximum: usize },
+
+    #[error("thread {thread} is outside the declared CTA participant range 0..{participants}")]
+    Thread { thread: u32, participants: u32 },
+
+    #[error("memory event names unknown storage {} in {}", value.atom(), value.region())]
+    Storage { value: ValueId },
+
+    #[error("storage {} in {} has an unsupported static selection", value.atom(), value.region())]
+    Selection { value: ValueId },
+
+    #[error(transparent)]
+    Geometry(#[from] ProgramError),
+
+    #[error("async copy requires matching contiguous aligned 4-, 8-, or 16-byte selections")]
+    CopyAlignment,
+
+    #[error("synchronization does not support `{mode}` memory accesses")]
+    AccessMode { mode: ReferenceAccessMode },
+
+    #[error(
+        "thread {thread} at {instruction} accesses storage {} in {} before its async copy is waited",
+        value.atom(),
+        value.region(),
+    )]
+    PendingAccess { thread: u32, instruction: InstructionId, value: ValueId },
+
+    #[error(
+        "threads {first_thread} at {first} and {second_thread} at {second} race on storage {} in {}",
+        value.atom(),
+        value.region(),
+    )]
+    Race { value: ValueId, first_thread: u32, first: InstructionId, second_thread: u32, second: InstructionId },
+
+    #[error("barrier deadlock among participants {waiting:?}")]
+    Deadlock {
+        /// Thread, barrier site and instruction for each blocked participant.
+        waiting: Vec<(u32, usize, InstructionId)>,
+    },
+
+    #[error("cluster CTAs declare different participant counts ({first} and {second})")]
+    ClusterParticipants { first: u32, second: u32 },
+
+    #[error("cluster CTAs declare different storage for {} in {}", value.atom(), value.region())]
+    ClusterStorage { value: ValueId },
+
+    #[error("cluster barrier deadlock among participants {waiting:?}")]
+    ClusterDeadlock {
+        /// Block, thread, barrier site and instruction for each blocked participant.
+        waiting: Vec<(u32, u32, usize, InstructionId)>,
+    },
+
+    #[error("cluster copy at {instruction} {reason}")]
+    ClusterCopy { instruction: InstructionId, reason: &'static str },
+
+    #[error(
+        "cluster CTA {first_block} thread {first_thread} and CTA {second_block} thread {second_thread} \
+         race on {} in {} at {instruction}",
+        value.atom(),
+        value.region(),
+    )]
+    ClusterRace {
+        instruction: InstructionId,
+        value: ValueId,
+        first_block: u32,
+        first_thread: u32,
+        second_block: u32,
+        second_thread: u32,
+    },
+
+    #[error("thread {thread} reaches barrier {site} at {instruction} before its async copies are waited")]
+    PendingBarrier { instruction: InstructionId, thread: u32, site: usize },
+
+    #[error("barrier at {instruction} {reason}")]
+    Barrier { instruction: InstructionId, reason: &'static str },
+
+    #[error("copy at {instruction} {reason}")]
+    Copy { instruction: InstructionId, reason: &'static str },
+
+    #[error("warpgroup at {instruction} {reason}")]
+    Wgmma { instruction: InstructionId, reason: &'static str },
+
+    #[error("tensor memory resource {} in {} at {instruction} {reason}", value.atom(), value.region())]
+    TensorMemory { value: ValueId, instruction: InstructionId, reason: &'static str },
+
+    #[error("transaction barrier {} in {} at {instruction} {reason}", barrier.atom(), barrier.region())]
+    TransactionBarrier { barrier: ValueId, instruction: InstructionId, reason: &'static str },
+
+    #[error("transaction barrier deadlock among participants {waiting:?}")]
+    TransactionDeadlock {
+        /// Thread, barrier owner, generation and instruction for each blocked participant.
+        waiting: Vec<(u32, ValueId, u64, InstructionId)>,
+    },
+
+    #[error(
+        "transaction barrier {} in {} initialized at {instruction} exits without invalidation",
+        barrier.atom(),
+        barrier.region(),
+    )]
+    TransactionExit { instruction: InstructionId, barrier: ValueId },
+
+    #[error("thread {thread} exits with {copies} uncompleted async copies starting at {instruction}")]
+    PendingExit { instruction: InstructionId, thread: u32, copies: usize },
+}
+
+impl SynchronizationError {
+    /// Returns the instruction responsible for a replay failure. For a deadlock, this is the first blocked
+    /// participant's instruction. Recording errors without an explicit instruction belong to the caller's event.
+    pub fn instruction(&self) -> Option<InstructionId> {
+        match self {
+            Self::Limit { .. }
+            | Self::Thread { .. }
+            | Self::Storage { .. }
+            | Self::Selection { .. }
+            | Self::Geometry(_)
+            | Self::CopyAlignment
+            | Self::AccessMode { .. }
+            | Self::ClusterParticipants { .. }
+            | Self::ClusterStorage { .. } => None,
+            Self::Race { second, .. } => Some(*second),
+            Self::Deadlock { waiting } => waiting.first().map(|entry| entry.2),
+            Self::ClusterDeadlock { waiting } => waiting.first().map(|entry| entry.3),
+            Self::TransactionDeadlock { waiting } => waiting.first().map(|entry| entry.3),
+            Self::PendingAccess { instruction, .. }
+            | Self::ClusterCopy { instruction, .. }
+            | Self::ClusterRace { instruction, .. }
+            | Self::PendingBarrier { instruction, .. }
+            | Self::Barrier { instruction, .. }
+            | Self::Copy { instruction, .. }
+            | Self::Wgmma { instruction, .. }
+            | Self::TensorMemory { instruction, .. }
+            | Self::TransactionBarrier { instruction, .. }
+            | Self::TransactionExit { instruction, .. }
+            | Self::PendingExit { instruction, .. } => Some(*instruction),
+        }
+    }
+}
+
+/// One communication operation emitted for a particular CTA thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SynchronizationEvent {
+    /// Read or write through a canonical static transform of a buffer owned by lowering.
+    Access {
+        /// Canonical owner of the buffer, shared by all aliases.
+        value: ValueId,
+
+        /// Static selection of the elements this thread accesses in the buffer.
+        transform: ArrayReferenceTransform,
+
+        /// Access to the selected elements, either [`ReferenceAccessMode::Read`] or [`ReferenceAccessMode::Write`].
+        mode: ReferenceAccessMode,
+    },
+
+    /// One native `cp.async` transfer, pending until its committed group is waited.
+    AsyncCopy {
+        /// Global buffer owner and aligned, contiguous selection of 4, 8 or 16 bytes to read.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and contiguous selection of the same size, aligned to the transfer width.
+        destination: (ValueId, ArrayReferenceTransform),
+    },
+
+    /// Commits the issuing thread's preceding uncommitted transfers, including an empty group.
+    CommitGroup,
+
+    /// Completes the oldest committed groups, leaving up to seven newer groups outstanding.
+    WaitGroup {
+        /// Maximum number of committed copy groups this thread may leave pending, from 0 through 7.
+        remaining: usize,
+    },
+
+    /// Publishes preceding generic shared writes to the asynchronous proxy in every warpgroup thread.
+    AsyncProxyFence,
+
+    /// Orders prior accesses to the accumulator registers before asynchronous WGMMA accesses.
+    WgmmaFence {
+        /// Canonical owner of the accumulator registers covered by the fence.
+        accumulator: ValueId,
+    },
+
+    /// Issues one collective matrix operation using the canonical operands and accumulator owner.
+    WgmmaIssue {
+        /// Canonical owner of the entire accumulator written by the warpgroup.
+        accumulator: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input for this contraction group.
+        left: (ValueId, ArrayReferenceTransform),
+
+        /// Buffer owner and static selection of the right-hand side input for this contraction group.
+        right: (ValueId, ArrayReferenceTransform),
+    },
+
+    /// Commits preceding collectively issued matrix operations as one FIFO group.
+    WgmmaCommit,
+
+    /// Completes oldest committed groups until at most `remaining` groups are outstanding.
+    WgmmaWait {
+        /// Maximum number of committed matrix groups the warpgroup may leave pending, from 0 through 7.
+        remaining: usize,
+    },
+
+    /// Allocates one canonical tensor memory root collectively in threads 0 through 31.
+    AllocateTensorMemory {
+        /// Canonical owner of the new allocation, whose contents are initially undefined.
+        value: ValueId,
+    },
+
+    /// Issues one logical matrix operation and its canonical completion token from the elected thread. Both
+    /// scale operands may read the same allocation. Neither may alias the destination.
+    IssueTensorMemory {
+        /// Unique completion token used to commit this operation and wait for its result.
+        token: ValueId,
+
+        /// Tensor memory allocation that holds the accumulator.
+        destination: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input.
+        left: (ValueId, ArrayReferenceTransform),
+
+        /// Buffer owner and static selection of the right-hand side input.
+        right: (ValueId, ArrayReferenceTransform),
+
+        /// Whether to add the product to the initialized accumulator. If `false`, the product overwrites it.
+        accumulate: bool,
+
+        /// Two scale allocations in input order, or an empty vector for an unscaled product.
+        scales: Vec<ValueId>,
+    },
+
+    /// Copies shared scale storage into tensor memory under a canonical completion token.
+    CopyTensorMemory {
+        /// Unique completion token used to commit this copy and wait for the scales.
+        token: ValueId,
+
+        /// Shared buffer owner and static selection of the scales to read.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Tensor memory allocation to fill with the selected scales.
+        destination: ValueId,
+    },
+
+    /// Issues one two-CTA matrix instruction from CTA zero, retaining each CTA's actual operand selections.
+    IssueTensorMemoryCluster {
+        /// Completion token that CTA zero commits once. Both CTAs wait on it.
+        token: ValueId,
+
+        /// Canonical owner of the accumulator, with a separate allocation in each CTA.
+        destination: ValueId,
+
+        /// Buffer owner and static selection of the left-hand side input for each CTA, indexed by CTA rank.
+        left: [(ValueId, ArrayReferenceTransform); 2],
+
+        /// Buffer owner and static selection of the right-hand side input for each CTA, indexed by CTA rank.
+        right: [(ValueId, ArrayReferenceTransform); 2],
+
+        /// Whether to add the product to each CTA's initialized rows. If `false`, the product overwrites those rows.
+        accumulate: bool,
+
+        /// Two scale allocation IDs in input order, or an empty vector for an unscaled product. Each CTA resolves
+        /// the IDs in its own tensor memory.
+        scales: Vec<ValueId>,
+    },
+
+    /// One elected thread issues the copy. Each CTA reads its own shared scales into local tensor memory.
+    CopyTensorMemoryCluster {
+        /// Completion token that CTA zero commits once. Both CTAs wait on it.
+        token: ValueId,
+
+        /// Buffer owner and static selection applied to each CTA's own shared scales.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Canonical owner of the tensor memory allocation that receives the scales in each CTA.
+        destination: ValueId,
+    },
+
+    /// Multicasts completion of a cluster issue or scale copy to both local hardware barriers.
+    CommitTensorMemoryCluster {
+        /// Completion token of the matrix operation or scale copy issued on behalf of both CTAs.
+        token: ValueId,
+    },
+
+    /// Attaches one local issue or scale copy to its hardware barrier exactly once.
+    CommitTensorMemory {
+        /// Completion token of the matrix operation or scale copy issued by this CTA.
+        token: ValueId,
+    },
+
+    /// Acquires a committed tensor memory completion in the elected thread before CTA publication.
+    WaitTensorMemory {
+        /// Committed token whose completion this CTA acquires.
+        token: ValueId,
+    },
+
+    /// Reads this thread's tensor memory selection as part of a uniform load by the entire CTA.
+    LoadTensorMemory {
+        /// Canonical owner of the tensor memory allocation to read.
+        value: ValueId,
+
+        /// Static selection read by this thread. In a cluster the selection must lie within this CTA's rows.
+        transform: ArrayReferenceTransform,
+    },
+
+    /// Releases a completed allocation collectively in threads 0 through 31.
+    ReleaseTensorMemory {
+        /// Canonical owner of the tensor memory allocation to release.
+        value: ValueId,
+    },
+
+    /// Initializes a transaction barrier owned by a canonical copy token. Record the issuing thread only.
+    InitializeBarrier {
+        /// Copy token that identifies the transaction barrier across all generations.
+        barrier: ValueId,
+
+        /// Positive number of arrivals required for each generation to complete.
+        arrival_count: u32,
+    },
+
+    /// Arrives once and adds the exact expected transfer bytes to the current barrier generation.
+    ArriveExpectTransaction {
+        /// Copy token identifying the transaction barrier that receives this arrival.
+        barrier: ValueId,
+
+        /// Number of bytes this arrival adds to the total expected for the current generation.
+        bytes: usize,
+    },
+
+    /// Issues a TMA transfer whose completion counts toward the current transaction barrier generation.
+    TmaCopy {
+        /// Copy token identifying the transaction barrier that tracks the transferred bytes.
+        barrier: ValueId,
+
+        /// Global buffer owner and nonempty static selection to read.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and static selection with the same byte count as the source.
+        destination: (ValueId, ArrayReferenceTransform),
+    },
+
+    /// Acquires one completed generation for this thread. Native parity is the low bit of `generation`.
+    WaitBarrier {
+        /// Copy token identifying the transaction barrier to wait on.
+        barrier: ValueId,
+
+        /// Zero-based generation to acquire. The full count distinguishes stale waits with the same parity.
+        generation: u64,
+    },
+
+    /// Invalidates a completed barrier after completion has been acquired by the declared CTA.
+    InvalidateBarrier {
+        /// Copy token identifying the transaction barrier to invalidate.
+        barrier: ValueId,
+    },
+
+    /// CTA rendezvous at a native barrier site, shared by every participating thread.
+    Barrier {
+        /// Identifier of the barrier site that all threads in this CTA must reach.
+        site: usize,
+    },
+
+    /// Publishes completed writes while preserving exactly the same number of pending groups per thread.
+    PipelineBarrier {
+        /// Identifier of the barrier site that all threads in this CTA must reach.
+        site: usize,
+
+        /// Exact number of committed copy groups each thread must leave pending, from 1 through 8.
+        remaining: usize,
+    },
+
+    /// Copies this thread's shared selection from the named peer CTA into local shared storage. Every CTA thread
+    /// participates at the same instruction, immediately between cluster publication barriers.
+    DistributedCopy {
+        /// Rank of the other CTA in the cluster, either 0 or 1.
+        source_block: u32,
+
+        /// Shared buffer owner and contiguous selection to read in the peer CTA.
+        source: (ValueId, ArrayReferenceTransform),
+
+        /// Shared buffer owner and contiguous selection of the same size to write in this CTA.
+        destination: (ValueId, ArrayReferenceTransform),
+    },
+
+    /// Rendezvous with the peer CTA after the preceding local completion barrier.
+    ClusterBarrier {
+        /// Barrier site identifier that must match across both CTAs along with the issuing instruction.
+        site: usize,
+    },
+}
+
+impl SynchronizationEvent {
+    /// Returns the allocation and number of participating threads in a tensor memory collective.
+    fn tensor_collective(&self) -> Option<(ValueId, usize)> {
+        match self {
+            Self::AllocateTensorMemory { value } | Self::ReleaseTensorMemory { value } => Some((*value, 32)),
+            Self::LoadTensorMemory { value, .. } => Some((*value, 128)),
+            _ => None,
+        }
+    }
+
+    /// Whether this event requires the entire warpgroup to execute one instruction.
+    fn is_wgmma(&self) -> bool {
+        matches!(
+            self,
+            Self::AsyncProxyFence
+                | Self::WgmmaFence { .. }
+                | Self::WgmmaIssue { .. }
+                | Self::WgmmaCommit
+                | Self::WgmmaWait { .. },
+        )
+    }
+}
+
+/// The communication events for one CTA, excluded from portable kernel identity. Record the actual events of each
+/// thread in order. To check storage reuse in a specific loop trace, include each iteration of interest.
+#[derive(Clone, Debug)]
+pub struct CtaSynchronization {
+    /// Declared target CTA membership.
+    participants: NonZeroU32,
+
+    /// Canonical types of all global and shared transport buffers.
+    storage: HashMap<ValueId, ArrayType>,
+
+    /// Checked operations. Each uniform event has one shared record.
+    records: Vec<RecordedEvent>,
+
+    /// Indices of records in execution order for each thread.
+    events: Vec<Vec<usize>>,
+
+    /// Replay budget consumed by individual and uniform events.
+    cost: usize,
+
+    /// Total recorded event count, bounded before growth.
+    event_count: usize,
+}
+
+impl CtaSynchronization {
+    /// Declares a CTA of at most 1,024 threads with statically addressable storage. The simulator validates relative
+    /// byte ranges. Lowering must establish the alignment of each allocation's base address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SynchronizationError::Limit`] for more than 1,024 participants or [`SynchronizationError::Geometry`]
+    /// for an array without valid static addressing.
+    pub fn new(participants: NonZeroU32, storage: HashMap<ValueId, ArrayType>) -> Result<Self, SynchronizationError> {
+        if participants.get() > 1024 {
+            return Err(SynchronizationError::Limit { resource: "participant", maximum: 1024 });
+        }
+
+        for r#type in storage.values() {
+            ArrayAddressing::new(r#type.clone())?;
+        }
+
+        Ok(Self {
+            participants,
+            storage,
+            records: vec![],
+            cost: 0,
+            events: vec![vec![]; participants.get() as usize],
+            event_count: 0,
+        })
+    }
+
+    /// Returns the declared CTA participant count.
+    #[inline]
+    pub fn participants(&self) -> NonZeroU32 {
+        self.participants
+    }
+
+    /// Returns whether any thread has communicated since the last CTA barrier.
+    pub(super) fn needs_barrier(&self) -> bool {
+        self.events.iter().any(|events| {
+            events.last().is_some_and(|index| {
+                let event = &self.records[*index].operation.1;
+                !matches!(event, SynchronizationEvent::Barrier { .. } | SynchronizationEvent::PipelineBarrier { .. })
+            })
+        })
+    }
+
+    /// Records one operation for one thread. The CTA budget is 65,536 units. Each selection may span at most 4,096
+    /// contiguous ranges. An event costs one unit per range in its most fragmented selection, with a minimum cost of
+    /// one unit. Validation failures leave the recording unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SynchronizationError`] for an invalid participant, storage selection or event, or when recording
+    /// would exceed the budget. [Replay](Self::simulate) checks ordering across events.
+    pub fn record(
+        &mut self,
+        thread: u32,
+        instruction: InstructionId,
+        event: SynchronizationEvent,
+    ) -> Result<(), SynchronizationError> {
+        if thread >= self.participants.get() {
+            return Err(SynchronizationError::Thread { thread, participants: self.participants.get() });
+        }
+        self.record_threads(thread as usize..thread as usize + 1, instruction, event)
+    }
+
+    /// Records the same event in every thread. Commit, wait, barrier and WGMMA events consume one budget unit per warp.
+    /// Accesses still cost one unit per thread because replay checks each reader independently against the live
+    /// reservations and access history.
+    pub(super) fn record_uniform(
+        &mut self,
+        instruction: InstructionId,
+        event: SynchronizationEvent,
+    ) -> Result<(), SynchronizationError> {
+        self.record_threads(0..self.events.len(), instruction, event)
+    }
+
+    /// Replays the recorded events in deterministic rounds and returns the thread and instruction of each event.
+    /// The simulator compares conflicting accesses between barriers regardless of traversal order.
+    ///
+    /// A copy group wait completes only the issuing thread's copies. A transaction wait acquires its exact generation
+    /// once the recorded arrivals and transfer bytes match. A CTA barrier publishes that completion. The simulator
+    /// reports a deadlock if no thread can progress. Every initialized transaction barrier must be invalidated.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SynchronizationError`] for a conflicting access, an invalid synchronization sequence, a
+    /// deadlock or unfinished work. Use [`Self::simulate_cluster`] for events involving a second CTA.
+    pub fn simulate(&self) -> Result<Vec<(u32, InstructionId)>, SynchronizationError> {
+        let mut state = CtaState::new(self);
+        while state.trace.len() < self.event_count {
+            if !state.step(self, false)? {
+                return Err(state.cluster_error(self).unwrap_or_else(|| SynchronizationError::ClusterDeadlock {
+                    waiting: state.cluster_waiting(self, 0),
+                }));
+            }
+        }
+        state.finish()
+    }
+
+    /// Replays two CTAs with matching participant counts and storage types. Each CTA owns independent local storage
+    /// and resources. Each cluster barrier follows a local barrier in every thread and requires both CTAs to complete
+    /// their own outstanding work. Cluster loads divide a rank-2 tensor memory allocation into equal nonempty sets
+    /// of rows. Each CTA reads only its own rows. An elected issue reserves both blocks' operands as soon as
+    /// the cluster barrier completes, before the peer can advance to its next instruction.
+    ///
+    /// # Errors
+    ///
+    /// In addition to the [single-block checks](Self::simulate), returns a [`SynchronizationError`] if the
+    /// participants or storage disagree, a collective fails to rendezvous or an access violates CTA ownership.
+    pub fn simulate_cluster(&self, peer: &Self) -> Result<Vec<(u32, u32, InstructionId)>, SynchronizationError> {
+        if self.participants != peer.participants {
+            return Err(SynchronizationError::ClusterParticipants {
+                first: self.participants.get(),
+                second: peer.participants.get(),
+            });
+        }
+
+        if let Some(value) = self
+            .storage
+            .keys()
+            .chain(peer.storage.keys())
+            .filter(|value| self.storage.get(value) != peer.storage.get(value))
+            .min()
+        {
+            return Err(SynchronizationError::ClusterStorage { value: *value });
+        }
+
+        let ctas = [self, peer];
+        let mut states = [CtaState::new(self), CtaState::new(peer)];
+        let mut trace = Vec::with_capacity(self.event_count + peer.event_count);
+
+        loop {
+            let mut progressed = false;
+            for (block, (synchronization, state)) in ctas.iter().zip(&mut states).enumerate() {
+                if state.trace.len() < synchronization.event_count {
+                    let previous = state.trace.len();
+                    progressed |= state.step(synchronization, true)?;
+                    trace.extend(
+                        state.trace[previous..]
+                            .iter()
+                            .map(|(thread, instruction)| (block as u32, *thread, *instruction)),
+                    );
+                }
+            }
+
+            if states
+                .iter()
+                .zip(ctas)
+                .all(|(state, synchronization)| state.trace.len() == synchronization.event_count)
+            {
+                for state in states {
+                    state.finish()?;
+                }
+
+                return Ok(trace);
+            }
+
+            if let Some((instruction, event)) = self.event(0, states[0].positions[0])
+                && let Some((value, participants)) = event.tensor_collective()
+                && states.iter().zip(ctas).all(|(state, synchronization)| {
+                    state.is_uniform(synchronization, *instruction, event, participants)
+                })
+            {
+                for (block, (state, synchronization)) in states.iter_mut().zip(ctas).enumerate() {
+                    if matches!(event, SynchronizationEvent::LoadTensorMemory { .. }) {
+                        let dimensions = synchronization.storage[&value].static_shape().unwrap();
+                        let rows = match dimensions.dimensions() {
+                            [rows, _] if *rows > 0 && rows.is_multiple_of(2) => rows / 2,
+                            _ => {
+                                return Err(SynchronizationError::TensorMemory {
+                                    value,
+                                    instruction: *instruction,
+                                    reason: "cluster loads require a rank-2 array with a positive even row count",
+                                });
+                            }
+                        };
+
+                        for (thread, position) in state.positions.iter().take(participants).enumerate() {
+                            let (_, SynchronizationEvent::LoadTensorMemory { transform, .. }) =
+                                synchronization.event(thread, *position).unwrap()
+                            else {
+                                unreachable!()
+                            };
+
+                            let axes = ArrayReferenceTransformPath::root()
+                                .with_transform(transform.clone())
+                                .root_slice_axes(&synchronization.storage[&value])
+                                .unwrap();
+                            if axes[0].start() < block * rows || axes[0].start() + axes[0].size() > (block + 1) * rows {
+                                return Err(SynchronizationError::TensorMemory {
+                                    value,
+                                    instruction: *instruction,
+                                    reason: "load exceeds this CTA's allocated tensor memory rows",
+                                });
+                            }
+                        }
+                    }
+
+                    state.tensor_collective(value, *instruction, event)?;
+
+                    for thread in 0..participants {
+                        state.positions[thread] += 1;
+                        state.trace.push((thread as u32, *instruction));
+                        trace.push((block as u32, thread as u32, *instruction));
+                    }
+                }
+
+                progressed = true;
+            }
+
+            let waiting = states
+                .iter()
+                .zip(ctas)
+                .enumerate()
+                .flat_map(|(block, (state, synchronization))| state.cluster_waiting(synchronization, block as u32))
+                .collect::<Vec<_>>();
+            let participant_count = self.participants.get() as usize + peer.participants.get() as usize;
+            if waiting.len() == participant_count
+                && waiting
+                    .iter()
+                    .all(|(_, _, site, instruction)| (*site, *instruction) == (waiting[0].2, waiting[0].3))
+            {
+                if waiting.iter().any(|(block, thread, _, _)| {
+                    let position = states[*block as usize].positions[*thread as usize];
+                    position == 0
+                        || !matches!(
+                            ctas[*block as usize].event(*thread as usize, position - 1).unwrap().1,
+                            SynchronizationEvent::Barrier { .. },
+                        )
+                }) {
+                    return Err(SynchronizationError::ClusterDeadlock { waiting });
+                }
+
+                for (block, thread, _, instruction) in &waiting {
+                    let state = &mut states[*block as usize];
+                    state.positions[*thread as usize] += 1;
+                    state.trace.push((*thread, *instruction));
+                    trace.push((*block, *thread, *instruction));
+                }
+
+                progressed = true;
+            }
+
+            // Reserve both CTAs' operands before the peer can execute a conflicting access or pass its local completion
+            // barrier.
+            progressed |= self.step_cluster_issue(&mut states, &mut trace)?;
+            progressed |= self.step_distributed_copy(peer, &mut states, &mut trace)?;
+
+            if !progressed {
+                for (state, synchronization) in states.iter().zip(ctas) {
+                    if let Some(error) = state.cluster_error(synchronization) {
+                        return Err(error);
+                    }
+                }
+
+                return Err(SynchronizationError::ClusterDeadlock { waiting });
+            }
+        }
+    }
+
+    /// Records the event in the participating threads after checking all event-local requirements.
+    fn record_threads(
+        &mut self,
+        threads: Range<usize>,
+        instruction: InstructionId,
+        event: SynchronizationEvent,
+    ) -> Result<(), SynchronizationError> {
+        let mut cost = match event {
+            SynchronizationEvent::CommitGroup
+            | SynchronizationEvent::WaitGroup { .. }
+            | SynchronizationEvent::Barrier { .. }
+            | SynchronizationEvent::PipelineBarrier { .. }
+            | SynchronizationEvent::ClusterBarrier { .. } => threads.len().div_ceil(32),
+            _ if event.is_wgmma() => threads.len().div_ceil(32),
+            _ => threads.len(),
+        };
+
+        // Membership rules restrict elected operations to thread zero or the first warp.
+        let last_thread = threads.end as u32 - 1;
+        let mut accesses = vec![];
+        match &event {
+            SynchronizationEvent::WaitGroup { remaining } if *remaining >= MAXIMUM_COPY_GROUPS => {
+                return Err(SynchronizationError::Copy { instruction, reason: "wait group count must be in [0, 7]" });
+            }
+            SynchronizationEvent::PipelineBarrier { remaining, .. }
+                if !(1..=MAXIMUM_COPY_GROUPS).contains(remaining) =>
+            {
+                return Err(SynchronizationError::Barrier {
+                    instruction,
+                    reason: "requires between one and eight outstanding copy groups",
+                });
+            }
+            event if event.is_wgmma() && self.participants.get() != 128 => {
+                return Err(SynchronizationError::Wgmma {
+                    instruction,
+                    reason: "requires exactly one complete 128-thread warpgroup",
+                });
+            }
+            SynchronizationEvent::WgmmaWait { remaining } if *remaining >= WGMMA_MAXIMUM_STAGES => {
+                return Err(SynchronizationError::Wgmma { instruction, reason: "wait group count must be in [0, 7]" });
+            }
+            SynchronizationEvent::WgmmaFence { accumulator } if !self.storage.contains_key(accumulator) => {
+                return Err(SynchronizationError::Storage { value: *accumulator });
+            }
+            SynchronizationEvent::WgmmaIssue { accumulator, left, right } => {
+                // The issue writes the entire accumulator, including every range of a strided layout.
+                let r#type =
+                    self.storage.get(accumulator).ok_or(SynchronizationError::Storage { value: *accumulator })?;
+                let shape = r#type.static_shape().unwrap();
+                let axes = shape.dimensions().iter().map(|extent| ArraySliceAxis::new(0, *extent, 1)).collect();
+                accesses = vec![
+                    self.resolve_access(left.0, &left.1, false)?,
+                    self.resolve_access(right.0, &right.1, false)?,
+                    self.resolve_access(*accumulator, &ArrayReferenceTransform::Slice { axes }, true)?,
+                ];
+            }
+            SynchronizationEvent::AllocateTensorMemory { value }
+            | SynchronizationEvent::ReleaseTensorMemory { value }
+            | SynchronizationEvent::LoadTensorMemory { value, .. } => {
+                if self.participants.get() != 128 {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *value,
+                        instruction,
+                        reason: "requires exactly one complete 128-thread CTA",
+                    });
+                }
+
+                if !self.storage.contains_key(value) {
+                    return Err(SynchronizationError::Storage { value: *value });
+                }
+
+                if matches!(
+                    &event,
+                    SynchronizationEvent::AllocateTensorMemory { .. }
+                        | SynchronizationEvent::ReleaseTensorMemory { .. },
+                ) && last_thread >= 32
+                {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *value,
+                        instruction,
+                        reason: "allocation and release require the first warp",
+                    });
+                }
+
+                if let SynchronizationEvent::LoadTensorMemory { transform, .. } = &event {
+                    // Replay reserves the whole allocation by identity, so only charge the selection here.
+                    cost = cost.max(self.resolve_access(*value, transform, false)?.ranges.len());
+                }
+            }
+            SynchronizationEvent::IssueTensorMemory { token, .. }
+            | SynchronizationEvent::IssueTensorMemoryCluster { token, .. }
+            | SynchronizationEvent::CopyTensorMemory { token, .. }
+            | SynchronizationEvent::CopyTensorMemoryCluster { token, .. }
+            | SynchronizationEvent::CommitTensorMemory { token }
+            | SynchronizationEvent::CommitTensorMemoryCluster { token }
+            | SynchronizationEvent::WaitTensorMemory { token }
+                if self.participants.get() != 128 || last_thread != 0 =>
+            {
+                return Err(SynchronizationError::TensorMemory {
+                    value: *token,
+                    instruction,
+                    reason: "issue, commit, and wait require the elected CTA thread",
+                });
+            }
+            SynchronizationEvent::IssueTensorMemory { token, destination, scales, .. }
+            | SynchronizationEvent::IssueTensorMemoryCluster { token, destination, scales, .. } => {
+                if !self.storage.contains_key(destination) {
+                    return Err(SynchronizationError::Storage { value: *destination });
+                }
+
+                if !matches!(scales.len(), 0 | 2) {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *token,
+                        instruction,
+                        reason: "requires zero or two scale allocations",
+                    });
+                }
+
+                for value in scales {
+                    if !self.storage.contains_key(value) {
+                        return Err(SynchronizationError::Storage { value: *value });
+                    }
+
+                    if value == destination {
+                        return Err(SynchronizationError::TensorMemory {
+                            value: *destination,
+                            instruction,
+                            reason: "scale storage aliases the matrix accumulator",
+                        });
+                    }
+                }
+
+                match &event {
+                    SynchronizationEvent::IssueTensorMemory { left, right, .. } => {
+                        accesses = vec![
+                            self.resolve_access(left.0, &left.1, false)?,
+                            self.resolve_access(right.0, &right.1, false)?,
+                        ];
+                    }
+                    SynchronizationEvent::IssueTensorMemoryCluster { left, right, .. } => {
+                        for (left, right) in left.iter().zip(right) {
+                            accesses.push(self.resolve_access(left.0, &left.1, false)?);
+                            accesses.push(self.resolve_access(right.0, &right.1, false)?);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            SynchronizationEvent::CopyTensorMemory { token, source, destination }
+            | SynchronizationEvent::CopyTensorMemoryCluster { token, source, destination } => {
+                let source = self.resolve_access(source.0, &source.1, false)?;
+                let destination =
+                    self.storage.get(destination).ok_or(SynchronizationError::Storage { value: *destination })?;
+                let size = ArrayAddressing::new(destination.clone())?.logical_byte_len();
+                if size == 0 || source.ranges.iter().map(Range::len).sum::<usize>() != size {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *token,
+                        instruction,
+                        reason: "copy requires matching nonempty logical byte counts",
+                    });
+                }
+                accesses.push(source);
+            }
+            SynchronizationEvent::Access { value, transform, mode } => {
+                if !matches!(mode, ReferenceAccessMode::Read | ReferenceAccessMode::Write) {
+                    return Err(SynchronizationError::AccessMode { mode: *mode });
+                }
+                accesses.push(self.resolve_access(*value, transform, *mode == ReferenceAccessMode::Write)?);
+            }
+            SynchronizationEvent::AsyncCopy { source, destination } => {
+                let source = self.resolve_access(source.0, &source.1, false)?;
+                let destination = self.resolve_access(destination.0, &destination.1, true)?;
+                if source.ranges.len() != 1 || destination.ranges.len() != 1 {
+                    return Err(SynchronizationError::CopyAlignment);
+                }
+                accesses = vec![source, destination];
+                let source = &accesses[0].ranges[0];
+                let destination = &accesses[1].ranges[0];
+                let width = source.len();
+                if !matches!(width, 4 | 8 | 16)
+                    || width != destination.len()
+                    || source.start % width != 0
+                    || destination.start % width != 0
+                {
+                    return Err(SynchronizationError::CopyAlignment);
+                }
+            }
+            SynchronizationEvent::InitializeBarrier { barrier, arrival_count } if *arrival_count == 0 => {
+                return Err(SynchronizationError::TransactionBarrier {
+                    barrier: *barrier,
+                    instruction,
+                    reason: "requires a positive arrival count",
+                });
+            }
+            SynchronizationEvent::TmaCopy { barrier, source, destination } => {
+                let source = self.resolve_access(source.0, &source.1, false)?;
+                let destination = self.resolve_access(destination.0, &destination.1, true)?;
+                let source_bytes = source.ranges.iter().map(Range::len).sum::<usize>();
+                let destination_bytes = destination.ranges.iter().map(Range::len).sum::<usize>();
+                if source_bytes == 0 || source_bytes != destination_bytes {
+                    return Err(SynchronizationError::TransactionBarrier {
+                        barrier: *barrier,
+                        instruction,
+                        reason: "requires matching nonempty transfer selections",
+                    });
+                }
+                accesses = vec![source, destination];
+            }
+            SynchronizationEvent::DistributedCopy { source_block, source, destination } => {
+                if *source_block > 1 {
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires the other CTA as its source",
+                    });
+                }
+
+                let source = self.resolve_access(source.0, &source.1, false)?;
+                let destination = self.resolve_access(destination.0, &destination.1, true)?;
+
+                if source.ranges.len() != 1 || destination.ranges.len() != 1 {
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires nonempty contiguous source and destination selections",
+                    });
+                }
+
+                if source.ranges[0].len() != destination.ranges[0].len() {
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires matching source and destination byte counts",
+                    });
+                }
+
+                // Equal offsets in different CTAs refer to independent storage.
+                accesses = vec![source, destination];
+            }
+            _ => {}
+        }
+
+        if matches!(event, SynchronizationEvent::AsyncCopy { .. } | SynchronizationEvent::TmaCopy { .. })
+            && let [source, destination] = &accesses[..]
+            && source.overlaps(destination)
+        {
+            return Err(SynchronizationError::Copy {
+                instruction,
+                reason: "requires disjoint source and destination selections",
+            });
+        }
+
+        // Each record retains its ranges across barriers. Bound that storage as well as the work to replay it.
+        let cost = accesses.iter().fold(cost, |cost, access| cost.max(access.ranges.len()));
+        if self.cost + cost > 65_536 {
+            return Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 });
+        }
+
+        self.cost += cost;
+        self.event_count += threads.len();
+
+        for events in &mut self.events[threads] {
+            events.push(self.records.len());
+        }
+
+        self.records.push(RecordedEvent { operation: (instruction, event), accesses });
+
+        Ok(())
+    }
+
+    /// Applies a matrix issue, scale copy or commit from the elected thread to the resources of both CTAs.
+    fn step_cluster_issue<'o>(
+        &'o self,
+        states: &mut [CtaState<'o>; 2],
+        trace: &mut Vec<(u32, u32, InstructionId)>,
+    ) -> Result<bool, SynchronizationError> {
+        let position = states[0].positions[0];
+        let Some((instruction, event)) = self.event(0, position) else {
+            return Ok(false);
+        };
+
+        match event {
+            SynchronizationEvent::CommitTensorMemoryCluster { token } => {
+                for state in states.iter_mut() {
+                    state.commit_tensor(*token, *instruction, true)?;
+                }
+            }
+            SynchronizationEvent::IssueTensorMemoryCluster { token, .. }
+            | SynchronizationEvent::CopyTensorMemoryCluster { token, .. } => {
+                let source_record = &self.records[self.events[0][position]];
+                if position == 0
+                    || !matches!(self.event(0, position - 1).unwrap().1, SynchronizationEvent::ClusterBarrier { .. })
+                {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *token,
+                        instruction: *instruction,
+                        reason: "collective issue requires a preceding cluster publication barrier",
+                    });
+                }
+
+                for (block, state) in states.iter_mut().enumerate() {
+                    state.issue_tensor(Some(block), source_record)?;
+                }
+            }
+            _ => return Ok(false),
+        }
+
+        states[0].positions[0] += 1;
+        states[0].trace.push((0, *instruction));
+        trace.push((0, 0, *instruction));
+
+        Ok(true)
+    }
+
+    /// Checks all peer reads and local writes before advancing the two CTAs together.
+    fn step_distributed_copy(
+        &self,
+        peer: &Self,
+        states: &mut [CtaState<'_>; 2],
+        trace: &mut Vec<(u32, u32, InstructionId)>,
+    ) -> Result<bool, SynchronizationError> {
+        let ctas = [self, peer];
+        let copies = states
+            .iter()
+            .zip(ctas)
+            .enumerate()
+            .flat_map(|(block, (state, synchronization))| {
+                state.positions.iter().enumerate().filter_map(move |(thread, position)| {
+                    let (instruction, event @ SynchronizationEvent::DistributedCopy { .. }) =
+                        synchronization.event(thread, *position)?
+                    else {
+                        return None;
+                    };
+                    Some((block, thread, *instruction, event))
+                })
+            })
+            .collect::<Vec<_>>();
+        if copies.len() == 2 * self.participants.get() as usize {
+            let instruction = copies[0].2;
+            let mut accesses = Vec::new();
+            for (block, thread, other_instruction, event) in &copies {
+                let position = states[*block].positions[*thread];
+                let synchronization = ctas[*block];
+                if *other_instruction != instruction
+                    || position == 0
+                    || !matches!(
+                        synchronization.event(*thread, position - 1).unwrap().1,
+                        SynchronizationEvent::ClusterBarrier { .. },
+                    )
+                    || !matches!(
+                        synchronization.event(*thread, position + 1),
+                        Some((_, SynchronizationEvent::Barrier { .. })),
+                    )
+                    || !matches!(
+                        synchronization.event(*thread, position + 2),
+                        Some((_, SynchronizationEvent::ClusterBarrier { .. })),
+                    )
+                {
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires uniform participation between cluster publication barriers",
+                    });
+                }
+
+                let SynchronizationEvent::DistributedCopy { source_block, .. } = event else { unreachable!() };
+
+                if *source_block as usize != 1 - *block {
+                    return Err(SynchronizationError::ClusterCopy {
+                        instruction,
+                        reason: "requires the other CTA as its source",
+                    });
+                }
+
+                let record = &synchronization.records[synchronization.events[*thread][position]];
+                let [source_access, destination_access] = record.accesses.as_slice() else { unreachable!() };
+                for (storage_block, access) in [(*source_block, source_access), (*block as u32, destination_access)] {
+                    let owner = &mut states[storage_block as usize];
+                    owner.invalidate_fences(access, instruction)?;
+
+                    // The preceding local barrier published only the transactions that the storage owner waited on.
+                    if owner.transactions.iter().any(|(barrier, state)| {
+                        !state.invalidated
+                            && !owner.acquired.contains_key(&(*barrier, state.generation))
+                            && state.copies.iter().any(|copy| access.conflicts_with(copy))
+                    }) {
+                        return Err(SynchronizationError::ClusterCopy {
+                            instruction,
+                            reason: "accesses an unpublished transaction",
+                        });
+                    }
+
+                    for (other_storage, other_block, other_thread, other_access) in &accesses {
+                        if *other_storage == storage_block
+                            && access.overlaps(other_access)
+                            && (access.writes || other_access.writes)
+                        {
+                            return Err(SynchronizationError::ClusterRace {
+                                instruction,
+                                value: access.value,
+                                first_block: *other_block,
+                                first_thread: *other_thread,
+                                second_block: *block as u32,
+                                second_thread: *thread as u32,
+                            });
+                        }
+                    }
+
+                    accesses.push((storage_block, *block as u32, *thread as u32, access.clone()));
+                }
+            }
+
+            for (block, thread, instruction, _) in copies {
+                states[block].positions[thread] += 1;
+                states[block].trace.push((thread as u32, instruction));
+                trace.push((block as u32, thread as u32, instruction));
+            }
+
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Looks up the operation at the given thread's current position.
+    fn event(&self, thread: usize, position: usize) -> Option<&(InstructionId, SynchronizationEvent)> {
+        self.events[thread].get(position).map(|index| &self.records[*index].operation)
+    }
+
+    /// Resolves a static transform to physical byte ranges of the canonical storage owner.
+    fn resolve_access(
+        &self,
+        value: ValueId,
+        transform: &ArrayReferenceTransform,
+        writes: bool,
+    ) -> Result<Access, SynchronizationError> {
+        const MAXIMUM_SELECTION_RANGES: usize = 4096;
+
+        let r#type = self.storage.get(&value).ok_or(SynchronizationError::Storage { value })?;
+        let path = ArrayReferenceTransformPath::root().with_transform(transform.clone());
+        let Some(axes) = path.root_slice_axes(r#type) else {
+            return Err(SynchronizationError::Selection { value });
+        };
+
+        // A mapped matrix operand can reserve an entire dense parameter. Coalesce its complete trailing axes
+        // before computing byte offsets so recording scales with the number of contiguous ranges.
+        let addressing = ArrayAddressing::new(r#type.clone())?;
+        let ranges = if addressing.is_dense_row_major() {
+            let width = addressing.element_byte_width();
+            addressing
+                .logical_element_ranges(&axes)?
+                .take(MAXIMUM_SELECTION_RANGES + 1)
+                .map(|range| range.start * width..range.end * width)
+                .collect::<Vec<_>>()
+        } else {
+            addressing.ranges(&axes)?.take(MAXIMUM_SELECTION_RANGES + 1).map(|range| range.bytes()).collect()
+        };
+
+        if ranges.len() > MAXIMUM_SELECTION_RANGES {
+            return Err(SynchronizationError::Limit { resource: "selection range", maximum: MAXIMUM_SELECTION_RANGES });
+        }
+
+        Ok(Access { value, ranges: ranges.into(), writes })
+    }
+}
+
+/// A validated instruction and its physical accesses, resolved once before replay.
+#[derive(Clone, Debug)]
+struct RecordedEvent {
+    /// Instruction and event participating in collective equality checks.
+    operation: (InstructionId, SynchronizationEvent),
+
+    /// Source selections followed by the destination, if any. A cluster issue holds a pair of operands for each
+    /// CTA in rank order. Tensor memory allocations are reserved by identity.
+    accesses: Vec<Access>,
+}
+
+/// One canonical tensor memory allocation and its publication and initialization state.
+#[derive(Clone, Debug)]
+struct TensorMemory {
+    /// Instruction that allocated this storage.
+    allocation: InstructionId,
+
+    /// Whether allocation has crossed its first CTA barrier.
+    published: bool,
+
+    /// Whether a completed overwriting matrix operation initialized its contents.
+    initialized: bool,
+
+    /// Whether a matrix result is awaiting publication to the CTA.
+    pending: bool,
+
+    /// Whether any warp may still be reading this allocation.
+    loaded: bool,
+
+    /// Whether the allocating warp has released this allocation.
+    released: bool,
+}
+
+impl TensorMemory {
+    /// Checks whether the allocation is available for a load, an overwrite or release.
+    fn validate_access(
+        &self,
+        value: ValueId,
+        instruction: InstructionId,
+        loading: bool,
+    ) -> Result<(), SynchronizationError> {
+        if self.released {
+            return Err(SynchronizationError::TensorMemory { value, instruction, reason: "is released" });
+        }
+
+        if !self.published {
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "allocation is not published to the CTA",
+            });
+        }
+
+        if self.pending {
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "matrix completion is not published to the CTA",
+            });
+        }
+
+        if self.loaded && !loading {
+            return Err(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "requires a CTA barrier after loading tensor memory",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// A tensor memory operation tied to one canonical completion token.
+#[derive(Clone, Debug)]
+struct TensorOperation<'o> {
+    /// Instruction that created the reservation.
+    instruction: InstructionId,
+
+    /// Canonical destination allocation.
+    destination: ValueId,
+
+    /// Shared operand selections borrowed from the recorded issue.
+    sources: &'o [Access],
+
+    /// Each scale operand reserves its entire tensor memory allocation.
+    scales: &'o [ValueId],
+
+    /// Progress of the elected thread and the CTA through the completion protocol.
+    completion: TensorCompletion,
+}
+
+impl TensorOperation<'_> {
+    /// Returns whether this operation prevents an overwrite or release of the allocation.
+    fn reserves(&self, value: ValueId) -> bool {
+        self.completion != TensorCompletion::Published
+            && (self.scales.contains(&value) || self.sources.iter().any(|source| source.value == value))
+    }
+
+    /// Only the elected thread observes its own wait before CTA publication.
+    fn visible_to(&self, thread: usize) -> bool {
+        self.completion == TensorCompletion::Published || self.completion == TensorCompletion::Waited && thread == 0
+    }
+}
+
+/// Each tensor operation advances once through commit, wait and publication.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TensorCompletion {
+    /// The commit must cover the same CTAs as the issue.
+    Issued { cluster: bool },
+
+    /// The elected thread attached the issue to its completion barrier.
+    Committed,
+
+    /// The elected thread acquired completion.
+    Waited,
+
+    /// All threads crossed the CTA barrier after completion.
+    Published,
+}
+
+/// Resumable communication state for one CTA, shared by standalone and clustered replay.
+#[derive(Clone, Debug)]
+struct CtaState<'o> {
+    /// Next recorded event in each thread.
+    positions: Vec<usize>,
+
+    /// Uncommitted copies for each thread.
+    uncommitted: Vec<Vec<PendingCopy>>,
+
+    /// Committed copy groups for each thread.
+    groups: Vec<Vec<Vec<PendingCopy>>>,
+
+    /// Monotonic group generation per thread, including committed empty groups.
+    committed: Vec<usize>,
+
+    /// Accesses since the relevant synchronization boundary.
+    history: Vec<(u32, InstructionId, Access, Option<Completion>)>,
+
+    /// Matrix issues not yet committed.
+    wgmma_uncommitted: Vec<PendingWgmma<'o>>,
+
+    /// FIFO matrix groups and their completion generations.
+    wgmma_groups: Vec<(u64, Vec<PendingWgmma<'o>>)>,
+
+    /// Generation assigned to the next matrix group.
+    wgmma_group: u64,
+
+    /// Accumulators whose register dependencies are fenced.
+    wgmma_fenced: BTreeSet<ValueId>,
+
+    /// Whether a proxy fence orders preceding shared writes.
+    proxy_fenced: bool,
+
+    /// Canonical tensor memory roots, including allocations that have not yet executed.
+    tensor_roots: BTreeSet<ValueId>,
+
+    /// Canonical tensor memory allocation states.
+    tensor_memory: BTreeMap<ValueId, TensorMemory>,
+
+    /// Canonical tensor memory completion tokens.
+    tensor_operations: BTreeMap<ValueId, TensorOperation<'o>>,
+
+    /// Transaction barrier generations and reservations.
+    transactions: BTreeMap<ValueId, TransactionBarrier>,
+
+    /// Threads that acquired each transaction generation.
+    acquired: BTreeMap<(ValueId, u64), Vec<bool>>,
+
+    /// Executed communication events in deterministic order.
+    trace: Vec<(u32, InstructionId)>,
+}
+
+impl<'o> CtaState<'o> {
+    /// Creates empty communication state for a checked CTA trace.
+    fn new(synchronization: &CtaSynchronization) -> Self {
+        // Thread zero participates in every allocation. Other warps can reach an access before that rendezvous.
+        let tensor_roots = synchronization.events[0]
+            .iter()
+            .filter_map(|&index| match synchronization.records[index].operation.1 {
+                SynchronizationEvent::AllocateTensorMemory { value } => Some(value),
+                _ => None,
+            })
+            .collect();
+        let count = synchronization.participants.get() as usize;
+        Self {
+            positions: vec![0; count],
+            uncommitted: vec![vec![]; count],
+            groups: vec![vec![]; count],
+            committed: vec![0; count],
+            history: Vec::new(),
+            wgmma_uncommitted: Vec::new(),
+            wgmma_groups: Vec::new(),
+            wgmma_group: 0,
+            wgmma_fenced: BTreeSet::new(),
+            proxy_fenced: false,
+            tensor_roots,
+            tensor_memory: BTreeMap::new(),
+            tensor_operations: BTreeMap::new(),
+            transactions: BTreeMap::new(),
+            acquired: BTreeMap::new(),
+            trace: Vec::with_capacity(synchronization.event_count),
+        }
+    }
+
+    /// Advances one deterministic round while preserving every pending resource and access history.
+    fn step(&mut self, synchronization: &'o CtaSynchronization, clustered: bool) -> Result<bool, SynchronizationError> {
+        let count = synchronization.participants.get() as usize;
+        let mut progressed = false;
+        for (thread, events) in synchronization.events.iter().enumerate() {
+            let Self {
+                positions,
+                uncommitted,
+                groups,
+                committed,
+                tensor_memory,
+                tensor_operations,
+                transactions,
+                acquired,
+                ..
+            } = self;
+            let Some(index) = events.get(positions[thread]) else {
+                continue;
+            };
+            let record = &synchronization.records[*index];
+            let (instruction, ref event) = record.operation;
+            match event {
+                SynchronizationEvent::Barrier { .. }
+                | SynchronizationEvent::PipelineBarrier { .. }
+                | SynchronizationEvent::ClusterBarrier { .. }
+                | SynchronizationEvent::DistributedCopy { .. }
+                | SynchronizationEvent::IssueTensorMemoryCluster { .. }
+                | SynchronizationEvent::CopyTensorMemoryCluster { .. }
+                | SynchronizationEvent::CommitTensorMemoryCluster { .. }
+                | SynchronizationEvent::AsyncProxyFence
+                | SynchronizationEvent::WgmmaFence { .. }
+                | SynchronizationEvent::WgmmaIssue { .. }
+                | SynchronizationEvent::WgmmaCommit
+                | SynchronizationEvent::WgmmaWait { .. }
+                | SynchronizationEvent::AllocateTensorMemory { .. }
+                | SynchronizationEvent::ReleaseTensorMemory { .. }
+                | SynchronizationEvent::LoadTensorMemory { .. } => continue,
+                SynchronizationEvent::IssueTensorMemory { .. } | SynchronizationEvent::CopyTensorMemory { .. } => {
+                    self.issue_tensor(None, record)?;
+                }
+                SynchronizationEvent::CommitTensorMemory { token } => self.commit_tensor(*token, instruction, false)?,
+                SynchronizationEvent::WaitTensorMemory { token } => {
+                    // A peer may reach its wait before the elected CTA has issued or committed the operation.
+                    let Some(operation) = tensor_operations.get_mut(token) else {
+                        if clustered {
+                            continue;
+                        }
+
+                        return Err(SynchronizationError::TensorMemory {
+                            value: *token,
+                            instruction,
+                            reason: "is not issued",
+                        });
+                    };
+
+                    match operation.completion {
+                        TensorCompletion::Issued { cluster: true } => continue,
+                        TensorCompletion::Issued { .. } => {
+                            return Err(SynchronizationError::TensorMemory {
+                                value: *token,
+                                instruction,
+                                reason: "is waited before commit",
+                            });
+                        }
+                        TensorCompletion::Committed => operation.completion = TensorCompletion::Waited,
+                        TensorCompletion::Waited | TensorCompletion::Published => {
+                            return Err(SynchronizationError::TensorMemory {
+                                value: *token,
+                                instruction,
+                                reason: "is waited more than once",
+                            });
+                        }
+                    }
+
+                    tensor_memory.get_mut(&operation.destination).unwrap().initialized = true;
+                }
+                SynchronizationEvent::InitializeBarrier { barrier, arrival_count } => {
+                    if transactions.contains_key(barrier) {
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "is initialized more than once",
+                        });
+                    }
+
+                    transactions.insert(
+                        *barrier,
+                        TransactionBarrier {
+                            instruction,
+                            initialized_by: thread as u32,
+                            initialization_published: false,
+                            arrival_count: *arrival_count,
+                            generation: 0,
+                            arrivals: 0,
+                            expected_bytes: 0,
+                            transferred_bytes: 0,
+                            copies: vec![],
+                            invalidated: false,
+                        },
+                    );
+                }
+                SynchronizationEvent::ArriveExpectTransaction { barrier, bytes } => {
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
+                    if let Some(observers) = acquired.get(&(*barrier, state.generation)) {
+                        if !observers.iter().all(|observed| *observed) {
+                            return Err(SynchronizationError::TransactionBarrier {
+                                barrier: *barrier,
+                                instruction,
+                                reason: "is reused before completion is published",
+                            });
+                        }
+
+                        state.generation =
+                            state.generation.checked_add(1).ok_or(SynchronizationError::TransactionBarrier {
+                                barrier: *barrier,
+                                instruction,
+                                reason: "generation overflows",
+                            })?;
+                        state.arrivals = 0;
+                        state.expected_bytes = 0;
+                        state.transferred_bytes = 0;
+                        state.copies.clear();
+                    }
+
+                    if state.arrivals == state.arrival_count {
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "has too many arrivals",
+                        });
+                    }
+
+                    state.arrivals += 1;
+                    state.expected_bytes =
+                        state.expected_bytes.checked_add(*bytes).ok_or(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "expected byte count overflows",
+                        })?;
+                }
+                SynchronizationEvent::TmaCopy { barrier, .. } => {
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
+                    if state.arrivals == 0 || acquired.contains_key(&(*barrier, state.generation)) {
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "transfer is outside an active arrival phase",
+                        });
+                    }
+                    let completion = Completion::Transaction(*barrier, state.generation);
+                    self.record_accesses(thread, instruction, &record.accesses, Some(completion))?;
+                }
+                SynchronizationEvent::WaitBarrier { barrier, generation } => {
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
+                    if *generation != state.generation {
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "wait names a stale or unissued generation",
+                        });
+                    }
+
+                    if state.arrivals != state.arrival_count || state.transferred_bytes != state.expected_bytes {
+                        continue;
+                    }
+
+                    acquired.entry((*barrier, *generation)).or_insert_with(|| vec![false; count])[thread] = true;
+                }
+                SynchronizationEvent::InvalidateBarrier { barrier } => {
+                    let state = TransactionBarrier::lookup(transactions, *barrier, thread, instruction)?;
+                    if state.arrivals != 0
+                        && acquired
+                            .get(&(*barrier, state.generation))
+                            .is_none_or(|observers| !observers.iter().all(|observed| *observed))
+                    {
+                        return Err(SynchronizationError::TransactionBarrier {
+                            barrier: *barrier,
+                            instruction,
+                            reason: "is invalidated before completion is published",
+                        });
+                    }
+                    state.invalidated = true;
+                }
+                SynchronizationEvent::CommitGroup => {
+                    if groups[thread].len() == MAXIMUM_COPY_GROUPS {
+                        return Err(SynchronizationError::Copy {
+                            instruction,
+                            reason: "exceeds eight outstanding committed copy groups",
+                        });
+                    }
+                    groups[thread].push(std::mem::take(&mut uncommitted[thread]));
+                    committed[thread] += 1;
+                }
+                SynchronizationEvent::WaitGroup { remaining } => {
+                    let completed = groups[thread].len().saturating_sub(*remaining);
+                    groups[thread].drain(..completed);
+                }
+                SynchronizationEvent::Access { .. } => {
+                    self.record_accesses(thread, instruction, &record.accesses, None)?;
+                }
+                SynchronizationEvent::AsyncCopy { .. } => {
+                    let completion = Completion::Copy(committed[thread]);
+                    self.record_accesses(thread, instruction, &record.accesses, Some(completion))?;
+                }
+            }
+
+            self.positions[thread] += 1;
+            self.trace.push((thread as u32, instruction));
+            progressed = true;
+        }
+
+        progressed |= self.step_wgmma(synchronization)?;
+
+        if !clustered
+            && let Some((instruction, event)) = synchronization.event(0, self.positions[0])
+            && let Some((value, participants)) = event.tensor_collective()
+            && self.is_uniform(synchronization, *instruction, event, participants)
+        {
+            self.tensor_collective(value, *instruction, event)?;
+            for (thread, position) in self.positions.iter_mut().enumerate().take(participants) {
+                *position += 1;
+                self.trace.push((thread as u32, *instruction));
+            }
+            progressed = true;
+        }
+
+        self.publish(synchronization, clustered, progressed)
+    }
+
+    /// Applies the storage transition after the native allocation, load, or release participants rendezvous.
+    fn tensor_collective(
+        &mut self,
+        value: ValueId,
+        instruction: InstructionId,
+        event: &SynchronizationEvent,
+    ) -> Result<(), SynchronizationError> {
+        if matches!(event, SynchronizationEvent::AllocateTensorMemory { .. }) {
+            if self.tensor_memory.contains_key(&value) {
+                return Err(SynchronizationError::TensorMemory {
+                    value,
+                    instruction,
+                    reason: "is allocated more than once",
+                });
+            }
+
+            self.tensor_memory.insert(
+                value,
+                TensorMemory {
+                    allocation: instruction,
+                    published: false,
+                    initialized: false,
+                    pending: false,
+                    loaded: false,
+                    released: false,
+                },
+            );
+        } else {
+            let memory = self.tensor_memory.get_mut(&value).ok_or(SynchronizationError::TensorMemory {
+                value,
+                instruction,
+                reason: "is not allocated",
+            })?;
+
+            let loading = matches!(event, SynchronizationEvent::LoadTensorMemory { .. });
+            memory.validate_access(value, instruction, loading)?;
+
+            if loading {
+                if !memory.initialized {
+                    return Err(SynchronizationError::TensorMemory {
+                        value,
+                        instruction,
+                        reason: "is loaded before initialization",
+                    });
+                }
+
+                // A native load synchronizes each warp separately. Only a CTA barrier orders the last reader in every
+                // warp before the first warp releases the allocation or an elected thread reuses it.
+                memory.loaded = true;
+            } else {
+                if self.tensor_operations.values().any(|operation| operation.reserves(value)) {
+                    return Err(SynchronizationError::TensorMemory {
+                        value,
+                        instruction,
+                        reason: "operand is reserved by unfinished matrix work",
+                    });
+                }
+
+                memory.released = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Applies one CTA's actual storage effects of a local or collective native tensor instruction.
+    fn issue_tensor(&mut self, block: Option<usize>, record: &'o RecordedEvent) -> Result<(), SynchronizationError> {
+        let (instruction, ref event) = record.operation;
+        let (token, destination, accumulate, scales) = match event {
+            SynchronizationEvent::IssueTensorMemory { token, destination, accumulate, scales, .. }
+            | SynchronizationEvent::IssueTensorMemoryCluster { token, destination, accumulate, scales, .. } => {
+                (token, destination, *accumulate, scales.as_slice())
+            }
+            SynchronizationEvent::CopyTensorMemory { token, destination, .. }
+            | SynchronizationEvent::CopyTensorMemoryCluster { token, destination, .. } => {
+                (token, destination, false, &[][..])
+            }
+            _ => unreachable!(),
+        };
+
+        let memory = self.tensor_memory.get(destination).ok_or(SynchronizationError::TensorMemory {
+            value: *destination,
+            instruction,
+            reason: "is not allocated",
+        })?;
+
+        memory.validate_access(*destination, instruction, false)?;
+
+        if accumulate && !memory.initialized {
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "accumulates before initialization",
+            });
+        }
+
+        if self.tensor_operations.contains_key(token) {
+            return Err(SynchronizationError::TensorMemory {
+                value: *token,
+                instruction,
+                reason: "completion token is reused",
+            });
+        }
+
+        if self.tensor_operations.values().any(|operation| operation.reserves(*destination)) {
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "operand is reserved by unfinished matrix work",
+            });
+        }
+
+        let sources = match (event, block) {
+            (SynchronizationEvent::IssueTensorMemoryCluster { .. }, Some(rank)) => {
+                &record.accesses[2 * rank..2 * rank + 2]
+            }
+            _ => record.accesses.as_slice(),
+        };
+        if sources.iter().any(|source| self.tensor_roots.contains(&source.value)) {
+            return Err(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "matrix operands require shared transport storage",
+            });
+        }
+
+        for value in scales {
+            let memory = self.tensor_memory.get(value).ok_or(SynchronizationError::TensorMemory {
+                value: *destination,
+                instruction,
+                reason: "scale is not allocated",
+            })?;
+            if memory.released || !memory.published || !memory.initialized || memory.pending {
+                return Err(SynchronizationError::TensorMemory {
+                    value: *destination,
+                    instruction,
+                    reason: "scale initialization is not published to the CTA",
+                });
+            }
+        }
+
+        self.tensor_memory.get_mut(destination).unwrap().pending = true;
+        self.tensor_operations.insert(
+            *token,
+            TensorOperation {
+                instruction,
+                destination: *destination,
+                sources,
+                scales,
+                completion: TensorCompletion::Issued { cluster: block.is_some() },
+            },
+        );
+
+        self.record_accesses(0, instruction, sources, Some(Completion::Tensor(*token)))
+    }
+
+    /// Attaches an issued completion token to its native barrier exactly once.
+    fn commit_tensor(
+        &mut self,
+        token: ValueId,
+        instruction: InstructionId,
+        cluster: bool,
+    ) -> Result<(), SynchronizationError> {
+        let operation = self.tensor_operations.get_mut(&token).ok_or(SynchronizationError::TensorMemory {
+            value: token,
+            instruction,
+            reason: "is not issued",
+        })?;
+
+        let TensorCompletion::Issued { cluster: issued } = operation.completion else {
+            return Err(SynchronizationError::TensorMemory {
+                value: token,
+                instruction,
+                reason: "is committed more than once",
+            });
+        };
+
+        if cluster != issued {
+            return Err(SynchronizationError::TensorMemory {
+                value: token,
+                instruction,
+                reason: "commit scope differs from the issued operation",
+            });
+        }
+
+        operation.completion = TensorCompletion::Committed;
+
+        Ok(())
+    }
+
+    /// Executes a warpgroup instruction only when the full warpgroup agrees on its operands.
+    fn step_wgmma(&mut self, synchronization: &'o CtaSynchronization) -> Result<bool, SynchronizationError> {
+        let count = self.positions.len();
+        if let Some(&(instruction, ref event)) = synchronization.event(0, self.positions[0])
+            && event.is_wgmma()
+            && self.is_uniform(synchronization, instruction, event, count)
+        {
+            match event {
+                SynchronizationEvent::AsyncProxyFence => self.proxy_fenced = true,
+                SynchronizationEvent::WgmmaFence { accumulator } => {
+                    if self
+                        .wgmma_uncommitted
+                        .iter()
+                        .chain(self.wgmma_groups.iter().flat_map(|(_, operations)| operations))
+                        .any(|pending| pending.destination.value == *accumulator)
+                    {
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "fences accumulator registers before matrix completion",
+                        });
+                    }
+                    self.wgmma_fenced.insert(*accumulator);
+                }
+                SynchronizationEvent::WgmmaIssue { accumulator, .. } => {
+                    if !self.proxy_fenced {
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "requires a shared asynchronous proxy fence before issue",
+                        });
+                    }
+
+                    if !self.wgmma_fenced.contains(accumulator) {
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "requires an accumulator register fence before issue",
+                        });
+                    }
+
+                    let record = &synchronization.records[synchronization.events[0][self.positions[0]]];
+                    let [left, right, destination] = record.accesses.as_slice() else { unreachable!() };
+                    if left.overlaps(destination) || right.overlaps(destination) {
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "operand aliases the matrix accumulator",
+                        });
+                    }
+
+                    for access in &record.accesses {
+                        access.validate_storage(&self.tensor_roots, instruction)?;
+                        for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
+                            if access.conflicts_with(copy) {
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses an unfinished asynchronous copy",
+                                });
+                            }
+                        }
+
+                        for (barrier, state) in self.transactions.iter() {
+                            if !state.invalidated
+                                && self
+                                    .acquired
+                                    .get(&(*barrier, state.generation))
+                                    .is_none_or(|observers| !observers.iter().all(|observed| *observed))
+                                && state.copies.iter().any(|copy| access.conflicts_with(copy))
+                            {
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses an unpublished transaction",
+                                });
+                            }
+                        }
+
+                        for pending in self
+                            .wgmma_uncommitted
+                            .iter()
+                            .chain(self.wgmma_groups.iter().flat_map(|(_, operations)| operations))
+                        {
+                            if !access.writes && access.overlaps(pending.destination)
+                                || access.writes && pending.sources.iter().any(|source| access.overlaps(source))
+                            {
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix issue accesses a reserved operand",
+                                });
+                            }
+                        }
+
+                        for (_, _, previous, completion) in self.history.iter() {
+                            if !matches!(completion, Some(Completion::Wgmma(_)))
+                                && (access.writes || previous.writes)
+                                && access.overlaps(previous)
+                            {
+                                return Err(SynchronizationError::Wgmma {
+                                    instruction,
+                                    reason: "matrix operands lack a separating CTA barrier",
+                                });
+                            }
+                        }
+                    }
+
+                    self.history.extend(
+                        record
+                            .accesses
+                            .iter()
+                            .cloned()
+                            .map(|access| (0, instruction, access, Some(Completion::Wgmma(self.wgmma_group)))),
+                    );
+
+                    self.wgmma_uncommitted.push(PendingWgmma { instruction, sources: [left, right], destination });
+                }
+                SynchronizationEvent::WgmmaCommit => {
+                    if self.wgmma_groups.len() == WGMMA_MAXIMUM_STAGES {
+                        return Err(SynchronizationError::Wgmma {
+                            instruction,
+                            reason: "exceeds eight outstanding committed matrix groups",
+                        });
+                    }
+                    self.wgmma_groups.push((self.wgmma_group, std::mem::take(&mut self.wgmma_uncommitted)));
+                    self.wgmma_group += 1;
+                }
+                SynchronizationEvent::WgmmaWait { remaining } => {
+                    let completed = self.wgmma_groups.len().saturating_sub(*remaining);
+                    for (group, _) in self.wgmma_groups.drain(..completed) {
+                        self.history.retain(|(_, _, _, completion)| *completion != Some(Completion::Wgmma(group)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            for (thread, position) in self.positions.iter_mut().enumerate() {
+                *position += 1;
+                self.trace.push((thread as u32, instruction));
+            }
+
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Checks participation without requiring each thread's tensor load to select the same rows.
+    fn is_uniform(
+        &self,
+        synchronization: &CtaSynchronization,
+        instruction: InstructionId,
+        event: &SynchronizationEvent,
+        participants: usize,
+    ) -> bool {
+        (0..participants).all(|thread| {
+            synchronization.event(thread, self.positions[thread]).is_some_and(|(other_instruction, other)| {
+                instruction == *other_instruction
+                    && match (event, other) {
+                        (
+                            SynchronizationEvent::LoadTensorMemory { value, .. },
+                            SynchronizationEvent::LoadTensorMemory { value: other, .. },
+                        ) => value == other,
+                        _ => event == other,
+                    }
+            })
+        })
+    }
+
+    /// Publishes completed work once all threads reach the same barrier. Returns whether this round made progress.
+    fn publish(
+        &mut self,
+        synchronization: &CtaSynchronization,
+        clustered: bool,
+        mut progressed: bool,
+    ) -> Result<bool, SynchronizationError> {
+        let Self {
+            positions,
+            uncommitted,
+            groups,
+            committed,
+            history,
+            wgmma_uncommitted,
+            wgmma_groups,
+            tensor_memory,
+            tensor_operations,
+            transactions,
+            acquired,
+            trace,
+            ..
+        } = self;
+        let count = synchronization.events.len();
+
+        let waiting = (0..count)
+            .filter_map(|thread| {
+                let (
+                    instruction,
+                    SynchronizationEvent::Barrier { site } | SynchronizationEvent::PipelineBarrier { site, .. },
+                ) = synchronization.event(thread, positions[thread])?
+                else {
+                    return None;
+                };
+                Some((thread as u32, *site, *instruction))
+            })
+            .collect::<Vec<_>>();
+        if waiting.len() == count && waiting.iter().all(|(_, site, _)| *site == waiting[0].1) {
+            if !wgmma_uncommitted.is_empty() || wgmma_groups.iter().any(|(_, operations)| !operations.is_empty()) {
+                return Err(SynchronizationError::Wgmma {
+                    instruction: waiting[0].2,
+                    reason: "reaches a CTA barrier before matrix groups are waited",
+                });
+            }
+
+            let barrier = &synchronization.event(0, positions[0]).unwrap().1;
+            for &(thread, site, instruction) in &waiting {
+                let position = thread as usize;
+                let event = &synchronization.event(position, positions[position]).unwrap().1;
+                if event != barrier {
+                    return Err(SynchronizationError::Barrier {
+                        instruction,
+                        reason: "requires matching barrier kinds and wait depths in every thread",
+                    });
+                }
+
+                if let SynchronizationEvent::PipelineBarrier { remaining, .. } = event {
+                    if clustered {
+                        return Err(SynchronizationError::Barrier {
+                            instruction,
+                            reason: "requires a full local drain before cluster publication",
+                        });
+                    }
+
+                    if *remaining != groups[position].len() || committed[position] != committed[0] {
+                        return Err(SynchronizationError::Barrier {
+                            instruction,
+                            reason: "requires matching copy group counts and generations in every thread",
+                        });
+                    }
+                }
+
+                if !uncommitted[position].is_empty()
+                    || matches!(event, SynchronizationEvent::Barrier { .. })
+                        && groups[position].iter().any(|group| !group.is_empty())
+                {
+                    return Err(SynchronizationError::PendingBarrier { instruction, thread, site });
+                }
+
+                positions[position] += 1;
+
+                trace.push((thread, instruction));
+            }
+
+            for (token, operation) in tensor_operations.iter_mut() {
+                if operation.completion == TensorCompletion::Published {
+                    continue;
+                }
+
+                if operation.completion != TensorCompletion::Waited {
+                    return Err(SynchronizationError::TensorMemory {
+                        value: *token,
+                        instruction: waiting[0].2,
+                        reason: "reaches a CTA barrier before its matrix wait",
+                    });
+                }
+
+                operation.completion = TensorCompletion::Published;
+                tensor_memory.get_mut(&operation.destination).unwrap().pending = false;
+            }
+
+            for memory in tensor_memory.values_mut() {
+                memory.published = true;
+                memory.loaded = false;
+            }
+
+            for (barrier, state) in transactions.iter_mut() {
+                state.initialization_published = true;
+                if !state.invalidated
+                    && let Some(observers) = acquired.get_mut(&(*barrier, state.generation))
+                {
+                    observers.fill(true);
+                }
+            }
+
+            // This rendezvous does not order a pending write with a future read on a different thread.
+            // Even after the issuing thread waits, retain that dependency until the next rendezvous.
+            history.retain(|(thread, _, _, completion)| {
+                let thread = *thread as usize;
+                matches!(completion, Some(Completion::Copy(index))
+                    if *index >= committed[thread] - groups[thread].len())
+            });
+
+            progressed = true;
+        }
+
+        if !progressed {
+            if positions.iter().enumerate().any(|(thread, position)| {
+                synchronization.event(thread, *position).is_some_and(|(_, event)| {
+                    matches!(
+                        event,
+                        SynchronizationEvent::IssueTensorMemoryCluster { .. }
+                            | SynchronizationEvent::CopyTensorMemoryCluster { .. }
+                            | SynchronizationEvent::CommitTensorMemoryCluster { .. }
+                            | SynchronizationEvent::ClusterBarrier { .. }
+                            | SynchronizationEvent::DistributedCopy { .. }
+                    ) || clustered
+                        && (event.tensor_collective().is_some()
+                            || matches!(event, SynchronizationEvent::WaitTensorMemory { .. }))
+                })
+            }) {
+                return Ok(false);
+            }
+
+            for (thread, position) in positions.iter().enumerate() {
+                let Some((instruction, event)) = synchronization.event(thread, *position) else {
+                    continue;
+                };
+
+                let reason = "deadlocks on nonuniform collective participation";
+
+                if let Some((value, _)) = event.tensor_collective() {
+                    return Err(SynchronizationError::TensorMemory { value, instruction: *instruction, reason });
+                }
+
+                if event.is_wgmma() {
+                    return Err(SynchronizationError::Wgmma { instruction: *instruction, reason });
+                }
+            }
+
+            let transactions = (0..count)
+                .filter_map(|thread| {
+                    let (instruction, SynchronizationEvent::WaitBarrier { barrier, generation }) =
+                        synchronization.event(thread, positions[thread])?
+                    else {
+                        return None;
+                    };
+                    Some((thread as u32, *barrier, *generation, *instruction))
+                })
+                .collect::<Vec<_>>();
+            if !transactions.is_empty() {
+                return Err(SynchronizationError::TransactionDeadlock { waiting: transactions });
+            }
+
+            Err(SynchronizationError::Deadlock { waiting })
+        } else {
+            Ok(progressed)
+        }
+    }
+
+    /// An ordinary access to accumulator registers requires a new register fence. Shared writes also require a new
+    /// proxy fence, including writes from another block through distributed shared memory.
+    fn invalidate_fences(&mut self, access: &Access, instruction: InstructionId) -> Result<(), SynchronizationError> {
+        access.validate_storage(&self.tensor_roots, instruction)?;
+        self.wgmma_fenced.remove(&access.value);
+        if access.writes {
+            self.proxy_fenced = false;
+        }
+        Ok(())
+    }
+
+    /// Checks a single instruction's physical accesses against live reservations and all accesses since publication.
+    /// Keep the accesses in the issuing CTA's history until a barrier publishes their completion.
+    fn record_accesses(
+        &mut self,
+        thread: usize,
+        instruction: InstructionId,
+        accesses: &[Access],
+        completion: Option<Completion>,
+    ) -> Result<(), SynchronizationError> {
+        for access in accesses {
+            self.invalidate_fences(access, instruction)?;
+            if self.tensor_operations.values().any(|operation| {
+                !operation.visible_to(thread)
+                    && access.writes
+                    && operation.sources.iter().any(|source| access.overlaps(source))
+            }) {
+                return Err(SynchronizationError::TensorMemory {
+                    value: access.value,
+                    instruction,
+                    reason: "operand is reserved by unfinished matrix work",
+                });
+            }
+
+            for pending in
+                self.wgmma_uncommitted.iter().chain(self.wgmma_groups.iter().flat_map(|(_, operations)| operations))
+            {
+                if access.overlaps(pending.destination)
+                    || access.writes && pending.sources.iter().any(|source| access.overlaps(source))
+                {
+                    return Err(SynchronizationError::Wgmma {
+                        instruction,
+                        reason: "accesses reserved operands before matrix completion",
+                    });
+                }
+            }
+
+            for copy in self.uncommitted.iter().flatten().chain(self.groups.iter().flatten().flatten()) {
+                if access.conflicts_with(copy) {
+                    return Err(SynchronizationError::PendingAccess {
+                        thread: thread as u32,
+                        instruction,
+                        value: access.value,
+                    });
+                }
+            }
+
+            for (barrier, state) in &self.transactions {
+                if state.invalidated
+                    || self.acquired.get(&(*barrier, state.generation)).is_some_and(|observers| observers[thread])
+                {
+                    continue;
+                }
+
+                for copy in &state.copies {
+                    if access.conflicts_with(copy) {
+                        return Err(SynchronizationError::PendingAccess {
+                            thread: thread as u32,
+                            instruction,
+                            value: access.value,
+                        });
+                    }
+                }
+            }
+
+            for (previous_thread, previous, previous_access, previous_completion) in &self.history {
+                let visible = match previous_completion {
+                    Some(Completion::Transaction(barrier, generation)) => {
+                        self.acquired.get(&(*barrier, *generation)).is_some_and(|observers| observers[thread])
+                    }
+                    Some(Completion::Tensor(token)) => {
+                        self.tensor_operations.get(token).is_some_and(|operation| operation.visible_to(thread))
+                    }
+                    _ => false,
+                };
+
+                if !visible
+                    && *previous_thread != thread as u32
+                    && (access.writes || previous_access.writes)
+                    && access.overlaps(previous_access)
+                {
+                    return Err(SynchronizationError::Race {
+                        value: access.value,
+                        first_thread: *previous_thread,
+                        first: *previous,
+                        second_thread: thread as u32,
+                        second: instruction,
+                    });
+                }
+            }
+        }
+
+        if matches!(completion, Some(Completion::Copy(_) | Completion::Transaction(_, _))) {
+            let copy = PendingCopy { instruction, source: accesses[0].clone(), destination: accesses[1].clone() };
+            if let Some(Completion::Transaction(barrier, _)) = completion {
+                let state = self.transactions.get_mut(&barrier).unwrap();
+                let bytes = copy.source.ranges.iter().map(Range::len).sum::<usize>();
+
+                state.transferred_bytes =
+                    state.transferred_bytes.checked_add(bytes).ok_or(SynchronizationError::TransactionBarrier {
+                        barrier,
+                        instruction,
+                        reason: "transfer byte count overflows",
+                    })?;
+
+                if state.transferred_bytes > state.expected_bytes && state.arrivals == state.arrival_count {
+                    return Err(SynchronizationError::TransactionBarrier {
+                        barrier,
+                        instruction,
+                        reason: "transfers exceed the expected byte count",
+                    });
+                }
+
+                state.copies.push(copy);
+            } else {
+                self.uncommitted[thread].push(copy);
+            }
+        }
+
+        self.history
+            .extend(accesses.iter().cloned().map(|access| (thread as u32, instruction, access, completion)));
+
+        Ok(())
+    }
+
+    /// Identifies an incomplete cluster operation when the participants cannot advance.
+    fn cluster_error(&self, synchronization: &CtaSynchronization) -> Option<SynchronizationError> {
+        self.positions.iter().enumerate().find_map(|(thread, position)| {
+            let (instruction, event) = synchronization.event(thread, *position)?;
+            let instruction = *instruction;
+            match event {
+                SynchronizationEvent::DistributedCopy { .. } => Some(SynchronizationError::ClusterCopy {
+                    instruction,
+                    reason: "requires every thread of both CTAs to participate",
+                }),
+                SynchronizationEvent::WaitTensorMemory { token } => Some(SynchronizationError::TensorMemory {
+                    value: *token,
+                    instruction,
+                    reason: "collective wait has no committed issue",
+                }),
+                SynchronizationEvent::IssueTensorMemoryCluster { token, .. }
+                | SynchronizationEvent::CopyTensorMemoryCluster { token, .. }
+                | SynchronizationEvent::CommitTensorMemoryCluster { token } => {
+                    Some(SynchronizationError::TensorMemory {
+                        value: *token,
+                        instruction,
+                        reason: "requires the elected thread in the first CTA of a cluster",
+                    })
+                }
+                _ => event.tensor_collective().map(|(value, _)| SynchronizationError::TensorMemory {
+                    value,
+                    instruction,
+                    reason: "deadlocks on nonuniform collective participation",
+                }),
+            }
+        })
+    }
+
+    /// Returns the exact blocked participants for the cluster driver's rendezvous and diagnostics.
+    fn cluster_waiting(
+        &self,
+        synchronization: &CtaSynchronization,
+        block: u32,
+    ) -> Vec<(u32, u32, usize, InstructionId)> {
+        self.positions
+            .iter()
+            .enumerate()
+            .filter_map(|(thread, position)| {
+                let (instruction, SynchronizationEvent::ClusterBarrier { site }) =
+                    synchronization.event(thread, *position)?
+                else {
+                    return None;
+                };
+                Some((block, thread as u32, *site, *instruction))
+            })
+            .collect()
+    }
+
+    /// Verifies resource lifetimes after the last event and returns the completed trace.
+    fn finish(self) -> Result<Vec<(u32, InstructionId)>, SynchronizationError> {
+        let Self {
+            uncommitted,
+            groups,
+            wgmma_uncommitted,
+            wgmma_groups,
+            tensor_operations,
+            tensor_memory,
+            transactions,
+            trace,
+            ..
+        } = self;
+        let count = uncommitted.len();
+
+        if let Some((token, operation)) = tensor_operations
+            .iter()
+            .filter(|(_, operation)| operation.completion != TensorCompletion::Published)
+            .min_by_key(|(_, operation)| operation.instruction)
+        {
+            return Err(SynchronizationError::TensorMemory {
+                value: *token,
+                instruction: operation.instruction,
+                reason: "exits without publishing matrix completion",
+            });
+        }
+
+        if let Some((value, memory)) = tensor_memory
+            .iter()
+            .filter(|(_, memory)| !memory.released)
+            .min_by_key(|(_, memory)| memory.allocation)
+        {
+            return Err(SynchronizationError::TensorMemory {
+                value: *value,
+                instruction: memory.allocation,
+                reason: "exits without release",
+            });
+        }
+
+        if let Some(issue) = wgmma_groups.iter().flat_map(|(_, group)| group).chain(&wgmma_uncommitted).next() {
+            return Err(SynchronizationError::Wgmma {
+                instruction: issue.instruction,
+                reason: "exits with unfinished matrix groups",
+            });
+        }
+
+        for thread in 0..count {
+            let copies = uncommitted[thread].len() + groups[thread].iter().map(Vec::len).sum::<usize>();
+            if let Some(first) = groups[thread].iter().flatten().chain(&uncommitted[thread]).next() {
+                return Err(SynchronizationError::PendingExit {
+                    instruction: first.instruction,
+                    thread: thread as u32,
+                    copies,
+                });
+            }
+        }
+
+        if let Some((barrier, state)) = transactions
+            .iter()
+            .filter(|(_, state)| !state.invalidated)
+            .min_by_key(|(_, state)| state.instruction)
+        {
+            return Err(SynchronizationError::TransactionExit { instruction: state.instruction, barrier: *barrier });
+        }
+
+        Ok(trace)
+    }
+}
+
+/// One checked access, retaining physical ranges derived by canonical array addressing.
+#[derive(Clone, Debug)]
+struct Access {
+    /// Canonical owner shared by aliases.
+    value: ValueId,
+
+    /// Physical byte ranges selected within that owner.
+    ranges: Arc<[Range<usize>]>,
+
+    /// Whether the access changes selected memory.
+    writes: bool,
+}
+
+impl Access {
+    /// Ordinary accesses cannot use a tensor memory root, even before allocation or after release.
+    fn validate_storage(
+        &self,
+        tensor_roots: &BTreeSet<ValueId>,
+        instruction: InstructionId,
+    ) -> Result<(), SynchronizationError> {
+        if tensor_roots.contains(&self.value) {
+            return Err(SynchronizationError::TensorMemory {
+                value: self.value,
+                instruction,
+                reason: "requires a tensor memory operation",
+            });
+        }
+        Ok(())
+    }
+
+    /// A pending copy permits concurrent reads of its source and reserves its entire destination.
+    fn conflicts_with(&self, copy: &PendingCopy) -> bool {
+        self.overlaps(&copy.destination) || self.writes && self.overlaps(&copy.source)
+    }
+
+    /// Returns whether two canonical selections address any common physical bytes of the same storage owner.
+    fn overlaps(&self, other: &Self) -> bool {
+        self.value == other.value
+            && self
+                .ranges
+                .iter()
+                .any(|left| other.ranges.iter().any(|right| left.start < right.end && right.start < left.end))
+    }
+}
+
+/// One pending native copy whose source and destination remain reserved.
+#[derive(Clone, Debug)]
+struct PendingCopy {
+    /// Instruction that created the reservation.
+    instruction: InstructionId,
+
+    /// Source bytes that cannot be overwritten before completion.
+    source: Access,
+
+    /// Destination bytes that cannot be accessed before completion.
+    destination: Access,
+}
+
+/// One live transaction barrier, retaining its exact arrival and byte contract and reserved transfer selections.
+#[derive(Clone, Debug)]
+struct TransactionBarrier {
+    /// Instruction that created the reservation.
+    instruction: InstructionId,
+
+    /// Thread that initialized this object before publishing it to the CTA.
+    initialized_by: u32,
+
+    /// Whether a CTA barrier has made initialization visible to the remaining participants.
+    initialization_published: bool,
+
+    /// Number of arrivals required by each generation.
+    arrival_count: u32,
+
+    /// Monotonically increasing generation. Native parity alone cannot identify stale waits.
+    generation: u64,
+
+    /// Arrivals recorded for the current generation.
+    arrivals: u32,
+
+    /// Total bytes promised by those arrivals.
+    expected_bytes: usize,
+
+    /// Total bytes covered by issued transfers.
+    transferred_bytes: usize,
+
+    /// Transfers whose completion and visibility are acquired by a matching wait.
+    copies: Vec<PendingCopy>,
+
+    /// Whether the owner has invalidated this barrier.
+    invalidated: bool,
+}
+
+impl TransactionBarrier {
+    /// Looks up an initialized transaction barrier that is visible to this thread.
+    fn lookup(
+        transactions: &mut BTreeMap<ValueId, Self>,
+        barrier: ValueId,
+        thread: usize,
+        instruction: InstructionId,
+    ) -> Result<&mut Self, SynchronizationError> {
+        let state = transactions.get_mut(&barrier).ok_or(SynchronizationError::TransactionBarrier {
+            barrier,
+            instruction,
+            reason: "is not initialized",
+        })?;
+
+        if state.invalidated {
+            return Err(SynchronizationError::TransactionBarrier { barrier, instruction, reason: "is invalidated" });
+        }
+
+        if state.initialized_by != thread as u32 && !state.initialization_published {
+            return Err(SynchronizationError::TransactionBarrier {
+                barrier,
+                instruction,
+                reason: "initialization is not published to this thread",
+            });
+        }
+
+        Ok(state)
+    }
+}
+
+/// Completion identity attached only to accesses made by an asynchronous operation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Completion {
+    /// Generation of a committed copy group.
+    Copy(usize),
+
+    /// Canonical barrier owner and its monotonic generation.
+    Transaction(ValueId, u64),
+
+    /// FIFO WGMMA group number within the one declared warpgroup.
+    Wgmma(u64),
+
+    /// One canonical tensor memory completion token.
+    Tensor(ValueId),
+}
+
+/// Operand reservations for one collectively issued matrix operation.
+#[derive(Clone, Debug)]
+struct PendingWgmma<'o> {
+    /// Instruction that created the reservation.
+    instruction: InstructionId,
+
+    /// Shared operand selections whose contents must remain stable until completion.
+    sources: [&'o Access; 2],
+
+    /// Logical accumulator whose ordinary accesses must wait for asynchronous completion.
+    destination: &'o Access,
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{AtomId, DataType, Layout, RegionId, StridedLayout};
+
+    use super::*;
+
+    /// Identifies a source instruction in the fixture's single canonical region.
+    fn instruction(index: usize) -> InstructionId {
+        InstructionId::new(RegionId::new(0), index)
+    }
+
+    /// Identifies a buffer owned by lowering in the same canonical region.
+    fn value(index: usize) -> ValueId {
+        ValueId::new(RegionId::new(0), AtomId::new(index))
+    }
+
+    /// Selects an exact byte interval in the fixture's byte buffers.
+    fn transform(start: usize, size: usize) -> ArrayReferenceTransform {
+        ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(start, size, 1)] }
+    }
+
+    /// Declares both byte buffers and auxiliary scratch for an independent copy.
+    fn fixture(participants: u32) -> CtaSynchronization {
+        with_storage(participants, [])
+    }
+
+    /// Adds or replaces a fixture's storage before checking its addressing.
+    fn with_storage<const N: usize>(participants: u32, extra: [(ValueId, ArrayType); N]) -> CtaSynchronization {
+        let bytes = ArrayType::new_static(DataType::U8, [16]);
+        let mut storage = HashMap::from([(value(0), bytes.clone()), (value(1), bytes.clone()), (value(3), bytes)]);
+        storage.extend(extra);
+        CtaSynchronization::new(NonZeroU32::new(participants).unwrap(), storage).unwrap()
+    }
+
+    /// Records initialization by the elected thread, CTA publication and a pending 16-byte TMA transfer.
+    fn issue_transaction(
+        synchronization: &mut CtaSynchronization,
+        index: usize,
+        destination: ValueId,
+        barrier: ValueId,
+    ) {
+        synchronization
+            .record(0, instruction(index), SynchronizationEvent::InitializeBarrier { barrier, arrival_count: 1 })
+            .unwrap();
+        collective(synchronization, index + 1, SynchronizationEvent::Barrier { site: index });
+        synchronization
+            .record(0, instruction(index + 2), SynchronizationEvent::ArriveExpectTransaction { barrier, bytes: 16 })
+            .unwrap();
+        synchronization
+            .record(
+                0,
+                instruction(index + 3),
+                SynchronizationEvent::TmaCopy {
+                    barrier,
+                    source: (value(0), transform(0, 16)),
+                    destination: (destination, transform(0, 16)),
+                },
+            )
+            .unwrap();
+    }
+
+    /// Leaves one TMA transfer outstanding on the first transaction barrier.
+    fn transaction_plan(participants: u32) -> CtaSynchronization {
+        let mut synchronization = fixture(participants);
+        issue_transaction(&mut synchronization, 0, value(1), value(2));
+        synchronization
+    }
+
+    /// Records a uniform collective at one canonical instruction for every declared participant.
+    fn collective(synchronization: &mut CtaSynchronization, index: usize, event: SynchronizationEvent) {
+        synchronization.record_uniform(instruction(index), event).unwrap();
+    }
+
+    /// Uses both byte buffers as shared operands and a separate accumulator.
+    fn matrix_issue() -> SynchronizationEvent {
+        SynchronizationEvent::WgmmaIssue {
+            accumulator: value(2),
+            left: (value(0), transform(0, 16)),
+            right: (value(1), transform(0, 16)),
+        }
+    }
+
+    /// Records one committed matrix group with its required fences.
+    fn matrix_plan() -> CtaSynchronization {
+        let mut synchronization = with_storage(128, [(value(2), ArrayType::new_static(DataType::U8, [16]))]);
+        collective(&mut synchronization, 0, SynchronizationEvent::AsyncProxyFence);
+        collective(&mut synchronization, 1, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+        collective(&mut synchronization, 2, matrix_issue());
+        collective(&mut synchronization, 3, SynchronizationEvent::WgmmaCommit);
+        synchronization
+    }
+
+    /// Declares tensor memory storage and completes its allocating warp's CTA publication.
+    fn tensor_plan() -> CtaSynchronization {
+        let mut synchronization = with_storage(
+            128,
+            [
+                (value(2), ArrayType::new_static(DataType::F32, [128, 8])),
+                (value(3), ArrayType::new_static(DataType::F32, [128, 8])),
+                (value(4), ArrayType::new_static(DataType::F8E8M0FNU, [16])),
+            ],
+        );
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 1, SynchronizationEvent::Barrier { site: 0 });
+        synchronization
+    }
+
+    /// Records an issue, commit and wait by the elected thread followed by CTA publication.
+    fn tensor_completion(synchronization: &mut CtaSynchronization, start: usize, token: ValueId, accumulate: bool) {
+        synchronization
+            .record(
+                0,
+                instruction(start),
+                SynchronizationEvent::IssueTensorMemory {
+                    token,
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate,
+                    scales: vec![],
+                },
+            )
+            .unwrap();
+        synchronization
+            .record(0, instruction(start + 1), SynchronizationEvent::CommitTensorMemory { token })
+            .unwrap();
+        synchronization
+            .record(0, instruction(start + 2), SynchronizationEvent::WaitTensorMemory { token })
+            .unwrap();
+        collective(synchronization, start + 3, SynchronizationEvent::Barrier { site: start });
+    }
+
+    /// Records the allocating warp's collective release.
+    fn tensor_release(synchronization: &mut CtaSynchronization, index: usize) {
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(index), SynchronizationEvent::ReleaseTensorMemory { value: value(2) })
+                .unwrap();
+        }
+    }
+
+    /// Rebuilds a variant of a complete recording through the same validation as the original.
+    fn replay_with(
+        original: &CtaSynchronization,
+        mut edit: impl FnMut(&mut CtaSynchronization, u32, InstructionId, &mut SynchronizationEvent) -> bool,
+    ) -> CtaSynchronization {
+        let mut result = CtaSynchronization::new(original.participants(), original.storage.clone()).unwrap();
+        for (thread, events) in original.events.iter().enumerate() {
+            for index in events {
+                let (instruction, event) = &original.records[*index].operation;
+                let mut event = event.clone();
+                if edit(&mut result, thread as u32, *instruction, &mut event) {
+                    result.record(thread as u32, *instruction, event).unwrap();
+                }
+            }
+        }
+        result
+    }
+
+    /// Adds a write after publication while the elected thread's issue is pending.
+    fn with_cluster_write(
+        synchronization: &CtaSynchronization,
+        writer: u32,
+        transform: ArrayReferenceTransform,
+    ) -> CtaSynchronization {
+        replay_with(synchronization, |result, thread, source, event| {
+            if thread == writer && source == instruction(2) {
+                result.record(writer, source, event.clone()).unwrap();
+                let write = SynchronizationEvent::Access {
+                    value: value(0),
+                    transform: transform.clone(),
+                    mode: ReferenceAccessMode::Write,
+                };
+                result.record(writer, instruction(12), write).unwrap();
+                return false;
+            }
+            true
+        })
+    }
+
+    #[test]
+    fn test_synchronization_error_instruction() {
+        assert_eq!(SynchronizationError::CopyAlignment.instruction(), None);
+        let stalled =
+            SynchronizationError::Deadlock { waiting: vec![(1, 0, instruction(17)), (2, 1, instruction(19))] };
+        assert_eq!(stalled.instruction(), Some(instruction(17)));
+        let error = tensor_plan().simulate().unwrap_err();
+        assert_eq!(error.instruction(), Some(instruction(0)));
+    }
+
+    #[test]
+    fn test_cta_synchronization_new() {
+        assert_eq!(fixture(1).simulate(), Ok(vec![]));
+        assert_eq!(
+            CtaSynchronization::new(NonZeroU32::new(1025).unwrap(), HashMap::new()).unwrap_err(),
+            SynchronizationError::Limit { resource: "participant", maximum: 1024 },
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_participants() {
+        assert_eq!(fixture(128).participants(), NonZeroU32::new(128).unwrap());
+    }
+
+    #[test]
+    fn test_cta_synchronization_needs_barrier() {
+        let mut synchronization = fixture(2);
+        assert!(!synchronization.needs_barrier());
+        synchronization.record(0, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        assert!(synchronization.needs_barrier());
+        synchronization.record(1, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        collective(&mut synchronization, 1, SynchronizationEvent::PipelineBarrier { site: 1, remaining: 1 });
+        assert!(!synchronization.needs_barrier());
+        collective(&mut synchronization, 2, SynchronizationEvent::WaitGroup { remaining: 0 });
+        assert!(synchronization.needs_barrier());
+        collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
+        assert!(!synchronization.needs_barrier());
+    }
+
+    #[test]
+    fn test_cta_synchronization_record() {
+        let mut synchronization = fixture(1);
+        assert_eq!(synchronization.record(0, instruction(0), SynchronizationEvent::CommitGroup), Ok(()));
+
+        let error = synchronization
+            .record(1, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 })
+            .unwrap_err();
+        assert_eq!(error, SynchronizationError::Thread { thread: 1, participants: 1 });
+        assert_eq!(error.to_string(), "thread 1 is outside the declared CTA participant range 0..1");
+
+        let error = synchronization
+            .record(
+                0,
+                instruction(1),
+                SynchronizationEvent::Access {
+                    value: value(2),
+                    transform: transform(0, 4),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error, SynchronizationError::Storage { value: value(2) });
+
+        let error = synchronization
+            .record(
+                0,
+                instruction(1),
+                SynchronizationEvent::Access {
+                    value: value(0),
+                    transform: transform(0, 4),
+                    mode: ReferenceAccessMode::AtomicAccumulate,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error, SynchronizationError::AccessMode { mode: ReferenceAccessMode::AtomicAccumulate });
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_copy_alignment() {
+        for width in [4, 8, 16] {
+            assert_eq!(
+                fixture(1).record(
+                    0,
+                    instruction(0),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(0, width)),
+                        destination: (value(1), transform(0, width)),
+                    },
+                ),
+                Ok(()),
+            );
+        }
+        for (start, source_width, destination_width) in [(1, 4, 4), (0, 3, 3), (0, 4, 8)] {
+            let error = fixture(1)
+                .record(
+                    0,
+                    instruction(0),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(start, source_width)),
+                        destination: (value(1), transform(0, destination_width)),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error, SynchronizationError::CopyAlignment);
+            assert_eq!(
+                error.to_string(),
+                "async copy requires matching contiguous aligned 4-, 8-, or 16-byte selections",
+            );
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_overlapping_copy() {
+        let mut synchronization = fixture(1);
+        let selection = (value(0), transform(0, 4));
+        for event in [
+            SynchronizationEvent::AsyncCopy { source: selection.clone(), destination: selection.clone() },
+            SynchronizationEvent::TmaCopy {
+                barrier: value(2),
+                source: selection.clone(),
+                destination: selection.clone(),
+            },
+        ] {
+            assert_eq!(
+                synchronization.record(0, instruction(0), event),
+                Err(SynchronizationError::Copy {
+                    instruction: instruction(0),
+                    reason: "requires disjoint source and destination selections",
+                }),
+            );
+        }
+        assert_eq!(synchronization.simulate(), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_distributed_copy() {
+        let mut synchronization = with_storage(2, [(value(0), ArrayType::new_static(DataType::U8, [4, 4]))]);
+        let selected = (
+            value(0),
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1), ArraySliceAxis::new(0, 2, 1)] },
+        );
+        let event =
+            SynchronizationEvent::DistributedCopy { source_block: 1, source: selected.clone(), destination: selected };
+        assert_eq!(
+            synchronization.record(0, instruction(2), event),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(2),
+                reason: "requires nonempty contiguous source and destination selections",
+            }),
+        );
+        let mismatch = SynchronizationEvent::DistributedCopy {
+            source_block: 1,
+            source: (value(1), transform(0, 4)),
+            destination: (value(1), transform(0, 8)),
+        };
+        assert_eq!(
+            synchronization.record(0, instruction(3), mismatch),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(3),
+                reason: "requires matching source and destination byte counts",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_transaction_selections() {
+        assert_eq!(
+            fixture(1).record(
+                0,
+                instruction(0),
+                SynchronizationEvent::InitializeBarrier { barrier: value(2), arrival_count: 0 },
+            ),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(0),
+                reason: "requires a positive arrival count",
+            }),
+        );
+        for size in [0, 8] {
+            assert_eq!(
+                fixture(1).record(
+                    0,
+                    instruction(0),
+                    SynchronizationEvent::TmaCopy {
+                        barrier: value(2),
+                        source: (value(0), transform(0, 16)),
+                        destination: (value(1), transform(0, size)),
+                    },
+                ),
+                Err(SynchronizationError::TransactionBarrier {
+                    barrier: value(2),
+                    instruction: instruction(0),
+                    reason: "requires matching nonempty transfer selections",
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_wgmma_membership_and_wait_count() {
+        let mut incomplete = fixture(127);
+        assert_eq!(
+            incomplete.record(0, instruction(0), SynchronizationEvent::AsyncProxyFence),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(0),
+                reason: "requires exactly one complete 128-thread warpgroup",
+            }),
+        );
+
+        let mut complete = fixture(128);
+        assert_eq!(
+            complete.record(0, instruction(0), SynchronizationEvent::WgmmaWait { remaining: 8 }),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(0),
+                reason: "wait group count must be in [0, 7]",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_tensor_memory_membership() {
+        let mut synchronization = tensor_plan();
+        assert_eq!(
+            synchronization.record(32, instruction(2), SynchronizationEvent::ReleaseTensorMemory { value: value(2) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(2),
+                reason: "allocation and release require the first warp",
+            }),
+        );
+        assert_eq!(
+            synchronization.record(1, instruction(2), SynchronizationEvent::WaitTensorMemory { token: value(3) }),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(2),
+                reason: "issue, commit, and wait require the elected CTA thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_selection_range_limit() {
+        // The same logical slice occupies one contiguous range in the dense array and 4,097 in the padded one.
+        let dense = ArrayType::new_static(DataType::U8, [4097]);
+        let padded = dense.clone().with_layout(Layout::Strided(StridedLayout::new(vec![2])));
+        let mut synchronization = with_storage(128, [(value(2), padded), (value(3), dense)]);
+        synchronization
+            .record(
+                0,
+                instruction(0),
+                SynchronizationEvent::Access {
+                    value: value(3),
+                    transform: transform(0, 4097),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap();
+
+        // An issue implicitly writes the entire accumulator. Reject it before it enters the trace.
+        assert_eq!(
+            synchronization.record_uniform(instruction(1), matrix_issue()),
+            Err(SynchronizationError::Limit { resource: "selection range", maximum: 4096 }),
+        );
+        assert_eq!(synchronization.simulate().unwrap(), vec![(0, instruction(0))]);
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_range_budget() {
+        // A full column spans 4,096 disjoint byte ranges.
+        let storage = HashMap::from([(value(0), ArrayType::new_static(DataType::U8, [4096, 2]))]);
+        let mut synchronization = CtaSynchronization::new(NonZeroU32::new(128).unwrap(), storage).unwrap();
+        let [first, column, remaining] = [1, 4096, 4095].map(|rows| ArrayReferenceTransform::Slice {
+            axes: vec![ArraySliceAxis::new(0, rows, 1), ArraySliceAxis::new(1, 1, 1)],
+        });
+        let first = SynchronizationEvent::Access { value: value(0), transform: first, mode: ReferenceAccessMode::Read };
+        synchronization.record(0, instruction(0), first).unwrap();
+        for index in 1..16 {
+            let read = SynchronizationEvent::Access {
+                value: value(0),
+                transform: column.clone(),
+                mode: ReferenceAccessMode::Read,
+            };
+            synchronization.record(0, instruction(index), read).unwrap();
+        }
+
+        // The load exceeds the budget by one range. Rejecting it must leave all 4,095 remaining units available.
+        let load = SynchronizationEvent::LoadTensorMemory { value: value(0), transform: column };
+        assert_eq!(
+            synchronization.record(0, instruction(16), load),
+            Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 }),
+        );
+        let read =
+            SynchronizationEvent::Access { value: value(0), transform: remaining, mode: ReferenceAccessMode::Read };
+        synchronization.record(0, instruction(16), read).unwrap();
+        assert_eq!(
+            synchronization.simulate().unwrap(),
+            (0..17).map(|index| (0, instruction(index))).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_uniform() {
+        // Sixteen short copy sequences exceed 65,536 thread events. Replay must preserve the idle threads' empty
+        // groups, waits and publication even though the CTA records each uniform operation only once.
+        let mut synchronization = fixture(1024);
+        for index in 0..16 {
+            synchronization
+                .record(
+                    0,
+                    instruction(index),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(0, 4)),
+                        destination: (value(1), transform(0, 4)),
+                    },
+                )
+                .unwrap();
+            collective(&mut synchronization, index, SynchronizationEvent::CommitGroup);
+            collective(&mut synchronization, index, SynchronizationEvent::WaitGroup { remaining: 0 });
+            collective(&mut synchronization, index, SynchronizationEvent::Barrier { site: 2 * index });
+            synchronization
+                .record(
+                    0,
+                    instruction(index),
+                    SynchronizationEvent::Access {
+                        value: value(1),
+                        transform: transform(0, 4),
+                        mode: ReferenceAccessMode::Read,
+                    },
+                )
+                .unwrap();
+            collective(&mut synchronization, index, SynchronizationEvent::Barrier { site: 2 * index + 1 });
+        }
+
+        let trace = synchronization.simulate().unwrap();
+        assert_eq!(trace.len(), 65_568);
+        assert_eq!(&trace[trace.len() - 1024..], (0..1024).map(|thread| (thread, instruction(15))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_cta_synchronization_record_uniform_limit() {
+        let mut synchronization = fixture(1024);
+        let read = SynchronizationEvent::Access {
+            value: value(0),
+            transform: transform(0, 4),
+            mode: ReferenceAccessMode::Read,
+        };
+        for index in 0..64 {
+            collective(&mut synchronization, index, read.clone());
+        }
+        assert_eq!(
+            synchronization.record_uniform(instruction(64), read),
+            Err(SynchronizationError::Limit { resource: "event", maximum: 65_536 }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate() {
+        let mut synchronization = fixture(2);
+        for thread in 0..2 {
+            synchronization
+                .record(
+                    thread,
+                    instruction(0),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(thread as usize * 4, 4)),
+                        destination: (value(1), transform(thread as usize * 4, 4)),
+                    },
+                )
+                .unwrap();
+            synchronization.record(thread, instruction(1), SynchronizationEvent::CommitGroup).unwrap();
+            synchronization
+                .record(thread, instruction(2), SynchronizationEvent::WaitGroup { remaining: 0 })
+                .unwrap();
+            synchronization.record(thread, instruction(3), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+            synchronization
+                .record(
+                    thread,
+                    instruction(4),
+                    SynchronizationEvent::Access {
+                        value: value(1),
+                        transform: transform(0, 8),
+                        mode: ReferenceAccessMode::Read,
+                    },
+                )
+                .unwrap();
+        }
+
+        let expected = (0..5).flat_map(|index| [(0, instruction(index)), (1, instruction(index))]).collect::<Vec<_>>();
+        assert_eq!(synchronization.simulate(), Ok(expected));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_pending_access() {
+        for (owner, mode) in [(value(0), ReferenceAccessMode::Write), (value(1), ReferenceAccessMode::Read)] {
+            let mut synchronization = fixture(1);
+            synchronization
+                .record(
+                    0,
+                    instruction(0),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(0, 4)),
+                        destination: (value(1), transform(0, 4)),
+                    },
+                )
+                .unwrap();
+            synchronization
+                .record(
+                    0,
+                    instruction(1),
+                    SynchronizationEvent::Access { value: owner, transform: transform(0, 4), mode },
+                )
+                .unwrap();
+            assert_eq!(
+                synchronization.simulate(),
+                Err(SynchronizationError::PendingAccess { thread: 0, instruction: instruction(1), value: owner }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wait_requires_commit_and_barrier() {
+        let mut uncommitted = fixture(1);
+        uncommitted
+            .record(
+                0,
+                instruction(0),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(1), transform(0, 4)),
+                },
+            )
+            .unwrap();
+        uncommitted.record(0, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
+        assert_eq!(
+            uncommitted.simulate(),
+            Err(SynchronizationError::PendingExit { instruction: instruction(0), thread: 0, copies: 1 }),
+        );
+
+        let mut unsynchronized = fixture(2);
+        unsynchronized
+            .record(
+                0,
+                instruction(0),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(1), transform(0, 4)),
+                },
+            )
+            .unwrap();
+        unsynchronized.record(0, instruction(1), SynchronizationEvent::CommitGroup).unwrap();
+        unsynchronized.record(0, instruction(2), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
+        unsynchronized.record(1, instruction(3), SynchronizationEvent::CommitGroup).unwrap();
+        unsynchronized.record(1, instruction(4), SynchronizationEvent::CommitGroup).unwrap();
+        unsynchronized
+            .record(
+                1,
+                instruction(5),
+                SynchronizationEvent::Access {
+                    value: value(1),
+                    transform: transform(0, 4),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            unsynchronized.simulate(),
+            Err(SynchronizationError::Race {
+                value: value(1),
+                first_thread: 0,
+                first: instruction(0),
+                second_thread: 1,
+                second: instruction(5),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_barrier_does_not_complete_copies() {
+        let mut synchronization = fixture(2);
+        synchronization
+            .record(
+                0,
+                instruction(0),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(1), transform(0, 4)),
+                },
+            )
+            .unwrap();
+        synchronization.record(0, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        synchronization.record(1, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::PendingBarrier { instruction: instruction(1), thread: 0, site: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_pipeline_barrier() {
+        let mut synchronization = fixture(2);
+
+        // The second thread commits empty groups. The first writes two disjoint selections of one root.
+        for (index, start) in [(0, 0), (2, 8)] {
+            synchronization
+                .record(
+                    0,
+                    instruction(index),
+                    SynchronizationEvent::AsyncCopy {
+                        source: (value(0), transform(start, 8)),
+                        destination: (value(1), transform(start, 8)),
+                    },
+                )
+                .unwrap();
+            collective(&mut synchronization, index + 1, SynchronizationEvent::CommitGroup);
+        }
+        collective(&mut synchronization, 4, SynchronizationEvent::WaitGroup { remaining: 1 });
+        collective(&mut synchronization, 5, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        synchronization
+            .record(
+                1,
+                instruction(6),
+                SynchronizationEvent::Access {
+                    value: value(1),
+                    transform: transform(4, 4),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap();
+        collective(&mut synchronization, 7, SynchronizationEvent::PipelineBarrier { site: 1, remaining: 1 });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::PendingExit { instruction: instruction(2), thread: 0, copies: 1 }),
+        );
+
+        let read = SynchronizationEvent::Access {
+            value: value(1),
+            transform: transform(12, 4),
+            mode: ReferenceAccessMode::Read,
+        };
+        let mut early = synchronization.clone();
+        early.record(1, instruction(8), read.clone()).unwrap();
+        assert_eq!(
+            early.simulate(),
+            Err(SynchronizationError::PendingAccess { thread: 1, instruction: instruction(8), value: value(1) }),
+        );
+
+        collective(&mut synchronization, 8, SynchronizationEvent::WaitGroup { remaining: 0 });
+        let mut unpublished = synchronization.clone();
+        unpublished.record(1, instruction(9), read.clone()).unwrap();
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::Race {
+                value: value(1),
+                first_thread: 0,
+                first: instruction(2),
+                second_thread: 1,
+                second: instruction(9),
+            }),
+        );
+
+        collective(&mut synchronization, 9, SynchronizationEvent::Barrier { site: 2 });
+        synchronization.record(1, instruction(10), read).unwrap();
+        let trace = synchronization.simulate().unwrap();
+        assert_eq!(&trace[trace.len() - 3..], &[(0, instruction(9)), (1, instruction(9)), (1, instruction(10))]);
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_pipeline_membership() {
+        let mut incomplete = fixture(2);
+        incomplete.record(0, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        collective(&mut incomplete, 1, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        assert_eq!(
+            incomplete.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires matching copy group counts and generations in every thread",
+            }),
+        );
+
+        // Equal outstanding counts cannot hide a missed generation by one participant.
+        let mut stale = fixture(2);
+        stale.record(0, instruction(0), SynchronizationEvent::CommitGroup).unwrap();
+        stale.record(0, instruction(1), SynchronizationEvent::WaitGroup { remaining: 0 }).unwrap();
+        collective(&mut stale, 2, SynchronizationEvent::CommitGroup);
+        collective(&mut stale, 3, SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 });
+        assert_eq!(
+            stale.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(3),
+                reason: "requires matching copy group counts and generations in every thread",
+            }),
+        );
+
+        let mut mismatch = fixture(2);
+        collective(&mut mismatch, 0, SynchronizationEvent::CommitGroup);
+        mismatch
+            .record(0, instruction(1), SynchronizationEvent::PipelineBarrier { site: 0, remaining: 1 })
+            .unwrap();
+        mismatch.record(1, instruction(1), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        assert_eq!(
+            mismatch.simulate(),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires matching barrier kinds and wait depths in every thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_copy_depth() {
+        let mut synchronization = fixture(1);
+        for index in 0..8 {
+            collective(&mut synchronization, index, SynchronizationEvent::CommitGroup);
+        }
+
+        let mut overflow = synchronization.clone();
+        collective(&mut overflow, 8, SynchronizationEvent::CommitGroup);
+        assert_eq!(
+            overflow.simulate(),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(8),
+                reason: "exceeds eight outstanding committed copy groups",
+            }),
+        );
+
+        assert_eq!(
+            synchronization.record(0, instruction(8), SynchronizationEvent::WaitGroup { remaining: 8 }),
+            Err(SynchronizationError::Copy {
+                instruction: instruction(8),
+                reason: "wait group count must be in [0, 7]",
+            }),
+        );
+
+        collective(&mut synchronization, 8, SynchronizationEvent::WaitGroup { remaining: 7 });
+        collective(&mut synchronization, 9, SynchronizationEvent::CommitGroup);
+        collective(&mut synchronization, 10, SynchronizationEvent::WaitGroup { remaining: 0 });
+        collective(&mut synchronization, 11, SynchronizationEvent::Barrier { site: 0 });
+        assert_eq!(synchronization.simulate().unwrap(), (0..12).map(|i| (0, instruction(i))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_deadlock() {
+        let mut divergent = fixture(2);
+        divergent.record(0, instruction(0), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        divergent.record(1, instruction(1), SynchronizationEvent::Barrier { site: 1 }).unwrap();
+        assert_eq!(
+            divergent.simulate(),
+            Err(SynchronizationError::Deadlock { waiting: vec![(0, 0, instruction(0)), (1, 1, instruction(1))] }),
+        );
+
+        let mut missing = fixture(2);
+        missing.record(0, instruction(0), SynchronizationEvent::Barrier { site: 0 }).unwrap();
+        assert_eq!(missing.simulate(), Err(SynchronizationError::Deadlock { waiting: vec![(0, 0, instruction(0))] }));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction() {
+        let mut synchronization = transaction_plan(2);
+        synchronization
+            .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        for thread in 0..2 {
+            synchronization.record(thread, instruction(5), SynchronizationEvent::Barrier { site: 1 }).unwrap();
+        }
+        synchronization
+            .record(0, instruction(6), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
+            .unwrap();
+        for thread in 0..2 {
+            synchronization.record(thread, instruction(7), SynchronizationEvent::Barrier { site: 2 }).unwrap();
+        }
+        synchronization
+            .record(
+                1,
+                instruction(8),
+                SynchronizationEvent::Access {
+                    value: value(1),
+                    transform: transform(0, 16),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap();
+
+        let expected = vec![
+            (0, instruction(0)),
+            (0, instruction(1)),
+            (1, instruction(1)),
+            (0, instruction(2)),
+            (0, instruction(3)),
+            (0, instruction(4)),
+            (0, instruction(5)),
+            (1, instruction(5)),
+            (0, instruction(6)),
+            (0, instruction(7)),
+            (1, instruction(7)),
+            (1, instruction(8)),
+        ];
+        assert_eq!(synchronization.simulate(), Ok(expected));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_generations() {
+        let mut synchronization = transaction_plan(1);
+        synchronization
+            .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        synchronization
+            .record(0, instruction(5), SynchronizationEvent::ArriveExpectTransaction { barrier: value(2), bytes: 16 })
+            .unwrap();
+        synchronization
+            .record(
+                0,
+                instruction(6),
+                SynchronizationEvent::TmaCopy {
+                    barrier: value(2),
+                    source: (value(0), transform(0, 16)),
+                    destination: (value(1), transform(0, 16)),
+                },
+            )
+            .unwrap();
+        synchronization
+            .record(0, instruction(7), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 1 })
+            .unwrap();
+        synchronization
+            .record(0, instruction(8), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
+            .unwrap();
+        assert_eq!(synchronization.simulate(), Ok((0..9).map(|index| (0, instruction(index))).collect()));
+
+        let synchronization = replay_with(&synchronization, |_, _, source, event| {
+            if source == instruction(7) {
+                *event = SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 };
+            }
+            true
+        });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(7),
+                reason: "wait names a stale or unissued generation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_incomplete() {
+        for (arrival_count, expected_bytes) in [(2, 16), (1, 32)] {
+            let mut synchronization = replay_with(&transaction_plan(1), |_, _, _, event| {
+                match event {
+                    SynchronizationEvent::InitializeBarrier { arrival_count: count, .. } => *count = arrival_count,
+                    SynchronizationEvent::ArriveExpectTransaction { bytes, .. } => *bytes = expected_bytes,
+                    _ => {}
+                }
+                true
+            });
+            synchronization
+                .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+                .unwrap();
+            assert_eq!(
+                synchronization.simulate(),
+                Err(SynchronizationError::TransactionDeadlock { waiting: vec![(0, value(2), 0, instruction(4))] }),
+            );
+        }
+
+        let synchronization = replay_with(&transaction_plan(1), |_, _, _, event| {
+            if let SynchronizationEvent::ArriveExpectTransaction { bytes, .. } = event {
+                *bytes = 8;
+            }
+            true
+        });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(3),
+                reason: "transfers exceed the expected byte count",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_lifetime() {
+        assert_eq!(
+            transaction_plan(1).simulate(),
+            Err(SynchronizationError::TransactionExit { instruction: instruction(0), barrier: value(2) }),
+        );
+
+        let mut pending = transaction_plan(1);
+        pending
+            .record(0, instruction(4), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
+            .unwrap();
+        assert_eq!(
+            pending.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(4),
+                reason: "is invalidated before completion is published",
+            }),
+        );
+
+        let mut completed = transaction_plan(1);
+        completed
+            .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        completed
+            .record(0, instruction(5), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
+            .unwrap();
+        completed
+            .record(0, instruction(6), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        assert_eq!(
+            completed.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(6),
+                reason: "is invalidated",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_visibility() {
+        let mut unpublished = transaction_plan(2);
+        unpublished
+            .record(0, instruction(4), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        let mut reused = unpublished.clone();
+        unpublished
+            .record(0, instruction(5), SynchronizationEvent::InvalidateBarrier { barrier: value(2) })
+            .unwrap();
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(5),
+                reason: "is invalidated before completion is published",
+            }),
+        );
+
+        reused
+            .record(0, instruction(5), SynchronizationEvent::ArriveExpectTransaction { barrier: value(2), bytes: 16 })
+            .unwrap();
+        assert_eq!(
+            reused.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(5),
+                reason: "is reused before completion is published",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_reservations() {
+        let mut pending = transaction_plan(2);
+        issue_transaction(&mut pending, 4, value(3), value(4));
+        pending
+            .record(0, instruction(8), SynchronizationEvent::WaitBarrier { barrier: value(4), generation: 0 })
+            .unwrap();
+        collective(&mut pending, 9, SynchronizationEvent::Barrier { site: 9 });
+
+        // Publishing the second transaction leaves the first source and destination reserved.
+        for (owner, mode) in [
+            (value(0), ReferenceAccessMode::Write),
+            (value(1), ReferenceAccessMode::Read),
+            (value(1), ReferenceAccessMode::Write),
+        ] {
+            let mut synchronization = pending.clone();
+            synchronization
+                .record(
+                    1,
+                    instruction(10),
+                    SynchronizationEvent::Access { value: owner, transform: transform(0, 16), mode },
+                )
+                .unwrap();
+            assert_eq!(
+                synchronization.simulate(),
+                Err(SynchronizationError::PendingAccess { thread: 1, instruction: instruction(10), value: owner }),
+            );
+        }
+
+        // The disjoint copy writes into the pending transaction's source.
+        let mut synchronization = transaction_plan(1);
+        synchronization
+            .record(
+                0,
+                instruction(4),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(0), transform(8, 4)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::PendingAccess { thread: 0, instruction: instruction(4), value: value(0) }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_initialization() {
+        let mut unknown = fixture(1);
+        unknown
+            .record(0, instruction(0), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        let error = SynchronizationError::TransactionBarrier {
+            barrier: value(2),
+            instruction: instruction(0),
+            reason: "is not initialized",
+        };
+        assert_eq!(unknown.simulate(), Err(error.clone()));
+        assert_eq!(error.to_string(), "transaction barrier %2 in ^0 at ^0[0] is not initialized");
+
+        let mut duplicate = transaction_plan(1);
+        duplicate
+            .record(0, instruction(4), SynchronizationEvent::InitializeBarrier { barrier: value(2), arrival_count: 1 })
+            .unwrap();
+        assert_eq!(
+            duplicate.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(4),
+                reason: "is initialized more than once",
+            }),
+        );
+
+        let mut unpublished = fixture(2);
+        unpublished
+            .record(0, instruction(0), SynchronizationEvent::InitializeBarrier { barrier: value(2), arrival_count: 1 })
+            .unwrap();
+        unpublished
+            .record(1, instruction(1), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        assert_eq!(
+            unpublished.simulate(),
+            Err(SynchronizationError::TransactionBarrier {
+                barrier: value(2),
+                instruction: instruction(1),
+                reason: "initialization is not published to this thread",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_transaction_wait_does_not_complete_copy_groups() {
+        let mut synchronization = transaction_plan(1);
+        synchronization
+            .record(
+                0,
+                instruction(4),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(3), transform(0, 4)),
+                },
+            )
+            .unwrap();
+        synchronization.record(0, instruction(5), SynchronizationEvent::CommitGroup).unwrap();
+        synchronization
+            .record(0, instruction(6), SynchronizationEvent::WaitBarrier { barrier: value(2), generation: 0 })
+            .unwrap();
+        synchronization.record(0, instruction(7), SynchronizationEvent::Barrier { site: 1 }).unwrap();
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::PendingBarrier { instruction: instruction(7), thread: 0, site: 1 }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_completion() {
+        let mut synchronization = matrix_plan();
+        collective(&mut synchronization, 4, SynchronizationEvent::WgmmaWait { remaining: 0 });
+        synchronization
+            .record(
+                1,
+                instruction(5),
+                SynchronizationEvent::Access {
+                    value: value(2),
+                    transform: transform(0, 16),
+                    mode: ReferenceAccessMode::Read,
+                },
+            )
+            .unwrap();
+
+        let mut expected = (0..5)
+            .flat_map(|index| (0..128).map(move |thread| (thread, instruction(index))))
+            .collect::<Vec<_>>();
+        expected.push((1, instruction(5)));
+        assert_eq!(synchronization.simulate(), Ok(expected));
+
+        // A CTA barrier after the read cannot replace the accumulator register fence for a new issue.
+        collective(&mut synchronization, 6, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut synchronization, 7, matrix_issue());
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(7),
+                reason: "requires an accumulator register fence before issue",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_operand_visibility() {
+        let mut copy = with_storage(128, [(value(2), ArrayType::new_static(DataType::U8, [16]))]);
+        copy.record(
+            0,
+            instruction(0),
+            SynchronizationEvent::AsyncCopy {
+                source: (value(0), transform(0, 4)),
+                destination: (value(1), transform(0, 4)),
+            },
+        )
+        .unwrap();
+        collective(&mut copy, 1, SynchronizationEvent::CommitGroup);
+
+        let mut waited = copy.clone();
+        collective(&mut waited, 2, SynchronizationEvent::WaitGroup { remaining: 0 });
+
+        let mut transaction = with_storage(128, [(value(2), ArrayType::new_static(DataType::U8, [16]))]);
+        issue_transaction(&mut transaction, 0, value(1), value(5));
+
+        for (mut synchronization, reason) in [
+            (copy, "matrix issue accesses an unfinished asynchronous copy"),
+            (waited, "matrix operands lack a separating CTA barrier"),
+            (transaction, "matrix issue accesses an unpublished transaction"),
+        ] {
+            collective(&mut synchronization, 4, SynchronizationEvent::AsyncProxyFence);
+            collective(&mut synchronization, 5, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+            collective(&mut synchronization, 6, matrix_issue());
+            assert_eq!(
+                synchronization.simulate(),
+                Err(SynchronizationError::Wgmma { instruction: instruction(6), reason }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_tensor_memory_accumulator() {
+        let mut synchronization = tensor_plan();
+        collective(&mut synchronization, 2, SynchronizationEvent::AsyncProxyFence);
+        collective(&mut synchronization, 3, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+        collective(&mut synchronization, 4, matrix_issue());
+
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(4),
+                reason: "requires a tensor memory operation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_partial_wait_retains_reservations() {
+        let mut synchronization = matrix_plan();
+        // Both groups update the same accumulator but read different left operands.
+        collective(
+            &mut synchronization,
+            4,
+            SynchronizationEvent::WgmmaIssue {
+                accumulator: value(2),
+                left: (value(3), transform(0, 16)),
+                right: (value(1), transform(0, 16)),
+            },
+        );
+        collective(&mut synchronization, 5, SynchronizationEvent::WgmmaCommit);
+        collective(&mut synchronization, 6, SynchronizationEvent::WgmmaWait { remaining: 1 });
+
+        // The oldest group's left operand can now be overwritten. The newer one remains reserved.
+        for operand in [value(0), value(3)] {
+            let mut updated = synchronization.clone();
+            updated
+                .record(
+                    0,
+                    instruction(7),
+                    SynchronizationEvent::Access {
+                        value: operand,
+                        transform: transform(0, 16),
+                        mode: ReferenceAccessMode::Write,
+                    },
+                )
+                .unwrap();
+            collective(&mut updated, 8, SynchronizationEvent::WgmmaWait { remaining: 0 });
+            if operand == value(0) {
+                let trace = updated.simulate().unwrap();
+                assert_eq!(trace[7 * 128], (0, instruction(7)));
+                assert_eq!(trace.last(), Some(&(127, instruction(8))));
+            } else {
+                assert_eq!(
+                    updated.simulate(),
+                    Err(SynchronizationError::Wgmma {
+                        instruction: instruction(7),
+                        reason: "accesses reserved operands before matrix completion",
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_missing_fences() {
+        let synchronization = replay_with(&matrix_plan(), |_, _, source, _| source != instruction(0));
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(2),
+                reason: "requires a shared asynchronous proxy fence before issue",
+            }),
+        );
+
+        let synchronization = replay_with(&matrix_plan(), |_, _, source, _| source != instruction(1));
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(2),
+                reason: "requires an accumulator register fence before issue",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_nonuniform_and_unfinished_groups() {
+        let mut synchronization = matrix_plan();
+        for thread in 0..127 {
+            synchronization
+                .record(thread, instruction(4), SynchronizationEvent::WgmmaWait { remaining: 0 })
+                .unwrap();
+        }
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(4),
+                reason: "deadlocks on nonuniform collective participation",
+            }),
+        );
+
+        let mut synchronization = matrix_plan();
+        collective(&mut synchronization, 4, SynchronizationEvent::Barrier { site: 0 });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(4),
+                reason: "reaches a CTA barrier before matrix groups are waited",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_requires_commit_and_bounded_groups() {
+        let mut uncommitted = replay_with(&matrix_plan(), |_, _, source, _| source != instruction(3));
+        collective(&mut uncommitted, 4, SynchronizationEvent::WgmmaWait { remaining: 0 });
+        assert_eq!(
+            uncommitted.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(2),
+                reason: "exits with unfinished matrix groups",
+            }),
+        );
+
+        let mut overflow = matrix_plan();
+        for index in 4..12 {
+            collective(&mut overflow, index, SynchronizationEvent::WgmmaCommit);
+        }
+        assert_eq!(
+            overflow.simulate(),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(11),
+                reason: "exceeds eight outstanding committed matrix groups",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_wgmma_wait_preserves_copy_groups() {
+        let mut synchronization = matrix_plan();
+        synchronization
+            .record(
+                0,
+                instruction(4),
+                SynchronizationEvent::AsyncCopy {
+                    source: (value(0), transform(0, 4)),
+                    destination: (value(3), transform(0, 4)),
+                },
+            )
+            .unwrap();
+        synchronization.record(0, instruction(5), SynchronizationEvent::CommitGroup).unwrap();
+        collective(&mut synchronization, 6, SynchronizationEvent::WgmmaWait { remaining: 0 });
+        collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 0 });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::PendingBarrier { instruction: instruction(7), thread: 0, site: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory() {
+        let mut synchronization = tensor_plan();
+        tensor_completion(&mut synchronization, 2, value(3), false);
+        tensor_completion(&mut synchronization, 6, value(4), true);
+        for thread in 0..128 {
+            synchronization
+                .record(
+                    thread,
+                    instruction(10),
+                    SynchronizationEvent::LoadTensorMemory {
+                        value: value(2),
+                        transform: ArrayReferenceTransform::Slice {
+                            axes: vec![ArraySliceAxis::new(thread as usize, 1, 1), ArraySliceAxis::new(0, 8, 1)],
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let mut early_release = synchronization.clone();
+        tensor_release(&mut early_release, 11);
+        assert_eq!(
+            early_release.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(11),
+                reason: "requires a CTA barrier after loading tensor memory",
+            }),
+        );
+
+        let mut early_issue = synchronization.clone();
+        tensor_completion(&mut early_issue, 11, value(5), false);
+        tensor_release(&mut early_issue, 15);
+        assert_eq!(
+            early_issue.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(11),
+                reason: "requires a CTA barrier after loading tensor memory",
+            }),
+        );
+
+        collective(&mut synchronization, 11, SynchronizationEvent::Barrier { site: 11 });
+        tensor_release(&mut synchronization, 12);
+
+        let trace = synchronization.simulate().unwrap();
+        assert_eq!(&trace[trace.len() - 32..], (0..32).map(|thread| (thread, instruction(12))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_initialization_and_lifetime() {
+        // A thread outside the allocating warp can reach its first access before the allocation rendezvous.
+        let mut ordinary = replay_with(&tensor_plan(), |result, thread, _, _| {
+            if thread == 32 {
+                let write = SynchronizationEvent::Access {
+                    value: value(2),
+                    transform: ArrayReferenceTransform::Slice {
+                        axes: vec![ArraySliceAxis::new(0, 1, 1), ArraySliceAxis::new(0, 8, 1)],
+                    },
+                    mode: ReferenceAccessMode::Write,
+                };
+                result.record(thread, instruction(2), write).unwrap();
+            }
+            true
+        });
+        tensor_release(&mut ordinary, 3);
+        assert_eq!(
+            ordinary.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(2),
+                reason: "requires a tensor memory operation",
+            }),
+        );
+
+        let mut accumulate = tensor_plan();
+        tensor_completion(&mut accumulate, 2, value(3), true);
+        assert_eq!(
+            accumulate.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(2),
+                reason: "accumulates before initialization",
+            }),
+        );
+
+        let mut load = tensor_plan();
+        collective(
+            &mut load,
+            2,
+            SynchronizationEvent::LoadTensorMemory {
+                value: value(2),
+                transform: ArrayReferenceTransform::Slice {
+                    axes: vec![ArraySliceAxis::new(0, 128, 1), ArraySliceAxis::new(0, 8, 1)],
+                },
+            },
+        );
+        assert_eq!(
+            load.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(2),
+                reason: "is loaded before initialization",
+            }),
+        );
+
+        let leaked = tensor_plan();
+        assert_eq!(
+            leaked.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(0),
+                reason: "exits without release",
+            }),
+        );
+
+        let mut released = tensor_plan();
+        tensor_release(&mut released, 2);
+        tensor_completion(&mut released, 3, value(3), false);
+        assert_eq!(
+            released.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(3),
+                reason: "is released",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_in_flight() {
+        let mut pending = tensor_plan();
+        let issue = SynchronizationEvent::IssueTensorMemory {
+            token: value(3),
+            destination: value(2),
+            left: (value(0), transform(0, 16)),
+            right: (value(1), transform(0, 16)),
+            accumulate: false,
+            scales: vec![],
+        };
+        pending.record(0, instruction(2), issue.clone()).unwrap();
+        pending
+            .record(0, instruction(3), SynchronizationEvent::CommitTensorMemory { token: value(3) })
+            .unwrap();
+        assert_eq!(
+            pending.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(2),
+                reason: "exits without publishing matrix completion",
+            }),
+        );
+
+        let mut overwrite = pending.clone();
+        tensor_completion(&mut overwrite, 4, value(4), false);
+        assert_eq!(
+            overwrite.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(4),
+                reason: "matrix completion is not published to the CTA",
+            }),
+        );
+
+        pending
+            .record(0, instruction(4), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+            .unwrap();
+        collective(&mut pending, 5, SynchronizationEvent::Barrier { site: 5 });
+        pending.record(0, instruction(6), issue).unwrap();
+        assert_eq!(
+            pending.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(6),
+                reason: "completion token is reused",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_commit_and_wait() {
+        let mut missing = tensor_plan();
+        missing
+            .record(
+                0,
+                instruction(2),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(3),
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate: false,
+                    scales: vec![],
+                },
+            )
+            .unwrap();
+        missing
+            .record(0, instruction(3), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+            .unwrap();
+        assert_eq!(
+            missing.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(3),
+                reason: "is waited before commit",
+            }),
+        );
+
+        let mut duplicate = tensor_plan();
+        tensor_completion(&mut duplicate, 2, value(3), false);
+        duplicate
+            .record(0, instruction(6), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+            .unwrap();
+        assert_eq!(
+            duplicate.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(6),
+                reason: "is waited more than once",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_pending_reservations() {
+        let mut synchronization = tensor_plan();
+        synchronization
+            .record(
+                0,
+                instruction(2),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(3),
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate: false,
+                    scales: vec![],
+                },
+            )
+            .unwrap();
+
+        let mut raced = synchronization.clone();
+        raced
+            .record(
+                0,
+                instruction(3),
+                SynchronizationEvent::Access {
+                    value: value(0),
+                    transform: transform(0, 16),
+                    mode: ReferenceAccessMode::Write,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            raced.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(0),
+                instruction: instruction(3),
+                reason: "operand is reserved by unfinished matrix work",
+            }),
+        );
+        collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 1 });
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(3),
+                reason: "reaches a CTA barrier before its matrix wait",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_collective_deadlock() {
+        let mut synchronization = with_storage(128, [(value(2), ArrayType::new_static(DataType::F32, [128, 8]))]);
+        for thread in 0..31 {
+            synchronization
+                .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                .unwrap();
+        }
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(0),
+                reason: "deadlocks on nonuniform collective participation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_scale_copy() {
+        let mut synchronization = tensor_plan();
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(2), SynchronizationEvent::AllocateTensorMemory { value: value(4) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
+        synchronization
+            .record(
+                0,
+                instruction(4),
+                SynchronizationEvent::CopyTensorMemory {
+                    token: value(5),
+                    source: (value(0), transform(0, 16)),
+                    destination: value(4),
+                },
+            )
+            .unwrap();
+        synchronization
+            .record(0, instruction(5), SynchronizationEvent::CommitTensorMemory { token: value(5) })
+            .unwrap();
+        synchronization
+            .record(0, instruction(6), SynchronizationEvent::WaitTensorMemory { token: value(5) })
+            .unwrap();
+        collective(&mut synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+
+        // The two scales can share a read-only allocation, but neither can be the accumulator.
+        assert_eq!(
+            synchronization.record(
+                0,
+                instruction(8),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(6),
+                    destination: value(4),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate: false,
+                    scales: vec![value(4), value(4)],
+                },
+            ),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(8),
+                reason: "scale storage aliases the matrix accumulator",
+            }),
+        );
+        synchronization
+            .record(
+                0,
+                instruction(8),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(6),
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate: false,
+                    scales: vec![value(4), value(4)],
+                },
+            )
+            .unwrap();
+
+        let mut released = synchronization.clone();
+        for thread in 0..32 {
+            released
+                .record(thread, instruction(9), SynchronizationEvent::ReleaseTensorMemory { value: value(4) })
+                .unwrap();
+        }
+        assert_eq!(
+            released.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(9),
+                reason: "operand is reserved by unfinished matrix work",
+            }),
+        );
+
+        let mut overwritten = synchronization.clone();
+        overwritten
+            .record(
+                0,
+                instruction(9),
+                SynchronizationEvent::CopyTensorMemory {
+                    token: value(7),
+                    source: (value(0), transform(0, 16)),
+                    destination: value(4),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            overwritten.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(4),
+                instruction: instruction(9),
+                reason: "operand is reserved by unfinished matrix work",
+            }),
+        );
+
+        synchronization
+            .record(0, instruction(9), SynchronizationEvent::CommitTensorMemory { token: value(6) })
+            .unwrap();
+        synchronization
+            .record(0, instruction(10), SynchronizationEvent::WaitTensorMemory { token: value(6) })
+            .unwrap();
+        collective(&mut synchronization, 11, SynchronizationEvent::Barrier { site: 11 });
+        tensor_release(&mut synchronization, 12);
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(13), SynchronizationEvent::ReleaseTensorMemory { value: value(4) })
+                .unwrap();
+        }
+
+        let trace = synchronization.simulate().unwrap();
+        assert_eq!(&trace[320..323], &[(0, instruction(4)), (0, instruction(5)), (0, instruction(6))]);
+        assert_eq!(trace.last(), Some(&(31, instruction(13))));
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_tensor_memory_uninitialized_scales() {
+        let mut synchronization = tensor_plan();
+        for thread in 0..32 {
+            synchronization
+                .record(thread, instruction(2), SynchronizationEvent::AllocateTensorMemory { value: value(4) })
+                .unwrap();
+        }
+        collective(&mut synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
+        synchronization
+            .record(
+                0,
+                instruction(4),
+                SynchronizationEvent::IssueTensorMemory {
+                    token: value(6),
+                    destination: value(2),
+                    left: (value(0), transform(0, 16)),
+                    right: (value(1), transform(0, 16)),
+                    accumulate: false,
+                    scales: vec![value(4), value(4)],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            synchronization.simulate(),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(4),
+                reason: "scale initialization is not published to the CTA",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_events() {
+        let mut left = fixture(2);
+        collective(&mut left, 0, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut left, 1, SynchronizationEvent::ClusterBarrier { site: 1 });
+        assert_eq!(
+            left.simulate(),
+            Err(SynchronizationError::ClusterDeadlock {
+                waiting: vec![(0, 0, 1, instruction(1)), (0, 1, 1, instruction(1))],
+            }),
+        );
+
+        let mut copy = fixture(2);
+        copy.record(
+            1,
+            instruction(2),
+            SynchronizationEvent::DistributedCopy {
+                source_block: 1,
+                source: (value(0), transform(0, 4)),
+                destination: (value(0), transform(0, 4)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            copy.simulate(),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(2),
+                reason: "requires every thread of both CTAs to participate",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster() {
+        let mut left = fixture(2);
+        collective(&mut left, 0, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut left, 1, SynchronizationEvent::ClusterBarrier { site: 1 });
+        let mut right = left.clone();
+
+        // The same canonical owner denotes independent CTA-local storage.
+        left.record(
+            0,
+            instruction(2),
+            SynchronizationEvent::Access {
+                value: value(0),
+                transform: transform(0, 16),
+                mode: ReferenceAccessMode::Write,
+            },
+        )
+        .unwrap();
+        right
+            .record(
+                1,
+                instruction(2),
+                SynchronizationEvent::Access {
+                    value: value(0),
+                    transform: transform(0, 16),
+                    mode: ReferenceAccessMode::Write,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            left.simulate_cluster(&right),
+            Ok(vec![
+                (0, 0, instruction(0)),
+                (0, 1, instruction(0)),
+                (1, 0, instruction(0)),
+                (1, 1, instruction(0)),
+                (0, 0, instruction(1)),
+                (0, 1, instruction(1)),
+                (1, 0, instruction(1)),
+                (1, 1, instruction(1)),
+                (0, 0, instruction(2)),
+                (1, 1, instruction(2)),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_membership() {
+        let left = fixture(2);
+        assert_eq!(
+            left.simulate_cluster(&fixture(1)),
+            Err(SynchronizationError::ClusterParticipants { first: 2, second: 1 }),
+        );
+        let peer = with_storage(2, [(value(1), ArrayType::new_static(DataType::U8, [8]))]);
+        assert_eq!(left.simulate_cluster(&peer), Err(SynchronizationError::ClusterStorage { value: value(1) }));
+
+        let mut incomplete = fixture(2);
+        collective(&mut incomplete, 0, SynchronizationEvent::ClusterBarrier { site: 0 });
+        assert_eq!(
+            incomplete.simulate_cluster(&incomplete),
+            Err(SynchronizationError::ClusterDeadlock {
+                waiting: vec![
+                    (0, 0, 0, instruction(0)),
+                    (0, 1, 0, instruction(0)),
+                    (1, 0, 0, instruction(0)),
+                    (1, 1, 0, instruction(0))
+                ],
+            }),
+        );
+
+        let mut pending = fixture(2);
+        collective(&mut pending, 0, SynchronizationEvent::CommitGroup);
+        collective(&mut pending, 1, SynchronizationEvent::PipelineBarrier { site: 1, remaining: 1 });
+        assert_eq!(
+            pending.simulate_cluster(&pending),
+            Err(SynchronizationError::Barrier {
+                instruction: instruction(1),
+                reason: "requires a full local drain before cluster publication",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_deadlock() {
+        let mut left = fixture(2);
+        collective(&mut left, 0, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut left, 1, SynchronizationEvent::ClusterBarrier { site: 1 });
+        assert_eq!(
+            left.simulate_cluster(&fixture(2)),
+            Err(SynchronizationError::ClusterDeadlock {
+                waiting: vec![(0, 0, 1, instruction(1)), (0, 1, 1, instruction(1))],
+            }),
+        );
+        let mut right = fixture(2);
+        collective(&mut right, 0, SynchronizationEvent::Barrier { site: 0 });
+        collective(&mut right, 1, SynchronizationEvent::ClusterBarrier { site: 2 });
+        assert_eq!(
+            left.simulate_cluster(&right),
+            Err(SynchronizationError::ClusterDeadlock {
+                waiting: vec![
+                    (0, 0, 1, instruction(1)),
+                    (0, 1, 1, instruction(1)),
+                    (1, 0, 2, instruction(1)),
+                    (1, 1, 2, instruction(1)),
+                ],
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_distributed_copy() {
+        let mut left = fixture(2);
+        let mut right = fixture(2);
+        for (block, synchronization) in [&mut left, &mut right].into_iter().enumerate() {
+            collective(synchronization, 0, SynchronizationEvent::Barrier { site: 0 });
+            collective(synchronization, 1, SynchronizationEvent::ClusterBarrier { site: 1 });
+            for thread in 0..2 {
+                let selected = transform((1 - block) * 8 + thread as usize * 4, 4);
+                synchronization
+                    .record(
+                        thread,
+                        instruction(2),
+                        SynchronizationEvent::DistributedCopy {
+                            source_block: (1 - block) as u32,
+                            source: (value(0), selected.clone()),
+                            destination: (value(0), selected),
+                        },
+                    )
+                    .unwrap();
+            }
+            collective(synchronization, 3, SynchronizationEvent::Barrier { site: 3 });
+            collective(synchronization, 4, SynchronizationEvent::ClusterBarrier { site: 4 });
+        }
+
+        let trace = left.simulate_cluster(&right).unwrap();
+        assert_eq!(
+            &trace[8..12],
+            &[(0, 0, instruction(2)), (0, 1, instruction(2)), (1, 0, instruction(2)), (1, 1, instruction(2)),],
+        );
+
+        let raced = replay_with(&right, |_, thread, _, event| {
+            if thread == 0
+                && let SynchronizationEvent::DistributedCopy { destination, .. } = event
+            {
+                destination.1 = transform(8, 4);
+            }
+            true
+        });
+        assert_eq!(
+            left.simulate_cluster(&raced),
+            Err(SynchronizationError::ClusterRace {
+                instruction: instruction(2),
+                value: value(0),
+                first_block: 0,
+                first_thread: 0,
+                second_block: 1,
+                second_thread: 0,
+            }),
+        );
+
+        let incomplete = replay_with(&right, |_, thread, source, _| thread != 1 || source != instruction(2));
+        assert_eq!(
+            left.simulate_cluster(&incomplete),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(2),
+                reason: "requires every thread of both CTAs to participate",
+            }),
+        );
+
+        let unprotected = replay_with(&right, |_, _, source, _| source.index() < 3);
+        assert_eq!(
+            left.simulate_cluster(&unprotected),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(2),
+                reason: "requires uniform participation between cluster publication barriers",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_distributed_copy_before_wgmma() {
+        let mut ctas = std::array::from_fn::<_, 2, _>(|_| {
+            with_storage(
+                128,
+                [
+                    (value(0), ArrayType::new_static(DataType::U8, [128])),
+                    (value(2), ArrayType::new_static(DataType::U8, [16])),
+                    (value(3), ArrayType::new_static(DataType::U8, [128])),
+                ],
+            )
+        });
+        for (block, synchronization) in ctas.iter_mut().enumerate() {
+            collective(synchronization, 0, SynchronizationEvent::AsyncProxyFence);
+            collective(synchronization, 1, SynchronizationEvent::WgmmaFence { accumulator: value(2) });
+            collective(synchronization, 2, SynchronizationEvent::Barrier { site: 2 });
+            collective(synchronization, 3, SynchronizationEvent::ClusterBarrier { site: 3 });
+
+            // The copy replaces an operand after the proxy fence. Neither publication barrier renews the fence.
+            for thread in 0..128 {
+                let byte = transform(thread as usize, 1);
+                synchronization
+                    .record(
+                        thread,
+                        instruction(4),
+                        SynchronizationEvent::DistributedCopy {
+                            source_block: (1 - block) as u32,
+                            source: (value(3), byte.clone()),
+                            destination: (value(0), byte),
+                        },
+                    )
+                    .unwrap();
+            }
+
+            collective(synchronization, 5, SynchronizationEvent::Barrier { site: 5 });
+            collective(synchronization, 6, SynchronizationEvent::ClusterBarrier { site: 6 });
+            collective(synchronization, 7, matrix_issue());
+            collective(synchronization, 8, SynchronizationEvent::WgmmaCommit);
+            collective(synchronization, 9, SynchronizationEvent::WgmmaWait { remaining: 0 });
+        }
+
+        assert_eq!(
+            ctas[0].simulate_cluster(&ctas[1]),
+            Err(SynchronizationError::Wgmma {
+                instruction: instruction(7),
+                reason: "requires a shared asynchronous proxy fence before issue",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_distributed_copy_from_tensor_memory() {
+        let mut ctas = [tensor_plan(), tensor_plan()];
+        for (block, synchronization) in ctas.iter_mut().enumerate() {
+            collective(synchronization, 2, SynchronizationEvent::ClusterBarrier { site: 2 });
+
+            for thread in 0..128 {
+                let row = ArrayReferenceTransform::Slice {
+                    axes: vec![ArraySliceAxis::new(thread as usize, 1, 1), ArraySliceAxis::new(0, 8, 1)],
+                };
+                synchronization
+                    .record(
+                        thread,
+                        instruction(3),
+                        SynchronizationEvent::DistributedCopy {
+                            source_block: (1 - block) as u32,
+                            source: (value(2), row.clone()),
+                            destination: (value(3), row),
+                        },
+                    )
+                    .unwrap();
+            }
+
+            collective(synchronization, 4, SynchronizationEvent::Barrier { site: 4 });
+            collective(synchronization, 5, SynchronizationEvent::ClusterBarrier { site: 5 });
+            tensor_release(synchronization, 6);
+        }
+
+        assert_eq!(
+            ctas[0].simulate_cluster(&ctas[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(3),
+                reason: "requires a tensor memory operation",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_pending_transaction() {
+        let mut reader = fixture(1);
+        let mut owner = transaction_plan(1);
+        for (block, synchronization) in [&mut reader, &mut owner].into_iter().enumerate() {
+            collective(synchronization, 4, SynchronizationEvent::Barrier { site: 4 });
+            collective(synchronization, 5, SynchronizationEvent::ClusterBarrier { site: 5 });
+            collective(
+                synchronization,
+                6,
+                SynchronizationEvent::DistributedCopy {
+                    source_block: (1 - block) as u32,
+                    source: (value(1), transform(0, 16)),
+                    destination: (value(3), transform(0, 16)),
+                },
+            );
+            collective(synchronization, 7, SynchronizationEvent::Barrier { site: 7 });
+            collective(synchronization, 8, SynchronizationEvent::ClusterBarrier { site: 8 });
+        }
+        assert_eq!(
+            reader.simulate_cluster(&owner),
+            Err(SynchronizationError::ClusterCopy {
+                instruction: instruction(6),
+                reason: "accesses an unpublished transaction",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_tensor_memory() {
+        let mut ctas = std::array::from_fn::<_, 2, _>(|_| {
+            with_storage(
+                128,
+                [
+                    (value(0), ArrayType::new_static(DataType::F16, [256, 16])),
+                    (value(1), ArrayType::new_static(DataType::F16, [16, 16])),
+                    (value(2), ArrayType::new_static(DataType::F32, [256, 16])),
+                ],
+            )
+        });
+        for synchronization in &mut ctas {
+            for thread in 0..32 {
+                synchronization
+                    .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                    .unwrap();
+            }
+            collective(synchronization, 1, SynchronizationEvent::Barrier { site: 1 });
+            collective(synchronization, 2, SynchronizationEvent::ClusterBarrier { site: 2 });
+        }
+        ctas[0]
+            .record(
+                0,
+                instruction(3),
+                SynchronizationEvent::IssueTensorMemoryCluster {
+                    token: value(3),
+                    destination: value(2),
+                    left: [0, 128].map(|start| {
+                        (
+                            value(0),
+                            ArrayReferenceTransform::Slice {
+                                axes: vec![ArraySliceAxis::new(start, 128, 1), ArraySliceAxis::new(0, 16, 1)],
+                            },
+                        )
+                    }),
+                    right: [0, 8].map(|start| {
+                        (
+                            value(1),
+                            ArrayReferenceTransform::Slice {
+                                axes: vec![ArraySliceAxis::new(0, 16, 1), ArraySliceAxis::new(start, 8, 1)],
+                            },
+                        )
+                    }),
+                    accumulate: false,
+                    scales: vec![],
+                },
+            )
+            .unwrap();
+        ctas[0]
+            .record(0, instruction(4), SynchronizationEvent::CommitTensorMemoryCluster { token: value(3) })
+            .unwrap();
+        for (block, synchronization) in ctas.iter_mut().enumerate() {
+            synchronization
+                .record(0, instruction(5), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+                .unwrap();
+            collective(synchronization, 6, SynchronizationEvent::Barrier { site: 6 });
+            collective(synchronization, 7, SynchronizationEvent::ClusterBarrier { site: 7 });
+            for thread in 0..128 {
+                synchronization
+                    .record(
+                        thread,
+                        instruction(8),
+                        SynchronizationEvent::LoadTensorMemory {
+                            value: value(2),
+                            transform: ArrayReferenceTransform::Slice {
+                                axes: vec![
+                                    ArraySliceAxis::new(block * 128 + thread as usize, 1, 1),
+                                    ArraySliceAxis::new(0, 16, 1),
+                                ],
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut early = ctas.clone();
+        for synchronization in &mut early {
+            tensor_release(synchronization, 9);
+        }
+        assert_eq!(
+            early[0].simulate_cluster(&early[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(9),
+                reason: "requires a CTA barrier after loading tensor memory",
+            }),
+        );
+
+        for synchronization in &mut ctas {
+            collective(synchronization, 9, SynchronizationEvent::Barrier { site: 9 });
+            collective(synchronization, 10, SynchronizationEvent::ClusterBarrier { site: 10 });
+            tensor_release(synchronization, 11);
+        }
+        let trace = ctas[0].simulate_cluster(&ctas[1]).unwrap();
+        assert_eq!(
+            trace.iter().filter(|(_, _, source)| *source == instruction(3)).copied().collect::<Vec<_>>(),
+            vec![(0, 0, instruction(3))],
+        );
+        assert_eq!(
+            trace.iter().filter(|(_, _, source)| *source == instruction(4)).copied().collect::<Vec<_>>(),
+            vec![(0, 0, instruction(4))],
+        );
+
+        // A local commit cannot publish an issue that reserves both CTAs' operands.
+        let local = replay_with(&ctas[0], |_, _, source, event| {
+            if source == instruction(4) {
+                *event = SynchronizationEvent::CommitTensorMemory { token: value(3) };
+            }
+            true
+        });
+        assert_eq!(
+            local.simulate_cluster(&ctas[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(4),
+                reason: "commit scope differs from the issued operation",
+            }),
+        );
+
+        // CTA zero reads rows 0 through 127 of its local left operand. A concurrent write to row 128 is independent.
+        let row_128 = ArrayReferenceTransform::Slice {
+            axes: vec![ArraySliceAxis::new(128, 1, 1), ArraySliceAxis::new(0, 16, 1)],
+        };
+        let disjoint = with_cluster_write(&ctas[0], 1, row_128.clone());
+        let updated = disjoint.simulate_cluster(&ctas[1]).unwrap();
+        assert_eq!(updated.into_iter().filter(|entry| *entry != (0, 1, instruction(12))).collect::<Vec<_>>(), trace);
+
+        let overlapping = with_cluster_write(
+            &ctas[0],
+            1,
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1), ArraySliceAxis::new(0, 16, 1)] },
+        );
+        let conflict = SynchronizationError::TensorMemory {
+            value: value(0),
+            instruction: instruction(12),
+            reason: "operand is reserved by unfinished matrix work",
+        };
+        assert_eq!(overlapping.simulate_cluster(&ctas[1]), Err(conflict.clone()));
+
+        // The same row 128 belongs to the peer's selection.
+        let peer = with_cluster_write(&ctas[1], 1, row_128);
+        assert_eq!(ctas[0].simulate_cluster(&peer), Err(conflict));
+
+        // Thread zero in the peer may perform independent work before waiting for the elected issue.
+        let peer = with_cluster_write(
+            &ctas[1],
+            0,
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1), ArraySliceAxis::new(0, 16, 1)] },
+        );
+        let peer_trace = ctas[0].simulate_cluster(&peer).unwrap();
+        let issue = peer_trace.iter().position(|entry| *entry == (0, 0, instruction(3))).unwrap();
+        let write = peer_trace.iter().position(|entry| *entry == (1, 0, instruction(12))).unwrap();
+        let wait = peer_trace.iter().position(|entry| *entry == (1, 0, instruction(5))).unwrap();
+        assert!(issue < write && write < wait);
+
+        // Check both ends of the partition. A load starting on the last local row can still cross the boundary.
+        for (block, rows) in [(0, ArraySliceAxis::new(127, 2, 1)), (1, ArraySliceAxis::new(0, 1, 1))] {
+            let mut wrong_rows = ctas.clone();
+            wrong_rows[block] = replay_with(&ctas[block], |_, thread, _, event| {
+                if thread == 0
+                    && let SynchronizationEvent::LoadTensorMemory { transform, .. } = event
+                {
+                    *transform = ArrayReferenceTransform::Slice { axes: vec![rows, ArraySliceAxis::new(0, 16, 1)] };
+                }
+                true
+            });
+            assert_eq!(
+                wrong_rows[0].simulate_cluster(&wrong_rows[1]),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(2),
+                    instruction: instruction(8),
+                    reason: "load exceeds this CTA's allocated tensor memory rows",
+                }),
+            );
+        }
+
+        let incomplete = replay_with(&ctas[1], |_, thread, source, _| thread != 31 || source != instruction(8));
+        assert_eq!(
+            ctas[0].simulate_cluster(&incomplete),
+            Err(SynchronizationError::TensorMemory {
+                value: value(2),
+                instruction: instruction(8),
+                reason: "deadlocks on nonuniform collective participation",
+            }),
+        );
+
+        let missing_wait = replay_with(&ctas[1], |_, _, source, _| source != instruction(5));
+        assert_eq!(
+            ctas[0].simulate_cluster(&missing_wait),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(6),
+                reason: "reaches a CTA barrier before its matrix wait",
+            }),
+        );
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_tensor_memory_load_shape() {
+        for shape in [vec![], vec![255, 16]] {
+            let axes = shape.iter().map(|extent| ArraySliceAxis::new(0, *extent, 1)).collect();
+            let mut synchronization = with_storage(128, [(value(2), ArrayType::new_static(DataType::F32, shape))]);
+            collective(
+                &mut synchronization,
+                0,
+                SynchronizationEvent::LoadTensorMemory {
+                    value: value(2),
+                    transform: ArrayReferenceTransform::Slice { axes },
+                },
+            );
+
+            assert_eq!(
+                synchronization.simulate_cluster(&synchronization),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(2),
+                    instruction: instruction(0),
+                    reason: "cluster loads require a rank-2 array with a positive even row count",
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cta_synchronization_simulate_cluster_tensor_memory_copy() {
+        let scale_type = ArrayType::new_static(DataType::F8E8M0FNU, [128, 4]);
+        let mut ctas = std::array::from_fn::<_, 2, _>(|_| {
+            with_storage(128, [(value(0), scale_type.clone()), (value(2), scale_type.clone())])
+        });
+        let whole =
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 128, 1), ArraySliceAxis::new(0, 4, 1)] };
+        for synchronization in &mut ctas {
+            for thread in 0..32 {
+                synchronization
+                    .record(thread, instruction(0), SynchronizationEvent::AllocateTensorMemory { value: value(2) })
+                    .unwrap();
+            }
+            collective(synchronization, 1, SynchronizationEvent::Barrier { site: 1 });
+            collective(synchronization, 2, SynchronizationEvent::ClusterBarrier { site: 2 });
+        }
+        ctas[0]
+            .record(
+                0,
+                instruction(3),
+                SynchronizationEvent::CopyTensorMemoryCluster {
+                    token: value(3),
+                    source: (value(0), whole.clone()),
+                    destination: value(2),
+                },
+            )
+            .unwrap();
+        ctas[0]
+            .record(0, instruction(4), SynchronizationEvent::CommitTensorMemoryCluster { token: value(3) })
+            .unwrap();
+        for synchronization in &mut ctas {
+            synchronization
+                .record(0, instruction(5), SynchronizationEvent::WaitTensorMemory { token: value(3) })
+                .unwrap();
+            collective(synchronization, 6, SynchronizationEvent::Barrier { site: 6 });
+            collective(synchronization, 7, SynchronizationEvent::ClusterBarrier { site: 7 });
+            tensor_release(synchronization, 8);
+        }
+
+        let trace = ctas[0].simulate_cluster(&ctas[1]).unwrap();
+        assert_eq!(
+            trace.iter().filter(|(_, _, source)| *source == instruction(3)).copied().collect::<Vec<_>>(),
+            vec![(0, 0, instruction(3))],
+        );
+
+        // Both CTAs read their local scales, even though only one thread issues the copy.
+        for block in 0..2 {
+            let mut conflicting = ctas.clone();
+            conflicting[block] = with_cluster_write(&ctas[block], 1, whole.clone());
+            assert_eq!(
+                conflicting[0].simulate_cluster(&conflicting[1]),
+                Err(SynchronizationError::TensorMemory {
+                    value: value(0),
+                    instruction: instruction(12),
+                    reason: "operand is reserved by unfinished matrix work",
+                }),
+            );
+        }
+
+        let duplicate_commit = replay_with(&ctas[0], |result, thread, source, event| {
+            if source == instruction(4) {
+                result.record(thread, source, event.clone()).unwrap();
+            }
+            true
+        });
+        assert_eq!(
+            duplicate_commit.simulate_cluster(&ctas[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(4),
+                reason: "is committed more than once",
+            }),
+        );
+
+        let uncommitted = replay_with(&ctas[0], |_, _, source, _| source != instruction(4));
+        assert_eq!(
+            uncommitted.simulate_cluster(&ctas[1]),
+            Err(SynchronizationError::TensorMemory {
+                value: value(3),
+                instruction: instruction(5),
+                reason: "collective wait has no committed issue",
+            }),
+        );
+    }
+}

@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_admit_zero_result_custom_call() {
+    fn test_compiler_admit_custom_call_without_outputs() {
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let custom_call = CustomCallOperation::new("test.foreign", vec![]).with_side_effect();
         let operation = ArrayIrOperation::Array(ArrayOperation::CustomCall(custom_call));
@@ -1376,7 +1376,7 @@ mod tests {
                 requested,
                 location: Some(location),
                 ..
-            }) if requested == "expected a single array result"
+            }) if requested == "expected a single array output"
                 && location.instruction() == InstructionId::new(definition.body().entry_region_ref().id(), 0),
         ));
     }

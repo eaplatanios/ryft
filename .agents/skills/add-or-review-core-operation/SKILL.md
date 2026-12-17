@@ -1,112 +1,54 @@
 ---
 name: add-or-review-core-operation
 description: >-
-  Add, change, or review ryft-core operations, value capabilities, providers, and transform rules, including their
-  backend integration. Use for operation correctness, JAX parity, and conventions; not for MLIR dialect wrappers.
+  Add, change or review Ryft core operations, capabilities, providers, transform rules and their backend integration.
+  Use for primitive semantics and JAX parity. MLIR dialect wrappers have their own skill.
 ---
 
 # Add or Review Core Operations
 
-Implement or review the requested `ryft-core` operation surface, including its public capability APIs, transforms,
-and affected backends. Aim for at least the corresponding JAX primitive's functionality and correctness; record
-unsupported behavior or unverified parity explicitly rather than treating the goal as a verified result.
+Follow the [repository conventions](../../../AGENTS.md#shared-conventions) for the affected code, docs and tests.
+For operations with a JAX counterpart, aim for at least the primitive's functionality and correctness.
+Distinguish verified parity, deliberate extensions, unsupported cases and unverified behavior.
 
-## Start Here
+## Choose the Scope
 
-Read repository [AGENTS.md](../../../AGENTS.md) for workflow and safeguards, the
-[Rust conventions](../../rust-conventions.md) for code and imports, and the
-[documentation guidelines](../../documentation-guidelines.md) for API documentation. Read the
-[unit-testing guidelines](../../unit-testing-guidelines.md) before writing or revising tests. This skill owns the
-additional core operation conventions; keep future operation-specific corrections here or in its references. Apply
-the shared conventions to module documentation, public APIs, implementation comments, and tests alike.
+- **New Operation or Full Review:** Start with the [coverage inventory](references/review.md#coverage-inventory).
+  Check [layout and construction](references/construction.md), integration, transforms, documentation and tests.
+  Finish with the [independent final pass](references/review.md#independent-final-pass).
+- **Focused Change or Review:** Trace the affected invariant through its producers and consumers. Apply the relevant
+  [coverage checks](references/review.md) to those paths. Use the construction reference for changes to operation
+  layout, constructors, composition, diagnostics or public customization points. Keep the review within scope.
+- **Mechanical Rename, Move or Prose Edit:** Follow [root verification](../../../AGENTS.md#verification) and the
+  conventions for the affected surface. No coverage inventory or independent operation review is needed.
+- **Terminology Only:** For program, instruction or portable kernel wording in any backend, use
+  [terminology](#terminology) directly.
 
-Inspect the current source before choosing an implementation pattern. The useful starting points below are paths
-relative to the repository root, not a requirement to read every file for every task:
+Read the matching references even when the implementation lives outside `operations/`.
 
-| Concern                                                 | Source                                                                       |
-|---------------------------------------------------------|------------------------------------------------------------------------------|
-| Operation, provider, member, and projection contracts   | `crates/ryft-core/src/programs/operations.rs`                                |
-| Interpretation and reference discharge                  | `crates/ryft-core/src/interpretation.rs`, `src/programs/references/`         |
-| Capability universes and value dispatch                 | `crates/ryft-core/src/operations/mod.rs`, `src/programs/values.rs`           |
-| Families, bundles, array IR values, and batch extents   | `crates/ryft-core/src/arrays/{operations,ir,batching}.rs`                    |
-| Simple operations and tests                             | `crates/ryft-core/src/operations/arithmetic.rs`, especially `AddOperation`   |
-| Construction and shape changes                          | `crates/ryft-core/src/operations/constants/`, `src/operations/manipulation/` |
-| Shared production and testing macros                    | `crates/ryft-core/src/macros.rs`, `src/arrays/macros.rs`                     |
-| Derives and capability projection generation            | `crates/ryft-macros/src/{operations,capabilities}.rs`                        |
-| Transform contracts and replay                          | `crates/ryft-core/src/partial/`, `src/batching.rs`, `src/differentiation/`   |
-| Backend conversion and lowering                         | `crates/ryft-xla/src/operations/`, `src/lowering/`                           |
-
-In a row with a shortened `src/...` path, use the same crate as the first path. Confirm paths and contracts in the
-current checkout; examples are implementation references, not permission to perpetuate a defect or stale convention.
-
-Load the references that apply before editing:
-
-- [Capabilities and Providers](references/capabilities.md): Used for capability APIs, universe bounds, providers,
-  array IR projections, dispatch, generic transform-policy bounds, or backend value integration, including work
-  outside operation modules.
-- [Transform Invariants](references/transforms.md): Used for operation replay, reference validation, partial evaluation,
+- [Capabilities and Providers](references/capabilities.md) covers capability APIs, universe bounds, providers,
+  array IR projections, dispatch, generic transform-policy bounds and backend value integration.
+- [Transform Invariants](references/transforms.md) covers operation replay, reference validation, partial evaluation,
   batching, differentiation, transposition, sharding/manual variation, dynamic extents, or explicit dense-buffer kernel
   contracts.
-- [Coverage and Final Review](references/review.md): Used for every operation addition or review, and for the affected
-  behaviors of a scoped follow-up. Full operation reviews require the complete inventory, not just the reported bug.
-
-## Operation Layout and Construction
-
-Group each operation in this order, omitting only implementations that do not apply:
-
-1. Its type-family contract trait (e.g., `ConditionType`, `ScanType`, or `WhileType`), if any, and built-in
-   implementations, followed by any runtime domain or value contract that its rules require, if any (e.g.,
-  `ScanInterpretationDomain` or `WhilePredicate`) and its implementations.
-2. Its `*_OPERATION_NAME` constant.
-3. Its operation type, inherent functions, and formatting implementations, followed by `Operation`,
-   `ReferenceDischargeableOperation`, `InterpretableOperation` using the appropriate capability bound,
-   `PartiallyEvaluatableOperation`, `BatchableOperation`, `DifferentiableOperation`, `TransposableOperation`,
-   `MemberOperation`, and `MemberInterpretableOperation` implementations.
-4. Its operation provider trait and implementations where relevant.
-5. Its capability or frontend trait and implementations, preceded by its options types (e.g., `ScanOptions` or
-   `WhileOptions`) and followed by its global function where one exists (e.g., `scan()` or `r#while()`). Order
-   explicit context implementations as `EagerContext` for `Array`, `EagerContext` for `ArrayIrValue`,
-   `ProjectedContext`, `StagingContext`, `PartialEvaluationContext`, `BatchingContext`, `DifferentiationContext`, and
-   `TranspositionContext`.
-6. The private machinery of its rules: `BatchingContext` implementations, private rule structs (e.g., `ScanJvp`), and
-   free helper functions in call order.
-
-Downstream customization points that bound public rule implementations (e.g., `ScanInterpretationDomain` and
-`ResidualStorageOperation`) must be public, documented with what their blanket implementations cover and the coherence
-limit that those impose, and re-exported through the module facades.
-
-Keep shared blanket implementations and substantial helper submodules shared; do not duplicate them to reproduce
-this ordering. Keep additional universe-specific implementations of a shared operation type and their tests in its
-defining module rather than introducing a separate module solely for those implementations. Reuse existing production
-and testing macros from `crate::macros` where applicable, following their current contracts and importing them
-unqualified as required by the Rust conventions. For example, elementwise operations can use
-`define_elementwise_operation!` and `define_elementwise_capability!` rather than restating shared boilerplate.
-
-Keep operation-specific composition helpers private to their eager interpretation implementations. Reusable numerical
-functionality with an independent contract belongs in a capability that makes choices such as axes and precision
-explicit. Nest helpers owned by one rule at the beginning of that rule's function body. When a backend needs to trace
-the same decomposition, reuse the interpretation rule rather than exposing a public composition helper. Use
-`MemberInterpretableOperation` when the composition needs the parent array IR domain's dimension values internally,
-even if its instruction boundary contains only arrays.
-
-Prefer validated builders such as `ArrayType::with_sharding` over direct metadata field assignments when constructing
-or updating operation output types, and propagate validation errors through existing conversions.
-
-Keep operation payload fields private when constructors, builders, and accessors cover their callers. For a single
-type-universe `PhantomData` marker, use the standard field documentation (adapted as needed):
-``[`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.``
-
-Interpolate operation names from their `*_OPERATION_NAME` constants in diagnostics and expected diagnostic messages.
 
 ## Terminology
 
-In `ryft-core`, call the values that an operation or instruction consumes its "inputs" (e.g., in names, comments,
-diagnostics, and tests), following `Instruction::inputs`, `Operation::infer_output_types(.., input_types)`, and
-`InputRegionProvenance::Input`, rather than "operands". Write "region input", "instruction input", or "program
-input" wherever more than one kind appears nearby. Keep "operand" only where a specification uses it as the role
-name of one particular input or inside an attribute name (e.g., the `operand` of StableHLO `gather`, `scatter`, and
-`ragged_all_to_all`, and attributes such as `operand_batching_dims`), and in `ryft-xla` MLIR code. A specification
-that calls every input an operand (e.g., most StableHLO operations or XLA custom calls) is not a reason to keep it.
+Use "input" and "output" for values consumed and produced by Ryft operations, instructions, regions and programs,
+including portable kernels and their handling in backend crates. Follow `Instruction::inputs`, `Instruction::outputs`,
+`Operation::infer_output_types(.., input_types)` and `InputRegionProvenance::Input` in names, documentation, comments,
+diagnostics and tests. Qualify the boundary when several appear together (e.g., "instruction input" and "region
+input"). Use `input_ids` for identifiers when `inputs` holds the corresponding values.
+
+Distinguish a declared kernel parameter from the inputs and outputs of the call. A read-write parameter contributes
+both an input and an output. Use "buffer" for the storage and "slot" for a position in a particular calling convention.
+Name lists by what each entry represents (e.g., `parameter_types` for one type per parameter and `buffer_types` for
+one type per array buffer). Use "argument" for values passed to a function or native launch.
+
+Keep established terminology for MLIR block arguments, MLIR operation operands and results, and native instruction
+operands. Preserve specific roles and attributes defined by a specification (e.g., the `operand` input of StableHLO
+`gather`, `scatter` and `ragged_all_to_all`, and `operand_batching_dims`). When describing the Ryft operation, use
+"input" even if the underlying specification calls every input an operand. This includes XLA custom calls.
 
 ## Integration and Verification
 
@@ -115,17 +57,29 @@ capability bundles, array IR lifting/projection, backend conversions, and loweri
 needed by the requested operation; a leaf implementation alone does not establish support. Keep explicit unsupported
 paths and document their actual technical blockers. Review backend contracts as well as core type inference.
 
-Follow the canonical primary test order, macros, and full-program rendering assertions in the
-[Operations, Types, And Attributes testing guidance](../../unit-testing-guidelines.md#operations-types-and-attributes).
-Use `arithmetic.rs` for simple operation layout and the nearest relevant operation for specialized cases. Keep
-reference discharge, region contracts, sharding, and nested-transform regressions beside the behavior they verify.
-Choose finite-difference oracles only where they express the derivative's intended contract.
+For tests, follow the [core operation conventions](../../unit-testing-guidelines.md#core-operations) for primary test
+order, macros and full-program assertions. Keep reference discharge, region contracts, sharding and nested transforms
+beside the behavior they verify. Use finite differences only when they express the intended derivative.
 
-Run source-matched verification appropriate to the change, starting with focused tests and the required affected
-crate suites. Follow the testing guidelines' backend requirement when staged programs change (at least the
-`ryft-xla --lib` suite) and the repository's macro integration requirement when a core contract consumed by derives
-changes. Use the repository's 600-second command limits and memory/concurrency safeguards. Do not substitute a
-successful type check or an earlier binary for execution of the final changed behavior.
+For behavior changes, run focused tests and the [affected suites](../../unit-testing-guidelines.md#verification)
+against the final source. Changes to staged programs require backend tests, including `ryft-xla --lib`. Follow the
+[root rules](../../../AGENTS.md#verification) for derive integration tests, command limits and memory use. Report
+the surface covered, verification evidence and remaining limitations.
 
-Finish with the independent review in [Coverage and final review](references/review.md). Report the implemented or
-reviewed surface, verification evidence, and remaining limitations without claiming exhaustive correctness.
+## Source Map
+
+Start in `crates/ryft-core/src/` for the following contracts. Check current definitions before copying a pattern.
+
+| Concern                                              | Source                                               |
+|------------------------------------------------------|------------------------------------------------------|
+| Operations, providers, members and projections       | `programs/operations.rs`                             |
+| Interpretation and reference discharge               | `interpretation.rs`, `programs/references/`          |
+| Capability universes and value dispatch              | `operations/mod.rs`, `programs/values.rs`            |
+| Families, bundles, array IR values and batch extents | `arrays/{operations,ir,batching}.rs`                 |
+| Simple operations and tests                          | `operations/arithmetic.rs`, especially `AddOperation` |
+| Construction and shape changes                       | `operations/constants/`, `operations/manipulation/`  |
+| Shared production and testing macros                 | `macros.rs`, `arrays/macros.rs`                      |
+| Transform contracts and replay                       | `partial/`, `batching.rs`, `differentiation/`        |
+
+For derives and capability projections, see `crates/ryft-macros/src/{operations,capabilities}.rs`. For backend
+conversion and lowering, see `crates/ryft-xla/src/operations/` and `crates/ryft-xla/src/lowering/`.

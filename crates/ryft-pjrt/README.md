@@ -13,14 +13,14 @@
 ---
 
 `ryft-pjrt` lets you compile a program for a device, supply its inputs, and run it from Rust.
-[PJRT](https://openxla.org/xla/pjrt) gives each platform a common interface through a _plugin_. The plugin provides
-a client that manages devices, buffers, and compiled programs. You decide when to submit work and when to wait for it.
+[PJRT](https://openxla.org/xla/pjrt) gives each platform a common interface through a _plugin_. The plugin provides a
+client that manages devices, buffers, and compiled programs. You decide when to submit work and when to wait for it.
 
 ## Example
 
-The [MLIR example][mlir-example] builds a function that squares three samples at a time. Here we'll compile it for the
-CPU and check that `[-2, 0, 3]` produces `[4, 0, 9]`. The program below includes the whole function, so you can run it
-independently.
+The [MLIR example][mlir-example] represents a sampled signal as a vector of three 32-bit floats and builds a function
+that squares each sample. Here we will compile that function for the CPU and check that `[-2, 0, 3]` produces
+`[4, 0, 9]`. The program below includes the whole function, so you can run it independently.
 
 The only dependency is [`ryft`][ryft]. Its default `xla` feature exposes `ryft::pjrt`. The first build may download the
 [native library][xla-sys-example], which includes the CPU plugin.
@@ -73,8 +73,9 @@ fn main() -> Result<(), Error> {
 ```
 
 `client.compile` turns the program into a _loaded executable_ that you can run repeatedly. `executable.execute` submits
-one recording and returns an `Execution`. The two waits answer different questions. Did the whole execution succeed?
-Have the bytes of its result reached the host?
+one signal and returns an `Execution`. The example waits twice. First, `execution.block_until_ready()?` checks that the
+whole launch succeeded. At this point the three squares are still in a device buffer. Then `copy_to_host` starts a
+transfer, and `copy.r#await()?` returns the bytes for the assertion once the transfer finishes.
 
 ## How a Program Runs
 
@@ -88,10 +89,9 @@ The CPU plugin accepts MLIR text in the `bytecode` field of [`Program::Mlir`][pr
 `ryft::mlir`, you can pass `module.as_operation()?.bytecode()` directly. Each plugin determines which program formats
 and dialects it accepts.
 
-One replica and one partition put the entire computation on one device. `device_ordinal: -1` leaves the choice to
-the compiler. We ask the executable which devices it can use so that we can put the input in the right place. An
-_addressable_ device is one this process can issue commands to. A client in a distributed job may know about other
-devices, too.
+One replica and one partition put the entire computation on one device. `device_ordinal: -1` lets the compiler choose
+that device. To find out where to put the input, ask the executable for its _addressable_ devices. These are the devices
+this process can issue commands to. A client in a distributed job may also know about devices on other hosts.
 
 ### Matching Inputs to the Executable
 
@@ -114,16 +114,18 @@ the first device, a buffer holding all three squares.
 | Completion of the launch | `execution.block_until_ready()?` | Outputs after all devices and effects finish. |
 | A copy in host memory    | `copy.r#await()?`                | The bytes of the result.                      |
 
-You can feed pending outputs to another executable. PJRT orders the dependent work on the device. The
-[execution fence][programs] reports errors from the entire launch, including work that produces no output buffer.
-The example waits for the launch before starting the copy so that each step can report its own error.
+If the next step also runs on the device, you can pass the pending outputs from `execution.into_parts()` directly to
+another executable. PJRT orders the dependent work on the device. Keep the [execution fence][programs] and call
+`fence.block_until_ready()?` to check for errors from the entire launch, including work that produces no output buffer.
+Waiting on one buffer alone can miss such errors.
 
 `copy_to_host(None)` preserves the buffer's layout and returns an [event][events] for a transfer that has already
-started. Use `copy.r#await()?` to block the calling thread or `copy.await?` in an asynchronous function. If you drop
-the event, Ryft keeps the destination alive while PJRT can still write to it.
+started. Use `copy.r#await()?` to block the calling thread or `copy.await?` in an asynchronous function. If you drop the
+event, Ryft keeps the destination alive while PJRT can still write to it.
 
-Try replacing `stablehlo.multiply` with `stablehlo.add` and expecting `[-4, 0, 6]`. The program changes, so you need to
-compile it again. To square a new recording of the same type, reuse `executable` with new input data.
+To process another signal with the same shape and element type, reuse `executable` with the new samples. Try replacing
+`stablehlo.multiply` with `stablehlo.add` and expecting `[-4, 0, 6]`. The program changes, so you need to compile it
+again.
 
 ### Reusing Host Memory
 
@@ -133,15 +135,15 @@ and byte strides you specify.
 
 Pass an `Arc<[u8]>` to let Ryft keep the source alive until the transfer finishes. With `borrowed_buffer` or
 `borrowed_mut_buffer`, a CPU buffer can share the original allocation for its lifetime. For the return trip,
-`copy_to_host_buffer` lets you supply a reusable destination.
+`copy_to_host_buffer` takes ownership of a destination you supply. Await the returned event to get the allocation back
+for the next copy.
 
 ## Using Another Plugin
 
-Enable the plugin's [Cargo feature on `ryft`][ryft-manifest] and change the loader in both the import and the call.
-For example, enable `cuda-13` and replace `load_cpu_plugin` with `load_cuda_13_plugin`. Ryft forwards `cuda-12`,
-`cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` to [`ryft-xla-sys`][xla-sys-dependencies], which locates the
-plugin at build time. Use `ryft::pjrt::load_plugin` with the path of a trusted shared library for another PJRT
-implementation.
+Enable the plugin's [Cargo feature on `ryft`][ryft-manifest] and change the loader in both the import and the call. For
+example, enable `cuda-13` and replace `load_cpu_plugin` with `load_cuda_13_plugin`. Ryft forwards `cuda-12`, `cuda-13`,
+`rocm-10`, `tpu`, `neuron`, `metal`, and `mps` to [`ryft-xla-sys`][xla-sys-dependencies], which locates the plugin at
+build time. Use `ryft::pjrt::load_plugin` with the path of a trusted shared library for another PJRT implementation.
 
 [Extensions][extensions] depend on the loaded plugin. For example, check `client.layouts_extension()` to find out
 whether the plugin exposes memory layouts. A missing extension returns `Error::Unimplemented`. For calls through the

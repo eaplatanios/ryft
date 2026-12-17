@@ -1045,13 +1045,16 @@ impl_from_for_array_operation!(AssertOperation<ArrayType>);
 impl_from_for_array_operation!(GuardOperation<ArrayType>);
 impl_from_for_array_operation!(CastOperation<ArrayType>);
 
-impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
+impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V>
+where
+    Self: CoreOperation<Type = ArrayType>,
+{
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
+        input_types: &[Self::Type],
+        output_types: &[Self::Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         // `Operation::lower` validates local output placement for every variant, including this projected one.
         // Downstream families that embed `ArrayOperation` must also reject outputs that shard a local dimension
@@ -2721,8 +2724,8 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let size_type = replicated_scalar_type(&mesh, DataType::I64);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         let program = data_derived_padding_fixture(size_type.clone(), extent);
@@ -2736,38 +2739,38 @@ mod tests {
         };
 
         let small = execute(2);
-        assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![-1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[1]), vec![1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[2]), vec![1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[3]), vec![1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[4]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[5]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[6]), vec![-1.0]);
-        assert_eq!(read_booleans(&client, &small[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &small[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[9]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[12]), vec![2.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[13]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[14]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[15]), vec![3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[16]), vec![1, 1, 1, 1]);
+        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![-1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[1]), vec![1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[2]), vec![1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[3]), vec![1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[4]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[5]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[6]), vec![-1.0]);
+        assert_eq!(read_booleans(client, &small[7]), vec![true]);
+        assert_eq!(read_booleans(client, &small[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &small[9]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[12]), vec![2.0]);
+        assert_eq!(read_first_shard::<i32>(client, &small[13]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[14]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[15]), vec![3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &small[16]), vec![1, 1, 1, 1]);
 
         let at_bound = execute(4);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[2]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[3]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[4]), vec![6.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[5]), vec![3.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[6]), vec![-3.0]);
-        assert_eq!(read_booleans(&client, &at_bound[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &at_bound[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[9]), vec![14.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[12]), vec![24.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[13]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[14]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[15]), vec![3, 3, 3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[16]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[2]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[3]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[4]), vec![6.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[5]), vec![3.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[6]), vec![-3.0]);
+        assert_eq!(read_booleans(client, &at_bound[7]), vec![true]);
+        assert_eq!(read_booleans(client, &at_bound[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[9]), vec![14.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[12]), vec![24.0]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[13]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[14]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[15]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[16]), vec![3, 3, 3, 3]);
     }
 
     #[cfg(feature = "cuda-13")]
@@ -2780,8 +2783,8 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         for (scaled_element_type, scaled_scale_type) in [
             (DataType::F4E2M1FN, DataType::F8E4M3FN),
             (DataType::F8E4M3FN, DataType::F8E8M0FNU),
@@ -2823,26 +2826,26 @@ mod tests {
 
             let small = execute(2);
             assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![scaled_dot_value; 2]);
+            assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![scaled_dot_value; 2]);
             assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
-            assert_eq!(read_bf16s(&client, &small[1]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[2]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[3]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(client, &small[1]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(client, &small[2]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(client, &small[3]), vec![0.0; 32]);
             assert_eq!(
-                read_bf16s(&client, &small[4]),
+                read_bf16s(client, &small[4]),
                 [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
             );
 
             let at_bound = execute(4);
             assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![scaled_dot_value; 4]);
+            assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![scaled_dot_value; 4]);
             assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
             assert_eq!(
-                read_bf16s(&client, &at_bound[1]),
+                read_bf16s(client, &at_bound[1]),
                 [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
             );
-            assert_eq!(read_bf16s(&client, &at_bound[2]), vec![0.0; 128]);
-            let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
+            assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
+            let actual_query_gradient = read_bf16s(client, &at_bound[3]);
             let expected_query_gradient =
                 [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
             // cuDNN's fused `BF16` backward-attention kernel is not bit-identical to the unfused reference composition,
@@ -2850,7 +2853,7 @@ mod tests {
             actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
                 assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
             });
-            let actual_value_gradient = read_bf16s(&client, &at_bound[4]);
+            let actual_value_gradient = read_bf16s(client, &at_bound[4]);
             let expected_value_gradient =
                 [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
             actual_value_gradient.iter().zip(&expected_value_gradient).for_each(|(actual, expected)| {

@@ -53,10 +53,10 @@ different role; inspect their existing contract instead of mechanically giving t
 - Every universe's implementation of a capability must honor the same documented contract, including edge cases such as
   singleton or empty inputs, so test those edge cases for each universe.
 - Document the universe parameter of every trait bounded by `Capability`, including bundles and macro-generated
-  capabilities, with a paragraph that starts with "The universe parameter `T` defaults to the `Capability` universe of
-  the implementor, so that ..." and names the universes that actually implement it (e.g., `ArrayType` and
-  `ArrayIrType`). For explicit `T, V` APIs, describe the supported universes without claiming a default. Place this
-  paragraph last before the first section heading of the trait documentation.
+  capabilities. In the last paragraph before the first heading, say that `T` defaults to the implementor's
+  `Capability` universe, explain what callers gain from the default and name the universes that actually implement
+  the trait (e.g., `ArrayType` and `ArrayIrType`). For explicit `T, V` APIs, describe the supported universes without
+  claiming a default.
 
 ## Array IR Projection and Backend State
 

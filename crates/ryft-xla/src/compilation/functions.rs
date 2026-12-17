@@ -1801,7 +1801,7 @@ where
             .input_signature()?
             .into_parameters()
             .zip(&input_axes)
-            .map(|(r#type, input_axis)| match input_axis.axis() {
+            .map(|(r#type, input_axis): (ArrayType, &BatchAxis)| match input_axis.axis() {
                 None => Ok(r#type),
                 Some(axis) => {
                     let position = axis.normalize(r#type.rank() + 1).map_err(ProgramError::from)?;
@@ -5168,9 +5168,7 @@ mod tests {
         assert_eq!(run(compile_on_device(&|x| composed.call(x).unwrap())), vec![0.0, 2.0, 4.0, 6.0]);
         assert_eq!(run(compile_on_device(&|x| scanned.call(x).unwrap())), vec![0.0, 5.0, 10.0, 15.0]);
         assert_eq!(
-            run(compile_on_device(&|x| {
-                differentiate_at(x.clone()).jvp(x, |x| Ok(rematerialized.call(x)?)).unwrap().0
-            })),
+            run(compile_on_device(&|x| differentiate_at(x.clone()).jvp(x, |x| rematerialized.call(x)).unwrap().0)),
             vec![0.0, 2.0, 4.0, 6.0],
         );
         assert_eq!(
@@ -6838,7 +6836,7 @@ mod tests {
                 CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap();
-            assert_eq!(function.output_types(), [vector_type.clone()]);
+            assert_eq!(function.output_types(), std::slice::from_ref(&vector_type));
             // The capture never changes the public signature of the executable.
             let lowered = function.function.lowered().lowered_program();
             assert_eq!(

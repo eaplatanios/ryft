@@ -1738,19 +1738,20 @@ mod tests {
             DeviceMesh::new(multi_process_logical.clone(), vec![local_device, remote_device]).unwrap();
         let multi_process_identity = TargetIdentity::new(&multi_process_target, &multi_process_mesh).unwrap();
         let multi_process_replicated = Sharding::replicated(multi_process_logical, 1);
-        let dynamic_unsharded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(dynamic_extent)]));
+        let input_types = [ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(dynamic_extent)]))];
+        let output_types = [ArrayType::new_static(DataType::F32, [2])];
         let multi_process_invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             multi_process_mesh,
-            [dynamic_unsharded.clone()].into(),
-            [ArrayType::new_static(DataType::F32, [2])].into(),
+            input_types.clone().into(),
+            output_types.clone().into(),
             [multi_process_replicated.clone()].into(),
             None,
             [true].into(),
             0,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
-            BoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
+            BoundaryMapping::new(&input_types, &output_types),
             [].into(),
             [false].into(),
             [multi_process_replicated].into(),
@@ -1761,12 +1762,7 @@ mod tests {
         assert!(matches!(
             multi_process_persistent.decode(
                 None,
-                PersistentArraySignature::encode(
-                    &[dynamic_unsharded.clone()],
-                    &[ArrayType::new_static(DataType::F32, [2])],
-                    false,
-                )
-                .unwrap(),
+                PersistentArraySignature::encode(&input_types, &output_types, false).unwrap(),
                 PjrtCompilationOptions::default(),
                 OutputDeviceAssignment::Fixed,
                 &multi_process_identity,
@@ -1788,15 +1784,15 @@ mod tests {
         let dynamic_auto_invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             auto_mesh,
-            [dynamic_unsharded.clone()].into(),
-            [ArrayType::new_static(DataType::F32, [2])].into(),
+            input_types.clone().into(),
+            output_types.clone().into(),
             [auto_replicated].into(),
             None,
             [true].into(),
             0,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
-            BoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
+            BoundaryMapping::new(&input_types, &output_types),
             [].into(),
             [false].into(),
             [auto_split, auto_scalar_replicated].into(),
@@ -1808,12 +1804,7 @@ mod tests {
                 .unwrap()
                 .decode(
                     None,
-                    PersistentArraySignature::encode(
-                        &[dynamic_unsharded],
-                        &[ArrayType::new_static(DataType::F32, [2])],
-                        false,
-                    )
-                    .unwrap(),
+                    PersistentArraySignature::encode(&input_types, &output_types, false).unwrap(),
                     PjrtCompilationOptions::default(),
                     OutputDeviceAssignment::Fixed,
                     &auto_identity,

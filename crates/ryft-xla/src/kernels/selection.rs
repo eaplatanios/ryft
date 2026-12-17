@@ -732,7 +732,7 @@ pub struct PreparedKernel {
 }
 
 impl PreparedKernel {
-    /// Uploads host arrays in argument order and returns device arrays ready for [`Self::submit`]. Use this when
+    /// Uploads host arrays in input order and returns device arrays ready for [`Self::submit`]. Use this when
     /// several calls to the same program can reuse read-only inputs. For a single call with fresh inputs, use
     /// [`Self::submit_host`].
     ///
@@ -742,7 +742,7 @@ impl PreparedKernel {
     /// # Errors
     ///
     /// Returns a type, placement or transfer error. On submission failure, stops queuing transfers and waits for all
-    /// previous uploads. If several inputs fail, returns the first error in argument order.
+    /// previous uploads. If several inputs fail, returns the first error in input order.
     pub fn upload(&self, inputs: &[HostArray]) -> Result<Vec<Array>, Error> {
         let program = self.executable.compiled_program();
         let types = program.input_types();
@@ -766,7 +766,7 @@ impl PreparedKernel {
             Ok::<_, Error>(())
         });
 
-        // Every queued transfer precedes a possible submission failure in argument order. Eagerly wait for all
+        // Every queued transfer precedes a possible submission failure in input order. Eagerly wait for all
         // of them even after an error, retaining the first failure.
         let mut completed = Ok(());
         for buffer in &buffers {
@@ -1244,7 +1244,7 @@ impl Search<'_> {
                     });
                 }
 
-                // Cloned seeds can share a large immutable table. Include the argument index because the same
+                // Cloned seeds can share a large immutable table. Include the input index because the same
                 // host storage may need different placements at different positions in the contract.
                 let key = (index, host, std::ptr::from_ref(array.storage_bytes()));
                 inputs.push(match uploads.insert(key, resident.len()) {
@@ -1423,7 +1423,7 @@ struct Admission {
     /// Structural identity of the staged entry region, including its nested computations.
     region: RegionKey<Constant, Operation>,
 
-    /// Digest of the portable semantic key for a region that is exactly one kernel with its arguments in order.
+    /// Digest of the portable semantic key for a region that is exactly one kernel with its inputs in order.
     /// This omits diagnostic identities, including those of independently traced grid axes.
     direct_kernel: Option<String>,
 
@@ -1439,7 +1439,7 @@ struct Admission {
 
 impl Admission {
     /// Separately traced kernel mappings can have different local identities. Only a direct call can use the
-    /// portable definition as the identity of the entire region. A closure can permute operands or add other work.
+    /// portable definition as the identity of the entire region. A closure can permute inputs or add other work.
     fn equivalent(&self, other: &Self) -> bool {
         self.environment == other.environment
             && self.donation == other.donation
@@ -2081,7 +2081,7 @@ mod tests {
             Error::from(ProgramError::InvalidArgument { message: "incorrect contract input count".into() }),
         );
 
-        // The first transfer has already been queued when the second argument fails validation.
+        // The first transfer has already been queued when the second input fails validation.
         for wrong in [Array::vector(vec![1u32, 2]).unwrap(), Array::scalar(1f32).unwrap()] {
             assert_eq!(
                 program.upload(&[inputs[0].clone(), wrong]).unwrap_err(),

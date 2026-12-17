@@ -489,7 +489,7 @@ impl<V: Value<Type = ArrayIrType>> ArrayIrBatch<V> {
         }
     }
 
-    /// Validates that this carrier holds a replicated dimension, as required for an ordinary shape operand.
+    /// Validates that this carrier holds a replicated dimension, as required for an ordinary shape input.
     ///
     /// # Errors
     ///

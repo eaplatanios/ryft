@@ -1,9 +1,9 @@
 # Coverage and Final Review
 
 For a new operation or a full operation review, record the complete coverage inventory in the task plan before
-implementation or fixing findings. For an explicitly scoped follow-up, apply this process to affected contracts and
-consumers without silently expanding the requested task into a repository-wide audit. Respect read-only review requests:
-report findings instead of editing implementation code.
+implementation or fixing findings. For a focused change or review, use the applicable checks for affected contracts and
+consumers. A focused task needs neither a full inventory nor a separate reviewer. In read-only reviews, report findings
+and needed verification without editing implementation code or tests.
 
 ## Coverage Inventory
 
@@ -23,6 +23,8 @@ Read the repository's testing guidelines and identify the existing operation and
 restrict the inventory to changed lines or previously reported issues. Choose meaningful cases for each rule rather than
 mechanically testing every combination.
 
+### Regions and Transform Boundaries
+
 For region-carrying operations, include known, symbolic, and unknown inputs; eager and staged execution; selected and
 unselected regions; observable effects and deferred work; zero outputs and structural zeros; static and bounded dynamic
 extents; references and identity-bearing values; placement and manual variation; and nested transform
@@ -37,6 +39,8 @@ Inspect supported and rejected cases, including empty, singleton, and disconnect
 Evaluate documented limitations and optimizations against their semantic consequences and the requested JAX parity;
 their presence in comments is not justification for accepting them.
 
+### Dynamic Extents and Ordered Checks
+
 For changes to dynamic extents, verify shared runtime sizes and their nominal identities across calls, nested regions,
 partial evaluation, differentiation, and lowering. Include empty axes, symbolic singleton sizes, repeated identities,
 static refinements, and rejected incompatible signatures. Verify that mapped shape computations are rejected before
@@ -46,6 +50,8 @@ separate size-array contracts; test their numerical and lowering behavior withou
 For ordered validation dependencies, exercise both batching-before-differentiation and differentiation-before-batching,
 then partially evaluate with unknown extents and known payloads or tangents. A guard whose own relationships are proven
 can still transport earlier assertions; proof of its local types does not make that ordering dependency redundant.
+
+### Shared Invariants and Evidence
 
 After a finding exposes a shared invariant, audit all producers, consumers, and sibling implementations of that
 invariant in the same pass. Add regressions at the owning boundary, not only at the operation that revealed the failure.
@@ -64,7 +70,7 @@ complete parity.
 
 ## Independent Final Pass
 
-After implementation and verification, independently review the complete requested operation surface again for
+For new operations and full reviews, independently check the complete requested surface after verification for
 correctness, relevant JAX parity, and all repository conventions, including module/API documentation and tests. Use a
 separate reviewer against the coverage inventory and final source. Provide the requirements and evidence, without
 supplying prior conclusions when they would bias the review. For complex operations, delegate focused investigation to

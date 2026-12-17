@@ -1738,6 +1738,7 @@ dependencies = [
  "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
+ "ryft-mosaic",
  "ryft-pjrt",
  "ryft-rocm",
  "ryft-triton",
@@ -1841,6 +1842,23 @@ dependencies = [
  "pretty_assertions",
  "ryft-xla-sys",
  "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ryft-mosaic"
+version = "0.0.1"
+dependencies = [
+ "indoc",
+ "pretty_assertions",
+ "ryft-core",
+ "ryft-kernels",
+ "ryft-macros",
+ "ryft-mlir",
+ "ryft-pjrt",
+ "ryft-xla",
+ "ryft-xla-sys",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

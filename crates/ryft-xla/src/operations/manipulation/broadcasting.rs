@@ -995,7 +995,7 @@ mod tests {
         let client_devices = client.addressable_devices()?;
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?,
-            client_devices.iter().map(|device| Device::from_pjrt(device)).collect::<Result<Vec<_>, _>>()?,
+            client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
         )?;
         let input_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let output_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
@@ -1096,7 +1096,7 @@ mod tests {
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
         let mesh = DeviceMesh::new(
             logical_mesh.clone(),
-            pjrt_devices.iter().map(|device| Device::from_pjrt(device)).collect::<Result<Vec<_>, _>>()?,
+            pjrt_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
         )?;
         let r#type = |state: &str, shape: &[usize]| -> Result<ArrayType, Error> {
             let sharding = Sharding::replicated(logical_mesh.clone(), shape.len());

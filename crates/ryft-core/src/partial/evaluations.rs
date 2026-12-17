@@ -1356,7 +1356,7 @@ mod tests {
     fn test_program_partially_evaluate_prepares_reference_reads_around_dimension_forwarding() {
         // Two reads, from a symbolic `ref<f32[n]>` and from a reference whose supplied type is the exact `ref<f32[3]>`,
         // are added, and a zero-trip scan forwards a `dimension<n>` input before or after them. The scan forwards its
-        // definition in either source order, the live addition operands still require their checked common
+        // definition in either source order, the live addition inputs still require their checked common
         // representation, and both orders produce the same residual program.
         let n = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
         let vector = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));

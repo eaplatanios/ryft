@@ -1698,8 +1698,8 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let session = Session::builder().client(&client).build().unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 1);
         let halves = |dimensions: &[usize], values: &[f32]| {
             let values = values.iter().copied().map(half::f16::from_f32).collect::<Vec<_>>();
             replicated_array(&session, &mesh, DataType::F16, dimensions, values_to_bytes(values.as_slice()).as_slice())
@@ -1743,8 +1743,8 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let session = Session::builder().client(&client).build().unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 1);
         let function = dot_product_attention::<ArrayContext>(AttentionConfiguration::new());
         for (query_dimensions, key_value_dimensions, expected_residual) in [
             ([1, 2, 1, 0], [1, 3, 1, 0], [3f32.ln(), 3f32.ln()]),
@@ -1843,8 +1843,8 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        let session = Session::builder().client(&client).build().unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 1);
         let reference = |dimensions: &[usize], elements: &[f32]| {
             let elements = elements.iter().copied().map(bf16::from_f32).collect::<Vec<_>>();
             CoreArray::from_elements(ArrayType::new_static(DataType::BF16, dimensions.to_vec()), elements.as_slice())

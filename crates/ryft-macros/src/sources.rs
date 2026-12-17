@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{ToTokens, quote, quote_spanned};
 use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use sha2::{Digest, Sha256};
 use syn::parse::Parser;
@@ -17,6 +17,7 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
     );
 
     let mut paths = Vec::new();
+    let mut unresolved_path = None;
     let mut hasher = Sha256::new();
     for source in sources {
         // Nested macros reach us before expansion. Resolve each file relative to the invocation just as `include_str!`
@@ -26,17 +27,18 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
             syn::Expr::Macro(syn::ExprMacro { attrs, mac }) if attrs.is_empty() && mac.path.is_ident("include_str") => {
                 let path = mac.parse_body::<syn::LitStr>()?;
                 let name = path.value();
+                let span = path.span();
+                paths.push(path);
                 let mut file = PathBuf::from(&name);
                 if file.is_relative() {
-                    let directory = call_site.and_then(Path::parent).ok_or_else(|| {
-                        syn::Error::new(path.span(), "cannot resolve a relative path without a source file")
-                    })?;
+                    let Some(directory) = call_site.and_then(Path::parent) else {
+                        unresolved_path.get_or_insert(span);
+                        continue;
+                    };
                     file = directory.join(file);
                 }
-                let source = fs::read_to_string(file)
-                    .map_err(|error| syn::Error::new(path.span(), format!("cannot read source `{name}`: {error}")))?;
-                paths.push(path);
-                source
+                fs::read_to_string(file)
+                    .map_err(|error| syn::Error::new(span, format!("cannot read source `{name}`: {error}")))?
             }
             _ => return Err(syn::Error::new_spanned(source, "expected a string literal or `include_str!(\"path\")`")),
         };
@@ -56,9 +58,19 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
         }
     }
 
+    // RustRover can expand a macro without a source file. A named constant lets the IDE resolve the result as `&str`
+    // while forcing rustc to diagnose the first unresolved path during constant evaluation, even in unused code.
+    let digest = if let Some(span) = unresolved_path {
+        quote_spanned! { span =>
+            const DIGEST: &str = ::core::panic!("cannot resolve a relative path without a source file");
+            DIGEST
+        }
+    } else {
+        hex::encode(hasher.finalize()).into_token_stream()
+    };
+
     // Reading a file in a procedural macro does not register it with rustc. Anonymous constants keep the dependency
     // even for files that are not Rust modules, without including their contents in the binary.
-    let digest = hex::encode(hasher.finalize());
     Ok(quote!({
         #(const _: &str = ::core::include_str!(#paths);)*
         #digest
@@ -312,12 +324,23 @@ mod tests {
     }
 
     #[test]
+    fn test_sources_sha256_relative_paths_without_source_file() {
+        let expansion = sources_sha256(quote!(rust, include_str!("a.rs"), "version", include_str!("b.rs")), None);
+        let expected = quote!({
+            const _: &str = ::core::include_str!("a.rs");
+            const _: &str = ::core::include_str!("b.rs");
+            const DIGEST: &str = ::core::panic!("cannot resolve a relative path without a source file");
+            DIGEST
+        });
+        assert_eq!(expansion.unwrap().to_string(), expected.to_string());
+    }
+
+    #[test]
     fn test_sources_sha256_errors() {
         for (input, message) in [
             (quote!(42), "expected a string literal or `include_str!(\"path\")`"),
             (quote!(include_bytes!("a.rs")), "expected a string literal or `include_str!(\"path\")`"),
             (quote!(include_str!(name)), "expected string literal"),
-            (quote!(include_str!("a.rs")), "cannot resolve a relative path without a source file"),
         ] {
             assert_eq!(sources_sha256(input, None).unwrap_err().to_string(), message);
         }

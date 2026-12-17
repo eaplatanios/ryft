@@ -3188,7 +3188,7 @@ mod tests {
         // placement over auto mesh axes, and so its slices match a replicated body declaration whatever the trip count
         // is. The placement over the auto mesh axis is only an argument sharding of the lowered module.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto)?])?;
-        let stacked_sharding = vec![Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?];
+        let stacked_sharding = [Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?];
         let slice_type = ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh.clone(), 0))?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -3357,7 +3357,7 @@ mod tests {
                 in (%1)"},
         );
         let types = vec![stack_type.clone()];
-        let shardings = vec![stack_sharding];
+        let shardings = [stack_sharding];
         let module = program.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
@@ -3489,7 +3489,7 @@ mod tests {
             ),
         );
         let types = vec![carry_type.clone(), stack_type.clone()];
-        let shardings = vec![carry_sharding, stack_sharding];
+        let shardings = [carry_sharding, stack_sharding];
         let module = program.to_rendered_mlir(
             "main",
             &LoweringOptions::new()

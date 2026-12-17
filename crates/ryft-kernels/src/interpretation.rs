@@ -4754,7 +4754,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Scalar addition in the requested numerical format, with both operands read from parameters.
+    /// Scalar addition in the requested numerical format, with both inputs read from parameters.
     fn scalar_addition(data_type: DataType) -> KernelDefinition {
         let scalar = ArrayType::scalar(data_type);
         value_definition(ArrayOperation::Add(AddOperation::new()), &[scalar.clone(), scalar])
@@ -8120,10 +8120,10 @@ mod tests {
 
         // The enclosing program also checks the output against its declared type.
         let mut builder = TestBuilder::new();
-        let argument = builder.add_input(input_type);
+        let input_id = builder.add_input(input_type);
         let region = builder.import_region(definition.body().entry_region_ref());
         let outputs = builder
-            .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![argument], None)
+            .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![input_id], None)
             .unwrap()
             .to_vec();
 

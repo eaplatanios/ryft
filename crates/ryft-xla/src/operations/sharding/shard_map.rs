@@ -1000,7 +1000,7 @@ mod tests {
         let execute = |program: &FlatProgram<Session>, inputs: Vec<_>| -> Result<Vec<Array>, Error> {
             let lowered = session.lower_program(program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
-            Ok(session.execute_using_arrays(&compiled, inputs)?)
+            session.execute_using_arrays(&compiled, inputs)
         };
         let mut primal_outputs = execute(xla.primal(), xla_values(&input_types, &input_bytes)?)?;
         let residuals = primal_outputs.split_off(primal_outputs.len() - xla.residual_count());
@@ -3280,7 +3280,6 @@ mod tests {
                 None,
                 values_to_bytes(values).as_slice(),
             )
-            .map_err(Error::from)
         };
         let reference = ArrayReference::new(array(&[2.0, 3.0, 5.0, 7.0])?);
         let tangent_reference = ArrayReference::new(array(&[23.0, 29.0, 31.0, 37.0])?);
@@ -3418,7 +3417,6 @@ mod tests {
                 None,
                 values_to_bytes(values).as_slice(),
             )
-            .map_err(Error::from)
         };
         let destination = ArrayReference::new(array(&[5.0, 7.0])?);
         compiled.execute(
@@ -4051,22 +4049,19 @@ mod tests {
             let program = traced.to_rendered_mlir(
                 "main",
                 &LoweringOptions::new()
-                    .with_input_shardings((&[replicated.clone(), sharded.clone()]).to_vec())
-                    .with_output_shardings(
-                        (&[
-                            replicated.clone(),
-                            replicated.clone(),
-                            sharded.clone(),
-                            replicated.clone(),
-                            sharded.clone(),
-                            replicated.clone(),
-                            replicated.clone(),
-                            sharded.clone(),
-                            sharded.clone(),
-                            replicated.clone(),
-                        ])
-                            .to_vec(),
-                    ),
+                    .with_input_shardings(vec![replicated.clone(), sharded.clone()])
+                    .with_output_shardings(vec![
+                        replicated.clone(),
+                        replicated.clone(),
+                        sharded.clone(),
+                        replicated.clone(),
+                        sharded.clone(),
+                        replicated.clone(),
+                        replicated.clone(),
+                        sharded.clone(),
+                        sharded.clone(),
+                        replicated.clone(),
+                    ]),
             )?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4222,8 +4217,8 @@ mod tests {
         let program = traced.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
-                .with_input_shardings((&[replicated.clone(), global.clone()]).to_vec())
-                .with_output_shardings((&[replicated.clone(), replicated.clone(), global.clone()]).to_vec()),
+                .with_input_shardings(vec![replicated.clone(), global.clone()])
+                .with_output_shardings(vec![replicated.clone(), replicated.clone(), global.clone()]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4342,8 +4337,8 @@ mod tests {
         let program = traced.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
-                .with_input_shardings((&[shared_sharding.clone(), global.clone()]).to_vec())
-                .with_output_shardings((&[replicated.clone(), shared_sharding.clone(), global.clone()]).to_vec()),
+                .with_input_shardings(vec![shared_sharding.clone(), global.clone()])
+                .with_output_shardings(vec![replicated.clone(), shared_sharding.clone(), global.clone()]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4476,10 +4471,8 @@ mod tests {
         let program = traced.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
-                .with_input_shardings((&[replicated.clone(), sharded.clone(), sharded.clone()]).to_vec())
-                .with_output_shardings(
-                    (&[sharded.clone(), replicated.clone(), replicated.clone(), sharded.clone()]).to_vec(),
-                ),
+                .with_input_shardings(vec![replicated.clone(), sharded.clone(), sharded.clone()])
+                .with_output_shardings(vec![sharded.clone(), replicated.clone(), replicated.clone(), sharded.clone()]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4617,8 +4610,8 @@ mod tests {
         let program = traced.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
-                .with_input_shardings((&[replicated.clone(), sharded.clone(), replicated.clone()]).to_vec())
-                .with_output_shardings((&[sharded.clone(), sharded.clone()]).to_vec()),
+                .with_input_shardings(vec![replicated.clone(), sharded.clone(), replicated.clone()])
+                .with_output_shardings(vec![sharded.clone(), sharded.clone()]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4781,10 +4774,8 @@ mod tests {
         let program = traced.to_rendered_mlir(
             "main",
             &LoweringOptions::new()
-                .with_input_shardings(
-                    (&[replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()]).to_vec(),
-                )
-                .with_output_shardings((&[sharded, replicated]).to_vec()),
+                .with_input_shardings(vec![replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()])
+                .with_output_shardings(vec![sharded, replicated]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },
@@ -4926,7 +4917,7 @@ mod tests {
             "main",
             &LoweringOptions::new()
                 .with_input_shardings((std::slice::from_ref(&sharded)).to_vec())
-                .with_output_shardings((&[replicated, sharded.clone()]).to_vec()),
+                .with_output_shardings(vec![replicated, sharded.clone()]),
         )?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: program.into_bytes() },

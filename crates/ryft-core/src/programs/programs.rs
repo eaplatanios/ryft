@@ -229,7 +229,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         self.entry_region_ref().atoms()
     }
 
-    /// Returns the [`AtomId`]s of the [`Atom`]s that correspond to the inputs (i.e., arguments) of this [`Program`].
+    /// Returns the [`AtomId`]s of the [`Atom`]s that correspond to the inputs of this [`Program`].
     #[inline]
     pub fn input_ids(&self) -> &[AtomId] {
         self.entry_region_ref().input_ids()
@@ -906,12 +906,12 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                 let output_ids = output_ids
                     .into_iter()
                     .map(|output| {
-                        move_operand_to_program(&mut atom_id_mapping, output, atoms.as_mut_slice(), &mut new_atoms)
+                        move_atom_to_program(&mut atom_id_mapping, output, atoms.as_mut_slice(), &mut new_atoms)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 for constant in identity_constants {
-                    move_operand_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
+                    move_atom_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
                 }
 
                 let rebuilt = Region::new(new_atoms, new_input_ids, output_ids, new_instructions);
@@ -1096,17 +1096,17 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                 }
 
                 for root in keep_alive.iter().copied() {
-                    move_operand_to_program(&mut atom_id_mapping, root, atoms.as_mut_slice(), &mut new_atoms)?;
+                    move_atom_to_program(&mut atom_id_mapping, root, atoms.as_mut_slice(), &mut new_atoms)?;
                 }
 
                 let output_ids = outputs
                     .iter()
                     .copied()
-                    .map(|id| move_operand_to_program(&mut atom_id_mapping, id, atoms.as_mut_slice(), &mut new_atoms))
+                    .map(|id| move_atom_to_program(&mut atom_id_mapping, id, atoms.as_mut_slice(), &mut new_atoms))
                     .collect::<Result<Vec<_>, _>>()?;
 
                 for constant in identity_constants.iter().copied() {
-                    move_operand_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
+                    move_atom_to_program(&mut atom_id_mapping, constant, atoms.as_mut_slice(), &mut new_atoms)?;
                 }
 
                 Ok((Region::new(new_atoms, new_input_ids, output_ids, new_instructions), None))
@@ -1541,7 +1541,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         // program establish (e.g., a constant whose extent is a dimension that an input provides). Nothing needs to
         // read the value of that constant or input, so the walk above can miss it. The dependencies that were recorded
         // when this program was sealed name the atoms that establish each such identity, and a live one of them
-        // satisfies the dependency. So does a selected instruction result that is used and whose type mentions the
+        // satisfies the dependency. So does a selected instruction output that is used and whose type mentions the
         // identity. A constant that defines that identity is then not retained, because an identity has one
         // definition, and neither is whatever only the type of that constant refers to.
         let dependencies = self.regions.constant_type_dependencies(self.entry).unwrap();
@@ -1577,7 +1577,7 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         // one of those inputs cannot affect anything else, because the identities that its type mentions have no
         // other definition. An input that is the only selected one to establish an identity is kept first, and each
         // identity that is still not established then takes the first selected input that establishes it. Neither
-        // step depends on the order of the constants. An instruction result is never kept for its type alone,
+        // step depends on the order of the constants. An instruction output is never kept for its type alone,
         // because keeping it can change which constants and instructions remain.
         let mut alternatives = Vec::new();
         let mut missing = Vec::new();
@@ -2443,7 +2443,7 @@ fn compacted_region_ids<V: Typed + Parameter, O>(regions: &[Region<V, O>], entry
 ///
 /// Callers move the live instructions of a region in program order. That keeps their relative order, and it means
 /// that every variable input is already in the mapping, because a sealed region defines each atom before its uses and
-/// the producers of a live instruction are live (refer to [`move_operand_to_program`]). The work is proportional to
+/// the producers of a live instruction are live (refer to [`move_atom_to_program`]). The work is proportional to
 /// the size of the instruction, whatever the size of the region.
 fn move_instruction_to_program<V: Value, O: Operation<Type = V::Type>>(
     atom_id_mapping: &mut [Option<AtomId>],
@@ -2460,7 +2460,7 @@ fn move_instruction_to_program<V: Value, O: Operation<Type = V::Type>>(
     let inputs = instruction
         .inputs
         .iter()
-        .map(|input| move_operand_to_program(atom_id_mapping, *input, atoms, new_atoms))
+        .map(|input| move_atom_to_program(atom_id_mapping, *input, atoms, new_atoms))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut outputs = Vec::with_capacity(instruction.outputs.len());
@@ -2491,7 +2491,7 @@ fn move_instruction_to_program<V: Value, O: Operation<Type = V::Type>>(
 /// constant that is not is moved out of `atoms`, appended to `new_atoms`, and recorded in the mapping, so each
 /// constant is numbered where it is first used. Any other atom is a variable that is used before the instruction
 /// that defines it was moved, which is reported as a [`ProgramError::MalformedProgram`].
-fn move_operand_to_program<V: Value>(
+fn move_atom_to_program<V: Value>(
     atom_id_mapping: &mut [Option<AtomId>],
     atom_id: AtomId,
     atoms: &mut [Option<Atom<V>>],
@@ -2592,7 +2592,7 @@ mod tests {
         /// Generated program.
         program: TestCaptureProgram,
 
-        /// Atoms of `program` that the generator tracked, which are all of them except the results of prints.
+        /// Atoms of `program` that the generator tracked, which are all of them except the outputs of prints.
         atoms: Vec<AtomId>,
 
         /// Atoms of `program` that instructions produce.
@@ -2693,11 +2693,11 @@ mod tests {
                     capture_count += 1;
                 }
                 2 => {
-                    if let Some((operand, _)) = pick(random, &atoms, |kind| kind == Kind::Integer) {
+                    if let Some((input, _)) = pick(random, &atoms, |kind| kind == Kind::Integer) {
                         variables.push(variable(variables.len()));
                         let r#type = DimensionType::from(variables[variables.len() - 1].clone());
                         let operation = DimensionFromScalarOperation::new(r#type);
-                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![operand], None) {
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![input], None) {
                             atoms.push((outputs[0], Kind::Dimension(variables.len() - 1)));
                             instruction_outputs.push(outputs[0]);
                         }
@@ -2708,7 +2708,7 @@ mod tests {
                     let first = pick(random, &atoms, is_dimension);
                     let second = pick(random, &atoms, is_dimension).filter(|_| random.below(2) == 0);
                     if let (Some((value, _)), Some((first, Kind::Dimension(index)))) = (value, first) {
-                        let (operands, kind) = match second {
+                        let (inputs, kind) = match second {
                             Some((second, kind)) if kind != Kind::Dimension(index) => {
                                 (vec![value, first, second], Kind::Matrix)
                             }
@@ -2716,16 +2716,16 @@ mod tests {
                         };
 
                         let operation = DynamicBroadcastOperation::new(Vec::new());
-                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), operands, None) {
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), inputs, None) {
                             atoms.push((outputs[0], kind));
                             instruction_outputs.push(outputs[0]);
                         }
                     }
                 }
                 4 => {
-                    if let Some((operand, kind)) = pick(random, &atoms, is_array) {
+                    if let Some((input, kind)) = pick(random, &atoms, is_array) {
                         let operation = ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new()));
-                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![operand], None) {
+                        if let Ok(outputs) = builder.add_instruction(operation, Vec::new(), vec![input], None) {
                             atoms.push((outputs[0], kind));
                             instruction_outputs.push(outputs[0]);
                         }
@@ -2743,9 +2743,9 @@ mod tests {
                     }
                 }
                 6 => {
-                    if let Some((operand, _)) = pick(random, &atoms, is_array) {
+                    if let Some((input, _)) = pick(random, &atoms, is_array) {
                         let operation = ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x")));
-                        builder.add_instruction(operation, Vec::new(), vec![operand], None).ok()?;
+                        builder.add_instruction(operation, Vec::new(), vec![input], None).ok()?;
                     }
                 }
                 _ => {}
@@ -2762,7 +2762,7 @@ mod tests {
     }
 
     /// Returns a program whose only instruction is a condition with `program` as both of its branches and that returns
-    /// some of the results of that condition, or [`None`] when `program` cannot be such a branch.
+    /// some of the outputs of that condition, or [`None`] when `program` cannot be such a branch.
     fn random_condition_program(random: &mut TestRandom, program: &TestCaptureProgram) -> Option<TestCaptureProgram> {
         if program.entry_region().output_ids().is_empty() {
             return None;
@@ -2770,17 +2770,17 @@ mod tests {
 
         let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
         let branch = builder.import_program(program.clone());
-        let mut operands = vec![builder.add_input(ArrayType::scalar(DataType::Boolean).into())];
+        let mut inputs = vec![builder.add_input(ArrayType::scalar(DataType::Boolean).into())];
         for input in program.entry_region().input_ids() {
-            operands.push(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
+            inputs.push(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
         }
 
-        let input_count = operands.len();
-        let results = builder
-            .add_instruction(ConditionOperation::<ArrayIrType>::new(), vec![branch, branch], operands, None)
+        let input_count = inputs.len();
+        let condition_outputs = builder
+            .add_instruction(ConditionOperation::<ArrayIrType>::new(), vec![branch, branch], inputs, None)
             .ok()?
             .to_vec();
-        let outputs = results.into_iter().filter(|_| random.below(2) == 0).collect::<Vec<_>>();
+        let outputs = condition_outputs.into_iter().filter(|_| random.below(2) == 0).collect::<Vec<_>>();
         let output_count = outputs.len();
         builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count]).ok()
     }
@@ -2860,7 +2860,7 @@ mod tests {
             .all(|instruction| source.any(|operation| operation == format!("{:?}", instruction.operation())))
     }
 
-    /// Effectful test operation with no results, used to pin simplification's zero-output liveness behavior.
+    /// Effectful test operation with no outputs, used to pin simplification's zero-output liveness behavior.
     #[derive(Clone, Debug)]
     struct ZeroOutputEffectOperation;
 
@@ -3163,7 +3163,7 @@ mod tests {
 
     #[test]
     fn test_program_new() {
-        // Test simple program with one argument.
+        // Test a simple program with one input.
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let i0 = builder.add_input(ArrayType::scalar(DataType::F64));
         let c0 = builder.add_constant(Array::scalar(3.0f64).unwrap());
@@ -3186,7 +3186,7 @@ mod tests {
         assert!(matches!(input, Atom::Variable(r#type) if r#type == ArrayType::scalar(DataType::F64)));
         assert!(matches!(output, Atom::Variable(r#type) if r#type == ArrayType::scalar(DataType::F64)));
 
-        // Test simple program with two arguments.
+        // Test a simple program with two inputs.
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let i0 = builder.add_input(ArrayType::scalar(DataType::F64));
         let i1 = builder.add_input(ArrayType::scalar(DataType::F64));
@@ -3486,8 +3486,8 @@ mod tests {
                 2, // The constant feeds both the live addition and the unused negation.
                 1, // The doubled value feeds the condition.
                 1, // The selected value feeds the final addition.
-                0, // Returning the result twice adds no instruction input uses.
-                0, // The unused negation result has no uses.
+                0, // Returning the output twice adds no instruction input uses.
+                0, // The unused negation output has no uses.
             ],
         );
     }
@@ -4277,7 +4277,7 @@ mod tests {
             builder.build::<Array, Array>(vec![input], Placeholder, Placeholder).unwrap()
         };
 
-        // Both state results are dead and the pure instruction between them is dead. The state effect alone retains
+        // Both state outputs are dead and the pure instruction between them is dead. The state effect alone retains
         // both accesses, and their ordinals prove that simplification preserves source order.
         let expected = vec![TestOrderedStateOperation::State(0), TestOrderedStateOperation::State(1)];
         assert_eq!(
@@ -4294,7 +4294,7 @@ mod tests {
 
     #[test]
     fn test_program_into_simplified_keeps_program_order_around_effects() {
-        // The first pure instruction precedes the state access, and only the output of the program uses its result.
+        // The first pure instruction precedes the state access, and the program returns its output directly.
         // Simplification removes the dead pure instruction and never moves the instructions that it keeps, so the
         // live pure instruction stays ahead of the access.
         let mut builder = ProgramBuilder::<Array, TestOrderedStateOperation>::new();
@@ -5212,7 +5212,7 @@ mod tests {
     #[test]
     fn test_program_into_pruned_keeps_inputs_that_constant_types_depend_on() {
         // Nothing in the branch reads its first input, which establishes the extent of the captured vector that the
-        // branch prints. That input and the operand that feeds it are kept.
+        // branch prints. Both the branch input and the corresponding instruction input are kept.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
         let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length)])));
         let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
@@ -5281,7 +5281,7 @@ mod tests {
         );
 
         // When the branch reads another input with the same extent, that input already establishes it, and the
-        // input that nothing reads is pruned with the operand that feeds it.
+        // unused branch input is pruned with the corresponding instruction input.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
         let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length)])));
         let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
@@ -5804,7 +5804,7 @@ mod tests {
             Ok(vec![Array::scalar(-2.0).unwrap()]),
         );
 
-        // Observable effects are implicit roots even when neither their results nor their inputs are explicitly
+        // Observable effects are implicit roots even when neither their outputs nor their inputs are explicitly
         // kept alive.
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
@@ -5816,7 +5816,7 @@ mod tests {
         assert_eq!(filtered.instructions().len(), 2);
         assert_eq!(filtered.effects().classes(), EffectClasses::single(EffectClass::OrderedIo));
 
-        // Zero-output effects are preserved explicitly because they have no result atom that can serve as a root.
+        // Zero-output effects are preserved explicitly because they have no output atom that can serve as a root.
         let mut builder = ProgramBuilder::<Array, ZeroOutputEffectOperation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64));
         builder.add_instruction(ZeroOutputEffectOperation, Vec::new(), vec![input], None).unwrap();
@@ -5857,7 +5857,7 @@ mod tests {
 
     #[test]
     fn test_program_into_filtered_retains_deferred_work() {
-        // Zero-output operation that carries only deferred work, so no result atom or effect class can root it.
+        // Zero-output operation that carries only deferred work, so no output atom or effect class can root it.
         #[derive(Clone, Debug)]
         struct DeferredOperation;
 
@@ -5992,7 +5992,7 @@ mod tests {
             )))
         };
 
-        // The swap has an observable effect, so it remains, and its result cannot also be an input that is used.
+        // The swap has an observable effect, so it remains, and its output cannot also be an input that is used.
         let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
         let replacement = builder.add_constant(TestValue::Array(Array::scalar(11.0f64).unwrap()));
@@ -6023,7 +6023,7 @@ mod tests {
             Ok(vec![TestValue::Array(Array::scalar(11.0f64).unwrap())]),
         );
 
-        // A checked conversion to a dimension remains for its check, so its result cannot be a used input either.
+        // A checked conversion to a dimension remains for its check, so its output cannot be a used input either.
         let extent = DimensionType::from(DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap()));
         let mut builder = ProgramBuilder::<TestValue, TestIrOperation>::new();
         let scalar = builder.add_input(ArrayType::scalar(DataType::I32).into());
@@ -6038,7 +6038,7 @@ mod tests {
             rejection(dimension),
         );
 
-        // The sort remains for its second result, so its first result cannot be a used input.
+        // The sort remains for its second output, so its first output cannot be a used input.
         let vector = ArrayType::new_static(DataType::F64, [3]);
         let mut builder = ProgramBuilder::<Array, ArrayOperation<Array>>::new();
         let keys = builder.add_input(vector.clone());
@@ -6055,7 +6055,7 @@ mod tests {
             rejection(sorted[0]),
         );
 
-        // When every result is an input, nothing retains the sort and the program is cut there.
+        // When every output is an input, nothing retains the sort and the program is cut there.
         let (filtered, live) = program.into_filtered(&[keys, values, sorted[0], sorted[1]], &sorted, &[]).unwrap();
         assert_eq!(live, vec![2, 3]);
         assert!(filtered.instructions().is_empty());
@@ -6063,7 +6063,7 @@ mod tests {
 
     #[test]
     fn test_program_into_filtered_keeps_constants_that_constant_types_depend_on() {
-        // The captured vector has the captured dimension as its extent. The broadcast result has that extent too
+        // The captured vector has the captured dimension as its extent. The broadcast output has that extent too
         // and is offered as an input, but nothing uses it.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
         let vector = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
@@ -6106,7 +6106,7 @@ mod tests {
                 in (%0)"},
         );
 
-        // The matrix is the only selected input, and nothing uses it. It is the result of an instruction, so it is
+        // The matrix is the only selected input, and nothing uses it. It is the output of an instruction, so it is
         // not kept for the extent that only an input of the program establishes. Once it is listed as kept alive,
         // it establishes both extents, so the captured dimension that defines the other one is not retained.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
@@ -6151,7 +6151,7 @@ mod tests {
     #[test]
     fn test_program_into_filtered_drops_what_only_dropped_constants_depend_on() {
         // The returned constant refers to `second`. The constant that defines `second` refers to `first`, which only
-        // the input of the program establishes. The selected result of the instruction establishes `second`, so
+        // the input of the program establishes. The selected output of the instruction establishes `second`, so
         // neither that constant nor anything that establishes `first` is needed.
         let first = StructuralIdentity::new("first");
         let second = StructuralIdentity::new("second");
@@ -6159,16 +6159,16 @@ mod tests {
         let input = builder.add_input(StructuralType::reference(first.clone()));
         builder.add_constant(StructuralType { definitions: vec![second.clone()], references: vec![first] });
         let constant = builder.add_constant(StructuralType::reference(second.clone()));
-        let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![constant], None).unwrap()[0];
+        let output = builder.add_instruction(StructuralOperation, Vec::new(), vec![constant], None).unwrap()[0];
         let program = builder
             .build::<Vec<StructuralType>, Vec<StructuralType>>(
-                vec![constant, result],
+                vec![constant, output],
                 vec![Placeholder],
                 vec![Placeholder; 2],
             )
             .unwrap();
-        for inputs in [vec![result], vec![result, input]] {
-            let (filtered, live) = program.clone().into_filtered(&inputs, &[constant, result], &[]).unwrap();
+        for inputs in [vec![output], vec![output, input]] {
+            let (filtered, live) = program.clone().into_filtered(&inputs, &[constant, output], &[]).unwrap();
             assert_eq!(live, vec![0]);
             assert_eq!(
                 filtered.atoms(),
@@ -6185,7 +6185,7 @@ mod tests {
     fn test_program_into_filtered_keeps_inputs_independently_of_constant_order() {
         // The returned constants refer to `first` and `second` and one of them defines `third`. Of the inputs of
         // the program, the first one establishes `first`, the second one `first` and `second`, and the third one
-        // `first`. The result of the instruction mentions `first` and `third`.
+        // `first`. The output of the instruction mentions `first` and `third`.
         let first = StructuralIdentity::new("first");
         let second = StructuralIdentity::new("second");
         let third = StructuralIdentity::new("third");
@@ -6205,8 +6205,8 @@ mod tests {
 
             let mut outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
             outputs.push(builder.add_constant(StructuralType::definition(third.clone())));
-            let operand = builder.add_constant(references(&[&first, &third]));
-            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let input = builder.add_constant(references(&[&first, &third]));
+            let output = builder.add_instruction(StructuralOperation, Vec::new(), vec![input], None).unwrap()[0];
             let program = builder
                 .build::<Vec<StructuralType>, Vec<StructuralType>>(
                     outputs.clone(),
@@ -6216,25 +6216,25 @@ mod tests {
                 .unwrap();
 
             // Only one selected input establishes `second`, and it establishes `first` too, so nothing else is kept,
-            // in whatever order the constants were declared. The result of the instruction is never kept for its
+            // in whatever order the constants were declared. The output of the instruction is never kept for its
             // type, which would give `third` a second definition.
             let filter = |inputs: &[AtomId], outputs: &[AtomId]| {
                 program.clone().into_filtered(inputs, outputs, &[]).map(|(_, live)| live)
             };
-            assert_eq!(filter(&[result, x, y, z], &outputs), Ok(vec![2]));
-            assert_eq!(filter(&[result, z, y, x], &outputs), Ok(vec![2]));
+            assert_eq!(filter(&[output, x, y, z], &outputs), Ok(vec![2]));
+            assert_eq!(filter(&[output, z, y, x], &outputs), Ok(vec![2]));
 
             // Several selected inputs establish `first`, and the first of them is kept.
             let first_output = outputs[usize::from(reversed)];
-            assert_eq!(filter(&[result, z, x], &[first_output]), Ok(vec![1]));
-            assert_eq!(filter(&[result, x, y, z], &[first_output]), Ok(vec![1]));
+            assert_eq!(filter(&[output, z, x], &[first_output]), Ok(vec![1]));
+            assert_eq!(filter(&[output, x, y, z], &[first_output]), Ok(vec![1]));
 
             // An input that is used establishes `first` already.
-            assert_eq!(filter(&[result, x, z], &[first_output, z]), Ok(vec![2]));
+            assert_eq!(filter(&[output, x, z], &[first_output, z]), Ok(vec![2]));
 
             // No selected input of the program establishes `second`.
             assert_eq!(
-                filter(&[result, x, z], &outputs),
+                filter(&[output, x, z], &outputs),
                 Err(ProgramError::MalformedProgram(
                     "a retained constant refers to type identity second, which neither a used input nor a selected \
                      input of this program establishes"
@@ -6245,7 +6245,7 @@ mod tests {
             // When no input is selected, the first input that establishes either identity is `x` for `first` and
             // `y` for `second`, and the one that is reported is the one whose input comes first.
             assert_eq!(
-                filter(&[result], &outputs),
+                filter(&[output], &outputs),
                 Err(ProgramError::MalformedProgram(
                     "a retained constant refers to type identity first, which neither a used input nor a selected \
                      input of this program establishes"
@@ -6283,10 +6283,10 @@ mod tests {
     }
 
     #[test]
-    fn test_program_into_filtered_keeps_instruction_results_only_when_asked() {
+    fn test_program_into_filtered_keeps_instruction_outputs_only_when_asked() {
         // One returned constant refers to `second`, which another constant defines with a type that refers to
         // `third`. The other returned constant refers to `first`. The inputs of the program establish `first` and
-        // `third`, and neither is selected. The result of the instruction mentions `first` and `second`.
+        // `third`, and neither is selected. The output of the instruction mentions `first` and `second`.
         let first = StructuralIdentity::new("first");
         let second = StructuralIdentity::new("second");
         let third = StructuralIdentity::new("third");
@@ -6302,11 +6302,11 @@ mod tests {
 
             let outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
             builder.add_constant(StructuralType { definitions: vec![second.clone()], references: vec![third.clone()] });
-            let operand = builder.add_constant(StructuralType {
+            let input = builder.add_constant(StructuralType {
                 definitions: Vec::new(),
                 references: vec![first.clone(), second.clone()],
             });
-            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let output = builder.add_instruction(StructuralOperation, Vec::new(), vec![input], None).unwrap()[0];
             let program = builder
                 .build::<Vec<StructuralType>, Vec<StructuralType>>(
                     outputs.clone(),
@@ -6315,18 +6315,18 @@ mod tests {
                 )
                 .unwrap();
 
-            // Keeping the result would establish `first` and `second` and make `third` unnecessary, but the filter
+            // Keeping the output would establish `first` and `second` and make `third` unnecessary, but the filter
             // does not choose that on its own. The identity that it reports does not depend on the order of the
             // constants.
             assert!(matches!(
-                program.clone().into_filtered(&[result], &outputs, &[]),
+                program.clone().into_filtered(&[output], &outputs, &[]),
                 Err(ProgramError::MalformedProgram(message))
                     if message == "a retained constant refers to type identity first, which neither a used input nor \
                                    a selected input of this program establishes",
             ));
 
             // The caller chooses it by keeping it alive.
-            let (filtered, live) = program.clone().into_filtered(&[result], &outputs, &[result]).unwrap();
+            let (filtered, live) = program.clone().into_filtered(&[output], &outputs, &[output]).unwrap();
             assert_eq!(live, vec![0]);
             assert_eq!(filtered.atoms().len(), 3);
             assert_eq!(filtered.atoms().iter().filter(|atom| atom.is_variable()).count(), 1);
