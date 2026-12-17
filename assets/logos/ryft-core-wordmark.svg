@@ -1,102 +1,76 @@
 <svg role="img" xmlns="http://www.w3.org/2000/svg" width="549" height="136" viewBox="0 0 549 136">
   <title>ryft-core</title>
-  <desc>Three folded chevrons form a pipeline. The ryft-core wordmark appears alongside.</desc>
+  <desc>Three folded faces fit around one hexagonal cell. The ryft-core wordmark appears alongside.</desc>
   <style>
     @media (prefers-color-scheme: dark) {
       [stop-color="#FF8A6F"] { stop-color: #FFA082; }
-      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
       [stop-color="#00CFEB"] { stop-color: #11F4FF; }
-      [stop-color="#06CEF5"] { stop-color: #04E9FF; }
+      [stop-color="#04AFF9"] { stop-color: #06C8FF; }
       [fill="#0B0B12"] { fill: #fff; }
       [fill="#626979"] { fill: #ACB2C1; }
     }
   </style>
   <g transform="translate(8 4) scale(1)">
-    <g transform="translate(12.63296 11.74532) scale(0.40824)">
+    <g transform="translate(6 6) scale(0.453125)">
       <defs>
-        <linearGradient id="RyftPipelineTextp1" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
-          <stop offset="0" stop-color="#3B19B6"/>
-          <stop offset="0.33333" stop-color="#962FAD"/>
-          <stop offset="0.66667" stop-color="#FF638F"/>
+        <linearGradient id="RyftCoreTextBase" gradientUnits="userSpaceOnUse" x1="46" y1="124" x2="215" y2="140">
+          <stop offset="0" stop-color="#9246F6"/>
+          <stop offset="0.5" stop-color="#FF638F"/>
+          <stop offset="1" stop-color="#04AFF9"/>
+        </linearGradient>
+        <linearGradient id="RyftCoreTextBack0" gradientUnits="userSpaceOnUse" x1="90" y1="25" x2="207" y2="95">
+          <stop offset="0" stop-color="#5521B5"/>
+          <stop offset="0.5" stop-color="#FF638F"/>
           <stop offset="1" stop-color="#FF8A6F"/>
         </linearGradient>
-        <radialGradient id="RyftPipelineTextp2" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
-          <stop offset="0" stop-color="#FF6DAF" stop-opacity="0.8"/>
-          <stop offset="1" stop-color="#FF6DAF" stop-opacity="0"/>
-        </radialGradient>
-        <linearGradient id="RyftPipelineTextp3" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+        <linearGradient id="RyftCoreTextFace0" gradientUnits="userSpaceOnUse" x1="40" y1="100" x2="169" y2="10">
           <stop offset="0" stop-color="#673BF4"/>
-          <stop offset="0.5" stop-color="#AC58F4"/>
-          <stop offset="1" stop-color="#F366BF"/>
+          <stop offset="0.3333" stop-color="#AC58F4"/>
+          <stop offset="0.6667" stop-color="#F366BF"/>
+          <stop offset="1" stop-color="#FF638F"/>
         </linearGradient>
-        <linearGradient id="RyftPipelineTextp4" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
-          <stop offset="0" stop-color="#FF8A6F"/>
-          <stop offset="0.5" stop-color="#FF638F"/>
-          <stop offset="1" stop-color="#F366BF"/>
+        <linearGradient id="RyftCoreTextBack1" gradientUnits="userSpaceOnUse" x1="90" y1="25" x2="207" y2="95">
+          <stop offset="0" stop-color="#3836D8"/>
+          <stop offset="0.5" stop-color="#2769FF"/>
+          <stop offset="1" stop-color="#00CFEB"/>
         </linearGradient>
-        <linearGradient id="RyftPipelineTextp5" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
-          <stop offset="0" stop-color="#3B19B6"/>
-          <stop offset="0.5" stop-color="#673BF4"/>
-          <stop offset="1" stop-color="#585BFF"/>
-        </linearGradient>
-        <radialGradient id="RyftPipelineTextp6" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
-          <stop offset="0" stop-color="#5F72FF" stop-opacity="0.8"/>
-          <stop offset="1" stop-color="#5F72FF" stop-opacity="0"/>
-        </radialGradient>
-        <linearGradient id="RyftPipelineTextp7" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
-          <stop offset="0" stop-color="#673BF4"/>
-          <stop offset="0.5" stop-color="#585BFF"/>
-          <stop offset="1" stop-color="#9494FF"/>
-        </linearGradient>
-        <linearGradient id="RyftPipelineTextp8" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
-          <stop offset="0" stop-color="#AC58F4"/>
-          <stop offset="0.5" stop-color="#673BF4"/>
-          <stop offset="1" stop-color="#9494FF"/>
-        </linearGradient>
-        <linearGradient id="RyftPipelineTextp9" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+        <linearGradient id="RyftCoreTextFace1" gradientUnits="userSpaceOnUse" x1="40" y1="100" x2="169" y2="10">
           <stop offset="0" stop-color="#2769FF"/>
           <stop offset="0.5" stop-color="#04AFF9"/>
           <stop offset="1" stop-color="#00CFEB"/>
         </linearGradient>
-        <radialGradient id="RyftPipelineTextp10" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
-          <stop offset="0" stop-color="#06CEF5" stop-opacity="0.8"/>
-          <stop offset="1" stop-color="#06CEF5" stop-opacity="0"/>
-        </radialGradient>
-        <linearGradient id="RyftPipelineTextp11" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
-          <stop offset="0" stop-color="#00CFEB"/>
-          <stop offset="0.5" stop-color="#04AFF9"/>
-          <stop offset="1" stop-color="#00CFEB"/>
+        <linearGradient id="RyftCoreTextBack2" gradientUnits="userSpaceOnUse" x1="90" y1="25" x2="207" y2="95">
+          <stop offset="0" stop-color="#3B19B6"/>
+          <stop offset="0.5" stop-color="#673BF4"/>
+          <stop offset="1" stop-color="#9246F6"/>
         </linearGradient>
-        <linearGradient id="RyftPipelineTextp12" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
-          <stop offset="0" stop-color="#00CFEB"/>
-          <stop offset="0.5" stop-color="#04AFF9"/>
-          <stop offset="1" stop-color="#00CFEB"/>
+        <linearGradient id="RyftCoreTextFace2" gradientUnits="userSpaceOnUse" x1="40" y1="100" x2="169" y2="10">
+          <stop offset="0" stop-color="#FF8A6F"/>
+          <stop offset="0.3333" stop-color="#FF638F"/>
+          <stop offset="0.6667" stop-color="#F366BF"/>
+          <stop offset="1" stop-color="#673BF4"/>
+        </linearGradient>
+        <linearGradient id="RyftCoreTextSmall" gradientUnits="userSpaceOnUse" x1="147" y1="97" x2="109" y2="162">
+          <stop offset="0" stop-color="#FF8A6F"/>
+          <stop offset="0.3333" stop-color="#FF638F"/>
+          <stop offset="0.6667" stop-color="#AC58F4"/>
+          <stop offset="1" stop-color="#673BF4"/>
         </linearGradient>
       </defs>
-      <g transform="translate(-6 0) scale(1)">
-        <path fill="url(#RyftPipelineTextp1)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
-        <path fill="url(#RyftPipelineTextp2)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
-        <path fill="url(#RyftPipelineTextp3)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
-        <g transform="translate(0 256) scale(1 -1)">
-          <path fill="url(#RyftPipelineTextp4)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
-        </g>
+      <path fill="url(#RyftCoreTextBase)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5Q239.717 63.5 239.717 83.5V172.5Q239.717 192.5 222.397 202.5L145.32 247Q128 257 110.68 247L33.603 202.5Q16.283 192.5 16.283 172.5V83.5Q16.283 73.5 20.613 66ZM128 55L64 92V164L128 201L192 164V92Z"/>
+      <g transform="rotate(0 128 128)">
+        <path fill="url(#RyftCoreTextBack0)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5Q231.057 58.5 235.387 66L189.488 92.5Q187.323 88.75 182.993 86.25L136.66 59.5Q128 54.5 119.34 59.5L73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
+        <path fill="url(#RyftCoreTextFace0)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5C152 12.86 111 64.315 73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
       </g>
-      <g transform="translate(63 0) scale(1)">
-        <path fill="url(#RyftPipelineTextp5)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
-        <path fill="url(#RyftPipelineTextp6)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
-        <path fill="url(#RyftPipelineTextp7)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
-        <g transform="translate(0 256) scale(1 -1)">
-          <path fill="url(#RyftPipelineTextp8)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
-        </g>
+      <g transform="rotate(120 128 128)">
+        <path fill="url(#RyftCoreTextBack1)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5Q231.057 58.5 235.387 66L189.488 92.5Q187.323 88.75 182.993 86.25L136.66 59.5Q128 54.5 119.34 59.5L73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
+        <path fill="url(#RyftCoreTextFace1)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5C152 12.86 111 64.315 73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
       </g>
-      <g transform="translate(132 0) scale(1)">
-        <path fill="url(#RyftPipelineTextp9)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
-        <path fill="url(#RyftPipelineTextp10)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
-        <path fill="url(#RyftPipelineTextp11)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
-        <g transform="translate(0 256) scale(1 -1)">
-          <path fill="url(#RyftPipelineTextp12)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
-        </g>
+      <g transform="rotate(240 128 128)">
+        <path fill="url(#RyftCoreTextBack2)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5Q231.057 58.5 235.387 66L189.488 92.5Q187.323 88.75 182.993 86.25L136.66 59.5Q128 54.5 119.34 59.5L73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
+        <path fill="url(#RyftCoreTextFace2)" d="M20.613 66Q24.943 58.5 33.603 53.5L110.68 9Q128 -1 145.32 9L222.397 53.5C152 12.86 111 64.315 73.007 86.25Q68.677 88.75 66.512 92.5Z"/>
       </g>
+      <path fill="url(#RyftCoreTextSmall)" d="M118 91Q128 85 138 91L157 102Q167 108 167 119V137Q167 148 157 154L138 165Q128 171 118 165L99 154Q89 148 89 137V119Q89 108 99 102Z"/>
     </g>
   </g>
   <g transform="translate(148 19) scale(0.86)" fill="#0B0B12">
