@@ -277,9 +277,6 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let RmsPropState { rms, stddev, learning_rate, momentum } = state;
-        let mismatch = || OptimizerError::StructureMismatch {
-            message: "the state of `RmsProp` does not match its configuration".to_string(),
-        };
 
         let (updates, rms, stddev) = match (self.centered, rms.into_iter().next(), stddev.into_iter().next()) {
             (false, Some(rms_state), None) => {
@@ -290,7 +287,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
                 let (updates, stddev_state) = self.stddev.update(gradients, stddev_state, parameters, arguments)?;
                 (updates, Vec::new(), vec![stddev_state])
             }
-            _ => return Err(mismatch()),
+            _ => {
+                return Err(OptimizerError::StructureMismatch {
+                    message: "the state of `RmsProp` does not match its configuration".to_string(),
+                });
+            }
         };
 
         let (updates, learning_rate) = self.learning_rate.update(updates, learning_rate, parameters, arguments)?;
@@ -300,7 +301,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for RmsProp<Sc> {
                 (updates, vec![momentum_state])
             }
             (None, None) => (updates, Vec::new()),
-            _ => return Err(mismatch()),
+            _ => {
+                return Err(OptimizerError::StructureMismatch {
+                    message: "the state of `RmsProp` does not match its configuration".to_string(),
+                });
+            }
         };
         Ok((updates, RmsPropState { rms, stddev, learning_rate, momentum }))
     }

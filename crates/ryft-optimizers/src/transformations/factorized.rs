@@ -318,14 +318,16 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByFactoredRms {
                     // Averaging over the largest dimension removed that axis. Adjust the index of the other axis if it
                     // followed the one we removed.
                     let reduced_axis = if second_largest > largest { second_largest - 1 } else { second_largest };
-                    let row_axes = (0..rank - 1).filter(|&axis| axis != reduced_axis).collect::<Vec<_>>();
-                    let row_mean = row.reduce(&[reduced_axis], ReductionKind::Mean)?.broadcast_like(&row, &row_axes)?;
+                    let mean_axes = (0..rank - 1).filter(|&axis| axis != reduced_axis).collect::<Vec<_>>();
+                    let row_mean =
+                        row.reduce(&[reduced_axis], ReductionKind::Mean)?.broadcast_like(&row, &mean_axes)?;
                     let row_factor = Div::div(&row, &row_mean)?.rsqrt()?;
                     let column_factor = column.rsqrt()?;
-                    let without = |removed: usize| (0..rank).filter(|&axis| axis != removed).collect::<Vec<_>>();
+                    let row_axes = (0..rank).filter(|&axis| axis != largest).collect::<Vec<_>>();
+                    let column_axes = (0..rank).filter(|&axis| axis != second_largest).collect::<Vec<_>>();
                     let update = Mul::mul(
-                        &Mul::mul(&gradient, &row_factor.broadcast_like(&gradient, &without(largest))?)?,
-                        &column_factor.broadcast_like(&gradient, &without(second_largest))?,
+                        &Mul::mul(&gradient, &row_factor.broadcast_like(&gradient, &row_axes)?)?,
+                        &column_factor.broadcast_like(&gradient, &column_axes)?,
                     )?;
 
                     updates.push(convert_to(&update, data_type)?);

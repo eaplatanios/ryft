@@ -501,16 +501,16 @@ pub(crate) fn read_ranges<'a>(
     ranges: &mut (dyn Iterator<Item = Range<u64>> + Send),
     buffer: &'a mut [u8],
 ) -> impl Iterator<Item = Result<(Range<u64>, &'a mut [u8]), CheckpointError>> {
-    let mismatch = || CheckpointError::InvalidArgument {
-        message: "the byte ranges must exactly fill the destination".to_string(),
-    };
-
     let mut ranges = ranges.peekable();
     let mut remaining = Some(buffer);
     std::iter::from_fn(move || {
         let buffer = remaining.take()?;
         let Some(mut range) = ranges.next() else {
-            return (!buffer.is_empty()).then(|| Err(mismatch()));
+            return (!buffer.is_empty()).then(|| {
+                Err(CheckpointError::InvalidArgument {
+                    message: "the byte ranges must exactly fill the destination".to_string(),
+                })
+            });
         };
 
         while range.start <= range.end
@@ -520,7 +520,9 @@ pub(crate) fn read_ranges<'a>(
         }
 
         Some(validate_range(path, &range).and_then(|count| {
-            let (bytes, rest) = buffer.split_at_mut_checked(count).ok_or_else(mismatch)?;
+            let (bytes, rest) = buffer.split_at_mut_checked(count).ok_or_else(|| CheckpointError::InvalidArgument {
+                message: "the byte ranges must exactly fill the destination".to_string(),
+            })?;
             remaining = Some(rest);
             Ok((range, bytes))
         }))

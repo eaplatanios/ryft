@@ -1600,19 +1600,17 @@ pub(crate) mod tests {
         assert_eq!(state.first_moments()["experts"], reference_leaf(2, DataType::F32, &[0.0; 12]));
 
         // Initialization rejects scalars and vectors before allocating momentum for them.
-        let message = |path: &str, rank: usize| {
-            format!(
-                "`ScaleByDimuon` requires leaves of rank at least 2 but the leaf at `{path}` has rank {rank}, so it \
-                 should be routed to another optimizer with `Partition` or `Masked`",
-            )
-        };
         assert!(matches!(
             ScaleByDimuon::new().initialize(&BTreeMap::from([("bias", Array::scalar(1.0f32).unwrap())])),
-            Err(OptimizerError::InvalidConfiguration { message: actual }) if actual == message("$[\"bias\"]", 0),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByDimuon` requires leaves of rank at least 2 but the leaf at `$[\"bias\"]` has \
+                               rank 0, so it should be routed to another optimizer with `Partition` or `Masked`",
         ));
         assert!(matches!(
             ScaleByDimuon::new().initialize(&vec![Array::vector(vec![1.0f32, 2.0]).unwrap()]),
-            Err(OptimizerError::InvalidConfiguration { message: actual }) if actual == message("$[0]", 1),
+            Err(OptimizerError::InvalidConfiguration { message })
+                if message == "`ScaleByDimuon` requires leaves of rank at least 2 but the leaf at `$[0]` has rank 1, \
+                               so it should be routed to another optimizer with `Partition` or `Masked`",
         ));
     }
 
@@ -1815,10 +1813,9 @@ pub(crate) mod tests {
 
         // Each matrix has update norm `√r · (r / 32)^0.175`. The `3 × 4` and `4 × 3` leaves both use `r = 3`. Each `2 ×
         // 3` matrix in the rank-3 leaf uses `r = 2` independently.
-        let norm = |rank: f64| rank.sqrt() * (rank / 32.0).powf(0.175);
+        let expected = [3.0f64, 3.0, 2.0, 2.0].map(|rank| rank.sqrt() * (rank / 32.0).powf(0.175));
         for step in &updates {
             let norms = [matrix_norms(&step[0], 1), matrix_norms(&step[1], 1), matrix_norms(&step[2], 2)].concat();
-            let expected = [norm(3.0), norm(3.0), norm(2.0), norm(2.0)];
             assert!(norms.iter().zip(expected).all(|(norm, expected)| (norm - expected).abs() < 1e-5), "{norms:?}");
         }
     }

@@ -1551,13 +1551,12 @@ mod tests {
         assert_eq!(state.info().linesearch_step_count(), &Array::scalar(3i32).unwrap());
 
         // Every trial returns NaN. A zero step must retain the original value and gradients.
-        let objective = |parameters: &Vec<Array>| -> Result<(Array, Vec<Array>), OptimizerError> {
-            Ok((quadratic(parameters)?.fill_like(f64::NAN)?, quadratic_gradients(parameters)))
-        };
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&objective_gradients)
-            .with_value_and_gradient_function(&objective);
+            .with_value_and_gradient_function(&|parameters| {
+                Ok((quadratic(parameters)?.fill_like(f64::NAN)?, quadratic_gradients(parameters)))
+            });
         let state = linesearch.initialize(&parameters).unwrap();
         let direction = vec![Neg::neg(&objective_gradients[0]).unwrap()];
         let (updates, state) = linesearch.update(direction.clone(), state, &parameters, &arguments).unwrap();

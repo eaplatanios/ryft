@@ -259,8 +259,6 @@ mod tests {
             let value = Mul::mul(&gradients, &parameters[0])?.reduce(&[0], ReductionKind::Sum)?;
             Ok((Mul::mul(&value, &Array::scalar(0.5f32)?)?, vec![gradients]))
         };
-        let value_objective =
-            |parameters: &Vec<Array>| -> Result<Array, OptimizerError> { Ok(objective(parameters)?.0) };
 
         let mut parameters = vec![Array::vector(vec![1.0f32, 1.0]).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -269,12 +267,18 @@ mod tests {
         for _ in 0..steps {
             let (value, gradients) = objective(&parameters).unwrap();
             values.push(value.elements::<f32>().unwrap()[0]);
-            let arguments = UpdateArguments::new()
-                .with_value(&value)
-                .with_gradients(&gradients)
-                .with_objective(&value_objective)
-                .with_value_and_gradient_function(&objective);
-            let (updates, next_state) = optimizer.update(gradients.clone(), state, &parameters, &arguments).unwrap();
+            let (updates, next_state) = optimizer
+                .update(
+                    gradients.clone(),
+                    state,
+                    &parameters,
+                    &UpdateArguments::new()
+                        .with_value(&value)
+                        .with_gradients(&gradients)
+                        .with_objective(&|parameters| Ok(objective(parameters)?.0))
+                        .with_value_and_gradient_function(&objective),
+                )
+                .unwrap();
             parameters = apply_updates(parameters, updates).unwrap();
             state = next_state;
         }

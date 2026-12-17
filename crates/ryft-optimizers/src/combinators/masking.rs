@@ -389,13 +389,10 @@ mod tests {
         let gradients = (Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap());
         let value = Array::scalar(0.5f32).unwrap();
         let argument_gradients = (Array::scalar(10.0f32).unwrap(), Array::scalar(20.0f32).unwrap());
-        let objective = |parameters: &(Array, Array)| -> Result<Array, OptimizerError> {
-            Ok(Add::add(&parameters.0, &parameters.1)?)
-        };
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&argument_gradients)
-            .with_objective(&objective);
+            .with_objective(&|parameters| Ok(Add::add(&parameters.0, &parameters.1)?));
 
         let state = masked.initialize(&parameters).unwrap();
         let (updates, _) = masked.update(gradients.clone(), state, &parameters, &arguments).unwrap();

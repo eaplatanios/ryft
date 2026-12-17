@@ -1273,10 +1273,9 @@ mod tests {
         assert_reference(&updates, &DIMUON_UPDATES, REFERENCE_TOLERANCE);
 
         // Every matrix of every update has the Frobenius norm `η · √r · (r / 32)^0.175`.
-        let norm = |rank: f64| 0.02 * rank.sqrt() * (rank / 32.0).powf(0.175);
+        let expected = [3.0f64, 3.0, 2.0, 2.0].map(|rank| 0.02 * rank.sqrt() * (rank / 32.0).powf(0.175));
         for step in &updates {
             let norms = [matrix_norms(&step[0], 1), matrix_norms(&step[1], 1), matrix_norms(&step[2], 2)].concat();
-            let expected = [norm(3.0), norm(3.0), norm(2.0), norm(2.0)];
             assert!(norms.iter().zip(expected).all(|(norm, expected)| (norm - expected).abs() < 1e-7), "{norms:?}");
         }
     }
@@ -1291,22 +1290,20 @@ mod tests {
         let unclipped = Dimuon::new(0.1);
         let large = vec![Array::matrix(2, 2, vec![3.0f32, 0.0, 0.0, 4.0]).unwrap()];
         let small = vec![Array::matrix(2, 2, vec![0.3f32, 0.0, 0.0, 0.4]).unwrap()];
-        let step = |optimizer: &Dimuon, gradients: &Vec<Array>| {
+        let cases = [
+            (&clipped, large.clone(), [0.06f32, 0.0, 0.0, 0.08]),
+            (&unclipped, large, [0.3f32, 0.0, 0.0, 0.4]),
+            (&clipped, small, [0.03f32, 0.0, 0.0, 0.04]),
+        ];
+        let [clipped_update, unclipped_update, small_update] = cases.map(|(optimizer, gradients, expected_moments)| {
             let state = optimizer.initialize(&parameters).unwrap();
-            optimizer.update(gradients.clone(), state, &parameters, &UpdateArguments::new()).unwrap()
-        };
-
-        let (clipped_updates, clipped_state) = step(&clipped, &large);
-        let (unclipped_updates, unclipped_state) = step(&unclipped, &large);
-        let (small_updates, small_state) = step(&clipped, &small);
-        let moments =
-            |state: &DimuonState<Array, Vec<Array>>| state.dimuon().first_moments()[0].elements::<f32>().unwrap();
-
-        assert_parity_with_tolerance(&[moments(&clipped_state)], &[[0.06f32, 0.0, 0.0, 0.08]], 1e-6);
-        assert_parity_with_tolerance(&[moments(&unclipped_state)], &[[0.3f32, 0.0, 0.0, 0.4]], 1e-6);
-        assert_parity_with_tolerance(&[moments(&small_state)], &[[0.03f32, 0.0, 0.0, 0.04]], 1e-6);
-        let expected = [unclipped_updates[0].elements::<f32>().unwrap()];
-        assert_parity_with_tolerance(&[clipped_updates[0].elements::<f32>().unwrap()], &expected, 1e-6);
-        assert_parity_with_tolerance(&[small_updates[0].elements::<f32>().unwrap()], &expected, 1e-6);
+            let (updates, state) = optimizer.update(gradients, state, &parameters, &UpdateArguments::new()).unwrap();
+            let moments = state.dimuon().first_moments()[0].elements::<f32>().unwrap();
+            assert_parity_with_tolerance(&[moments], &[expected_moments], 1e-6);
+            updates[0].elements::<f32>().unwrap()
+        });
+        let expected = [unclipped_update];
+        assert_parity_with_tolerance(&[clipped_update], &expected, 1e-6);
+        assert_parity_with_tolerance(&[small_update], &expected, 1e-6);
     }
 }

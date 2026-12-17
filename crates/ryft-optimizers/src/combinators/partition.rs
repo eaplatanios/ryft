@@ -335,13 +335,10 @@ mod tests {
         let parameters = (Array::scalar(1.0f32).unwrap(), Array::scalar(2.0f32).unwrap());
         let value = Array::scalar(0.5f32).unwrap();
         let argument_gradients = (Array::scalar(10.0f32).unwrap(), Array::scalar(20.0f32).unwrap());
-        let objective = |parameters: &(Array, Array)| -> Result<Array, OptimizerError> {
-            Ok(Add::add(&parameters.0, &parameters.1)?)
-        };
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&argument_gradients)
-            .with_objective(&objective);
+            .with_objective(&|parameters| Ok(Add::add(&parameters.0, &parameters.1)?));
 
         let state = partition.initialize(&parameters).unwrap();
         let (updates, _) = partition.update(parameters.clone(), state, &parameters, &arguments).unwrap();
@@ -389,11 +386,13 @@ mod tests {
             [-0.03868749, -0.009237449, 0.013068931, -0.04186, 0.008490003, -0.027679998, 0.03627, -0.07625, -0.00561],
         ];
 
-        let labels =
-            |path: &ParameterPath| if path == &ParameterPath::root().key("weights") { "a" } else { "b" }.to_string();
-        let optimizer = Partition::new(labels, "a", Sgd::new(0.1).with_momentum(0.9).unwrap())
-            .with_group("b", Adam::new(0.05))
-            .unwrap();
+        let optimizer = Partition::new(
+            |path| if path == &ParameterPath::root().key("weights") { "a" } else { "b" }.to_string(),
+            "a",
+            Sgd::new(0.1).with_momentum(0.9).unwrap(),
+        )
+        .with_group("b", Adam::new(0.05))
+        .unwrap();
         assert_parity(&parity_updates(&optimizer), &EXPECTED);
     }
 

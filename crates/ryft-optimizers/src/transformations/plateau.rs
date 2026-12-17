@@ -423,7 +423,7 @@ fn validate_count(name: &str, value: usize) -> Result<(), OptimizerError> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, DataType, Typed};
+    use ryft_core::Array;
 
     use crate::apply_updates;
     use crate::tests::{
@@ -455,12 +455,6 @@ mod tests {
         optimizer: &ReduceOnPlateau,
         values: [f32; 4],
     ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let scalar = |value: &Array| -> f32 {
-            match value.r#type().data_type() {
-                DataType::I32 => value.elements::<i32>().unwrap()[0] as f32,
-                _ => value.elements::<f32>().unwrap()[0],
-            }
-        };
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
         let (mut updates, mut states) = (Vec::new(), Vec::new());
@@ -471,11 +465,11 @@ mod tests {
                 optimizer.update(parity_parameters(gradients), state, &parameters, &arguments).unwrap();
             updates.push(parity_elements(&step_updates));
             states.push(vec![
-                scalar(next_state.scale()),
-                scalar(next_state.best_value()),
-                scalar(next_state.plateau_count()),
-                scalar(next_state.cooldown_count()),
-                scalar(next_state.average_value()),
+                next_state.scale().elements::<f32>().unwrap()[0],
+                next_state.best_value().elements::<f32>().unwrap()[0],
+                next_state.plateau_count().elements::<i32>().unwrap()[0] as f32,
+                next_state.cooldown_count().elements::<i32>().unwrap()[0] as f32,
+                next_state.average_value().elements::<f32>().unwrap()[0],
             ]);
             parameters = apply_updates(parameters, step_updates).unwrap();
             state = next_state;

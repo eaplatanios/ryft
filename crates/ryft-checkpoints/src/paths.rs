@@ -358,10 +358,8 @@ pub(crate) fn read_finalized_checkpoint_metadata(
 /// Without a commit file, malformed metadata can mean that a save stopped while writing it. Treat that case as an
 /// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published checkpoint.
 fn validate_finalization(path: &CheckpointPath) -> Result<Option<PersistedCheckpointMetadata>, CheckpointError> {
-    let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
-
     if path.has_temporary_suffix() || !path.is_directory()? || !path.join(CHECKPOINT_METADATA_FILE_NAME).exists()? {
-        return Err(unfinalized());
+        return Err(CheckpointError::UnfinalizedCheckpoint { path: path.to_string() });
     }
 
     if path.join(COMMIT_SUCCESS_FILE).exists()? {
@@ -370,7 +368,9 @@ fn validate_finalization(path: &CheckpointPath) -> Result<Option<PersistedCheckp
 
     match PersistedCheckpointMetadata::read(path) {
         Ok(metadata) if metadata.commit_timestamp_nanoseconds().is_some() => Ok(Some(metadata)),
-        Ok(_) | Err(CheckpointError::InvalidFile { .. }) => Err(unfinalized()),
+        Ok(_) | Err(CheckpointError::InvalidFile { .. }) => {
+            Err(CheckpointError::UnfinalizedCheckpoint { path: path.to_string() })
+        }
         Err(error) => Err(error),
     }
 }

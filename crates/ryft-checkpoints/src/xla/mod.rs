@@ -14,7 +14,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -206,13 +205,13 @@ impl ParameterHandler for XlaArrayHandler {
         }
 
         let limit = self.chunk_byte_size / width * target_width;
-        let byte_range =
-            |range: Range<usize>| range.start as u64 * stored_width as u64..range.end as u64 * stored_width as u64;
+        let element_bytes = stored_width as u64;
         if stored == target {
             // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format so it
             // can combine adjacent reads in storage and gather directly into the upload buffer.
             Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
-                let mut ranges = ranges.map(byte_range).peekable();
+                let mut ranges =
+                    ranges.map(|range| range.start as u64 * element_bytes..range.end as u64 * element_bytes).peekable();
                 let first = ranges.peek().unwrap();
                 let length = count * stored_width;
                 let data = if first.end - first.start == length as u64 {
@@ -226,15 +225,17 @@ impl ParameterHandler for XlaArrayHandler {
             })
         } else {
             // Convert each span before gathering the next so a strided shard needs no second full chunk of source data.
-            let read = |range: Range<usize>| -> Result<Vec<u8>, CheckpointError> {
-                let count = range.len();
-                let data = convert_byte_order(checkpoint.read_bytes(name, byte_range(range))?, stored);
-                let array = HostArray::new(ArrayType::new_static(stored, [count]), data)?;
-                let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
-                Ok(Arc::unwrap_or_clone(converted))
-            };
             Array::from_host_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |range| {
-                read(range).map_err(XlaError::custom)
+                let bytes = range.start as u64 * element_bytes..range.end as u64 * element_bytes;
+                checkpoint
+                    .read_bytes(name, bytes)
+                    .and_then(|data| {
+                        let data = convert_byte_order(data, stored);
+                        let array = HostArray::new(ArrayType::new_static(stored, [range.len()]), data)?;
+                        let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
+                        Ok(Arc::unwrap_or_clone(converted))
+                    })
+                    .map_err(XlaError::custom)
             })
         }
         // A read can fail after earlier chunks reached the device. Keep the original storage path and error.
@@ -298,23 +299,24 @@ impl ProcessBarrier for XlaProcessBarrier {
     fn wait(&self, key: &str, timeout: Option<Duration>) -> Result<(), CheckpointError> {
         let start = Instant::now();
         let timeout = timeout.unwrap_or(DEFAULT_BARRIER_TIMEOUT);
-        let barrier_error = |message: String| CheckpointError::Barrier { key: key.to_string(), message };
 
         // Reserve a fresh round before publishing. Release the lock before waiting on the store so other keys can make
         // progress.
         let round = {
-            let mut rounds =
-                self.rounds.lock().map_err(|_| barrier_error("the barrier lock was poisoned".to_string()))?;
+            let mut rounds = self.rounds.lock().map_err(|_| CheckpointError::Barrier {
+                key: key.to_string(),
+                message: "the barrier lock was poisoned".to_string(),
+            })?;
             let round = rounds.entry(key.to_string()).or_insert(0);
             *round += 1;
             *round
         };
 
         let store = self.runtime.key_value_store();
-        let announcement = |process_index: usize| format!("ryft-checkpoints/barrier/{key}/{round}/{process_index}");
+        let prefix = format!("ryft-checkpoints/barrier/{key}/{round}");
         store
-            .put(announcement(self.process_index()).as_bytes(), b"reached")
-            .map_err(|error| barrier_error(error.to_string()))?;
+            .put(format!("{prefix}/{}", self.process_index()).as_bytes(), b"reached")
+            .map_err(|error| CheckpointError::Barrier { key: key.to_string(), message: error.to_string() })?;
 
         // All peer lookups share one deadline. After it passes, a peer that has already announced can still count.
         for process_index in 0..self.process_count() {
@@ -322,15 +324,16 @@ impl ProcessBarrier for XlaProcessBarrier {
                 continue;
             }
 
-            let peer = announcement(process_index);
+            let peer = format!("{prefix}/{process_index}");
             let remaining = timeout.saturating_sub(start.elapsed());
             let result = if remaining.is_zero() {
                 store.try_get(peer.as_bytes())
             } else {
                 store.get(peer.as_bytes(), remaining)
             };
-            result.map_err(|error| {
-                barrier_error(format!("process {process_index} did not reach the barrier: {error}"))
+            result.map_err(|error| CheckpointError::Barrier {
+                key: key.to_string(),
+                message: format!("process {process_index} did not reach the barrier: {error}"),
             })?;
         }
         Ok(())

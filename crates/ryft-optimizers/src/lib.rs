@@ -796,7 +796,10 @@ mod tests {
     /// Map key whose [`Debug`] representation gives distinct keys the same parameter path.
     #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub(super) enum RedactedKey {
+        /// The first key in [`BTreeMap`] order, displayed as `[private]`.
         First,
+
+        /// A distinct key that produces the same parameter path as [`Self::First`].
         Second,
     }
 
@@ -972,8 +975,6 @@ mod tests {
     /// supplies the current value and gradients and both trial functions in [`UpdateArguments`]. We record the signed
     /// updates before [`apply_updates`] moves the parameters to the next point.
     pub(super) fn parity_quadratic_updates<O: Optimizer<Array>>(optimizer: &O, steps: usize) -> Vec<Vec<f32>> {
-        let objective =
-            |parameters: &ParityParameters| -> Result<Array, OptimizerError> { Ok(parity_quadratic(parameters)?.0) };
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
         let mut updates = Vec::new();
@@ -983,7 +984,7 @@ mod tests {
             let arguments = UpdateArguments::new()
                 .with_value(&value)
                 .with_gradients(&gradients)
-                .with_objective(&objective)
+                .with_objective(&|parameters| Ok(parity_quadratic(parameters)?.0))
                 .with_value_and_gradient_function(&parity_quadratic);
 
             let (step_updates, next_state) =

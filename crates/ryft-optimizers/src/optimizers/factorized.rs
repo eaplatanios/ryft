@@ -305,9 +305,6 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let AdafactorState { factored_rms, learning_rate, momentum } = state;
-        let mismatch = || OptimizerError::StructureMismatch {
-            message: "the state of `Adafactor` does not match its configuration".to_string(),
-        };
 
         let (mut updates, factored_rms) = self.factored_rms.update(gradients, factored_rms, parameters, arguments)?;
         if let Some(clipping) = &self.clipping {
@@ -321,7 +318,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
                 vec![learning_rate]
             }
             (None, None) => Vec::new(),
-            _ => return Err(mismatch()),
+            _ => {
+                return Err(OptimizerError::StructureMismatch {
+                    message: "the state of `Adafactor` does not match its configuration".to_string(),
+                });
+            }
         };
         if self.multiply_by_parameter_scale {
             updates = ScaleByParameterBlockRms::new().update(updates, (), parameters, arguments)?.0;
@@ -334,7 +335,11 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
                 vec![momentum]
             }
             (None, None) => Vec::new(),
-            _ => return Err(mismatch()),
+            _ => {
+                return Err(OptimizerError::StructureMismatch {
+                    message: "the state of `Adafactor` does not match its configuration".to_string(),
+                });
+            }
         };
 
         // Adding decay here keeps it out of the moving average and independent of the learning rate.
@@ -583,9 +588,15 @@ mod tests {
         let parameters = (Array::scalar(2.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
         let gradients = (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap());
         let optimizer = Adafactor::new().with_learning_rate(0.25);
-        let mask = |path: &ParameterPath| *path == ParameterPath::root().tuple_index(1);
-        let masked_first = optimizer.clone().with_weight_decay_mask(mask).with_weight_decay(0.5).unwrap();
-        let masked_last = optimizer.with_weight_decay(0.5).unwrap().with_weight_decay_mask(mask);
+        let masked_first = optimizer
+            .clone()
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().tuple_index(1))
+            .with_weight_decay(0.5)
+            .unwrap();
+        let masked_last = optimizer
+            .with_weight_decay(0.5)
+            .unwrap()
+            .with_weight_decay_mask(|path| *path == ParameterPath::root().tuple_index(1));
 
         for optimizer in [masked_first, masked_last] {
             let state = optimizer.initialize(&parameters).unwrap();

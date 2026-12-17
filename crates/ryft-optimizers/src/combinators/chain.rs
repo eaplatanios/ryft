@@ -140,13 +140,10 @@ mod tests {
         let gradients = vec![Array::scalar(5.0f32).unwrap(), Array::scalar(6.0f32).unwrap()];
         let value = Array::scalar(0.5f32).unwrap();
         let argument_gradients = vec![Array::scalar(10.0f32).unwrap(), Array::scalar(20.0f32).unwrap()];
-        let objective = |parameters: &Vec<Array>| -> Result<Array, OptimizerError> {
-            Ok(Add::add(&parameters[0], &parameters[1])?)
-        };
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&argument_gradients)
-            .with_objective(&objective);
+            .with_objective(&|parameters| Ok(Add::add(&parameters[0], &parameters[1])?));
 
         let (updates, ((), ())) = chain.update(gradients.clone(), ((), ()), &parameters, &arguments).unwrap();
         assert_eq!(updates, vec![Array::scalar(13.5f32).unwrap(), Array::scalar(23.5f32).unwrap()]);

@@ -532,11 +532,10 @@ mod tests {
             LookaheadParameters::new(vec![Array::scalar(1.0f32).unwrap()], vec![Array::scalar(5.0f32).unwrap()]);
         let value = Array::scalar(0.5f32).unwrap();
         let argument_gradients = vec![Array::scalar(10.0f32).unwrap()];
-        let objective = |parameters: &Vec<Array>| -> Result<Array, OptimizerError> { Ok(parameters[0].clone()) };
         let arguments = UpdateArguments::new()
             .with_value(&value)
             .with_gradients(&argument_gradients)
-            .with_objective(&objective);
+            .with_objective(&|parameters| Ok(parameters[0].clone()));
         let state = optimizer.initialize(&parameters).unwrap();
         let gradients = vec![Array::scalar(1.0f32).unwrap()];
         let (updates, _) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
