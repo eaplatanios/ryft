@@ -235,8 +235,8 @@ impl SaveDecisionPolicy for InitialSavePolicy {
 ///   3. Accept the step if there are no previous checkpoints.
 ///   4. Skip the step if the next target is at most the deferral window away.
 ///   5. Accept the step if there is no minimum time between saves.
-///   6. Otherwise, accept only when at least the minimum time has elapsed since the latest checkpoint, using
-///      [`CheckpointMetadata::time`]. A clock reading earlier than that checkpoint fails this check.
+///   6. Otherwise, accept only if the minimum interval has elapsed since the
+///      [latest checkpoint's time](crate::CheckpointMetadata::time). An earlier clock reading fails this check.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContinuousCheckpointingPolicy {
     /// Minimum time since the latest checkpoint for a step other than a target.

@@ -47,7 +47,6 @@
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ryft_core::{ArrayType, Parameterized, ParameterizedFamily};
 use serde::{Deserialize, Serialize};
@@ -148,20 +147,6 @@ impl<M> CheckpointMetadata<M> {
     #[inline]
     pub fn step(&self) -> u64 {
         self.step
-    }
-
-    /// Returns the value of `metric`, or [`None`] if this step has no metrics or lacks that name.
-    #[inline]
-    pub fn metric(&self, metric: &str) -> Option<f64> {
-        self.metrics()?.get(metric).copied()
-    }
-
-    /// Returns the commit time when available. Otherwise, the start time serves as the checkpoint time. This fallback
-    /// applies to saves that use a commit file and to steps still under consideration by a [`SaveDecisionPolicy`].
-    #[inline]
-    pub fn time(&self) -> SystemTime {
-        let nanoseconds = self.commit_timestamp_nanoseconds().unwrap_or(self.initialization_timestamp_nanoseconds());
-        UNIX_EPOCH + Duration::from_nanos(nanoseconds)
     }
 }
 
@@ -1005,7 +990,7 @@ fn complete_save(
 mod tests {
     use std::path::Path;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
@@ -1121,17 +1106,13 @@ mod tests {
         assert_eq!(metadata.commit_timestamp_nanoseconds(), None);
         assert_eq!(metadata.custom_metadata(), &json!("note"));
         assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
-        assert_eq!(metadata.metric("loss"), Some(0.5));
-        assert_eq!(metadata.metric("accuracy"), None);
 
-        // Before a commit time is available, time-based policies must use the start of the save.
-        assert_eq!(metadata.time(), UNIX_EPOCH + Duration::from_secs(10));
         let committed = metadata.with_commit_timestamp_nanoseconds(20_000_000_000).with_metadata("state");
-        assert_eq!(committed.time(), UNIX_EPOCH + Duration::from_secs(20));
+        assert_eq!(committed.commit_timestamp_nanoseconds(), Some(20_000_000_000));
         assert_eq!(committed.metadata(), &"state");
         assert_eq!(committed.step(), 3);
         assert_eq!(committed.metric("loss"), Some(0.5));
-        assert_eq!(committed.with_metrics(None).metric("loss"), None);
+        assert_eq!(committed.with_metrics(None).metrics(), None);
     }
 
     #[test]
@@ -1427,7 +1408,10 @@ mod tests {
         assert_eq!(steps(&checkpointer), vec![2, 3]);
         assert_eq!(root.list().unwrap(), ["2", "3", "metadata"]);
         assert_eq!(root.join("3").join(COMMIT_SUCCESS_FILE).exists(), Ok(true));
-        assert_eq!(checkpointer.state_metadata(3).unwrap().commit_timestamp_nanoseconds(), None);
+        let metadata = checkpointer.state_metadata(3).unwrap();
+        assert_eq!(metadata.commit_timestamp_nanoseconds(), None);
+        assert_eq!(metadata.commit_time(), None);
+        assert_eq!(metadata.time(), metadata.initialization_time());
         assert_eq!(checkpointer.latest().unwrap().metric("loss"), Some(3.0));
         assert_eq!(checkpointer.load(None, number_type()), Ok(number(3)));
         assert_eq!(checkpointer.root_metadata(), Ok(Some(RootMetadata::new(json!("remote")))));
@@ -1621,7 +1605,8 @@ mod tests {
         let provisional = checkpointer.latest().unwrap();
         assert_eq!(provisional.metric("loss"), Some(0.5));
         assert_eq!(provisional.custom_metadata(), &json!("note"));
-        assert_eq!(provisional.commit_timestamp_nanoseconds(), None);
+        assert_eq!(provisional.commit_time(), None);
+        assert_eq!(provisional.time(), provisional.initialization_time());
         assert!(checkpointer.is_saving_in_progress());
         assert_eq!(checkpointer.check_for_errors(), Ok(()));
         assert_eq!(checkpointer.decision_context(), DecisionContext::new().with_in_progress_step(Some(1)));

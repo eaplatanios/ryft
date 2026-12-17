@@ -97,9 +97,9 @@ impl PreservationPolicy for EveryNSteps {
 
 /// [`PreservationPolicy`] that keeps checkpoints at least a given time apart.
 ///
-/// The policy starts with the lowest step. For each subsequent step, it compares [`CheckpointMetadata::time`] with the
-/// time of the last checkpoint it selected. A checkpoint with an earlier timestamp never qualifies, even if the
-/// interval is zero.
+/// The policy starts with the lowest step. For each subsequent step, it compares the [checkpoint
+/// time](crate::CheckpointMetadata::time) with the time of the last checkpoint it selected. A checkpoint with an
+/// earlier timestamp never qualifies, even if the interval is zero.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EveryNSeconds {
     /// Minimum time between kept checkpoints.
@@ -161,8 +161,8 @@ impl MetricMode {
 /// [`MetricMode`] determines whether higher or lower values win. Finite values always outrank `NaN` and both
 /// infinities, which tie for last place. The larger step number wins any tie, including a tie between `-0.0` and `0.0`.
 ///
-/// Checkpoints without the named metric stay out of the ranking. By default the policy keeps them all. Use
-/// [`Self::with_keep_checkpoints_without_metrics`] to change that behavior.
+/// Checkpoints without the [named metric](crate::CheckpointMetadata::metric) stay out of the ranking. By default the
+/// policy keeps them all. Use [`Self::with_keep_checkpoints_without_metrics`] to change that behavior.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BestN {
     /// Name of the metric.

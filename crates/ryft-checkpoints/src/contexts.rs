@@ -1,8 +1,8 @@
 //! Choose how to publish a checkpoint and, for model parameters, how to store and restore the arrays.
 //!
 //! Use a [`Context`] to [save named values](Context::save_checkpointables) or pass it to a
-//! [`training::Checkpointer`](crate::training::Checkpointer) to manage a run. [`MultiprocessingOptions`] determines
-//! which processes write the checkpoint and [`PublicationMode`] determines when readers can see it. If each value has
+//! [`Checkpointer`](crate::training::Checkpointer) to manage a run. [`MultiprocessingOptions`] determines which
+//! processes write the checkpoint and [`PublicationMode`] determines when readers can see it. If each value has
 //! its own handler, start with [`Context::without_arrays`].
 //!
 //! For [`Context::save`] and [`Context::load`], a [`ParameterHandler`] moves parameters to and from the backend. The
@@ -15,18 +15,17 @@ use std::sync::Arc;
 
 use ryft_core::ParameterPath;
 
-#[cfg(feature = "safetensors")]
-use crate::SafetensorsFormat;
 use crate::{
     ArrayFormat, HostArrayHandler, MultiprocessingOptions, ParameterHandler, ParameterizedHandler, PublicationMode,
 };
 
-// TODO(eaplatanios): Review this module.
+#[cfg(feature = "safetensors")]
+use crate::SafetensorsFormat;
 
 /// Rules for matching requested parameters to stored arrays.
 ///
-/// By default, each stored name must match a [`ParameterPath`] in the requested structure, and each array must have the
-/// requested shape and data type. Use [`Self::with_prefix`] to select a subtree or [`Self::with_names`] to map
+/// By default, each stored name must match a [`ParameterPath`] in the requested structure, and each array must have
+/// the requested shape and data type. Use [`Self::with_prefix`] to select a subtree or [`Self::with_names`] to map
 /// individual paths. If the checkpoint contains other arrays, enable [`Self::with_partial_load`].
 /// [`Self::with_data_type_conversion`] lets you change the data type on load. Shapes must always match.
 #[derive(Clone, Default)]
@@ -81,6 +80,7 @@ impl ParameterizedOptions {
     ///
     /// The prefix replaces the leading `$` in each displayed path. It supersedes any mapping set with
     /// [`Self::with_names`] and requires a distinct stored name for each requested path.
+    #[inline]
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.names = Some(NameMapping::Prefix(prefix.into()));
         self
@@ -104,7 +104,7 @@ impl ParameterizedOptions {
             None => path.to_string(),
             Some(NameMapping::Prefix(prefix)) => {
                 let path = path.to_string();
-                format!("{prefix}{}", path.strip_prefix('$').unwrap_or(&path))
+                format!("{}{}", prefix, path.strip_prefix('$').unwrap_or(&path))
             }
             Some(NameMapping::Custom(names)) => names(path),
         }
@@ -149,43 +149,6 @@ pub struct Context<H = HostArrayHandler> {
 
     /// How to publish a checkpoint. [`None`] lets the destination file system choose.
     publication_mode: Option<PublicationMode>,
-}
-
-impl Context<()> {
-    /// Creates a context for [saving named values](Self::save_checkpointables) and managing checkpoints without a
-    /// parameter handler or array format. This works with all optional features disabled.
-    ///
-    /// The returned `Context<()>` and any [`Checkpointer<()>`](crate::training::Checkpointer) built from it use the
-    /// handlers you supply for each entry. To use [`Context::save`], [`Context::load`] or their asynchronous
-    /// counterparts, choose a handler and format with [`Context::new`].
-    ///
-    /// For example, a training run can save a data loader's position as JSON and restore it from the latest step.
-    ///
-    /// ```rust
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions};
-    /// use ryft_checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions};
-    ///
-    /// let run = tempfile::tempdir()?;
-    /// let mut checkpointer = Checkpointer::new(run.path(), Context::without_arrays(), CheckpointerOptions::new())?;
-    /// let json = JsonHandler::default();
-    /// let position = serde_json::json!({"next_batch": 42});
-    /// let entries = Checkpointables::new().with("loader", &json, &position);
-    /// checkpointer.save_checkpointables(1, &entries, &SaveOptions::new())?;
-    /// assert_eq!(checkpointer.load_checkpointable(None, "loader", &json, ())?, position);
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[inline]
-    pub fn without_arrays() -> Self {
-        Self {
-            parameter_handler: (),
-            parameterized_options: ParameterizedOptions::default(),
-            array_format: None,
-            multiprocessing_options: MultiprocessingOptions::default(),
-            publication_mode: None,
-        }
-    }
 }
 
 impl<H: ParameterHandler> Context<H> {
@@ -275,8 +238,46 @@ impl<H> Context<H> {
     }
 }
 
+impl Context<()> {
+    /// Creates a context for [saving named values](Self::save_checkpointables) and managing checkpoints without
+    /// a parameter handler or array format. This works with all optional features disabled.
+    ///
+    /// The returned `Context<()>` and any [`Checkpointer<()>`](crate::training::Checkpointer) built from it use the
+    /// handlers you supply for each entry. To use [`Context::save`], [`Context::load`] or their asynchronous
+    /// counterparts, choose a handler and format with [`Context::new`].
+    ///
+    /// For example, a training run can save a data loader's position as JSON and restore it from the latest step.
+    ///
+    /// ```rust
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions};
+    /// use ryft_checkpoints::{Checkpointables, Context, JsonHandler, SaveOptions};
+    ///
+    /// let run = tempfile::tempdir()?;
+    /// let mut checkpointer = Checkpointer::new(run.path(), Context::without_arrays(), CheckpointerOptions::new())?;
+    /// let json = JsonHandler::default();
+    /// let position = serde_json::json!({"next_batch": 42});
+    /// let entries = Checkpointables::new().with("loader", &json, &position);
+    /// checkpointer.save_checkpointables(1, &entries, &SaveOptions::new())?;
+    /// assert_eq!(checkpointer.load_checkpointable(None, "loader", &json, ())?, position);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    pub fn without_arrays() -> Self {
+        Self {
+            parameter_handler: (),
+            parameterized_options: ParameterizedOptions::default(),
+            array_format: None,
+            multiprocessing_options: MultiprocessingOptions::default(),
+            publication_mode: None,
+        }
+    }
+}
+
 #[cfg(feature = "safetensors")]
 impl Default for Context {
+    #[inline]
     fn default() -> Self {
         Self::new(HostArrayHandler, Arc::new(SafetensorsFormat))
     }

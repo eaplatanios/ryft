@@ -144,6 +144,15 @@ timestamps, metrics and custom metadata. Call `into_metadata()` on the result to
 - `state_metadata(&path)?` also reads `state/_METADATA` for the storage format and each parameter's path,
   shape and data type. It requires a parameterized structure named `state`.
 
+On either result, call `metric("loss")` to look up the recorded loss. You get `None` if the checkpoint has no such
+metric. The `with_*` methods on `CheckpointMetadata` update only the result in memory. For example, `with_metrics(None)`
+removes the metrics from the result and leaves the saved checkpoint unchanged.
+
+Use `initialization_time()` to get the start of the save as a `SystemTime`. The `commit_time()` method returns
+`Some(time)` if Ryft recorded a commit timestamp. It returns `None` for checkpoints published with a commit file.
+If you need a single time for either publication mode, `time()` returns the commit time when available and the start
+time otherwise.
+
 If you only need a shared batch number, you can save it as JSON without choosing an array handler or format. Add
 `serde_json` to the [example project](#example) and use the following program to save the next batch number.
 

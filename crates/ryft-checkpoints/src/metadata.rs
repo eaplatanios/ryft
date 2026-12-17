@@ -11,6 +11,7 @@
 //! [`training::RootMetadata`](crate::training::RootMetadata) describes the run as a whole.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,8 +29,10 @@ pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 /// A checkpoint's path, timestamps, metrics and custom metadata, together with any details requested by a query.
 ///
 /// [`state_metadata`](crate::state_metadata) supplies the [`ParameterizedMetadata`] for `state`.
-/// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names. The
-/// [training history](crate::training::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
+/// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names.
+/// The [training history](crate::training::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
+///
+/// The `with_*` methods consume this value and return updated metadata. They leave the saved checkpoint unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M> {
     /// Path of the checkpoint.
@@ -80,23 +83,29 @@ impl<M> CheckpointMetadata<M> {
         }
     }
 
-    /// Records the commit time in nanoseconds since the Unix epoch.
-    pub(crate) fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
+    /// Sets the commit time in nanoseconds since the Unix epoch. This updates [`Self::commit_time`] and [`Self::time`]
+    /// without publishing the checkpoint.
+    #[inline]
+    pub fn with_commit_timestamp_nanoseconds(self, commit_timestamp_nanoseconds: u64) -> Self {
         Self { commit_timestamp_nanoseconds: Some(commit_timestamp_nanoseconds), ..self }
     }
 
     /// Replaces the checkpoint's custom JSON value.
-    pub(crate) fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
+    #[inline]
+    pub fn with_custom_metadata(self, custom_metadata: serde_json::Value) -> Self {
         Self { custom_metadata, ..self }
     }
 
     /// Replaces the checkpoint's metrics or clears them with [`None`].
-    pub(crate) fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
+    #[inline]
+    pub fn with_metrics(self, metrics: Option<BTreeMap<String, f64>>) -> Self {
         Self { metrics, ..self }
     }
 
     /// Replaces the query result while preserving the checkpoint's path, timestamps, custom metadata and metrics.
-    pub(crate) fn with_metadata<N>(self, metadata: N) -> CheckpointMetadata<N> {
+    /// The result can change type. For example, you can replace a list of parameters with its length.
+    #[inline]
+    pub fn with_metadata<N>(self, metadata: N) -> CheckpointMetadata<N> {
         CheckpointMetadata {
             path: self.path,
             metadata,
@@ -132,6 +141,28 @@ impl<M> CheckpointMetadata<M> {
         self.commit_timestamp_nanoseconds
     }
 
+    /// Returns the start time of the save as a [`SystemTime`]. For the exact value in nanoseconds since the Unix epoch,
+    /// use [`Self::initialization_timestamp_nanoseconds`].
+    #[inline]
+    pub fn initialization_time(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_nanos(self.initialization_timestamp_nanoseconds)
+    }
+
+    /// Returns the recorded commit time, if any. A checkpoint published with a commit file returns [`None`] even after
+    /// publication. Use [`CheckpointPath::is_checkpoint_finalized`] to check whether the checkpoint is ready to read.
+    #[inline]
+    pub fn commit_time(&self) -> Option<SystemTime> {
+        self.commit_timestamp_nanoseconds.map(|nanoseconds| UNIX_EPOCH + Duration::from_nanos(nanoseconds))
+    }
+
+    /// Returns the [commit time](Self::commit_time) if recorded, otherwise the [start time](Self::initialization_time)
+    /// of the save. Checkpoints published with a commit file and proposed or pending saves in a training run use the
+    /// start time.
+    #[inline]
+    pub fn time(&self) -> SystemTime {
+        self.commit_time().unwrap_or_else(|| self.initialization_time())
+    }
+
     /// Returns the custom JSON value for the whole checkpoint, or [`serde_json::Value::Null`] if none was supplied.
     #[inline]
     pub fn custom_metadata(&self) -> &serde_json::Value {
@@ -142,6 +173,12 @@ impl<M> CheckpointMetadata<M> {
     #[inline]
     pub fn metrics(&self) -> Option<&BTreeMap<String, f64>> {
         self.metrics.as_ref()
+    }
+
+    /// Returns the value of `metric`, or [`None`] if the checkpoint has no metrics or lacks that name.
+    #[inline]
+    pub fn metric(&self, metric: &str) -> Option<f64> {
+        self.metrics()?.get(metric).copied()
     }
 
     /// Returns the query result, discarding the path, timestamps, metrics and custom metadata.
@@ -490,6 +527,78 @@ mod tests {
         assert_eq!(metadata.commit_timestamp_nanoseconds(), Some(20));
         assert_eq!(metadata.custom_metadata(), &json!("note"));
         assert_eq!(metadata.into_metadata(), 3);
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_with_commit_timestamp_nanoseconds() {
+        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 10);
+        let committed = metadata.with_commit_timestamp_nanoseconds(20);
+        assert_eq!(committed.initialization_timestamp_nanoseconds(), 10);
+        assert_eq!(committed.commit_timestamp_nanoseconds(), Some(20));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_with_custom_metadata() {
+        let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10).with_custom_metadata(json!({"epoch": 1}));
+        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        let updated = metadata.with_custom_metadata(json!({"epoch": 2}));
+        assert_eq!(updated.custom_metadata(), &json!({"epoch": 2}));
+        assert_eq!(persisted.custom_metadata(), &json!({"epoch": 1}));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_with_metrics() {
+        let metrics = BTreeMap::from([("loss".to_string(), 0.5)]);
+        let metadata =
+            CheckpointMetadata::pending(CheckpointPath::local("layer"), 10).with_metrics(Some(metrics.clone()));
+        assert_eq!(metadata.metrics(), Some(&metrics));
+        assert_eq!(metadata.with_metrics(None).metrics(), None);
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_with_metadata() {
+        let path = CheckpointPath::local("layer");
+        let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
+            .with_commit_timestamp_nanoseconds(20)
+            .with_custom_metadata(json!("note"))
+            .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])));
+        let metadata = CheckpointMetadata::new(path.clone(), ["weights", "bias"], &persisted);
+        let count = metadata.metadata().len();
+        assert_eq!(metadata.with_metadata(count), CheckpointMetadata::new(path, 2usize, &persisted));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_initialization_time() {
+        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 1_250_000_000);
+        assert_eq!(metadata.initialization_time(), UNIX_EPOCH + Duration::from_millis(1250));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_commit_time() {
+        let metadata = CheckpointMetadata::pending(CheckpointPath::local("layer"), 1_000_000_000);
+        assert_eq!(metadata.commit_time(), None);
+        let committed = metadata.with_commit_timestamp_nanoseconds(2_500_000_000);
+        assert_eq!(committed.commit_time(), Some(UNIX_EPOCH + Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_time() {
+        let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10_000_000_000);
+        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        assert_eq!(metadata.time(), metadata.initialization_time());
+
+        let committed = metadata.with_commit_timestamp_nanoseconds(20_000_000_000);
+        assert_eq!(committed.time(), UNIX_EPOCH + Duration::from_secs(20));
+    }
+
+    #[test]
+    fn test_checkpoint_metadata_metric() {
+        let persisted = PersistedCheckpointMetadata::new(BTreeMap::new(), 10)
+            .with_metrics(Some(BTreeMap::from([("loss".to_string(), 0.5)])));
+        let metadata = CheckpointMetadata::new(CheckpointPath::local("layer"), (), &persisted);
+        assert_eq!(metadata.metric("loss"), Some(0.5));
+        assert_eq!(metadata.metric("accuracy"), None);
+        assert_eq!(metadata.with_metrics(None).metric("loss"), None);
     }
 
     #[test]
