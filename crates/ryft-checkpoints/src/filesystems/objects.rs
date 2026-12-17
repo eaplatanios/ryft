@@ -18,8 +18,9 @@
 //! A rename copies several objects concurrently and deletes the originals only after every copy succeeds.
 //! A failed copy can leave a partial destination, and a failed deletion can leave part of the source behind.
 //!
-//! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish
-//! a checkpoint. Readers skip the unfinished checkpoint even if individual files are already visible.
+//! Because a rename spans many requests, Ryft publishes checkpoints with
+//! [`PublicationMode::CommitFile`](crate::PublicationMode::CommitFile). Readers skip unfinished checkpoints
+//! even if individual files are already visible.
 //!
 //! # Concurrent Reads and Copies
 //!

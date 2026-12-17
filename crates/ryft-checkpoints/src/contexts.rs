@@ -2,8 +2,8 @@
 //!
 //! Use a [`Context`] to [save named values](Context::save_checkpointables) or pass it to a
 //! [`training::Checkpointer`](crate::training::Checkpointer) to manage a run. [`MultiprocessingOptions`] determines
-//! which processes write the checkpoint and [`Atomicity`] determines when readers can see it. If each value has its own
-//! handler, start with [`Context::without_arrays`].
+//! which processes write the checkpoint and [`PublicationMode`] determines when readers can see it. If each value has
+//! its own handler, start with [`Context::without_arrays`].
 //!
 //! For [`Context::save`] and [`Context::load`], a [`ParameterHandler`] moves parameters to and from the backend. The
 //! [`ArrayFormat`] determines how Ryft reads and writes the arrays. You can use a different context to restore the
@@ -17,7 +17,9 @@ use ryft_core::ParameterPath;
 
 #[cfg(feature = "safetensors")]
 use crate::SafetensorsFormat;
-use crate::{ArrayFormat, Atomicity, HostArrayHandler, MultiprocessingOptions, ParameterHandler, ParameterizedHandler};
+use crate::{
+    ArrayFormat, HostArrayHandler, MultiprocessingOptions, ParameterHandler, ParameterizedHandler, PublicationMode,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -146,7 +148,7 @@ pub struct Context<H = HostArrayHandler> {
     multiprocessing_options: MultiprocessingOptions,
 
     /// How to publish a checkpoint. [`None`] lets the destination file system choose.
-    atomicity: Option<Atomicity>,
+    publication_mode: Option<PublicationMode>,
 }
 
 impl Context<()> {
@@ -181,7 +183,7 @@ impl Context<()> {
             parameterized_options: ParameterizedOptions::default(),
             array_format: None,
             multiprocessing_options: MultiprocessingOptions::default(),
-            atomicity: None,
+            publication_mode: None,
         }
     }
 }
@@ -196,7 +198,7 @@ impl<H: ParameterHandler> Context<H> {
             parameterized_options: ParameterizedOptions::default(),
             array_format: Some(array_format),
             multiprocessing_options: MultiprocessingOptions::default(),
-            atomicity: None,
+            publication_mode: None,
         }
     }
 
@@ -252,11 +254,11 @@ impl<H> Context<H> {
         self
     }
 
-    /// Overrides the file system's default publication mode. Saving with [`Atomicity::Rename`] requires atomic
-    /// directory renames. Readers recognize checkpoints written in either mode.
+    /// Overrides the file system's default publication mode. [`PublicationMode::AtomicRename`] requires a file system
+    /// that supports atomic directory renames. Readers recognize checkpoints written in either mode.
     #[inline]
-    pub fn with_atomicity(mut self, atomicity: Atomicity) -> Self {
-        self.atomicity = Some(atomicity);
+    pub fn with_publication_mode(mut self, publication_mode: PublicationMode) -> Self {
+        self.publication_mode = Some(publication_mode);
         self
     }
 
@@ -266,10 +268,10 @@ impl<H> Context<H> {
         &self.multiprocessing_options
     }
 
-    /// Returns the publication mode set by [`Self::with_atomicity`], or [`None`] to use each file system's default.
+    /// Returns the mode set by [`Self::with_publication_mode`] or [`None`] to use each file system's default.
     #[inline]
-    pub fn atomicity(&self) -> Option<Atomicity> {
-        self.atomicity
+    pub fn publication_mode(&self) -> Option<PublicationMode> {
+        self.publication_mode
     }
 }
 
@@ -291,7 +293,7 @@ impl<H: Debug> Debug for Context<H> {
         }
         context
             .field("multiprocessing_options", &self.multiprocessing_options)
-            .field("atomicity", &self.atomicity)
+            .field("publication_mode", &self.publication_mode)
             .finish()
     }
 }
@@ -373,12 +375,12 @@ pub(crate) mod tests {
     fn test_context_without_arrays() {
         let context = Context::without_arrays();
         assert!(context.multiprocessing_options().is_primary());
-        assert_eq!(context.atomicity(), None);
+        assert_eq!(context.publication_mode(), None);
         assert_eq!(
             format!("{context:?}"),
             concat!(
                 "Context { multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
-                "primary_process: Some(0), barrier: None, barrier_timeout: None }, atomicity: None }",
+                "primary_process: Some(0), barrier: None, barrier_timeout: None }, publication_mode: None }",
             ),
         );
     }
@@ -390,7 +392,7 @@ pub(crate) mod tests {
         assert!(!context.parameterized_options().partial_load());
         assert_eq!(context.array_format().name(), "test");
         assert!(context.multiprocessing_options().is_primary());
-        assert_eq!(context.atomicity(), None);
+        assert_eq!(context.publication_mode(), None);
     }
 
     #[test]
@@ -425,9 +427,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_context_with_atomicity() {
-        let context = Context::without_arrays().with_atomicity(Atomicity::CommitFile);
-        assert_eq!(context.atomicity(), Some(Atomicity::CommitFile));
+    fn test_context_with_publication_mode() {
+        let context = Context::without_arrays().with_publication_mode(PublicationMode::CommitFile);
+        assert_eq!(context.publication_mode(), Some(PublicationMode::CommitFile));
     }
 
     #[cfg(feature = "safetensors")]
@@ -438,14 +440,15 @@ pub(crate) mod tests {
 
     #[test]
     fn test_context_debug() {
-        let context = test_context().with_atomicity(Atomicity::CommitFile);
+        let context = test_context().with_publication_mode(PublicationMode::CommitFile);
         assert_eq!(
             format!("{context:?}"),
             concat!(
                 "Context { parameter_handler: HostArrayHandler, parameterized_options: ParameterizedOptions { ",
                 "partial_load: false, convert_data_types: false, renamed: false }, array_format: \"test\", ",
                 "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
-                "primary_process: Some(0), barrier: None, barrier_timeout: None }, atomicity: Some(CommitFile) }",
+                "primary_process: Some(0), barrier: None, barrier_timeout: None }, ",
+                "publication_mode: Some(CommitFile) }",
             ),
         );
     }

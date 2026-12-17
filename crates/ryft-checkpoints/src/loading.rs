@@ -12,8 +12,8 @@
 //! loader for each name.
 //!
 //! These functions recognize a [finalized checkpoint](CheckpointPath::is_checkpoint_finalized) in either
-//! [`Atomicity`](crate::Atomicity) mode, regardless of the current save settings. A missing path and a save interrupted
-//! before publication both yield [`CheckpointError::UnfinalizedCheckpoint`].
+//! [publication mode](crate::PublicationMode), regardless of the current save settings. A missing path and a save
+//! interrupted before publication both yield [`CheckpointError::UnfinalizedCheckpoint`].
 
 use std::collections::BTreeMap;
 

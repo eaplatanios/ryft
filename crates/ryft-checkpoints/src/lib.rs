@@ -108,12 +108,12 @@
 //! A [`CheckpointPath`] pairs the destination with a [`FileSystem`]. A [`Path`](std::path::Path),
 //! [`PathBuf`](std::path::PathBuf) or string selects [`LocalFileSystem`]. It synchronizes each file before publication.
 //! On file systems with atomic renames, Ryft writes to a temporary directory and renames it when the checkpoint is
-//! complete (i.e., [`Atomicity::Rename`]).
+//! complete (i.e., [`PublicationMode::AtomicRename`]).
 //!
 //! With the `object-store` feature, `ObjectStoreFileSystem` can write to S3, GCS, Azure Blob Storage and other stores
 //! supported by [`object_store`](https://docs.rs/object_store). Here Ryft writes directly to the destination and
-//! creates a commit file last ([`Atomicity::CommitFile`]). Readers recognize both modes even if you override the
-//! writer's default with [`Context::with_atomicity`].
+//! creates a commit file last ([`PublicationMode::CommitFile`]). Readers recognize both modes even if you override the
+//! writer's default with [`Context::with_publication_mode`].
 //!
 //! Use a fresh path if you need the previous checkpoint until the next save succeeds. Enabling
 //! [`SaveOptions::with_overwrite`] removes the old checkpoint before writing its replacement.
@@ -206,7 +206,7 @@ pub use loading::{checkpointables_metadata, load_checkpointable, metadata};
 pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, StepMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};
-pub use paths::{Atomicity, StepNameFormat};
+pub use paths::{PublicationMode, StepNameFormat};
 pub use saving::{Checkpointables, STATE_CHECKPOINTABLE_NAME, SaveOptions};
 pub use synchronization::AsyncResponse;
 

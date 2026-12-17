@@ -90,8 +90,8 @@ pub enum StatefulHandler {
     Replicated,
 
     /// Stores each process's state separately. For example, process 1 of 2 saves and restores a data loader's cursor
-    /// under `loader/process-1-of-2/`. Each process must write at least one file on object stores, where empty
-    /// directories have no representation.
+    /// under `loader/process-1-of-2/`. Object stores cannot represent empty directories. If a process writes no files
+    /// there, the handler returns [`CheckpointError::InvalidArgument`] before publication.
     ///
     /// Saving requires the same index and count as the context. Use [`Self::per_process`] to copy both values from
     /// its settings. Loading returns [`CheckpointError::InvalidArgument`] if `process_index >= process_count`, even
@@ -151,16 +151,25 @@ impl<T: ?Sized + StatefulCheckpointable> CheckpointableSaver<T> for StatefulHand
 
                 let directory = process_directory(directory, process_index, process_count);
                 directory.create_directory()?;
-                checkpointable.save(&directory)
+                checkpointable.save(&directory)?;
+
+                // Loading uses this directory to identify the saved partition. An empty object store prefix vanishes.
+                if !directory.is_directory()? {
+                    return Err(CheckpointError::InvalidArgument {
+                        message: format!("per-process state must write at least one file under `{directory}`"),
+                    });
+                }
+
+                Ok(())
             }
         }
     }
 }
 
-impl<'o, T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&'o mut T> for StatefulHandler {
+impl<T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&mut T> for StatefulHandler {
     type Output = ();
 
-    fn load(&self, directory: &CheckpointPath, checkpointable: &'o mut T) -> Result<(), CheckpointError> {
+    fn load(&self, directory: &CheckpointPath, checkpointable: &mut T) -> Result<(), CheckpointError> {
         match *self {
             Self::Replicated => checkpointable.load(directory),
             Self::PerProcess { process_index, process_count } => {
@@ -315,6 +324,40 @@ mod tests {
         let mut counter = Counter(0);
         assert_eq!(handler.load(&directory, &mut counter), Ok(()));
         assert_eq!(counter, Counter(12));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_stateful_handler_save_empty_process_directory() {
+        struct EmptyState;
+
+        impl StatefulCheckpointable for EmptyState {
+            fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Ok(())
+            }
+
+            fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError> {
+                let _ = directory;
+                Ok(())
+            }
+        }
+
+        // Publishing would leave no way to distinguish this process's state from a missing partition.
+        let path = test_object_store_root().join("1");
+        let context = Context::without_arrays();
+        let handler = StatefulHandler::per_process(context.multiprocessing_options());
+        let entries = Checkpointables::new().with("loader", &handler, &EmptyState);
+        assert_eq!(
+            context.save_checkpointables(&path, &entries, &SaveOptions::new()),
+            Err(CheckpointError::InvalidArgument {
+                message: format!(
+                    "per-process state must write at least one file under `{}`",
+                    path.join("loader/process-0-of-1"),
+                ),
+            }),
+        );
+        assert_eq!(path.exists(), Ok(false));
     }
 
     #[test]

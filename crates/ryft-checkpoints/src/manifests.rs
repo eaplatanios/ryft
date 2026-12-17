@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::ser::{CompactFormatter, Formatter, Serializer};
+use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
@@ -174,9 +174,9 @@ impl Manifest {
         &self.arrays
     }
 
-    /// Checks the records and returns the same JSON fields as direct Serde serialization. Each file or array occupies
-    /// one line so you can review changes to individual records. Empty lists stay on one line as `[]` and the document
-    /// ends with a newline.
+    /// Checks the records and returns the same JSON fields as direct Serde serialization. The output uses two spaces
+    /// per indentation level and keeps each file or array on one line so you can review individual changes. Empty lists
+    /// appear as `[]` and the document ends with a newline.
     ///
     /// Each [`ArrayDescriptor`] uses the Ryft [`DataType`](ryft_core::DataType) variant name and a pair of byte offsets
     /// `[start, end]` with an exclusive end.
@@ -188,10 +188,12 @@ impl Manifest {
     pub fn to_json(&self) -> Result<String, CheckpointError> {
         self.validate_records()?;
 
-        // Every field has a JSON representation, and the formatter adds only ASCII to Serde's UTF-8 output.
+        // All manifest fields have a JSON representation, and serde_json writes valid UTF-8 to the buffer.
         let mut serializer = Serializer::with_formatter(Vec::new(), ManifestFormatter::default());
         self.serialize(&mut serializer).unwrap();
-        Ok(String::from_utf8(serializer.into_inner()).unwrap())
+        let mut bytes = serializer.into_inner();
+        bytes.push(b'\n');
+        Ok(String::from_utf8(bytes).unwrap())
     }
 
     /// Checks that `checkpoint` has exactly the recorded arrays, with matching data types, shapes and byte ranges.
@@ -343,60 +345,77 @@ impl Manifest {
     }
 }
 
-/// Indents the manifest and its record lists while keeping each record on one line.
+/// Uses [`PrettyFormatter`] for the manifest and its record lists. [`CompactFormatter`] keeps each record on one line.
 #[derive(Default)]
 struct ManifestFormatter {
-    /// Number of open objects and arrays. The manifest is at depth one and its record lists are at depth two.
+    /// Number of open objects and arrays.
     depth: usize,
 
-    /// Only nonempty record lists need a separate line for the closing bracket.
-    has_records: bool,
+    /// Keeps the indentation and empty list handling consistent across the whole manifest.
+    pretty: PrettyFormatter<'static>,
+}
+
+impl ManifestFormatter {
+    /// The manifest is at depth one and its record lists are at depth two. Everything deeper belongs to a record.
+    fn in_record(&self) -> bool {
+        self.depth > 2
+    }
 }
 
 impl Formatter for ManifestFormatter {
     fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
         self.depth += 1;
-        writer.write_all(b"[")
+        if self.in_record() { CompactFormatter.begin_array(writer) } else { self.pretty.begin_array(writer) }
     }
 
     fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        let result = if self.in_record() { CompactFormatter.end_array(writer) } else { self.pretty.end_array(writer) };
         self.depth -= 1;
-        if self.depth == 1 && self.has_records {
-            self.has_records = false;
-            writer.write_all(b"\n  ")?;
-        }
-        writer.write_all(b"]")
+        result
     }
 
     fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
-        if self.depth == 2 {
-            self.has_records = true;
-            writer.write_all(if first { b"\n    " } else { b",\n    " })
-        } else {
+        if self.in_record() {
             CompactFormatter.begin_array_value(writer, first)
+        } else {
+            self.pretty.begin_array_value(writer, first)
         }
+    }
+
+    fn end_array_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        if self.in_record() { CompactFormatter.end_array_value(writer) } else { self.pretty.end_array_value(writer) }
     }
 
     fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
         self.depth += 1;
-        writer.write_all(b"{")
+        if self.in_record() { CompactFormatter.begin_object(writer) } else { self.pretty.begin_object(writer) }
     }
 
     fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        let result =
+            if self.in_record() { CompactFormatter.end_object(writer) } else { self.pretty.end_object(writer) };
         self.depth -= 1;
-        writer.write_all(if self.depth == 0 { b"\n}\n" } else { b"}" })
+        result
     }
 
     fn begin_object_key<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
-        if self.depth == 1 {
-            writer.write_all(if first { b"\n  " } else { b",\n  " })
-        } else {
+        if self.in_record() {
             CompactFormatter.begin_object_key(writer, first)
+        } else {
+            self.pretty.begin_object_key(writer, first)
         }
     }
 
     fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        writer.write_all(if self.depth == 1 { b": " } else { b":" })
+        if self.in_record() {
+            CompactFormatter.begin_object_value(writer)
+        } else {
+            self.pretty.begin_object_value(writer)
+        }
+    }
+
+    fn end_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        if self.in_record() { CompactFormatter.end_object_value(writer) } else { self.pretty.end_object_value(writer) }
     }
 }
 
@@ -513,9 +532,20 @@ mod tests {
             ArrayDescriptor::new("weights", DataType::F4E2M1FN, [1], 1..2),
         ]);
         let json = manifest.to_json().unwrap();
-        let serialized: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(serialized["arrays"][0]["data_type"], "Boolean");
-        assert_eq!(serialized["arrays"][1]["data_type"], "F4E2M1FN");
+        assert_eq!(
+            json,
+            indoc! {r#"
+                {
+                  "repository": "r",
+                  "revision": "v",
+                  "files": [],
+                  "arrays": [
+                    {"name":"mask","data_type":"Boolean","shape":[],"byte_range":[0,1]},
+                    {"name":"weights","data_type":"F4E2M1FN","shape":[1],"byte_range":[1,2]}
+                  ]
+                }
+            "#},
+        );
         assert_eq!(Manifest::from_json(&json), Ok(manifest));
     }
 

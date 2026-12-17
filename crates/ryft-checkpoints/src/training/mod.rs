@@ -18,8 +18,8 @@
 //! [`Context::without_arrays`] and restore each value with [`Checkpointer::load_checkpointable`].
 //!
 //! The root [`CheckpointPath`] can use any [`FileSystem`](crate::FileSystem), including an object store. The context
-//! selects the [`Atomicity`](crate::Atomicity) mode or defaults to the mode the file system supports. On storage
-//! without real directories, the root exists only while it contains data. Creating an empty root has no effect.
+//! selects the [publication mode](crate::PublicationMode) or uses the file system's default. On storage without real
+//! directories, the root exists only while it contains data. Creating an empty root has no effect.
 //!
 //! The checkpointer caches [`CheckpointMetadata`] for each step so policies, [`Checkpointer::latest`] and
 //! [`Checkpointer::checkpoints`] can inspect the history without reading storage. Call [`Checkpointer::reload`] to pick
@@ -988,7 +988,7 @@ impl<H> Checkpointer<H> {
 
     /// Builds the destination path for `step` using the run's naming format.
     fn step_path(&self, step: u64) -> CheckpointPath {
-        self.directory.join(self.options.step_name_format().build_name(step))
+        self.directory.join(self.options.step_name_format().render_name(step))
     }
 }
 
@@ -1102,8 +1102,8 @@ mod tests {
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        Atomicity, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ParameterizedOptions,
-        ProcessBarrier,
+        JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ParameterizedOptions,
+        ProcessBarrier, PublicationMode,
     };
 
     use super::*;
@@ -1960,7 +1960,7 @@ mod tests {
     #[test]
     fn test_checkpointer_metadata_unfinalized() {
         let root = tempfile::tempdir().unwrap();
-        let context = test_context().with_atomicity(Atomicity::CommitFile);
+        let context = test_context().with_publication_mode(PublicationMode::CommitFile);
         let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
         checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
 

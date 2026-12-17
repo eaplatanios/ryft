@@ -111,8 +111,9 @@ When you add the loader to `Checkpointables`, choose a `StatefulHandler` based o
   processes read.
 - If each process reads a different shard, use `StatefulHandler::per_process(context.multiprocessing_options())`.
   This constructs `StatefulHandler::PerProcess` with the context's process index and count. For an entry named
-  `loader`, two processes write to `loader/process-0-of-2/` and `loader/process-1-of-2/`. Restore with the same
-  shard assignment. Ryft rejects an invalid index or a different process count before updating the loader.
+  `loader`, two processes write to `loader/process-0-of-2/` and `loader/process-1-of-2/`. On an object store, each
+  process must write at least one file so its directory exists when loading. Restore with the same shard assignment.
+  Ryft rejects an invalid index or a different process count before updating the loader.
 
 To resume, pass the entry name, the same handler and `&mut loader` to `load_checkpointable`.
 
@@ -168,14 +169,19 @@ The `ryft-checkpoints` crate enables only `safetensors` by default and depends o
   `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps`) is available under the same name and enables `xla`.
 - `object-store` adds a dependency on [`object_store`](https://docs.rs/object_store) and a file system for S3, GCS,
   Azure Blob Storage, and other object stores. Streaming writers upload files larger than 64 MiB one part at a time.
-  A commit file publishes the checkpoint because object stores cannot rename directories atomically. To use a cloud
-  backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
+  To use a cloud backend, enable the `aws`, `gcp`, or `azure` feature of `object_store` in your project.
 - `zarr` stores each structure in an uncompressed [Zarr](https://zarr.dev/) version 3 group with one array per
   parameter. Distributed saves can split arrays into chunks along any combination of dimensions.
 
 The `ryft` crate enables `checkpoints` and `xla` by default. Together they expose `ryft::checkpoints` with safetensors
 support, the XLA array handler and the process barrier. Enable `object-store` or `zarr` for the corresponding storage
 options.
+
+On local disks, Ryft publishes a checkpoint by renaming a temporary directory in one step
+(i.e., `PublicationMode::AtomicRename`). Object stores cannot rename directories atomically, so Ryft writes a commit
+file last (i.e., `PublicationMode::CommitFile`). Use `Context::with_publication_mode` to override the file system's
+default. Readers recognize both modes. Overwriting removes the previous checkpoint before writing its replacement,
+so a failed save can leave neither version available.
 
 When you delete a checkpoint, Ryft removes its commit marker and step metadata before deleting the arrays. On an
 object store, Ryft collects the remaining keys recursively so the provider can delete them in batches. Renaming a

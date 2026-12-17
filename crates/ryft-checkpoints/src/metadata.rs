@@ -163,8 +163,8 @@ impl StepMetadata {
     }
 
     /// Records the commit time in nanoseconds since the Unix epoch. Use this for
-    /// [`Atomicity::Rename`](crate::Atomicity::Rename) only. In commit file mode, a timestamp could make an interrupted
-    /// save appear complete.
+    /// [`PublicationMode::AtomicRename`](crate::PublicationMode::AtomicRename) only. In commit file mode,
+    /// a timestamp could make an interrupted save appear complete.
     #[inline]
     pub fn with_commit_timestamp_nanoseconds(mut self, commit_timestamp_nanoseconds: u64) -> Self {
         self.commit_timestamp_nanoseconds = Some(commit_timestamp_nanoseconds);

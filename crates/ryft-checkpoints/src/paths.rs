@@ -2,21 +2,22 @@
 //! [`StepNameFormat::find_all`] on the run's root. It checks both the directory name and whether the writer finished
 //! publishing the checkpoint.
 //!
-//! For example, if [`StepNameFormat`] names step 42 `checkpoint_42`, discovery skips `42`, `checkpoint_042` and the
-//! root metadata directory. Even a directory named `checkpoint_42` can be incomplete. The writer may still be saving
-//! arrays.
+//! With the prefix `checkpoint` and no padding, [`StepNameFormat::render_name`] turns step 42 into `checkpoint_42`.
+//! [`StepNameFormat::parse_name`] accepts `checkpoint_42` but rejects `42` and `checkpoint_042`. Even a directory with
+//! the right name can be incomplete. The writer may still be saving arrays.
 //!
-//! # Atomicity
+//! # Publication Modes
 //!
-//! [`Atomicity`] determines how the writer publishes the checkpoint. The default depends on the file system.
+//! [`PublicationMode`] determines how the writer publishes the checkpoint. The default depends on the file system.
 //!
-//! With [`Atomicity::Rename`], the writer uses [`CheckpointPath::temporary_path`] to choose a sibling directory whose
-//! name ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. It saves the data there, writes [`StepMetadata`] with a commit
-//! timestamp and renames the directory to `checkpoint_42` in one step. This is the default on local disks.
+//! With [`PublicationMode::AtomicRename`], the writer saves the data in a
+//! [temporary sibling directory](CheckpointPath::temporary_path) whose name ends in [`TEMPORARY_DIRECTORY_SUFFIX`].
+//! It writes [`StepMetadata`] with a commit timestamp and renames the directory to `checkpoint_42` in one step.
+//! This is the default on local disks.
 //!
-//! With [`Atomicity::CommitFile`], the writer saves directly into `checkpoint_42`, writes the metadata without a commit
-//! timestamp and creates the empty [`COMMIT_SUCCESS_FILE`] last. This is the default on object stores, where moving a
-//! directory requires copying and deleting individual objects.
+//! With [`PublicationMode::CommitFile`], the writer saves directly into `checkpoint_42`, writes the metadata without a
+//! commit timestamp and creates the empty [`COMMIT_SUCCESS_FILE`] last. This is the default on object stores, where
+//! moving a directory requires copying and deleting individual objects.
 //!
 //! [`CheckpointPath::is_checkpoint_finalized`] recognizes both modes regardless of the current configuration. Readers
 //! skip temporary names and require step metadata plus either a commit file or a commit timestamp. If the writer
@@ -35,33 +36,32 @@ use std::path::{Component, Path, PathBuf};
 use crate::metadata::STEP_METADATA_FILE_NAME;
 use crate::{CheckpointError, CheckpointPath, Context, FileSystem, StepMetadata};
 
-/// Suffix that [`Atomicity::Rename`] appends to the final directory name while writing a checkpoint.
+/// Suffix that [`PublicationMode::AtomicRename`] appends to the final directory name while writing a checkpoint.
 pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
 
-/// Name of the empty file that publishes a checkpoint in [`Atomicity::CommitFile`] mode.
+/// Name of the empty file that publishes a checkpoint with [`PublicationMode::CommitFile`].
 pub const COMMIT_SUCCESS_FILE: &str = "commit_success.txt";
 
-// TODO(eaplatanios): Is this and its variants appropriately named?
 /// How a writer signals that a new checkpoint is ready for readers.
 ///
-/// [Publication](self#atomicity) applies to the new checkpoint only. When overwriting,
+/// [Publication](self#publication-modes) applies to the new checkpoint only. When overwriting,
 /// [`Context::save_checkpointables`] removes the previous checkpoint before writing the replacement.
 /// A failed save can leave neither version available.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Atomicity {
-    /// Write to a temporary sibling directory and rename it to its final name.
-    Rename,
+pub enum PublicationMode {
+    /// Write to a temporary sibling directory and atomically rename it to its final name.
+    AtomicRename,
 
     /// Write to the final directory and create the empty [`COMMIT_SUCCESS_FILE`] last.
     CommitFile,
 }
 
-impl Atomicity {
-    /// Chooses [`Atomicity::Rename`] if [`FileSystem::supports_atomic_renames`] returns `true` and
-    /// [`Atomicity::CommitFile`] otherwise.
+impl PublicationMode {
+    /// Chooses [`PublicationMode::AtomicRename`] if [`FileSystem::supports_atomic_renames`] returns `true` and
+    /// [`PublicationMode::CommitFile`] otherwise.
     #[inline]
     pub fn for_filesystem(filesystem: &dyn FileSystem) -> Self {
-        if filesystem.supports_atomic_renames() { Self::Rename } else { Self::CommitFile }
+        if filesystem.supports_atomic_renames() { Self::AtomicRename } else { Self::CommitFile }
     }
 }
 
@@ -117,17 +117,16 @@ impl StepNameFormat {
         self.fixed_length
     }
 
-    // TODO(eaplatanios): Should we rename this to `render_name` for symmetry with `parse_name`?
     /// Formats `step` as a directory name using the configured prefix and padding.
-    pub fn build_name(&self, step: u64) -> String {
-        let step = format!("{step:0width$}", width = self.fixed_length.unwrap_or(0));
+    pub fn render_name(&self, step: u64) -> String {
+        let width = self.fixed_length.unwrap_or(0);
         match &self.prefix {
-            Some(prefix) => format!("{prefix}_{step}"),
-            None => step,
+            Some(prefix) => format!("{prefix}_{step:0width$}"),
+            None => format!("{step:0width$}"),
         }
     }
 
-    /// Returns the step number only if [`Self::build_name`] would produce exactly `name`. A different prefix, padding
+    /// Returns the step number only if [`Self::render_name`] would produce exactly `name`. A different prefix, padding
     /// or suffix yields [`None`], as does a number outside the `u64` range.
     pub fn parse_name(&self, name: &str) -> Option<u64> {
         let digits = match &self.prefix {
@@ -135,13 +134,10 @@ impl StepNameFormat {
             None => name,
         };
 
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-
         let step = digits.parse::<u64>().ok()?;
 
-        (self.build_name(step) == name).then_some(step)
+        // Parsing alone would also accept a leading plus sign or the wrong number of padding zeros.
+        (self.render_name(step) == name).then_some(step)
     }
 
     /// Returns finalized checkpoints in `root` as pairs of step numbers and paths, sorted by increasing step number.
@@ -190,8 +186,9 @@ impl StepNameFormat {
 }
 
 impl CheckpointPath {
-    /// Returns the temporary sibling directory for [`Atomicity::Rename`]. Appending [`TEMPORARY_DIRECTORY_SUFFIX`] to
-    /// the last component gives both `root/7/` and `root/7` the same temporary path, `root/7.ryft-checkpoint-tmp`.
+    /// Returns the temporary sibling directory for [`PublicationMode::AtomicRename`]. Appending
+    /// [`TEMPORARY_DIRECTORY_SUFFIX`] to the last component gives both `root/7/` and `root/7` the same temporary path,
+    /// `root/7.ryft-checkpoint-tmp`.
     pub fn temporary_path(&self) -> Self {
         // Strip trailing separators and `.` so that the suffix is appended to the last name.
         let mut path = self
@@ -212,12 +209,12 @@ impl CheckpointPath {
         self.file_name().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
     }
 
-    /// Returns `true` if the writer published a checkpoint at this path in either [`Atomicity`] mode.
+    /// Returns `true` if the writer published this checkpoint using either [publication mode](PublicationMode).
     ///
     /// A missing directory, a name ending in [`TEMPORARY_DIRECTORY_SUFFIX`] or a missing [`STEP_METADATA_FILE_NAME`]
     /// yields `false`. Otherwise the presence of [`COMMIT_SUCCESS_FILE`] suffices, even if loading the metadata later
     /// fails. Without that file, the metadata must parse and contain a commit timestamp. A partial metadata write
-    /// therefore counts as an [unfinished save](crate::paths#atomicity).
+    /// therefore counts as an [unfinished save](crate::paths#publication-modes).
     ///
     /// # Errors
     ///
@@ -233,9 +230,9 @@ impl CheckpointPath {
 
     /// Lists directories under this root that may remain after an interrupted save or deletion, sorted by name.
     ///
-    /// The list includes every directory with the [`Atomicity::Rename`] temporary suffix, regardless of the configured
-    /// prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step awaiting
-    /// its [`Atomicity::CommitFile`] marker. An active save can appear in either group.
+    /// The list includes every directory with the [`PublicationMode::AtomicRename`] temporary suffix, regardless of the
+    /// configured prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step
+    /// awaiting its [`PublicationMode::CommitFile`] marker. An active save can appear in either group.
     ///
     /// # Errors
     ///
@@ -275,7 +272,7 @@ impl CheckpointPath {
     /// Returns [`CheckpointError::InvalidArgument`] if the path lacks a Unicode directory name or
     /// [`CheckpointError::Io`] if inspecting or removing the checkpoint fails.
     pub fn remove_checkpoint(&self) -> Result<(), CheckpointError> {
-        checkpoint_name(self)?;
+        self.checkpoint_name()?;
         if self.filesystem().is_symlink(self.path())? {
             return self.remove();
         }
@@ -304,6 +301,14 @@ impl CheckpointPath {
         }
         Ok(())
     }
+
+    /// Requires a Unicode directory name before saving or removing a checkpoint. Accepting a root, `.` or a trailing
+    /// `..` could let overwrite or cleanup remove the containing directory.
+    pub(crate) fn checkpoint_name(&self) -> Result<&str, CheckpointError> {
+        self.file_name().ok_or_else(|| CheckpointError::InvalidArgument {
+            message: format!("checkpoint path `{self}` must end in a directory name"),
+        })
+    }
 }
 
 impl<H> Context<H> {
@@ -329,15 +334,6 @@ impl<H> Context<H> {
 
         path.remove_checkpoint()
     }
-}
-
-// TODO(eaplatanios): Should this just be what we return from `CheckpointPath::file_name`?
-/// Requires a Unicode directory name before creating or removing checkpoint files. Accepting a root, `.` or a trailing
-/// `..` could let overwrite or cleanup remove the containing directory.
-pub(crate) fn checkpoint_name(path: &CheckpointPath) -> Result<&str, CheckpointError> {
-    path.file_name().ok_or_else(|| CheckpointError::InvalidArgument {
-        message: format!("checkpoint path `{path}` must end in a directory name"),
-    })
 }
 
 /// Returns whether `name` identifies exactly one normal child on local and object storage.
@@ -406,10 +402,13 @@ mod tests {
     }
 
     #[test]
-    fn test_atomicity_for_filesystem() {
-        assert_eq!(Atomicity::for_filesystem(&LocalFileSystem), Atomicity::Rename);
+    fn test_publication_mode_for_filesystem() {
+        assert_eq!(PublicationMode::for_filesystem(&LocalFileSystem), PublicationMode::AtomicRename);
         #[cfg(feature = "object-store")]
-        assert_eq!(Atomicity::for_filesystem(test_object_store_root().filesystem().as_ref()), Atomicity::CommitFile);
+        assert_eq!(
+            PublicationMode::for_filesystem(test_object_store_root().filesystem().as_ref()),
+            PublicationMode::CommitFile,
+        );
     }
 
     #[test]
@@ -417,20 +416,23 @@ mod tests {
         let format = StepNameFormat::new();
         assert_eq!(format.prefix(), None);
         assert_eq!(format.fixed_length(), None);
-        assert_eq!(format.build_name(42), "42");
+        assert_eq!(format.render_name(42), "42");
     }
 
     #[test]
-    fn test_step_name_format_build_name() {
+    fn test_step_name_format_render_name() {
         let padded = StepNameFormat::new().with_fixed_length(3);
         assert_eq!(padded.fixed_length(), Some(3));
-        assert_eq!(padded.build_name(42), "042");
-        assert_eq!(padded.build_name(1234), "1234");
+        assert_eq!(padded.render_name(42), "042");
+        assert_eq!(padded.render_name(1234), "1234");
 
         let prefixed = StepNameFormat::new().with_prefix("step");
         assert_eq!(prefixed.prefix(), Some("step"));
-        assert_eq!(prefixed.build_name(0), "step_0");
-        assert_eq!(prefixed.with_fixed_length(3).build_name(7), "step_007");
+        assert_eq!(prefixed.render_name(0), "step_0");
+
+        let format = prefixed.with_fixed_length(3);
+        assert_eq!(format.render_name(7), "step_007");
+        assert_eq!(format.parse_name(&format.render_name(u64::MAX)), Some(u64::MAX));
     }
 
     #[test]
