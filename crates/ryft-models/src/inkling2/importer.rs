@@ -141,7 +141,8 @@ impl Inkling2Importer {
     }
 }
 
-impl Importer for Inkling2Importer {
+impl Importer<dyn ArrayCheckpoint + '_> for Inkling2Importer {
+    type Value = Array;
     type Parameters<P: Parameter> = Inkling2Decoder<P>;
 
     fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(

@@ -10,6 +10,10 @@
 //! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
 //! handler name.
 //!
+//! A handler can also implement [`CheckpointableInspector`] to describe a saved value without loading it. For example,
+//! [`ParameterizedHandler`] reports the shape and data type of each parameter. [`JsonHandler`] stores the entire value
+//! in one file and has no separate metadata.
+//!
 //! A checkpointable is any value paired with a handler that can save it. To update an existing object in place,
 //! implement [`StatefulCheckpointable`] on the object and pair it with [`StatefulHandler`]. The object chooses which
 //! state to write and how to read it back. The handler selects the directory. Use [`StatefulHandler::Replicated`]
@@ -31,7 +35,8 @@ pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler
 pub use stateful::{StatefulCheckpointable, StatefulHandler};
 
 /// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement
-/// [`CheckpointableSaver`] to write the value and [`CheckpointableLoader`] to read it.
+/// [`CheckpointableSaver`] to write the value, [`CheckpointableLoader`] to restore it or [`CheckpointableInspector`] to
+/// read its metadata. A handler can support any combination of these operations.
 pub trait CheckpointableHandler {
     /// Returns the handler name stored in [`PersistedCheckpointMetadata`](crate::PersistedCheckpointMetadata).
     /// Several values in the same checkpoint can use the same handler.
@@ -87,4 +92,20 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     ///
     /// Returns a [`CheckpointError`] if the handler cannot read the value or the stored data does not match `input`.
     fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
+}
+
+/// Describes a saved value without restoring it. The same inspector can serve the `state` entry through
+/// [`Context::state_metadata`](crate::Context::state_metadata) or any named entry through
+/// [`checkpointable_metadata`](crate::checkpointable_metadata).
+pub trait CheckpointableInspector: CheckpointableHandler {
+    /// Details specific to this entry, such as the shapes and data types of a model's parameters.
+    type Metadata;
+
+    /// Reads the metadata of one value from its `directory` in a finalized checkpoint. Ryft supplies the checkpoint
+    /// path, timestamps, metrics and custom metadata separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if the metadata cannot be read or decoded.
+    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError>;
 }

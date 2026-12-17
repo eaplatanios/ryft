@@ -33,7 +33,7 @@ use ryft_core::{
     ParameterizedFamily, Typed,
 };
 
-use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
+use crate::handlers::{CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver};
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath,
     MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata,
@@ -475,6 +475,17 @@ where
             let (path, name) = names.next().unwrap();
             self.parameter_handler.load_parameter(&path, checkpoint.as_ref(), name, r#type)
         })
+    }
+}
+
+impl<H: ParameterHandler> CheckpointableInspector for ParameterizedHandler<H> {
+    type Metadata = ParameterizedMetadata;
+
+    /// Reads the saved parameter descriptions from `_METADATA` without opening the arrays. The result describes the
+    /// original parameter paths and data types even if the handler renames or converts them on load.
+    #[inline]
+    fn metadata(&self, directory: &CheckpointPath) -> Result<Self::Metadata, CheckpointError> {
+        ParameterizedMetadata::read(directory)
     }
 }
 
@@ -1018,5 +1029,20 @@ mod tests {
 
         assert_eq!(handler.save(&directory, &state, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(handler.load(&directory, (first, vec![second])), Ok(state));
+    }
+
+    #[test]
+    fn test_parameterized_handler_metadata() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let metadata = ParameterizedMetadata::new(
+            "other",
+            vec![ParameterMetadata::new(ParameterPath::root(), DataType::F32, [2])],
+        );
+        metadata.write(&directory).unwrap();
+
+        // The saved description is enough even when the arrays and their format are unavailable.
+        let handler = ParameterizedHandler::new(HostArrayHandler, Arc::new(TestFormat));
+        assert_eq!(handler.metadata(&directory), Ok(metadata));
     }
 }

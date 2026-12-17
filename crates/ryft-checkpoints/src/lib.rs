@@ -22,12 +22,11 @@
 //! which step [`training::Checkpointer::load_async`] restores.
 //!
 //! ```rust
+//! # use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
+//! # use ryft_checkpoints::{Context, SaveOptions};
+//! # use ryft_core::{Array, ArrayType, DataType};
 //! # #[cfg(feature = "safetensors")]
 //! # fn main() -> Result<(), ryft_checkpoints::CheckpointError> {
-//! use ryft_checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
-//! use ryft_checkpoints::{Context, SaveOptions, state_metadata};
-//! use ryft_core::{Array, ArrayType, DataType};
-//!
 //! let directory = tempfile::tempdir().unwrap();
 //! let context = Context::default();
 //! let mut state = (Array::vector(vec![1.0f32, 2.0])?, vec![Array::scalar(0u8)?]);
@@ -35,7 +34,7 @@
 //!
 //! let path = directory.path().join("checkpoint");
 //! context.save(&path, &state, &SaveOptions::new())?;
-//! let saved = state_metadata(&path)?;
+//! let saved = context.state_metadata(&path)?;
 //! assert_eq!(context.load(&path, structure.clone())?, state);
 //!
 //! let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(2));
@@ -80,14 +79,15 @@
 //!     └── parameters.safetensors
 //! ```
 //!
-//! The weights and counter share one file. To see their paths, shapes and data types without reading the array data,
-//! call [`state_metadata`]. Its [`CheckpointMetadata`] includes the [`ParameterizedMetadata`] from `state/_METADATA`
-//! with one [`ParameterMetadata`] entry per parameter. Open `parameters.safetensors` to get the [`ArrayDescriptor`]
-//! for each stored array, including its byte range.
+//! The weights and counter share one file. To see their paths, shapes and data types without reading the arrays,
+//! call [`Context::state_metadata`]. Here the [`CheckpointableInspector`] is a [`ParameterizedHandler`]. It reads
+//! [`ParameterizedMetadata`] from `state/_METADATA`, with one [`ParameterMetadata`] entry per parameter. Open
+//! `parameters.safetensors` to get the [`ArrayDescriptor`] for each stored array, including its byte range.
 //!
 //! Use [`checkpointables_metadata`] to list the saved names and their handlers. It reads the
-//! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps,
-//! metrics and custom metadata.
+//! [`PersistedCheckpointMetadata`] in `_CHECKPOINT_METADATA`, which also records timestamps, metrics and custom
+//! metadata. Pass a name and an inspector to [`checkpointable_metadata`] to inspect one entry. If you know it holds
+//! a parameterized structure, [`parameterized_metadata`] needs only the checkpoint path and entry name.
 //!
 //! Suppose you only need the weights for inference. By default, [`ParameterizedHandler`] expects a type
 //! for every array, including the counter. To request the vector alone, pass [`ParameterizedOptions`] to
@@ -164,10 +164,11 @@
 //! `ZarrCheckpoint`. Both implement [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
 //! checkpoint metadata. A [`Manifest`] can check the files and arrays against a specific release.
 //!
-//! If the released names differ from those in your model, an [`Importer`] can map each parameter to an
-//! [`ArraySpecification`] and use [`import_arrays`] to place each array as it is read. The [`codecs`] module
-//! handles packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors`
-//! or `stream_safetensors`.
+//! An [`Importer`] builds a parameterized structure from a checkpoint. You supply a function that turns each decoded
+//! value into a parameter. For released weights, an importer can use [`ArraySpecification`] to map each parameter to
+//! its checkpoint name and [`import_arrays`] to check the decoded arrays as it reads them. The [`codecs`] module
+//! handles packed `NVFP4` and `MXFP8` weights. To write a standalone safetensors file, use `write_safetensors` or
+//! `stream_safetensors`.
 
 pub mod arrays;
 pub mod codecs;
@@ -202,11 +203,11 @@ pub use errors::CheckpointError;
 pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SeekableFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
-    CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, JsonHandler, ParameterHandler,
-    ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
+    CheckpointableHandler, CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, HostArrayHandler,
+    JsonHandler, ParameterHandler, ParameterizedHandler, ParameterizedOptions, StatefulCheckpointable, StatefulHandler,
 };
 pub use importers::{Importer, import_arrays};
-pub use loading::{checkpointables_metadata, load_checkpointable, state_metadata};
+pub use loading::{checkpointable_metadata, checkpointables_metadata, load_checkpointable, parameterized_metadata};
 pub use manifests::{FileRecord, Manifest};
 pub use metadata::{CheckpointMetadata, ParameterMetadata, ParameterizedMetadata, PersistedCheckpointMetadata};
 pub use multiprocessing::{LocalProcessBarrier, MultiprocessingOptions, ProcessBarrier};

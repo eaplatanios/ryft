@@ -33,7 +33,7 @@ following code in `src/main.rs` and run `cargo run`. The temporary directory let
 any data.
 
 ```rust
-use ryft::checkpoints::{Context, ParameterizedHandler, ParameterizedOptions, SaveOptions, state_metadata};
+use ryft::checkpoints::{Context, ParameterizedHandler, ParameterizedOptions, SaveOptions};
 use ryft::{Array, ArrayType, DataType};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     context.save(&path, &layer, &SaveOptions::new())?;
 
     // Inspect the shape of the weights without reading either array.
-    let saved = state_metadata(&path)?;
+    let saved = context.state_metadata(&path)?;
     assert_eq!(saved.metadata().parameters()[0].shape(), &[2]);
 
     // Use the same pair as in `layer`, with an `ArrayType` in place of each array.
@@ -138,15 +138,22 @@ On startup, use `load_checkpointable` with the JSON handler to read just `config
 pass its structure to `context.load` or `context.load_async` to restore `state`. Each named value can have its own input
 and result types.
 
-You can inspect a finalized checkpoint without loading any of its values. Both queries return the checkpoint path,
-timestamps, metrics and custom metadata. Call `into_metadata()` on the result to get just the details you asked for.
+You can inspect a finalized checkpoint without loading its values. Each query returns the checkpoint path, timestamps,
+metrics and custom metadata. Call `into_metadata()` on the result to keep just the details you asked for.
 
-- `checkpointables_metadata(&path)?` reads `_CHECKPOINT_METADATA`. In this example, the map pairs `state` with
-  `ParameterizedHandler` and `config` with `JsonHandler`. This query also works if you save only `config`.
-- `state_metadata(&path)?` also reads `state/_METADATA` for the storage format and each parameter's path,
-  shape and data type. It requires a parameterized structure named `state`.
+- `checkpointables_metadata(&path)?` lists every entry in `_CHECKPOINT_METADATA`. Here the map pairs `state`
+  with `ParameterizedHandler` and `config` with `JsonHandler`. This query also works if you save only `config`.
+- `context.state_metadata(&path)?` asks the default handler to describe `state`. Here `ParameterizedHandler` reads
+  `state/_METADATA` for the storage format and each parameter's path, shape and data type.
+- `checkpointable_metadata(&path, "model", context.handler())?` uses the same handler if you saved the weights under
+  the name `model`. You can also supply a different handler that implements `CheckpointableInspector`.
+- `parameterized_metadata(&path, "model")?` reads the same parameter descriptions without a handler.
+  You can use it even if the device runtime or storage format used to save the model is unavailable.
 
-On either result, call `metric("loss")` to look up the recorded loss. You get `None` if the checkpoint has no such
+`context.state_metadata` is available when the default handler implements `CheckpointableInspector`. With `JsonHandler`,
+the file contains the entire value, so use `context.load(&path, ())` to read it.
+
+On any query result, call `metric("loss")` to look up the recorded loss. You get `None` if the checkpoint has no such
 metric. The `with_*` methods on `CheckpointMetadata` update only the result in memory. For example, `with_metrics(None)`
 removes the metrics from the result and leaves the saved checkpoint unchanged.
 
@@ -407,11 +414,12 @@ After step 3, the run directory contains checkpoints for steps 2 and 3. Each has
 and a `<step>/state/` directory. Passing `None` to `checkpointer.load_async` selects step 3. Pass `Some(2)` to restore
 step 2, or use `checkpointer.load` if you need the arrays immediately.
 
-To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. You can call
-`step()` on the result and use the same accessors as for `state_metadata(&path)?`. If a function takes
+To inspect step 2 without loading its arrays, call `checkpointer.state_metadata(2)?`. You can call `step()`
+on the result and use the same accessors as for `context.state_metadata(&path)?`. If a function takes
 `&ryft::checkpoints::CheckpointMetadata<ParameterizedMetadata>`, you can pass a reference to either result.
 
-Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and their handlers. Both queries wait for a
+Use `checkpointer.checkpointables_metadata(2)?` to list the saved names and their handlers. To inspect one entry with
+your own handler, call `checkpointer.checkpointable_metadata(2, "state", &handler)?`. All three queries wait for a
 pending save. For metrics alone, you can read the cached history with `checkpointer.checkpoints()` while a save is in
 progress.
 
@@ -421,8 +429,10 @@ checkpointer waits for readers before saving or deleting a step, so its retentio
 while you are loading it.
 
 The loss changes in this example, but the weights stay fixed. In a training loop, update the weights before each save.
-A model can use a struct that derives `Parameterized` and an `Importer` that maps the released array names to its
-fields.
+
+To load the weights into a struct, derive `Parameterized` on the struct and implement `Importer` to map the released
+array names to its fields. The importer chooses the checkpoint source and the type of value it decodes. For GPT-2, you
+can reuse `import_arrays` to check each array's data type and shape before passing it to your placement function.
 
 [hugging-face]: https://docs.rs/crate/ryft/latest/source/examples/checkpoints/hugging_face.rs
 [ryft-core]: https://github.com/eaplatanios/ryft/blob/main/crates/ryft-core/README.md

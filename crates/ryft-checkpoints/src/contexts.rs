@@ -10,8 +10,10 @@
 
 use crate::{CheckpointableHandler, MultiprocessingOptions, ParameterizedHandler, PublicationMode};
 
-/// Coordinates checkpoint publication and deletion. The default handler `H` saves and restores the `state` entry.
-/// You can also [save several named values](Self::save_checkpointables) with independent handlers.
+/// Coordinates checkpoint publication and deletion. The default handler `H` determines
+/// which operations you can use on `state`. For example, [`Self::state_metadata`]
+/// requires a [`CheckpointableInspector`](crate::CheckpointableInspector). You can also
+/// [save several named values](Self::save_checkpointables) with independent handlers.
 ///
 /// With the `safetensors` feature, [`Context::default`](Default::default) uses a [`ParameterizedHandler`] for host
 /// arrays and the safetensors format. Cloning a context clones its handler and keeps the same publication settings.
@@ -50,8 +52,8 @@ impl<H: CheckpointableHandler> Context<H> {
         Context::without_handler().with_handler(handler)
     }
 
-    /// Returns the handler used by [`Self::save`] and [`Self::load`]. Pass it to
-    /// [`Checkpointables::with`](crate::Checkpointables::with) to use the same handler for a named value.
+    /// Returns the default handler for `state`. Pass it to [`Checkpointables::with`](crate::Checkpointables::with)
+    /// or [`checkpointable_metadata`](crate::checkpointable_metadata) to use the same handler for another entry.
     #[inline]
     pub fn handler(&self) -> &H {
         &self.handler
@@ -60,8 +62,8 @@ impl<H: CheckpointableHandler> Context<H> {
 
 impl Context<()> {
     /// Creates a context for [saving named values](Self::save_checkpointables) without a default handler. This works
-    /// with all optional features disabled. Each entry supplies its own handler. To use [`Context::save`],
-    /// [`Context::load`] or their asynchronous counterparts, first call [`Self::with_handler`].
+    /// with all optional features disabled. Each entry supplies its own handler. To save, load or inspect `state`
+    /// through the context, first call [`Self::with_handler`] with a handler that supports the operation.
     ///
     /// For example, a training run can save a data loader's position as JSON and restore it from the latest step.
     ///

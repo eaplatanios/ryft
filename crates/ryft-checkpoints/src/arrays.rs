@@ -2,7 +2,7 @@
 //!
 //! An [`ArrayCheckpoint`] lets you look up an array by name before reading any of its elements. Its [`ArrayDescriptor`]
 //! tells you what the checkpoint stores. An [`ArraySpecification`] describes the parameter you want after decoding.
-//! Importers and handlers use structures of specifications to describe a whole model.
+//! Importers and handlers use one specification per parameter to describe a parameterized structure.
 //!
 //! Use [`ArrayCheckpoint::read`] to load a host [`Array`] or [`ArrayCheckpoint::read_leading`] to load a range along
 //! the first dimension. For example, if a layer stacks the projections of many experts in one array, you can upload one
@@ -166,15 +166,15 @@ impl ArrayDescriptor {
     }
 }
 
-/// Pairs a checkpoint array name with the [`ArrayType`] the model expects after decoding or conversion.
+/// Pairs a checkpoint array name with the expected [`ArrayType`] of the parameter after decoding or conversion.
 ///
 /// For example, the [`ArrayDescriptor`] for an Inkling 2 projection `w` might describe 8 packed `U8` elements per row.
 /// The specification for `w` requests 16 `F32` values per row. The importer uses the packed weights and their scales to
 /// [decode](crate::codecs::decode_nvfp4) one parameter with that type.
 ///
 /// Converting an [`ArrayDescriptor`] to a specification keeps its name and dense, static array type and drops the byte
-/// range. Use [`Self::new`] when the model expects a different type. Importers, exporters and initializers can share
-/// one structure of specifications for the model.
+/// range. Use [`Self::new`] when the parameter needs a different type. Importers, exporters and initializers can share
+/// the same structure of specifications.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArraySpecification {
     /// Name of the checkpoint array for this parameter.
@@ -185,7 +185,7 @@ pub struct ArraySpecification {
 }
 
 impl ArraySpecification {
-    /// Pairs `name` in the checkpoint with the [`ArrayType`] expected by the model.
+    /// Pairs `name` in the checkpoint with the [`ArrayType`] of the decoded parameter.
     #[inline]
     pub fn new<N: Into<String>>(name: N, r#type: ArrayType) -> Self {
         Self { name: name.into(), r#type }

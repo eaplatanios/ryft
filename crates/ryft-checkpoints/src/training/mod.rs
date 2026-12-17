@@ -55,10 +55,10 @@ use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::timestamp_nanoseconds;
 use crate::synchronization::Worker;
 use crate::{
-    AsyncResponse, CheckpointError, CheckpointMetadata as PathCheckpointMetadata, CheckpointPath, CheckpointableLoader,
-    CheckpointableSaver, Checkpointables, Context, ParameterizedHandler, ParameterizedMetadata,
-    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointables_metadata,
-    load_checkpointable, state_metadata,
+    AsyncResponse, CheckpointError, CheckpointMetadata as PathCheckpointMetadata, CheckpointPath,
+    CheckpointableInspector, CheckpointableLoader, CheckpointableSaver, Checkpointables, Context, ParameterizedHandler,
+    PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepNameFormat, checkpointable_metadata,
+    checkpointables_metadata, load_checkpointable,
 };
 
 pub mod preservation_policies;
@@ -89,9 +89,9 @@ pub const ROOT_METADATA_FILE_NAME: &str = "_ROOT_METADATA";
 /// The history in [`Checkpointer::checkpoints`] and the policies use `M = ()`. A pending save can appear in the history
 /// before the writer creates [`PersistedCheckpointMetadata`].
 ///
-/// [`Checkpointer::state_metadata`] supplies [`ParameterizedMetadata`] for `state`.
-/// [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. Both queries wait for
-/// any pending save.
+/// For [`Checkpointer::state_metadata`] and [`Checkpointer::checkpointable_metadata`], the [`CheckpointableInspector`]
+/// determines `M`. [`Checkpointer::checkpointables_metadata`] supplies a map from saved names to handler names. All
+/// three queries wait for any pending save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckpointMetadata<M = ()> {
     /// Training step number.
@@ -338,10 +338,9 @@ impl Default for CheckpointerOptions {
     }
 }
 
-/// Manages one training run in a root directory. [`Self::save`], [`Self::load`] and their asynchronous counterparts use
-/// the [default handler](Context::handler) for `state`. With [`Context::without_handler`], you can still save and
-/// restore named values, inspect metadata and manage the step history. See the [module documentation](crate::training)
-/// for the lifecycle of a save.
+/// Manages one training run in a root directory. The [default handler](Context::handler) determines how to save, load
+/// and inspect `state`. With [`Context::without_handler`], you can still save, restore and inspect named entries and
+/// manage the step history. See the [module documentation](crate::training) for the lifecycle of a save.
 ///
 /// Dropping the checkpointer waits for any pending save and discards the result. Call [`Self::wait`] or [`Self::close`]
 /// first to observe any save error. Each background load belongs to its [`AsyncResponse`] and can outlive the
@@ -723,18 +722,39 @@ impl<H> Checkpointer<H> {
         load_checkpointable(path, name, handler, input)
     }
 
-    /// Waits for any pending save, then calls [`state_metadata`] on the directory for `step`. Use this for `state`
-    /// saved by [`ParameterizedHandler`] to inspect the step number, storage format, parameter paths, shapes and data
-    /// types. For other handlers or a step without `state`, use [`Self::checkpointables_metadata`].
+    /// Waits for any pending save, then inspects `state` at `step` with the [default handler](Context::handler). For
+    /// example, [`ParameterizedHandler`] reports the storage format and each parameter's path, shape and data type. Use
+    /// [`Self::checkpointable_metadata`] to supply an inspector for any named entry.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or its state is missing and
-    /// [`CheckpointError::UnfinalizedCheckpoint`] if the cached step is no longer finalized. Propagates errors from
-    /// [`Self::wait`], [`PersistedCheckpointMetadata::read`] and [`ParameterizedMetadata::read`].
-    pub fn state_metadata(&mut self, step: u64) -> Result<CheckpointMetadata<ParameterizedMetadata>, CheckpointError> {
+    /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or its `state` entry is missing. Propagates errors from
+    /// [`Self::wait`] and [`Context::state_metadata`], including [`CheckpointError::UnfinalizedCheckpoint`] if the
+    /// cached step is no longer finalized.
+    pub fn state_metadata(&mut self, step: u64) -> Result<CheckpointMetadata<H::Metadata>, CheckpointError>
+    where
+        H: CheckpointableInspector,
+    {
         let path = self.checkpoint_path(Some(step))?;
-        Ok(CheckpointMetadata { step, checkpoint: state_metadata(path)? })
+        Ok(CheckpointMetadata { step, checkpoint: self.context.state_metadata(path)? })
+    }
+
+    /// Waits for any pending save, then inspects `name` at `step` with the supplied `handler`. You can inspect any
+    /// entry this way, even if the context has no default handler. To list the available names, use
+    /// [`Self::checkpointables_metadata`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::MissingCheckpoint`] if `step` or `name` is missing. Propagates errors from
+    /// [`Self::wait`] and [`checkpointable_metadata`], including an invalid name or an unfinished checkpoint.
+    pub fn checkpointable_metadata<I: CheckpointableInspector>(
+        &mut self,
+        step: u64,
+        name: &str,
+        handler: &I,
+    ) -> Result<CheckpointMetadata<I::Metadata>, CheckpointError> {
+        let path = self.checkpoint_path(Some(step))?;
+        Ok(CheckpointMetadata { step, checkpoint: checkpointable_metadata(path, name, handler)? })
     }
 
     /// Waits for any pending save, then calls [`checkpointables_metadata`] on the directory for `step`. The result
@@ -993,8 +1013,8 @@ mod tests {
     use crate::paths::COMMIT_SUCCESS_FILE;
     use crate::tests::RecordingFileSystem;
     use crate::{
-        JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata, ParameterizedOptions,
-        ProcessBarrier, PublicationMode,
+        CheckpointableHandler, JsonHandler, LocalProcessBarrier, MultiprocessingOptions, ParameterMetadata,
+        ParameterizedMetadata, ParameterizedOptions, ProcessBarrier, PublicationMode, parameterized_metadata,
     };
 
     use super::*;
@@ -1486,7 +1506,7 @@ mod tests {
             Checkpointer::new(root.path(), Context::without_handler(), CheckpointerOptions::new()).unwrap();
         assert_eq!(steps(&resumed), [2]);
         assert_eq!(
-            resumed.state_metadata(2),
+            resumed.checkpointable_metadata(2, "state", test_context().handler()),
             Err(CheckpointError::MissingCheckpoint {
                 message: format!(
                     "checkpoint `{}` has no checkpointable named `state`",
@@ -1877,15 +1897,14 @@ mod tests {
     fn test_checkpointer_state_metadata() {
         let root = tempfile::tempdir().unwrap();
         let options = with_loss(0.5).with_custom_metadata(json!("note"));
-        test_context().save(root.path().join("1"), &number(1), &options).unwrap();
+        let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save_async(1, number(1), options), Ok(true));
 
-        // Inspecting the saved parameters requires no knowledge of the array format that wrote them.
-        let mut checkpointer =
-            Checkpointer::new(root.path(), Context::without_handler(), CheckpointerOptions::new()).unwrap();
         let metadata = checkpointer.state_metadata(1).unwrap();
+        assert!(checkpointer.pending.is_none());
         assert_eq!(metadata.step(), 1);
         let checkpoint: &PathCheckpointMetadata<ParameterizedMetadata> = &metadata;
-        assert_eq!(checkpoint, &state_metadata(root.path().join("1")).unwrap());
+        assert_eq!(checkpoint, &parameterized_metadata(root.path().join("1"), "state").unwrap());
         assert_eq!(
             metadata.metadata(),
             &ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), DataType::I64, [])]),
@@ -1901,12 +1920,53 @@ mod tests {
         let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
         checkpointer.save(1, &number(1), &SaveOptions::new()).unwrap();
 
-        // Removing the commit file invalidates both metadata queries even though the step is still cached.
+        // Each query checks that the step is still finalized even though it remains in the cached history.
         let path = root.path().join("1");
         fs::remove_file(path.join(COMMIT_SUCCESS_FILE)).unwrap();
         let error = CheckpointError::UnfinalizedCheckpoint { path: path.display().to_string() };
         assert_eq!(checkpointer.state_metadata(1), Err(error.clone()));
+        assert_eq!(checkpointer.checkpointable_metadata(1, "state", test_context().handler()), Err(error.clone()));
         assert_eq!(checkpointer.checkpointables_metadata(1), Err(error));
+    }
+
+    #[test]
+    fn test_checkpointer_checkpointable_metadata() {
+        struct FileSize<'o>(&'o str);
+
+        impl CheckpointableHandler for FileSize<'_> {
+            fn name(&self) -> String {
+                "FileSize".to_string()
+            }
+        }
+
+        impl CheckpointableInspector for FileSize<'_> {
+            type Metadata = u64;
+
+            fn metadata(&self, directory: &CheckpointPath) -> Result<u64, CheckpointError> {
+                directory.join(self.0).size()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut checkpointer =
+            Checkpointer::new(root.path(), Context::without_handler(), CheckpointerOptions::new()).unwrap();
+        let handler = JsonHandler::new("position.json").unwrap();
+        let position = json!(42);
+        let entries = Checkpointables::new().with("loader", &handler, &position);
+        assert_eq!(checkpointer.save_checkpointables(3, &entries, &with_loss(0.5)), Ok(true));
+
+        // A different handler can inspect the file without decoding the saved JSON.
+        let inspector = FileSize(handler.filename());
+        let metadata = checkpointer.checkpointable_metadata(3, "loader", &inspector).unwrap();
+        assert_eq!(metadata.step(), 3);
+        assert_eq!(metadata.metric("loss"), Some(0.5));
+        assert_eq!(*metadata.metadata(), 2);
+        assert_eq!(
+            checkpointer.checkpointable_metadata(2, "loader", &inspector),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!("step 2 has no checkpoint in `{}`", root.path().display()),
+            }),
+        );
     }
 
     #[test]

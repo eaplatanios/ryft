@@ -4,9 +4,10 @@
 //! Pass the same input to [`Context::load_async`] to start a background read and collect the result with
 //! [`AsyncResponse::result`].
 //!
-//! For a model saved with [`ParameterizedHandler`](crate::ParameterizedHandler), [`state_metadata`] lists parameter
-//! paths, data types and shapes without reading the arrays. Supply a parameterized structure of
-//! [`ArrayType`](ryft_core::ArrayType) values to restore the corresponding parameters.
+//! For a model saved with [`ParameterizedHandler`](crate::ParameterizedHandler), [`Context::state_metadata`] lists
+//! parameter paths, data types and shapes without reading the arrays. If you have only the checkpoint path, call
+//! [`parameterized_metadata`] with the entry name. To restore the parameters, supply a structure of
+//! [`ArrayType`](ryft_core::ArrayType) values to [`Context::load`].
 //!
 //! A checkpoint can also contain other named values. For example, [`checkpointables_metadata`] might list `state` and
 //! `config` with their handler names. Use [`load_checkpointable`] with a [`JsonHandler`](crate::JsonHandler) to read
@@ -22,8 +23,8 @@ use std::collections::BTreeMap;
 use crate::paths::read_finalized_checkpoint_metadata;
 use crate::saving::validate_checkpointable_name;
 use crate::{
-    AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableLoader, Context,
-    ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
+    AsyncResponse, CheckpointError, CheckpointMetadata, CheckpointPath, CheckpointableInspector, CheckpointableLoader,
+    Context, ParameterizedMetadata, PersistedCheckpointMetadata, STATE_CHECKPOINTABLE_NAME,
 };
 
 impl<H> Context<H> {
@@ -74,6 +75,25 @@ impl<H> Context<H> {
         let context = self.clone();
         AsyncResponse::spawn("ryft-checkpoint-load", &path.to_string(), move || context.load(path, input))
     }
+
+    /// Inspects `state` at `path` with the [default handler](Self::handler). For example,
+    /// [`ParameterizedHandler`](crate::ParameterizedHandler) returns [`ParameterizedMetadata`] describing the stored
+    /// arrays. Use [`checkpointable_metadata`] to inspect a different entry or supply a different inspector.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`checkpointable_metadata`], including an unfinished checkpoint, a missing `state` entry
+    /// or an error from the inspector.
+    #[inline]
+    pub fn state_metadata<P: Into<CheckpointPath>>(
+        &self,
+        path: P,
+    ) -> Result<CheckpointMetadata<H::Metadata>, CheckpointError>
+    where
+        H: CheckpointableInspector,
+    {
+        checkpointable_metadata(path, STATE_CHECKPOINTABLE_NAME, self.handler())
+    }
 }
 
 /// Restores only `name` from the finalized checkpoint at `path`.
@@ -95,39 +115,54 @@ pub fn load_checkpointable<P: Into<CheckpointPath>, Input, H: CheckpointableLoad
     handler: &H,
     input: Input,
 ) -> Result<H::Output, CheckpointError> {
-    validate_checkpointable_name(name)?;
     let path = path.into();
     require_checkpointable(&path, name)?;
     handler.load(&path.join(name), input)
 }
 
-/// Reads the storage format and parameter descriptions for `state` (i.e., [`STATE_CHECKPOINTABLE_NAME`]) at `path`
-/// without loading the arrays. The returned [`CheckpointMetadata`] combines the [`ParameterizedMetadata`] from
-/// `state/_METADATA` with the path, timestamps, metrics and custom metadata for the checkpoint.
+/// Inspects the value named `name` in the finalized checkpoint at `path`. Supply a [`CheckpointableInspector`] that
+/// understands the saved value. As with [`load_checkpointable`], you choose the handler even when the checkpoint
+/// records the name of the original writer.
 ///
-/// Use this function when [`ParameterizedHandler`](crate::ParameterizedHandler) wrote `state`, either through
-/// [`Context::save`] or [`Context::save_checkpointables`]. For other handlers or a checkpoint without `state`,
-/// use [`checkpointables_metadata`].
+/// The returned [`CheckpointMetadata`] combines the inspector's result with the checkpoint path, timestamps, metrics
+/// and custom metadata. Use [`checkpointables_metadata`] to list all entries and their handlers.
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint and
-/// [`CheckpointError::MissingCheckpoint`] if the checkpoint has no `state` entry. Propagates file system errors and
-/// errors from [`PersistedCheckpointMetadata::read`] and [`ParameterizedMetadata::read`].
-pub fn state_metadata<P: Into<CheckpointPath>>(
+/// Returns [`CheckpointError::InvalidArgument`] for an invalid [entry name](crate::Checkpointables),
+/// [`CheckpointError::UnfinalizedCheckpoint`] for a missing or unfinished checkpoint and
+/// [`CheckpointError::MissingCheckpoint`] if the checkpoint omits `name`. Propagates file system errors and errors
+/// from [`PersistedCheckpointMetadata::read`] and [`CheckpointableInspector::metadata`].
+pub fn checkpointable_metadata<P: Into<CheckpointPath>, H: CheckpointableInspector>(
     path: P,
+    name: &str,
+    handler: &H,
+) -> Result<CheckpointMetadata<H::Metadata>, CheckpointError> {
+    inspect_checkpointable(path.into(), name, |directory| handler.metadata(directory))
+}
+
+/// Reads `name/_METADATA` for a parameterized structure in the finalized checkpoint at `path`. The result includes the
+/// storage format and each parameter's path, shape and data type. You do not need a handler, the array format or a
+/// device session.
+///
+/// For example, call `parameterized_metadata(&path, "state")` to inspect a model saved with [`Context::save`]. For a
+/// model saved under a different name with [`Context::save_checkpointables`], pass that name instead.
+///
+/// # Errors
+///
+/// Checks the checkpoint and entry name as [`checkpointable_metadata`] does and propagates errors from
+/// [`ParameterizedMetadata::read`].
+pub fn parameterized_metadata<P: Into<CheckpointPath>>(
+    path: P,
+    name: &str,
 ) -> Result<CheckpointMetadata<ParameterizedMetadata>, CheckpointError> {
-    let path = path.into();
-    let persisted = require_checkpointable(&path, STATE_CHECKPOINTABLE_NAME)?;
-    let metadata = ParameterizedMetadata::read(&path.join(STATE_CHECKPOINTABLE_NAME))?;
-    Ok(CheckpointMetadata::new(path, metadata, &persisted))
+    inspect_checkpointable(path.into(), name, ParameterizedMetadata::read)
 }
 
 /// Lists the named values and their handlers in `_CHECKPOINT_METADATA` without opening any of the saved values.
 ///
-/// The returned [`CheckpointMetadata`] contains a map from checkpointable names to handler names. Use the keys with
-/// [`load_checkpointable`] to restore individual values. A checkpoint can omit `state` entirely. If `state` holds a
-/// parameterized structure, use [`state_metadata`] to inspect its parameters.
+/// The returned [`CheckpointMetadata`] maps saved names to handler names. Use a name with [`load_checkpointable`] to
+/// restore a value or [`checkpointable_metadata`] to inspect it. A checkpoint can omit `state` entirely.
 ///
 /// # Errors
 ///
@@ -142,9 +177,21 @@ pub fn checkpointables_metadata<P: Into<CheckpointPath>>(
     Ok(CheckpointMetadata::new(path, handlers, &persisted))
 }
 
+/// Checks the entry before reading its metadata and reuses the checkpoint record for the result.
+fn inspect_checkpointable<M>(
+    path: CheckpointPath,
+    name: &str,
+    inspect: impl FnOnce(&CheckpointPath) -> Result<M, CheckpointError>,
+) -> Result<CheckpointMetadata<M>, CheckpointError> {
+    let persisted = require_checkpointable(&path, name)?;
+    let metadata = inspect(&path.join(name))?;
+    Ok(CheckpointMetadata::new(path, metadata, &persisted))
+}
+
 /// Returns the metadata of the finalized checkpoint at `path` or [`CheckpointError::MissingCheckpoint`] if the
 /// checkpoint omits `name`. Both loading and inspection check the saved names before opening an entry's directory.
 fn require_checkpointable(path: &CheckpointPath, name: &str) -> Result<PersistedCheckpointMetadata, CheckpointError> {
+    validate_checkpointable_name(name)?;
     let persisted = read_finalized_checkpoint_metadata(path)?;
     if !persisted.checkpointable_handlers().contains_key(name) {
         return Err(CheckpointError::MissingCheckpoint {
@@ -250,6 +297,51 @@ mod tests {
     }
 
     #[test]
+    fn test_context_state_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let context = test_context();
+        let options = SaveOptions::new()
+            .with_custom_metadata(json!("note"))
+            .with_metrics(BTreeMap::from([("loss".to_string(), 0.5)]));
+        context.save(root.path().join("1"), &vec![Array::scalar(3u8).unwrap()], &options).unwrap();
+
+        let checkpoint = context.state_metadata(root.path().join("1")).unwrap();
+        assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
+        assert_eq!(
+            checkpoint.metadata(),
+            &ParameterizedMetadata::new(
+                "test",
+                vec![ParameterMetadata::new(ParameterPath::root().index(0), DataType::U8, [])],
+            ),
+        );
+        assert_eq!(checkpoint.custom_metadata(), &json!("note"));
+        assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
+        assert!(checkpoint.commit_timestamp_nanoseconds() >= Some(checkpoint.initialization_timestamp_nanoseconds()));
+
+        assert_eq!(
+            context.state_metadata(root.path().join("2")),
+            Err(CheckpointError::UnfinalizedCheckpoint { path: root.path().join("2").display().to_string() }),
+        );
+
+        // This checkpoint lists only `config`, so there is no `state` to inspect.
+        let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
+        let checkpointables = Checkpointables::new().with("config", &handler, &config);
+        Context::without_handler()
+            .save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new())
+            .unwrap();
+
+        assert_eq!(
+            context.state_metadata(root.path().join("3")),
+            Err(CheckpointError::MissingCheckpoint {
+                message: format!(
+                    "checkpoint `{}` has no checkpointable named `state`",
+                    root.path().join("3").display(),
+                ),
+            }),
+        );
+    }
+
+    #[test]
     fn test_load_checkpointable() {
         let root = tempfile::tempdir().unwrap();
         let handler = JsonHandler::default();
@@ -289,46 +381,47 @@ mod tests {
     }
 
     #[test]
-    fn test_state_metadata() {
+    fn test_checkpointable_metadata() {
         let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1");
         let context = test_context();
-        let options = SaveOptions::new()
-            .with_custom_metadata(json!("note"))
-            .with_metrics(BTreeMap::from([("loss".to_string(), 0.5)]));
-        context.save(root.path().join("1"), &vec![Array::scalar(3u8).unwrap()], &options).unwrap();
+        let model = Array::scalar(1u8).unwrap();
+        let entries = Checkpointables::new().with("model", context.handler(), &model);
+        context.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
 
-        let checkpoint = state_metadata(root.path().join("1")).unwrap();
-        assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
+        let checkpoint = checkpointable_metadata(&path, "model", context.handler()).unwrap();
+        assert_eq!(checkpoint.path(), &CheckpointPath::from(&path));
         assert_eq!(
-            checkpoint.metadata(),
-            &ParameterizedMetadata::new(
-                "test",
-                vec![ParameterMetadata::new(ParameterPath::root().index(0), DataType::U8, [])],
-            ),
+            checkpoint.metadata().parameters(),
+            &[ParameterMetadata::new(ParameterPath::root(), DataType::U8, [])],
         );
-        assert_eq!(checkpoint.custom_metadata(), &json!("note"));
-        assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
-        assert!(checkpoint.commit_timestamp_nanoseconds() >= Some(checkpoint.initialization_timestamp_nanoseconds()));
-
         assert_eq!(
-            state_metadata(root.path().join("2")),
-            Err(CheckpointError::UnfinalizedCheckpoint { path: root.path().join("2").display().to_string() }),
+            checkpointable_metadata(&path, "model/array", context.handler()),
+            Err(CheckpointError::InvalidArgument {
+                message: "`model/array` is not a valid checkpointable name, which must be a single path component"
+                    .to_string(),
+            }),
         );
+    }
 
-        // This checkpoint lists only `config`, so there is no `state` to inspect.
-        let (handler, config) = (JsonHandler::default(), json!({"layers": 2}));
-        let checkpointables = Checkpointables::new().with("config", &handler, &config);
-        Context::without_handler()
-            .save_checkpointables(root.path().join("3"), &checkpointables, &SaveOptions::new())
-            .unwrap();
+    #[test]
+    fn test_parameterized_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1");
+        let context = test_context();
+        let weights = Array::vector(vec![1.0f32, 2.0]).unwrap();
+        let entries = Checkpointables::new().with("weights", context.handler(), &weights);
+        context.save_checkpointables(&path, &entries, &SaveOptions::new()).unwrap();
 
+        let metadata = parameterized_metadata(&path, "weights").unwrap();
         assert_eq!(
-            state_metadata(root.path().join("3")),
+            metadata.into_metadata(),
+            ParameterizedMetadata::new("test", vec![ParameterMetadata::new(ParameterPath::root(), DataType::F32, [2])]),
+        );
+        assert_eq!(
+            parameterized_metadata(&path, "state"),
             Err(CheckpointError::MissingCheckpoint {
-                message: format!(
-                    "checkpoint `{}` has no checkpointable named `state`",
-                    root.path().join("3").display(),
-                ),
+                message: format!("checkpoint `{}` has no checkpointable named `state`", path.display()),
             }),
         );
     }

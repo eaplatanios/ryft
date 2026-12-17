@@ -1,11 +1,16 @@
-//! Inspect a checkpoint without reading its arrays.
+//! Inspect a checkpoint without loading its values.
 //!
-//! Use [`checkpointables_metadata`](crate::checkpointables_metadata) to see which named values a checkpoint contains
-//! and which handler saved each one. The query reads [`PersistedCheckpointMetadata`] from `_CHECKPOINT_METADATA`. To
-//! inspect the parameters in `state`, use [`state_metadata`](crate::state_metadata). It also reads `state/_METADATA`
-//! for the [`ParameterizedMetadata`] that describes the storage format and each parameter's path, shape and data type.
+//! To find out what a checkpoint contains, use [`checkpointables_metadata`](crate::checkpointables_metadata). It reads
+//! [`PersistedCheckpointMetadata`] from `_CHECKPOINT_METADATA` to list the saved names and the handler for each value.
 //!
-//! Both queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
+//! To inspect one entry, pass its name and a [`CheckpointableInspector`](crate::CheckpointableInspector)
+//! to [`checkpointable_metadata`](crate::checkpointable_metadata).
+//! [`Context::state_metadata`](crate::Context::state_metadata) uses the default handler for `state`. For a
+//! parameterized structure, [`parameterized_metadata`](crate::parameterized_metadata) can also read the entry's
+//! `_METADATA` file without a handler. It contains [`ParameterizedMetadata`] describing the storage format and each
+//! parameter's path, shape and data type.
+//!
+//! These queries check that the checkpoint is [finalized](CheckpointPath::is_checkpoint_finalized) and return
 //! [`CheckpointMetadata`] with the path, timestamps, metrics and custom metadata. For a training run,
 //! [`training::CheckpointMetadata`](crate::training::CheckpointMetadata) also identifies the step.
 //! [`training::RootMetadata`](crate::training::RootMetadata) describes the run as a whole.
@@ -28,7 +33,7 @@ pub const PARAMETERIZED_METADATA_FILE_NAME: &str = "_METADATA";
 
 /// A checkpoint's path, timestamps, metrics and custom metadata, together with any details requested by a query.
 ///
-/// [`state_metadata`](crate::state_metadata) supplies the [`ParameterizedMetadata`] for `state`.
+/// For a single entry, `M` is the inspector's metadata type, such as [`ParameterizedMetadata`] for a model.
 /// [`checkpointables_metadata`](crate::checkpointables_metadata) supplies a map from saved names to handler names.
 /// The [training history](crate::training::Checkpointer::checkpoints) uses `M = ()` because it needs neither.
 ///
@@ -441,7 +446,9 @@ impl ParameterizedMetadata {
     }
 
     /// Reads [`PARAMETERIZED_METADATA_FILE_NAME`] from the saved structure's `directory`. For a parameterized structure
-    /// saved with [`Context::save`](crate::Context::save), pass the checkpoint's `state` subdirectory.
+    /// saved with [`Context::save`](crate::Context::save), pass the checkpoint's `state` subdirectory. To also check
+    /// that the checkpoint is finalized and lists the entry, use
+    /// [`parameterized_metadata`](crate::parameterized_metadata).
     ///
     /// # Errors
     ///
