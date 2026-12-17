@@ -221,7 +221,7 @@ impl Storage {
     /// contraction. Doing that here avoids keeping full-precision expert masters during inference.
     fn upload(
         &self,
-        handler: &XlaArrayHandler<'_>,
+        handler: &XlaArrayHandler,
         path: &ParameterPath,
         array: HostArray,
     ) -> Result<Array, CheckpointError> {
@@ -317,7 +317,7 @@ fn step_inputs(
 /// Returns the logits of the final valid position of each row from a single full-sequence invocation.
 fn reference(
     session: &Session,
-    handler: &XlaArrayHandler<'_>,
+    handler: &XlaArrayHandler,
     configuration: &Inkling2Configuration,
     decoder: &Inkling2Decoder<Array>,
     rows: &[Vec<i32>],
@@ -661,7 +661,7 @@ impl GreedyBatch<'_> {
     fn validate(
         &self,
         session: &Session,
-        handler: &XlaArrayHandler<'_>,
+        handler: &XlaArrayHandler,
         candidate: &GreedyStep,
         ordinary: &Step,
         inputs: &StepInputs<Array>,

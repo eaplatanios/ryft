@@ -77,8 +77,18 @@ Both methods return an `AsyncResponse` once the worker starts. Call `response.re
 state or for the save to finish. If `response.result(Some(timeout))` times out, the worker keeps running and you can
 try again. Dropping the response waits for the worker and discards the result, including any error.
 
-A worker can outlive its caller, so the values it owns must be `Send` and `'static`. The host array examples here meet
-those requirements. With an `XlaArrayHandler` that borrows a session, use `save` and `load`.
+A worker can outlive its caller, so values sent to or from the worker must be `Send` and `'static`. Both host and XLA
+arrays meet these requirements. With the `xla` feature, `XlaArrayHandler::new(&session, mesh)` clones the session
+handle. The worker uses the same XLA client and compilation cache.
+
+If you pass `state.clone()` to `save_async`, the XLA arrays share their device buffers with the worker. A training step
+can request buffer donation so XLA can reuse input buffers for its outputs. Ryft skips donation for arrays whose buffers
+are still shared. The next step may then need space for both the saved state and its replacement, increasing peak device
+memory usage.
+
+If memory is tight, use `save` or wait for the worker before starting the next step. For `context.save_async`, call
+`response.result(None)?`. For `checkpointer.save_async`, call `checkpointer.wait()?`. A background load can allocate
+device buffers before you collect the result, so release any unneeded arrays before calling `load_async`.
 
 ## Saving and Loading Named Values
 
@@ -128,8 +138,9 @@ and `xla` also enables the XLA array handler and process barrier.
 ## Restoring Sharded Arrays
 
 Pass `XlaArrayHandler::new(&session, mesh)` to `Context::new` with either `SafetensorsFormat` or `ZarrFormat`. Set the
-sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Without
-a sharding, the handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
+sharding on each requested `ArrayType` or select it by parameter path with `XlaArrayHandler::with_shardings`. Background
+loads can call the same selector concurrently, so the closure must be `Send + Sync + 'static`. Without a sharding, the
+handler replicates the array. The mesh and sharding can differ from those used to save the checkpoint.
 
 Each process reads only the byte ranges needed by its devices. Local replicas share reads. For example, splitting a
 matrix by columns reads just the local columns of each row. The handler stages the data in host memory and waits for
@@ -146,9 +157,10 @@ plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 
-To save one checkpoint across processes, use the same path on shared storage and call `context.save` on every process.
-This excerpt assumes you already have a distributed XLA runtime, a session and a mesh. The barrier supplies the process
-index and count and gives each process up to ten minutes to wait for the others at each synchronization point.
+To save one checkpoint across processes, use the same path on shared storage and start the save on every process. This
+excerpt assumes you have a distributed XLA runtime, a session, a mesh and a training state of XLA arrays. The barrier
+supplies the process index and count and gives each process up to ten minutes to wait for the others at each
+synchronization point.
 
 ```rust
 let barrier = Arc::new(XlaProcessBarrier::new(runtime.clone()));
@@ -157,12 +169,16 @@ let processes = MultiprocessingOptions::new(barrier.process_index(), barrier.pro
     .with_barrier_timeout(Some(Duration::from_secs(600)));
 let context = Context::new(XlaArrayHandler::new(&session, mesh), Arc::new(SafetensorsFormat))
     .with_multiprocessing_options(processes);
-context.save(&path, &state, &SaveOptions::default())?;
+let mut response = context.save_async(&path, state.clone(), SaveOptions::new())?;
+
+// Prepare the next batch here. Wait before the next step so the worker releases its share of the device buffers.
+response.result(None)?;
 ```
 
-All processes must agree on the structure of the global state, the storage format and its options. Complete any pending
-reductions and resolve any manual variation within a slice before saving. Each distinct tile has one writer, even when
-several devices hold replicas. You can restore the checkpoint with a different mesh or on the host.
+All processes must agree on the order of saves, the structure of the global state, the storage format and its options.
+Complete any pending reductions and resolve any manual variation within a slice before saving. Each distinct tile has
+one writer, even when several devices hold replicas. You can restore the checkpoint with a different mesh or on the
+host.
 
 On a shared mount accessed through `LocalFileSystem`, each process writes its ranges directly into the safetensors file
 or Zarr chunks. The primary writes the metadata and publishes the checkpoint once all writers finish. This requires

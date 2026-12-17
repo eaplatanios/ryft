@@ -120,6 +120,10 @@
 //! that save with [`training::Checkpointer::wait`]. Deleting a checkpoint and saving several named values together are
 //! synchronous.
 //!
+//! With the `xla` feature, you can save a clone of the training state while the next step runs. The clone shares device
+//! buffers with that step. Ryft skips buffer donation for shared arrays, so overlapping the two operations can increase
+//! peak device memory usage.
+//!
 //! # Restoring on Different Devices
 //!
 //! A [`ParameterHandler`] determines how to move each parameter between storage and the backend. The default

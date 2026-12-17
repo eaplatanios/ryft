@@ -229,6 +229,9 @@ impl<H: ParameterHandler> Context<H> {
     /// Keep the response while training continues. Call [`AsyncResponse::result`] with `None` to wait for the outcome
     /// before reusing `path`. Dropping the response also waits but discards the result.
     ///
+    /// Cloning XLA arrays for the worker shares their device buffers. To keep those buffers eligible for donation,
+    /// wait for the save before passing the arrays to the next training step.
+    ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the thread cannot start. Once started, the worker reports save errors through

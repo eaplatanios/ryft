@@ -236,7 +236,7 @@ pub struct Inkling2Trainer<'o> {
     session: &'o Session,
 
     /// Handler that moves arrays between the host and the single device mesh on which the parameters live.
-    array_handler: XlaArrayHandler<'o>,
+    array_handler: XlaArrayHandler,
 
     /// Compiled training step.
     step: Box<dyn 'o + Fn(StepInputs<Array>) -> Result<StepOutputs<Array>, XlaError>>,
@@ -285,8 +285,8 @@ impl<'o> Inkling2Trainer<'o> {
         let optimizer_state = upload(&array_handler, optimizer_state)?;
         let decoder = upload(&array_handler, decoder)?;
 
-        // The parameters and the optimizer state of a step are replaced by its outputs, so their device buffers are
-        // donated to the step, which lets the device update them in place.
+        // The outputs replace the parameters and optimizer state. Request donation so the step can reuse any
+        // device buffers it owns exclusively.
         let donation = (
             decoder.parameter_structure().map_parameters(|_| true).map_err(XlaError::from)?,
             optimizer_state.parameter_structure().map_parameters(|_| true).map_err(XlaError::from)?,
@@ -360,12 +360,12 @@ impl<'o> Inkling2Trainer<'o> {
         self.state.as_ref().map(|(decoder, _)| decoder)
     }
 
-    /// Returns a [`Context`] that stores training state in `array_format`. It reads arrays back from the device when
-    /// saving and restores them into device buffers when loading. Use it to create the [`training::Checkpointer`] for
-    /// [`Self::save`] and [`Self::load`].
+    /// Returns a [`Context`] that uses the trainer's device mesh and `array_format` to save and restore training state.
+    /// The context owns a clone of the trainer's [`XlaArrayHandler`]. Use it to create the [`training::Checkpointer`]
+    /// for [`Self::save`] and [`Self::load`].
     #[inline]
-    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<XlaArrayHandler<'o>> {
-        Context::new(XlaArrayHandler::new(self.session, self.array_handler.mesh().clone()), array_format)
+    pub fn checkpoint_context(&self, array_format: Arc<dyn ArrayFormat>) -> Context<XlaArrayHandler> {
+        Context::new(self.array_handler.clone(), array_format)
     }
 
     /// Saves the training state as the checkpoint of the current step through `checkpointer`, whose policies decide
@@ -383,7 +383,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// the checkpoint cannot be saved.
     pub fn save(
         &self,
-        checkpointer: &mut training::Checkpointer<XlaArrayHandler<'o>>,
+        checkpointer: &mut training::Checkpointer<XlaArrayHandler>,
         loss: Option<f32>,
     ) -> Result<bool, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -410,7 +410,7 @@ impl<'o> Inkling2Trainer<'o> {
     /// that structure.
     pub fn load(
         &mut self,
-        checkpointer: &mut training::Checkpointer<XlaArrayHandler<'o>>,
+        checkpointer: &mut training::Checkpointer<XlaArrayHandler>,
         step: Option<u64>,
     ) -> Result<u64, Inkling2TrainingError> {
         let Some(state) = &self.state else {
@@ -470,7 +470,7 @@ impl<'o> Inkling2Trainer<'o> {
 
 /// Uploads the arrays of `structure` to the device mesh of `array_handler`, one at a time.
 fn upload<T: Parameterized<HostArray>>(
-    array_handler: &XlaArrayHandler<'_>,
+    array_handler: &XlaArrayHandler,
     structure: T,
 ) -> Result<T::To<Array>, CheckpointError>
 where

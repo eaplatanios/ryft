@@ -2,10 +2,9 @@
 //! feature.
 //!
 //! Give your [`Context`](crate::Context) an [`XlaArrayHandler`] and the same array format you would use for host
-//! arrays. The handler borrows a [`Session`] and supports only synchronous [`Context::save`](crate::Context::save) and
-//! [`Context::load`](crate::Context::load) calls. The [`Checkpoint`] stores each parameter as one logical array, so you
-//! can choose its sharding when you load it. For example, you can save a matrix split by rows and restore it split by
-//! columns. Each process reads just the ranges its devices need from each row.
+//! arrays. The [`Checkpoint`] stores each parameter as one logical array, so you can choose its sharding when you load
+//! it. For example, you can save a matrix split by rows and restore it split by columns. Each process reads just the
+//! ranges its devices need from each row.
 //!
 //! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
@@ -40,6 +39,15 @@ pub mod shards;
 
 /// A [`ParameterHandler`] that saves XLA [`Array`]s and restores them onto a [`DeviceMesh`].
 ///
+/// The handler keeps a clone of the [`Session`] handle. You can use [`Context::save_async`](crate::Context::save_async)
+/// and [`Context::load_async`](crate::Context::load_async) or their counterparts on
+/// [`Checkpointer`](crate::training::Checkpointer) even after dropping the original handle.
+///
+/// When you pass a clone of the training state to a background save, the worker shares the arrays' device buffers. Ryft
+/// skips [buffer donation](ryft_xla::CompilationOptions::with_donation_flags) for any array whose buffers are still
+/// shared. The next step may need fresh buffers for its outputs, increasing peak device memory usage. If memory is
+/// tight, wait for the save before starting that step or save synchronously.
+///
 /// # Restoring Arrays
 ///
 /// By default, XLA uses the sharding in the requested type or replicates the array if the type has none. Use
@@ -62,37 +70,42 @@ pub mod shards;
 /// array directly if each tile spans whole Zarr chunks. The default Zarr grid follows regular sharding along any
 /// combination of dimensions, including smaller tiles at the edges. Other arrays need space for one temporary copy on
 /// shared storage. Both save paths produce the same dense logical arrays for any mesh or backend.
-pub struct XlaArrayHandler<'s> {
+#[derive(Clone)]
+pub struct XlaArrayHandler {
     /// Session whose devices hold the arrays.
-    session: &'s Session,
+    session: Session,
 
     /// Devices that receive the restored shards.
     mesh: DeviceMesh,
 
     /// Chooses a runtime sharding for each parameter at load time.
-    shardings: Box<ShardingSelector<'s>>,
+    shardings: Arc<ShardingSelector>,
 
     /// Maximum number of bytes per chunk before and after data type conversion.
     chunk_byte_size: usize,
 }
 
-impl<'s> XlaArrayHandler<'s> {
-    /// Creates a handler that restores arrays on `mesh` using `session`. Arrays whose type has no sharding are
-    /// replicated across the mesh.
+impl XlaArrayHandler {
+    /// Creates a handler that restores arrays on `mesh`. It clones the `session` handle, sharing the same client,
+    /// compilation cache and effect scope. Arrays whose type has no sharding are replicated across the mesh by default.
     #[inline]
-    pub fn new(session: &'s Session, mesh: DeviceMesh) -> Self {
-        Self { session, mesh, shardings: Box::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
+    pub fn new(session: &Session, mesh: DeviceMesh) -> Self {
+        Self { session: session.clone(), mesh, shardings: Arc::new(|_, _| None), chunk_byte_size: 64 * 1024 * 1024 }
     }
 
     /// Uses `shardings` to choose a runtime [`Sharding`] from each parameter's [`ParameterPath`] and requested type.
-    /// For example, you can split large projection matrices across devices and replicate the biases.
+    /// For example, you can split large projection matrices across devices and replicate the biases. Clones of the
+    /// handler share the callback and may call it concurrently. Use a `move` closure to capture an owned sharding.
     ///
     /// Return [`None`] to let [`Array::from_host_reader`] use the type's sharding or replicate an unsharded array. A
     /// selected sharding must match any sharding in the type after [removing auto axes](Sharding::without_auto_axes)
     /// from the selection. A conflict fails the restore.
     #[inline]
-    pub fn with_shardings<F: 's + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>>(mut self, shardings: F) -> Self {
-        self.shardings = Box::new(shardings);
+    pub fn with_shardings<F>(mut self, shardings: F) -> Self
+    where
+        F: 'static + Send + Sync + Fn(&ParameterPath, &ArrayType) -> Option<Sharding>,
+    {
+        self.shardings = Arc::new(shardings);
         self
     }
 
@@ -110,10 +123,10 @@ impl<'s> XlaArrayHandler<'s> {
         self
     }
 
-    /// Returns the session that owns the restored arrays.
+    /// Returns the session handle the handler uses to restore arrays.
     #[inline]
-    pub fn session(&self) -> &'s Session {
-        self.session
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// Returns the mesh used for restores.
@@ -129,7 +142,7 @@ impl<'s> XlaArrayHandler<'s> {
     }
 }
 
-impl ParameterHandler for XlaArrayHandler<'_> {
+impl ParameterHandler for XlaArrayHandler {
     type Parameter = Array;
 
     #[inline]
@@ -153,7 +166,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
         } else {
             Cow::Owned(decode_logical_bytes(&host_type, array.storage_bytes())?)
         };
-        Array::from_host_buffer(self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes)
+        Array::from_host_buffer(&self.session, host_type.into_owned(), self.mesh.clone(), sharding, bytes)
             .map_err(|error| conversion_error(path, error))
     }
 
@@ -196,7 +209,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
         if stored == target {
             // Reuse the checkpoint's allocation for one span. For a strided shard, pass all ranges to the format so it
             // can combine adjacent reads in storage and gather directly into the upload buffer.
-            Array::from_host_chunk_reader(self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
+            Array::from_host_chunk_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |count, ranges| {
                 let mut ranges = ranges.map(byte_range).peekable();
                 let first = ranges.peek().unwrap();
                 let length = count * stored_width;
@@ -218,7 +231,7 @@ impl ParameterHandler for XlaArrayHandler<'_> {
                 let converted = array.convert_element_type(target)?.shared_storage_bytes().clone();
                 Ok(Arc::unwrap_or_clone(converted))
             };
-            Array::from_host_reader(self.session, r#type, self.mesh.clone(), sharding, limit, |range| {
+            Array::from_host_reader(&self.session, r#type, self.mesh.clone(), sharding, limit, |range| {
                 read(range).map_err(XlaError::custom)
             })
         }
@@ -324,7 +337,7 @@ impl ProcessBarrier for XlaProcessBarrier {
 
 /// Chooses a runtime [`Sharding`] from a [`ParameterPath`] and requested type. Returning [`None`] leaves placement to
 /// [`Array::from_host_reader`].
-type ShardingSelector<'s> = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + 's;
+type ShardingSelector = dyn Fn(&ParameterPath, &ArrayType) -> Option<Sharding> + Send + Sync;
 
 /// Reports a conversion or device transfer failure at `path` as a [`CheckpointError`].
 fn conversion_error<E: Display>(path: &ParameterPath, error: E) -> CheckpointError {
@@ -354,6 +367,7 @@ mod tests {
     use crate::metadata::read_json;
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
     use crate::tests::RecordingFileSystem;
+    use crate::training::{Checkpointer, CheckpointerOptions};
     use crate::{ArraySpecification, Context, LocalProcessBarrier, SaveOptions};
 
     use super::*;
@@ -409,6 +423,57 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn test_xla_array_handler_with_shardings_async() {
+        let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(options))
+            .build()
+            .unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh).with_shardings({
+            let sharding = sharding.clone();
+            move |_, _| Some(sharding.clone())
+        });
+
+        // The handler must keep the session alive even before any array holds a handle to it.
+        drop(session);
+        let host = HostArray::vector(vec![1i32, 2, 3, 4]).unwrap();
+        let state = handler.deserialize(&ParameterPath::root(), host.clone()).unwrap();
+        let structure = host.r#type().into_owned();
+        let timeout = Some(Duration::from_secs(10));
+        let formats: &[Arc<dyn ArrayFormat>] = &[
+            Arc::new(TestFormat),
+            #[cfg(feature = "safetensors")]
+            Arc::new(SafetensorsFormat),
+            #[cfg(feature = "zarr")]
+            Arc::new(ZarrFormat::new()),
+        ];
+        for format in formats {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("checkpoint");
+            let context = Context::new(handler.clone(), format.clone());
+            let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
+            assert_eq!(save.result(timeout), Ok(()));
+            let mut load = context.load_async(&path, structure.clone()).unwrap();
+            let restored = load.result(timeout).unwrap();
+            assert_eq!(restored.copy_to_host().unwrap(), host);
+            assert_eq!(restored.sharding(), &sharding);
+
+            // Selecting the latest step joins the save. The load owns everything it needs after the run closes.
+            let mut checkpointer =
+                Checkpointer::new(directory.path().join("run"), context, CheckpointerOptions::new()).unwrap();
+            assert_eq!(checkpointer.save_async(1, state.clone(), SaveOptions::new()), Ok(true));
+            let mut load = checkpointer.load_async(None, structure.clone()).unwrap();
+            checkpointer.close().unwrap();
+            let restored = load.result(timeout).unwrap();
+            assert_eq!(restored.copy_to_host().unwrap(), host);
+            assert_eq!(restored.sharding(), &sharding);
+        }
     }
 
     #[test]
@@ -551,7 +616,8 @@ mod tests {
                 let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
                     Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
-                assert_eq!(context.save(&path, &state, &SaveOptions::default()), Ok(()));
+                let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
+                assert_eq!(save.result(Some(Duration::from_secs(30))), Ok(()));
 
                 // Direct writes need no reads to assemble shared files or chunks. Only the safetensors header length
                 // needs a read.

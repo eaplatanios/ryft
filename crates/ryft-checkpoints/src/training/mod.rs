@@ -635,6 +635,9 @@ impl<H: ParameterHandler> Checkpointer<H> {
     /// once the thread starts. The worker owns the state until it finishes. If the step is skipped or startup fails,
     /// the call drops the state without starting a worker.
     ///
+    /// If you pass `state.clone()` for a model on XLA devices, Ryft skips buffer donation for arrays the worker still
+    /// shares. Call [`Self::wait`] before the next training step if you need to limit peak device memory usage.
+    ///
     /// Returns `Ok(false)` if `step` does not exceed the latest step or if the policy declines it and
     /// [`SaveOptions::force()`] is false. A single process can skip a step while the previous save runs. If the policy
     /// accepts the step, the caller waits for that save to finish. Processes that synchronize at barriers wait before
