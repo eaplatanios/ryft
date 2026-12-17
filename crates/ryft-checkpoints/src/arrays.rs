@@ -8,20 +8,20 @@
 //! dimension. For example, if a layer stacks the projections of many experts in one array, you can upload one expert's
 //! projection at a time without holding the whole stack in host memory.
 //!
-//! The `safetensors` feature provides `SafetensorsCheckpoint` and the `zarr` feature provides `ZarrCheckpoint`. Both
-//! expose the same logical bytes through [`Checkpoint::read_bytes`], even when an array spans several files.
+//! The `safetensors` feature provides `SafetensorsCheckpoint` and the `zarr` feature provides `ZarrCheckpoint`.
+//! Both expose the same logical bytes through [`Checkpoint::read_bytes`], even when an array spans several files.
+
+use std::ops::Range;
 
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
 use std::borrow::Cow;
-use std::ops::Range;
 
 use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, Parameter};
+
 #[cfg(any(feature = "safetensors", feature = "zarr", test))]
 use ryft_core::{Typed, decode_logical_bytes};
 
 use crate::CheckpointError;
-
-// TODO(eaplatanios): Review this module.
 
 /// Describes an array in a [`Checkpoint`] by name, element [`DataType`], shape and byte range. The range locates the
 /// array in the checkpoint's logical data section. A format that splits arrays across files can assign virtual ranges
@@ -109,25 +109,29 @@ impl ArrayDescriptor {
             array_byte_count(self.data_type, &self.shape).ok_or_else(|| "byte count overflows".to_string())?;
         if self.byte_count() != expected_byte_count {
             return Err(format!(
-                "byte range {start}..{end} holds {} bytes but `{}` elements of shape {:?} occupy \
-                 {expected_byte_count} bytes",
+                "byte range {}..{} holds {} bytes but `{}` elements of shape {:?} occupy {} bytes",
+                start,
+                end,
                 self.byte_count(),
                 self.data_type,
                 self.shape,
+                expected_byte_count,
             ));
         }
         Ok(())
     }
 
-    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer. Both
-    /// offsets are relative to the first byte of the array.
+    /// Checks that this array contains the requested range and returns its length if it fits in a host buffer.
+    /// Both offsets are relative to the first byte of the array.
     pub(crate) fn validate_read_range(&self, range: &Range<u64>) -> Result<usize, CheckpointError> {
         let Range { start, end } = *range;
         if start > end || end > self.byte_count() {
             return Err(CheckpointError::InvalidArray {
                 name: self.name.clone(),
                 message: format!(
-                    "byte range {start}..{end} is not within the {} bytes of the array",
+                    "byte range {}..{} is not within the {} bytes of the array",
+                    start,
+                    end,
                     self.byte_count(),
                 ),
             });
@@ -139,15 +143,16 @@ impl ArrayDescriptor {
                 message: format!("byte range {start}..{end} is too large for a host buffer"),
             });
         }
+
         Ok((end - start) as usize)
     }
 }
 
 /// Pairs a checkpoint array name with the [`ArrayType`] of the corresponding parameter.
 ///
-/// Converting an [`ArrayDescriptor`] to a specification keeps its name and uses its dense, static array type. Use
-/// [`Self::new`] when an importer decodes or converts the stored array to a different type. Importers, exporters and
-/// initializers can share one structure of specifications for the model.
+/// Converting an [`ArrayDescriptor`] to a specification keeps its name and uses its dense, static array type.
+/// Use [`Self::new`] when an importer decodes or converts the stored array to a different type. Importers, exporters
+/// and initializers can share one structure of specifications for the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArraySpecification {
     /// Name of the checkpoint array for this parameter.
@@ -177,6 +182,8 @@ impl ArraySpecification {
     }
 }
 
+impl Parameter for ArraySpecification {}
+
 impl From<&ArrayDescriptor> for ArraySpecification {
     #[inline]
     fn from(descriptor: &ArrayDescriptor) -> Self {
@@ -184,7 +191,7 @@ impl From<&ArrayDescriptor> for ArraySpecification {
     }
 }
 
-impl Parameter for ArraySpecification {}
+// TODO(eaplatanios): Review from here onwards.
 
 /// A collection of named arrays on durable storage.
 ///

@@ -98,3 +98,33 @@ impl CheckpointError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn test_checkpoint_error_from_io_error() {
+        let error = CheckpointError::from_io_error(Path::new("weights.safetensors"), io::Error::other("read failed"));
+        assert_eq!(
+            error,
+            CheckpointError::Io { path: "weights.safetensors".to_string(), message: "read failed".to_string() },
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_error_with_recovery() {
+        let source = CheckpointError::Io { path: "state".to_string(), message: "write failed".to_string() };
+        assert_eq!(source.clone().with_recovery(Ok(())), source);
+
+        let recovery = CheckpointError::Io { path: "state".to_string(), message: "cleanup failed".to_string() };
+        let error = source.clone().with_recovery(Err(recovery.clone()));
+        assert_eq!(error.source().unwrap().to_string(), source.to_string());
+        assert_eq!(error, CheckpointError::Recovery { source: Box::new(source), recovery: Box::new(recovery) });
+    }
+}
