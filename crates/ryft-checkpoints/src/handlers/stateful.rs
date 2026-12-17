@@ -47,7 +47,10 @@ impl<'o, T: ?Sized + StatefulCheckpointable> CheckpointableLoader<&'o mut T> for
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
 
     use super::*;
 
@@ -73,23 +76,27 @@ mod tests {
 
     #[test]
     fn test_stateful_handler_save() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
 
         assert_eq!(StatefulHandler.name(), "StatefulHandler");
         assert_eq!(StatefulHandler.save(&directory, &Counter(7), &MultiprocessingOptions::default()), Ok(()));
-        assert_eq!(std::fs::read_to_string(temporary.path().join("counter")).unwrap(), "7");
 
-        // A secondary process skips the call even if its local counter differs.
-        let other = CheckpointPath::from(temporary.path().join("other"));
-        other.create_directory().unwrap();
-        assert_eq!(StatefulHandler.save(&other, &Counter(8), &MultiprocessingOptions::new(1, 2).unwrap()), Ok(()));
-        assert_eq!(other.list(), Ok(Vec::new()));
+        // A secondary process must leave the primary's counter intact.
+        let secondary = MultiprocessingOptions::new(1, 2).unwrap();
+        assert_eq!(StatefulHandler.save(&directory, &Counter(8), &secondary), Ok(()));
+        assert_eq!(fs::read_to_string(temporary.path().join("counter")).unwrap(), "7");
+
+        let missing = directory.join("missing");
+        assert!(matches!(
+            StatefulHandler.save(&missing, &Counter(8), &MultiprocessingOptions::default()),
+            Err(CheckpointError::Io { path, .. }) if path == missing.join("counter").to_string(),
+        ));
     }
 
     #[test]
     fn test_stateful_handler_load() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         StatefulHandler.save(&directory, &Counter(7), &MultiprocessingOptions::default()).unwrap();
 
@@ -98,7 +105,7 @@ mod tests {
         assert_eq!(counter, Counter(7));
 
         // The caller needs the path and parse error from the counter to diagnose a corrupt file.
-        std::fs::write(temporary.path().join("counter"), "seven").unwrap();
+        fs::write(temporary.path().join("counter"), "seven").unwrap();
         assert_eq!(
             StatefulHandler.load(&directory, &mut counter),
             Err(CheckpointError::InvalidFile {

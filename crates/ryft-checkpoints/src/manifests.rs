@@ -6,8 +6,8 @@
 //! Use [`Manifest::validate_file`] to check a local download against the recorded size and, when available, SHA-256
 //! digest. Without a digest, a change that preserves the file size can go undetected.
 //!
-//! After opening the [`Checkpoint`], call [`Manifest::validate_checkpoint`] before importing the parameters. It checks
-//! the complete array table by name, including each array's data type, shape and byte range, without reading the
+//! After opening the [`ArrayCheckpoint`], call [`Manifest::validate_checkpoint`] before importing the parameters. It
+//! checks the complete array table by name, including each array's data type, shape and byte range, without reading the
 //! elements. For example, swapping two dimensions can leave the byte count unchanged but still fail the shape check.
 
 use std::collections::HashSet;
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::arrays::{data_type_from_tag, data_type_tag};
-use crate::{ArrayDescriptor, Checkpoint, CheckpointError};
+use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
@@ -172,7 +172,7 @@ impl Manifest {
     pub fn from_checkpoint<N: Into<String>, R: Into<String>>(
         repository: N,
         revision: R,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
     ) -> Self {
         Self::new(repository, revision).with_arrays(checkpoint.arrays().to_vec())
     }
@@ -283,7 +283,7 @@ impl Manifest {
     /// Returns [`CheckpointError::InvalidManifest`] for duplicate file paths or array names, or for an invalid recorded
     /// byte range. [`CheckpointError::ManifestMismatch`] identifies the first missing or different array in manifest
     /// order. If all recorded arrays match, it identifies the first extra array in checkpoint order.
-    pub fn validate_checkpoint(&self, checkpoint: &dyn Checkpoint) -> Result<(), CheckpointError> {
+    pub fn validate_checkpoint(&self, checkpoint: &dyn ArrayCheckpoint) -> Result<(), CheckpointError> {
         let recorded = self.validate_names()?;
         for expected in &self.arrays {
             validate_byte_range(expected)?;
@@ -548,7 +548,7 @@ mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_manifest_from_checkpoint() {
-        let checkpoint: &dyn Checkpoint = &test_checkpoint();
+        let checkpoint: &dyn ArrayCheckpoint = &test_checkpoint();
         let manifest = Manifest::from_checkpoint("organization/model", "0123abcd", checkpoint);
         assert_eq!(manifest.arrays(), checkpoint.arrays());
         assert_eq!(manifest.files(), &[]);

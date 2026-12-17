@@ -6,9 +6,9 @@
 //! parameter names in write order under `ryft.arrays`.
 //!
 //! [`ZarrCheckpoint::open`] reads the metadata and builds an index in that order. To restore just a few rows, call
-//! [`Checkpoint::read_leading`] with the array name and the range of rows. The reader locates the bytes in the [chunk
-//! grid](#chunks) and reads only the chunks that intersect the range. A missing chunk causes an error when a read needs
-//! it, even if opening the group succeeded.
+//! [`ArrayCheckpoint::read_leading`] with the array name and the range of rows. The reader locates the bytes in the
+//! [chunk grid](#chunks) and reads only the chunks that intersect the range. A missing chunk causes an error when a
+//! read needs it, even if opening the group succeeded.
 //!
 //! # Chunks
 //!
@@ -82,14 +82,14 @@
 //!
 //! Each [`ArrayDescriptor`] has a virtual byte range as if the arrays occupied a single file in listing order. For
 //! example, if a three-byte vector occupies `0..3`, an eight-byte scalar that follows it occupies `3..11`. Offsets
-//! passed to [`Checkpoint::read_bytes`] are relative to the named array, so use `0..8` to read the scalar.
+//! passed to [`ArrayCheckpoint::read_bytes`] are relative to the named array, so use `0..8` to read the scalar.
 //!
 //! One contiguous run in a chunk takes one request. When rows of a logical range alternate between chunks, the reader
 //! groups rows from each chunk into bounded reads and copies them into logical order. Separate calls share no cache.
 //!
-//! [`Checkpoint::read_ranges_into`] can also combine strided rows that follow one another in a chunk. It reads across
-//! padding only if the padded rows fit in the remaining destination, then removes the padding in place. Neither read
-//! path combines rows if the resulting read would contain more padding than data.
+//! [`ArrayCheckpoint::read_ranges_into`] can also combine strided rows that follow one another in a chunk. It reads
+//! across padding only if the padded rows fit in the remaining destination, then removes the padding in place. Neither
+//! read path combines rows if the resulting read would contain more padding than data.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -108,7 +108,7 @@ use crate::filesystems::read_buffer;
 use crate::formats::{validate_shard_write, write_chunks};
 use crate::metadata::read_json;
 use crate::{
-    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, FileWriter,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileWriter,
     MultiprocessingOptions, ShardWriter, SharedFileWriter,
 };
 
@@ -373,7 +373,7 @@ impl ArrayFormat for ZarrFormat {
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -394,14 +394,14 @@ impl ArrayFormat for ZarrFormat {
         Box::new(writer).finish()
     }
 
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError> {
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
         Ok(Box::new(ZarrCheckpoint::open(directory)?))
     }
 }
 
 /// Reads arrays on demand from a Zarr v3 group on any [`FileSystem`](crate::FileSystem).
 ///
-/// Open a group written by [`ZarrFormat`] or a compatible writer with [`Self::open`]. The [`Checkpoint`] keeps the
+/// Open a group written by [`ZarrFormat`] or a compatible writer with [`Self::open`]. The [`ArrayCheckpoint`] keeps the
 /// group's location and array metadata. It reads only the chunks needed for each request. See the [module
 /// documentation](self#byte-ranges) for how the descriptors' virtual byte ranges relate to stored chunks.
 #[derive(Clone, Debug)]
@@ -505,7 +505,7 @@ impl ZarrCheckpoint {
     }
 }
 
-impl Checkpoint for ZarrCheckpoint {
+impl ArrayCheckpoint for ZarrCheckpoint {
     #[inline]
     fn arrays(&self) -> &[ArrayDescriptor] {
         &self.arrays
@@ -1337,6 +1337,16 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
+    /// Replaces a group or array document and checks which file the reader reports.
+    fn check_invalid_document(directory: &CheckpointPath, path: &CheckpointPath, document: &Value, expected: &str) {
+        path.write(&document_bytes(document)).unwrap();
+        assert!(matches!(
+            ZarrCheckpoint::open(directory),
+            Err(CheckpointError::InvalidFile { path: source, message })
+                if source == path.to_string() && message == expected,
+        ));
+    }
+
     /// Replaces the default grid with chunks split along both inner dimensions and keys separated by dots. The value 99
     /// marks padding so any padding that reaches the result differs from the original values.
     fn write_multidimensional_grid(directory: &CheckpointPath) -> Array {
@@ -1365,11 +1375,30 @@ mod tests {
     fn test_zarr_format_new() {
         assert_eq!(ZarrFormat::new(), ZarrFormat::default());
         assert_eq!(ZarrFormat::new().chunk_byte_size(), None);
-        assert_eq!(ZarrFormat::new().with_chunk_byte_size(Some(8)).chunk_byte_size(), Some(8));
         assert_eq!(ZarrFormat::new().write_concurrency(), DEFAULT_WRITE_CONCURRENCY);
+        assert_eq!(ZarrFormat::new().name(), "zarr");
+    }
+
+    #[test]
+    fn test_zarr_format_with_chunk_byte_size() {
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
+        assert_eq!(format.chunk_byte_size(), Some(8));
+        assert_eq!(format.with_chunk_byte_size(None), ZarrFormat::new());
+    }
+
+    #[test]
+    fn test_zarr_format_with_write_concurrency() {
         assert_eq!(ZarrFormat::new().with_write_concurrency(4).write_concurrency(), 4);
         assert_eq!(ZarrFormat::new().with_write_concurrency(0).write_concurrency(), 1);
-        assert_eq!(ZarrFormat::new().name(), "zarr");
+    }
+
+    #[test]
+    fn test_zarr_format_distributed_write_key() {
+        let format = ZarrFormat::new().with_chunk_byte_size(Some(8));
+        let key = format.distributed_write_key();
+        assert_ne!(key, ZarrFormat::new().distributed_write_key());
+        assert_ne!(key, format.with_chunk_byte_size(Some(4)).distributed_write_key());
+        assert_eq!(key, format.with_write_concurrency(1).distributed_write_key());
     }
 
     #[test]
@@ -1382,15 +1411,24 @@ mod tests {
         let shared = directory.join("shared");
         let mut writer =
             ZarrFormat::new().shard_writer(&shared, &arrays, &|_| Some(vec![2, 2]), true).unwrap().unwrap();
+        assert_eq!(writer.chunk_shape(0), None);
         assert_eq!(writer.write_at(0, 0, &[1, 2, 3, 4, 5, 6]), Ok(()));
         assert_eq!(writer.finish(), Ok(()));
         assert_eq!(shared.join("rows/c/0/0").size(), Ok(6));
 
-        // The first write crosses a chunk boundary. The peer fills the gaps in reverse order, reopening the first chunk
-        // without truncating it. Only the writer of the final element supplies padding.
+        // An invalid write spanning two chunks must leave even the first chunk untouched.
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
         let mut first = format.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
         let mut second = format.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
+        assert!(matches!(
+            first.write_at(0, 3, &[9; 4]),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "write of length 4 at byte offset 3 exceeds array 0 of size 6",
+        ));
+        assert_eq!(directory.join("rows/c").exists(), Ok(false));
+
+        // The peer fills the gaps in reverse order, reopening the first chunk without truncating it. Only the writer
+        // of the final element supplies padding.
         assert_eq!(first.write_at(0, 2, &[3, 4, 5]), Ok(()));
         assert_eq!(first.finish(), Ok(()));
         assert_eq!(second.write_at(0, 5, &[6]), Ok(()));
@@ -1505,9 +1543,8 @@ mod tests {
             Some(&json!([2, 3])),
         );
 
-        let bytes = |values: &[u16]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
-        assert_eq!(std::fs::read(node.join("c").join("0").join("0")).unwrap(), bytes(&[1, 2, 3, 4, 5, 6]));
-        assert_eq!(std::fs::read(node.join("c").join("1").join("0")).unwrap(), bytes(&[7, 8, 9, 0, 0, 0]));
+        assert_eq!(directory.join("rows/c/0/0").read(), Ok(vec![1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]));
+        assert_eq!(directory.join("rows/c/1/0").read(), Ok(vec![7, 0, 8, 0, 9, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!node.join("c").join("2").exists());
 
         // The extra row on disk must never appear in the restored matrix.
@@ -1626,7 +1663,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            write(ZarrFormat::new(), &directory, &[("W", scalar.clone()), ("w", scalar)]),
+            write(ZarrFormat::new(), &directory, &[("W", scalar.clone()), ("w", scalar.clone())]),
             Err(CheckpointError::InvalidArray {
                 name: "w".to_string(),
                 message: "array name is used more than once, or differs from another array name only in case"
@@ -1644,6 +1681,17 @@ mod tests {
                 message: "data type `f4e2m1fn` has neither a Zarr name nor a data type tag".to_string(),
             }),
         );
+        assert!(directory.list().unwrap().is_empty());
+
+        // A valid specification can still receive the wrong type from the producer.
+        let specifications = [ArraySpecification::new("step", ArrayType::scalar(DataType::I32))];
+        assert!(matches!(
+            ZarrFormat::new().write(&directory, &specifications, &mut |_| Ok(Cow::Borrowed(&scalar))),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "step"
+                    && message == "the produced array has type `u8[]` but its specification has type `i32[]`",
+        ));
+        assert_eq!(directory.join("step/c").exists(), Ok(false));
     }
 
     #[test]
@@ -1729,14 +1777,16 @@ mod tests {
         let filesystem = Arc::new(RecordingFileSystem::default());
         let source = CheckpointPath::new(filesystem.clone(), temporary.path().join("source"));
         let step = Array::scalar(7u16).unwrap();
+        let empty = Array::vector::<u8>(vec![]).unwrap();
         let rows = Array::matrix(3, 2, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
-        write(ZarrFormat::new(), &source, &[("step", step.clone()), ("rows", rows.clone())]).unwrap();
+        let arrays = [("step", step.clone()), ("empty", empty.clone()), ("rows", rows.clone())];
+        write(ZarrFormat::new(), &source, &arrays).unwrap();
         let checkpoint = ZarrCheckpoint::open(&source).unwrap();
         let directory = CheckpointPath::from(temporary.path().join("group"));
         let format = ZarrFormat::new().with_chunk_byte_size(Some(4));
 
-        // Chunk ownership rotates across arrays. Process zero takes the scalar and the padded final chunk even though
-        // the primary has not created any metadata yet.
+        // Chunk ownership rotates across arrays, skipping the empty array. Process zero takes the scalar and the padded
+        // final chunk before the primary writes the metadata.
         let first = MultiprocessingOptions::new(0, 2).unwrap().with_primary_process(Some(1)).unwrap();
         assert_eq!(format.write_from_checkpoint(&directory, &checkpoint, 2, &first), Ok(()));
         assert!(!directory.join(ZARR_METADATA_FILE_NAME).exists().unwrap());
@@ -1750,6 +1800,15 @@ mod tests {
         assert_eq!(filesystem.take_reads(), vec![(chunk.clone(), 0..2), (chunk, 2..4)]);
         let restored = ZarrCheckpoint::open(&directory).unwrap();
         assert_eq!(restored.read("step"), Ok(step));
+        assert_eq!(restored.read("empty"), Ok(empty));
+        assert_eq!(restored.read("rows"), Ok(rows.clone()));
+
+        // With independent directories each process must write every chunk.
+        let independent = first.with_primary_process(None).unwrap();
+        let local = CheckpointPath::local(temporary.path().join("local"));
+        assert_eq!(format.write_from_checkpoint(&local, &checkpoint, 2, &independent), Ok(()));
+        let restored = format.open(&local).unwrap();
+        assert_eq!(restored.arrays(), checkpoint.arrays());
         assert_eq!(restored.read("rows"), Ok(rows));
     }
 
@@ -1787,18 +1846,22 @@ mod tests {
         #[cfg(unix)]
         directory.join("a%5Cb").rename(&directory.join(r"a\b")).unwrap();
 
-        // A duplicate would hide one of the arrays in the name index.
         let group = directory.join("zarr.json");
         let mut metadata = document(group.path());
-        metadata["attributes"]["ryft"]["arrays"] = json!([r"a\b", r"a\b"]);
-        group.write(&document_bytes(&metadata)).unwrap();
-        assert_eq!(
-            ZarrCheckpoint::open(&directory).map(|_| ()),
-            Err(CheckpointError::InvalidFile {
-                path: group.to_string(),
-                message: r"array name `a\b` appears more than once".to_string(),
-            }),
+        check_invalid_document(
+            &directory,
+            &group,
+            &json!({"zarr_format": 2, "node_type": "group"}),
+            "the document does not describe a Zarr v3 group",
         );
+
+        // A malformed name table must fail even when the directory listing could supply the names.
+        metadata["attributes"]["ryft"]["arrays"] = json!("rate");
+        check_invalid_document(&directory, &group, &metadata, "attribute `ryft.arrays` must be an array");
+        metadata["attributes"]["ryft"]["arrays"] = json!(["rate", 0]);
+        check_invalid_document(&directory, &group, &metadata, "attribute `ryft.arrays` must hold strings");
+        metadata["attributes"]["ryft"]["arrays"] = json!([r"a\b", r"a\b"]);
+        check_invalid_document(&directory, &group, &metadata, r"array name `a\b` appears more than once");
 
         // Without the group index, recover the first name from its array metadata. Remove the second array's name too
         // so the reader must preserve the literal percent sign in its directory name.
@@ -1810,8 +1873,10 @@ mod tests {
         metadata["attributes"] = json!({});
         path.write(&document_bytes(&metadata)).unwrap();
         node.rename(&directory.join("rate%")).unwrap();
+        directory.join("notes").write(b"ignored").unwrap();
 
         let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
+        assert_eq!(checkpoint.arrays().iter().map(ArrayDescriptor::name).collect::<Vec<_>>(), [r"a\b", "rate%"]);
         assert_eq!(checkpoint.read(r"a\b"), Ok(Array::scalar(1u8).unwrap()));
         assert_eq!(checkpoint.read("rate%"), Ok(Array::scalar(2u8).unwrap()));
     }
@@ -1821,40 +1886,60 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         write(ZarrFormat::new(), &directory, &[("a", Array::vector(vec![1u8, 2]).unwrap())]).unwrap();
-        let metadata = temporary.path().join("a").join("zarr.json");
-        let original = document(&metadata);
+        let metadata = directory.join("a/zarr.json");
+        let original = document(metadata.path());
 
-        // Both malformed JSON and an unsupported codec should identify the offending metadata document.
-        std::fs::write(&metadata, "{").unwrap();
+        metadata.write(b"{").unwrap();
         assert!(matches!(
             ZarrCheckpoint::open(&directory),
-            Err(CheckpointError::InvalidFile { path, .. }) if path == metadata.display().to_string(),
+            Err(CheckpointError::InvalidFile { path, .. }) if path == metadata.to_string(),
         ));
 
-        let mut compressed = original.clone();
-        compressed["codecs"] = json!([{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "zstd"}]);
-        std::fs::write(&metadata, serde_json::to_vec(&compressed).unwrap()).unwrap();
-        assert_eq!(
-            ZarrCheckpoint::open(&directory).map(|_| ()),
-            Err(CheckpointError::InvalidFile {
-                path: metadata.display().to_string(),
-                message: "unsupported codec `zstd`".to_string(),
-            }),
+        check_invalid_document(
+            &directory,
+            &metadata,
+            &json!({"zarr_format": 3, "node_type": "group"}),
+            "the document does not describe a Zarr v3 array",
         );
 
+        // Raw bits need a tag whose storage width agrees with the declared width.
+        let mut raw = original.clone();
+        raw["data_type"] = json!("r16");
+        check_invalid_document(&directory, &metadata, &raw, "raw data type `r16` needs the attribute `ryft.data_type`");
+        raw["attributes"]["ryft"]["data_type"] = json!("F8_E4M3");
+        check_invalid_document(
+            &directory,
+            &metadata,
+            &raw,
+            "raw data type `r16` does not match the data type tag `F8_E4M3`",
+        );
+
+        // The reader cannot locate bytes in a grid with a zero chunk extent.
         let mut malformed = original.clone();
-        malformed["storage_transformers"] = json!({});
-        std::fs::write(&metadata, document_bytes(&malformed)).unwrap();
-        assert_eq!(
-            ZarrCheckpoint::open(&directory).map(|_| ()),
-            Err(CheckpointError::InvalidFile {
-                path: metadata.display().to_string(),
-                message: "storage transformers are not supported".to_string(),
-            }),
+        malformed["chunk_grid"]["configuration"]["chunk_shape"] = json!([0]);
+        check_invalid_document(
+            &directory,
+            &metadata,
+            &malformed,
+            "the chunk shape must have one positive extent per dimension",
         );
 
-        // Opening reads only metadata. The missing chunk should surface when the caller requests its data.
-        std::fs::write(&metadata, serde_json::to_vec(&original).unwrap()).unwrap();
+        // Direct range reads require a single little-endian bytes codec and no storage transformers.
+        let mut transformed = original.clone();
+        transformed["storage_transformers"] = json!({});
+        check_invalid_document(&directory, &metadata, &transformed, "storage transformers are not supported");
+        let mut encoded = original;
+        encoded["codecs"] = json!([{"name": "bytes"}, {"name": "zstd"}]);
+        check_invalid_document(&directory, &metadata, &encoded, "unsupported codec `zstd`");
+        encoded["codecs"] = json!([]);
+        check_invalid_document(&directory, &metadata, &encoded, "exactly one `bytes` codec is supported");
+        encoded["codecs"] = json!([{"name": "bytes", "configuration": {"endian": "big"}}]);
+        check_invalid_document(&directory, &metadata, &encoded, "the `bytes` codec must use little-endian byte order");
+
+        // Single-byte elements need no byte order. The separator defaults to `/`, and missing chunks fail on read.
+        encoded["codecs"] = json!([{"name": "bytes"}]);
+        encoded["chunk_key_encoding"] = json!({"name": "default"});
+        metadata.write(&document_bytes(&encoded)).unwrap();
         let chunk = temporary.path().join("a").join("c").join("0");
         std::fs::remove_file(&chunk).unwrap();
         let checkpoint = ZarrCheckpoint::open(&directory).unwrap();
@@ -1875,14 +1960,7 @@ mod tests {
 
         // An array can fit even though its padded chunk does not. Reject the overflow before any chunk reads.
         metadata["chunk_grid"]["configuration"]["chunk_shape"] = json!([1u64 << 62]);
-        path.write(&document_bytes(&metadata)).unwrap();
-        assert_eq!(
-            ZarrCheckpoint::open(&directory).map(|_| ()),
-            Err(CheckpointError::InvalidFile {
-                path: path.to_string(),
-                message: "chunk byte count overflows".to_string()
-            }),
-        );
+        check_invalid_document(&directory, &path, &metadata, "chunk byte count overflows");
     }
 
     #[test]
@@ -1989,10 +2067,13 @@ mod tests {
 
         // A different sharding may request ranges spanning multiple chunks.
         read(&[2..14, 16..16, 41..53]);
-        assert_eq!(
-            checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 11]),
-            Err(invalid_read_length())
-        );
+
+        // The destination must match the entire request even when the reads can be combined.
+        let mismatch = Err(CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        });
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 11]), mismatch);
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut [0..6, 10..16].into_iter(), &mut [0; 13]), mismatch);
     }
 
     #[test]

@@ -264,6 +264,8 @@ enum NameMapping {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::ptr;
+
     use pretty_assertions::assert_eq;
 
     use crate::formats::tests::TestFormat;
@@ -284,24 +286,43 @@ pub(crate) mod tests {
             format!("{options:?}"),
             "ParameterizedOptions { partial_load: false, convert_data_types: false, renamed: false }",
         );
+    }
 
-        let options = options.with_partial_load(true).with_data_type_conversion(true);
+    #[test]
+    fn test_parameterized_options_with_partial_load() {
+        let options = ParameterizedOptions::new().with_partial_load(true);
         assert!(options.partial_load());
+        assert!(!options.convert_data_types());
+        assert!(!options.with_partial_load(false).partial_load());
+    }
+
+    #[test]
+    fn test_parameterized_options_with_data_type_conversion() {
+        let options = ParameterizedOptions::new().with_data_type_conversion(true);
+        assert!(!options.partial_load());
         assert!(options.convert_data_types());
+        assert!(!options.with_data_type_conversion(false).convert_data_types());
+    }
+
+    #[test]
+    fn test_parameterized_options_with_names() {
+        let options = ParameterizedOptions::new().with_prefix("$.0").with_names(|path| format!("model/{path}"));
+        assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "model/$.weight");
+        assert!(options.allows_shared_arrays());
+    }
+
+    #[test]
+    fn test_parameterized_options_with_prefix() {
+        let options = ParameterizedOptions::new().with_names(|_| "shared".to_string()).with_prefix("$.0");
+        assert_eq!(options.array_name(&ParameterPath::root()), "$.0");
+        assert_eq!(options.array_name(&ParameterPath::root().field("weight")), "$.0.weight");
+        assert!(!options.allows_shared_arrays());
     }
 
     #[test]
     fn test_parameterized_options_array_name() {
-        let path = ParameterPath::root().field("weight");
-        let options = ParameterizedOptions::new();
-        assert_eq!(options.array_name(&path), "$.weight");
-
-        let options = options.with_prefix("$.0");
-        assert_eq!(options.array_name(&ParameterPath::root()), "$.0");
-        assert_eq!(options.array_name(&path), "$.0.weight");
-
-        let options = options.with_names(|path| format!("model/{path}"));
-        assert_eq!(options.array_name(&path), "model/$.weight");
+        let path = ParameterPath::root().tuple_index(1).index(0).field("weight");
+        assert_eq!(ParameterizedOptions::new().array_name(&path), "$.1[0].weight");
     }
 
     #[test]
@@ -315,11 +336,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_context_with_parameterized_options() {
+        let options = ParameterizedOptions::new().with_partial_load(true).with_prefix("$.1");
+        let context = test_context().with_parameterized_options(options);
+        assert!(context.parameterized_options().partial_load());
+        assert_eq!(context.parameterized_options().array_name(&ParameterPath::root()), "$.1");
+    }
+
+    #[test]
     fn test_context_with_array_format() {
         let format: Arc<dyn ArrayFormat> = Arc::new(TestFormat);
         let context = test_context().with_array_format(format.clone());
-        assert!(std::ptr::addr_eq(context.array_format(), format.as_ref()));
-        assert!(std::ptr::addr_eq(context.parameterized_handler().format(), format.as_ref()));
+        assert!(ptr::addr_eq(context.array_format(), format.as_ref()));
     }
 
     #[test]
@@ -336,13 +364,30 @@ pub(crate) mod tests {
 
     #[test]
     fn test_context_parameterized_handler() {
-        let context = test_context().with_parameterized_options(ParameterizedOptions::new().with_partial_load(true));
-        assert!(context.parameterized_handler().options().partial_load());
+        let context = test_context();
+        let handler = context.parameterized_handler();
+        assert_eq!(handler.parameter_handler(), context.parameter_handler());
+        assert!(ptr::addr_eq(handler.format(), context.array_format()));
+        assert!(ptr::eq(handler.options(), context.parameterized_options()));
     }
 
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_context_default() {
         assert_eq!(Context::default().array_format().name(), "safetensors");
+    }
+
+    #[test]
+    fn test_context_debug() {
+        let context = test_context().with_atomicity(Atomicity::CommitFile);
+        assert_eq!(
+            format!("{context:?}"),
+            concat!(
+                "Context { parameter_handler: HostArrayHandler, parameterized_options: ParameterizedOptions { ",
+                "partial_load: false, convert_data_types: false, renamed: false }, array_format: \"test\", ",
+                "multiprocessing_options: MultiprocessingOptions { process_index: 0, process_count: 1, ",
+                "primary_process: Some(0), barrier: None, barrier_timeout: None }, atomicity: Some(CommitFile) }",
+            ),
+        );
     }
 }

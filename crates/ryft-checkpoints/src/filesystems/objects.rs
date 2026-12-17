@@ -509,28 +509,47 @@ pub(crate) mod tests {
         assert_eq!(filesystem.prefix(), "");
         assert!(!filesystem.supports_atomic_rename());
         assert!(Arc::ptr_eq(filesystem.store(), &store));
+        assert_eq!(
+            format!("{filesystem:?}"),
+            format!("ObjectStoreFileSystem {{ store: {store:?}, prefix: {:?} }}", ObjectPath::ROOT),
+        );
+        assert_eq!(filesystem.exists(Path::new("")), Ok(true));
+        assert_eq!(filesystem.is_directory(Path::new("")), Ok(true));
     }
 
     #[test]
     fn test_object_store_file_system_with_prefix() {
         let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap().with_prefix("a/b").unwrap();
         assert_eq!(filesystem.prefix(), "a/b");
-        assert_eq!(filesystem.key(Path::new("a%b")).unwrap().as_ref(), "a/b/a%25b");
+        assert_eq!(filesystem.key(Path::new("/./a%b")).unwrap().as_ref(), "a/b/a%25b");
 
+        let error = ObjectPath::parse("a//b").unwrap_err();
         assert!(matches!(
             filesystem.with_prefix("a//b"),
             Err(CheckpointError::InvalidArgument { message })
-                if message.starts_with("`a//b` is not a valid object key prefix: "),
+                if message == format!("`a//b` is not a valid object key prefix: {error}"),
         ));
     }
 
     #[test]
     fn test_object_store_file_system_list() {
         check_file_system_list(&test_object_store_root());
+    }
 
-        // Neither an encoded slash nor an encoded parent reference names a single child.
-        assert_eq!(decode_name("a%2Fb"), None);
-        assert_eq!(decode_name("%2E%2E"), None);
+    #[test]
+    fn test_object_store_file_system_list_unrepresentable_keys() {
+        let filesystem = ObjectStoreFileSystem::new(Arc::new(InMemory::new())).unwrap();
+        let directory = Path::new("run");
+
+        // Another client can write keys that cannot round-trip through a child name. Cleanup still removes them.
+        let key = ObjectPath::parse("run/a%2Fb").unwrap();
+        filesystem.block_on(filesystem.store().put(&key, PutPayload::default())).unwrap();
+        let parent = ObjectPath::parse("run/%2E%2E").unwrap();
+        filesystem.block_on(filesystem.store().put(&parent, PutPayload::default())).unwrap();
+        assert_eq!(filesystem.is_directory(directory), Ok(true));
+        assert_eq!(filesystem.list(directory), Ok(Vec::new()));
+        assert_eq!(filesystem.remove(directory), Ok(()));
+        assert_eq!(filesystem.exists(directory), Ok(false));
     }
 
     #[test]
@@ -545,16 +564,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_object_store_file_system_remove_missing() {
+    fn test_object_store_file_system_remove() {
+        let root = test_object_store_root();
+        let step = root.join("2");
+        step.write(b"data").unwrap();
+        step.join("state").write(b"item").unwrap();
+        root.join("20").write(b"other").unwrap();
+
+        // An object and a directory can have the same name. Both must disappear, leaving adjacent keys intact.
+        assert_eq!(root.list(), Ok(vec!["2".to_string(), "20".to_string()]));
+        assert_eq!(step.remove(), Ok(()));
+        assert_eq!(root.list(), Ok(vec!["20".to_string()]));
         assert_eq!(
-            test_object_store_root().join("2").remove(),
-            Err(CheckpointError::Io { path: "run/2".to_string(), message: "no such file or directory".to_string() }),
+            step.remove(),
+            Err(CheckpointError::Io { path: step.to_string(), message: "no such file or directory".to_string() }),
         );
     }
 
     #[test]
     fn test_object_store_file_system_rename() {
-        check_file_system_rename(&test_object_store_root());
+        let root = test_object_store_root();
+        check_file_system_rename(&root);
+
+        let missing = root.join("missing");
+        assert_eq!(
+            missing.rename(&root.join("new")),
+            Err(CheckpointError::Io { path: missing.to_string(), message: "no such file or directory".to_string() }),
+        );
     }
 
     #[test]
@@ -603,6 +639,13 @@ pub(crate) mod tests {
                 message: "expected to read 2 bytes but received 1".to_string(),
             }),
         );
+        assert_eq!(
+            path.read_range_into(5, &mut []),
+            Err(CheckpointError::Io {
+                path: path.to_string(),
+                message: "empty range at offset 5 exceeds the file size of 4 bytes".to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -616,6 +659,12 @@ pub(crate) mod tests {
             assert_eq!(file.exists(), Ok(false));
 
             assert_eq!(writer.finish(), Ok(()));
+            assert_eq!(file.read(), Ok(b"abc".to_vec()));
+
+            // Dropping an unfinished replacement leaves the published object intact.
+            let mut replacement = file.writer().unwrap();
+            replacement.write_all(b"d").unwrap();
+            drop(replacement);
             assert_eq!(file.read(), Ok(b"abc".to_vec()));
         });
     }
@@ -638,5 +687,16 @@ pub(crate) mod tests {
         assert_eq!(file.size(), Ok(end));
         assert_eq!(file.read_range(0..2), Ok(b"ab".to_vec()));
         assert_eq!(file.read_range(end - 3..end), Ok(b"bcd".to_vec()));
+    }
+
+    #[test]
+    fn test_object_store_file_system_shared_writer() {
+        let file = test_object_store_root().join("shared");
+        assert!(!file.filesystem().supports_shared_writes());
+        assert!(matches!(
+            file.shared_writer(),
+            Err(CheckpointError::Io { path, message })
+                if path == file.to_string() && message == "the file system does not support shared writes",
+        ));
     }
 }

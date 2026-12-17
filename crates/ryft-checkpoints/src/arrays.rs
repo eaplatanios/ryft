@@ -1,15 +1,15 @@
 //! Inspect a checkpoint and read only the arrays or slices you need.
 //!
-//! A [`Checkpoint`] lets you look up an array by name before reading any of its elements. Its [`ArrayDescriptor`] tells
-//! you what the checkpoint stores. An [`ArraySpecification`] describes the parameter you want after decoding. Importers
-//! and handlers use structures of specifications to describe a whole model.
+//! An [`ArrayCheckpoint`] lets you look up an array by name before reading any of its elements. Its [`ArrayDescriptor`]
+//! tells you what the checkpoint stores. An [`ArraySpecification`] describes the parameter you want after decoding.
+//! Importers and handlers use structures of specifications to describe a whole model.
 //!
-//! Use [`Checkpoint::read`] to load a host [`Array`] or [`Checkpoint::read_leading`] to load a range along the first
-//! dimension. For example, if a layer stacks the projections of many experts in one array, you can upload one expert's
-//! projection at a time without holding the whole stack in host memory.
+//! Use [`ArrayCheckpoint::read`] to load a host [`Array`] or [`ArrayCheckpoint::read_leading`] to load a range along
+//! the first dimension. For example, if a layer stacks the projections of many experts in one array, you can upload one
+//! expert's projection at a time without holding the whole stack in host memory.
 //!
-//! The `safetensors` feature provides `SafetensorsCheckpoint` and the `zarr` feature provides `ZarrCheckpoint`.
-//! Both expose the same logical bytes through [`Checkpoint::read_bytes`], even when an array spans several files.
+//! The `safetensors` feature provides `SafetensorsCheckpoint` and the `zarr` feature provides `ZarrCheckpoint`. Both
+//! expose the same logical bytes through [`ArrayCheckpoint::read_bytes`], even when an array spans several files.
 
 use std::ops::Range;
 
@@ -23,9 +23,14 @@ use ryft_core::{Typed, decode_logical_bytes};
 
 use crate::CheckpointError;
 
-/// Describes an array in a [`Checkpoint`] by name, element [`DataType`], shape and byte range. The range locates the
-/// array in the checkpoint's logical data section. A format that splits arrays across files can assign virtual ranges
-/// in array order.
+/// Describes one array as stored in an [`ArrayCheckpoint`], including its name, element [`DataType`], shape and byte
+/// range. The range locates the array in the checkpoint's logical data section. A format that splits arrays across
+/// files can assign virtual ranges in array order.
+///
+/// For example, an Inkling 2 checkpoint can store a projection `w` as packed [`NVFP4`](crate::codecs::nvfp4) weights.
+/// Each byte holds two weights, so a row of 16 weights occupies 8 `U8` elements in `w`. The checkpoint has a separate
+/// descriptor for each of `w`, `w_scale`, `w_amax` and `w_outer_scale_denominator`. One [`ArraySpecification`]
+/// describes the parameter decoded from all four arrays.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArrayDescriptor {
     /// Name of the array, which is unique within its checkpoint.
@@ -42,8 +47,8 @@ pub struct ArrayDescriptor {
 }
 
 impl ArrayDescriptor {
-    /// Creates an [`ArrayDescriptor`] without checking the byte range. [`Checkpoint`] implementations must verify that
-    /// `byte_range` holds exactly the elements described by `data_type` and `shape`.
+    /// Creates an [`ArrayDescriptor`] without checking the byte range. [`ArrayCheckpoint`] implementations must verify
+    /// that `byte_range` holds exactly the elements described by `data_type` and `shape`.
     #[inline]
     pub fn new<N: Into<String>, S: Into<Vec<usize>>>(
         name: N,
@@ -72,8 +77,8 @@ impl ArrayDescriptor {
         &self.shape
     }
 
-    /// Returns the half-open range in the checkpoint's logical data section. [`Checkpoint::read_bytes`] counts from
-    /// this array's first byte, so use `0..descriptor.byte_count()` to read it all.
+    /// Returns the half-open range in the checkpoint's logical data section. [`ArrayCheckpoint::read_bytes`] counts
+    /// from this array's first byte, so use `0..descriptor.byte_count()` to read it all.
     #[inline]
     pub fn byte_range(&self) -> Range<u64> {
         self.byte_range.clone()
@@ -92,7 +97,7 @@ impl ArrayDescriptor {
         self.byte_range.end.saturating_sub(self.byte_range.start)
     }
 
-    /// Returns the dense, static [`ArrayType`] of the host [`Array`] that [`Checkpoint::read`] returns.
+    /// Returns the dense, static [`ArrayType`] of the host [`Array`] that [`ArrayCheckpoint::read`] returns.
     #[inline]
     pub fn array_type(&self) -> ArrayType {
         ArrayType::new_static(self.data_type, self.shape.clone())
@@ -148,11 +153,15 @@ impl ArrayDescriptor {
     }
 }
 
-/// Pairs a checkpoint array name with the [`ArrayType`] of the corresponding parameter.
+/// Pairs a checkpoint array name with the [`ArrayType`] the model expects after decoding or conversion.
 ///
-/// Converting an [`ArrayDescriptor`] to a specification keeps its name and uses its dense, static array type.
-/// Use [`Self::new`] when an importer decodes or converts the stored array to a different type. Importers, exporters
-/// and initializers can share one structure of specifications for the model.
+/// For example, the [`ArrayDescriptor`] for an Inkling 2 projection `w` might describe 8 packed `U8` elements per row.
+/// The specification for `w` requests 16 `F32` values per row. The importer uses the packed weights and their scales to
+/// [decode](crate::codecs::decode_nvfp4) one parameter with that type.
+///
+/// Converting an [`ArrayDescriptor`] to a specification keeps its name and dense, static array type and drops the byte
+/// range. Use [`Self::new`] when the model expects a different type. Importers, exporters and initializers can share
+/// one structure of specifications for the model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ArraySpecification {
     /// Name of the checkpoint array for this parameter.
@@ -191,13 +200,11 @@ impl From<&ArrayDescriptor> for ArraySpecification {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// A collection of named arrays on durable storage.
 ///
 /// Implementations check descriptors and require unique names when opening the checkpoint. They read the elements on
 /// demand, so a later read can still fail if a file is missing or truncated or an element has an invalid encoding.
-pub trait Checkpoint {
+pub trait ArrayCheckpoint {
     /// Returns all [`ArrayDescriptor`]s in logical byte range order without reading array contents.
     fn arrays(&self) -> &[ArrayDescriptor];
 
@@ -205,8 +212,8 @@ pub trait Checkpoint {
     fn array(&self, name: &str) -> Option<&ArrayDescriptor>;
 
     /// Reads a half-open byte range relative to the first byte of the named array. The logical bytes represent
-    /// little-endian elements in row-major order, even if the format splits the array across files. The range can start
-    /// or end inside an element. Use [`Self::read`] to decode a complete array.
+    /// little-endian elements in row-major order, even if the format splits the array across files. The range
+    /// can start or end inside an element. Use [`Self::read`] to decode a complete array.
     ///
     /// # Errors
     ///
@@ -215,8 +222,8 @@ pub trait Checkpoint {
     /// fails.
     fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError>;
 
-    /// Copies ranges of the named array into `bytes` in iterator order. Offsets start at the array's first byte. The
-    /// lengths must add up to exactly `bytes.len()`. Empty ranges contribute no bytes.
+    /// Copies ranges of the named array into `bytes` in iterator order. Offsets start at the array's first byte.
+    /// The lengths must add up to exactly `bytes.len()`. Empty ranges contribute no bytes.
     ///
     /// The default implementation calls [`Self::read_bytes`] for each range. Formats can combine reads when ranges are
     /// adjacent in storage.
@@ -240,15 +247,17 @@ pub trait Checkpoint {
             if data.len() != count {
                 return Err(CheckpointError::InvalidArray {
                     name: name.to_string(),
-                    message: format!("expected to read {count} bytes but received {}", data.len()),
+                    message: format!("expected to read {} bytes but received {}", count, data.len()),
                 });
             }
             buffer.copy_from_slice(&data);
             bytes = rest;
         }
+
         if !bytes.is_empty() {
             return Err(invalid_read_length());
         }
+
         Ok(())
     }
 
@@ -287,8 +296,8 @@ pub trait Checkpoint {
             return Err(CheckpointError::InvalidArray {
                 name: name.to_string(),
                 message: format!(
-                    "leading axis range {}..{} is not within the leading extent {leading_extent}",
-                    range.start, range.end,
+                    "leading axis range {}..{} is not within the leading extent {}",
+                    range.start, range.end, leading_extent,
                 ),
             });
         }
@@ -303,6 +312,7 @@ pub trait Checkpoint {
         shape.push(range.end - range.start);
         shape.extend_from_slice(trailing_shape);
         let array_type = ArrayType::new_static(descriptor.data_type(), shape);
+
         Ok(Array::new(array_type, convert_byte_order(bytes, descriptor.data_type()))?)
     }
 }
@@ -315,7 +325,7 @@ fn element_count(shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(1usize, |count, &extent| count.checked_mul(extent))
 }
 
-/// Reports a mismatch between the requested ranges and the destination of [`Checkpoint::read_ranges_into`].
+/// Reports a mismatch between the requested ranges and the destination of [`ArrayCheckpoint::read_ranges_into`].
 pub(crate) fn invalid_read_length() -> CheckpointError {
     CheckpointError::InvalidArgument { message: "the byte ranges must exactly fill the destination".to_string() }
 }
@@ -428,6 +438,31 @@ pub(crate) mod tests {
         SafetensorsCheckpoint::from_reader(Cursor::new(bytes), "memory").unwrap()
     }
 
+    /// Simulates a checkpoint that contains the descriptor but has lost all the array data.
+    pub(crate) struct ShortReadCheckpoint(ArrayDescriptor);
+
+    impl ShortReadCheckpoint {
+        /// Advertises the full range of `array` even though every read returns zero bytes.
+        pub(crate) fn new(array: ArrayDescriptor) -> Self {
+            Self(array)
+        }
+    }
+
+    impl ArrayCheckpoint for ShortReadCheckpoint {
+        fn arrays(&self) -> &[ArrayDescriptor] {
+            std::slice::from_ref(&self.0)
+        }
+
+        fn array(&self, name: &str) -> Option<&ArrayDescriptor> {
+            (self.0.name() == name).then_some(&self.0)
+        }
+
+        fn read_bytes(&self, name: &str, byte_range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+            let _ = (name, byte_range);
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn test_array_descriptor_new() {
         let descriptor = ArrayDescriptor::new("weights", DataType::BF16, [2, 3], 8..20);
@@ -438,7 +473,10 @@ pub(crate) mod tests {
         assert_eq!(descriptor.element_count(), Some(6));
         assert_eq!(descriptor.byte_count(), 12);
         assert_eq!(descriptor.array_type(), ArrayType::new_static(DataType::BF16, [2, 3]));
+    }
 
+    #[test]
+    fn test_array_descriptor_element_count() {
         // A zero extent makes the array empty even if multiplying the preceding extents would overflow.
         assert_eq!(ArrayDescriptor::new("scalar", DataType::F32, [], 0..4).element_count(), Some(1));
         assert_eq!(ArrayDescriptor::new("huge", DataType::U8, [usize::MAX, 2], 0..0).element_count(), None);
@@ -446,32 +484,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_array_descriptor_validate_read_range() {
+        // A small slice can fit in a host buffer even when the entire array cannot.
+        let end = isize::MAX as u64 + 1;
+        let array = ArrayDescriptor::new("large", DataType::U8, [end as usize], 0..end);
+        assert_eq!(array.validate_read_range(&(end - 1..end)), Ok(1));
+        assert_eq!(
+            array.validate_read_range(&(0..end)),
+            Err(CheckpointError::InvalidArray {
+                name: "large".to_string(),
+                message: format!("byte range 0..{end} is too large for a host buffer"),
+            }),
+        );
+    }
+
+    #[test]
     fn test_array_specification_new() {
         let specification = ArraySpecification::new("weights", ArrayType::new_static(DataType::F32, [2]));
         assert_eq!(specification.name(), "weights");
         assert_eq!(specification.r#type(), &ArrayType::new_static(DataType::F32, [2]));
+        let descriptor = ArrayDescriptor::new("weights", DataType::F32, [2], 4..12);
+        assert_eq!(ArraySpecification::from(&descriptor), specification);
     }
 
     #[cfg(feature = "safetensors")]
     #[test]
-    fn test_checkpoint_read_ranges_into() {
+    fn test_array_checkpoint_read_ranges_into() {
         let checkpoint = test_checkpoint();
         let ranges = [8..12, 4..4, 4..8];
         let mut bytes = [0; 8];
-        checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut bytes).unwrap();
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut bytes), Ok(()));
         assert_eq!(bytes.as_slice(), [2f32.to_le_bytes(), 1f32.to_le_bytes()].concat());
 
         for length in [7, 9] {
             assert_eq!(
                 checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut vec![0; length]),
-                Err(invalid_read_length()),
+                Err(CheckpointError::InvalidArgument {
+                    message: "the byte ranges must exactly fill the destination".to_string(),
+                }),
             );
         }
     }
 
+    #[test]
+    fn test_array_checkpoint_read_ranges_into_short_read() {
+        let checkpoint = ShortReadCheckpoint::new(ArrayDescriptor::new("a", DataType::U8, [2], 0..2));
+        assert_eq!(
+            checkpoint.read_ranges_into("a", &mut std::iter::once(0..2), &mut [0; 2]),
+            Err(CheckpointError::InvalidArray {
+                name: "a".to_string(),
+                message: "expected to read 2 bytes but received 0".to_string(),
+            }),
+        );
+    }
+
     #[cfg(feature = "safetensors")]
     #[test]
-    fn test_checkpoint_read() {
+    fn test_array_checkpoint_read() {
         let checkpoint = test_checkpoint();
         assert_eq!(
             checkpoint.read("stack"),
@@ -488,7 +557,7 @@ pub(crate) mod tests {
 
     #[cfg(feature = "safetensors")]
     #[test]
-    fn test_checkpoint_read_leading() {
+    fn test_array_checkpoint_read_leading() {
         let checkpoint = test_checkpoint();
         assert_eq!(
             checkpoint.read_leading("stack", 1..3),
@@ -518,5 +587,12 @@ pub(crate) mod tests {
             checkpoint.read_leading("missing", 0..1),
             Err(CheckpointError::UnknownArray { name: "missing".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_array_checkpoint_read_leading_zero_extent() {
+        let array = ArrayDescriptor::new("empty", DataType::U8, [0, 2], 0..0);
+        let expected = Array::new(array.array_type(), Vec::new()).unwrap();
+        assert_eq!(ShortReadCheckpoint::new(array).read_leading("empty", 0..0), Ok(expected));
     }
 }

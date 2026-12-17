@@ -84,8 +84,11 @@ impl CheckpointableLoader<()> for JsonHandler {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use pretty_assertions::assert_eq;
     use serde_json::json;
+    use tempfile::tempdir;
 
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
@@ -99,7 +102,7 @@ mod tests {
         assert_eq!(JsonHandler::default().name(), "JsonHandler");
 
         // The file must stay directly inside this value's directory on both Unix and Windows.
-        for filename in ["", ".", "..", "/config", "../config", "a/b", r"a\b"] {
+        for filename in ["", ".", "..", "/config", "../config", "a/b", r"a\b", "a\0b"] {
             assert_eq!(
                 JsonHandler::new(filename),
                 Err(CheckpointError::InvalidArgument {
@@ -111,14 +114,14 @@ mod tests {
 
     #[test]
     fn test_json_handler_save() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let handler = JsonHandler::new("state.json").unwrap();
         let checkpointable = json!({"step": 3, "names": ["a", "b"]});
 
         assert_eq!(handler.save(&directory, &checkpointable, &MultiprocessingOptions::default()), Ok(()));
         assert_eq!(
-            std::fs::read_to_string(temporary.path().join("state.json")).unwrap(),
+            fs::read_to_string(temporary.path().join("state.json")).unwrap(),
             serde_json::to_string_pretty(&checkpointable).unwrap(),
         );
         assert_eq!(handler.load(&directory, ()), Ok(checkpointable));
@@ -142,7 +145,7 @@ mod tests {
 
     #[test]
     fn test_json_handler_load() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let handler = JsonHandler::default();
         let path = temporary.path().join("metadata");
@@ -151,7 +154,7 @@ mod tests {
             Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
         ));
 
-        std::fs::write(&path, "{").unwrap();
+        fs::write(&path, "{").unwrap();
         assert!(matches!(
             handler.load(&directory, ()),
             Err(CheckpointError::InvalidFile { path: invalid, .. }) if invalid == path.display().to_string(),

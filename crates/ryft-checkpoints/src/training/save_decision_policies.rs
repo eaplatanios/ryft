@@ -387,13 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fixed_interval_policy_should_save() {
-        let policy = FixedIntervalPolicy::new(5).unwrap();
-        assert_eq!(
-            [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
-            [true, false, true, false, true],
-        );
-
+    fn test_fixed_interval_policy_new() {
         assert_eq!(
             FixedIntervalPolicy::new(0),
             Err(CheckpointError::InvalidArgument { message: "save intervals must be positive".to_string() }),
@@ -401,8 +395,17 @@ mod tests {
     }
 
     #[test]
+    fn test_fixed_interval_policy_should_save() {
+        let policy = FixedIntervalPolicy::new(5).unwrap();
+        assert_eq!(
+            [0, 3, 5, 12, 15].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
+            [true, false, true, false, true],
+        );
+    }
+
+    #[test]
     fn test_specific_steps_policy_should_save() {
-        let policy = SpecificStepsPolicy::new([2, 7]);
+        let policy = SpecificStepsPolicy::new([7, 2, 7]);
         assert_eq!(
             [1, 2, 7, 8].map(|step| policy.should_save(&checkpoint(step, 0, None), &[], &DecisionContext::new())),
             [false, true, true, false],
@@ -447,9 +450,9 @@ mod tests {
         assert!(policy.should_save(&checkpoint(10, 101, None), &previous, &busy));
         assert!(policy.should_save(&checkpoint(20, 101, None), &previous, &idle));
 
-        // Step 7 can qualify on elapsed time. Steps 8 and 9 fall inside the deferral window for step 10.
+        // Steps 8 and 9 fall inside the deferral window for step 10, except for the first save.
         assert!(!policy.should_save(&checkpoint(5, 500, None), &previous, &busy));
-        assert!(policy.should_save(&checkpoint(5, 500, None), &[], &idle));
+        assert!(policy.should_save(&checkpoint(8, 500, None), &[], &idle));
         assert!(!policy.should_save(&checkpoint(8, 500, None), &previous, &idle));
         assert!(!policy.should_save(&checkpoint(9, 500, None), &previous, &idle));
         assert!(policy.should_save(&checkpoint(7, 500, None), &previous, &idle));

@@ -230,7 +230,7 @@ use std::fs;
 
 use ryft::checkpoints::training::{Checkpointer, CheckpointerOptions, LatestN};
 use ryft::checkpoints::{
-    ArraySpecification, Checkpoint, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
+    ArrayCheckpoint, ArraySpecification, CheckpointError, Context, SafetensorsCheckpoint, SaveOptions, import_arrays,
 };
 use ryft::{Array, ArrayType};
 

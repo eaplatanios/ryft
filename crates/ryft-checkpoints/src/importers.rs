@@ -1,6 +1,6 @@
 //! Import a model from a checkpoint written by another system.
 //!
-//! An [`Importer`] translates the array names, storage formats and layouts of a released [`Checkpoint`] into the
+//! An [`Importer`] translates the array names, storage formats and layouts of a released [`ArrayCheckpoint`] into the
 //! parameters your model expects. You decide where to put each parameter. For example, you can upload each host
 //! [`Array`] to an accelerator and release the host copy before the importer reads the next array.
 //!
@@ -10,11 +10,11 @@
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
-use crate::{ArraySpecification, Checkpoint, CheckpointError};
+use crate::{ArrayCheckpoint, ArraySpecification, CheckpointError};
 
 // TODO(eaplatanios): Review this module.
 
-/// Maps the arrays in a [`Checkpoint`] to model parameters. The importer handles decoding and the caller controls
+/// Maps the arrays in an [`ArrayCheckpoint`] to model parameters. The importer handles decoding and the caller controls
 /// placement.
 pub trait Importer {
     /// Model structure with each leaf represented by the caller's [`Parameter`] type.
@@ -37,7 +37,7 @@ pub trait Importer {
     /// read or decode an array, or an error from `place`.
     fn import<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
         &self,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         place: F,
     ) -> Result<Self::Parameters<P>, CheckpointError>;
 }
@@ -117,41 +117,60 @@ mod tests {
         );
 
         assert_eq!(imported, Ok((Array::scalar(3u8).unwrap(), vec![Array::vector(vec![1f32, 2.0]).unwrap()])));
-        assert_eq!(placed, vec!["$.0".to_string(), "$.1[0]".to_string()]);
+        assert_eq!(placed, ["$.0", "$.1[0]"]);
     }
 
     #[test]
-    fn test_import_arrays_errors() {
+    fn test_import_arrays_read_error() {
         let specification = ArraySpecification::new("scalar", ArrayType::scalar(DataType::F32));
-
         assert_eq!(
             import_arrays(
-                specification.clone(),
+                specification,
                 |_| Err(CheckpointError::UnknownArray { name: "scalar".to_string() }),
                 |_, _| -> Result<Array, _> { panic!("a missing array cannot be placed") },
             ),
             Err(CheckpointError::UnknownArray { name: "scalar".to_string() }),
         );
+    }
 
+    #[test]
+    fn test_import_arrays_type_mismatch() {
         assert_eq!(
             import_arrays(
-                specification.clone(),
+                vec![ArraySpecification::new("scalar", ArrayType::scalar(DataType::F32))],
                 |_| Ok(Array::scalar(3u8)?),
                 |_, _| -> Result<Array, _> { panic!("a mistyped array cannot be placed") },
             ),
             Err(CheckpointError::InvalidArray {
                 name: "scalar".to_string(),
-                message: "parameter `$` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
+                message: "parameter `$[0]` must have type `f32[]` but the imported array has type `u8[]`".to_string(),
             }),
         );
+    }
 
-        assert_eq!(
-            import_arrays(
-                specification,
-                |_| Ok(Array::scalar(3f32)?),
-                |_, _| Err::<Array, _>(CheckpointError::Import { message: "no room".to_string() }),
-            ),
-            Err(CheckpointError::Import { message: "no room".to_string() }),
+    #[test]
+    fn test_import_arrays_placement_error() {
+        let specifications =
+            ["first", "second", "third"].map(|name| ArraySpecification::new(name, ArrayType::scalar(DataType::U8)));
+        let mut reads = Vec::new();
+        let mut placed = Vec::new();
+        let imported = import_arrays(
+            specifications,
+            |specification| {
+                reads.push(specification.name().to_string());
+                Ok(Array::scalar(3u8)?)
+            },
+            |path, array| {
+                if path == &ParameterPath::root().index(1) {
+                    return Err(CheckpointError::Import { message: "no room".to_string() });
+                }
+                placed.push(path.to_string());
+                Ok(array)
+            },
         );
+
+        assert_eq!(imported, Err(CheckpointError::Import { message: "no room".to_string() }));
+        assert_eq!(reads, ["first", "second"]);
+        assert_eq!(placed, ["$[0]"]);
     }
 }

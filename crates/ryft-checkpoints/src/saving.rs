@@ -533,7 +533,13 @@ mod tests {
 
     #[test]
     fn test_save_options_new() {
-        let options = SaveOptions::new()
+        let options = SaveOptions::new();
+        assert!(!options.overwrite());
+        assert!(!options.force());
+        assert_eq!(options.metrics(), None);
+        assert_eq!(options.custom_metadata(), &json!(null));
+
+        let options = options
             .with_overwrite(true)
             .with_force(true)
             .with_metrics(BTreeMap::from([("loss".to_string(), 1.0)]))
@@ -542,18 +548,14 @@ mod tests {
         assert!(options.force());
         assert_eq!(options.metrics(), Some(&BTreeMap::from([("loss".to_string(), 1.0)])));
         assert_eq!(options.custom_metadata(), &json!("note"));
-        assert_eq!(
-            SaveOptions::default(),
-            SaveOptions { overwrite: false, force: false, metrics: None, custom_metadata: serde_json::Value::Null },
-        );
     }
 
     #[test]
     fn test_checkpointables_with() {
         let handler = JsonHandler::default();
         let (first, second) = (json!(1), json!(2));
-        let checkpointables = Checkpointables::new().with("first", &handler, &first).with("second", &handler, &second);
-        assert_eq!(checkpointables.names().collect::<Vec<_>>(), vec!["first", "second"]);
+        let checkpointables = Checkpointables::new().with("second", &handler, &second).with("first", &handler, &first);
+        assert_eq!(checkpointables.names().collect::<Vec<_>>(), vec!["second", "first"]);
         assert_eq!(format!("{checkpointables:?}"), r#"{"first": "JsonHandler", "second": "JsonHandler"}"#);
         assert_eq!(checkpointables.validate(), Ok(()));
 
@@ -614,15 +616,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let context = test_context();
         let state = vec![Array::scalar(3i64).unwrap()];
+        let timeout = Some(Duration::from_secs(10));
         let mut response = context.save_async(root.path().join("1"), state.clone(), SaveOptions::new()).unwrap();
-        assert_eq!(response.result(None), Ok(()));
+        assert_eq!(response.result(timeout), Ok(()));
         assert!(is_finalized(&root.path().join("1")));
         assert_eq!(context.load(root.path().join("1"), vec![ArrayType::scalar(DataType::I64)]), Ok(state.clone()));
 
         // Starting a worker can succeed even when the destination already exists. The wait reports that error.
         let mut existing = context.save_async(root.path().join("1"), state.clone(), SaveOptions::new()).unwrap();
         assert_eq!(
-            existing.result(None),
+            existing.result(timeout),
             Err(CheckpointError::ExistingCheckpoint { path: root.path().join("1").display().to_string() }),
         );
 
@@ -957,23 +960,24 @@ mod tests {
 
     #[test]
     fn test_context_save_checkpointables_failure() {
-        for atomicity in [Atomicity::Rename, Atomicity::CommitFile] {
+        // Overwrite has already removed the old checkpoint. A failure creating the entry directory or writing its
+        // contents must remove the partial replacement as well.
+        for (atomicity, failed) in [
+            (Atomicity::Rename, "config"),
+            (Atomicity::Rename, "config/metadata"),
+            (Atomicity::CommitFile, "config/metadata"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let context = test_context().with_atomicity(atomicity);
             let directory = root.path().join("1");
             save_json(&directory, &json!(1), &SaveOptions::new(), &context).unwrap();
 
-            // Fail after the JSON file is written. Cleanup removes the partial replacement, and overwrite has already
-            // removed the old checkpoint.
-            let filesystem = RecordingFileSystem::default().with_failing_write(JsonHandler::DEFAULT_FILENAME);
+            let filesystem = RecordingFileSystem::default().with_failing_write(failed);
             let path = CheckpointPath::new(Arc::new(filesystem), &directory);
             let working = if atomicity == Atomicity::Rename { path.temporary_path() } else { path.clone() };
             assert_eq!(
                 save_json(&path, &json!(2), &SaveOptions::new().with_overwrite(true), &context),
-                Err(CheckpointError::Io {
-                    path: working.join("config/metadata").to_string(),
-                    message: "full".to_string()
-                }),
+                Err(CheckpointError::Io { path: working.join(failed).to_string(), message: "full".to_string() }),
             );
             assert_eq!(CheckpointPath::from(root.path()).list(), Ok(Vec::new()));
         }

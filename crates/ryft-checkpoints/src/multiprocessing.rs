@@ -318,27 +318,42 @@ struct LocalBarrierRound {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
 
     #[test]
-    fn test_local_process_barrier_wait() {
-        let barrier = Arc::new(LocalProcessBarrier::new(3));
-        assert_eq!(barrier.participant_count(), 3);
+    fn test_local_process_barrier_new() {
+        let barrier = LocalProcessBarrier::new(0);
+        assert_eq!(barrier.participant_count(), 0);
+        assert_eq!(format!("{barrier:?}"), "LocalProcessBarrier { participant_count: 0 }");
+        assert_eq!(barrier.wait("empty", Some(Duration::ZERO)), Ok(()));
+        assert_eq!(LocalProcessBarrier::new(1).wait("single", Some(Duration::ZERO)), Ok(()));
+    }
 
-        // Reusing the same key must require all three arrivals again.
-        for _ in 0..2 {
-            let threads = (0..3)
-                .map(|_| {
-                    let barrier = barrier.clone();
-                    std::thread::spawn(move || barrier.wait("round", Some(Duration::from_secs(60))))
-                })
-                .collect::<Vec<_>>();
-            for thread in threads {
-                assert_eq!(thread.join().unwrap(), Ok(()));
+    #[test]
+    fn test_local_process_barrier_wait() {
+        let barrier = LocalProcessBarrier::new(3);
+        let timeout = Some(Duration::from_secs(10));
+
+        // The last participant can start a new round before the previous waiters wake up.
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    assert_eq!(barrier.wait("round", timeout), Ok(()));
+                    assert_eq!(barrier.wait("round", timeout), Ok(()));
+                });
             }
-        }
+        });
+        assert_eq!(
+            barrier.wait("round", Some(Duration::ZERO)),
+            Err(CheckpointError::Barrier {
+                key: "round".to_string(),
+                message: "timed out after 1 of 3 participants arrived".to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -359,45 +374,65 @@ mod tests {
 
     #[test]
     fn test_multiprocessing_options_new() {
-        let options = MultiprocessingOptions::default();
-        assert_eq!((options.process_index(), options.process_count(), options.primary_process()), (0, 1, Some(0)));
-        assert!(options.is_primary());
-        assert!(options.barrier().is_none());
-        assert_eq!(options.synchronize("key"), Ok(()));
-
-        let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(1));
-        let options = MultiprocessingOptions::new(1, 3)
-            .unwrap()
-            .with_barrier(barrier)
-            .with_barrier_timeout(Some(Duration::from_secs(1)));
+        let options = MultiprocessingOptions::new(1, 3).unwrap();
+        assert_eq!((options.process_index(), options.process_count(), options.primary_process()), (1, 3, Some(0)));
         assert!(!options.is_primary());
-        assert_eq!(options.barrier_timeout(), Some(Duration::from_secs(1)));
-        assert_eq!(options.synchronize("key"), Ok(()));
+        assert!(options.barrier().is_none());
+        assert_eq!(options.barrier_timeout(), None);
+        assert!(matches!(
+            MultiprocessingOptions::new(3, 3),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "process index 3 is not smaller than the process count 3",
+        ));
+    }
+
+    #[test]
+    fn test_multiprocessing_options_with_primary_process() {
+        let options = MultiprocessingOptions::new(1, 3).unwrap();
         assert!(options.clone().with_primary_process(Some(1)).unwrap().is_primary());
         assert!(options.clone().with_primary_process(None).unwrap().is_primary());
+        assert!(matches!(
+            options.with_primary_process(Some(3)),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "primary process 3 is not smaller than the process count 3",
+        ));
+    }
 
+    #[test]
+    fn test_multiprocessing_options_synchronize() {
         // A shared directory requires a barrier. Independent directories can omit it.
-        let options_without_barrier = MultiprocessingOptions::new(1, 3).unwrap();
+        let options = MultiprocessingOptions::new(1, 3).unwrap();
         assert_eq!(
-            options_without_barrier.synchronize("key"),
+            options.synchronize("key"),
             Err(CheckpointError::InvalidArgument {
                 message: "3 processes that share a primary process need a barrier to save a checkpoint together"
                     .to_string(),
             }),
         );
-        assert_eq!(options_without_barrier.with_primary_process(None).unwrap().synchronize("key"), Ok(()));
+        let independent = options.with_primary_process(None).unwrap();
+        assert_eq!(independent.synchronize("key"), Ok(()));
 
+        // A configured barrier still applies to independent checkpoints.
+        let barrier: Arc<dyn ProcessBarrier> = Arc::new(LocalProcessBarrier::new(3));
+        let options = independent.with_barrier(barrier.clone()).with_barrier_timeout(Some(Duration::ZERO));
+        assert!(Arc::ptr_eq(options.barrier().unwrap(), &barrier));
+        assert_eq!(options.barrier_timeout(), Some(Duration::ZERO));
         assert_eq!(
-            MultiprocessingOptions::new(3, 3).map(|_| ()),
-            Err(CheckpointError::InvalidArgument {
-                message: "process index 3 is not smaller than the process count 3".to_string(),
+            options.synchronize("key"),
+            Err(CheckpointError::Barrier {
+                key: "key".to_string(),
+                message: "timed out after 1 of 3 participants arrived".to_string(),
             }),
         );
-        assert_eq!(
-            options.with_primary_process(Some(5)).map(|_| ()),
-            Err(CheckpointError::InvalidArgument {
-                message: "primary process 5 is not smaller than the process count 3".to_string(),
-            }),
-        );
+    }
+
+    #[test]
+    fn test_multiprocessing_options_default() {
+        let options = MultiprocessingOptions::default();
+        assert_eq!((options.process_index(), options.process_count(), options.primary_process()), (0, 1, Some(0)));
+        assert!(options.is_primary());
+        assert!(options.barrier().is_none());
+        assert_eq!(options.barrier_timeout(), None);
+        assert_eq!(options.synchronize("key"), Ok(()));
     }
 }

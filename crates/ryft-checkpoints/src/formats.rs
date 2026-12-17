@@ -8,8 +8,8 @@
 //! [`Context::array_format`](crate::Context::array_format) for both saving and loading.
 //!
 //! On save, [`ArrayFormat::write`] receives all names and types up front so it can write a header. It then requests one
-//! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns a [`Checkpoint`] that lists the arrays and reads
-//! their contents on demand.
+//! host [`Array`] at a time. On load, [`ArrayFormat::open`] returns an [`ArrayCheckpoint`] that lists the arrays and
+//! reads their contents on demand.
 //!
 //! A distributed save can avoid collecting entire arrays on one process. Each process asks
 //! [`ArrayFormat::shard_writer`] for a writer and fills the ranges it owns. If the format cannot accept these writes,
@@ -26,7 +26,9 @@ use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
 #[cfg(any(feature = "zarr", feature = "xla"))]
 use crate::arrays::array_byte_count;
-use crate::{ArrayDescriptor, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions};
+use crate::{
+    ArrayCheckpoint, ArrayDescriptor, ArraySpecification, CheckpointError, CheckpointPath, MultiprocessingOptions,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -98,16 +100,17 @@ pub trait ArrayFormat: Send + Sync {
     ///
     /// Every participating process calls this function with the same source. The format assigns each output file to one
     /// writer. By default, only the primary writes. It checks that every array fits in a single read before calling
-    /// [`Self::write`]. Override this function to stream larger arrays with [`Checkpoint::read_bytes`].
+    /// [`Self::write`]. Override this function to stream larger arrays with [`ArrayCheckpoint::read_bytes`].
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::write`] and [`Checkpoint::read`], including [`Checkpoint::read_bytes`] failures.
-    /// Returns [`CheckpointError::InvalidArgument`] if the format cannot write the arrays within the specified limit.
+    /// Propagates errors from [`Self::write`] and [`ArrayCheckpoint::read`], including [`ArrayCheckpoint::read_bytes`]
+    /// failures. Returns [`CheckpointError::InvalidArgument`] if the format cannot write the arrays within the
+    /// specified limit.
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -126,14 +129,14 @@ pub trait ArrayFormat: Send + Sync {
         })
     }
 
-    /// Opens the arrays in `directory` for reading. The returned [`Checkpoint`] owns the descriptors and can read
+    /// Opens the arrays in `directory` for reading. The returned [`ArrayCheckpoint`] owns the descriptors and can read
     /// individual arrays without borrowing the format. Opening a checkpoint need not read the array contents.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if opening the files fails. Invalid metadata produces a validation error
     /// specific to the format. Missing or damaged array data can still cause a later read to fail.
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError>;
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError>;
 }
 
 /// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].
@@ -198,7 +201,7 @@ pub(crate) fn validate_shard_write(
 #[cfg(any(feature = "zarr", feature = "xla"))]
 pub(crate) fn write_chunks(
     writer: &mut dyn ShardWriter,
-    checkpoint: &dyn Checkpoint,
+    checkpoint: &dyn ArrayCheckpoint,
     index: usize,
     chunk_byte_size: usize,
     process: usize,
@@ -236,7 +239,7 @@ pub(crate) fn write_chunks(
 /// calling `write` with its offset relative to the array. An error stops the transfer after any earlier writes.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn read_array_range(
-    checkpoint: &dyn Checkpoint,
+    checkpoint: &dyn ArrayCheckpoint,
     array: &ArrayDescriptor,
     byte_range: Range<u64>,
     chunk_byte_size: usize,
@@ -279,9 +282,12 @@ pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), Ch
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use pretty_assertions::assert_eq;
     use ryft_core::Typed;
     use serde::{Deserialize, Serialize};
 
+    #[cfg(feature = "safetensors")]
+    use crate::arrays::tests::{ShortReadCheckpoint, test_checkpoint};
     use crate::arrays::{data_type_from_tag, data_type_tag, little_endian_bytes};
     use crate::metadata::{read_json, write_json};
 
@@ -294,7 +300,7 @@ pub(crate) mod tests {
 
     impl TestFormat {
         /// Name of the file that lists the stored arrays.
-        pub(crate) const INDEX_FILE_NAME: &str = "arrays.json";
+        const INDEX_FILE_NAME: &str = "arrays.json";
     }
 
     impl ArrayFormat for TestFormat {
@@ -325,7 +331,7 @@ pub(crate) mod tests {
             write_json(&directory.join(Self::INDEX_FILE_NAME), &entries)
         }
 
-        fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError> {
+        fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
             let entries: Vec<TestIndexEntry> = read_json(&directory.join(Self::INDEX_FILE_NAME))?;
             let mut descriptors = Vec::with_capacity(entries.len());
             let mut start = 0;
@@ -364,7 +370,7 @@ pub(crate) mod tests {
         descriptors: Vec<ArrayDescriptor>,
     }
 
-    impl Checkpoint for TestCheckpoint {
+    impl ArrayCheckpoint for TestCheckpoint {
         fn arrays(&self) -> &[ArrayDescriptor] {
             &self.descriptors
         }
@@ -382,5 +388,78 @@ pub(crate) mod tests {
             self.descriptors[index].validate_read_range(&byte_range)?;
             self.directory.join(format!("array_{index}")).read_range(byte_range)
         }
+    }
+
+    #[test]
+    fn test_array_format_distributed_write_key() {
+        assert_eq!(TestFormat.distributed_write_key(), TestFormat.name());
+    }
+
+    #[test]
+    fn test_array_format_shard_writer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::local(temporary.path());
+        assert!(matches!(TestFormat.shard_writer(&directory, &[], &|_| None, true), Ok(None)));
+        assert_eq!(directory.list(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_array_format_write_from_checkpoint() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = CheckpointPath::local(temporary.path());
+        let arrays = [("step", Array::scalar(3u8).unwrap()), ("rows", Array::vector(vec![4u8, 5]).unwrap())];
+        let specifications =
+            arrays.each_ref().map(|(name, array)| ArraySpecification::new(*name, array.r#type().into_owned()));
+        TestFormat
+            .write(&source, &specifications, &mut |index| Ok(Cow::Borrowed(&arrays[index].1)))
+            .unwrap();
+        let checkpoint = TestFormat.open(&source).unwrap();
+        let destination = source.join("copy");
+        destination.create_directory().unwrap();
+
+        // Only the primary checks the limit. An oversized second array must prevent even the first write.
+        let peer = MultiprocessingOptions::new(1, 2).unwrap();
+        let primary = MultiprocessingOptions::new(0, 2).unwrap();
+        assert_eq!(TestFormat.write_from_checkpoint(&destination, checkpoint.as_ref(), 1, &peer), Ok(()));
+        assert!(matches!(
+            TestFormat.write_from_checkpoint(&destination, checkpoint.as_ref(), 1, &primary),
+            Err(CheckpointError::InvalidArgument { message })
+                if message == "the `test` format cannot write arrays larger than one chunk",
+        ));
+        assert_eq!(destination.list(), Ok(Vec::new()));
+
+        assert_eq!(TestFormat.write_from_checkpoint(&destination, checkpoint.as_ref(), 2, &primary), Ok(()));
+        let copy = TestFormat.open(&destination).unwrap();
+        assert_eq!(copy.arrays(), checkpoint.arrays());
+        assert_eq!(copy.read("step").as_ref(), Ok(&arrays[0].1));
+        assert_eq!(copy.read("rows").as_ref(), Ok(&arrays[1].1));
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn test_read_array_range() {
+        let checkpoint = test_checkpoint();
+        let array = checkpoint.array("stack").unwrap();
+        let mut writes = Vec::new();
+        assert_eq!(
+            read_array_range(&checkpoint, array, 4..12, 5, |offset, bytes| {
+                writes.push((offset, bytes.to_vec()));
+                Ok(())
+            }),
+            Ok(()),
+        );
+        assert_eq!(writes, vec![(4, vec![0, 0, 128, 63, 0]), (9, vec![0, 0, 64])]);
+
+        // A zero transfer limit or a short read must fail before the first write.
+        assert!(matches!(
+            read_array_range(&checkpoint, array, 4..12, 0, |_, _| panic!("unexpected write")),
+            Err(CheckpointError::InvalidArgument { message }) if message == "chunk byte size must be positive",
+        ));
+        let short = ShortReadCheckpoint::new(array.clone());
+        assert!(matches!(
+            read_array_range(&short, array, 4..12, 5, |_, _| panic!("unexpected write")),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "stack" && message == "read 0 bytes for range 4..9",
+        ));
     }
 }

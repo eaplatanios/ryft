@@ -1,8 +1,8 @@
 //! Read and write named arrays in a single [safetensors](https://huggingface.co/docs/safetensors/index) file.
 //!
 //! Open a [`SafetensorsCheckpoint`] to inspect the arrays before choosing which ones to load. It reads the header once,
-//! checks the layout against the file size and keeps the reader for later requests. [`Checkpoint::read`] loads one
-//! array. [`Checkpoint::read_leading`] can load just a few rows of a large matrix.
+//! checks the layout against the file size and keeps the reader for later requests. [`ArrayCheckpoint::read`] loads one
+//! array. [`ArrayCheckpoint::read_leading`] can load just a few rows of a large matrix.
 //!
 //! The first eight bytes encode the JSON header's length as an unsigned little-endian integer. The header maps array
 //! names to data type tags, shapes and byte ranges relative to the data section that follows. The reserved key
@@ -33,7 +33,7 @@ use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_
 use crate::filesystems::read_buffer;
 use crate::formats::{read_array_range, validate_shard_write};
 use crate::{
-    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath, FileReader,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileReader,
     MultiprocessingOptions, ShardWriter, SharedFileWriter,
 };
 
@@ -45,7 +45,7 @@ const METADATA_KEY: &str = "__metadata__";
 /// Maximum padded header size accepted by the reader and writer, matching the reference implementation's 100 MB limit.
 const MAXIMUM_HEADER_BYTE_COUNT: u64 = 100_000_000;
 
-/// A [`Checkpoint`] backed by one seekable safetensors file.
+/// An [`ArrayCheckpoint`] backed by one seekable safetensors file.
 ///
 /// Opening the checkpoint validates the header and array layout without reading the elements. Subsequent reads seek
 /// directly to the requested range. Keep the file unchanged while using the checkpoint because the offsets come from
@@ -233,7 +233,7 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
     }
 }
 
-impl<R: Read + Seek> Checkpoint for SafetensorsCheckpoint<R> {
+impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
     #[inline]
     fn arrays(&self) -> &[ArrayDescriptor] {
         &self.arrays
@@ -408,7 +408,7 @@ impl ArrayFormat for SafetensorsFormat {
     fn write_from_checkpoint(
         &self,
         directory: &CheckpointPath,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         chunk_byte_size: usize,
         multiprocessing: &MultiprocessingOptions,
     ) -> Result<(), CheckpointError> {
@@ -431,7 +431,7 @@ impl ArrayFormat for SafetensorsFormat {
         writer.finish()
     }
 
-    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn Checkpoint>, CheckpointError> {
+    fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
         Ok(Box::new(SafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::FILE_NAME))?))
     }
 }
@@ -606,11 +606,15 @@ fn validate_header_size(header_byte_count: u64) -> Result<(), CheckpointError> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, DataType, ProgramError, TypeError, f4e2m1fn};
 
     use crate::arrays::tests::test_checkpoint;
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::objects::tests::test_object_store_root;
+    use crate::tests::RecordingFileSystem;
 
     use super::*;
 
@@ -622,6 +626,15 @@ mod tests {
         bytes
     }
 
+    /// Checks which descriptor fails when a header contains invalid types or ranges.
+    fn check_invalid_array(header: &str, data: &[u8], expected: &str) {
+        let reader = Cursor::new(file_bytes(header, data));
+        assert!(matches!(
+            SafetensorsCheckpoint::from_reader(reader, "memory"),
+            Err(CheckpointError::InvalidArray { name, message }) if name == "a" && message == expected,
+        ));
+    }
+
     #[test]
     fn test_safetensors_checkpoint_open() {
         let directory = tempfile::tempdir().unwrap();
@@ -631,7 +644,8 @@ mod tests {
 
         let checkpoint = SafetensorsCheckpoint::open(&path).unwrap();
         assert_eq!(checkpoint.source(), path.display().to_string());
-        assert_eq!(checkpoint.read("weights"), Ok(Array::vector(vec![1.5f32, -2.0]).unwrap()));
+        assert!(checkpoint.metadata().is_empty());
+        assert_eq!(checkpoint.read("weights").as_ref(), Ok(&arrays[0].1));
 
         let missing = directory.path().join("missing.safetensors");
         assert!(matches!(
@@ -643,19 +657,24 @@ mod tests {
     #[test]
     fn test_safetensors_checkpoint_from_checkpoint_path() {
         let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::from(directory.path()).join("model.safetensors");
-        let arrays = vec![("weights".to_string(), Array::vector(vec![1.5f32, -2.0]).unwrap())];
-        let mut bytes = Vec::new();
-        write_safetensors(&mut bytes, &arrays, &BTreeMap::new()).unwrap();
-        path.write(&bytes).unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let file = directory.path().join("model.safetensors");
+        let path = CheckpointPath::new(filesystem.clone(), &file);
+        let header = r#"{"weights":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#;
+        let start = 8 + header.len() as u64;
+        path.write(&file_bytes(header, &[1, 2, 3, 4])).unwrap();
 
+        // Opening stops at the end of the header. A partial read needs just one request for the selected bytes.
         let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path).unwrap();
         assert_eq!(checkpoint.source(), path.to_string());
-        assert_eq!(checkpoint.read("weights"), Ok(Array::vector(vec![1.5f32, -2.0]).unwrap()));
+        assert_eq!(filesystem.take_reads(), vec![(file.clone(), 0..8), (file.clone(), 8..start)]);
+        assert_eq!(checkpoint.read_bytes("weights", 1..3), Ok(vec![2, 3]));
+        assert_eq!(filesystem.take_reads(), vec![(file, start + 1..start + 3)]);
 
+        let missing = path.join("missing");
         assert!(matches!(
-            SafetensorsCheckpoint::from_checkpoint_path(&path.join("missing")),
-            Err(CheckpointError::Io { .. }),
+            SafetensorsCheckpoint::from_checkpoint_path(&missing),
+            Err(CheckpointError::Io { path, .. }) if path == missing.to_string(),
         ));
     }
 
@@ -663,25 +682,33 @@ mod tests {
     fn test_safetensors_checkpoint_from_reader() {
         let header = concat!(
             r#"{"b":{"dtype":"F32","shape":[1],"data_offsets":[2,6]},"#,
+            r#""z":{"dtype":"U8","shape":[0],"data_offsets":[2,2]},"#,
+            r#""y":{"dtype":"U8","shape":[0],"data_offsets":[2,2]},"#,
             r#""a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"__metadata__":{"format":"pt"}}"#,
         );
-        let checkpoint =
-            SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[1, 2, 0, 0, 128, 63])), "memory")
-                .unwrap();
+        let mut reader = Cursor::new(file_bytes(header, &[1, 2, 0, 0, 128, 63]));
+        reader.set_position(3);
+        let checkpoint = SafetensorsCheckpoint::from_reader(reader, "memory").unwrap();
 
         assert_eq!(checkpoint.source(), "memory");
         assert_eq!(checkpoint.data_offset(), 8 + header.len() as u64);
         assert_eq!(checkpoint.metadata(), &BTreeMap::from([("format".to_string(), "pt".to_string())]));
 
-        // The JSON lists `b` first, but `a` occupies the first bytes in the data section.
+        // Empty arrays at the same offset precede the nonempty array and sort by name.
         assert_eq!(
             checkpoint.arrays(),
-            &[ArrayDescriptor::new("a", DataType::U8, [2], 0..2), ArrayDescriptor::new("b", DataType::F32, [1], 2..6),],
+            &[
+                ArrayDescriptor::new("a", DataType::U8, [2], 0..2),
+                ArrayDescriptor::new("y", DataType::U8, [0], 2..2),
+                ArrayDescriptor::new("z", DataType::U8, [0], 2..2),
+                ArrayDescriptor::new("b", DataType::F32, [1], 2..6),
+            ],
         );
         assert_eq!(checkpoint.array("b"), Some(&ArrayDescriptor::new("b", DataType::F32, [1], 2..6)));
         assert_eq!(checkpoint.array("c"), None);
 
         assert_eq!(checkpoint.read("a"), Ok(Array::vector(vec![1u8, 2]).unwrap()));
+        assert_eq!(checkpoint.read("y"), Ok(Array::vector::<u8>(vec![]).unwrap()));
         assert_eq!(checkpoint.read("b"), Ok(Array::vector(vec![1.0f32]).unwrap()));
     }
 
@@ -742,45 +769,38 @@ mod tests {
 
     #[test]
     fn test_safetensors_checkpoint_from_reader_invalid_array() {
-        let open = |header: &str, data: &[u8]| {
-            SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, data)), "memory").map(|_| ())
-        };
-        let invalid =
-            |message: &str| Err(CheckpointError::InvalidArray { name: "a".to_string(), message: message.to_string() });
-
-        assert_eq!(
-            open(r#"{"a":{"dtype":"F4","shape":[1],"data_offsets":[0,1]}}"#, &[0]),
-            invalid("unsupported data type tag `F4`"),
+        check_invalid_array(
+            r#"{"a":{"dtype":"F4","shape":[1],"data_offsets":[0,1]}}"#,
+            &[0],
+            "unsupported data type tag `F4`",
         );
-        assert_eq!(
-            open(r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[1,0]}}"#, &[0]),
-            invalid("byte range 1..0 ends before it starts"),
+        check_invalid_array(
+            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[1,0]}}"#,
+            &[0],
+            "byte range 1..0 ends before it starts",
         );
-        assert_eq!(
-            open(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#, &[0; 4]),
-            invalid("byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes"),
+        check_invalid_array(
+            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#,
+            &[0; 4],
+            "byte range 0..4 holds 4 bytes but `f32` elements of shape [2] occupy 8 bytes",
         );
 
         // Individually valid ranges can still overlap or leave a gap.
-        assert_eq!(
-            open(
-                concat!(
-                    r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[1,3]},"#,
-                    r#""b":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#,
-                ),
-                &[0; 3],
+        check_invalid_array(
+            concat!(
+                r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[1,3]},"#,
+                r#""b":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#,
             ),
-            invalid("byte range 1..3 overlaps the preceding array, which ends at 2"),
+            &[0; 3],
+            "byte range 1..3 overlaps the preceding array, which ends at 2",
         );
-        assert_eq!(
-            open(
-                concat!(
-                    r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[2,3]},"#,
-                    r#""b":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
-                ),
-                &[0; 3],
+        check_invalid_array(
+            concat!(
+                r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[2,3]},"#,
+                r#""b":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
             ),
-            invalid("byte range 2..3 leaves a gap after the preceding array, which ends at 1"),
+            &[0; 3],
+            "byte range 2..3 leaves a gap after the preceding array, which ends at 1",
         );
     }
 
@@ -830,40 +850,36 @@ mod tests {
 
     #[test]
     fn test_write_safetensors_invalid_array() {
-        let write = |arrays: &[(String, Array)]| write_safetensors(Vec::new(), arrays, &BTreeMap::new());
         let scalar = Array::scalar(1u8).unwrap();
-
-        assert_eq!(
-            write(&[("a".to_string(), scalar.clone()), ("a".to_string(), scalar.clone())]),
-            Err(CheckpointError::InvalidArray {
-                name: "a".to_string(),
-                message: "array name is reserved or used more than once".to_string(),
-            }),
-        );
-        assert_eq!(
-            write(&[("__metadata__".to_string(), scalar)]),
-            Err(CheckpointError::InvalidArray {
-                name: "__metadata__".to_string(),
-                message: "array name is reserved or used more than once".to_string(),
-            }),
-        );
+        let duplicates = [("a".to_string(), scalar.clone()), ("a".to_string(), scalar.clone())];
+        let metadata = BTreeMap::new();
+        let mut bytes = Vec::new();
+        assert!(matches!(
+            write_safetensors(&mut bytes, &duplicates, &metadata),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "a" && message == "array name is reserved or used more than once",
+        ));
+        assert!(matches!(
+            write_safetensors(&mut bytes, &[("__metadata__".to_string(), scalar)], &metadata),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "__metadata__" && message == "array name is reserved or used more than once",
+        ));
 
         let narrow =
             Array::from_elements(ArrayType::new_static(DataType::F4E2M1FN, [1]), &[f4e2m1fn::from_f32(1.0).unwrap()])
                 .unwrap();
-        assert_eq!(
-            write(&[("narrow".to_string(), narrow)]),
-            Err(CheckpointError::InvalidArray {
-                name: "narrow".to_string(),
-                message: "data type `f4e2m1fn` has no safetensors data type tag".to_string(),
-            }),
-        );
+        assert!(matches!(
+            write_safetensors(&mut bytes, &[("narrow".to_string(), narrow)], &metadata),
+            Err(CheckpointError::InvalidArray { name, message })
+                if name == "narrow" && message == "data type `f4e2m1fn` has no safetensors data type tag",
+        ));
+        assert!(bytes.is_empty());
 
         // A host array can be changed after construction, so the writer must revalidate its elements.
         let mut invalid = Array::scalar(false).unwrap();
         invalid.storage_bytes_mut()[0] = 2;
         assert_eq!(
-            write(&[("flag".to_string(), invalid)]),
+            write_safetensors(&mut bytes, &[("flag".to_string(), invalid)], &metadata),
             Err(CheckpointError::Program(ProgramError::Type(TypeError::invalid(
                 "array element 0 has invalid `bool` byte encoding [2]",
             )))),
@@ -882,14 +898,24 @@ mod tests {
             .collect::<Vec<_>>();
 
         let mut produced = Vec::new();
+        let mut bytes = Vec::new();
         assert_eq!(
-            stream_safetensors(std::io::sink(), &entries, &BTreeMap::new(), |index| {
+            stream_safetensors(&mut bytes, &entries, &BTreeMap::new(), |index| {
                 produced.push(index);
                 Ok(Cow::Owned(arrays[index].1.clone()))
             }),
             Ok(()),
         );
         assert_eq!(produced, vec![0, 1]);
+        let mut expected = Vec::new();
+        write_safetensors(&mut expected, &arrays, &BTreeMap::new()).unwrap();
+        assert_eq!(bytes, expected);
+
+        // A writer that only fits the length field must fail before the first array request.
+        assert!(matches!(
+            stream_safetensors(&mut [0; 8][..], &entries, &BTreeMap::new(), |_| panic!("unexpected array request")),
+            Err(CheckpointError::Io { path, .. }) if path == "writer",
+        ));
 
         // A type mismatch comes from the writer. The producer's own error must propagate unchanged.
         assert_eq!(
@@ -932,10 +958,12 @@ mod tests {
         // on the packed destination offsets.
         let mut peer = SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, false).unwrap().unwrap();
         let mut primary = SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, true).unwrap().unwrap();
+        assert_eq!(peer.chunk_shape(0), None);
         assert_eq!(peer.write_at(1, 0, &[4]), Ok(()));
         assert_eq!(peer.write_at(0, 1, &[2, 3]), Ok(()));
         assert_eq!(peer.finish(), Ok(()));
         assert_eq!(primary.write_at(0, 0, &[1]), Ok(()));
+        assert_eq!(primary.write_at(0, 3, &[]), Ok(()));
         assert_eq!(
             primary.write_at(0, 3, &[5]),
             Err(CheckpointError::InvalidArgument {
@@ -951,6 +979,15 @@ mod tests {
         ];
         write_safetensors(&mut expected, &values, &BTreeMap::new()).unwrap();
         assert_eq!(directory.join(SafetensorsFormat::FILE_NAME).read(), Ok(expected));
+    }
+
+    #[cfg(feature = "object-store")]
+    #[test]
+    fn test_safetensors_format_shard_writer_without_shared_writes() {
+        let directory = test_object_store_root();
+        let arrays = [ArrayDescriptor::new("x", DataType::U8, [2], 0..2)];
+        assert!(matches!(SafetensorsFormat.shard_writer(&directory, &arrays, &|_| None, true), Ok(None)));
+        assert_eq!(directory.join(SafetensorsFormat::FILE_NAME).exists(), Ok(false));
     }
 
     #[test]
@@ -970,20 +1007,24 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let header = r#"{"mask":{"dtype":"BOOL","shape":[3],"data_offsets":[0,3]}}"#;
-        let write = |data: &[u8]| {
-            let bytes = file_bytes(header, data);
-            let checkpoint = SafetensorsCheckpoint::from_reader(Cursor::new(bytes), "memory").unwrap();
-            SafetensorsFormat.write_from_checkpoint(&directory, &checkpoint, 2, &MultiprocessingOptions::default())
-        };
+        let primary = MultiprocessingOptions::new(0, 2).unwrap();
+        let peer = MultiprocessingOptions::new(1, 2).unwrap();
+        let invalid =
+            SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[0, 1, 2])), "memory").unwrap();
+
+        // Peers must leave the sequential stream to the primary.
+        assert_eq!(SafetensorsFormat.write_from_checkpoint(&directory, &invalid, 2, &peer), Ok(()));
+        assert!(directory.list().unwrap().is_empty());
 
         // The invalid Boolean is alone in the final chunk. A short last read still requires element validation.
         assert_eq!(
-            write(&[0, 1, 2]),
+            SafetensorsFormat.write_from_checkpoint(&directory, &invalid, 2, &primary),
             Err(CheckpointError::Program(ProgramError::Type(TypeError::invalid(
                 "array element 0 has invalid `bool` byte encoding [2]",
             )))),
         );
-        assert_eq!(write(&[0, 1, 0]), Ok(()));
+        let valid = SafetensorsCheckpoint::from_reader(Cursor::new(file_bytes(header, &[0, 1, 0])), "memory").unwrap();
+        assert_eq!(SafetensorsFormat.write_from_checkpoint(&directory, &valid, 2, &primary), Ok(()));
         let mask = SafetensorsFormat.open(&directory).unwrap().read("mask");
         assert_eq!(mask, Ok(Array::vector(vec![false, true, false]).unwrap()));
     }

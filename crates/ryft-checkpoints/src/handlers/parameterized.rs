@@ -33,7 +33,7 @@ use ryft_core::{
 use crate::arrays::data_type_tag;
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::{
-    ArrayDescriptor, ArrayFormat, ArraySpecification, Checkpoint, CheckpointError, CheckpointPath,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath,
     MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata, ParameterizedOptions,
 };
 
@@ -104,7 +104,7 @@ pub trait ParameterHandler {
     /// checks the conversion policy for all parameters before restoring any of them.
     ///
     /// The default reads the whole array, converts its elements and layout as needed, then calls [`Self::deserialize`].
-    /// A handler for sharded arrays can use [`Checkpoint::read_bytes`] to read only local shards.
+    /// A handler for sharded arrays can use [`ArrayCheckpoint::read_bytes`] to read only local shards.
     ///
     /// # Errors
     ///
@@ -113,7 +113,7 @@ pub trait ParameterHandler {
     fn restore(
         &self,
         path: &ParameterPath,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
     ) -> Result<Self::Parameter, CheckpointError> {
@@ -338,7 +338,7 @@ where
 /// require an exact static shape. Allowing conversion relaxes only the data type check and excludes changes to or from
 /// Token and Zero. The conversion itself can still fail when the handler reads the elements.
 pub(crate) fn resolve_array<'o>(
-    checkpoint: &'o dyn Checkpoint,
+    checkpoint: &'o dyn ArrayCheckpoint,
     name: &str,
     path: &ParameterPath,
     r#type: &ArrayType,
@@ -370,9 +370,11 @@ mod tests {
     use std::fmt::{Debug, Formatter};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, ptr};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{DataType, Layout, StridedLayout, bf16};
+    use ryft_core::{DataType, DimensionBounds, DimensionVariable, Layout, Memory, Shape, StridedLayout, bf16};
+    use tempfile::tempdir;
 
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::SafetensorsFormat;
@@ -383,6 +385,44 @@ mod tests {
     use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
 
     use super::*;
+
+    /// Distinct keys can have the same lowercase rendering or resemble several consecutive keys.
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Key(&'static str);
+
+    impl Debug for Key {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&self.0.to_ascii_lowercase())
+        }
+    }
+
+    /// A parameter stored as a vector of floats.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Values(ArrayType, Vec<f32>);
+
+    impl Parameter for Values {}
+
+    /// Converts between vectors and host arrays.
+    struct ValuesHandler;
+
+    impl ParameterHandler for ValuesHandler {
+        type Parameter = Values;
+
+        fn r#type(&self, path: &ParameterPath, values: &Values) -> Result<ArrayType, CheckpointError> {
+            let _ = path;
+            Ok(values.0.clone())
+        }
+
+        fn serialize<'o>(&self, path: &ParameterPath, values: &'o Values) -> Result<Cow<'o, Array>, CheckpointError> {
+            let _ = path;
+            Ok(Cow::Owned(Array::from_elements(values.0.clone(), &values.1)?))
+        }
+
+        fn deserialize(&self, path: &ParameterPath, array: Array) -> Result<Values, CheckpointError> {
+            let _ = path;
+            Ok(Values(array.r#type().into_owned(), array.elements::<f32>()?))
+        }
+    }
 
     /// Returns the structure that most tests save, which nests a vector of arrays in a tuple.
     fn test_state() -> (Array, Vec<Array>) {
@@ -408,13 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn test_host_array_handler_type() {
+        let array = Array::vector(vec![1u8, 2]).unwrap();
+        assert_eq!(
+            HostArrayHandler.r#type(&ParameterPath::root(), &array),
+            Ok(ArrayType::new_static(DataType::U8, [2])),
+        );
+    }
+
+    #[test]
     fn test_host_array_handler_serialize() {
         let path = ParameterPath::root();
-        let array = Array::vector(vec![1u8, 2]).unwrap();
-        assert_eq!(HostArrayHandler.r#type(&path, &array), Ok(ArrayType::new_static(DataType::U8, [2])));
+        let array = Array::scalar(7u8).unwrap();
         assert!(matches!(
             HostArrayHandler.serialize(&path, &array),
-            Ok(Cow::Borrowed(value)) if std::ptr::eq(value, &array),
+            Ok(Cow::Borrowed(value)) if ptr::eq(value, &array),
         ));
     }
 
@@ -422,6 +470,33 @@ mod tests {
     fn test_host_array_handler_deserialize() {
         let array = Array::scalar(7u8).unwrap();
         assert_eq!(HostArrayHandler.deserialize(&ParameterPath::root(), array.clone()), Ok(array));
+    }
+
+    #[test]
+    fn test_host_array_handler_restore() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        save_test_state(&directory);
+        let checkpoint = TestFormat.open(&directory).unwrap();
+        let path = ParameterPath::root().field("weight");
+
+        // A direct restore permits conversion and applies the requested placement without an explicit layout.
+        let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
+        assert_eq!(
+            HostArrayHandler.restore(&path, checkpoint.as_ref(), "$.1[0]", target.clone()),
+            Ok(Array::new(target, 7i32.to_ne_bytes().to_vec()).unwrap()),
+        );
+
+        let size = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![size.into()]));
+        assert_eq!(
+            HostArrayHandler.restore(&path, checkpoint.as_ref(), "$.0", dynamic),
+            Err(CheckpointError::InvalidArray {
+                name: "$.0".to_string(),
+                message: "parameter `$.weight` must have type `f32[n]` but the stored array has type `f32[2]`"
+                    .to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -436,11 +511,13 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_save() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
-        save_test_state(&directory);
+        let options = ParameterizedOptions::new().with_prefix("$.9");
+        let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
+        assert_eq!(handler.save(&directory, &test_state(), &MultiprocessingOptions::new(0, 2).unwrap()), Ok(()));
 
-        // Parameter paths name the arrays, and the metadata records the format.
+        // Loading options do not rename the arrays on save.
         let checkpoint = TestFormat.open(&directory).unwrap();
         assert_eq!(
             checkpoint.arrays().iter().map(ArrayDescriptor::name).collect::<Vec<_>>(),
@@ -459,10 +536,8 @@ mod tests {
         );
 
         // The host handler declines shard writes, so only the primary writes the arrays and metadata.
-        let other = CheckpointPath::from(temporary.path().join("other"));
+        let other = directory.join("other");
         other.create_directory().unwrap();
-        let options = ParameterizedOptions::new();
-        let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
         assert_eq!(handler.save(&other, &test_state(), &MultiprocessingOptions::new(1, 2).unwrap()), Ok(()));
         assert_eq!(other.list(), Ok(Vec::new()));
     }
@@ -483,18 +558,31 @@ mod tests {
     }
 
     #[test]
+    fn test_parameterized_handler_save_dynamic_shape() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let options = ParameterizedOptions::new();
+        let handler = ParameterizedHandler::new(&ValuesHandler, &TestFormat, &options);
+        let size = DimensionVariable::new("n", DimensionBounds::unbounded());
+        let state = [
+            Values(ArrayType::new_static(DataType::F32, [1]), vec![1.0]),
+            Values(ArrayType::new(DataType::F32, Shape::new(vec![size.into()])), vec![2.0]),
+        ];
+
+        // A later dynamic shape must prevent the format from writing even the first array.
+        assert_eq!(
+            handler.save(&directory, &state, &MultiprocessingOptions::default()),
+            Err(CheckpointError::InvalidArray {
+                name: "$[1]".to_string(),
+                message: "type `f32[n]` does not have a static shape".to_string(),
+            }),
+        );
+        assert_eq!(directory.list(), Ok(Vec::new()));
+    }
+
+    #[test]
     fn test_parameterized_handler_save_duplicate_paths() {
-        /// Key whose unquoted rendering can look like several consecutive keys.
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-        struct Key(&'static str);
-
-        impl Debug for Key {
-            fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(self.0)
-            }
-        }
-
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let options = ParameterizedOptions::new();
         let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
@@ -523,7 +611,7 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_load() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         save_test_state(&directory);
 
@@ -547,8 +635,27 @@ mod tests {
     }
 
     #[test]
+    fn test_parameterized_handler_load_duplicate_paths() {
+        let temporary = tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        save_test_state(&directory);
+
+        // A custom mapping can share an array between distinct parameters, but the original paths must be unique.
+        let options = ParameterizedOptions::new().with_partial_load(true).with_names(|_| "$.1[0]".to_string());
+        let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
+        let scalar = ArrayType::scalar(DataType::U8);
+        let structure = BTreeMap::from([(Key("a"), scalar.clone()), (Key("A"), scalar)]);
+        assert_eq!(
+            handler.load(&directory, structure),
+            Err(CheckpointError::Parameter(ParameterError::DuplicateParameterPaths {
+                paths: vec!["$[a]".to_string()],
+            })),
+        );
+    }
+
+    #[test]
     fn test_parameterized_handler_load_layout() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let options = ParameterizedOptions::new();
         let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
@@ -566,7 +673,7 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_load_mismatch() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         save_test_state(&directory);
 
@@ -574,7 +681,7 @@ mod tests {
         let handler = ParameterizedHandler::new(&HostArrayHandler, &TestFormat, &options);
 
         // Remove the first payload so an early read would fail. The missing last parameter must be reported first.
-        std::fs::remove_file(temporary.path().join("array_0")).unwrap();
+        fs::remove_file(temporary.path().join("array_0")).unwrap();
         let (first, mut rest) = test_structure();
         rest.push(ArrayType::scalar(DataType::F32));
         assert_eq!(
@@ -609,7 +716,7 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_load_names() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         save_test_state(&directory);
 
@@ -658,7 +765,7 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_load_data_type_conversion() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         save_test_state(&directory);
 
@@ -692,51 +799,15 @@ mod tests {
 
     #[test]
     fn test_parameterized_handler_load_custom_parameter() {
-        /// A parameter stored as a vector of floats.
-        #[derive(Clone, Debug, PartialEq)]
-        struct Values(Vec<f32>);
-
-        impl Parameter for Values {}
-
-        /// Converts between vectors and host arrays.
-        struct ValuesHandler;
-
-        impl ParameterHandler for ValuesHandler {
-            type Parameter = Values;
-
-            fn r#type(&self, path: &ParameterPath, values: &Values) -> Result<ArrayType, CheckpointError> {
-                let _ = path;
-                Ok(ArrayType::new_static(DataType::F32, [values.0.len()]))
-            }
-
-            fn serialize<'o>(
-                &self,
-                path: &ParameterPath,
-                values: &'o Values,
-            ) -> Result<Cow<'o, Array>, CheckpointError> {
-                let _ = path;
-                Ok(Cow::Owned(Array::vector(values.0.clone())?))
-            }
-
-            fn deserialize(&self, path: &ParameterPath, array: Array) -> Result<Values, CheckpointError> {
-                let _ = path;
-                Ok(Values(array.elements::<f32>()?))
-            }
-        }
-
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         let options = ParameterizedOptions::new();
         let handler = ParameterizedHandler::new(&ValuesHandler, &TestFormat, &options);
-        let state = (Values(vec![1.0, 2.0]), vec![Values(vec![3.0])]);
+        let first = ArrayType::new_static(DataType::F32, [2]);
+        let second = ArrayType::new_static(DataType::F32, [1]);
+        let state = (Values(first.clone(), vec![1.0, 2.0]), vec![Values(second.clone(), vec![3.0])]);
 
         assert_eq!(handler.save(&directory, &state, &MultiprocessingOptions::default()), Ok(()));
-        assert_eq!(
-            handler.load(
-                &directory,
-                (ArrayType::new_static(DataType::F32, [2]), vec![ArrayType::new_static(DataType::F32, [1])]),
-            ),
-            Ok(state),
-        );
+        assert_eq!(handler.load(&directory, (first, vec![second])), Ok(state));
     }
 }

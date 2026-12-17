@@ -7,14 +7,14 @@
 //! integrations through a single entry point. This crate unconditionally re-exports the root APIs of [`core`] and
 //! [`macros`], together with the [`core`], [`kernels`], and [`macros`] module namespaces.
 //!
-//! The default `checkpoints` feature exposes `ryft::checkpoints` with safetensors support. With `xla`, you can save and
-//! restore device arrays directly. The `object-store` and `zarr` features enable `checkpoints` and add object storage
-//! and Zarr support, respectively. The `optimizers` feature exposes gradient transformations and optimizers through
-//! `ryft::optimizers`.
+//! Ryft enables `xla`, `checkpoints`, and `optimizers` by default. The `ryft::optimizers` module provides gradient
+//! transformations and optimizers. Use `ryft::checkpoints` to save and restore training state with safetensors. With
+//! `xla`, you can save and restore device arrays directly. The `object-store` and `zarr` features enable `checkpoints`
+//! and add object storage and Zarr support, respectively.
 //!
 //! The `cuda` and `rocm` features expose the GPU launchers through `ryft::cuda` and `ryft::rocm`. Disable default
-//! features to use either launcher without XLA. The default `xla` feature exposes `ryft::xla`, `ryft::mlir` and
-//! `ryft::pjrt` and adds the XLA adapters for the enabled launchers.
+//! features to use either launcher without XLA. The `xla` feature exposes `ryft::xla`, `ryft::mlir` and `ryft::pjrt`
+//! and adds the XLA adapters for the enabled launchers.
 //!
 //! The `cuda-12` and `cuda-13` features enable `cuda` and `xla` and select the corresponding CUDA PJRT plugin.
 //! The `rocm-10` feature enables `rocm` and `xla` and selects the ROCm PJRT plugin. The `cutile` feature enables

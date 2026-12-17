@@ -483,6 +483,26 @@ mod tests {
         fs::write(&path, r#"{"item_handlers": {}, "init_timestamp_nsecs": 5}"#).unwrap();
         assert_eq!(StepMetadata::read(&directory), Ok(StepMetadata::new(BTreeMap::new(), 5)));
 
+        // Invalid and missing files are reported with their paths.
+        fs::write(&path, "{}").unwrap();
+        assert!(matches!(
+            StepMetadata::read(&directory),
+            Err(CheckpointError::InvalidFile { path: invalid, message })
+                if invalid == path.display().to_string() && message.starts_with("missing field `item_handlers`"),
+        ));
+
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            StepMetadata::read(&directory),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+        ));
+    }
+
+    #[test]
+    fn test_step_metadata_read_nonfinite_metrics() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let path = temporary.path().join(STEP_METADATA_FILE_NAME);
         // A diverging loss must survive the round trip without turning into a missing metric.
         let metrics = BTreeMap::from([
             ("loss".to_string(), f64::NAN),
@@ -504,22 +524,9 @@ mod tests {
         fs::write(&path, r#"{"item_handlers": {}, "metrics": {"loss": "large"}, "init_timestamp_nsecs": 5}"#).unwrap();
         assert!(matches!(
             StepMetadata::read(&directory),
-            Err(CheckpointError::InvalidFile { message, .. })
-                if message.starts_with("metric `loss` has the invalid value `large`"),
-        ));
-
-        // Invalid and missing files are reported with their paths.
-        fs::write(&path, "{}").unwrap();
-        assert!(matches!(
-            StepMetadata::read(&directory),
             Err(CheckpointError::InvalidFile { path: invalid, message })
-                if invalid == path.display().to_string() && message.starts_with("missing field `item_handlers`"),
-        ));
-
-        fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            StepMetadata::read(&directory),
-            Err(CheckpointError::Io { path: missing, .. }) if missing == path.display().to_string(),
+                if invalid == path.display().to_string()
+                    && message.starts_with("metric `loss` has the invalid value `large`"),
         ));
     }
 
@@ -558,5 +565,29 @@ mod tests {
             json!({ "format": "raw", "leaves": parameters, "custom_metadata": "note" }),
         );
         assert_eq!(ParameterizedMetadata::read(&directory), Ok(metadata));
+    }
+
+    #[test]
+    fn test_parameterized_metadata_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let path = directory.join(PARAMETERIZED_METADATA_FILE_NAME);
+        path.write(br#"{"format":"raw","leaves":[]}"#).unwrap();
+        assert_eq!(ParameterizedMetadata::read(&directory), Ok(ParameterizedMetadata::new("raw", Vec::new())));
+    }
+
+    #[test]
+    fn test_write_json_serialization_failure() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::from(temporary.path()).join("metadata");
+        path.write(b"{}").unwrap();
+
+        // JSON cannot represent a tuple as an object key. Keep the previous file intact.
+        assert!(matches!(
+            write_json(&path, &BTreeMap::from([((0, 1), true)])),
+            Err(CheckpointError::InvalidFile { path: invalid, message })
+                if invalid == path.to_string() && message == "key must be a string",
+        ));
+        assert_eq!(path.read(), Ok(b"{}".to_vec()));
     }
 }

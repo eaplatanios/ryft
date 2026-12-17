@@ -147,7 +147,7 @@
 //! # Importing Released Weights
 //!
 //! When a release provides just a safetensors file or a Zarr group, open it with `SafetensorsCheckpoint` or
-//! `ZarrCheckpoint`. Both implement [`Checkpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
+//! `ZarrCheckpoint`. Both implement [`ArrayCheckpoint`], so you can inspect each [`ArrayDescriptor`] without Ryft's
 //! step metadata. A [`Manifest`] can check the files and arrays against a specific release.
 //!
 //! If the released names differ from those in your model, an [`Importer`] can map each parameter to an
@@ -181,7 +181,7 @@ pub mod zarr;
 #[cfg(feature = "xla")]
 pub mod xla;
 
-pub use arrays::{ArrayDescriptor, ArraySpecification, Checkpoint};
+pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{Context, ParameterizedOptions};
 pub use errors::CheckpointError;
@@ -234,7 +234,7 @@ mod tests {
         #[cfg(feature = "zarr")]
         writes: Mutex<Vec<(PathBuf, ThreadId)>>,
 
-        /// Path suffix of a write that fails after creating the file.
+        /// Path suffix of a write that fails after creating a file or directory.
         failing_write: Option<&'static str>,
 
         /// Path suffix of the next directory removal to interrupt after deleting its state.
@@ -242,10 +242,18 @@ mod tests {
     }
 
     impl RecordingFileSystem {
-        /// Makes writes whose paths end in `suffix` fail after the file has become visible.
+        /// Fails writes to paths ending in `suffix` once the file or directory is visible.
         pub(crate) fn with_failing_write(mut self, suffix: &'static str) -> Self {
             self.failing_write = Some(suffix);
             self
+        }
+
+        /// Simulates running out of space before a write completes.
+        fn check_write(&self, path: &Path) -> Result<(), CheckpointError> {
+            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
+                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
+            }
+            Ok(())
         }
 
         /// Fails the first removal of a directory ending in `suffix` just after deleting its `state` subdirectory.
@@ -255,7 +263,6 @@ mod tests {
         }
 
         /// Drains the log of byte range requests, including the path of each file.
-        #[cfg(any(feature = "zarr", all(feature = "xla", feature = "safetensors")))]
         pub(crate) fn take_reads(&self) -> Vec<(PathBuf, Range<u64>)> {
             std::mem::take(&mut *self.reads.lock().unwrap())
         }
@@ -293,7 +300,8 @@ mod tests {
         }
 
         fn create_directory(&self, path: &Path) -> Result<(), CheckpointError> {
-            LocalFileSystem.create_directory(path)
+            LocalFileSystem.create_directory(path)?;
+            self.check_write(path)
         }
 
         fn remove(&self, path: &Path) -> Result<(), CheckpointError> {
@@ -326,9 +334,7 @@ mod tests {
 
         fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
             LocalFileSystem.write(path, bytes)?;
-            if self.failing_write.is_some_and(|failing_write| path.ends_with(failing_write)) {
-                return Err(CheckpointError::Io { path: path.display().to_string(), message: "full".to_string() });
-            }
+            self.check_write(path)?;
             #[cfg(feature = "zarr")]
             self.writes.lock().unwrap().push((path.to_path_buf(), thread::current().id()));
             Ok(())

@@ -366,9 +366,14 @@ fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use pretty_assertions::assert_eq;
 
     use crate::contexts::tests::test_context;
+    #[cfg(feature = "object-store")]
+    use crate::filesystems::objects::tests::test_object_store_root;
     use crate::{LocalFileSystem, MultiprocessingOptions};
 
     use super::*;
@@ -390,17 +395,29 @@ mod tests {
     #[test]
     fn test_atomicity_for_filesystem() {
         assert_eq!(Atomicity::for_filesystem(&LocalFileSystem), Atomicity::Rename);
+        #[cfg(feature = "object-store")]
+        assert_eq!(Atomicity::for_filesystem(test_object_store_root().filesystem().as_ref()), Atomicity::CommitFile);
+    }
+
+    #[test]
+    fn test_step_name_format_new() {
+        let format = StepNameFormat::new();
+        assert_eq!(format.prefix(), None);
+        assert_eq!(format.fixed_length(), None);
+        assert_eq!(format.build_name(42), "42");
     }
 
     #[test]
     fn test_step_name_format_build_name() {
-        assert_eq!(StepNameFormat::new().build_name(42), "42");
-        assert_eq!(StepNameFormat::new().with_fixed_length(5).build_name(42), "00042");
-        assert_eq!(StepNameFormat::new().with_fixed_length(2).build_name(1234), "1234");
-        assert_eq!(StepNameFormat::new().with_prefix("checkpoint").build_name(0), "checkpoint_0");
-        assert_eq!(StepNameFormat::new().with_prefix("step").with_fixed_length(3).build_name(7), "step_007");
-        assert_eq!(StepNameFormat::new().with_prefix("step").prefix(), Some("step"));
-        assert_eq!(StepNameFormat::new().with_fixed_length(3).fixed_length(), Some(3));
+        let padded = StepNameFormat::new().with_fixed_length(3);
+        assert_eq!(padded.fixed_length(), Some(3));
+        assert_eq!(padded.build_name(42), "042");
+        assert_eq!(padded.build_name(1234), "1234");
+
+        let prefixed = StepNameFormat::new().with_prefix("step");
+        assert_eq!(prefixed.prefix(), Some("step"));
+        assert_eq!(prefixed.build_name(0), "step_0");
+        assert_eq!(prefixed.with_fixed_length(3).build_name(7), "step_007");
     }
 
     #[test]
@@ -452,6 +469,14 @@ mod tests {
             format.find_all(&missing),
             Err(CheckpointError::Io { path, .. }) if path == missing.to_string(),
         ));
+
+        // Validate the prefix before attempting to list the root.
+        assert_eq!(
+            format.with_prefix("a/b").find_all(&missing),
+            Err(CheckpointError::InvalidArgument {
+                message: "step prefix `a/b` must not contain a path separator".to_string(),
+            }),
+        );
     }
 
     #[test]
@@ -497,6 +522,8 @@ mod tests {
         // With a commit file, the metadata file must exist but need not parse for the checkpoint to count as finalized.
         root.join("7").join(COMMIT_SUCCESS_FILE).write(b"").unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(true));
+        root.join("7").join(STEP_METADATA_FILE_NAME).remove().unwrap();
+        assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(false));
     }
 
     #[test]
@@ -515,6 +542,7 @@ mod tests {
         root.join("4").join("arrays").write(b"data").unwrap();
         assert_eq!(root.join("4").remove_checkpoint(), Ok(()));
         assert_eq!(root.list(), Ok(Vec::new()));
+        assert_eq!(root.join("4").remove_checkpoint(), Ok(()));
 
         let parent = root.join("missing/..");
         assert_eq!(
@@ -525,20 +553,35 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_checkpoint_path_remove_checkpoint_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let target = create_checkpoint(&root, "1", false, true);
+        symlink(target.path(), root.join("latest").path()).unwrap();
+
+        // A trailing separator must not cause removal to follow the link and strip the target's markers.
+        assert_eq!(root.join("latest/").remove_checkpoint(), Ok(()));
+        assert_eq!(root.list(), Ok(vec!["1".to_string()]));
+        assert_eq!(target.is_checkpoint_finalized(), Ok(true));
+    }
+
     #[test]
     fn test_checkpoint_path_temporary_paths() {
         let directory = tempfile::tempdir().unwrap();
         let root = CheckpointPath::from(directory.path());
-        let format = StepNameFormat::new();
-        create_checkpoint(&root, "1", true, false);
+        let format = StepNameFormat::new().with_prefix("step");
+        create_checkpoint(&root, "step_1", true, false);
         let renaming = create_checkpoint(&root, "1.ryft-checkpoint-tmp", true, false);
-        let uncommitted = create_checkpoint(&root, "2", false, false);
-        let empty = root.join("3");
+        let uncommitted = create_checkpoint(&root, "step_2", false, false);
+        let empty = root.join("step_10");
         empty.create_directory().unwrap();
         root.join("4.ryft-checkpoint-tmp").write(b"").unwrap();
-        create_checkpoint(&root, "metadata", false, false);
+        create_checkpoint(&root, "3", false, false);
 
-        assert_eq!(root.temporary_paths(&format), Ok(vec![renaming, uncommitted, empty]));
+        // Temporary suffixes apply to every prefix. Unpublished steps follow the format and sort by name.
+        assert_eq!(root.temporary_paths(&format), Ok(vec![renaming, empty, uncommitted]));
     }
 
     #[test]
@@ -554,6 +597,21 @@ mod tests {
         assert_eq!(root.temporary_paths(&format), Ok(Vec::new()));
         assert_eq!(root.list(), Ok(vec!["1".to_string()]));
         assert_eq!(finalized.is_directory(), Ok(true));
+    }
+
+    #[test]
+    fn test_checkpoint_path_cleanup_temporary_paths_unreadable_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let metadata = root.join("2").join(STEP_METADATA_FILE_NAME);
+        metadata.create_directory().unwrap();
+
+        // An I/O failure cannot establish that a checkpoint was abandoned.
+        assert!(matches!(
+            root.cleanup_temporary_paths(&StepNameFormat::new()),
+            Err(CheckpointError::Io { path, .. }) if path == metadata.to_string(),
+        ));
+        assert_eq!(metadata.exists(), Ok(true));
     }
 
     #[test]

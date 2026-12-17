@@ -267,14 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn test_every_n_steps_should_preserve() {
-        let checkpoints = [checkpoint(5, 0, None), checkpoint(10, 0, None), checkpoint(15, 0, None)];
-        assert_eq!(EveryNSteps::new(10).unwrap().should_preserve(&checkpoints), vec![false, true, false]);
-
+    fn test_every_n_steps_new() {
         assert_eq!(
             EveryNSteps::new(0),
             Err(CheckpointError::InvalidArgument { message: "preservation intervals must be positive".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_every_n_steps_should_preserve() {
+        let checkpoints = [checkpoint(0, 0, None), checkpoint(5, 0, None), checkpoint(10, 0, None)];
+        assert_eq!(EveryNSteps::new(10).unwrap().should_preserve(&checkpoints), vec![true, false, true]);
     }
 
     #[test]
@@ -290,6 +293,10 @@ mod tests {
             EveryNSeconds::new(Duration::from_secs(60)).should_preserve(&checkpoints),
             vec![true, false, true, false, true],
         );
+
+        // A zero interval permits equal times but never a clock reading earlier than the last selection.
+        let checkpoints = [checkpoint(1, 100, None), checkpoint(2, 90, None), checkpoint(3, 100, None)];
+        assert_eq!(EveryNSeconds::new(Duration::ZERO).should_preserve(&checkpoints), vec![true, false, true]);
     }
 
     #[test]
@@ -311,21 +318,20 @@ mod tests {
             vec![true, true, false, true, false],
         );
 
-        // Even when maximizing, positive infinity must lose to a finite value. The same applies to negative infinity
-        // when minimizing.
+        // All nonfinite values tie behind finite values. Only the newest tied step gets the remaining slot.
         let diverged = [
-            checkpoint(1, 0, Some(0.5)),
-            checkpoint(2, 0, Some(f64::NAN)),
+            checkpoint(1, 0, Some(f64::NAN)),
+            checkpoint(2, 0, Some(0.5)),
             checkpoint(3, 0, Some(f64::NEG_INFINITY)),
             checkpoint(4, 0, Some(f64::INFINITY)),
         ];
         assert_eq!(
-            BestN::new("loss", MetricMode::Minimize, 1).should_preserve(&diverged),
-            vec![true, false, false, false],
+            BestN::new("loss", MetricMode::Minimize, 2).should_preserve(&diverged),
+            vec![false, true, false, true],
         );
         assert_eq!(
             BestN::new("loss", MetricMode::Maximize, 1).should_preserve(&diverged),
-            vec![true, false, false, false],
+            vec![false, true, false, false],
         );
 
         // Ties, including opposite signs of zero, prefer the newer checkpoint.

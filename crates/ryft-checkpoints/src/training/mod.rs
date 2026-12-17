@@ -1206,7 +1206,8 @@ mod tests {
         assert_eq!(committed.time(), UNIX_EPOCH + Duration::from_secs(20));
         assert_eq!(committed.metadata(), &"state");
         assert_eq!(committed.step(), 3);
-        assert_eq!(checkpoint(3, 10, None).metric("loss"), None);
+        assert_eq!(committed.metric("loss"), Some(0.5));
+        assert_eq!(committed.with_metrics(None).metric("loss"), None);
     }
 
     #[test]
@@ -1219,6 +1220,23 @@ mod tests {
         assert_eq!(RootMetadata::path(&root), root.join("metadata").join("_ROOT_METADATA"));
         assert!(directory.path().join("metadata").join("_ROOT_METADATA").is_file());
         assert_eq!(RootMetadata::read(&root), Ok(metadata));
+    }
+
+    #[test]
+    fn test_root_metadata_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let path = RootMetadata::path(&root);
+        root.join(ROOT_METADATA_DIRECTORY_NAME).create_directory().unwrap();
+
+        // Omitting the optional field is valid, but a truncated JSON document is not.
+        path.write(b"{}").unwrap();
+        assert_eq!(RootMetadata::read(&root), Ok(RootMetadata::new(json!(null))));
+        path.write(b"{").unwrap();
+        assert!(matches!(
+            RootMetadata::read(&root),
+            Err(CheckpointError::InvalidFile { path: file, .. }) if file == path.to_string(),
+        ));
     }
 
     #[test]
@@ -1263,6 +1281,7 @@ mod tests {
         let checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
         assert_eq!(checkpointer.directory(), &CheckpointPath::from(root.path()));
         assert_eq!(checkpointer.context().array_format().name(), "test");
+        assert!(!checkpointer.options().cleanup_temporary_directories());
         assert_eq!(steps(&checkpointer), vec![2, 4]);
         assert_eq!(checkpointer.latest().map(CheckpointMetadata::step), Some(4));
         assert_eq!(checkpointer.latest().unwrap().path(), &CheckpointPath::from(root.path().join("4")));
@@ -1340,6 +1359,9 @@ mod tests {
         assert!(checkpointer.should_save(2));
         assert_eq!(checkpointer.save(2, &number(2), &SaveOptions::new()), Ok(true));
         assert_eq!(steps(&checkpointer), vec![2]);
+        assert!(checkpointer.should_save(3));
+        signal.reset();
+        assert!(!checkpointer.should_save(3));
     }
 
     #[test]
@@ -1407,7 +1429,7 @@ mod tests {
         // Step 4 fails before publication, so it must stay out of the history.
         assert_eq!(
             checkpointer.save(4, &number(4), &SaveOptions::new()),
-            Err(barrier_failure(root.path(), "write_complete", "4"))
+            Err(barrier_failure(root.path(), "write_complete", "4")),
         );
         assert_eq!(steps(&checkpointer), vec![3]);
         assert!(!root.path().join("4").exists());
@@ -1433,6 +1455,27 @@ mod tests {
         assert_eq!(checkpointer.save(4, &number(4), &with_loss(f64::NAN)), Ok(true));
         assert_eq!(steps(&checkpointer), vec![3, 4]);
         assert!(root.path().join("3").exists());
+    }
+
+    #[test]
+    fn test_checkpointer_save_interrupted_preservation() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default().with_interrupted_removal("1"));
+        let directory = CheckpointPath::new(filesystem, root.path());
+        let options = CheckpointerOptions::new().with_preservation_policy(LatestN::new(1));
+        let mut checkpointer = Checkpointer::new(directory, test_context(), options).unwrap();
+        assert_eq!(checkpointer.save(1, &number(1), &SaveOptions::new()), Ok(true));
+
+        // Pruning fails after publishing step 2 and removing the publication marker for step 1.
+        assert_eq!(
+            checkpointer.save(2, &number(2), &SaveOptions::new()),
+            Err(CheckpointError::Io {
+                path: root.path().join("1").display().to_string(),
+                message: "interrupted removal".to_string(),
+            }),
+        );
+        assert_eq!(steps(&checkpointer), vec![2]);
+        assert_eq!(checkpointer.load(None, number_type()), Ok(number(2)));
     }
 
     #[cfg(feature = "object-store")]
@@ -1504,8 +1547,8 @@ mod tests {
         let checkpointables = checkpointables.with(STATE_CHECKPOINTABLE_NAME, &parameterized_handler, &state);
 
         assert_eq!(checkpointer.save_checkpointables(1, &checkpointables, &SaveOptions::new()), Ok(true));
-        assert_eq!(checkpointer.load(Some(1), number_type()).unwrap(), state);
-        assert_eq!(checkpointer.load_checkpointable(None, "config", &json_handler, ()).unwrap(), config);
+        assert_eq!(checkpointer.load(Some(1), number_type()).as_ref(), Ok(&state));
+        assert_eq!(checkpointer.load_checkpointable(None, "config", &json_handler, ()).as_ref(), Ok(&config));
     }
 
     #[test]
@@ -1558,7 +1601,7 @@ mod tests {
         assert_eq!(checkpointer.save_async(3, number(3), SaveOptions::new()), Ok(true));
         assert_eq!(
             checkpointer.save_async(4, number(4), SaveOptions::new()),
-            Err(barrier_failure(root.path(), "write_complete", "3"))
+            Err(barrier_failure(root.path(), "write_complete", "3")),
         );
         assert_eq!(steps(&checkpointer), vec![1]);
 
@@ -1610,9 +1653,13 @@ mod tests {
         let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
 
         // The provisional entry and metrics are visible even before publication.
-        assert_eq!(checkpointer.save_async(1, number(1), with_loss(0.5)), Ok(true));
+        let options = with_loss(0.5).with_custom_metadata(json!("note"));
+        assert_eq!(checkpointer.save_async(1, number(1), options), Ok(true));
         assert_eq!(steps(&checkpointer), vec![1]);
-        assert_eq!(checkpointer.latest().unwrap().metric("loss"), Some(0.5));
+        let provisional = checkpointer.latest().unwrap();
+        assert_eq!(provisional.metric("loss"), Some(0.5));
+        assert_eq!(provisional.custom_metadata(), &json!("note"));
+        assert_eq!(provisional.commit_timestamp_nanoseconds(), None);
         assert!(checkpointer.is_saving_in_progress());
         assert_eq!(checkpointer.check_for_errors(), Ok(()));
         assert_eq!(checkpointer.decision_context(), DecisionContext::new().with_in_progress_step(Some(1)));
@@ -1668,6 +1715,29 @@ mod tests {
         assert_eq!(steps(&first), vec![2]);
         assert_eq!(steps(&second), vec![2]);
         assert_eq!(first.directory().list().unwrap(), ["2"]);
+    }
+
+    #[test]
+    fn test_checkpointer_wait() {
+        /// Fails on the worker after the new checkpoint becomes visible.
+        struct PanickingPolicy;
+
+        impl PreservationPolicy for PanickingPolicy {
+            fn should_preserve(&self, checkpoints: &[CheckpointMetadata]) -> Vec<bool> {
+                panic!("cannot rank step {}", checkpoints.last().unwrap().step());
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let options = CheckpointerOptions::new().with_preservation_policy(PanickingPolicy);
+        let mut checkpointer = Checkpointer::new(root.path(), test_context(), options).unwrap();
+        assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
+
+        // The policy runs after publication. Joining reports its panic once and recovers the committed entry.
+        assert_eq!(checkpointer.wait(), Err(CheckpointError::Panic { message: "cannot rank step 1".to_string() }));
+        assert_eq!(checkpointer.wait(), Ok(()));
+        assert!(checkpointer.latest().unwrap().commit_timestamp_nanoseconds().is_some());
+        assert_eq!(checkpointer.load(None, number_type()), Ok(number(1)));
     }
 
     #[test]
@@ -1751,7 +1821,7 @@ mod tests {
         let mut response = checkpointer.load_async(None, ArrayType::scalar(DataType::F32)).unwrap();
         assert_eq!(checkpointer.wait(), Ok(()));
         assert_eq!(
-            response.result(None),
+            response.result(Some(Duration::from_secs(10))),
             Err(CheckpointError::InvalidArray {
                 name: "$".to_string(),
                 message: "parameter `$` must have type `f32[]` but the stored array has type `i64[]`".to_string(),
@@ -1826,7 +1896,7 @@ mod tests {
         let checkpointables = Checkpointables::new().with("config", &json_handler, &config);
         checkpointer.save_checkpointables(1, &checkpointables, &SaveOptions::new()).unwrap();
 
-        assert_eq!(checkpointer.load_checkpointable(Some(1), "config", &json_handler, ()).unwrap(), config);
+        assert_eq!(checkpointer.load_checkpointable(Some(1), "config", &json_handler, ()).as_ref(), Ok(&config));
         assert_eq!(
             checkpointer.load_checkpointable(Some(1), "missing", &json_handler, ()),
             Err(CheckpointError::MissingCheckpoint {
@@ -1937,7 +2007,11 @@ mod tests {
             }),
         );
         assert_eq!(checkpointer.latest(), None);
-        assert_eq!(checkpointer.save(1, &number(2), &SaveOptions::new().with_overwrite(true)), Ok(true));
+        assert_eq!(
+            checkpointer.save_async(1, number(2), SaveOptions::new().with_force(true)),
+            Err(CheckpointError::ExistingCheckpoint { path: root.path().join("1").display().to_string() }),
+        );
+        assert_eq!(checkpointer.save_async(1, number(2), SaveOptions::new().with_overwrite(true)), Ok(true));
         assert_eq!(checkpointer.load(None, number_type()), Ok(number(2)));
     }
 
@@ -1954,5 +2028,24 @@ mod tests {
         assert_eq!(checkpointer.reload(), Ok(()));
         assert_eq!(steps(&checkpointer), vec![5]);
         assert_eq!(checkpointer.latest().unwrap().metric("loss"), Some(0.1));
+    }
+
+    #[test]
+    fn test_checkpointer_close() {
+        let root = tempfile::tempdir().unwrap();
+        let context = failing_context(root.path(), &[("write_complete", "1")]);
+        let mut checkpointer = Checkpointer::new(root.path(), context, CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
+        assert_eq!(checkpointer.close(), Err(barrier_failure(root.path(), "write_complete", "1")));
+    }
+
+    #[test]
+    fn test_checkpointer_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let mut checkpointer = Checkpointer::new(root.path(), test_context(), CheckpointerOptions::new()).unwrap();
+        assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
+        drop(checkpointer);
+
+        assert_eq!(test_context().load(root.path().join("1"), number_type()), Ok(number(1)));
     }
 }

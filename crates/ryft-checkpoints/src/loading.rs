@@ -236,16 +236,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let context = test_context();
         let path = root.path().join("1");
+        let timeout = Some(Duration::from_secs(10));
         let mut missing = context.load_async(&path, ArrayType::scalar(DataType::U8)).unwrap();
         assert_eq!(
-            missing.result(None),
+            missing.result(timeout),
             Err(CheckpointError::UnfinalizedCheckpoint { path: path.display().to_string() }),
         );
 
         context.save(&path, &Array::scalar(1u8).unwrap(), &SaveOptions::new()).unwrap();
         let mut mismatch = context.load_async(&path, ArrayType::scalar(DataType::F32)).unwrap();
         assert_eq!(
-            mismatch.result(None),
+            mismatch.result(timeout),
             Err(CheckpointError::InvalidArray {
                 name: "$".to_string(),
                 message: "parameter `$` must have type `f32[]` but the stored array has type `u8[]`".to_string(),
@@ -326,7 +327,7 @@ mod tests {
             Err(CheckpointError::MissingCheckpoint {
                 message: format!(
                     "checkpoint `{}` has no checkpointable named `state`",
-                    root.path().join("3").display()
+                    root.path().join("3").display(),
                 ),
             }),
         );

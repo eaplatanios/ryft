@@ -123,27 +123,30 @@ mod tests {
 
     #[test]
     fn test_async_response_result() {
+        let consumed = Err(CheckpointError::InvalidArgument {
+            message: "the result of this asynchronous operation was already returned".to_string(),
+        });
         let mut response = AsyncResponse::spawn("test", "path", || Ok(3)).unwrap();
         assert_eq!(response.result(None), Ok(3));
-        assert_eq!(
-            response.result(None),
-            Err(CheckpointError::InvalidArgument {
-                message: "the result of this asynchronous operation was already returned".to_string(),
-            }),
-        );
+        assert_eq!(response.result(None), consumed);
 
-        // Both a returned error and a panic reach the caller through the same wait.
-        let mut failing = AsyncResponse::<()>::spawn("test", "path", || {
-            Err(CheckpointError::InvalidArgument { message: "failed".to_string() })
+        // Collecting an error or a panic consumes the result too.
+        let mut failing = AsyncResponse::<i32>::spawn("test", "path", || {
+            Err(CheckpointError::Io { path: "path".to_string(), message: "failed".to_string() })
         })
         .unwrap();
-        assert_eq!(failing.result(None), Err(CheckpointError::InvalidArgument { message: "failed".to_string() }));
+        assert_eq!(
+            failing.result(None),
+            Err(CheckpointError::Io { path: "path".to_string(), message: "failed".to_string() }),
+        );
+        assert_eq!(failing.result(None), consumed);
 
-        let mut panicking = AsyncResponse::<()>::spawn("test", "path", || panic!("broken")).unwrap();
+        let mut panicking = AsyncResponse::<i32>::spawn("test", "path", || panic!("broken")).unwrap();
         assert_eq!(
             panicking.result(Some(Duration::from_secs(10))),
             Err(CheckpointError::Panic { message: "broken".to_string() }),
         );
+        assert_eq!(panicking.result(None), consumed);
     }
 
     #[test]
@@ -165,5 +168,12 @@ mod tests {
             }),
         );
         assert_eq!(response.result(Some(Duration::from_secs(10))), Ok("done"));
+    }
+
+    #[test]
+    fn test_panic_message() {
+        assert_eq!(panic_message(Box::new("borrowed")), "borrowed");
+        assert_eq!(panic_message(Box::new("owned".to_string())), "owned");
+        assert_eq!(panic_message(Box::new(42)), "unknown panic payload");
     }
 }

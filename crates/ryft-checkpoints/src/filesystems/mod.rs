@@ -521,12 +521,19 @@ mod tests {
 
         // Renaming onto an existing file must preserve both files.
         let file = destination.join("item/file");
+        let other = destination.join("other");
         assert_eq!(
-            destination.join("other").rename(&file),
+            other.rename(&file),
             Err(CheckpointError::Io { path: file.to_string(), message: "the destination already exists".to_string() }),
         );
         assert_eq!(file.read(), Ok(b"contents".to_vec()));
-        assert_eq!(destination.join("other").remove(), Ok(()));
+
+        let moved = destination.join("moved");
+        assert_eq!(other.rename(&moved), Ok(()));
+        assert_eq!(other.exists(), Ok(false));
+        assert_eq!(moved.read(), Ok(b"x".to_vec()));
+        assert_eq!(moved.remove(), Ok(()));
+        assert_eq!(moved.exists(), Ok(false));
         assert_eq!(destination.remove(), Ok(()));
         assert_eq!(root.list(), Ok(Vec::new()));
     }
@@ -572,23 +579,35 @@ mod tests {
         assert_eq!(path.path(), Path::new("root/1"));
         assert!(Arc::ptr_eq(path.filesystem(), &filesystem));
 
-        // Explicitly constructing a second local file system changes the path's identity. The standard conversions all
-        // share one instance.
         assert_ne!(path, CheckpointPath::local("root/1"));
-        assert_eq!(CheckpointPath::from("root/1"), CheckpointPath::local(PathBuf::from("root/1")));
-        assert_eq!(CheckpointPath::from(Path::new("root/1")), CheckpointPath::from(&PathBuf::from("root/1")));
+        assert_ne!(path, CheckpointPath::new(filesystem, "root/2"));
         assert_eq!(CheckpointPath::from(&path), path);
         assert_eq!(path.to_string(), "root/1");
         assert_eq!(format!("{path:?}"), r#"CheckpointPath { filesystem: LocalFileSystem, path: "root/1" }"#);
     }
 
     #[test]
+    fn test_checkpoint_path_local() {
+        let path = CheckpointPath::local("root/1");
+        let buffer = PathBuf::from("root/1");
+        assert_eq!(CheckpointPath::from("root/1"), path);
+        assert_eq!(CheckpointPath::from(buffer.as_path()), path);
+        assert_eq!(CheckpointPath::from(&buffer), path);
+        assert_eq!(CheckpointPath::from(buffer), path);
+    }
+
+    #[test]
     fn test_checkpoint_path_join() {
-        let path = CheckpointPath::local("root").join("1").join("item");
-        assert_eq!(path, CheckpointPath::local("root/1/item"));
+        let root = CheckpointPath::new(Arc::new(LocalFileSystem), "root");
+        let path = root.join("1").join("item");
+        assert_eq!(path, CheckpointPath::new(root.filesystem().clone(), "root/1/item"));
         assert_eq!(path.file_name(), Some("item"));
-        assert_eq!(path.parent(), Some(CheckpointPath::local("root/1")));
-        assert_eq!(CheckpointPath::local("").parent(), None);
+        assert_eq!(path.parent(), Some(root.join("1")));
+
+        let parent = CheckpointPath::new(root.filesystem().clone(), "");
+        assert_eq!(root.parent(), Some(parent.clone()));
+        assert_eq!(parent.file_name(), None);
+        assert_eq!(parent.parent(), None);
     }
 
     #[test]
@@ -608,6 +627,11 @@ mod tests {
     fn test_file_reader_open() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::from(directory.path()).join("file");
+        assert!(matches!(
+            FileReader::open(path.clone()),
+            Err(CheckpointError::Io { path: missing, .. }) if missing == path.to_string(),
+        ));
+
         path.write(b"0123456789").unwrap();
         let reader = FileReader::open(path.clone()).unwrap();
         assert_eq!(reader.path(), &path);
@@ -617,16 +641,21 @@ mod tests {
     #[test]
     fn test_file_reader_read() {
         let directory = tempfile::tempdir().unwrap();
-        let path = CheckpointPath::new(Arc::new(RecordingFileSystem::default()), directory.path().join("file"));
-        path.write(b"012").unwrap();
-        let mut reader = FileReader::open(path).unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let path = directory.path().join("file");
+        filesystem.write(&path, b"0123").unwrap();
+        let mut reader = FileReader::open(CheckpointPath::new(filesystem.clone(), &path)).unwrap();
 
-        // A file system that implements only `read_range` also supports short reads at the end of a file.
-        let mut buffer = [0; 4];
+        // Only a nonempty read requests bytes, even on a file system that implements only `read_range`.
+        reader.seek(SeekFrom::Start(1)).unwrap();
         assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert_eq!(filesystem.take_reads(), Vec::new());
+
+        let mut buffer = [0; 4];
         assert_eq!(reader.read(&mut buffer).unwrap(), 3);
-        assert_eq!(&buffer, b"012\0");
+        assert_eq!(&buffer, b"123\0");
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+        assert_eq!(filesystem.take_reads(), vec![(path, 1..4)]);
     }
 
     #[test]
@@ -638,8 +667,10 @@ mod tests {
 
         let mut buffer = [0u8; 4];
         assert_eq!(reader.seek(SeekFrom::Start(3)).unwrap(), 3);
+        let mut cloned = reader.clone();
         reader.read_exact(&mut buffer).unwrap();
         assert_eq!(&buffer, b"3456");
+        assert_eq!(cloned.stream_position().unwrap(), 3);
 
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 8);
         let mut rest = Vec::new();
@@ -650,5 +681,12 @@ mod tests {
         let error = reader.seek(SeekFrom::Current(-1)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "cannot seek before the start of the file or past `u64::MAX`");
+        assert_eq!(reader.stream_position().unwrap(), 0);
+
+        // Seeking past the end is valid. Overflow must leave the cursor where it was.
+        assert_eq!(reader.seek(SeekFrom::Start(u64::MAX)).unwrap(), u64::MAX);
+        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+        assert_eq!(reader.seek(SeekFrom::Current(1)).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(reader.stream_position().unwrap(), u64::MAX);
     }
 }

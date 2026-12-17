@@ -2,9 +2,9 @@
 //! feature.
 //!
 //! Give your [`Context`](crate::Context) an [`XlaArrayHandler`] and the same array format you would use for host
-//! arrays. The [`Checkpoint`] stores each parameter as one logical array, so you can choose its sharding when you load
-//! it. For example, you can save a matrix split by rows and restore it split by columns. Each process reads just the
-//! ranges its devices need from each row.
+//! arrays. The [`ArrayCheckpoint`] stores each parameter as one logical array, so you can choose its sharding when you
+//! load it. For example, you can save a matrix split by rows and restore it split by columns. Each process reads just
+//! the ranges its devices need from each row.
 //!
 //! If no process holds the whole matrix, the processes must [save their shards together](shards). Configure
 //! [`MultiprocessingOptions`] with a shared primary and an [`XlaProcessBarrier`] for the distributed runtime. Have
@@ -29,7 +29,7 @@ use crate::arrays::convert_byte_order;
 use crate::filesystems::read_buffer;
 use crate::handlers::parameterized::resolve_array;
 use crate::{
-    ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions, ParameterHandler,
+    ArrayCheckpoint, ArrayFormat, CheckpointError, CheckpointPath, MultiprocessingOptions, ParameterHandler,
     ParameterMetadata, ProcessBarrier,
 };
 
@@ -184,7 +184,7 @@ impl ParameterHandler for XlaArrayHandler {
     fn restore(
         &self,
         path: &ParameterPath,
-        checkpoint: &dyn Checkpoint,
+        checkpoint: &dyn ArrayCheckpoint,
         name: &str,
         r#type: ArrayType,
     ) -> Result<Array, CheckpointError> {
@@ -350,7 +350,7 @@ mod tests {
     use std::thread;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{DataType, MeshAxis, MeshAxisType, Parameterized, ShardingDimension};
+    use ryft_core::{DataType, Layout, MeshAxis, MeshAxisType, Parameterized, ShardingDimension, TiledLayout};
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
     use ryft_xla::Platform;
 
@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn test_xla_array_handler_with_shardings_async() {
+    fn test_xla_array_handler_with_shardings() {
         let options = CpuClientOptions { device_count: Some(2), ..Default::default() };
         let session = Session::builder()
             .platform(Platform::Cpu)
@@ -513,9 +513,12 @@ mod tests {
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let device_count = session.devices().unwrap().len().min(2);
         let mesh = session.mesh([MeshAxis::new("device", device_count, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let matrix = HostArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        // The matrix is stored by column. Uploading its storage bytes in row order would transpose it.
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new()));
+        let matrix_type = ArrayType::new_static(DataType::U8, [2, 2]).with_layout(layout);
+        let matrix = HostArray::new(matrix_type, vec![1, 3, 2, 4]).unwrap();
         let vector = HostArray::vector(vec![5i32, 6, 7]).unwrap();
-        let host = (matrix.clone(), vec![vector.clone()]);
+        let host = (matrix, vec![vector.clone()]);
 
         // Shard the rows of the matrix along an explicit axis and let the vector use the replicated default.
         let sharding = Sharding::new(
@@ -527,6 +530,7 @@ mod tests {
             let sharding = sharding.clone();
             move |path, r#type| (path.to_string() == "$.0" && r#type.rank() == 2).then(|| sharding.clone())
         });
+        assert!(std::ptr::eq(handler.session().client(), session.client()));
         assert_eq!(handler.mesh(), &mesh);
 
         let device = host.try_map_named_parameters(|path, array| handler.deserialize(path, array)).unwrap();
@@ -538,11 +542,39 @@ mod tests {
         let path = directory.path().join("checkpoint");
         context.save(&path, &device, &SaveOptions::default()).unwrap();
 
-        let structure = (ArrayType::new_static(DataType::F32, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
+        let structure = (ArrayType::new_static(DataType::U8, [2, 2]), vec![ArrayType::new_static(DataType::I32, [3])]);
         let loaded = context.load(&path, structure).unwrap();
-        assert_eq!(loaded.0.copy_to_host().unwrap(), matrix);
+        assert_eq!(loaded.0.copy_to_host().unwrap(), HostArray::matrix(2, 2, vec![1u8, 2, 3, 4]).unwrap());
         assert_eq!(loaded.1[0].copy_to_host().unwrap(), vector);
         assert_eq!(loaded.0.sharding(), &sharding);
+    }
+
+    #[test]
+    fn test_xla_array_handler_save_shards_invalid_options() {
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh).with_chunk_byte_size(3);
+        let path = ParameterPath::root().field("step");
+        let step = handler.deserialize(&path, HostArray::scalar(1i32).unwrap()).unwrap();
+        let parameters = [(ParameterMetadata::new(path, "I32", []), &step)];
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = CheckpointPath::from(temporary.path());
+        let options = MultiprocessingOptions::default();
+        assert_eq!(
+            handler.save_shards(&directory, &TestFormat, &parameters, &options),
+            Err(CheckpointError::InvalidArgument {
+                message: "saving distributed shards requires a shared primary process and a barrier".to_string(),
+            }),
+        );
+
+        let options = options.with_barrier(Arc::new(LocalProcessBarrier::new(1)));
+        assert_eq!(
+            handler.save_shards(&directory, &TestFormat, &parameters, &options),
+            Err(CheckpointError::ParameterConversion {
+                path: "$.step".to_string(),
+                message: "cannot store `i32` in 3-byte chunks".to_string(),
+            }),
+        );
     }
 
     #[cfg(any(feature = "safetensors", feature = "zarr"))]
@@ -597,6 +629,19 @@ mod tests {
                 Array::from_host_buffer(&session, empty.clone(), mesh.clone(), None, []).unwrap(),
             );
 
+            // A local job cannot claim ownership of shards that belong to the other runtime participant.
+            let local = MultiprocessingOptions::default().with_barrier(Arc::new(LocalProcessBarrier::new(1)));
+            let parameters = [(ParameterMetadata::new(ParameterPath::root(), "U8", [3, 5]), &state.0)];
+            let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
+            let local_path = CheckpointPath::local(directory.path().join(format!("local-{index}")));
+            assert_eq!(
+                handler.save_shards(&local_path, &TestFormat, &parameters, &local),
+                Err(CheckpointError::ParameterConversion {
+                    path: "$".to_string(),
+                    message: "the saving processes must match the distributed XLA runtime".to_string(),
+                }),
+            );
+
             let multiprocessing = MultiprocessingOptions::new(index, 2)
                 .unwrap()
                 .with_primary_process(Some(1))
@@ -613,9 +658,8 @@ mod tests {
                 let path = CheckpointPath::new(filesystem.clone(), directory.path().join(format.name()));
 
                 // A six-byte readback can span rows or cross the boundary between two eight-byte Zarr chunks.
-                let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
                 let context =
-                    Context::new(handler, format.clone()).with_multiprocessing_options(multiprocessing.clone());
+                    Context::new(handler.clone(), format.clone()).with_multiprocessing_options(multiprocessing.clone());
                 let mut save = context.save_async(&path, state.clone(), SaveOptions::new()).unwrap();
                 assert_eq!(save.result(Some(Duration::from_secs(30))), Ok(()));
 
@@ -675,8 +719,7 @@ mod tests {
                     bytes: Mutex::new(None),
                 });
                 let format = Arc::new(ZarrFormat::new().with_chunk_byte_size(size));
-                let handler = XlaArrayHandler::new(&session, mesh.clone()).with_chunk_byte_size(6);
-                let context = Context::new(handler, format.clone())
+                let context = Context::new(handler.clone(), format.clone())
                     .with_multiprocessing_options(multiprocessing.clone().with_barrier(barrier.clone()));
                 let values = (state.1.clone(), state.2.clone(), state.3.clone());
                 assert_eq!(context.save(&path, &values, &SaveOptions::default()), Ok(()));
@@ -702,10 +745,15 @@ mod tests {
                     .with_multiprocessing_options(multiprocessing.clone());
                 let error = context.save(&path, &state, &SaveOptions::default()).unwrap_err();
                 if multiprocessing.is_primary() {
-                    assert!(matches!(
+                    let staging = CheckpointPath::local(&path).temporary_path().join("state/_shards");
+                    assert_eq!(
                         error,
-                        CheckpointError::InvalidArgument { message } if message.contains("the same shards and layout")
-                    ));
+                        CheckpointError::InvalidArgument {
+                            message: format!(
+                                "processes did not complete `prepared` with the same shards and layout for `{staging}`",
+                            ),
+                        },
+                    );
                     assert!(!path.exists());
                 }
             }
@@ -888,6 +936,10 @@ mod tests {
         with_two_processes(|index, runtime| {
             let barrier = XlaProcessBarrier::new(runtime.clone());
             assert_eq!((barrier.process_index(), barrier.process_count()), (index, 2));
+            assert_eq!(
+                format!("{barrier:?}"),
+                format!("XlaProcessBarrier {{ process_index: {index}, process_count: 2, .. }}"),
+            );
 
             // Both participants must reach each successive round of the same key.
             for _ in 0..2 {

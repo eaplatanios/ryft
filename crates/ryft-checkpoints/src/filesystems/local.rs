@@ -219,6 +219,9 @@ fn synchronize(file: &File) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
     use pretty_assertions::assert_eq;
 
     use crate::filesystems::CheckpointPath;
@@ -264,6 +267,26 @@ mod tests {
         check_file_system_rename(&CheckpointPath::from(directory.path()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_local_file_system_rename_dangling_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        fs::write(&source, b"data").unwrap();
+        symlink("missing", &destination).unwrap();
+
+        assert_eq!(
+            LocalFileSystem.rename(&source, &destination),
+            Err(CheckpointError::Io {
+                path: destination.display().to_string(),
+                message: "the destination already exists".to_string(),
+            }),
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"data");
+        assert_eq!(fs::read_link(&destination).unwrap(), Path::new("missing"));
+    }
+
     #[test]
     fn test_local_file_system_read_range() {
         let directory = tempfile::tempdir().unwrap();
@@ -296,6 +319,7 @@ mod tests {
     fn test_local_file_system_writer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("streamed");
+        fs::write(&path, b"previous contents").unwrap();
         let mut writer = LocalFileSystem.writer(&path).unwrap();
         writer.write_all(b"abc").unwrap();
         assert_eq!(writer.finish(), Ok(()));

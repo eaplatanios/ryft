@@ -7,8 +7,8 @@
 //! Consider a matrix split by columns. With [shared writes](crate::FileSystem::supports_shared_writes), each owner can
 //! write its part of every row directly to the final file. A sequential [`ShardWriter`] can also write directly if each
 //! tile covers whole storage chunks. If a chunk needs columns from two owners, all owners stage their tiles for that
-//! matrix on shared storage. The writers can then read those files as a single row-major [`Checkpoint`] and assemble
-//! each chunk on one process.
+//! matrix on shared storage. The writers can then read those files as a single row-major [`ArrayCheckpoint`] and
+//! assemble each chunk on one process.
 //!
 //! Before writing the final array bytes, the processes check that they agree on the assignments and storage layout.
 //! After writing, they check that every writer finished. Only then can the primary remove temporary files and the save
@@ -27,7 +27,7 @@ use crate::arrays::{array_byte_count, convert_byte_order};
 use crate::filesystems::read_buffer;
 use crate::formats::{validate_chunk, write_chunks};
 use crate::{
-    ArrayDescriptor, ArrayFormat, Checkpoint, CheckpointError, CheckpointPath, MultiprocessingOptions,
+    ArrayCheckpoint, ArrayDescriptor, ArrayFormat, CheckpointError, CheckpointPath, MultiprocessingOptions,
     ParameterMetadata, ShardWriter,
 };
 
@@ -86,8 +86,8 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Describes every array in a shared save. Only staged arrays support [`Checkpoint::read_bytes`] because direct writes
-/// leave no tile files to read.
+/// Describes every array in a shared save. Only staged arrays support [`ArrayCheckpoint::read_bytes`] because direct
+/// writes leave no tile files to read.
 struct ShardedCheckpoint<'o> {
     /// Descriptors in parameter order, with the same logical offsets as a dense checkpoint.
     arrays: Vec<ArrayDescriptor>,
@@ -290,7 +290,7 @@ impl<'o> ShardedCheckpoint<'o> {
     }
 }
 
-impl Checkpoint for ShardedCheckpoint<'_> {
+impl ArrayCheckpoint for ShardedCheckpoint<'_> {
     fn arrays(&self) -> &[ArrayDescriptor] {
         &self.arrays
     }
@@ -477,7 +477,11 @@ fn read_tile(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pretty_assertions::assert_eq;
+
+    use crate::tests::RecordingFileSystem;
 
     use super::*;
 
@@ -524,5 +528,20 @@ mod tests {
             let local = offsets.partition_point(|&offset| offset < boundary);
             assert_eq!(tile.local_offset(&array, boundary as u64), local as u64);
         }
+    }
+
+    #[test]
+    fn test_complete_failed_marker_write() {
+        let temporary = tempfile::tempdir().unwrap();
+        let filesystem = RecordingFileSystem::default().with_failing_write("0-digest");
+        let directory = CheckpointPath::new(Arc::new(filesystem), temporary.path());
+        let marker = directory.join("prepared/0-digest");
+
+        // A failed flush must not leave a marker that peers could mistake for a successful write.
+        assert_eq!(
+            complete(&directory, "prepared", "digest", &MultiprocessingOptions::default(), Ok(())),
+            Err(CheckpointError::Io { path: marker.to_string(), message: "full".to_string() }),
+        );
+        assert_eq!(marker.exists(), Ok(false));
     }
 }
