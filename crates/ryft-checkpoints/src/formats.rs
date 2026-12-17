@@ -1,10 +1,10 @@
 //! Choose how to store the named arrays of a checkpointable.
 //!
-//! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr` to
-//! use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
+//! The default `safetensors` feature provides `SafetensorsFormat`, which keeps all arrays in one file. Enable `zarr`
+//! to use `ZarrFormat`, which splits arrays into chunks in a Zarr v3 group with one array per parameter.
 //!
-//! Select an [`ArrayFormat`] at runtime with [`Context::with_array_format`](crate::Context::with_array_format). The
-//! [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format from
+//! Select an [`ArrayFormat`] at runtime with [`Context::with_array_format`](crate::Context::with_array_format).
+//! The [`ParameterizedHandler`](crate::ParameterizedHandler) borrows the format from
 //! [`Context::array_format`](crate::Context::array_format) for both saving and loading.
 //!
 //! On save, [`ArrayFormat::write`] receives all names and types up front so it can write a header. It then requests one
@@ -17,21 +17,24 @@
 //! as one checkpoint and stream them into the chosen format.
 
 use std::borrow::Cow;
+
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla", test))]
 use std::ops::Range;
 
 use ryft_core::Array;
+
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 use ryft_core::{ArrayAddressing, ArrayType, DataType};
 
-#[cfg(any(feature = "zarr", feature = "xla"))]
-use crate::arrays::array_byte_count;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArraySpecification, CheckpointError, CheckpointPath, MultiprocessingOptions,
 };
 
-// TODO(eaplatanios): Review this module.
+#[cfg(any(feature = "zarr", feature = "xla"))]
+use crate::arrays::array_byte_count;
 
+// TODO(eaplatanios): Are the functions of this trait defined in a sensible order that is consistent with our established conventions?
+//  Also, are they named in a manner consistent with our established conventions?
 /// Writes the named arrays of one checkpointable to a directory and opens them for reading.
 ///
 /// A [`Context`](crate::Context) can share the format with a background save because every format implements [`Send`]
@@ -42,6 +45,7 @@ pub trait ArrayFormat: Send + Sync {
 
     /// Returns the key that processes compare before writing their shards. The default is [`Self::name`]. Include any
     /// options that affect the file layout or the assignment of files to processes so peers detect a mismatch.
+    #[inline]
     fn distributed_write_key(&self) -> String {
         self.name().to_string()
     }
@@ -54,12 +58,13 @@ pub trait ArrayFormat: Send + Sync {
     /// [`ShardWriter::chunk_shape`]. For each array index, `shard_shape` suggests a regular grid with one chunk per
     /// distinct shard. Edge shards can be smaller. The callback returns [`None`] if there is no such split.
     ///
-    /// All processes must agree on whether to use a writer. The default returns `Ok(None)` without writing anything. In
-    /// that case the caller stages all tiles before calling [`Self::write_from_checkpoint`].
+    /// All processes must agree on whether to use a writer. The default returns `Ok(None)` without writing anything.
+    /// In that case the caller stages all tiles before calling [`Self::write_from_checkpoint`].
     ///
     /// # Errors
     ///
     /// Returns a [`CheckpointError`] if the format cannot store the arrays or prepare the files.
+    #[inline]
     fn shard_writer(
         &self,
         directory: &CheckpointPath,
@@ -117,6 +122,7 @@ pub trait ArrayFormat: Send + Sync {
         if !multiprocessing.is_primary() {
             return Ok(());
         }
+
         if checkpoint.arrays().iter().any(|array| array.byte_count() > chunk_byte_size as u64) {
             return Err(CheckpointError::InvalidArgument {
                 message: format!("the `{}` format cannot write arrays larger than one chunk", self.name()),
@@ -124,6 +130,7 @@ pub trait ArrayFormat: Send + Sync {
         }
 
         let specifications = checkpoint.arrays().iter().map(ArraySpecification::from).collect::<Vec<_>>();
+
         self.write(directory, &specifications, &mut |index| {
             checkpoint.read(specifications[index].name()).map(Cow::Owned)
         })
@@ -139,17 +146,20 @@ pub trait ArrayFormat: Send + Sync {
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError>;
 }
 
+// TODO(eaplatanios): Are the functions of this trait defined in a sensible order that is consistent with our established conventions?
+//  Also, are they named in a manner consistent with our established conventions?
 /// Writes one process's share of the arrays passed to [`ArrayFormat::shard_writer`].
 ///
 /// The callers must coordinate so their writes cover each logical byte exactly once across all processes. Check
 /// [`Self::chunk_shape`] before assigning ranges and call [`Self::finish`] on every writer before publication.
 pub trait ShardWriter {
-    /// Returns [`None`] if callers can write arbitrary disjoint ranges of array `index`. Otherwise the shape specifies
+    /// Returns [`None`] if callers can write arbitrary disjoint ranges of array `index`. Otherwise, the shape specifies
     /// the chunks that each require a single writer. Stream one complete chunk at a time in logical row-major order.
     /// The writer supplies any padding at the edges.
     ///
     /// Implementations must use the suggested shard shape or split only the leading dimension. Every chunk extent must
     /// be positive and the shape must remain fixed for the lifetime of the writer.
+    #[inline]
     fn chunk_shape(&self, index: usize) -> Option<&[usize]> {
         let _ = index;
         None
@@ -186,8 +196,11 @@ pub(crate) fn validate_shard_write(
     if offset > size || bytes.len() as u64 > size - offset {
         return Err(CheckpointError::InvalidArgument {
             message: format!(
-                "write of length {} at byte offset {offset} exceeds array {index} of size {size}",
-                bytes.len()
+                "write of length {} at byte offset {} exceeds array {} of size {}",
+                bytes.len(),
+                offset,
+                index,
+                size,
             ),
         });
     }
@@ -223,6 +236,7 @@ pub(crate) fn write_chunks(
             name: array.name().to_string(),
             message: "staged writes require contiguous chunks with a positive byte count".to_string(),
         })?;
+
     for (chunk, owner) in (0..array.byte_count().div_ceil(size)).zip(owners) {
         if owner == process {
             let start = chunk * size;
@@ -232,6 +246,7 @@ pub(crate) fn write_chunks(
             })?;
         }
     }
+
     Ok(())
 }
 
@@ -257,7 +272,7 @@ pub(crate) fn read_array_range(
         if bytes.len() as u64 != end - start {
             return Err(CheckpointError::InvalidArray {
                 name: name.to_string(),
-                message: format!("read {} bytes for range {start}..{end}", bytes.len()),
+                message: format!("read {} bytes for range {}..{}", bytes.len(), start, end),
             });
         }
 
@@ -269,8 +284,8 @@ pub(crate) fn read_array_range(
     Ok(())
 }
 
-/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint, so a read can
-/// start or end at any byte. All bit patterns are valid for the other supported types.
+/// Checks the raw bytes of Boolean and sub-byte elements. Each occupies a full byte in the checkpoint,
+/// so a read can start or end at any byte. All bit patterns are valid for the other supported types.
 #[cfg(any(feature = "safetensors", feature = "zarr", feature = "xla"))]
 pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), CheckpointError> {
     if data_type == DataType::Boolean || data_type.bit_width() < 8 {
@@ -283,13 +298,15 @@ pub(crate) fn validate_chunk(data_type: DataType, bytes: &[u8]) -> Result<(), Ch
 #[cfg(test)]
 pub(crate) mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::Typed;
     use serde::{Deserialize, Serialize};
+
+    use ryft_core::Typed;
+
+    use crate::arrays::{data_type_from_tag, data_type_tag, little_endian_bytes};
+    use crate::metadata::{read_json, write_json};
 
     #[cfg(feature = "safetensors")]
     use crate::arrays::tests::{ShortReadCheckpoint, test_checkpoint};
-    use crate::arrays::{data_type_from_tag, data_type_tag, little_endian_bytes};
-    use crate::metadata::{read_json, write_json};
 
     use super::*;
 

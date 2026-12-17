@@ -8,15 +8,15 @@
 //! such as `team/checkpoints`. Each path component adds one percent-encoded segment, so `run/a%b` becomes
 //! `team/checkpoints/run/a%25b`. Listings decode names and skip keys that cannot be reopened as a single child.
 //!
-//! Creating a directory only checks the path. The store root always exists. For other paths, [`FileSystem::is_directory`]
+//! Creating a directory only checks the path. The root always exists. For other paths, [`FileSystem::is_directory`]
 //! stops at the first object below the prefix. [`FileSystem::list`] returns only immediate children.
 //!
 //! Before removing or renaming a path, Ryft checks for an object at that exact key and collects all descendant keys,
 //! including those that listings skip. A failed listing leaves the store untouched. Ryft passes the keys to the store
 //! together so it can delete them in batches.
 //!
-//! A rename copies several objects concurrently and deletes the originals only after every copy succeeds. A failed
-//! copy can leave a partial destination, and a failed deletion can leave part of the source behind. The copy limit is
+//! A rename copies several objects concurrently and deletes the originals only after every copy succeeds. A failed copy
+//! can leave a partial destination, and a failed deletion can leave part of the source behind. The copy limit is
 //! independent of [`ObjectStoreFileSystem::with_read_concurrency`].
 //!
 //! Because a rename spans many requests, Ryft uses [`Atomicity::CommitFile`](crate::Atomicity::CommitFile) to publish
@@ -464,13 +464,13 @@ impl ObjectWriter {
     /// Sends one part and publishes the object only after the last part succeeds. On failure, take the upload before
     /// aborting it so dropping the writer cannot attempt a second abort.
     async fn upload_part(&mut self, part: PutPayload, last: bool) -> Result<(), CheckpointError> {
-        let store = self.filesystem.store();
-        let error = |error| self.filesystem.error(&self.path, error);
+        let (filesystem, path) = (&self.filesystem, &self.path);
+        let store = filesystem.store();
         if self.upload.is_none() {
             if last {
-                return store.put(&self.key, part).await.map(drop).map_err(error);
+                return store.put(&self.key, part).await.map(drop).map_err(|error| filesystem.error(path, error));
             }
-            self.upload = Some(store.put_multipart(&self.key).await.map_err(error)?);
+            self.upload = Some(store.put_multipart(&self.key).await.map_err(|error| filesystem.error(path, error))?);
         }
 
         let upload = self.upload.as_mut().unwrap();
@@ -480,8 +480,8 @@ impl ObjectWriter {
         };
 
         if let Err(source) = result {
-            let recovery = self.upload.take().unwrap().abort().await.map_err(error);
-            return Err(error(source).with_recovery(recovery));
+            let recovery = self.upload.take().unwrap().abort().await.map_err(|error| filesystem.error(path, error));
+            return Err(filesystem.error(path, source).with_recovery(recovery));
         }
 
         if last {
