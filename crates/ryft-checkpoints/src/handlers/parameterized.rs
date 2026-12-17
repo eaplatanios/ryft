@@ -20,7 +20,7 @@
 //! [`Context::parameterized_handler`](crate::Context::parameterized_handler) borrows the [`ParameterHandler`],
 //! [`ArrayFormat`] and loading options from a [`Context`](crate::Context). By default, the format requests one host
 //! [`Array`] at a time. A handler for distributed arrays can [save local shards](ParameterHandler::save_shards) and
-//! [restore just the ranges its devices need](ParameterHandler::restore).
+//! [load just the ranges its devices need](ParameterHandler::load_parameter).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -30,21 +30,18 @@ use ryft_core::{
     ParameterizedFamily, Typed,
 };
 
-use crate::arrays::data_type_tag;
 use crate::handlers::{CheckpointableHandler, CheckpointableLoader, CheckpointableSaver};
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath,
     MultiprocessingOptions, ParameterMetadata, ParameterizedMetadata, ParameterizedOptions,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Converts one parameter to and from a host [`Array`].
 ///
 /// Use [`HostArrayHandler`] for host arrays. For a custom parameter, describe its stored type with
 /// [`Self::r#type`](Self::type), then implement [`Self::serialize`] and [`Self::deserialize`] for whole arrays. If the
-/// parameter spans several devices, override [`Self::save_shards`] and [`Self::restore`] to transfer the pieces each
-/// process holds or needs.
+/// parameter spans several devices, override [`Self::save_shards`] and [`Self::load_parameter`] to transfer the pieces
+/// each process holds or needs.
 pub trait ParameterHandler {
     /// Type of parameter that this handler converts.
     type Parameter: Parameter;
@@ -99,9 +96,9 @@ pub trait ParameterHandler {
         Ok(false)
     }
 
-    /// Restores the parameter at `path` from the array named `name` in `checkpoint`. The requested `r#type` must have
-    /// the stored shape. A direct call allows data type conversion. When loading a structure, [`ParameterizedHandler`]
-    /// checks the conversion policy for all parameters before restoring any of them.
+    /// Loads the parameter at `path` from the array named `name` in `checkpoint`. The requested `r#type` must have the
+    /// stored shape. A direct call allows data type conversion. When loading a structure, [`ParameterizedHandler`]
+    /// checks the conversion policy for all parameters before loading any of them.
     ///
     /// The default reads the whole array, converts its elements and layout as needed, then calls [`Self::deserialize`].
     /// A handler for sharded arrays can use [`ArrayCheckpoint::read_bytes`] to read only local shards.
@@ -109,8 +106,8 @@ pub trait ParameterHandler {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArray`] for a missing array, a dynamic or mismatched shape, or a change of
-    /// data type involving Token or Zero. Reading, converting and placing the parameter can also fail.
-    fn restore(
+    /// data type involving `Token` or `Zero`. Reading, converting and placing the parameter can also fail.
+    fn load_parameter(
         &self,
         path: &ParameterPath,
         checkpoint: &dyn ArrayCheckpoint,
@@ -118,6 +115,7 @@ pub trait ParameterHandler {
         r#type: ArrayType,
     ) -> Result<Self::Parameter, CheckpointError> {
         resolve_array(checkpoint, name, path, &r#type, true)?;
+
         let mut array = checkpoint.read(name)?;
         if array.r#type().data_type() != r#type.data_type() {
             array = array.convert_element_type(r#type.data_type())?;
@@ -138,7 +136,7 @@ pub trait ParameterHandler {
 }
 
 /// A [`ParameterHandler`] for host [`Array`]s. Saving borrows each array. Loading returns the host array directly after
-/// [`ParameterHandler::restore`] applies any requested data type or layout conversion.
+/// [`ParameterHandler::load_parameter`] applies any requested data type or layout conversion.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HostArrayHandler;
 
@@ -235,8 +233,7 @@ impl<H: ParameterHandler, T: Parameterized<H::Parameter>> CheckpointableSaver<T>
                 message: format!("type `{type}` does not have a static shape"),
             })?;
 
-            let tag = data_type_tag(r#type.data_type()).map_or_else(|| r#type.data_type().to_string(), str::to_string);
-            parameters.push((ParameterMetadata::new(path, tag, shape), parameter));
+            parameters.push((ParameterMetadata::new(path, r#type.data_type(), shape), parameter));
             specifications.push(ArraySpecification::new(name, r#type));
         }
 
@@ -296,6 +293,7 @@ where
             if !requested.insert(descriptor.name()) && !self.options.allows_shared_arrays() {
                 return Err(ParameterError::DuplicateParameterPaths { paths: vec![name] }.into());
             }
+
             names.push((path, descriptor.name()));
         }
 
@@ -329,14 +327,14 @@ where
         let mut names = names.into_iter();
         structure.try_map_parameters(|r#type| {
             let (path, name) = names.next().unwrap();
-            self.parameter_handler.restore(&path, checkpoint.as_ref(), name, r#type)
+            self.parameter_handler.load_parameter(&path, checkpoint.as_ref(), name, r#type)
         })
     }
 }
 
-/// Checks the descriptor without reading array data. Both structural validation and [`ParameterHandler::restore`]
-/// require an exact static shape. Allowing conversion relaxes only the data type check and excludes changes to or from
-/// Token and Zero. The conversion itself can still fail when the handler reads the elements.
+/// Checks the descriptor without reading data. Both structural validation and [`ParameterHandler::load_parameter`]
+/// require an exact static shape. Allowing conversion relaxes only the data type check and excludes changes to or
+/// from `Token` and `Zero`. The conversion itself can still fail when the handler reads the elements.
 pub(crate) fn resolve_array<'o>(
     checkpoint: &'o dyn ArrayCheckpoint,
     name: &str,
@@ -356,11 +354,14 @@ pub(crate) fn resolve_array<'o>(
         return Err(CheckpointError::InvalidArray {
             name: name.to_string(),
             message: format!(
-                "parameter `{path}` must have type `{type}` but the stored array has type `{}`",
+                "parameter `{}` must have type `{}` but the stored array has type `{}`",
+                path,
+                r#type,
                 descriptor.array_type(),
             ),
         });
     }
+
     Ok(descriptor)
 }
 
@@ -373,14 +374,16 @@ mod tests {
     use std::{fs, ptr};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{DataType, DimensionBounds, DimensionVariable, Layout, Memory, Shape, StridedLayout, bf16};
     use tempfile::tempdir;
+
+    use ryft_core::{DataType, DimensionBounds, DimensionVariable, Layout, Memory, Shape, StridedLayout, bf16};
+
+    use crate::formats::tests::TestFormat;
 
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::SafetensorsFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::filesystems::objects::tests::test_object_store_root;
-    use crate::formats::tests::TestFormat;
     #[cfg(all(feature = "safetensors", feature = "object-store"))]
     use crate::metadata::PARAMETERIZED_METADATA_FILE_NAME;
 
@@ -473,24 +476,24 @@ mod tests {
     }
 
     #[test]
-    fn test_host_array_handler_restore() {
+    fn test_host_array_handler_load_parameter() {
         let temporary = tempdir().unwrap();
         let directory = CheckpointPath::from(temporary.path());
         save_test_state(&directory);
         let checkpoint = TestFormat.open(&directory).unwrap();
         let path = ParameterPath::root().field("weight");
 
-        // A direct restore permits conversion and applies the requested placement without an explicit layout.
+        // A direct call permits conversion and applies the requested placement without an explicit layout.
         let target = ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true });
         assert_eq!(
-            HostArrayHandler.restore(&path, checkpoint.as_ref(), "$.1[0]", target.clone()),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.1[0]", target.clone()),
             Ok(Array::new(target, 7i32.to_ne_bytes().to_vec()).unwrap()),
         );
 
         let size = DimensionVariable::new("n", DimensionBounds::unbounded());
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![size.into()]));
         assert_eq!(
-            HostArrayHandler.restore(&path, checkpoint.as_ref(), "$.0", dynamic),
+            HostArrayHandler.load_parameter(&path, checkpoint.as_ref(), "$.0", dynamic),
             Err(CheckpointError::InvalidArray {
                 name: "$.0".to_string(),
                 message: "parameter `$.weight` must have type `f32[n]` but the stored array has type `f32[2]`"
@@ -528,9 +531,9 @@ mod tests {
             Ok(ParameterizedMetadata::new(
                 "test",
                 vec![
-                    ParameterMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
-                    ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(0), "U8", []),
-                    ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(1), "I32", [1, 2]),
+                    ParameterMetadata::new(ParameterPath::root().tuple_index(0), DataType::F32, [2]),
+                    ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(0), DataType::U8, []),
+                    ParameterMetadata::new(ParameterPath::root().tuple_index(1).index(1), DataType::I32, [1, 2]),
                 ],
             )),
         );

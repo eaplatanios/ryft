@@ -1,4 +1,5 @@
-//! Store a small value such as a training configuration, iterator position or step counter alongside the arrays.
+//! JSON handles allow storing small values such as training configurations, iterator positions or step counters
+//! alongside other values (e.g., arrays) in checkpoints.
 //!
 //! For example, if you pair a value named `config` with the default [`JsonHandler`] in
 //! [`Checkpointables`](crate::Checkpointables), the handler writes `config/metadata`. To use `config/settings.json`
@@ -9,10 +10,8 @@ use crate::metadata::{read_json, write_json};
 use crate::paths::is_child_name;
 use crate::{CheckpointError, CheckpointPath, MultiprocessingOptions};
 
-// TODO(eaplatanios): Review this module.
-
-/// Stores one [`serde_json::Value`] as pretty-printed JSON. Only the primary process writes the file. To read it, use
-/// the same file name and pass `()` to [`CheckpointableLoader::load`]. The file describes the entire value.
+/// Stores one [`serde_json::Value`] as pretty-printed JSON. Only the primary process writes the file. To read it,
+/// use the same file name and pass `()` to [`CheckpointableLoader::load`]. The file describes the entire value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsonHandler {
     /// Name of the JSON file in the checkpointable directory.
@@ -46,6 +45,7 @@ impl JsonHandler {
 }
 
 impl Default for JsonHandler {
+    #[inline]
     fn default() -> Self {
         Self { filename: Self::DEFAULT_FILENAME.to_string() }
     }
@@ -59,6 +59,7 @@ impl CheckpointableHandler for JsonHandler {
 }
 
 impl CheckpointableSaver<serde_json::Value> for JsonHandler {
+    #[inline]
     fn save(
         &self,
         directory: &CheckpointPath,
@@ -76,6 +77,7 @@ impl CheckpointableSaver<serde_json::Value> for JsonHandler {
 impl CheckpointableLoader<()> for JsonHandler {
     type Output = serde_json::Value;
 
+    #[inline]
     fn load(&self, directory: &CheckpointPath, input: ()) -> Result<Self::Output, CheckpointError> {
         let () = input;
         read_json(&directory.join(&self.filename))

@@ -8,8 +8,12 @@
 //!
 //! To read just the configuration, pass its name, a JSON handler and `()` to
 //! [`load_checkpointable`](crate::load_checkpointable). You supply the loader even though the metadata records the
-//! handler name. For an object that manages its own files, use [`StatefulHandler`] and pass a mutable reference to the
-//! object to restore it in place.
+//! handler name.
+//!
+//! A checkpointable is any value paired with a handler that can save it. Usually the handler defines the file format.
+//! If an object manages its own files, implement [`StatefulCheckpointable`] on the object and pair it with
+//! [`StatefulHandler`] to restore it in place. Save a synchronized counter with [`StatefulHandler::replicated`] or
+//! each data loader's position with [`StatefulHandler::per_process`].
 //!
 //! The compiler selects a [`CheckpointableSaver`] by the type of value to write and a [`CheckpointableLoader`] by the
 //! type of input you supply on load. One handler can serve many types. For example, the same [`ParameterHandler`] and
@@ -24,7 +28,7 @@ pub mod stateful;
 
 pub use json::JsonHandler;
 pub use parameterized::{HostArrayHandler, ParameterHandler, ParameterizedHandler};
-pub use stateful::StatefulHandler;
+pub use stateful::{StatefulCheckpointable, StatefulHandler};
 
 /// Identifies the handler that wrote a named value and provides a hook for work that needs its final path. Implement
 /// [`CheckpointableSaver`] to write the value and [`CheckpointableLoader`] to read it.
@@ -83,25 +87,4 @@ pub trait CheckpointableLoader<Input>: CheckpointableHandler {
     ///
     /// Returns a [`CheckpointError`] if the handler cannot read the value or the stored data does not match `input`.
     fn load(&self, directory: &CheckpointPath, input: Input) -> Result<Self::Output, CheckpointError>;
-}
-
-// TODO(eaplatanios): Why do we need `StatefulCheckpointable`, how does it relate to `Checkpointable`, and is it placed in the right location?
-/// An object that controls how to write and restore its own state. For example, a data loader can save its current
-/// position and resume from there without rebuilding the loader. Use [`StatefulHandler`] to include the object in a
-/// checkpoint.
-pub trait StatefulCheckpointable {
-    /// Writes the object's state to `directory`. As with [`CheckpointableSaver::save`], the directory may move during
-    /// publication.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CheckpointError`] if the object cannot write its state.
-    fn save(&self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
-
-    /// Replaces the object's current state with the state written by [`Self::save`] in `directory`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CheckpointError`] if the object cannot read or restore its state.
-    fn load(&mut self, directory: &CheckpointPath) -> Result<(), CheckpointError>;
 }
