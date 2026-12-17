@@ -1,23 +1,25 @@
 //! Import a model from a checkpoint written by another system.
 //!
-//! An [`Importer`] translates the array names, storage formats and layouts of a released [`ArrayCheckpoint`] into the
-//! parameters your model expects. You decide where to put each parameter. For example, you can upload each host
+//! An [`Importer`] translates the array names, storage formats and layouts of a released [`ArrayCheckpoint`] into
+//! the parameters your model expects. You decide where to put each parameter. For example, you can upload each host
 //! [`Array`] to an accelerator and release the host copy before the importer reads the next array.
 //!
 //! To implement an importer, describe the model with one [`ArraySpecification`] per parameter. Pass that structure,
-//! your decoder and the caller's placement function to [`import_arrays`]. The decoder looks up the checkpoint name. The
-//! placement function receives the [`ParameterPath`] in the model, which can differ from that name.
+//! your decoder and the caller's placement function to [`import_arrays`]. The decoder looks up the checkpoint name.
+//! The placement function receives the [`ParameterPath`] in the model, which can differ from that name.
 
 use ryft_core::{Array, Parameter, ParameterPath, Parameterized, ParameterizedFamily, Typed};
 
 use crate::{ArrayCheckpoint, ArraySpecification, CheckpointError};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Can we generalize `Importer` so that it's not specific to arrays?
+// TODO(eaplatanios): All the docstrings of this module mention "model" a lot but there is nothing specific to models
+//  here, right?
 
 /// Maps the arrays in an [`ArrayCheckpoint`] to model parameters. The importer handles decoding and the caller controls
 /// placement.
 pub trait Importer {
-    /// Model structure with each leaf represented by the caller's [`Parameter`] type.
+    /// Model structure with each parameter represented by the caller's [`Parameter`] type.
     type Parameters<P: Parameter>: Parameterized<P>;
 
     /// Builds the model one parameter at a time in the order of [`Parameterized::parameters`].
@@ -49,8 +51,8 @@ pub trait Importer {
 /// tuple holds a vector of specifications, the first entry in that vector has path `$.1[0]` regardless of its
 /// checkpoint name.
 ///
-/// An [`Importer`] can use this function to share the traversal and type checks while supplying its own decoder. The
-/// importer still needs to check for unexpected arrays in the checkpoint.
+/// An [`Importer`] can use this function to share the traversal and type checks while supplying its own decoder.
+/// The importer still needs to check for unexpected arrays in the checkpoint.
 ///
 /// # Parameters
 ///
@@ -77,7 +79,8 @@ where
             return Err(CheckpointError::InvalidArray {
                 name: specification.name().to_string(),
                 message: format!(
-                    "parameter `{path}` must have type `{}` but the imported array has type `{}`",
+                    "parameter `{}` must have type `{}` but the imported array has type `{}`",
+                    path,
                     specification.r#type(),
                     array.r#type(),
                 ),
@@ -91,6 +94,7 @@ where
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{ArrayType, DataType};
 
     use super::*;
