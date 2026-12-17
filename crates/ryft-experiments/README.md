@@ -15,8 +15,8 @@
 > [!WARNING]
 > Ryft is under active development. APIs and module or crate boundaries may change.
 
-Use `ryft-experiments` to run a training step, measure how long a decoder takes to produce its next token or compare
-Ryft's results with JAX. Run the commands from the root of a Ryft checkout. This crate is unpublished.
+Use `ryft-experiments` to run a training step, measure how long a decoder takes to produce its next token or benchmark
+compilation and dispatch. Run the commands from the root of a Ryft checkout. This crate is unpublished.
 
 Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimizers`][ryft-optimizers].
 [`ryft-xla`][ryft-xla] compiles the training and decode steps and runs them on the selected PJRT plugin.
@@ -27,10 +27,6 @@ Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimi
 - `safetensors` (enabled by default) stores checkpoint arrays in the safetensors format and builds the
   `inkling2_checkpoint` binary.
 - `zarr` (disabled by default) stores checkpoint arrays as Zarr version 3 arrays.
-- `program-statistics` (disabled by default) builds the `program_statistics` binary, which reports structural statistics
-  of traced programs for the comparison with JAX under [`python`](../../python).
-- `differential-testing` (disabled by default) builds the `differential_testing` binary, which emits what Ryft stages
-  and computes for the cases that the same comparison runs through JAX.
 - `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark` binaries.
   With `safetensors` it also builds `inkling2_decode`.
 - `cutile` (disabled by default) enables the cuTile KV cache update and projection comparisons in `inkling2_decode`.

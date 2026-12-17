@@ -1,12 +1,11 @@
-//! Per-call dispatch latency benchmark for small eager operations and retained JIT dispatch, for comparison with JAX.
+//! Per-call dispatch latency benchmark for small eager operations and retained JIT dispatch.
 //!
 //! Every case applies one tiny operation (i.e., an `f32[8]` add, a `condition` over such adds, a first-class dimension
 //! add, or an `f32[8]` reference read) on a single CPU device, so the measured time is dispatch overhead rather than
 //! computation. The dimension and reference cases come in pairs that compare dispatch through the session-carrying
-//! [`Value`] members with the direct host implementations of the session-free
-//! [`ArrayIrValue`] members. Each case runs warm-up calls and then several timed rounds
-//! without per-call synchronization, which is the same methodology that
-//! `python/scripts/compare_dispatch_performance_with_jax.py` uses, and reports the per-call mean of every round.
+//! [`Value`] members with the direct host implementations of the session-free [`ArrayIrValue`] members. Each case runs
+//! warm-up calls and then several timed rounds without per-call synchronization. The report gives the mean time per
+//! call for each round.
 
 use std::collections::HashMap;
 use std::env;

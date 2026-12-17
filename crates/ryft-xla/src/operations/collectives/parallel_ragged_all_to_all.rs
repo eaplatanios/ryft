@@ -575,8 +575,7 @@ mod tests {
     use ryft_core::{Device, DeviceMesh, shard_map};
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{
-        BufferType, ClientOptions, ExecutionDeviceInputs, ExecutionInput, GpuClientOptions, GpuMemoryAllocator,
-        GpuPlatform, Program as PjrtProgram,
+        BufferType, Client, ExecutionDeviceInputs, ExecutionInput, LoadedExecutable, Program as PjrtProgram,
     };
 
     use crate::lowering::contexts::ProgramLoweringContext;
@@ -584,11 +583,13 @@ mod tests {
     use crate::{ArrayTracer, LoweringOptions, ProgramLoweringExtension, TracedProgram, trace_with_context};
 
     #[cfg(feature = "cuda-13")]
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
+    #[cfg(feature = "cuda-13")]
     use crate::lowering::tests::static_sharded_array_type;
     #[cfg(feature = "cuda-13")]
-    use crate::tests::{test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::tests::{cuda_client, test_compilation_options, values_from_bytes, values_to_bytes};
     #[cfg(feature = "cuda-13")]
-    use crate::{Array, ExecutionArguments, FromPjrt, Platform, Session, trace};
+    use crate::{Array, ExecutionArguments, FromPjrt, Session, trace};
 
     use super::*;
 
@@ -619,6 +620,51 @@ mod tests {
         });
         // The batching rule binds exactly one exchange.
         Ok(operation.unwrap())
+    }
+
+    /// Executes the exchange on this process's one addressable partition and reads back all its `f32` outputs.
+    #[cfg(feature = "cuda-13")]
+    fn execute_on_cuda<'c>(
+        client: &'c Client<'_>,
+        executable: &LoadedExecutable<'c>,
+        inputs: Vec<(Vec<u8>, BufferType, Vec<u64>)>,
+    ) -> Vec<Vec<f32>> {
+        let devices = executable.addressable_devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        let inputs = inputs
+            .into_iter()
+            .map(|(bytes, buffer_type, shape)| ExecutionInput {
+                buffer: Arc::new(
+                    client.buffer(bytes.as_slice(), buffer_type, shape, None, devices[0].clone(), None).unwrap(),
+                ),
+                donatable: false,
+            })
+            .collect::<Vec<_>>();
+        let mut outputs = executable
+            .execute(
+                vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
+                Vec::new(),
+                0,
+                None,
+                Some(file!()),
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+            .block_until_ready()
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        outputs
+            .remove(0)
+            .outputs
+            .into_iter()
+            .map(|output| {
+                assert_eq!(output.element_type().unwrap(), BufferType::F32);
+                let bytes = output.copy_to_host(None).unwrap().r#await().unwrap();
+                values_from_bytes::<f32>(bytes.as_slice())
+            })
+            .collect()
     }
 
     #[test]
@@ -740,47 +786,16 @@ mod tests {
         // XLA's GPU `ragged_all_to_all` receives `u64` metadata from three sources, namely inputs that are already
         // `u64`, the rebased metadata of an exchange with a batch dimension, and the rebased metadata of the additive
         // transpose. A single-participant axis exercises all three on one device.
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let device = client.addressable_devices().unwrap()[0].clone();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Manual).unwrap()]).unwrap();
-        let execute = |program: String, inputs: Vec<(Vec<u8>, BufferType, Vec<u64>)>| {
-            let inputs = inputs
-                .into_iter()
-                .map(|(bytes, buffer_type, shape)| ExecutionInput {
-                    buffer: Arc::new(
-                        client.buffer(bytes.as_slice(), buffer_type, shape, None, device.clone(), None).unwrap(),
-                    ),
-                    donatable: false,
-                })
-                .collect::<Vec<_>>();
+        let client = cuda_client();
+        let mesh = test_manual_mesh("x", 1);
+        let execute = |program: String, inputs| {
             let executable = client
                 .compile(
                     &PjrtProgram::Mlir { bytecode: program.into_bytes() },
                     &test_compilation_options(client, Some(1)),
                 )
                 .unwrap();
-            let mut outputs = executable
-                .execute(
-                    vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
-                    Vec::new(),
-                    0,
-                    None,
-                    Some(file!()),
-                    None,
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .block_until_ready()
-                .unwrap();
-            let bytes = outputs.remove(0).outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
-            values_from_bytes::<f32>(bytes.as_slice())
+            execute_on_cuda(client, &executable, inputs).remove(0)
         };
         // Direct `u64` metadata copies `operand` rows `1..3` into `output` rows `0..2`.
         let sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], vec![]);
@@ -931,14 +946,136 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     #[test]
-    fn test_parallel_ragged_all_to_all_operation_lower_in_parent_executes_overlapping_sends_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
+    fn test_parallel_ragged_all_to_all_operation_lower_in_parent_executes_pullback_on_cuda() {
+        let mesh = test_manual_mesh("x", 1);
+        let sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], vec![]);
+        let module = shard_map_module::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |_, inputs: Vec<ArrayTracer>| {
+                let (primal, pullback) = inputs[0]
+                    .domain()
+                    .differentiate_at((inputs[0].clone(), inputs[1].clone()))
+                    .with_captures(inputs[2..6].to_vec())
+                    .vjp(|(operand, seed), metadata| {
+                        operand.parallel_ragged_all_to_all(
+                            "x",
+                            &seed,
+                            &metadata[0],
+                            &metadata[1],
+                            &metadata[2],
+                            &metadata[3],
+                        )
+                    })?;
+                let (operand_cotangent, seed_cotangent) = pullback.apply_materialized(inputs[6].clone())?;
+                Ok(vec![primal, operand_cotangent, seed_cotangent])
+            },
+            vec![
+                ArrayType::new_static(DataType::F32, [4]),
+                ArrayType::new_static(DataType::F32, [5]),
+                ArrayType::new_static(DataType::I32, [3]),
+                ArrayType::new_static(DataType::I32, [3]),
+                ArrayType::new_static(DataType::I32, [3]),
+                ArrayType::new_static(DataType::I32, [3]),
+                ArrayType::new_static(DataType::F32, [5]),
+            ],
+            mesh,
+            vec![sharding.clone(); 7],
+            vec![sharding; 3],
+            ShardMapOptions::new(),
+        )
+        .unwrap();
+        let client = cuda_client();
+        let executable = client
+            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(1)))
             .unwrap();
+        // Distinct cotangents identify each copied row. Only the two untouched positions flow back to the seed.
+        let outputs = execute_on_cuda(
+            client,
+            &executable,
+            vec![
+                (values_to_bytes::<f32>(&[1., 2., 3., 4.]), BufferType::F32, vec![4]),
+                (values_to_bytes::<f32>(&[100., 101., 102., 103., 104.]), BufferType::F32, vec![5]),
+                (values_to_bytes::<i32>(&[0, 2, 4]), BufferType::I32, vec![3]),
+                (values_to_bytes::<i32>(&[2, 1, 0]), BufferType::I32, vec![3]),
+                (values_to_bytes::<i32>(&[1, 4, 5]), BufferType::I32, vec![3]),
+                (values_to_bytes::<i32>(&[2, 1, 0]), BufferType::I32, vec![3]),
+                (values_to_bytes::<f32>(&[1., 2., 3., 4., 5.]), BufferType::F32, vec![5]),
+            ],
+        );
+        assert_eq!(outputs, [vec![100., 1., 2., 103., 3.], vec![2., 3., 5., 0.], vec![1., 0., 0., 4., 0.]]);
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "entry point of a process of a multi-process test"]
+    fn test_parallel_ragged_all_to_all_cuda_process_helper() {
+        run_as_cuda_rank(|_, client| {
+            let rank = client.process_index().unwrap();
+            let mesh = test_manual_mesh("x", 2);
+            let sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], vec![]);
+            let module = shard_map_module::<_, Vec<ArrayType>, ArrayType>(
+                |_, inputs: Vec<ArrayTracer>| {
+                    inputs[0]
+                        .parallel_ragged_all_to_all("x", &inputs[1], &inputs[2], &inputs[3], &inputs[4], &inputs[5])
+                },
+                vec![
+                    ArrayType::new_static(DataType::F32, [8]),
+                    ArrayType::new_static(DataType::F32, [10]),
+                    ArrayType::new_static(DataType::I32, [4]),
+                    ArrayType::new_static(DataType::I32, [4]),
+                    ArrayType::new_static(DataType::I32, [4]),
+                    ArrayType::new_static(DataType::I32, [4]),
+                ],
+                mesh,
+                vec![sharding.clone(); 6],
+                sharding,
+                ShardMapOptions::new(),
+            )
+            .unwrap();
+            let executable = client
+                .compile(
+                    &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+                    &test_compilation_options(client, Some(2)),
+                )
+                .unwrap();
+            let operand = [[1., 2., 3., 4.], [5., 6., 7., 8.]][rank];
+            let seed = [[100., 101., 102., 103., 104.], [105., 106., 107., 108., 109.]][rank];
+            let exchange = |input_offsets: [[i32; 2]; 2], send_sizes, output_offsets, receive_sizes| {
+                let mut inputs = vec![
+                    (values_to_bytes::<f32>(&operand), BufferType::F32, vec![4]),
+                    (values_to_bytes::<f32>(&seed), BufferType::F32, vec![5]),
+                ];
+                inputs.extend(
+                    [input_offsets, send_sizes, output_offsets, receive_sizes]
+                        .map(|metadata| (values_to_bytes(&metadata[rank]), BufferType::I32, vec![2])),
+                );
+                let mut outputs = execute_on_cuda(client, &executable, inputs);
+                assert_eq!(outputs.len(), 1);
+                outputs.remove(0)
+            };
+
+            // Each sender chooses offsets in the remote seed. Reuse the executable with empty self-transfers at
+            // one-past-the-end offsets and unequal transfer sizes in the two directions.
+            let mixed = exchange([[0, 1], [0, 2]], [[1, 2], [2, 1]], [[1, 0], [3, 3]], [[1, 2], [2, 1]]);
+            let remote_only = exchange([[4, 1], [0, 4]], [[0, 2], [1, 0]], [[5, 1], [3, 5]], [[0, 1], [2, 0]]);
+            assert_eq!(mixed, [[100., 1., 102., 5., 6.], [2., 3., 107., 7., 109.]][rank]);
+            assert_eq!(remote_only, [[100., 101., 102., 5., 104.], [105., 2., 3., 108., 109.]][rank]);
+        });
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "requires one CUDA GPU with NCCL multi-rank support and CUDA MPS"]
+    fn test_parallel_ragged_all_to_all_on_two_cuda_processes() {
+        run_cuda_rank_pair(
+            "operations::collectives::parallel_ragged_all_to_all::tests::\
+             test_parallel_ragged_all_to_all_cuda_process_helper",
+        );
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_parallel_ragged_all_to_all_operation_lower_in_parent_executes_overlapping_sends_on_cuda() {
+        let client = cuda_client();
         let session = Session::builder().client(client).build().unwrap();
         let client_devices = client.addressable_devices().unwrap();
         if client_devices.len() < 2 {

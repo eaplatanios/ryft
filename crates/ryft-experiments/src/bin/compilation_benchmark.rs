@@ -1,12 +1,11 @@
-//! Compilation lifecycle and execution benchmarks, including a matched lifecycle benchmark for comparison with JAX.
+//! Compilation lifecycle and execution benchmarks.
 //!
 //! The `--scenario` flag selects one of the following scenarios, each of which prints one JSON report:
 //!
 //!   - **`lifecycle`** (the default): The workload is `sin(x * x + x)` over an `f32` vector on one CPU device. The
 //!     scenario measures the cold staging, lowering, and compilation times, the enqueue-only and synchronized execution
 //!     times of the compiled function, the warm dispatch time of a [`jit`] dispatcher, and, with `--cache-dir`, the
-//!     time to restore the compiled program from a persistent cache. Its report schema is shared with the JAX side of
-//!     the comparison.
+//!     time to restore the compiled program from a persistent cache.
 //!   - **`transforms`**: Measures, on one CPU device, the cold and warm calls of a [`jit`] dispatcher whose function
 //!     runs an eager reverse mode gradient, the repeated construction of [`CompiledFunction::gradient`] and
 //!     [`CompiledFunction::jvp`], which derive, stage, and lower again on every construction while the shared
@@ -68,7 +67,7 @@ type BenchmarkCompiledFunction = CoreCompiledFunction<Session, Type, Type>;
 /// Benchmark scenario that `--scenario` selects.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Scenario {
-    /// Lifecycle and execution of the workload that is matched with JAX.
+    /// Compilation and execution of a pointwise function on one CPU device.
     Lifecycle,
 
     /// Dispatch of a JIT-compiled eager gradient and construction of derived compiled functions.

@@ -1982,7 +1982,6 @@ dependencies = [
 name = "ryft-experiments"
 version = "0.0.1"
 dependencies = [
- "indoc",
  "pretty_assertions",
  "ryft-checkpoints",
  "ryft-core",
@@ -1993,7 +1992,6 @@ dependencies = [
  "ryft-optimizers",
  "ryft-pjrt",
  "ryft-xla",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

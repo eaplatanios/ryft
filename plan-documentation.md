@@ -186,8 +186,7 @@ For [`ryft-experiments`](crates/ryft-experiments/README.md), show a bounded CPU 
 record and a save/resume check against the [training binary](crates/ryft-experiments/src/bin/inkling2_training.rs).
 For [`ryft-experimental`](crates/experimental/README.md), keep the contributor instructions for compiler probes,
 required switches and how to tell whether a test actually ran. [`ryft-macros-tests`](crates/ryft-macros-tests)
-has integration tests and no library target. It needs no public README. Keep the [Python tools](python/README.md)
-in the contributor path.
+has integration tests and no library target. It needs no public README.
 
 ### Corrections to make with the examples
 

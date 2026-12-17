@@ -1106,8 +1106,7 @@ pub(crate) mod tests {
     ///
     /// The CPU plugin cannot host such jobs, because a CPU client that joins a distributed runtime sees only its own
     /// devices (e.g., process 1 sees just device 2048), so it has no cross-process topology for collectives. Instead,
-    /// both ranks share CUDA device 0 through NCCL's multiple ranks per GPU, with CUDA MPS for concurrent progress,
-    /// which mirrors the `cuda-distributed-collectives` differential suite that `python/README.md` describes.
+    /// both ranks share CUDA device 0 through NCCL's multiple ranks per GPU, with CUDA MPS for concurrent progress.
     #[cfg(feature = "cuda-13")]
     pub(crate) fn run_cuda_rank_pair(helper: &str) {
         /// Private MPS control daemon, which is shut down on drop.

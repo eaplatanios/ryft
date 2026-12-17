@@ -30,12 +30,10 @@ ryft-models.workspace = true
 ryft-optimizers.workspace = true
 ryft-pjrt.workspace = true
 ryft-xla.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-indoc.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
 
@@ -43,8 +41,6 @@ tempfile.workspace = true
 default = ["safetensors"]
 safetensors = ["ryft-checkpoints/safetensors", "ryft-models/safetensors"]
 zarr = ["ryft-checkpoints/zarr"]
-program-statistics = []
-differential-testing = []
 performance-benchmarking = []
 cutile = ["dep:ryft-cuda", "dep:ryft-kernels", "ryft-cuda/cutile", "ryft-cuda/xla"]
 cuda-12 = ["ryft-xla/cuda-12", "ryft-cuda?/cuda-12"]
@@ -59,16 +55,6 @@ mps = ["ryft-xla/mps"]
 name = "inkling2_checkpoint"
 path = "src/bin/inkling2_checkpoint.rs"
 required-features = ["safetensors"]
-
-[[bin]]
-name = "program_statistics"
-path = "src/bin/program_statistics.rs"
-required-features = ["program-statistics"]
-
-[[bin]]
-name = "differential_testing"
-path = "src/bin/differential_testing.rs"
-required-features = ["differential-testing"]
 
 [[bin]]
 name = "compilation_benchmark"
