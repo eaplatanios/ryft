@@ -6,14 +6,13 @@
 //!
 //!   - [`Inkling2Configuration`] describes a decoder, with presets for the Inkling 2 Mini release and for a reduced
 //!     model with the same layer layout.
-//!   - [`Inkling2Decoder`] is the parameter structure of the decoder together with its forward computation and its
-//!     training loss. Its numerics follow the pinned floating reference implementation, and the precision of its
-//!     expert projections is selected by the [`ExpertProjector`](crate::experts::ExpertProjector) that it is given.
+//!   - [`Inkling2Decoder`] holds the parameters and computes the logits or the training loss. The
+//!     [`ExpertProjector`](crate::ExpertProjector) selects the precision of the expert projections.
 //!   - [`Inkling2Cache`] carries the keys, values and short convolution histories between applications of
 //!     [`Inkling2Decoder::decode_step`]. Each active row advances independently within a fixed capacity.
-//!   - [`Inkling2Importer`] maps the checkpoint of a release to the parameters of a decoder, decoding its packed
-//!     `NVFP4` and `MXFP8` arrays, and [`export_inkling2_decoder`] writes parameters back under the release array
-//!     names.
+//!   - [`Inkling2Importer`] can [keep the quantized weights](Inkling2Importer::import_quantized) for inference or
+//!     [decode them](ryft_checkpoints::Importer::import) into `f32` master parameters for training.
+//!     [`export_inkling2_decoder`] writes the master parameters under the original array names.
 //!
 //! The conversation format of these models is implemented by
 //! [`Inkling2Renderer`](crate::renderers::Inkling2Renderer). The vision encoder and the speculative decoding drafter

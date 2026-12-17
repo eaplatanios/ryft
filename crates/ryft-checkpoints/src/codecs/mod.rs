@@ -1,7 +1,7 @@
 //! Convert between the block-scaled bytes in a checkpoint and `f32` values on the host.
 //!
-//! To import a weight array, read the element bytes and the scale bytes in the same block order. Each scale applies to
-//! a fixed number of consecutive elements. The checkpoint format determines how to combine them.
+//! To import a weight array, read the element bytes and the scale bytes in the same block order. Each scale applies
+//! to a fixed number of consecutive elements. The checkpoint format determines how to combine them.
 //!
 //! - In [`NVFP4`](nvfp4), eight packed bytes hold 16 elements. Each block has one scale byte. A group of blocks, such
 //!   as the weights of one expert or the activations of one token, also shares an `f32` outer scale. Pass one group at
@@ -14,8 +14,8 @@
 //! when a block fits in the available range.
 //!
 //! For `NVFP4` weights, [`Nvfp4ScaleSelection::Six`] targets a maximum element magnitude of `6`. For activations,
-//! [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error. For
-//! `MXFP8`, the encoder rounds the scale up to the smallest power of two that fits the block.
+//! [`Nvfp4ScaleSelection::FourOverSix`] also tries `4` and keeps it only if it reduces the reconstruction error.
+//! For `MXFP8`, the encoder rounds the scale up to the smallest power of two that fits the block.
 //!
 //! The encoders follow the native reference kernels' `f32` operation order. This makes them useful for checking
 //! [`BlockQuantize`](ryft_core::BlockQuantize) and [`block_scaled_dot`](ryft_core::block_scaled_dot) in compiled
@@ -25,16 +25,14 @@
 use std::sync::LazyLock;
 
 use ryft_core::f8e4m3fn;
+
 use thiserror::Error;
 
 pub mod mxfp8;
 pub mod nvfp4;
 
 pub use mxfp8::{MXFP8_BLOCK_SIZE, decode_mxfp8, encode_mxfp8};
-pub use nvfp4::{
-    NVFP4_BLOCK_SIZE, Nvfp4OuterScale, Nvfp4ScaleSelection, decode_nvfp4, encode_nvfp4, pack_nvfp4_elements,
-    unpack_nvfp4_elements,
-};
+pub use nvfp4::{NVFP4_BLOCK_SIZE, Nvfp4OuterScale, Nvfp4ScaleSelection, decode_nvfp4, encode_nvfp4};
 
 // TODO(eaplatanios): Review this module.
 

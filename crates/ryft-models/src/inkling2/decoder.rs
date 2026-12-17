@@ -17,11 +17,10 @@
 //!     document, both with grouped queries, a query conditioned relative position term, and a learned sink that
 //!     takes part in the normalization of the attention weights without contributing a value.
 //!
-//! The structures of this module are parameter structures (i.e., they implement
-//! [`Parameterized`]), and their functions are written over the [`ArrayOperations`]
-//! capability bundle, so one definition serves eager evaluation, differentiation, and compiled training steps.
-//! [`Inkling2Decoder::specification`] is the single description of the parameters. It names the checkpoint array and
-//! states the type of every leaf, and importers and initializers map over it.
+//! The decoder is a [parameterized structure](Parameterized). Use [`specification`](Inkling2Decoder::specification) for
+//! trainable weights or [`quantized_specification`](Inkling2Decoder::quantized_specification) to keep the expert
+//! weights and scales from a release checkpoint. Both run the same routing and attention code. The projector determines
+//! how to contract the expert weights with the activations.
 //!
 //! [Full sequences](Inkling2Decoder::logits) materialize scores for all pairs of positions. For incremental
 //! inference, [one step](Inkling2Decoder::decode_step) reads and advances an explicit [cache](Inkling2Cache),
@@ -35,6 +34,7 @@
 //! [`Inkling2LoopConfiguration::pass_count`]: crate::inkling2::Inkling2LoopConfiguration::pass_count
 
 use ryft_checkpoints::ArraySpecification;
+use ryft_checkpoints::codecs::{MXFP8_BLOCK_SIZE, NVFP4_BLOCK_SIZE};
 use ryft_core::{
     Add, And, Array, ArrayMemberType, ArrayOperation, ArrayOperations, ArrayType, DataType, Div, EagerContext,
     GatherMode, Mul, Parameter, Parameterized, ProgramError, ReductionKind, SortDirection, Sub, TopK, Zero,
@@ -672,12 +672,24 @@ pub struct Inkling2Experts<P: Parameter> {
     /// selection metadata rather than a trained weight, because the selection has no gradient.
     router_bias: P,
 
-    /// First projection of every expert, of shape `[experts, 2 · expert_size, hidden]`. Its even output rows produce
-    /// the gate branch and its odd output rows the up branch of the expert activation.
+    /// Gate and up weights, logically `[experts, 2 · expert_size, hidden]`. Even rows produce the gate and odd rows
+    /// produce the up branch. Both projections store two elements per byte along the last axis for `NVFP4`.
     gate_up: P,
 
-    /// Second projection of every expert, of shape `[experts, hidden, expert_size]`.
+    /// Block scales for the gate and up weights when the projection is quantized.
+    gate_up_scales: Option<P>,
+
+    /// One `NVFP4` outer scale per expert, shared by its gate and up rows.
+    gate_up_outer_scale: Option<P>,
+
+    /// Down weights, logically `[experts, hidden, expert_size]`.
     down: P,
+
+    /// Block scales for the down weights when the projection is quantized.
+    down_scales: Option<P>,
+
+    /// One `NVFP4` outer scale per expert for its down weights.
+    down_outer_scale: Option<P>,
 }
 
 impl Inkling2Experts<ArraySpecification> {
@@ -694,7 +706,11 @@ impl Inkling2Experts<ArraySpecification> {
             router: array("gate.weight", &[experts, hidden]),
             router_bias: array("gate.bias", &[experts]),
             gate_up: array("experts.w13_weight", &[experts, 2 * expert_size, hidden]),
+            gate_up_scales: None,
+            gate_up_outer_scale: None,
             down: array("experts.w2_weight", &[experts, hidden, expert_size]),
+            down_scales: None,
+            down_outer_scale: None,
         }
     }
 }
@@ -747,9 +763,17 @@ where
             (None, weights.clone(), experts)
         };
         let input = input.convert_element_type(compute_type)?;
-        let gate_up = match &indices {
-            Some(indices) => projector.project_selected_shared(layer, &input, &self.gate_up, indices)?,
-            None => projector.project_shared(layer, &input, &self.gate_up)?,
+        let gate_up = match (&self.gate_up_scales, &indices) {
+            (Some(scales), indices) => projector.project_quantized(
+                layer,
+                &input,
+                &self.gate_up,
+                scales,
+                self.gate_up_outer_scale.as_ref(),
+                indices.as_ref(),
+            )?,
+            (None, Some(indices)) => projector.project_selected_shared(layer, &input, &self.gate_up, indices)?,
+            (None, None) => projector.project_shared(layer, &input, &self.gate_up)?,
         };
         let gate = gate_up.slice_axis(2, 0, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
         let up = gate_up.slice_axis(2, 1, 2 * expert_size, 2)?.convert_element_type(DataType::F32)?;
@@ -759,9 +783,17 @@ where
         )?;
         let activation =
             Mul::mul(&activation, &routing.reshape([tokens, count, 1])?)?.convert_element_type(compute_type)?;
-        let output = match &indices {
-            Some(indices) => projector.project_selected_grouped(layer, &activation, &self.down, indices)?,
-            None => projector.project_grouped(layer, &activation, &self.down)?,
+        let output = match (&self.down_scales, &indices) {
+            (Some(scales), indices) => projector.project_quantized(
+                layer,
+                &activation,
+                &self.down,
+                scales,
+                self.down_outer_scale.as_ref(),
+                indices.as_ref(),
+            )?,
+            (None, Some(indices)) => projector.project_selected_grouped(layer, &activation, &self.down, indices)?,
+            (None, None) => projector.project_grouped(layer, &activation, &self.down)?,
         };
         let output = output
             .convert_element_type(DataType::F32)?
@@ -1256,6 +1288,69 @@ impl Inkling2Decoder<ArraySpecification> {
             unembedding: array("unembed.weight", &[configuration.vocabulary_size(), hidden]),
         }
     }
+
+    /// Describes the parameters that [`import_quantized`](crate::Inkling2Importer::import_quantized) places for
+    /// inference. Only the two expert projections differ from [`specification`](Self::specification).
+    ///
+    /// The first [`nvfp4_layer_count`](Inkling2Configuration::nvfp4_layer_count) layers keep their packed `U8` weights,
+    /// `F8E4M3FN` block scales and one `f32` outer scale per expert and projection. The outer scale takes the place of
+    /// the checkpoint's maximum magnitude and denominator. Later layers keep `F8E4M3FN` elements and `F8E8M0FNU` block
+    /// scales. Both projections group consecutive inputs into blocks along the last axis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::InvalidArgument`] for an invalid configuration or a projection whose input width does
+    /// not divide into whole blocks.
+    pub fn quantized_specification(configuration: &Inkling2Configuration) -> Result<Self, ProgramError> {
+        configuration
+            .validate()
+            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+        let mut decoder = Self::specification(configuration);
+        for (index, layer) in decoder.layers.iter_mut().enumerate() {
+            let nvfp4 = index < configuration.nvfp4_layer_count();
+            let (element_type, scale_type, block_size) = if nvfp4 {
+                (DataType::U8, DataType::F8E4M3FN, NVFP4_BLOCK_SIZE)
+            } else {
+                (DataType::F8E4M3FN, DataType::F8E8M0FNU, MXFP8_BLOCK_SIZE)
+            };
+            let experts = &mut layer.experts;
+            for (weights, scales, outer) in [
+                (&mut experts.gate_up, &mut experts.gate_up_scales, &mut experts.gate_up_outer_scale),
+                (&mut experts.down, &mut experts.down_scales, &mut experts.down_outer_scale),
+            ] {
+                let shape = weights.r#type().static_shape().unwrap();
+                let &[count, outputs, inputs] = shape.dimensions() else { unreachable!() };
+                let name = weights.name();
+                if !inputs.is_multiple_of(block_size) {
+                    return Err(ProgramError::InvalidArgument {
+                        message: format!("projection `{name}` has {inputs} inputs but requires blocks of {block_size}"),
+                    });
+                }
+
+                *scales = Some(ArraySpecification::new(
+                    format!("{name}_scale"),
+                    ArrayType::new_static(scale_type, [count, outputs, inputs / block_size]),
+                ));
+                if nvfp4 {
+                    *outer = Some(ArraySpecification::new(
+                        format!("{name}_amax"),
+                        ArrayType::new_static(DataType::F32, [count, 1, 1]),
+                    ));
+                }
+                let width = if nvfp4 { inputs / 2 } else { inputs };
+                *weights = ArraySpecification::new(name, ArrayType::new_static(element_type, [count, outputs, width]));
+            }
+        }
+        Ok(decoder)
+    }
+}
+
+impl<P: Parameter> Inkling2Decoder<P> {
+    /// Returns whether the decoder holds quantized expert weights. Use
+    /// [`QuantizedExpertProjector`](crate::QuantizedExpertProjector) for these weights.
+    pub fn is_quantized(&self) -> bool {
+        self.layers.first().is_some_and(|layer| layer.experts.gate_up_scales.is_some())
+    }
 }
 
 impl Inkling2Decoder<Array> {
@@ -1324,9 +1419,10 @@ where
     /// # Parameters
     ///
     ///   - `configuration`: Configuration of the decoder.
-    ///   - `projector`: Projector that computes the expert projections and thereby selects their precision (e.g., a
-    ///     [`FloatingExpertProjector`](crate::experts::FloatingExpertProjector) at the compute data type for the
-    ///     floating reference numerics).
+    ///   - `projector`: Use [`QuantizedExpertProjector`](crate::QuantizedExpertProjector) for a
+    ///     [quantized decoder](Self::is_quantized). With master weights, use
+    ///     [`FloatingExpertProjector`](crate::FloatingExpertProjector) for the floating-point reference or
+    ///     [`BlockScaledExpertProjector`](crate::BlockScaledExpertProjector) for mixed precision training.
     ///   - `inputs`: Inputs of the decoder.
     ///
     /// # Errors
@@ -2054,7 +2150,7 @@ pub(crate) mod tests {
 
     /// Returns inputs for one sequence that consists of the provided documents followed by `padding` padding
     /// positions.
-    fn test_inputs(documents: &[&[i32]], padding: usize) -> Inkling2Inputs<Array> {
+    pub(in crate::inkling2) fn test_inputs(documents: &[&[i32]], padding: usize) -> Inkling2Inputs<Array> {
         let (mut tokens, mut positions, mut segments, mut valid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (segment, document) in documents.iter().enumerate() {
             for (position, &token) in document.iter().enumerate() {
@@ -2186,6 +2282,39 @@ pub(crate) mod tests {
         // The release stores 822 language model arrays, of which 128 are the scales of packed expert projections (i.e.,
         // three per `NVFP4` projection of 20 layers and one per `MXFP8` projection of 4 layers).
         assert_eq!(leaves.len(), 822 - (20 * 2 * 3 + 4 * 2));
+    }
+
+    #[test]
+    fn test_inkling2_decoder_quantized_specification() {
+        let decoder = Inkling2Decoder::quantized_specification(&Inkling2Configuration::inkling_2_mini()).unwrap();
+        // Each pair of maximum and denominator arrays gives one outer scale array.
+        assert_eq!(decoder.parameters().count(), 822 - 20 * 2);
+        let first = &decoder.layers[0].experts;
+        assert_eq!(first.gate_up.r#type(), &ArrayType::new_static(DataType::U8, [128, 2304, 1152]));
+        assert_eq!(
+            first.gate_up_scales.as_ref().unwrap().r#type(),
+            &ArrayType::new_static(DataType::F8E4M3FN, [128, 2304, 144]),
+        );
+        assert_eq!(
+            first.down_outer_scale.as_ref().unwrap().r#type(),
+            &ArrayType::new_static(DataType::F32, [128, 1, 1]),
+        );
+
+        let last = &decoder.layers[23].experts;
+        assert_eq!(last.down.r#type(), &ArrayType::new_static(DataType::F8E4M3FN, [128, 2304, 1152]));
+        assert_eq!(
+            last.down_scales.as_ref().unwrap().r#type(),
+            &ArrayType::new_static(DataType::F8E8M0FNU, [128, 2304, 36]),
+        );
+        assert_eq!(last.down_outer_scale, None);
+    }
+
+    #[test]
+    fn test_inkling2_decoder_is_quantized() {
+        let configuration = test_configuration();
+        assert!(!Inkling2Decoder::specification(&configuration).is_quantized());
+        let configuration = configuration.with_nvfp4_layer_count(0);
+        assert!(Inkling2Decoder::quantized_specification(&configuration).unwrap().is_quantized());
     }
 
     #[test]

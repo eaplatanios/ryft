@@ -225,8 +225,8 @@ pub trait ArrayCheckpoint {
     /// Copies ranges of the named array into `bytes` in iterator order. Offsets start at the array's first byte.
     /// The lengths must add up to exactly `bytes.len()`. Empty ranges contribute no bytes.
     ///
-    /// The default implementation calls [`Self::read_bytes`] for each range. Formats can combine reads when ranges are
-    /// adjacent in storage.
+    /// The default implementation calls [`Self::read_bytes`] for each range. Formats can combine adjacent reads or
+    /// issue independent reads concurrently. Repeated and overlapping ranges still contribute their bytes each time.
     ///
     /// # Errors
     ///
@@ -409,6 +409,8 @@ pub(crate) mod tests {
     #[cfg(feature = "safetensors")]
     use ryft_core::bf16;
 
+    use crate::formats::tests::TestFormat;
+    use crate::{ArrayFormat, CheckpointPath};
     #[cfg(feature = "safetensors")]
     use crate::{SafetensorsCheckpoint, write_safetensors};
 
@@ -511,10 +513,14 @@ pub(crate) mod tests {
         assert_eq!(ArraySpecification::from(&descriptor), specification);
     }
 
-    #[cfg(feature = "safetensors")]
     #[test]
     fn test_array_checkpoint_read_ranges_into() {
-        let checkpoint = test_checkpoint();
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path());
+        let values = Array::vector(vec![0f32, 1.0, 2.0]).unwrap();
+        let specification = ArraySpecification::new("stack", ArrayType::new_static(DataType::F32, [3]));
+        TestFormat.write(&path, &[specification], &mut |_| Ok(Cow::Borrowed(&values))).unwrap();
+        let checkpoint = TestFormat.open(&path).unwrap();
         let ranges = [8..12, 4..4, 4..8];
         let mut bytes = [0; 8];
         assert_eq!(checkpoint.read_ranges_into("stack", &mut ranges.iter().cloned(), &mut bytes), Ok(()));

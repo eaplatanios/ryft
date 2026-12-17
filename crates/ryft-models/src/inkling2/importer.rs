@@ -7,14 +7,17 @@
 //! `w_outer_scale_denominator`, whose quotient is the outer scale of an expert. Packed projections have the layout
 //! `[experts, outputs, inputs]` with blocks along the input axis.
 //!
-//! [`Inkling2Importer`] maps such a checkpoint to an [`Inkling2Decoder`] whose leaves are `f32` master parameters.
-//! Floating-point arrays are converted to `f32`, which is exact, and packed projections are decoded to the `f32`
-//! values that they represent, one expert at a time so that only one expert is expanded outside of the leaf that is
-//! being assembled. The storage format of a projection is recognized from the data type of its array rather than
-//! from the configuration, so the same importer reads the floating-point checkpoints that [`export_inkling2_decoder`]
-//! writes. Before anything is read, the importer checks that the checkpoint holds every array that the decoder
-//! needs and no language model array that it does not account for. Arrays of the vision encoder (i.e., those whose
-//! names start with `model.visual.`) are recognized and left unread.
+//! Choose how [`Inkling2Importer`] handles the two expert projections before placing the decoder parameters.
+//!
+//! - For training, [`import`](Importer::import) decodes one expert at a time into `f32` master weights. It recognizes
+//!   the format from each array's data type and also reads the floating-point checkpoints that
+//!   [`export_inkling2_decoder`] writes.
+//! - For inference, [`import_quantized`](Inkling2Importer::import_quantized) keeps the release's weight and scale bytes
+//!   and computes the outer scales once. Use [`QuantizedExpertProjector`](crate::QuantizedExpertProjector) to contract
+//!   these weights with quantized activations.
+//!
+//! Both paths convert other parameters to `f32`. Before reading any payloads, they check that every required array is
+//! present and every language model array is accounted for. They leave the vision encoder (`model.visual.`) unread.
 
 use std::collections::HashSet;
 
@@ -97,6 +100,45 @@ impl Inkling2Importer {
         }
         Ok(())
     }
+
+    /// Imports the decoder for inference with [`QuantizedExpertProjector`](crate::QuantizedExpertProjector). Pass
+    /// `place` as in [`Importer::import`] to keep each array on the host or upload it directly to a device.
+    ///
+    /// The checkpoint must use `NVFP4` for both expert projections of the first
+    /// [`nvfp4_layer_count`](Inkling2Configuration::nvfp4_layer_count) layers and `MXFP8` for the rest. The decoder
+    /// keeps two `NVFP4` weights per byte. Its [specification](Inkling2Decoder::quantized_specification) lists the
+    /// shapes and data types that `place` receives, including the scales.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CheckpointError`] if the configuration or checkpoint layout is invalid, a projection has the wrong
+    /// format, an element or scale has an invalid encoding, or reading or placing a parameter fails. Layout checks
+    /// finish before the first call to `place`. Later failures leave earlier placements intact.
+    pub fn import_quantized<P: Parameter, F: FnMut(&ParameterPath, Array) -> Result<P, CheckpointError>>(
+        &self,
+        checkpoint: &dyn ArrayCheckpoint,
+        place: F,
+    ) -> Result<Inkling2Decoder<P>, CheckpointError> {
+        let specification = Inkling2Decoder::quantized_specification(&self.configuration)?;
+        self.validate(checkpoint)?;
+
+        // Validation accepts floating-point exports and recognizes either packed format. Check the configured split
+        // before placing anything, even if the mismatch is in the last layer.
+        for leaf in specification.parameters() {
+            let expected = leaf.r#type().data_type();
+            if matches!(expected, DataType::U8 | DataType::F8E4M3FN) {
+                let array =
+                    checkpoint.array(leaf.name()).ok_or_else(|| import_error(leaf, "is missing".to_string()))?;
+                if array.data_type() != expected {
+                    return Err(import_error(
+                        leaf,
+                        format!("has type `{}` but quantized inference requires `{expected}`", array.data_type()),
+                    ));
+                }
+            }
+        }
+        import_arrays(specification, |leaf| read_quantized_array(checkpoint, leaf), place)
+    }
 }
 
 impl Importer for Inkling2Importer {
@@ -116,9 +158,10 @@ impl Importer for Inkling2Importer {
     }
 }
 
-/// Returns the arrays of `decoder` under the names and in the layouts of an Inkling 2 release checkpoint, with every
-/// array stored as `f32`. Writing them with `ryft_checkpoints::write_safetensors` produces a checkpoint that
-/// [`Inkling2Importer`] reads back without loss.
+/// Exports the `f32` master parameters of `decoder` under the names and in the layouts of an Inkling 2 release
+/// checkpoint. Writing them with `ryft_checkpoints::write_safetensors` produces a checkpoint that [`Inkling2Importer`]
+/// reads back without loss. A [quantized decoder](Inkling2Decoder::is_quantized) has separate scale arrays and cannot
+/// be exported as master parameters.
 ///
 /// # Errors
 ///
@@ -260,33 +303,75 @@ fn read_array(checkpoint: &dyn ArrayCheckpoint, specification: &ArraySpecificati
         |error: CodecError| CheckpointError::InvalidArray { name: name.to_string(), message: error.to_string() };
     let shape = specification.r#type().static_shape().map(|shape| shape.dimensions().to_vec()).unwrap_or_default();
     let scales_name = format!("{name}_scale");
-    let outer_scales = match format {
-        StorageFormat::Nvfp4 => {
-            let amax = checkpoint.read(&format!("{name}_amax"))?.elements::<f32>()?;
-            let denominator = checkpoint.read(&format!("{name}_outer_scale_denominator"))?.elements::<f32>()?[0];
-            amax.into_iter()
-                .map(|amax| {
-                    Nvfp4OuterScale::for_weights(amax, denominator).map(|outer_scale| Some(outer_scale.scale()))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(quantization_error)?
-        }
-        _ => vec![None; shape[0]],
-    };
+    let outer_scales = if format == StorageFormat::Nvfp4 { Some(read_outer_scales(checkpoint, name)?) } else { None };
 
     // One expert is expanded at a time, so the only large allocation is the leaf that is being assembled.
     let mut bytes = Vec::with_capacity(shape.iter().product::<usize>() * size_of::<f32>());
-    for (expert, outer_scale) in outer_scales.into_iter().enumerate() {
+    for expert in 0..shape[0] {
         let elements = checkpoint.read_leading(name, expert..expert + 1)?;
         let scales = checkpoint.read_leading(&scales_name, expert..expert + 1)?;
-        let values = match outer_scale {
-            Some(outer_scale) => decode_nvfp4(elements.storage_bytes(), scales.storage_bytes(), outer_scale),
+        let values = match &outer_scales {
+            Some(outer) => decode_nvfp4(elements.storage_bytes(), scales.storage_bytes(), outer[expert]),
             None => decode_mxfp8(elements.storage_bytes(), scales.storage_bytes()),
         }
         .map_err(quantization_error)?;
         bytes.extend(values.into_iter().flat_map(f32::to_ne_bytes));
     }
     Ok(Array::new(ArrayType::new_static(DataType::F32, shape), bytes)?)
+}
+
+/// Reads one inference leaf. Both formats store block scales as single bytes, but `MXFP8` checkpoints label the
+/// exponent bytes as `U8`. Reinterpret those bits directly so that exponent 127 represents a scale of one.
+fn read_quantized_array(
+    checkpoint: &dyn ArrayCheckpoint,
+    specification: &ArraySpecification,
+) -> Result<Array, CheckpointError> {
+    let name = specification.name();
+    if let Some(projection) = name.strip_suffix("_amax") {
+        let scales = read_outer_scales(checkpoint, projection)?;
+        return Ok(Array::from_elements(specification.r#type().clone(), &scales)?);
+    }
+    let invalid =
+        |message: &str| CheckpointError::InvalidArray { name: name.to_string(), message: message.to_string() };
+    match specification.r#type().data_type() {
+        DataType::F32 => Ok(checkpoint.read(name)?.converted_to(DataType::F32)?),
+        DataType::U8 => checkpoint.read(name),
+        DataType::F8E4M3FN => {
+            let array = checkpoint.read(name)?;
+            if name.ends_with("_scale") {
+                // Negative zero is invalid for a block scale. Both signs are valid for an element.
+                if array.storage_bytes().iter().any(|&byte| byte >= 0x7f) {
+                    return Err(invalid("the `NVFP4` block scale is negative or not finite"));
+                }
+            } else if array.storage_bytes().iter().any(|&byte| byte & 0x7f == 0x7f) {
+                return Err(invalid("the `MXFP8` element is not finite"));
+            }
+            Ok(array)
+        }
+        DataType::F8E8M0FNU => {
+            let descriptor =
+                checkpoint.array(name).ok_or_else(|| import_error(specification, "is missing".to_string()))?;
+            let bytes = checkpoint.read_bytes(name, 0..descriptor.byte_count())?;
+            if bytes.contains(&0xff) {
+                return Err(invalid("the `MXFP8` scale exponent 255 encodes NaN"));
+            }
+            Ok(Array::new(specification.r#type().clone(), bytes)?)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Combines the maximum magnitude of each expert with the denominator shared by the projection.
+fn read_outer_scales(checkpoint: &dyn ArrayCheckpoint, name: &str) -> Result<Vec<f32>, CheckpointError> {
+    let amax = checkpoint.read(&format!("{name}_amax"))?.elements::<f32>()?;
+    let denominator = checkpoint.read(&format!("{name}_outer_scale_denominator"))?.elements::<f32>()?[0];
+    amax.into_iter()
+        .map(|amax| {
+            Nvfp4OuterScale::for_weights(amax, denominator)
+                .map(|outer| outer.scale())
+                .map_err(|error| CheckpointError::InvalidArray { name: name.to_string(), message: error.to_string() })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -297,8 +382,11 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_checkpoints::ArrayDescriptor;
     use ryft_checkpoints::codecs::{Nvfp4ScaleSelection, encode_mxfp8, encode_nvfp4};
+    use ryft_core::Slice;
 
-    use crate::inkling2::decoder::tests::{test_configuration, test_decoder};
+    use crate::QuantizedExpertProjector;
+    use crate::inkling2::decoder::Inkling2Cache;
+    use crate::inkling2::decoder::tests::{test_configuration, test_decoder, test_inputs};
 
     use super::*;
 
@@ -351,90 +439,9 @@ mod tests {
         MemoryCheckpoint { descriptors, contents }
     }
 
-    #[test]
-    fn test_inkling2_importer_new() {
-        let importer = Inkling2Importer::new(test_configuration());
-        assert_eq!(importer.configuration(), &test_configuration());
-    }
-
-    #[test]
-    fn test_inkling2_importer_validate() {
-        let configuration = test_configuration();
-        let importer = Inkling2Importer::new(configuration.clone());
-        let mut arrays = export_inkling2_decoder(&configuration, &test_decoder(&configuration)).unwrap();
-        assert_eq!(importer.validate(&checkpoint(&arrays)), Ok(()));
-
-        // Vision arrays are accepted and left unread, and other unaccounted arrays are rejected.
-        arrays.push(("model.visual.proj_out.weight".to_string(), Array::scalar(0.0f32).unwrap()));
-        assert_eq!(importer.validate(&checkpoint(&arrays)), Ok(()));
-        arrays.push(("model.llm.extra".to_string(), Array::scalar(0.0f32).unwrap()));
-        assert_eq!(
-            importer.validate(&checkpoint(&arrays)),
-            Err(CheckpointError::Import {
-                message: "checkpoint array `model.llm.extra` is not an array of the Inkling 2 decoder".to_string(),
-            }),
-        );
-
-        // A missing array and an array with a wrong shape are reported by name.
-        let arrays = export_inkling2_decoder(&configuration, &test_decoder(&configuration)).unwrap();
-        assert_eq!(
-            importer.validate(&checkpoint(&arrays[1..])),
-            Err(CheckpointError::Import {
-                message: "checkpoint array `model.llm.embed.weight` is missing".to_string(),
-            }),
-        );
-        let mut reshaped = arrays.clone();
-        reshaped[1].1 = Array::vector(vec![0.0f32; 3]).unwrap();
-        assert_eq!(
-            importer.validate(&checkpoint(&reshaped)),
-            Err(CheckpointError::Import {
-                message: "checkpoint array `model.llm.embed_norm.weight` has shape [3] but shape [32] is required"
-                    .to_string(),
-            }),
-        );
-    }
-
-    #[test]
-    fn test_inkling_2_mini_manifest() {
-        let manifest = inkling_2_mini_manifest();
-        assert_eq!(manifest.repository(), "thinkingmachines/Inkling-2-Mini");
-        assert_eq!(manifest.revision(), "ed40e7da625f594fc9c4990f5f66be24873c22d7");
-        assert_eq!(manifest.arrays(), &[]);
-        let file = manifest.file(INKLING_2_MINI_CHECKPOINT_FILE).unwrap();
-        assert_eq!(file.byte_count(), 19_526_019_168);
-        assert_eq!(file.sha256(), Some("65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"));
-    }
-
-    #[test]
-    fn test_inkling2_importer_import() {
-        let configuration = test_configuration();
-        let decoder = test_decoder(&configuration);
-        let arrays = export_inkling2_decoder(&configuration, &decoder).unwrap();
-        let mut paths = Vec::new();
-        let imported = Inkling2Importer::new(configuration.clone()).import(&checkpoint(&arrays), |path, array| {
-            paths.push(path.to_string());
-            Ok(array)
-        });
-        assert_eq!(imported, Ok(decoder.clone()));
-        assert_eq!(paths.len(), decoder.parameter_count());
-        assert_eq!(&paths[..2], &["$.embedding".to_string(), "$.embedding_norm".to_string()]);
-
-        // Narrower floating-point arrays are converted to `f32` masters.
-        let narrow = arrays
-            .iter()
-            .map(|(name, array)| (name.clone(), array.converted_to(DataType::BF16).unwrap()))
-            .collect::<Vec<_>>();
-        let imported = Inkling2Importer::new(configuration).import(&checkpoint(&narrow), |_, array| Ok(array)).unwrap();
-        assert_eq!(
-            imported.parameters().next().unwrap(),
-            &arrays[0].1.converted_to(DataType::BF16).unwrap().converted_to(DataType::F32).unwrap(),
-        );
-    }
-
-    #[test]
-    fn test_inkling2_importer_import_packed_experts() {
-        // Packs the expert projections of one `NVFP4` layer and of one `MXFP8` layer the way a release stores them, and
-        // checks that importing them yields exactly the values that the packed arrays represent.
+    /// Encodes both expert projections in the release layout and records the represented values for the training
+    /// importer. The first six layers use `NVFP4` and the last two use `MXFP8`.
+    fn packed_checkpoint() -> (MemoryCheckpoint, BTreeMap<String, Vec<f32>>) {
         let configuration = test_configuration();
         let decoder = test_decoder(&configuration);
         let mut arrays = Vec::new();
@@ -489,8 +496,164 @@ mod tests {
             expected.insert(name, decoded);
         }
 
+        (checkpoint(&arrays), expected)
+    }
+
+    #[test]
+    fn test_inkling2_importer_new() {
+        let importer = Inkling2Importer::new(test_configuration());
+        assert_eq!(importer.configuration(), &test_configuration());
+    }
+
+    #[test]
+    fn test_inkling2_importer_validate() {
+        let configuration = test_configuration();
+        let importer = Inkling2Importer::new(configuration.clone());
+        let mut arrays = export_inkling2_decoder(&configuration, &test_decoder(&configuration)).unwrap();
+        assert_eq!(importer.validate(&checkpoint(&arrays)), Ok(()));
+
+        // Vision arrays are accepted and left unread, and other unaccounted arrays are rejected.
+        arrays.push(("model.visual.proj_out.weight".to_string(), Array::scalar(0.0f32).unwrap()));
+        assert_eq!(importer.validate(&checkpoint(&arrays)), Ok(()));
+        arrays.push(("model.llm.extra".to_string(), Array::scalar(0.0f32).unwrap()));
+        assert_eq!(
+            importer.validate(&checkpoint(&arrays)),
+            Err(CheckpointError::Import {
+                message: "checkpoint array `model.llm.extra` is not an array of the Inkling 2 decoder".to_string(),
+            }),
+        );
+
+        // A missing array and an array with a wrong shape are reported by name.
+        let arrays = export_inkling2_decoder(&configuration, &test_decoder(&configuration)).unwrap();
+        assert_eq!(
+            importer.validate(&checkpoint(&arrays[1..])),
+            Err(CheckpointError::Import {
+                message: "checkpoint array `model.llm.embed.weight` is missing".to_string(),
+            }),
+        );
+        let mut reshaped = arrays.clone();
+        reshaped[1].1 = Array::vector(vec![0.0f32; 3]).unwrap();
+        assert_eq!(
+            importer.validate(&checkpoint(&reshaped)),
+            Err(CheckpointError::Import {
+                message: "checkpoint array `model.llm.embed_norm.weight` has shape [3] but shape [32] is required"
+                    .to_string(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_inkling2_importer_import_quantized() {
+        let configuration = test_configuration();
+        let (checkpoint, _) = packed_checkpoint();
+        let specification = Inkling2Decoder::quantized_specification(&configuration).unwrap();
+        let mut leaves = specification.named_parameters();
+        let decoder = Inkling2Importer::new(configuration.clone())
+            .import_quantized(&checkpoint, |path, array| {
+                let (expected, leaf) = leaves.next().unwrap();
+                assert_eq!(path, &expected);
+                assert_eq!(array.r#type().as_ref(), leaf.r#type());
+                let stored = checkpoint.read(leaf.name())?;
+                if leaf.name().ends_with("_amax") {
+                    let scales = stored.elements::<f32>()?.into_iter().map(|x| x / 2688.0).collect::<Vec<_>>();
+                    assert_eq!(array.elements::<f32>()?, scales);
+                } else {
+                    assert_eq!(array.storage_bytes(), stored.storage_bytes());
+                }
+                Ok(array)
+            })
+            .unwrap();
+        assert_eq!(leaves.next(), None);
+        assert!(matches!(export_inkling2_decoder(&configuration, &decoder), Err(CheckpointError::Parameter(_))));
+
+        // Full sequences contract every expert. A cached step must give the same scores using just the selected experts
+        // and their own scales, including when the loop revisits a layer.
+        let projector = QuantizedExpertProjector::new(configuration.compute_type());
+        let tokens = [11, 42];
+        let logits = decoder.logits(&configuration, &projector, &test_inputs(&[&tokens], 0)).unwrap();
+        let mut cache = Inkling2Cache::zeros(&configuration, 1, tokens.len()).unwrap();
+        for (position, token) in tokens.iter().enumerate() {
+            let input = test_inputs(&[&[*token]], 0);
+            let (actual, next) =
+                decoder.decode_step(&configuration, &projector, input.tokens(), input.valid(), &cache).unwrap();
+            let expected = logits.slice_axis(1, position, position + 1, 1).unwrap();
+            assert_eq!(actual, expected);
+            cache = next;
+        }
+    }
+
+    #[test]
+    fn test_inkling2_importer_import_quantized_invalid_format() {
+        let (mut checkpoint, _) = packed_checkpoint();
+        let configuration = test_configuration().with_nvfp4_layer_count(7);
+        let importer = Inkling2Importer::new(configuration);
+        assert!(matches!(
+            importer.import_quantized::<Array, _>(&checkpoint, |_, _| panic!("placed a mismatched checkpoint")),
+            Err(CheckpointError::Import { message })
+                if message == "checkpoint array `model.llm.layers.6.mlp.experts.w13_weight` has type `f8e4m3fn` \
+                    but quantized inference requires `u8`"
+        ));
+
+        let importer = Inkling2Importer::new(test_configuration());
+        for (suffix, byte, expected) in [
+            ("0.mlp.experts.w13_weight_scale", 0x80, "the `NVFP4` block scale is negative or not finite"),
+            ("6.mlp.experts.w2_weight", 0x7f, "the `MXFP8` element is not finite"),
+            ("6.mlp.experts.w2_weight_scale", 0xff, "the `MXFP8` scale exponent 255 encodes NaN"),
+        ] {
+            let name = format!("model.llm.layers.{suffix}");
+            let index = checkpoint.descriptors.iter().position(|array| array.name() == name).unwrap();
+            let original = std::mem::replace(&mut checkpoint.contents[index][0], byte);
+            assert_eq!(
+                importer.import_quantized(&checkpoint, |_, array| Ok(array)),
+                Err(CheckpointError::InvalidArray { name, message: expected.to_string() }),
+            );
+            checkpoint.contents[index][0] = original;
+        }
+    }
+
+    #[test]
+    fn test_inkling_2_mini_manifest() {
+        let manifest = inkling_2_mini_manifest();
+        assert_eq!(manifest.repository(), "thinkingmachines/Inkling-2-Mini");
+        assert_eq!(manifest.revision(), "ed40e7da625f594fc9c4990f5f66be24873c22d7");
+        assert_eq!(manifest.arrays(), &[]);
+        let file = manifest.file(INKLING_2_MINI_CHECKPOINT_FILE).unwrap();
+        assert_eq!(file.byte_count(), 19_526_019_168);
+        assert_eq!(file.sha256(), Some("65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"));
+    }
+
+    #[test]
+    fn test_inkling2_importer_import() {
+        let configuration = test_configuration();
+        let decoder = test_decoder(&configuration);
+        let arrays = export_inkling2_decoder(&configuration, &decoder).unwrap();
+        let mut paths = Vec::new();
+        let imported = Inkling2Importer::new(configuration.clone()).import(&checkpoint(&arrays), |path, array| {
+            paths.push(path.to_string());
+            Ok(array)
+        });
+        assert_eq!(imported, Ok(decoder.clone()));
+        assert_eq!(paths.len(), decoder.parameter_count());
+        assert_eq!(&paths[..2], &["$.embedding".to_string(), "$.embedding_norm".to_string()]);
+
+        // Narrower floating-point arrays are converted to `f32` masters.
+        let narrow = arrays
+            .iter()
+            .map(|(name, array)| (name.clone(), array.converted_to(DataType::BF16).unwrap()))
+            .collect::<Vec<_>>();
+        let imported = Inkling2Importer::new(configuration).import(&checkpoint(&narrow), |_, array| Ok(array)).unwrap();
+        assert_eq!(
+            imported.parameters().next().unwrap(),
+            &arrays[0].1.converted_to(DataType::BF16).unwrap().converted_to(DataType::F32).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_inkling2_importer_import_packed_experts() {
+        let configuration = test_configuration();
+        let (checkpoint, expected) = packed_checkpoint();
         let specification = Inkling2Decoder::specification(&configuration);
-        let imported = Inkling2Importer::new(configuration).import(&checkpoint(&arrays), |_, array| Ok(array)).unwrap();
+        let imported = Inkling2Importer::new(configuration).import(&checkpoint, |_, array| Ok(array)).unwrap();
         let mut compared = 0;
         for (leaf, array) in specification.parameters().zip(imported.parameters()) {
             if let Some(expected) = expected.get(leaf.name()) {

@@ -62,10 +62,35 @@ which rows advanced.
 
 ## Using a Released Model
 
-To load Inkling 2 Mini weights, enable the default `safetensors` feature of `ryft-models`. Use
-`Inkling2Configuration::inkling_2_mini()` with the [Inkling 2 importer][importer] to map checkpoint arrays to decoder
-parameters. Start a fresh cache with the same configuration. If you read the configuration from `config.json`, set the
-number of `NVFP4` layers with `with_nvfp4_layer_count`. The release records that count in its quantization manifest.
+The [Inkling 2 importer][importer] can load the same checkpoint for inference or training. Use
+`Inkling2Configuration::inkling_2_mini()` for the Mini release. If you read `config.json` yourself, set the number of
+leading `NVFP4` layers with `with_nvfp4_layer_count`. The quantization manifest records that count. Mini uses `NVFP4`
+for its first 20 layers and `MXFP8` for the last four.
+
+For inference, keep the expert weights and their scales together. The following excerpt assumes you have opened the
+release as a `SafetensorsCheckpoint` named `checkpoint` and prepared `tokens` and `active` as in the batch example.
+Enable the default `safetensors` feature of `ryft-models`.
+
+```rust
+use ryft_models::{Inkling2Cache, Inkling2Configuration, Inkling2Importer, QuantizedExpertProjector};
+
+let configuration = Inkling2Configuration::inkling_2_mini();
+let importer = Inkling2Importer::new(configuration.clone());
+let decoder = importer.import_quantized(&checkpoint, |_, array| Ok(array))?;
+let projector = QuantizedExpertProjector::new(configuration.compute_type());
+let cache = Inkling2Cache::zeros(&configuration, 2, 8)?;
+let (logits, next) = decoder.decode_step(&configuration, &projector, &tokens, &active, &cache)?;
+assert_eq!(next.lengths().elements::<i32>()?, vec![1, 0]);
+```
+
+The closure keeps all parameters on the host. For a compiled decoder, upload each array in the closure so you can
+release its host storage before reading the next one. Each `NVFP4` byte holds two weights. When decoding one token, the
+projector selects the experts and their scales before splitting the bytes. It quantizes the activations on each call and
+reuses the stored weight codes. The backend determines whether the product runs in a native block-scaled kernel.
+
+For training, use `Importer::import` from [`ryft-checkpoints`][ryft-checkpoints]. It decodes the expert weights into
+`f32` parameters that an optimizer can update. Use `FloatingExpertProjector` for ordinary floating-point products or
+`BlockScaledExpertProjector` to quantize both inputs on each call and differentiate the result.
 
 For a conversation, the [renderer][renderer] uses the [tokenizer][tokenizer] to encode each message and adds the role
 and content markers the model expects. The resulting token identifiers take the place of 11 and 42 in the example. See

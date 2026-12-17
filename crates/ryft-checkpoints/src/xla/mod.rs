@@ -56,8 +56,10 @@ pub mod shards;
 ///
 /// Each process reads its addressable shards in logical row-major order. Local replicas share each read. XLA finishes
 /// uploading a [chunk](Self::with_chunk_byte_size) to all its local replicas before reading the next one. When data
-/// types match, [`Array::from_host_chunk_reader`] lets the checkpoint read all the ranges of a chunk together. For data
-/// type conversion, [`Array::from_host_reader`] supplies one contiguous range at a time.
+/// types match, [`Array::from_host_chunk_reader`] passes the ranges of each strided upload to
+/// [`ArrayCheckpoint::read_ranges_into`]. Safetensors can then read several ranges concurrently on an object store and
+/// Zarr can combine rows from the same storage chunk. For data type conversion, [`Array::from_host_reader`] supplies
+/// one contiguous range at a time.
 ///
 /// # Saving Arrays
 ///
@@ -929,6 +931,20 @@ mod tests {
         restore(&SafetensorsFormat);
         #[cfg(feature = "zarr")]
         restore(&ZarrFormat::new().with_chunk_byte_size(Some(112)));
+
+        // With matching types an upload can gather the tail of one row and the start of the next concurrently.
+        #[cfg(all(feature = "safetensors", feature = "object-store"))]
+        {
+            let directory = test_object_store_root();
+            let stored = matrix.r#type().into_owned();
+            let specification = ArraySpecification::new("matrix", stored.clone());
+            SafetensorsFormat.write(&directory, &[specification], &mut |_| Ok(Cow::Borrowed(&matrix))).unwrap();
+            let checkpoint = SafetensorsFormat.open(&directory).unwrap();
+            let target = stored.with_sharding(sharding.clone()).unwrap();
+            let restored = handler.restore(&ParameterPath::root(), checkpoint.as_ref(), "matrix", target).unwrap();
+            assert_eq!(restored.sharding(), &sharding);
+            assert_eq!(restored.copy_to_host().unwrap(), matrix);
+        }
     }
 
     #[test]

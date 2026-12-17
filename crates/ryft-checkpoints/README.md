@@ -177,12 +177,20 @@ each upload before reading the next chunk. `XlaArrayHandler::with_chunk_byte_siz
 by default, independently of the Zarr chunk size. Gathering columns and converting data types can use several buffers of
 that size. The whole parameter need not fit in host memory.
 
-When the stored and requested data types match, Zarr combines rows of the same chunk within each upload. For example,
-the local columns of many rows can arrive in one request if the chunk boundaries follow the column sharding. The reader
-removes any intervening padding in place and skips gaps that would make a request read more padding than data.
+When the stored and requested data types match, Ryft passes the ranges for each upload to the format together. Data type
+conversion reads one contiguous range at a time to limit host memory usage.
 
-If either the stored or converted shard exceeds the limit, loading requires dense row-major device storage and a PJRT
-plugin that supports partial uploads.
+- **Safetensors** reads ranges in batches, combining adjacent ranges and skipping unrequested columns. Local reads open
+  the file once per batch. On an object store, up to eight requests run at once by default, even for large ranges. As
+  each request finishes, the next one starts. Each response streams directly into its part of the upload buffer, so
+  requests can finish in any order. Use `ObjectStoreFileSystem::with_read_concurrency` to change the limit. Set it to
+  one for sequential reads.
+- **Zarr** combines rows of the same chunk. For example, the local columns of many rows can arrive in one request if the
+  chunk boundaries follow the column sharding. The reader removes any intervening padding in place and skips gaps that
+  would make a request read more padding than data.
+
+If either the stored or converted shard exceeds the upload size limit, loading requires dense row-major device storage
+and a PJRT plugin that supports partial uploads.
 
 ## Saving Sharded Arrays
 

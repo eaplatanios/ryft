@@ -518,8 +518,9 @@ impl Inkling2Configuration {
     }
 
     /// Returns the number of leading layers whose expert projections are stored and trained in `NVFP4`. The remaining
-    /// layers use `MXFP8`. Block-scaled expert projectors (e.g.,
-    /// [`BlockScaledExpertProjector`](crate::experts::BlockScaledExpertProjector)) read it to select their formats.
+    /// layers use `MXFP8`. [`Inkling2Importer::import_quantized`](crate::Inkling2Importer::import_quantized) checks the
+    /// checkpoint against this split. Pass the same count to
+    /// [`BlockScaledExpertProjector`](crate::BlockScaledExpertProjector) when training from master weights.
     #[inline]
     pub fn nvfp4_layer_count(&self) -> usize {
         self.nvfp4_layer_count

@@ -1,8 +1,9 @@
 //! Read and write named arrays in a single [safetensors](https://huggingface.co/docs/safetensors/index) file.
 //!
 //! Open a [`SafetensorsCheckpoint`] to inspect the arrays before choosing which ones to load. It reads the header once,
-//! checks the layout against the file size and keeps the reader for later requests. [`ArrayCheckpoint::read`] loads one
-//! array. [`ArrayCheckpoint::read_leading`] can load just a few rows of a large matrix.
+//! checks the layout against the file size and fetches the elements on demand. Use [`ArrayCheckpoint::read`] for a
+//! whole array, [`ArrayCheckpoint::read_leading`] for a few rows or [`ArrayCheckpoint::read_ranges_into`] to gather
+//! selected columns from several rows into one buffer.
 //!
 //! The first eight bytes encode the JSON header's length as an unsigned little-endian integer. The header maps array
 //! names to data type tags, shapes and byte ranges relative to the data section that follows. The reserved key
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde::de::{Error as DeserializationError, MapAccess, Visitor};
 
 use crate::arrays::{array_byte_count, data_type_from_tag, data_type_tag, little_endian_bytes};
-use crate::filesystems::read_buffer;
+use crate::filesystems::{read_buffer, read_ranges};
 use crate::formats::{read_array_range, validate_shard_write};
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileReader,
@@ -51,12 +52,12 @@ const MAXIMUM_HEADER_BYTE_COUNT: u64 = 100_000_000;
 /// directly to the requested range. Keep the file unchanged while using the checkpoint because the offsets come from
 /// the original header.
 ///
-/// Threads can share the checkpoint when `R` implements [`Send`]. A lock keeps each seek and read together on the
-/// shared cursor, so concurrent reads run one at a time.
+/// Threads can share the checkpoint when `R` implements [`Send`]. A [`CheckpointPath`] lets the file system read ranges
+/// independently. With a shared cursor, a lock keeps each seek and read together.
 #[derive(Debug)]
 pub struct SafetensorsCheckpoint<R> {
-    /// The reader owns a single cursor. Every seek and its corresponding read must use the same lock guard.
-    reader: Mutex<R>,
+    /// Source of the array bytes after the header has been validated.
+    reader: SafetensorsReader<R>,
 
     /// Storage name or path to include in I/O errors.
     source: String,
@@ -92,15 +93,17 @@ impl SafetensorsCheckpoint<File> {
 
 impl SafetensorsCheckpoint<FileReader> {
     /// Opens a safetensors file with [`CheckpointPath::reader`] and validates its header and layout. Each subsequent
-    /// read of a nonempty array uses one range request, so you can load one array from an object store without
-    /// downloading the whole file.
+    /// read of a nonempty array uses one range request. For a strided slice, [`ArrayCheckpoint::read_ranges_into`]
+    /// passes the file offsets to [`CheckpointPath::read_ranges_into`] so the file system can batch the reads.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the file cannot be accessed. Propagates read and validation errors from
     /// [`Self::from_reader`].
     pub fn from_checkpoint_path(path: &CheckpointPath) -> Result<Self, CheckpointError> {
-        Self::from_reader(path.reader()?, path.to_string())
+        let mut checkpoint = Self::from_reader(path.reader()?, path.to_string())?;
+        checkpoint.reader = SafetensorsReader::Path(path.clone());
+        Ok(checkpoint)
     }
 }
 
@@ -210,7 +213,8 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
         }
 
         let indices = arrays.iter().enumerate().map(|(index, array)| (array.name().to_string(), index)).collect();
-        Ok(Self { reader: Mutex::new(reader), source, data_offset, arrays, indices, metadata: header.metadata })
+        let reader = SafetensorsReader::Cursor(Mutex::new(reader));
+        Ok(Self { reader, source, data_offset, arrays, indices, metadata: header.metadata })
     }
 
     /// Returns the name or path used to identify the reader in I/O errors.
@@ -231,6 +235,25 @@ impl<R: Read + Seek> SafetensorsCheckpoint<R> {
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
+
+    /// Reads validated file offsets directly into the destination. Keep single reads on the streaming path and lock a
+    /// shared cursor only once per batch.
+    fn read_file_ranges(&self, ranges: &[Range<u64>], bytes: &mut [u8]) -> Result<(), CheckpointError> {
+        let mut offsets = ranges.iter().cloned();
+        match &self.reader {
+            SafetensorsReader::Path(path) if ranges.len() == 1 => path.read_range_into(ranges[0].start, bytes),
+            SafetensorsReader::Path(path) => path.read_ranges_into(&mut offsets, bytes),
+            SafetensorsReader::Cursor(reader) => {
+                let mut reader = reader.lock().expect("the checkpoint reader lock was poisoned");
+                read_ranges(Path::new(&self.source), &mut offsets, bytes, |range, buffer| {
+                    reader
+                        .seek(SeekFrom::Start(range.start))
+                        .and_then(|_| reader.read_exact(buffer))
+                        .map_err(|error| CheckpointError::Io { path: self.source.clone(), message: error.to_string() })
+                })
+            }
+        }
+    }
 }
 
 impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
@@ -248,16 +271,60 @@ impl<R: Read + Seek> ArrayCheckpoint for SafetensorsCheckpoint<R> {
         let descriptor = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
         let byte_count = descriptor.validate_read_range(&byte_range)?;
 
-        let io_error =
-            |error: std::io::Error| CheckpointError::Io { path: self.source.clone(), message: error.to_string() };
         let mut bytes = read_buffer(&self.source, byte_count)?;
-
-        let mut reader = self.reader.lock().expect("the checkpoint reader lock was poisoned");
-        reader
-            .seek(SeekFrom::Start(self.data_offset + descriptor.byte_range().start + byte_range.start))
-            .map_err(io_error)?;
-        reader.read_exact(&mut bytes).map_err(io_error)?;
+        if byte_count != 0 {
+            let offset = self.data_offset + descriptor.byte_range().start;
+            let range = offset + byte_range.start..offset + byte_range.end;
+            self.read_file_ranges(std::slice::from_ref(&range), &mut bytes)?;
+        }
         Ok(bytes)
+    }
+
+    fn read_ranges_into(
+        &self,
+        name: &str,
+        ranges: &mut dyn Iterator<Item = Range<u64>>,
+        mut bytes: &mut [u8],
+    ) -> Result<(), CheckpointError> {
+        let array = self.array(name).ok_or_else(|| CheckpointError::UnknownArray { name: name.to_string() })?;
+        let offset = self.data_offset + array.byte_range().start;
+        let mismatch = || CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        };
+
+        // Validate before adding the file offset so a range cannot reach the next array. A 4 KiB table keeps memory
+        // bounded even for millions of rows and lets us advance the caller's iterator outside the cursor lock.
+        let mut batch = [const { 0..0 }; 256];
+        let mut ranges = ranges.fuse();
+        loop {
+            let mut count = 0;
+            let mut length = 0;
+            while count < batch.len()
+                && let Some(range) = ranges.next()
+            {
+                let size = array.validate_read_range(&range)?;
+                if size == 0 {
+                    continue;
+                }
+                length += size;
+                if length > bytes.len() {
+                    return Err(mismatch());
+                }
+                batch[count] = offset + range.start..offset + range.end;
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
+
+            let (destination, rest) = bytes.split_at_mut(length);
+            self.read_file_ranges(&batch[..count], destination)?;
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 }
 
@@ -434,6 +501,13 @@ impl ArrayFormat for SafetensorsFormat {
     fn open(&self, directory: &CheckpointPath) -> Result<Box<dyn ArrayCheckpoint>, CheckpointError> {
         Ok(Box::new(SafetensorsCheckpoint::from_checkpoint_path(&directory.join(Self::FILE_NAME))?))
     }
+}
+
+/// Path reads use explicit offsets. Other readers need exclusive access to the cursor for a whole batch.
+#[derive(Debug)]
+enum SafetensorsReader<R> {
+    Path(CheckpointPath),
+    Cursor(Mutex<R>),
 }
 
 /// Parsed header before the reader sorts descriptors by data offset.
@@ -821,6 +895,61 @@ mod tests {
             checkpoint.read_bytes("missing", 0..1),
             Err(CheckpointError::UnknownArray { name: "missing".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_safetensors_checkpoint_read_ranges_into() {
+        let directory = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(RecordingFileSystem::default());
+        let file = directory.path().join("model.safetensors");
+        let path = CheckpointPath::new(filesystem.clone(), &file);
+        let header = concat!(
+            r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"#,
+            r#""b":{"dtype":"U8","shape":[2,3],"data_offsets":[1,7]}}"#,
+        );
+        path.write(&file_bytes(header, b"0123456")).unwrap();
+        let checkpoint = SafetensorsCheckpoint::from_checkpoint_path(&path).unwrap();
+        filesystem.take_reads();
+
+        let start = checkpoint.data_offset() + 1;
+        let mut bytes = [0; 5];
+        let mut ranges = [3..4, 4..5, 6..6, 0..2, 1..2].into_iter();
+        assert_eq!(checkpoint.read_ranges_into("b", &mut ranges, &mut bytes), Ok(()));
+        assert_eq!(&bytes, b"45122");
+        assert_eq!(
+            filesystem.take_reads(),
+            vec![(file.clone(), start + 3..start + 5), (file.clone(), start..start + 2), (file, start + 1..start + 2)],
+        );
+
+        // A range that fits the file can still cross into the next array.
+        assert_eq!(
+            checkpoint.read_ranges_into("a", &mut std::iter::once(0..2), &mut [0; 2]),
+            Err(CheckpointError::InvalidArray {
+                name: "a".to_string(),
+                message: "byte range 0..2 is not within the 1 bytes of the array".to_string(),
+            }),
+        );
+        assert_eq!(
+            checkpoint.read_ranges_into("missing", &mut std::iter::empty(), &mut []),
+            Err(CheckpointError::UnknownArray { name: "missing".to_string() }),
+        );
+        assert!(filesystem.take_reads().is_empty());
+    }
+
+    #[test]
+    fn test_safetensors_checkpoint_read_ranges_into_cursor() {
+        let checkpoint = test_checkpoint();
+        // Cross the batch boundary with a partial final batch and read the same scalar multiple times.
+        let mut bytes = [0; 257];
+        let mut ranges = std::iter::repeat_n(0..1, bytes.len());
+        assert_eq!(checkpoint.read_ranges_into("scalar", &mut ranges, &mut bytes), Ok(()));
+        assert_eq!(bytes, [7; 257]);
+
+        let mismatch = Err(CheckpointError::InvalidArgument {
+            message: "the byte ranges must exactly fill the destination".to_string(),
+        });
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut [8..12, 4..8].into_iter(), &mut [0; 7]), mismatch);
+        assert_eq!(checkpoint.read_ranges_into("stack", &mut [8..12, 4..8].into_iter(), &mut [0; 9]), mismatch);
     }
 
     #[test]

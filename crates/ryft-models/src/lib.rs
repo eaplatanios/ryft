@@ -3,14 +3,15 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-models.svg"
 )]
 
-//! Model definitions for Ryft, together with the components that surround a model, namely checkpoint readers and
-//! importers, host codecs for packed low precision weights, tokenizers, and conversation renderers.
+//! Build a model, import its weights and turn messages into tokens for the decoder. The same model definition works
+//! with host arrays and with tracers for differentiation or compilation. Model parameters form a [parameterized
+//! structure](ryft_core::Parameterized), and the layers use the [`ArrayOperations`](ryft_core::ArrayOperations)
+//! capabilities of the backend.
 //!
-//! Everything in this crate is written against the backend independent capabilities of `ryft-core`. A model is a
-//! parameter structure (i.e., a type that implements [`Parameterized`](ryft_core::Parameterized)) whose functions are
-//! generic over the [`ArrayOperations`](ryft_core::ArrayOperations) bundle, so the same definition is evaluated
-//! eagerly on host arrays, differentiated, and compiled by a backend such as `ryft-xla`. This crate depends on no
-//! backend.
+//! For Inkling 2 inference, [`Inkling2Importer::import_quantized`] keeps the expert weights and scales from the
+//! checkpoint. Pass a [`QuantizedExpertProjector`] to [`Inkling2Decoder::decode_step`] to reuse those weights as each
+//! new token arrives. For training, [import](ryft_checkpoints::Importer::import) floating-point master parameters and
+//! choose a [`FloatingExpertProjector`] or [`BlockScaledExpertProjector`].
 //!
 //! # Modules
 //!
@@ -53,6 +54,7 @@ pub mod tokenizers;
 pub use errors::Error;
 pub use experts::{
     BlockScaledExpertProjector, BlockScaledFormat, BlockScaledProjections, ExpertProjector, FloatingExpertProjector,
+    QuantizedExpertProjector,
 };
 pub use inkling2::{
     Inkling2Cache, Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Importer,

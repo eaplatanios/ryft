@@ -5,6 +5,9 @@
 //! before dispatching another invocation. The report separates submission and waiting, and retains paired timings.
 //! Transfers, compilation, prefix construction, warmup and comparison to a full sequence run outside that interval.
 //! A separate greedy validation mode feeds selected tokens back on device and checks against a serial decoder.
+//!
+//! With `--quantized`, the expert weights stay in the release formats across calls. The cached decoder and the
+//! full-sequence reference both use [`QuantizedExpertProjector`] to quantize the activations.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -13,8 +16,9 @@ use std::time::Instant;
 
 use ryft_checkpoints::{CheckpointError, Importer, ParameterHandler, SafetensorsCheckpoint, XlaArrayHandler};
 use ryft_core::{
-    ArgMax, Array as HostArray, ArrayType, ConvertElementType, DataType, DotInputPrecision, Execution, MeshAxis,
-    MeshAxisType, Neg, ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed, bf16,
+    ArgMax, Array as HostArray, ArrayAddressing, ArrayType, ConvertElementType, DataType, DotInputPrecision, Execution,
+    MeshAxis, MeshAxisType, Neg, ParameterPath, Parameterized, ProgramError, Reduce, Select, Slice, Softmax, Typed,
+    bf16,
 };
 use ryft_experiments::inkling2::Inkling2Batch;
 #[cfg(feature = "cutile")]
@@ -23,7 +27,10 @@ use ryft_models::inkling2::{
     INKLING_2_MINI_CHECKPOINT_FILE, Inkling2Cache, Inkling2Configuration, Inkling2Decoder, Inkling2Importer,
     Inkling2Inputs, inkling_2_mini_manifest,
 };
-use ryft_models::{FloatingExpertProjector, HuggingFaceTokenizer, SpecialTokenHandling, Tokenizer};
+use ryft_models::{
+    ExpertProjector, FloatingExpertProjector, HuggingFaceTokenizer, QuantizedExpertProjector, SpecialTokenHandling,
+    Tokenizer,
+};
 use ryft_xla::{
     Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, ExecutableFunction, Platform, Session,
     SessionCompilationOptions,
@@ -37,7 +44,9 @@ usage: inkling2_decode [options]
   --mini <directory>           pinned Mini release with config.json and its safetensors file
   --configuration <file>       custom config.json (default: reduced configuration)
   --checkpoint <file>          custom safetensors file (default: reproducible random weights)
-  --compute-type <bf16|f32>    floating expert projections and decoder computation (default: bf16)
+  --quantized                  keep packed expert weights and scales from --mini or --checkpoint
+  --nvfp4-layers <count>       leading NVFP4 layers for a custom quantized checkpoint (remaining layers use MXFP8)
+  --compute-type <bf16|f32>    decoder computation and expert output type (default: bf16)
   --f32-dot-precision <mode>   default, high or highest (highest for f32 or --append-kernel, default otherwise)
   --batch-size <count>         independent rows (default: 1)
   --capacity <count>           cache slots per row (default: 16)
@@ -112,7 +121,7 @@ enum ProjectionComparison {
 }
 
 impl ProjectionComparison {
-    /// Packed and unsupported shapes can still use the vocabulary control in the full comparison.
+    /// The full comparison still measures the vocabulary projection when direct expert kernels cannot run.
     fn variants(self, direct: bool, reverse: bool) -> Result<Vec<Variant>, Box<dyn Error>> {
         let mut variants = match self {
             Self::All if direct => {
@@ -167,27 +176,40 @@ struct Storage {
 
 impl Storage {
     /// Accounts for one state per visit to a layer and one weight per physical parameter.
-    fn new(configuration: &Inkling2Configuration, batch: usize, capacity: usize) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        configuration: &Inkling2Configuration,
+        batch: usize,
+        capacity: usize,
+        quantized: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut bf16_projections = HashSet::new();
         let mut weight_bytes = 0usize;
         let mut master_bytes = 0usize;
-        for (path, specification) in Inkling2Decoder::specification(configuration).named_parameters() {
+        let specifications = if quantized {
+            Inkling2Decoder::quantized_specification(configuration)?
+        } else {
+            Inkling2Decoder::specification(configuration)
+        };
+        for (path, specification) in specifications.named_parameters() {
             let name = specification.name();
             let elements = specification.r#type().element_count()?.ok_or("expected static weights")?;
-            let width = if configuration.compute_type() == DataType::BF16
+            let width = if !quantized
+                && configuration.compute_type() == DataType::BF16
                 && (name.ends_with(".mlp.experts.w13_weight") || name.ends_with(".mlp.experts.w2_weight"))
             {
                 bf16_projections.insert(path);
-                2
+                size_of::<bf16>()
             } else {
-                4
+                ArrayAddressing::element_byte_width_for_data_type(specification.r#type().data_type())
             };
             weight_bytes = weight_bytes
                 .checked_add(elements.checked_mul(width).ok_or("weight size overflow")?)
                 .ok_or("weight size overflow")?;
-            master_bytes = master_bytes
-                .checked_add(elements.checked_mul(size_of::<f32>()).ok_or("weight size overflow")?)
-                .ok_or("weight size overflow")?;
+            if !quantized {
+                master_bytes = master_bytes
+                    .checked_add(elements.checked_mul(size_of::<f32>()).ok_or("weight size overflow")?)
+                    .ok_or("weight size overflow")?;
+            }
         }
         let width = if configuration.compute_type() == DataType::BF16 { 2 } else { 4 };
         let visits = configuration.layer_schedule().len();
@@ -203,8 +225,8 @@ impl Storage {
         Ok(Self { bf16_projections, weight_bytes, master_bytes, cache_bytes })
     }
 
-    /// Includes the ordinary comparison cache when testing the kernel. Random initialization materializes
-    /// every master on the host before upload, whereas the importer streams masters from the checkpoint.
+    /// Includes the ordinary comparison cache when testing the kernel. Random initialization materializes every master
+    /// on the host before upload, whereas the importer streams parameters from the checkpoint.
     fn budget_bytes(&self, append_kernel: bool, random: bool) -> u128 {
         let caches = if append_kernel { 3 } else { 2 };
         let host = if random { self.master_bytes } else { 0 };
@@ -333,9 +355,15 @@ fn reference(
     );
     let inputs = inputs.try_map_named_parameters(|path, array| handler.deserialize(path, array))?;
     let arguments = (decoder.clone(), inputs);
-    let projector = FloatingExpertProjector::new(configuration.compute_type());
+    let compute_type = configuration.compute_type();
     let function = CompiledFunction::<(Inkling2Decoder<ArrayType>, Inkling2Inputs<ArrayType>), ArrayType>::compile(
-        |_, _, (decoder, inputs)| Ok(decoder.logits(configuration, &projector, &inputs)?),
+        |_, _, (decoder, inputs)| {
+            Ok(if decoder.is_quantized() {
+                decoder.logits(configuration, &QuantizedExpertProjector::new(compute_type), &inputs)?
+            } else {
+                decoder.logits(configuration, &FloatingExpertProjector::new(compute_type), &inputs)?
+            })
+        },
         vec![],
         arguments.clone().map_parameters(|array| array.r#type().into_owned())?,
         session,
@@ -564,16 +592,16 @@ fn stage_step(
     configuration: &Inkling2Configuration,
     (decoder, tokens, active, cache): StepInputs<ArrayCompilationTracer>,
     variant: Variant,
+    projector: &impl ExpertProjector<ArrayCompilationTracer>,
 ) -> Result<StepOutputs<ArrayCompilationTracer>, ProgramError> {
-    let projector = FloatingExpertProjector::new(configuration.compute_type());
     match variant {
         Variant::Ordinary | Variant::PreparedVocabulary => {
-            decoder.decode_step(configuration, &projector, &tokens, &active, &cache)
+            decoder.decode_step(configuration, projector, &tokens, &active, &cache)
         }
         #[cfg(feature = "cutile")]
         Variant::Append => decoder.decode_step_with_append(
             configuration,
-            &projector,
+            projector,
             &tokens,
             &active,
             &cache,
@@ -763,8 +791,15 @@ fn compile_step(
     variant: Variant,
 ) -> Result<Step, Box<dyn Error>> {
     let options = step_options(session, options, variant)?;
+    let compute_type = configuration.compute_type();
     let function = CompiledFunction::<StepInputs<ArrayType>, StepOutputs<ArrayType>>::compile(
-        |_, _, inputs| Ok(stage_step(configuration, inputs, variant)?),
+        |_, _, inputs| {
+            Ok(if inputs.0.is_quantized() {
+                stage_step(configuration, inputs, variant, &QuantizedExpertProjector::new(compute_type))?
+            } else {
+                stage_step(configuration, inputs, variant, &FloatingExpertProjector::new(compute_type))?
+            })
+        },
         vec![],
         inputs.clone().map_parameters(|array| array.r#type().into_owned())?,
         session,
@@ -926,6 +961,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut configuration_file = None;
     let mut checkpoint = None;
     let mut mini = None;
+    let mut quantized = false;
+    let mut nvfp4_layers = None;
     let mut compute_type = DataType::BF16;
     let mut precision = None;
     let mut batch = None;
@@ -957,6 +994,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--configuration" => configuration_file = Some(parse::<PathBuf>(&argument, arguments.next())?),
             "--checkpoint" => checkpoint = Some(parse::<PathBuf>(&argument, arguments.next())?),
             "--mini" => mini = Some(parse::<PathBuf>(&argument, arguments.next())?),
+            "--quantized" => quantized = true,
+            "--nvfp4-layers" => nvfp4_layers = Some(parse::<usize>(&argument, arguments.next())?),
             "--compute-type" => {
                 compute_type = match parse::<String>(&argument, arguments.next())?.as_str() {
                     "bf16" => DataType::BF16,
@@ -1007,6 +1046,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    if quantized && checkpoint.is_none() && mini.is_none() {
+        return Err("option `--quantized` requires `--mini` or `--checkpoint`".into());
+    }
+    if nvfp4_layers.is_some() && (!quantized || mini.is_some()) {
+        return Err("option `--nvfp4-layers` requires a custom checkpoint with `--quantized`".into());
+    }
+    if quantized && projections.is_some() {
+        return Err("projection comparisons require floating expert weights".into());
+    }
     if refresh_output && greedy_steps.is_none() {
         return Err("option `--refresh-output` requires `--greedy-steps`".into());
     }
@@ -1040,7 +1088,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if skip_reference && mini.is_none() {
         return Err("option `--skip-reference` is reserved for memory-limited Mini runs".into());
     }
-    let configuration = if let Some(directory) = &mini {
+    let mut configuration = if let Some(directory) = &mini {
         if configuration_file.is_some() || checkpoint.is_some() {
             return Err("option `--mini` supplies both the configuration and the checkpoint".into());
         }
@@ -1057,6 +1105,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Inkling2Configuration::reduced()
     }
     .with_compute_type(compute_type);
+    if let Some(count) = nvfp4_layers {
+        configuration = configuration.with_nvfp4_layer_count(count);
+    }
     configuration.validate()?;
     let batch = batch.unwrap_or_else(|| prompts.len().max(1));
     let mut encoded = None;
@@ -1076,7 +1127,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         encoded = Some(rows);
         lengths
     };
-    let storage = Storage::new(&configuration, batch, capacity)?;
+    let storage = Storage::new(&configuration, batch, capacity, quantized)?;
     let mut budget_bytes = storage.budget_bytes(append_kernel, checkpoint.is_none());
     #[cfg(feature = "cutile")]
     let direct = DirectExpertProjector::supports(&configuration, batch);
@@ -1119,6 +1170,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "checkpoint": checkpoint,
         "revision": mini.as_ref().map(|_| inkling_2_mini_manifest().revision().to_string()),
         "compute_type": compute_type.to_string(),
+        "quantized": quantized,
         "physical_layers": configuration.layer_count(),
         "layer_visits": configuration.layer_schedule().len(),
         "batch_size": batch, "capacity": capacity, "prefix_lengths": lengths, "shared_prefix": shared,
@@ -1184,7 +1236,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             inkling_2_mini_manifest().validate_file(INKLING_2_MINI_CHECKPOINT_FILE, path)?;
         }
         let checkpoint = SafetensorsCheckpoint::open(path)?;
-        Inkling2Importer::new(configuration.clone()).import(&checkpoint, upload)?
+        let importer = Inkling2Importer::new(configuration.clone());
+        if quantized {
+            importer.import_quantized(&checkpoint, upload)?
+        } else {
+            importer.import(&checkpoint, upload)?
+        }
     } else {
         Inkling2Decoder::random(&configuration, seed)?.try_map_named_parameters(upload)?
     };
@@ -1344,12 +1401,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::Cursor;
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
+    use ryft_checkpoints::write_safetensors;
     use ryft_core::ReferenceCompletion;
 
     use super::*;
+
+    /// Two short layers with projection depths that support both quantized formats.
+    fn test_configuration() -> Inkling2Configuration {
+        let json = r#"{"text_config": {
+            "hidden_size": 32, "num_hidden_layers": 2, "vocab_size": 64, "unpadded_vocab_size": 60,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "swa_num_attention_heads": 4,
+            "swa_num_key_value_heads": 2, "swa_head_dim": 8, "d_rel": 4, "rel_extent": 6, "sliding_window_size": 4,
+            "local_layer_ids": [0], "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
+            "rms_norm_eps": 1e-06, "qk_l2_clip_threshold": 2.5, "rel_l2_clip_threshold": 1.5,
+            "sconv_kernel_size": 4, "final_logit_softcapping": 30.0, "n_layers_per_attn_res_block": 2,
+            "n_routed_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 32, "mlp_gate_softcap": 4.0,
+            "mlp_up_softcap": 25.0, "route_scale": 8.0
+        }}"#;
+        Inkling2Configuration::from_json(json).unwrap().with_compute_type(DataType::F32)
+    }
 
     /// Creates one passing observation per variant with the ordinary reference deliberately last.
     fn observations(mode: ProjectionComparison) -> Vec<Observation> {
@@ -1405,12 +1480,12 @@ mod tests {
     #[test]
     fn test_storage_new() {
         let configuration = Inkling2Configuration::reduced();
-        let storage = Storage::new(&configuration, 2, 16).unwrap();
+        let storage = Storage::new(&configuration, 2, 16, false).unwrap();
         let cache = Inkling2Cache::zeros(&configuration, 2, 16).unwrap();
         assert_eq!(storage.cache_bytes, cache.parameters().map(|array| array.storage_bytes().len()).sum::<usize>());
         assert_eq!(storage.bf16_projections.len(), 2 * configuration.layer_count());
         let configuration = configuration.with_compute_type(DataType::F32);
-        let f32_storage = Storage::new(&configuration, 2, 16).unwrap();
+        let f32_storage = Storage::new(&configuration, 2, 16, false).unwrap();
         assert!(f32_storage.bf16_projections.is_empty());
         let elements = configuration.layer_count()
             * configuration.expert_count()
@@ -1420,6 +1495,24 @@ mod tests {
         assert_eq!(f32_storage.weight_bytes, storage.weight_bytes + 2 * elements);
         assert_eq!(f32_storage.cache_bytes, 2 * storage.cache_bytes - 2 * size_of::<i32>());
         assert_eq!(storage.master_bytes, f32_storage.weight_bytes);
+    }
+
+    #[test]
+    fn test_storage_new_quantized() {
+        let configuration = Inkling2Configuration::reduced();
+        let floating = Storage::new(&configuration, 2, 16, false).unwrap();
+        let quantized = Storage::new(&configuration, 2, 16, true).unwrap();
+
+        // Each of the first 20 layers has two outer scales per expert. Both projections in the last four layers need
+        // only one scale byte for each block of 32 weights.
+        let elements = 16 * 3 * 128 * 64;
+        let nvfp4 = elements / 2 + elements / 16 + 2 * 16 * size_of::<f32>();
+        let mxfp8 = elements + elements / 32;
+        let other = floating.weight_bytes - 24 * elements * size_of::<bf16>();
+        assert_eq!(quantized.weight_bytes, other + 20 * nvfp4 + 4 * mxfp8);
+        assert_eq!(quantized.cache_bytes, floating.cache_bytes);
+        assert_eq!(quantized.master_bytes, 0);
+        assert!(quantized.bf16_projections.is_empty());
     }
 
     #[test]
@@ -1651,17 +1744,7 @@ mod tests {
 
     #[test]
     fn test_greedy_batch_validate() {
-        let json = r#"{"text_config": {
-            "hidden_size": 32, "num_hidden_layers": 2, "vocab_size": 64, "unpadded_vocab_size": 60,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8, "swa_num_attention_heads": 4,
-            "swa_num_key_value_heads": 2, "swa_head_dim": 8, "d_rel": 4, "rel_extent": 6, "sliding_window_size": 4,
-            "local_layer_ids": [0], "log_scaling_n_floor": 4, "log_scaling_alpha": 0.1,
-            "rms_norm_eps": 1e-06, "qk_l2_clip_threshold": 2.5, "rel_l2_clip_threshold": 1.5,
-            "sconv_kernel_size": 4, "final_logit_softcapping": 30.0, "n_layers_per_attn_res_block": 2,
-            "n_routed_experts": 4, "num_experts_per_tok": 2, "intermediate_size": 32, "mlp_gate_softcap": 4.0,
-            "mlp_up_softcap": 25.0, "route_scale": 8.0
-        }}"#;
-        let configuration = Inkling2Configuration::from_json(json).unwrap().with_compute_type(DataType::F32);
+        let configuration = test_configuration();
         let session = Session::builder().platform(Platform::Cpu).build().unwrap();
         let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
         let handler = XlaArrayHandler::new(&session, mesh.clone());
@@ -1684,6 +1767,67 @@ mod tests {
         let refreshed = batch.validate(&session, &handler, &candidate, &ordinary, &inputs).unwrap();
         assert_ne!(initial["tokens"], refreshed["tokens"]);
         assert_eq!(inputs.3.lengths().copy_to_host().unwrap().elements::<i32>().unwrap(), [0, 0]);
+    }
+
+    #[test]
+    fn test_compile_step_quantized() {
+        let configuration = test_configuration().with_nvfp4_layer_count(1);
+        let session = Session::builder().platform(Platform::Cpu).build().unwrap();
+        let mesh = session.mesh([MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let handler = XlaArrayHandler::new(&session, mesh.clone());
+        let storage = Storage::new(&configuration, 1, 2, true).unwrap();
+
+        // The first layer stores pairs of signed codes and separate maxima. The second stores one narrow float per
+        // weight and labels its exponent bytes as unsigned integers. Vary the bytes between rows and experts.
+        let decoder = Inkling2Decoder::random(&configuration, 0).unwrap();
+        let weights = decoder.named_parameters().collect::<HashMap<_, _>>();
+        let mut arrays = Vec::new();
+        let specification = Inkling2Decoder::quantized_specification(&configuration).unwrap();
+        for (path, leaf) in specification.named_parameters() {
+            let r#type = leaf.r#type();
+            let count = r#type.element_count().unwrap().unwrap();
+            let array = match r#type.data_type() {
+                DataType::U8 => {
+                    let codes = (0..count).map(|i| (i * 17 + i / 256 + 10) as u8).collect();
+                    HostArray::new(r#type.clone(), codes).unwrap()
+                }
+                DataType::F8E4M3FN => HostArray::new(r#type.clone(), vec![0x20; count]).unwrap(),
+                DataType::F8E8M0FNU => {
+                    HostArray::new(r#type.clone().with_data_type(DataType::U8), vec![125; count]).unwrap()
+                }
+                DataType::F32 if !weights.contains_key(&path) => {
+                    let name = leaf.name().strip_suffix("_amax").unwrap();
+                    arrays.push((format!("{name}_outer_scale_denominator"), HostArray::vector(vec![16f32]).unwrap()));
+                    HostArray::vector(vec![1f32, 2.0, 3.0, 4.0]).unwrap()
+                }
+                _ => weights[&path].clone(),
+            };
+            arrays.push((leaf.name().to_string(), array));
+        }
+        let mut bytes = Vec::new();
+        write_safetensors(&mut bytes, &arrays, &BTreeMap::new()).unwrap();
+        let checkpoint = SafetensorsCheckpoint::from_reader(Cursor::new(bytes), "memory").unwrap();
+        let decoder = Inkling2Importer::new(configuration.clone())
+            .import_quantized(&checkpoint, |path, array| storage.upload(&handler, path, array))
+            .unwrap();
+
+        // A single cached token uses only its selected experts. The full sequence evaluates the entire stack.
+        let rows = [vec![7]];
+        let (tokens, active) = step_inputs(&rows, &[0], None).unwrap();
+        let cache = Inkling2Cache::zeros(&configuration, 1, 2).unwrap();
+        let (tokens, active, cache) = (tokens, active, cache)
+            .try_map_named_parameters(|path, array| handler.deserialize(path, array))
+            .unwrap();
+        let inputs = (decoder, tokens, active, cache);
+        let step =
+            compile_step(&session, &configuration, &inputs, CompilationOptions::new(mesh), Variant::Ordinary).unwrap();
+        let expected = reference(&session, &handler, &configuration, &inputs.0, &rows, &[0]).unwrap();
+        let (logits, cache) = step.execute_async(&session, inputs).r#await().unwrap();
+        let actual = logits.copy_to_host().unwrap().elements::<f32>().unwrap();
+        let errors = comparison(&actual, &expected, configuration.usable_vocabulary_size()).unwrap();
+        assert!(errors["max_absolute_error"].as_f64().unwrap() < 1e-4, "{errors}");
+        assert_eq!(errors["greedy_matches"], 1);
+        assert_eq!(cache.lengths().copy_to_host().unwrap().elements::<i32>().unwrap(), [1]);
     }
 
     #[test]

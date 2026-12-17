@@ -14,10 +14,13 @@
 //!   6. For the first and the last expert of every packed projection (or for as many leading and trailing experts as
 //!      `--round-trip-experts` selects), encoding the imported values again reproduces the stored bytes.
 //!
-//! It prints one JSON object with what it found.
+//! For inference, pass `--quantized` to replace steps 5 and 6 with an import that keeps the weights and scales in their
+//! release formats. The example reports the bytes needed for the resulting parameters, excluding any backend padding
+//! and temporary buffers. Both modes print one JSON object. Set `mini` to the release directory in your shell.
 //!
 //! ```sh
-//! cargo run --release -p ryft-models --example inkling2_import -- <release directory>
+//! cargo run --release -p ryft-models --example inkling2_import -- "$mini"
+//! cargo run --release -p ryft-models --example inkling2_import -- "$mini" --quantized
 //! ```
 
 use std::collections::HashMap;
@@ -84,19 +87,26 @@ fn round_trips<C: ArrayCheckpoint>(
 
 /// Runs the checks that the command line arguments describe.
 fn main() -> Result<(), Box<dyn Error>> {
-    let (mut directory, mut skip_digest, mut round_trip_experts) = (None, false, 1usize);
+    let (mut directory, mut skip_digest, mut quantized, mut round_trip_experts) = (None, false, false, None);
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--skip-digest" => skip_digest = true,
+            "--quantized" => quantized = true,
             "--round-trip-experts" => {
-                round_trip_experts = arguments.next().ok_or("option `--round-trip-experts` needs a value")?.parse()?;
+                round_trip_experts =
+                    Some(arguments.next().ok_or("option `--round-trip-experts` needs a value")?.parse::<usize>()?);
             }
             _ if directory.is_none() => directory = Some(PathBuf::from(argument)),
             _ => return Err(format!("unexpected argument `{argument}`").into()),
         }
     }
-    let directory = directory.ok_or("usage: inkling2_import <release directory> [--skip-digest]")?;
+    if quantized && round_trip_experts.is_some() {
+        return Err("option `--round-trip-experts` requires decoded weights".into());
+    }
+    let directory = directory.ok_or(
+        "usage: inkling2_import <release directory> [--skip-digest] [--quantized | --round-trip-experts <count>]",
+    )?;
     let checkpoint_path = directory.join(INKLING_2_MINI_CHECKPOINT_FILE);
     let manifest = inkling_2_mini_manifest();
 
@@ -131,6 +141,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     importer.validate(&checkpoint)?;
     eprintln!("checkpoint holds every decoder array and no unaccounted one");
 
+    if quantized {
+        let start = Instant::now();
+        let sizes = importer.import_quantized(&checkpoint, |_, array| Ok(array.storage_bytes().len()))?;
+        let report = serde_json::json!({
+            "repository": manifest.repository(),
+            "revision": manifest.revision(),
+            "digest_checked": !skip_digest,
+            "digest_seconds": digest_seconds,
+            "arrays": checkpoint.arrays().len(),
+            "leaves": sizes.parameters().count(),
+            "weight_bytes": sizes.parameters().sum::<usize>(),
+            "import_seconds": start.elapsed().as_secs_f64(),
+        });
+        println!("{report}");
+        return Ok(());
+    }
+
+    let round_trip_experts = round_trip_experts.unwrap_or(1);
     let specification = Inkling2Decoder::specification(&configuration);
     let names = specification
         .named_parameters()

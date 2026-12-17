@@ -39,9 +39,10 @@ Models from [`ryft-models`][ryft-models] work with optimizers from [`ryft-optimi
 
 ## Running the Inkling 2 Decoder
 
-Use `inkling2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [check a sequence of greedy
-predictions](#checking-greedy-feedback) or [compare projections](#comparing-projections). Keep the default `safetensors`
-feature enabled and add `performance-benchmarking`.
+Use `inkling2_decode` to [profile one step](#profiling-a-resident-inkling-2-step), [keep expert weights
+quantized](#keeping-expert-weights-quantized), [check a sequence of greedy predictions](#checking-greedy-feedback) or
+[compare projections](#comparing-projections). Keep the default `safetensors` feature enabled and add
+`performance-benchmarking`.
 
 ### Profiling a Resident Inkling 2 Step
 
@@ -90,16 +91,37 @@ timings. Changing `F32` products can change expert routing and predictions even 
 Pass `--configuration <config.json> --checkpoint <file.safetensors>` for a custom decoder. For the pinned [Inkling 2
 Mini release][ryft-models], set the shell variable `mini` to the directory containing `config.json` and
 `model-00001-of-00001.safetensors`. Pass `--mini "$mini"` in place of both paths. The binary verifies the release
-configuration and file digest, then streams one leaf at a time. The floating projector rounds its expert weights to the
-compute type before contraction. The experiment performs that conversion during upload and keeps the other parameters in
-`F32`.
+configuration and file digest, then streams one leaf at a time. By default, it decodes the expert weights and rounds
+them to the compute type during upload. Other parameters stay in `F32`.
 
 Use `--estimate-only` to check weight and cache storage before opening the checkpoint or initializing XLA. The estimate
 still needs the configuration and, for literal prompts, the tokenizer. The default `--memory-budget-mib` is 65536. For a
 timing run, the budget counts resident weights, two caches, a third cache when comparing the append kernel and the host
-decoder for random initialization. Allow extra memory for the largest decoded leaf, transfers, compilation, executable
+decoder for random initialization. Allow extra memory for the largest imported leaf, transfers, compilation, executable
 scratch space and the full-sequence comparison. On memory-limited Mini runs, `--skip-reference` omits that last
 comparison.
+
+#### Keeping Expert Weights Quantized
+
+Pass `--quantized` to keep Mini's first 20 layers of expert weights in `NVFP4` and its last four in `MXFP8`. Compare
+`weight_bytes` with and without the flag. The quantized estimate includes packed elements and all scales. The report
+should show zero `bf16_expert_projections` even with the default `--compute-type bf16`.
+
+```sh
+cargo run --release -p ryft-experiments --features performance-benchmarking --bin inkling2_decode -- \
+  --mini "$mini" --quantized --estimate-only
+```
+
+Remove `--estimate-only` to measure a step. Both the cached decoder and the full-sequence reference quantize activations
+for each projection and reuse the uploaded weights. The projection results use `--compute-type`. A single row gathers
+the selected experts and scales before unpacking the codes. Multiple rows and the full-sequence reference evaluate all
+experts. The backend may expand values temporarily if it cannot use a native block-scaled product. Check the device
+trace before drawing conclusions about speed or peak memory.
+
+For a custom `--checkpoint`, pass `--nvfp4-layers <count>` to specify how many leading layers use `NVFP4`. The rest use
+`MXFP8`. A custom `config.json` defaults to all `NVFP4` layers because it omits the format split. The reduced
+configuration defaults to the same split as Mini. You can combine `--quantized` with `--greedy-steps` or
+`--append-kernel`. Random initialization and the cuTile projection comparisons require floating expert weights.
 
 #### Checking the cuTile Cache Update
 

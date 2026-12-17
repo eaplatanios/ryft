@@ -9,7 +9,7 @@ engine acceptance, including the reduced learner test at I2.
 
 Ryft has a full-sequence [decoder](crates/ryft-models/src/inkling2/decoder.rs), a
 [checkpoint importer](crates/ryft-models/src/inkling2/importer.rs) and a resumable
-[AdamW trainer](crates/ryft-experiments/src/inkling2.rs). The main gaps are packed routed execution,
+[AdamW trainer](crates/ryft-experiments/src/inkling2.rs). The main gaps are batched routing over packed weights,
 memory-bounded attention with relative logits and a sink, grouped forward and backward kernels, incremental
 histories and vision. Each shared layer gets one optimizer update from all three passes. Each pass needs its
 own history during generation.
@@ -85,7 +85,7 @@ The following inventory reflects the current checkout. “Available” means the
 
 | Component | Available in Ryft | Required for Inkling 2 Mini |
 |---|---|---|
-| Model and checkpoint | The decoder importer validates tensor coverage and expands decoder weights into FP32 masters. It skips vision tensors. [Importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [parameter trees](crates/ryft-core/src/parameters.rs) | Add vision import and a direct packed serving view. Keep one trainable leaf and one set of optimizer statistics per physical parameter, including shared layers. |
+| Model and checkpoint | [Two decoder views](#t0-specify-the-model-at-the-file-boundary) | Add vision import. |
 | Embeddings, norms, projections, gates and logits | Gather/scatter, general dots with accumulation and precision choices, casts, FP32 elementwise math, reductions and softmax support a differentiated reference. [Indexing](crates/ryft-core/src/operations/manipulation/), [dots](crates/ryft-core/src/operations/dot.rs), [reductions](crates/ryft-core/src/operations/reductions.rs), [softmax](crates/ryft-core/src/operations/softmax.rs) | Validate normalized token embeddings, learned and unweighted RMS norms, headwise learned scale and L2 clipping, position-dependent log scale, sigmoid-gated output projection, and capped vocabulary logits. Compare values **and** gradients on zero, near-threshold and large inputs. Match the reference's cast sites. |
 | Block attention residuals and loop messages | Dots, softmax, concatenation, casts, `scan`, reverse-mode AD and rematerialization policies. [Scan](crates/ryft-core/src/operations/control_flow/scan.rs), [rematerialization](crates/ryft-core/src/differentiation/rematerialization.rs) | Use short reductions over normalized block states per token. Keep the pre-loop state, the previous pass's eligible block states and its final partial state. Restart from the pre-loop state on later passes and route the four messages through the learned low-rank gates. An explicit fixed schedule is a good reference. Measure rematerializing per visit/block versus retaining these small residual banks, and accumulate every visit's gradient into the shared leaf. |
 | Width-four short convolutions | Padding, slices, broadcast, multiply and add can express four taps with ordinary AD. [Array manipulation](crates/ryft-core/src/operations/manipulation/), [arithmetic](crates/ryft-core/src/operations/arithmetic.rs) | Validate static depthwise K and V on sliding layers, dynamic per-token/head K and V taps on full layers, and static output convolutions after attention and MoE. Q has no convolution. Reproduce tap orientation, residual scaling and segment resets in forwards and adjoints. Fuse four reads per channel and reduce tap/weight gradients across tokens. Chunked prefills and decode preserve four independent histories per **visit**. |
@@ -134,10 +134,12 @@ page ownership and provider-specific tensor layouts have different lifetimes and
   per-tensor names/shape/dtype/offset/size, physical layer and expert ID, packed channels, scales and destination
   placement. Validate bounds, overlaps, missing or duplicate tensors, padded vocabulary and every expected sidecar.
   List the optional drafter as a separate model. Fail an import with a tensor-level diagnostic before publication.
-- Derive two views from one mapping. The existing decoder importer expands one expert at a time into FP32
-  masters for training. Derive BF16 compute weights where required. Import packed weights and scales directly for
-  serving and repack at most once per snapshot and provider. Use both views in inference Phase 0.
-  Decode a known NVFP4 and MXFP8 tile through each path and through the pinned external adapter. Compare signed values,
+- Use both views in inference Phase 0. The [importer](crates/ryft-models/src/inkling2/importer.rs) validates tensor
+  coverage and skips vision tensors. For training, `import` expands one expert at a time into FP32 masters. Derive BF16
+  compute weights where required. Keep one [trainable leaf](crates/ryft-core/src/parameters.rs) and one set of optimizer
+  statistics per physical parameter, including shared layers. For serving, `import_quantized` keeps expert weights and
+  scales in their release formats. Repack at most once per snapshot and provider.
+- Decode a known NVFP4 and MXFP8 tile through each path and through the pinned external adapter. Compare signed values,
   scale axes, zeros and extrema, expert orientation, and dot outputs. Test W13 and W2 independently.
 - Pin a supported Transformers revision for structure and the NeMo float reference for gradients. Capture a separate
   native vLLM or SGLang trace for release-format arithmetic. For BF16 T1/T2, follow NeMo's FP32 gated activation × route weight, cast to BF16, W2, then FP32 sum.
@@ -145,9 +147,11 @@ page ownership and provider-specific tensor layouts have different lifetimes and
   that distinguishes the forward rounding and gradient to the selected score. For release numerics, the native
   kernel applies the weight before the W2 input quantization. Record any intermediate BF16 cast the provider uses. Bind each fixture to its producer, dtype/casts, routing decisions and accumulator policy. A BF16
   dequantization reference and a native activation-quantized reference answer different parity questions.
-- Produce compact fixtures for text-only, image+text, tool calls and multi-turn continuations, with IDs, feature spans,
-  action weights and stops. Include two unrelated packed examples so leakage is detectable. Keep an immutable manifest
-  and small non-proprietary test inputs in test data. Stream the full weights from the user's local artifact store.
+- Check the [renderer](crates/ryft-models/src/renderers/inkling2.rs) and
+  [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs) with compact fixtures for text-only, image+text, tool
+  calls and multi-turn continuations. Include IDs, feature spans, action weights and stops. Include two unrelated packed
+  examples so leakage is detectable. Keep an immutable manifest and small non-proprietary test inputs in test data.
+  Stream the full weights from the user's local artifact store.
   [Released processor and template][ink-files] · [Checkpoint adapter][ink-adapter] · [Native expert kernel][ink-act]
 
 ### T1. Train a reduced model end to end

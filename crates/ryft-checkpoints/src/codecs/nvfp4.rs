@@ -6,11 +6,25 @@
 //! can share an additional `f32` outer scale, typically one per expert for weights or one per token for activations.
 //!
 //! Use [`decode_nvfp4`] to apply both scales. For example, the packed byte `0xba` contains `-1` followed by `-1.5`.
-//! With a block scale of `1` and an outer scale of `0.5`, the decoded values are `-0.5` and `-0.75`. To keep the
-//! elements quantized and change only their storage layout, use [`unpack_nvfp4_elements`] or [`pack_nvfp4_elements`].
+//! With a block scale of `1` and an outer scale of `0.5`, the decoded values are `-0.5` and `-0.75`. To encode a group,
+//! construct its [`Nvfp4OuterScale`] and pass it to [`encode_nvfp4`]. The [`Nvfp4ScaleSelection`] rule determines how
+//! the encoder chooses a scale for each block within that group.
 //!
-//! To encode a group, construct its [`Nvfp4OuterScale`] and pass it to [`encode_nvfp4`]. The [`Nvfp4ScaleSelection`]
-//! rule determines how the encoder chooses a scale for each block within that group.
+//! To keep the weights quantized, use [`bitcast_element_type`](ryft_core::ConvertElementType::bitcast_element_type).
+//! Each packed byte becomes a pair along a new trailing axis. Bitcasting the pairs back to `U8` preserves every bit,
+//! including the sign of zero. You can upload the packed array first and split the pairs on the device.
+//!
+//! ```rust
+//! use ryft_core::{Array, ConvertElementType, DataType};
+//!
+//! # fn main() -> Result<(), ryft_core::ProgramError> {
+//! let packed = Array::vector(vec![0xbau8, 0x80])?;
+//! let pairs = packed.bitcast_element_type(DataType::F4E2M1FN)?;
+//! assert_eq!(pairs.storage_bytes(), &[0x0a, 0x0b, 0x00, 0x08]);
+//! assert_eq!(pairs.bitcast_element_type(DataType::U8)?, packed);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::sync::LazyLock;
 
@@ -103,32 +117,6 @@ impl Nvfp4OuterScale {
     pub fn scale(&self) -> f32 {
         self.scale
     }
-}
-
-/// Expands each packed byte into two 4-bit codes, low nibble first. For example, `0xba` becomes `[0x0a, 0x0b]`. The
-/// result uses one byte per code, the host layout of an [`F4E2M1FN`](ryft_core::DataType::F4E2M1FN) array. The codes
-/// retain their original bits, including the sign of zero. No scales are applied.
-pub fn unpack_nvfp4_elements(packed: &[u8]) -> Vec<u8> {
-    packed.iter().flat_map(|&byte| [byte & 0x0f, byte >> 4]).collect()
-}
-
-/// Packs each pair of `NVFP4` codes into one byte, putting the first code in the low nibble. This reverses
-/// [`unpack_nvfp4_elements`] without changing the element values or requiring scales.
-///
-/// # Errors
-///
-/// Returns [`CodecError::InvalidLayout`] for an odd number of codes and [`CodecError::InvalidEncoding`] if any code
-/// exceeds `0x0f`.
-pub fn pack_nvfp4_elements(codes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    if !codes.len().is_multiple_of(2) {
-        return Err(CodecError::InvalidLayout {
-            message: format!("cannot pack an odd number of 4-bit codes ({})", codes.len()),
-        });
-    }
-    if let Some(code) = codes.iter().find(|&&code| code > 0x0f) {
-        return Err(CodecError::InvalidEncoding { message: format!("code {code:#04x} does not fit in 4 bits") });
-    }
-    Ok(codes.as_chunks::<2>().0.iter().map(|pair| pair[0] | (pair[1] << 4)).collect())
 }
 
 /// Decodes one group of `NVFP4` blocks, returning the `f32` values in element order.
@@ -336,27 +324,6 @@ mod tests {
         assert_eq!(
             Nvfp4OuterScale::for_activations(&[0.0, -0.0]),
             Nvfp4OuterScale { scale: 0.0, encoder_scale: f32::MAX, decoder_scale: 1.0 / f32::MAX },
-        );
-    }
-
-    #[test]
-    fn test_unpack_nvfp4_elements() {
-        assert_eq!(unpack_nvfp4_elements(&[0xba, 0x02, 0x2e]), vec![0x0a, 0x0b, 0x02, 0x00, 0x0e, 0x02]);
-        assert_eq!(unpack_nvfp4_elements(&[]), Vec::<u8>::new());
-    }
-
-    #[test]
-    fn test_pack_nvfp4_elements() {
-        assert_eq!(pack_nvfp4_elements(&[0x0a, 0x0b, 0x02, 0x00, 0x0e, 0x02]), Ok(vec![0xba, 0x02, 0x2e]));
-        assert_eq!(pack_nvfp4_elements(&unpack_nvfp4_elements(NVFP4_W13_ROW)), Ok(NVFP4_W13_ROW.to_vec()));
-
-        assert_eq!(
-            pack_nvfp4_elements(&[1, 2, 3]),
-            Err(CodecError::InvalidLayout { message: "cannot pack an odd number of 4-bit codes (3)".to_string() }),
-        );
-        assert_eq!(
-            pack_nvfp4_elements(&[1, 0x10]),
-            Err(CodecError::InvalidEncoding { message: "code 0x10 does not fit in 4 bits".to_string() }),
         );
     }
 

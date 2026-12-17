@@ -1,41 +1,39 @@
-//! Projections of routed experts, which are the contractions that hold almost all parameters of a mixture of experts
-//! model and therefore decide its memory use and speed.
+//! Project activations through the stacked weight matrices of routed experts.
 //!
-//! A layer with routed experts stacks one projection matrix per expert. This module abstracts how activations are
-//! contracted with such a stack behind the [`ExpertProjector`] trait, so that a model states which contraction it
-//! needs and the caller chooses the numerics. A model calls [`ExpertProjector::project_shared`] when all experts
-//! read the same input (e.g., the first projection of an expert, which reads the layer input) and
-//! [`ExpertProjector::project_grouped`] when every expert reads its own input (e.g., the second projection of an
-//! expert, which reads the activation of that expert).
+//! In a mixture of experts, these matrices account for most of the parameters. Their precision affects both memory use
+//! and speed. The model uses the [`ExpertProjector`] trait to specify which activations each expert receives. In
+//! Inkling 2, all experts read the same input for the first projection. Each expert then feeds its own activations to
+//! the second projection.
 //!
-//! Two projectors are provided.
+//! Choose the projector to match the weights you have and whether you need gradients.
 //!
-//!   - [`FloatingExpertProjector`] contracts floating-point values at one data type. It is the numerics of floating
-//!     reference implementations and has ordinary gradients.
-//!   - [`BlockScaledExpertProjector`] contracts block-scaled values in the formats of the Inkling 2 releases and
-//!     implements the mixed precision training recipe that those models were trained with. Refer to its
-//!     documentation for the forward and backward computations.
+//!   - [`FloatingExpertProjector`] computes both projections at one floating-point data type with ordinary gradients.
+//!   - [`BlockScaledExpertProjector`] quantizes floating-point weights on every call and implements the mixed precision
+//!     training recipe of Inkling 2.
+//!   - [`QuantizedExpertProjector`] reuses the quantized weights and scales from a checkpoint for inference.
 //!
-//! For batches of tokens, both projectors evaluate every expert and rely on the model to zero the contributions
-//! of unselected experts. For one token, [shared](ExpertProjector::project_selected_shared) and
-//! [grouped](ExpertProjector::project_selected_grouped) projections can use the indices of the selected experts.
-//! Both projectors gather their weights before contracting them. Other implementations can read the selected
-//! matrices directly from the stack.
+//! For full sequences and batched decoding, Inkling 2 projects all experts and zeros the contributions of unselected
+//! experts. When decoding one token, the model passes the selected indices so each projector can gather just the
+//! weights it needs. Other implementations can read the selected matrices directly from the stack.
 
 use std::cell::RefCell;
 
 use ryft_core::{
-    Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockScaleFormat, BlockScaleRule,
-    BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals, Broadcast,
-    Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType, Div,
-    Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather, GatherMode, Iota,
-    ManualVariationAlignment, Mul, ProgramError, Random, Reduce, ReductionKind, Rem, Reshape, ScaledDotOperation,
-    Select, StagingContext, Sub, SymbolicZeroVjp, Transpose, Typed, Value, block_scaled_dot,
+    Abs, Add, ArrayMemberType, ArrayOperations, ArrayType, BlockQuantize, BlockQuantizedValue, BlockScaleFormat,
+    BlockScaleRule, BlockScaledDot, BlockScaledDotConfiguration, BlockScaledDotResidualPolicy, BlockScaledDotResiduals,
+    Broadcast, Clamp, Compare, CompositeCallContext, CompositeVjp, ConvertElementType, CustomRuleDefinition, DataType,
+    Div, Domain, DomainTracer, DomainTracingContext, Dot, DotDimensionNumbers, Fill, Floor, Gather, GatherMode, Iota,
+    ManualVariationAlignment, Mul, ProgramError, Random, Reduce, ReductionKind, Rem, Reshape, ScaledDot,
+    ScaledDotOperation, Select, StagingContext, Sub, SymbolicZeroVjp, Transpose, Typed, Value, block_scaled_dot,
 };
 
 use crate::layers::static_shape;
 
 // TODO(eaplatanios): Review this module.
+
+/// Scaling a row maximum to `6 · 256` leaves room for a block scale of `384` when the four-over-six rule chooses the
+/// smaller element magnitude `4`.
+const NVFP4_ACTIVATION_DENOMINATOR: f64 = 6.0 * 256.0;
 
 /// Contraction of activations with the stacked projection matrices of routed experts. Implementations choose the
 /// numerical precision of the contraction and of its gradients. Refer to the [module documentation](self) for the
@@ -113,6 +111,39 @@ pub trait ExpertProjector<V> {
     {
         self.project_grouped(layer, input, &weights.gather_axis(indices, 0, GatherMode::Clip)?)
     }
+
+    /// Contracts activations with a stack of quantized weights. The result has shape `[tokens, selected, outputs]` in
+    /// the order of `indices`, or `[tokens, experts, outputs]` when `indices` is absent.
+    ///
+    /// # Parameters
+    ///
+    ///   - `layer`: Index of the physical layer that owns the projection.
+    ///   - `input`: Shared activations `[tokens, inputs]` or grouped activations `[tokens, selected, inputs]`, with one
+    ///     group per expert when `indices` is absent.
+    ///   - `elements`: Packed `NVFP4` bytes of type `U8` and shape `[experts, outputs, inputs / 2]`, low nibble first,
+    ///     or `MXFP8` elements of type `F8E4M3FN` and shape `[experts, outputs, inputs]`.
+    ///   - `scales`: One scale per block along the input axis. Each `NVFP4` scale has type `F8E4M3FN` and covers 16
+    ///     inputs. Each `MXFP8` scale has type `F8E8M0FNU` and covers 32 inputs.
+    ///   - `global_scale`: Per-expert `f32` scales of shape `[experts, 1, 1]` for `NVFP4`, or `None` for `MXFP8`.
+    ///   - `indices`: Optional `i32` vector of expert indices. Out-of-range indices are clipped to the nearest expert.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] for incompatible inputs or if the projector only accepts floating-point weights.
+    fn project_quantized(
+        &self,
+        layer: usize,
+        input: &V,
+        elements: &V,
+        scales: &V,
+        global_scale: Option<&V>,
+        indices: Option<&V>,
+    ) -> Result<V, ProgramError> {
+        let _ = (input, elements, scales, global_scale, indices);
+        Err(ProgramError::InvalidArgument {
+            message: format!("projector does not support quantized weights in layer {layer}"),
+        })
+    }
 }
 
 /// [`ExpertProjector`] that converts activations and weights to one floating-point data type and contracts them at
@@ -160,7 +191,7 @@ impl<V: ArrayOperations> ExpertProjector<V> for FloatingExpertProjector {
     }
 }
 
-/// Block-scaled format of a projection of a [`BlockScaledExpertProjector`].
+/// Block-scaled format of an expert projection.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockScaledFormat {
     /// `NVFP4` for both inputs of the forward contraction. Weights are quantized per expert, with the block scale that
@@ -173,13 +204,21 @@ pub enum BlockScaledFormat {
 }
 
 impl BlockScaledFormat {
+    /// Returns the activation quantizer shared by training and inference.
+    fn activation_format(self) -> BlockScaleFormat {
+        match self {
+            Self::Nvfp4 => BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSix),
+            Self::Mxfp8 => BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp),
+        }
+    }
+
     /// Returns the [`BlockScaledDotConfiguration`] of the mixed precision training recipe for projections in this
     /// format that contract with `dimensions`. Refer to [`BlockScaledExpertProjector`] for the recipe.
     fn configuration(self, dimensions: DotDimensionNumbers) -> BlockScaledDotConfiguration {
-        let mxfp8 = BlockScaleFormat::mxfp8().with_scale_rule(BlockScaleRule::RoundUp);
+        let mxfp8 = Self::Mxfp8.activation_format();
         let configuration = match self {
             Self::Nvfp4 => BlockScaledDotConfiguration::new(dimensions, BlockScaleFormat::nvfp4())
-                .with_lhs_format(BlockScaleFormat::nvfp4().with_scale_rule(BlockScaleRule::FourOverSix)),
+                .with_lhs_format(self.activation_format()),
             Self::Mxfp8 => BlockScaledDotConfiguration::new(dimensions, mxfp8),
         };
         configuration
@@ -260,11 +299,11 @@ where
 }
 
 /// [`ExpertProjector`] that contracts block-scaled values and implements the mixed precision training recipe of the
-/// Inkling 2 models, which is described in the Thinking Machines article
-/// ["End-to-End 4-Bit Training"](https://thinkingmachines.ai/blog/end-to-end-4-bit-training/). Every projection is a
-/// [`block_scaled_dot`] of `ryft-core`, so the quantizers, the contractions of narrow values, and the backward rule
-/// are those of [`BlockQuantize`], [`ScaledDot`](ryft_core::ScaledDot), and [`BlockScaledDot`]. Backends lower the
-/// contractions to native block-scaled matrix products where they have them.
+/// Inkling 2 models, which is described in the Thinking Machines article ["End-to-End 4-Bit
+/// Training"](https://thinkingmachines.ai/blog/end-to-end-4-bit-training/). Every projection is a [`block_scaled_dot`]
+/// of `ryft-core`, so the quantizers, the contractions of narrow values, and the backward rule are those of
+/// [`BlockQuantize`], [`ScaledDot`], and [`BlockScaledDot`]. Backends can lower eligible contractions to native
+/// block-scaled matrix products.
 ///
 /// # Forward
 ///
@@ -419,7 +458,7 @@ where
             BlockScaledFormat::Nvfp4 => {
                 let input_rank = static_shape(&input)?.len();
                 (
-                    Some(global_scales(&input, &[input_rank - 1], 1536.0)?),
+                    Some(global_scales(&input, &[input_rank - 1], NVFP4_ACTIVATION_DENOMINATOR)?),
                     Some(global_scales(&weights, &[1, 2], 2688.0)?),
                 )
             }
@@ -428,6 +467,156 @@ where
         projection
             .call(input, weights, input_scales, weights_scales, None, Some(call_states.remove(0)))?
             .convert_element_type(self.output_type)
+    }
+}
+
+/// Projects activations against fixed `NVFP4` or `MXFP8` weights during inference. Use
+/// [`ExpertProjector::project_quantized`] to pass the weights with their scales. Selecting experts gathers the
+/// corresponding scales and element bytes together, before any `NVFP4` bytes are split into pairs of elements.
+///
+/// Only the activations are quantized, using the same rules as [`BlockScaledExpertProjector`]. [`ScaledDot`] contracts
+/// them with the original weight codes and block scales, accumulates in `f32` and applies the global scales. The
+/// backend determines whether the contraction uses a native block-scaled matrix product. For gradients, train with
+/// floating-point master weights and [`BlockScaledExpertProjector`] instead.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QuantizedExpertProjector {
+    /// Data type of the projection after scaling.
+    output_type: DataType,
+}
+
+impl QuantizedExpertProjector {
+    /// Creates a projector that converts each result to `output_type` after applying the scales.
+    #[inline]
+    pub fn new(output_type: DataType) -> Self {
+        Self { output_type }
+    }
+}
+
+impl<V: ArrayOperations + BlockQuantize> ExpertProjector<V> for QuantizedExpertProjector
+where
+    V::Type: ArrayMemberType,
+    BlockQuantizedValue<V>: ScaledDot<V::Type, V>,
+{
+    fn project_shared(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError> {
+        let _ = (input, weights);
+        Err(ProgramError::InvalidArgument {
+            message: format!("expected quantized weights for the shared projection in layer {layer}"),
+        })
+    }
+
+    fn project_grouped(&self, layer: usize, input: &V, weights: &V) -> Result<V, ProgramError> {
+        let _ = (input, weights);
+        Err(ProgramError::InvalidArgument {
+            message: format!("expected quantized weights for the grouped projection in layer {layer}"),
+        })
+    }
+
+    fn project_quantized(
+        &self,
+        layer: usize,
+        input: &V,
+        elements: &V,
+        scales: &V,
+        global_scale: Option<&V>,
+        indices: Option<&V>,
+    ) -> Result<V, ProgramError> {
+        let input_shape = static_shape(input)?;
+        let (&[tokens, inputs] | &[tokens, _, inputs]) = input_shape.as_slice() else {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("expected rank-2 or rank-3 expert activations in layer {layer}"),
+            });
+        };
+        let &[experts, outputs, width] = static_shape(elements)?.as_slice() else {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("expected rank-3 expert weights in layer {layer}"),
+            });
+        };
+        let (format, per_byte) = match (elements.r#type().as_array_type()?.data_type(), global_scale) {
+            (DataType::U8, Some(scale))
+                if scale.r#type().as_array_type()?.data_type() == DataType::F32
+                    && static_shape(scale)? == [experts, 1, 1] =>
+            {
+                (BlockScaledFormat::Nvfp4.activation_format(), 2)
+            }
+            (DataType::F8E4M3FN, None) => (BlockScaledFormat::Mxfp8.activation_format(), 1),
+            _ => {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!(
+                        "expected `NVFP4` weights with per-expert scales or `MXFP8` weights in layer {layer}"
+                    ),
+                });
+            }
+        };
+        let selected = if let Some(indices) = indices {
+            let shape = static_shape(indices)?;
+            if shape.len() != 1 || indices.r#type().as_array_type()?.data_type() != DataType::I32 {
+                return Err(ProgramError::InvalidArgument {
+                    message: "expected an `i32` vector of expert indices".to_string(),
+                });
+            }
+            shape[0]
+        } else {
+            experts
+        };
+        let blocks = inputs / format.block_size();
+        if !inputs.is_multiple_of(format.block_size())
+            || width != inputs / per_byte
+            || scales.r#type().as_array_type()?.data_type() != format.scale_type()
+            || static_shape(scales)? != [experts, outputs, blocks]
+        {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("incompatible expert weights or block scales for {inputs} inputs in layer {layer}"),
+            });
+        }
+
+        // Gather before unpacking so a single token only expands the bytes of its selected experts.
+        let select = |value: &V| match indices {
+            Some(indices) => value.gather_axis(indices, 0, GatherMode::Clip),
+            None => Ok(value.clone()),
+        };
+        let elements = select(elements)?;
+        let scales = select(scales)?;
+        let global_scale = global_scale.map(select).transpose()?;
+        let elements = if per_byte == 2 {
+            elements.bitcast_element_type(format.element_type())?.reshape([selected, outputs, inputs])?
+        } else {
+            elements
+        };
+
+        let input = input.convert_element_type(DataType::F32)?;
+        let input_scale = if format.has_global_scale() {
+            Some(global_scales(&input, &[input_shape.len() - 1], NVFP4_ACTIVATION_DENOMINATOR)?)
+        } else {
+            None
+        };
+        let input = input.block_quantize_with_options(
+            format.block_size(),
+            format.element_type(),
+            format.scale_type(),
+            format.scale_rule(),
+            -1,
+            input_scale.as_ref(),
+            None,
+        )?;
+
+        let output = if input_shape.len() == 2 {
+            // Stacking the experts' rows makes this a single matrix product without replicating the shared input. Each
+            // expert's global scale follows all its rows into the flattened output axis.
+            let rows = selected * outputs;
+            let mut weights =
+                BlockQuantizedValue::new(elements.reshape([rows, inputs])?, scales.reshape([rows, blocks])?);
+            if let Some(scale) = global_scale {
+                weights.global_scale = Some(scale.broadcast_to([selected, outputs, 1])?.reshape([rows, 1])?);
+            }
+            let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
+            input.scaled_dot(&weights, Some(&dimensions), None)?.reshape([tokens, selected, outputs])?
+        } else {
+            // The expert axis is the batch dimension, which the contraction places before the token axis.
+            let weights = BlockQuantizedValue { elements, scales, global_scale };
+            let dimensions = DotDimensionNumbers::new(vec![2], vec![2], vec![1], vec![0]);
+            input.scaled_dot(&weights, Some(&dimensions), None)?.transpose([1, 0, 2])?
+        };
+        output.convert_element_type(self.output_type)
     }
 }
 
@@ -573,6 +762,19 @@ mod tests {
         assert_eq!(input.elements::<f32>().unwrap(), vec![0.0, 7.0]);
         assert_eq!(shared.elements::<f32>().unwrap(), vec![2.0, 4.0, 0.0, 0.0, -1.0, -2.0]);
         assert_eq!(grouped.elements::<f32>().unwrap(), vec![5.0, 0.0, -4.0]);
+    }
+
+    #[test]
+    fn test_expert_projector_project_quantized() {
+        let projector = FloatingExpertProjector::new(DataType::F32);
+        let input = Array::matrix(1, 32, vec![1.0f32; 32]).unwrap();
+        let weights = Array::new(ArrayType::new_static(DataType::F8E4M3FN, [1, 1, 32]), vec![0x38; 32]).unwrap();
+        let scales = Array::new(ArrayType::new_static(DataType::F8E8M0FNU, [1, 1, 1]), vec![127]).unwrap();
+        assert!(matches!(
+            projector.project_quantized(2, &input, &weights, &scales, None, None),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "projector does not support quantized weights in layer 2"
+        ));
     }
 
     #[test]
@@ -741,5 +943,95 @@ mod tests {
         assert!(gradient.is_err_and(|error| {
             error.to_string().contains("left free extent 16 is not a positive multiple of block size 32")
         }));
+    }
+
+    #[test]
+    fn test_quantized_expert_projector_new() {
+        assert_eq!(QuantizedExpertProjector::new(DataType::BF16).output_type, DataType::BF16);
+    }
+
+    #[test]
+    fn test_quantized_expert_projector_project_shared() {
+        let projector = QuantizedExpertProjector::new(DataType::BF16);
+        let shared = random_array(&[1, 2], 1);
+        assert!(matches!(
+            projector.project_shared(0, &shared, &projection_weights()),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected quantized weights for the shared projection in layer 0"
+        ));
+    }
+
+    #[test]
+    fn test_quantized_expert_projector_project_grouped() {
+        let projector = QuantizedExpertProjector::new(DataType::BF16);
+        let grouped = random_array(&[1, 3, 2], 2);
+        assert!(matches!(
+            projector.project_grouped(1, &grouped, &projection_weights()),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected quantized weights for the grouped projection in layer 1"
+        ));
+    }
+
+    #[test]
+    fn test_quantized_expert_projector_project_quantized() {
+        // Four-over-six maps 1 and 0.75 to 4 and 3 exactly. With the low nibble first, `0x2a` gives weights -1 and 1,
+        // so the first output is `(-1 + 0.75) · 2 · 0.5 = -0.25`. Each expert has two rows and one outer scale.
+        let projector = QuantizedExpertProjector::new(DataType::F32);
+        let mut values = vec![0.0f32; 16];
+        values[..2].copy_from_slice(&[1.0, 0.75]);
+        let shared = Array::matrix(1, 16, values).unwrap();
+        let mut bytes = vec![0; 3 * 2 * 8];
+        bytes[0] = 0x2a;
+        bytes[8] = 0x42;
+        bytes[32] = 0x6a;
+        bytes[40] = 0xae;
+        let weights = Array::new(ArrayType::new_static(DataType::U8, [3, 2, 8]), bytes).unwrap();
+        let scales =
+            Array::new(ArrayType::new_static(DataType::F8E4M3FN, [3, 2, 1]), vec![0x40, 0x38, 0x38, 0x38, 0x48, 0x40])
+                .unwrap();
+        let outer =
+            Array::from_elements(ArrayType::new_static(DataType::F32, [3, 1, 1]), &[0.5f32, 3.0, 0.25]).unwrap();
+        let all = projector.project_quantized(0, &shared, &weights, &scales, Some(&outer), None).unwrap();
+        assert_eq!(all.elements::<f32>().unwrap(), vec![-0.25, 1.25, 0.0, 0.0, 2.0, -2.375]);
+
+        // Selecting nonadjacent experts must gather both sets of scales with the weights.
+        let indices = Array::vector(vec![0i32, 2]).unwrap();
+        let selected = projector.project_quantized(0, &shared, &weights, &scales, Some(&outer), Some(&indices));
+        assert_eq!(selected, Ok(all.slice_axis(1, 0, 3, 2).unwrap()));
+        assert!(matches!(
+            projector.project_quantized(0, &shared, &weights, &scales, None, None),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "expected `NVFP4` weights with per-expert scales or `MXFP8` weights in layer 0"
+        ));
+    }
+
+    #[test]
+    fn test_quantized_expert_projector_project_quantized_mxfp8() {
+        // The first and last experts multiply by 0.5 and 4 after applying their block scales. Rounding the activation
+        // scale up to 2 preserves 480, which would saturate at 448 with a scale of 1.
+        let projector = QuantizedExpertProjector::new(DataType::BF16);
+        let mut values = vec![0.0f32; 2 * 2 * 32];
+        values[0] = 480.0;
+        values[32] = 3.0;
+        values[64] = -2.0;
+        values[96] = 4.0;
+        let grouped = Array::from_elements(ArrayType::new_static(DataType::F32, [2, 2, 32]), &values).unwrap();
+        let mut bytes = vec![0; 3 * 32];
+        bytes[0] = 0x38;
+        bytes[64] = 0x40;
+        let weights = Array::new(ArrayType::new_static(DataType::F8E4M3FN, [3, 1, 32]), bytes).unwrap();
+        let scales = Array::new(ArrayType::new_static(DataType::F8E8M0FNU, [3, 1, 1]), vec![126, 127, 128]).unwrap();
+        let indices = Array::vector(vec![0i32, 2]).unwrap();
+        let output = projector.project_quantized(1, &grouped, &weights, &scales, None, Some(&indices)).unwrap();
+        assert_eq!(output.r#type().as_ref(), &ArrayType::new_static(DataType::BF16, [2, 2, 1]));
+        assert_eq!(output.to_f64s(), vec![240.0, 12.0, -1.0, 16.0]);
+
+        // A missing scale must fail before gathering can clip a selected index to the last available scale.
+        let scales = scales.slice_axis(0, 0, 2, 1).unwrap();
+        assert!(matches!(
+            projector.project_quantized(1, &grouped, &weights, &scales, None, Some(&indices)),
+            Err(ProgramError::InvalidArgument { message })
+                if message == "incompatible expert weights or block scales for 32 inputs in layer 1"
+        ));
     }
 }

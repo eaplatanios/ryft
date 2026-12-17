@@ -341,13 +341,14 @@ activation or peer reads, do not implement Mini's packed routed experts. Use the
 
 ### Constraints on a Serving Executor
 
-- **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) expands experts to `F32` masters
-  and skips the vision tower. The [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight experts per
-  token. For single-token incremental decode it passes sorted expert IDs to [`ExpertProjector`][projector] through
-  `project_selected_shared` and `project_selected_grouped`. The default methods gather those weights. Full sequences
-  and multi-row decode still evaluate all 128 experts. The block-scaled reference quantizes masters on each call.
-  The [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident `BF16` weights
-  by ID for one token. Neither path provides batched routing over the packed release weights.
+- **Model execution.** The [importer](crates/ryft-models/src/inkling2/importer.rs) skips the vision tower. It can
+  expand expert weights into `F32` masters for training or keep their packed bytes and scales for inference. The
+  [decoder](crates/ryft-models/src/inkling2/decoder.rs) selects eight experts per token. For a single token it passes
+  sorted expert IDs to [`ExpertProjector`][projector]. With `--quantized`, `inkling2_decode` gathers the selected
+  weights and scales before splitting `NVFP4` bytes. Only activations need quantization on each call. The training
+  projector quantizes both activations and masters. The
+  [direct expert kernels](crates/ryft-experiments/src/inkling2_decode/experts.rs) read resident `BF16` weights by ID
+  for one token. Full sequences and multi-row decode still evaluate all 128 experts.
   Mosaic's [`nvfp4_matmul`](crates/ryft-mosaic/src/kernels/gpu/authoring.rs) stages a dense product. Its native
   path requires compute capability 12.0 or 12.1. The B200 experiment needs a separate provider or verified
   emulation for that arithmetic and must also cover the `MXFP8` visits.
