@@ -12,8 +12,8 @@
 //!
 //! A checkpointable is any value paired with a handler that can save it. To update an existing object in place,
 //! implement [`StatefulCheckpointable`] on the object and pair it with [`StatefulHandler`]. The object chooses which
-//! state to write and how to read it back. The handler selects the directory. Use [`StatefulHandler::replicated`]
-//! for a synchronized counter or [`StatefulHandler::per_process`] for each data loader's position in its own shard.
+//! state to write and how to read it back. The handler selects the directory. Use [`StatefulHandler::Replicated`]
+//! for a synchronized counter or [`StatefulHandler::PerProcess`] for each data loader's position in its own shard.
 //!
 //! The compiler selects a [`CheckpointableSaver`] by the type of value to write and a [`CheckpointableLoader`] by the
 //! type of input you supply on load. One handler can serve many types. For example, the same [`ParameterHandler`] and

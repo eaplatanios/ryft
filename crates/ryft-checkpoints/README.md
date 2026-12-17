@@ -105,13 +105,14 @@ Use `save_checkpointables` to save a data loader's position alongside the model.
 on the loader. In `save`, write the cursor to a file in the directory Ryft provides. In `load`, read the cursor back
 into the existing loader so it can resume with its worker threads running and its network connections open.
 
-When you add the loader to `Checkpointables`, choose a handler based on how the processes read the dataset:
+When you add the loader to `Checkpointables`, choose a `StatefulHandler` based on how the processes read the dataset.
 
-- If each process reads a different shard, use `StatefulHandler::per_process(context.multiprocessing_options())`.
-  For an entry named `loader`, two processes write to `loader/process-0-of-2/` and `loader/process-1-of-2/`. Restore
-  with the same shard assignment. Ryft rejects a different process count before updating the loader.
-- If every process has the same cursor, use `StatefulHandler::replicated()`. The primary writes one copy that all
+- If every process has the same cursor, use `StatefulHandler::Replicated`. The primary writes one copy that all
   processes read.
+- If each process reads a different shard, use `StatefulHandler::per_process(context.multiprocessing_options())`.
+  This constructs `StatefulHandler::PerProcess` with the context's process index and count. For an entry named
+  `loader`, two processes write to `loader/process-0-of-2/` and `loader/process-1-of-2/`. Restore with the same
+  shard assignment. Ryft rejects an invalid index or a different process count before updating the loader.
 
 To resume, pass the entry name, the same handler and `&mut loader` to `load_checkpointable`.
 
@@ -271,6 +272,11 @@ Use `Manifest::from_checkpoint` to capture the array table of a known release an
 `ArrayDescriptor` uses the same `DataType` variant names as `_METADATA`. For example, the manifest records `"F8E4M3FN"`
 for a safetensors array tagged `"F8_E4M3"`. To check another copy, load the manifest with `Manifest::from_json` and call
 `validate_checkpoint`. This checks the array names, data types, shapes and byte ranges without reading the elements.
+
+For a standalone JSON file, `Manifest::from_json` and `to_json` check for duplicate file paths, duplicate array names
+and invalid byte ranges. `to_json` puts each file or array on its own line so you can review changes to individual
+records. You can also embed a `Manifest` in a larger document with Serde. Direct Serde calls skip these checks and use
+the enclosing document's formatting.
 
 The [Hugging Face example][hugging-face] imports the arrays of a GPT-2 safetensors file, saves three steps, keeps the
 latest two, and reloads the last one. The run directory must be empty or absent so that the retention policy cannot

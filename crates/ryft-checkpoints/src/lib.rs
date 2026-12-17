@@ -95,8 +95,8 @@
 //! [`checkpointables_metadata`] and pass the corresponding [`CheckpointableLoader`] to [`load_checkpointable`].
 //!
 //! To resume reading a dataset without reopening connections, implement [`StatefulCheckpointable`] on your data
-//! loader. Save the cursor and read it back into the existing loader. Use [`StatefulHandler::per_process`] if each
-//! process reads a different shard or [`StatefulHandler::replicated`] if all processes share one cursor. See the
+//! loader. Save the cursor and read it back into the existing loader. Use [`StatefulHandler::PerProcess`] if each
+//! process reads a different shard or [`StatefulHandler::Replicated`] if all processes share one cursor. See the
 //! [data loader example](handlers::stateful) and the [`CheckpointableHandler`] contract in [`handlers`].
 //!
 //! If you only need the loader's position, [`Context::without_arrays`] lets you save it without choosing a parameter

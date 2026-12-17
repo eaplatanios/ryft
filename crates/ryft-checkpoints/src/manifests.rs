@@ -12,10 +12,11 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::ser::{CompactFormatter, Formatter, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::{ArrayCheckpoint, ArrayDescriptor, CheckpointError};
@@ -78,7 +79,12 @@ impl FileRecord {
 /// To pin a known checkpoint, copy its array table with [`Self::from_checkpoint`] and add the release's [`FileRecord`]s
 /// with [`Self::with_files`]. To check another copy, load the saved manifest with [`Self::from_json`] and run the [file
 /// and array checks](self).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// You can embed a manifest in another document using Serde. Direct serialization and deserialization skip the checks
+/// for duplicate file paths, duplicate array names and invalid byte ranges. [`Self::from_json`] and [`Self::to_json`]
+/// both run these checks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Name of the repository that hosts the release (e.g., an organization and model name).
     repository: String,
@@ -110,16 +116,16 @@ impl Manifest {
         Self::new(repository, revision).with_arrays(checkpoint.arrays().to_vec())
     }
 
-    /// Parses the JSON produced by [`Self::to_json`]. Checks the records without opening any files.
+    /// Parses a JSON manifest and checks its records without opening any files. Accepts both the output of
+    /// [`Self::to_json`] and JSON produced directly by Serde.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidManifest`] for malformed JSON, missing required fields, unknown fields,
     /// invalid array records, duplicate file paths or duplicate array names.
     pub fn from_json(json: &str) -> Result<Self, CheckpointError> {
-        let SerializedManifest { repository, revision, files, arrays } = serde_json::from_str(json)
+        let manifest: Self = serde_json::from_str(json)
             .map_err(|error| CheckpointError::InvalidManifest { message: error.to_string() })?;
-        let manifest = Self { repository, revision, files, arrays };
         manifest.validate_records()?;
         Ok(manifest)
     }
@@ -168,8 +174,12 @@ impl Manifest {
         &self.arrays
     }
 
-    /// Serializes the manifest to JSON with one file or array per line. Each [`ArrayDescriptor`] uses the Ryft
-    /// [`DataType`](ryft_core::DataType) variant name and a pair of byte offsets `[start, end]` with an exclusive end.
+    /// Checks the records and returns the same JSON fields as direct Serde serialization. Each file or array occupies
+    /// one line so you can review changes to individual records. Empty lists stay on one line as `[]` and the document
+    /// ends with a newline.
+    ///
+    /// Each [`ArrayDescriptor`] uses the Ryft [`DataType`](ryft_core::DataType) variant name and a pair of byte offsets
+    /// `[start, end]` with an exclusive end.
     ///
     /// # Errors
     ///
@@ -178,28 +188,10 @@ impl Manifest {
     pub fn to_json(&self) -> Result<String, CheckpointError> {
         self.validate_records()?;
 
-        // Strings, integers, unit variants and arrays of those values always serialize to JSON.
-        let mut json = format!(
-            "{{\n  \"repository\": {},\n  \"revision\": {},\n",
-            serde_json::to_string(&self.repository).unwrap(),
-            serde_json::to_string(&self.revision).unwrap(),
-        );
-
-        json.push_str("  \"files\": [");
-        for (index, file) in self.files.iter().enumerate() {
-            json.push_str(if index == 0 { "\n    " } else { ",\n    " });
-            json.push_str(&serde_json::to_string(file).unwrap());
-        }
-        json.push_str(if self.files.is_empty() { "],\n" } else { "\n  ],\n" });
-
-        json.push_str("  \"arrays\": [");
-        for (index, array) in self.arrays.iter().enumerate() {
-            json.push_str(if index == 0 { "\n    " } else { ",\n    " });
-            json.push_str(&serde_json::to_string(array).unwrap());
-        }
-        json.push_str(if self.arrays.is_empty() { "]\n" } else { "\n  ]\n" });
-        json.push_str("}\n");
-        Ok(json)
+        // Every field has a JSON representation, and the formatter adds only ASCII to Serde's UTF-8 output.
+        let mut serializer = Serializer::with_formatter(Vec::new(), ManifestFormatter::default());
+        self.serialize(&mut serializer).unwrap();
+        Ok(String::from_utf8(serializer.into_inner()).unwrap())
     }
 
     /// Checks that `checkpoint` has exactly the recorded arrays, with matching data types, shapes and byte ranges.
@@ -351,21 +343,61 @@ impl Manifest {
     }
 }
 
-/// JSON fields of a [`Manifest`] before checking names and byte ranges.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SerializedManifest {
-    /// Name of the repository that hosts the release.
-    repository: String,
+/// Indents the manifest and its record lists while keeping each record on one line.
+#[derive(Default)]
+struct ManifestFormatter {
+    /// Number of open objects and arrays. The manifest is at depth one and its record lists are at depth two.
+    depth: usize,
 
-    /// Immutable revision of the release.
-    revision: String,
+    /// Only nonempty record lists need a separate line for the closing bracket.
+    has_records: bool,
+}
 
-    /// Files in the order they appear in the JSON document.
-    files: Vec<FileRecord>,
+impl Formatter for ManifestFormatter {
+    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.depth += 1;
+        writer.write_all(b"[")
+    }
 
-    /// Array descriptors in the order they appear in the JSON document.
-    arrays: Vec<ArrayDescriptor>,
+    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.depth -= 1;
+        if self.depth == 1 && self.has_records {
+            self.has_records = false;
+            writer.write_all(b"\n  ")?;
+        }
+        writer.write_all(b"]")
+    }
+
+    fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        if self.depth == 2 {
+            self.has_records = true;
+            writer.write_all(if first { b"\n    " } else { b",\n    " })
+        } else {
+            CompactFormatter.begin_array_value(writer, first)
+        }
+    }
+
+    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.depth += 1;
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.depth -= 1;
+        writer.write_all(if self.depth == 0 { b"\n}\n" } else { b"}" })
+    }
+
+    fn begin_object_key<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        if self.depth == 1 {
+            writer.write_all(if first { b"\n  " } else { b",\n  " })
+        } else {
+            CompactFormatter.begin_object_key(writer, first)
+        }
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(if self.depth == 1 { b": " } else { b":" })
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +454,14 @@ mod tests {
         assert_eq!(manifest.arrays(), &[]);
     }
 
+    #[test]
+    fn test_manifest_serialization() {
+        let manifest = test_manifest();
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(json, serde_json::from_str::<Value>(&manifest.to_json().unwrap()).unwrap());
+        assert_eq!(serde_json::from_value::<Manifest>(json).unwrap(), manifest);
+    }
+
     #[cfg(feature = "safetensors")]
     #[test]
     fn test_manifest_from_checkpoint() {
@@ -441,12 +481,17 @@ mod tests {
             Err(CheckpointError::InvalidManifest { message }) if message.starts_with("missing field `repository`"),
         ));
 
-        let repeated_file = concat!(
-            r#"{"repository":"r","revision":"v","files":[{"path":"a","byte_count":1},"#,
-            r#"{"path":"a","byte_count":2}],"arrays":[]}"#,
-        );
+        assert!(matches!(
+            Manifest::from_json(r#"{"repository":"r","revision":"v","files":[],"arrays":[],"extra":true}"#),
+            Err(CheckpointError::InvalidManifest { message }) if message.starts_with("unknown field `extra`"),
+        ));
+
+        // Serde preserves both records. The validated reader rejects the duplicate path.
+        let manifest = Manifest::new("r", "v").with_files(vec![FileRecord::new("a", 1), FileRecord::new("a", 2)]);
+        let repeated_file = serde_json::to_string(&manifest).unwrap();
+        assert_eq!(serde_json::from_str::<Manifest>(&repeated_file).unwrap(), manifest);
         assert_eq!(
-            Manifest::from_json(repeated_file),
+            Manifest::from_json(&repeated_file),
             Err(CheckpointError::InvalidManifest { message: "file `a` is recorded more than once".to_string() }),
         );
 
@@ -554,6 +599,24 @@ mod tests {
                     {{"name":"scalar","data_type":"U8","shape":[],"byte_range":[32,33]}}
                   ]
                 }}
+            "#},
+        );
+    }
+
+    #[test]
+    fn test_manifest_to_json_files_only() {
+        let manifest = Manifest::new("organization/模型", "0123abcd").with_files(vec![FileRecord::new("a\"b\nc", 3)]);
+        assert_eq!(
+            manifest.to_json().unwrap(),
+            indoc! {r#"
+                {
+                  "repository": "organization/模型",
+                  "revision": "0123abcd",
+                  "files": [
+                    {"path":"a\"b\nc","byte_count":3}
+                  ],
+                  "arrays": []
+                }
             "#},
         );
     }

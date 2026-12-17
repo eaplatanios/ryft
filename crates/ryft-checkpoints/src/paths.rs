@@ -35,19 +35,18 @@ use std::path::{Component, Path, PathBuf};
 use crate::metadata::STEP_METADATA_FILE_NAME;
 use crate::{CheckpointError, CheckpointPath, Context, FileSystem, StepMetadata};
 
-// TODO(eaplatanios): Review this module.
-
 /// Suffix that [`Atomicity::Rename`] appends to the final directory name while writing a checkpoint.
 pub const TEMPORARY_DIRECTORY_SUFFIX: &str = ".ryft-checkpoint-tmp";
 
 /// Name of the empty file that publishes a checkpoint in [`Atomicity::CommitFile`] mode.
 pub const COMMIT_SUCCESS_FILE: &str = "commit_success.txt";
 
+// TODO(eaplatanios): Is this and its variants appropriately named?
 /// How a writer signals that a new checkpoint is ready for readers.
 ///
 /// [Publication](self#atomicity) applies to the new checkpoint only. When overwriting,
-/// [`Context::save_checkpointables`] removes the previous checkpoint before writing the replacement. A failed save can
-/// leave neither version available.
+/// [`Context::save_checkpointables`] removes the previous checkpoint before writing the replacement.
+/// A failed save can leave neither version available.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Atomicity {
     /// Write to a temporary sibling directory and rename it to its final name.
@@ -98,8 +97,8 @@ impl StepNameFormat {
         self
     }
 
-    /// Pads the step number with leading zeros to at least `fixed_length` digits. A length of 8 turns `42` into
-    /// `00000042`.
+    /// Pads the step number with leading zeros to at least `fixed_length` digits. A length of 8 turns `42`
+    /// into `00000042`.
     #[inline]
     pub fn with_fixed_length(mut self, fixed_length: usize) -> Self {
         self.fixed_length = Some(fixed_length);
@@ -118,6 +117,7 @@ impl StepNameFormat {
         self.fixed_length
     }
 
+    // TODO(eaplatanios): Should we rename this to `render_name` for symmetry with `parse_name`?
     /// Formats `step` as a directory name using the configured prefix and padding.
     pub fn build_name(&self, step: u64) -> String {
         let step = format!("{step:0width$}", width = self.fixed_length.unwrap_or(0));
@@ -134,18 +134,21 @@ impl StepNameFormat {
             Some(prefix) => name.strip_prefix(prefix.as_str())?.strip_prefix('_')?,
             None => name,
         };
+
         if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
+
         let step = digits.parse::<u64>().ok()?;
+
         (self.build_name(step) == name).then_some(step)
     }
 
     /// Returns finalized checkpoints in `root` as pairs of step numbers and paths, sorted by increasing step number.
     ///
     /// Discovery skips names that [`Self::parse_name`] rejects and paths for which
-    /// [`CheckpointPath::is_checkpoint_finalized`] returns `false`. A missing local root causes a listing error. On an
-    /// object store, a root with no objects below it yields no checkpoints.
+    /// [`CheckpointPath::is_checkpoint_finalized`] returns `false`. A missing local root causes a listing error.
+    /// On an object store, a root with no objects below it yields no checkpoints.
     ///
     /// # Errors
     ///
@@ -204,6 +207,7 @@ impl CheckpointPath {
 
     /// Returns `true` if the last path component ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. This checks the name alone.
     /// [`Self::temporary_paths`] also finds unfinished steps written directly to their final directories.
+    #[inline]
     pub fn has_temporary_suffix(&self) -> bool {
         self.file_name().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
     }
@@ -218,6 +222,7 @@ impl CheckpointPath {
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if the file system cannot inspect the path or read the required metadata.
+    #[inline]
     pub fn is_checkpoint_finalized(&self) -> Result<bool, CheckpointError> {
         match validate_finalization(self) {
             Ok(_) => Ok(true),
@@ -238,6 +243,7 @@ impl CheckpointPath {
     /// root or inspecting an entry fails.
     pub fn temporary_paths(&self, step_name_format: &StepNameFormat) -> Result<Vec<Self>, CheckpointError> {
         step_name_format.validate()?;
+
         let mut paths = Vec::new();
         for name in self.list()? {
             let path = self.join(&name);
@@ -248,10 +254,12 @@ impl CheckpointPath {
                     && path.is_directory()?
                     && !path.is_checkpoint_finalized()?
             };
+
             if leftover {
                 paths.push(path);
             }
         }
+
         Ok(paths)
     }
 
@@ -283,8 +291,8 @@ impl CheckpointPath {
         if self.exists()? { self.remove() } else { Ok(()) }
     }
 
-    /// Removes every directory that [`Self::temporary_paths`] finds under this root. Wait for writers to stop first. An
-    /// active save looks like an interrupted one and cleanup could remove its data.
+    /// Removes every directory that [`Self::temporary_paths`] finds under this root. Wait for writers to stop first.
+    /// An active save looks like an interrupted one and cleanup could remove its data.
     ///
     /// # Errors
     ///
@@ -313,14 +321,17 @@ impl<H> Context<H> {
         if !self.multiprocessing_options().is_primary() {
             return Ok(());
         }
+
         let path = path.into();
         if !path.exists()? {
             return Err(CheckpointError::MissingCheckpoint { message: format!("`{path}` does not exist") });
         }
+
         path.remove_checkpoint()
     }
 }
 
+// TODO(eaplatanios): Should this just be what we return from `CheckpointPath::file_name`?
 /// Requires a Unicode directory name before creating or removing checkpoint files. Accepting a root, `.` or a trailing
 /// `..` could let overwrite or cleanup remove the containing directory.
 pub(crate) fn checkpoint_name(path: &CheckpointPath) -> Result<&str, CheckpointError> {
@@ -350,9 +361,11 @@ pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, 
 /// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published step.
 fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
     let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
+
     if path.has_temporary_suffix() || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
         return Err(unfinalized());
     }
+
     if path.join(COMMIT_SUCCESS_FILE).exists()? {
         return Ok(None);
     }
@@ -371,9 +384,10 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::{LocalFileSystem, MultiprocessingOptions};
+
     #[cfg(feature = "object-store")]
     use crate::filesystems::objects::tests::test_object_store_root;
-    use crate::{LocalFileSystem, MultiprocessingOptions};
 
     use super::*;
 

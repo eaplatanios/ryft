@@ -18,10 +18,10 @@
 //!   | `write_complete`    | The primary writes step metadata and publishes by rename or commit file.       |
 //!   | `commit_complete`   | Peers return. The primary runs each handler's finalization hook.               |
 //!
-//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's
-//! role. For a [replicated value](crate::StatefulHandler::replicated), only the primary writes. For
-//! [per-process state](crate::StatefulHandler::per_process), each process writes to its own subdirectory.
-//! Use the same process count and assign each process the same data shard when restoring that state.
+//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's role. For a
+//! [replicated value](crate::StatefulHandler::Replicated), only the primary writes. For
+//! [per-process state](crate::StatefulHandler::PerProcess), each process writes to its own subdirectory. Use the
+//! same process count and assign each process the same data shard when restoring that state.
 //!
 //! Peers can return before [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) finishes,
 //! so they may never see an error from a hook.
@@ -188,11 +188,7 @@ impl MultiprocessingOptions {
     ///
     /// Returns [`CheckpointError::InvalidArgument`] if `process_index >= process_count`, including a count of zero.
     pub fn new(process_index: usize, process_count: usize) -> Result<Self, CheckpointError> {
-        if process_index >= process_count {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!("process index {process_index} is not smaller than the process count {process_count}"),
-            });
-        }
+        validate_process_index(process_index, process_count)?;
         Ok(Self { process_index, process_count, primary_process: Some(0), barrier: None, barrier_timeout: None })
     }
 
@@ -317,6 +313,16 @@ struct LocalBarrierRound {
 
     /// Completed rounds. A change releases waiters from the previous round.
     generation: u64,
+}
+
+/// Checks that the zero-based index identifies a process in this group.
+pub(crate) fn validate_process_index(process_index: usize, process_count: usize) -> Result<(), CheckpointError> {
+    if process_index >= process_count {
+        return Err(CheckpointError::InvalidArgument {
+            message: format!("process index {process_index} is not smaller than the process count {process_count}"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
