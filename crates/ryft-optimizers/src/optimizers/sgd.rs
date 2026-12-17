@@ -1,5 +1,12 @@
-//! Stochastic gradient descent and its variants, which follow the gradients directly, with momentum, with gradient
-//! noise, with optimistic steps, or with Polyak step sizes.
+//! Choose a stochastic gradient descent rule based on the information available at each step.
+//!
+//! [`Sgd`] follows the current gradient and can carry a running trace of past gradients. [`OptimisticGradientDescent`]
+//! uses just the previous gradient to extrapolate the next direction. [`NoisySgd`] adds Gaussian noise before applying
+//! the learning rate, so its leaves need the [`Random`] capability.
+//!
+//! If you also know the current objective value, [`PolyakSgd`] can choose a step size from the gap to a target minimum.
+//! Pass that value to [`UpdateArguments::with_value`] on each step. All four rules take a [`Schedule`], which can be an
+//! `f64` for a constant rate. For Polyak SGD, this schedule scales the gradient before the step size calculation.
 
 use std::marker::PhantomData;
 
@@ -15,35 +22,42 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Sgd`] for the parameter structure `S`, which holds the state of its momentum (one element with
-    /// momentum and none without) and the step count of its learning rate schedule.
+    /// State of [`Sgd`] for parameter structure `S`. The schedule always has a step count. Only optimizers with
+    /// momentum keep a trace of past gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SgdState<P, S> with family SgdStateFamily {
-        /// State of the [`Trace`] transformation of the momentum, which has one element with momentum and none without.
+        /// One [`Trace`] state when momentum is enabled, otherwise empty.
         momentum: Vec<TraceState<P, S>>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for [`ScaleBySchedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> SgdState<P, S> {
-    /// Returns the state of the [`Trace`] transformation of the momentum, if the optimizer has momentum.
+    /// Returns the [`Trace`] state, or [`None`] when momentum is disabled.
     #[inline]
     pub fn momentum(&self) -> Option<&TraceState<P, S>> {
         self.momentum.first()
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Stochastic gradient descent, optionally with the heavy ball momentum of [Polyak
-/// (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or the Nesterov momentum of [Sutskever et al.
-/// (2013)](https://proceedings.mlr.press/v28/sutskever13.html). Its update with momentum is
+/// Stochastic gradient descent with optional heavy ball momentum from
+/// [Polyak (1964)](https://doi.org/10.1016/0041-5553(64)90137-5) or Nesterov momentum from
+/// [Sutskever et al. (2013)](https://proceedings.mlr.press/v28/sutskever13.html).
+///
+/// At step `t ≥ 1`, supply the gradient `gₜ` at `θₜ₋₁` and add the returned update `uₜ` to get `θₜ = θₜ₋₁ + uₜ`.
+/// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1`. Without momentum this gives
+/// `uₜ = −ηₜ · gₜ`.
+///
+/// Enable momentum with [`Self::with_momentum`] to keep a [`Trace`] of gradients. The trace `mₜ` starts at zero and
+/// decays at rate `μ`. Both rules use the same element-wise recurrence.
 ///
 /// ```text
 /// mₜ = gₜ + μ · mₜ₋₁
@@ -51,17 +65,12 @@ impl<P: Parameter, S> SgdState<P, S> {
 /// uₜ = −ηₜ · (gₜ + μ · mₜ)   with Nesterov momentum
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The momentum `mₜ` (i.e., the trace of the gradients) starts at
-/// zero and decays with the rate `μ`. All operations are element-wise. By default, this optimizer has no momentum, so
-/// its update is `uₜ = −ηₜ · gₜ` and it keeps no trace. [`Self::with_momentum`] sets `μ`, [`Self::with_nesterov`]
-/// selects Nesterov momentum (which has an effect only with momentum), and [`Self::with_accumulator_data_type`] only
-/// changes the data type in which `mₜ` is stored. Note that the learning rate scales the trace rather than being
-/// accumulated in it, so a learning rate schedule also rescales the past gradients in `mₜ`.
+/// Momentum defaults to the heavy ball rule when enabled. [`Self::with_nesterov`] changes how the new trace contributes
+/// to the update. [`Self::with_accumulator_data_type`] changes only the storage type of `mₜ`.
 ///
-/// It is [`ScaleBySchedule::learning_rate`] alone without momentum, and the chain of [`Trace`] and
-/// [`ScaleBySchedule::learning_rate`] with momentum.
+/// The learning rate scales the trace after it accumulates the current gradient. Changing the rate therefore rescales
+/// the contributions of past gradients too. Use a state initialized with the same momentum setting. If only one of the
+/// optimizer and its state has momentum, the update returns [`OptimizerError::StructureMismatch`].
 ///
 /// # References
 ///
@@ -71,22 +80,22 @@ impl<P: Parameter, S> SgdState<P, S> {
 ///     learning](https://proceedings.mlr.press/v28/sutskever13.html).
 #[derive(Clone, Debug)]
 pub struct Sgd<Sc: Schedule> {
-    /// Decay of the momentum, or [`None`] without momentum.
+    /// Trace decay, or [`None`] to follow only the current gradient.
     momentum: Option<f64>,
 
-    /// Whether the momentum is Nesterov momentum.
+    /// Whether to use the Nesterov rule when momentum is enabled.
     nesterov: bool,
 
-    /// Data type in which the momentum is stored, or [`None`] for the statistic data type of each leaf.
+    /// Trace storage type, or [`None`] to use the default statistic type of each parameter leaf.
     accumulator_data_type: Option<DataType>,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Applies the negative learning rate after any momentum calculation.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Sgd<Sc> {
-    /// Creates a new [`Sgd`] without momentum with the learning rate schedule `learning_rate` (e.g., an `f64` for a
-    /// constant learning rate).
+    /// Creates [`Sgd`] without momentum. Pass an `f64` for a constant learning rate or a [`Schedule`] that varies it by
+    /// step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             momentum: None,
@@ -96,7 +105,7 @@ impl<Sc: Schedule> Sgd<Sc> {
         }
     }
 
-    /// Returns this optimizer with the momentum decay `momentum`.
+    /// Enables a gradient trace with decay `momentum`. Each step adds the new gradient to the decayed trace.
     ///
     /// # Errors
     ///
@@ -107,14 +116,16 @@ impl<Sc: Schedule> Sgd<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`, which has an effect only with momentum.
+    /// Selects Nesterov momentum when `true` and heavy ball momentum when `false`. Neither takes effect until you call
+    /// [`Self::with_momentum`].
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.nesterov = nesterov;
         self
     }
 
-    /// Returns this optimizer with its momentum stored in `data_type` (refer to [`Trace::with_accumulator_data_type`]).
+    /// Sets the storage type of the gradient trace through [`Trace::with_accumulator_data_type`]. This does not enable
+    /// momentum on its own.
     ///
     /// # Errors
     ///
@@ -125,9 +136,9 @@ impl<Sc: Schedule> Sgd<Sc> {
         Ok(self)
     }
 
-    /// Returns the [`Trace`] transformation of the momentum of this optimizer, if it has momentum.
+    /// Returns the configured [`Trace`], or [`None`] when momentum is disabled.
     pub fn momentum(&self) -> Option<Trace> {
-        // The configuration was validated by the builder functions, so the trace can be built directly.
+        // The builders already checked both the decay and the optional storage type.
         self.momentum.map(|momentum| {
             let trace = Trace::new(momentum).unwrap().with_nesterov(self.nesterov);
             match self.accumulator_data_type {
@@ -137,13 +148,13 @@ impl<Sc: Schedule> Sgd<Sc> {
         })
     }
 
-    /// Returns whether the momentum of this optimizer is Nesterov momentum.
+    /// Returns whether Nesterov momentum is selected, even if momentum is currently disabled.
     #[inline]
     pub fn nesterov(&self) -> bool {
         self.nesterov
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`] applied after any momentum calculation.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -187,49 +198,49 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Sgd<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`NoisySgd`] for the parameter structure `S`, which holds the state of its [`AddNoise`] transformation
-    /// and the step count of its learning rate schedule.
+    /// State of [`NoisySgd`] for parameter structure `S`. To resume the noise sequence, restore the generator state as
+    /// well as both step counts.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct NoisySgdState<P, S> with family NoisySgdStateFamily and marker leaf {
-        /// State of the [`AddNoise`] transformation of the optimizer.
+        /// Generator state and step count used by [`AddNoise`].
         noise: AddNoiseState<P>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for [`ScaleBySchedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> NoisySgdState<P, S> {
-    /// Returns the state of the [`AddNoise`] transformation of the optimizer.
+    /// Returns the [`AddNoise`] state used to draw and scale the next noise sample.
     #[inline]
     pub fn noise(&self) -> &AddNoiseState<P> {
         &self.noise
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Noisy SGD optimizer of [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807), which adds annealed Gaussian
-/// noise to the gradients. Its update is
+/// Noisy SGD adds Gaussian noise to the gradient before scaling it by the learning rate, following
+/// [Neelakantan et al. (2015)](https://arxiv.org/abs/1511.06807). Consequently, changing the rate scales both the
+/// gradient and the noise.
+///
+/// At step `t ≥ 1`, each leaf receives independent standard normal samples `ξₜ` with the shape of its gradient `gₜ` at
+/// `θₜ₋₁`. The standard deviation `σₜ` depends on the variance scale `ν` and decay exponent `γ`.
 ///
 /// ```text
 /// σₜ = √(ν / tᵞ)
 /// uₜ = −ηₜ · (gₜ + σₜ · ξₜ)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at `t
-/// − 1`. Each leaf receives independent standard normal samples `ξₜ` of the same shape as its gradient. The noise has
-/// standard deviation `σₜ`, with variance scale `ν` and decay exponent `γ`. All operations are element-wise.
+/// Pass [`AddNoise`] to [`Self::new`] to specify `ν`, `γ` and the seed. Leaf values must support [`Random`]. A zero
+/// variance scale skips sampling and gives the ordinary SGD update, but the generator and step count still advance.
 ///
-/// Pass an [`AddNoise`] transformation to [`Self::new`] to specify `ν`, `γ`, and the seed. The optimizer requires leaf
-/// values with the [`Random`] capability.
-///
-/// It is the chain of [`AddNoise`] and [`ScaleBySchedule::learning_rate`].
+/// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and multiplies each noisy
+/// gradient by `−ηₜ`. Add the element-wise update to the parameters, giving `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -237,16 +248,16 @@ impl<P: Parameter, S> NoisySgdState<P, S> {
 ///     Networks](https://arxiv.org/abs/1511.06807).
 #[derive(Clone, Debug)]
 pub struct NoisySgd<Sc: Schedule> {
-    /// Transformation that adds noise to the gradients.
+    /// Draws noise for each leaf and adds it to the gradient.
     noise: AddNoise,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Scales the noisy gradients by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> NoisySgd<Sc> {
-    /// Creates a new [`NoisySgd`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant
-    /// learning rate) and the gradient noise `noise` (e.g., `AddNoise::new(0.01, 0.55, seed)?`).
+    /// Creates [`NoisySgd`] with the given rate and noise settings. For example, use `0.1f64` for a constant learning
+    /// rate and `AddNoise::new(0.01, 0.55, seed)?` for noise with initial standard deviation `0.1`.
     pub fn new(learning_rate: Sc, noise: AddNoise) -> Self {
         Self { noise, learning_rate: ScaleBySchedule::learning_rate(learning_rate) }
     }
@@ -257,7 +268,7 @@ impl<Sc: Schedule> NoisySgd<Sc> {
         &self.noise
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`] applied to the noisy gradients.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -288,47 +299,47 @@ impl<P: OptimizerValue + Random, Sc: Schedule> Optimizer<P> for NoisySgd<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`OptimisticGradientDescent`] for the parameter structure `S`, which holds the state of its
-    /// [`ScaleByOptimisticGradient`] transformation and the step count of its learning rate schedule.
+    /// State of [`OptimisticGradientDescent`] for parameter structure `S`. The first step has no previous gradient, so
+    /// it needs a separate flag.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct OptimisticGradientDescentState<P, S> with family OptimisticGradientDescentStateFamily {
-        /// State of the [`ScaleByOptimisticGradient`] transformation of the optimizer.
+        /// First-step flag and previous gradients for [`ScaleByOptimisticGradient`].
         optimistic: ScaleByOptimisticGradientState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for [`ScaleBySchedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
-    /// Returns the state of the [`ScaleByOptimisticGradient`] transformation of the optimizer.
+    /// Returns the [`ScaleByOptimisticGradient`] state used to extrapolate the next direction.
     #[inline]
     pub fn optimistic(&self) -> &ScaleByOptimisticGradientState<P, S> {
         &self.optimistic
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Optimistic gradient descent of [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511) for min-max problems. It
-/// extrapolates from the previous gradient to compute the update
+/// Optimistic gradient descent for min-max problems, following
+/// [Mokhtari et al. (2019)](https://arxiv.org/abs/1901.08511). [`ScaleByOptimisticGradient`] combines the current
+/// gradient with its change since the previous step.
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The coefficient `α` weights that gradient and `β` weights the
+/// difference `gₜ − gₜ₋₁`. [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and
+/// scales the result element by element.
 ///
 /// ```text
 /// uₜ = −ηₜ · ((α + β) · gₜ − β · gₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The coefficient `α` weights the current gradient and `β` weights
-/// the optimism (i.e., the difference from the previous gradient), and the previous gradient is the current one at the
-/// first update (i.e., `g₀ = g₁`). All operations are element-wise. The defaults are `α = 1` and `β = 1`, which give
-/// the optimistic step `2 · gₜ − gₜ₋₁`.
-///
-/// It is the chain of [`ScaleByOptimisticGradient`] and [`ScaleBySchedule::learning_rate`].
+/// The first step uses `g₀ = g₁`, so the difference vanishes. With the defaults `α = 1` and `β = 1`, the first step is
+/// ordinary SGD. Later steps use the direction `2 · gₜ − gₜ₋₁`. Each call stores the current gradient for the next
+/// step. Add the returned update to the parameters, giving `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// # References
 ///
@@ -336,16 +347,16 @@ impl<P: Parameter, S> OptimisticGradientDescentState<P, S> {
 ///     for Saddle Point Problems: Proximal Point Approach](https://arxiv.org/abs/1901.08511).
 #[derive(Clone, Debug)]
 pub struct OptimisticGradientDescent<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Combines the current gradient with its change since the previous step.
     optimistic: ScaleByOptimisticGradient,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Applies the negative learning rate to the extrapolated direction.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
-    /// Creates a new [`OptimisticGradientDescent`] with the learning rate schedule `learning_rate` (e.g., an `f64` for
-    /// a constant learning rate) and default values for all other hyperparameters.
+    /// Creates [`OptimisticGradientDescent`] with `α = β = 1`. Pass an `f64` for a constant learning rate or a
+    /// [`Schedule`] that varies it by step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             optimistic: ScaleByOptimisticGradient::new(),
@@ -353,8 +364,8 @@ impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
         }
     }
 
-    /// Returns this optimizer with `alpha` as the coefficient of the current gradient (refer to
-    /// [`ScaleByOptimisticGradient::with_alpha`]).
+    /// Sets the weight of the current gradient through [`ScaleByOptimisticGradient::with_alpha`]. On the first step
+    /// this is the only active coefficient.
     ///
     /// # Errors
     ///
@@ -364,8 +375,8 @@ impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta` as the coefficient of the optimism (refer to
-    /// [`ScaleByOptimisticGradient::with_beta`]).
+    /// Sets the weight of the gradient difference through [`ScaleByOptimisticGradient::with_beta`]. Set it to zero to
+    /// turn off extrapolation.
     ///
     /// # Errors
     ///
@@ -375,14 +386,13 @@ impl<Sc: Schedule> OptimisticGradientDescent<Sc> {
         Ok(self)
     }
 
-    /// Returns the [`ScaleByOptimisticGradient`] transformation of this optimizer, which holds its rescaling
-    /// hyperparameters.
+    /// Returns the [`ScaleByOptimisticGradient`] transformation with the configured coefficients.
     #[inline]
     pub fn optimistic(&self) -> &ScaleByOptimisticGradient {
         &self.optimistic
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`] applied after extrapolation.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -413,25 +423,34 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for OptimisticGradientDescent
 }
 
 parameterized_state! {
-    /// State of [`PolyakSgd`] for the parameter structure `S`, which holds the step count of its scaling schedule. The
-    /// Polyak step size is stateless.
+    /// State of [`PolyakSgd`] for parameter structure `S`. Only the scaling schedule needs a step count. Each update
+    /// recomputes the Polyak step size from the objective and gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct PolyakSgdState<P, S> with family PolyakSgdStateFamily and marker leaf {
-        /// State of the [`ScaleBySchedule`] transformation that applies the scaling.
+        /// Step count for the [`ScaleBySchedule`] transformation applied before the Polyak calculation.
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> PolyakSgdState<P, S> {
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the scaling.
+    /// Returns the [`ScaleBySchedule`] state used to select the next gradient scale.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// SGD with the Polyak step size of [Loizou et al. (2021)](https://arxiv.org/abs/2002.10542). The step size depends on
-/// the gap between the current objective value and its minimum. The update is
+/// SGD with the Polyak step size of [Loizou et al. (2021)](https://arxiv.org/abs/2002.10542). The gap between the
+/// current objective and its minimum determines one step size for all leaves.
+///
+/// At step `t ≥ 1`, supply the gradient `gₜ` and the objective value `f(θₜ₋₁)` at the same parameters. Pass the value
+/// as a rank-0 floating-point array through [`UpdateArguments::with_value`]. The update returns
+/// [`OptimizerError::MissingArgument`] if [`UpdateArguments`] lacks the value and
+/// [`OptimizerError::InvalidConfiguration`] if its rank or data type is wrong.
+///
+/// [`ScaleBySchedule::learning_rate`] evaluates the scaling [`Schedule`] passed to [`Self::new`] at `t − 1` and
+/// multiplies the gradient by `−sₜ`. [`ScaleByPolyak`] then uses the global norm `‖dₜ‖` of this scaled direction across
+/// all leaves. Add the resulting update `uₜ` to the parameters.
 ///
 /// ```text
 /// dₜ = −sₜ · gₜ
@@ -440,19 +459,16 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 /// uₜ = γₜ · dₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them. The scaling `sₜ` is the value of the [`Schedule`] passed to [`Self::new`] at `t − 1`.
-/// The `value` argument of [`UpdateArguments`] supplies the objective value `f(θₜ₋₁)`. The minimum of the objective is
-/// `f*`, `‖dₜ‖` is the global norm of the scaled gradients over all leaves, `ε` offsets the denominator, `γₘₐₓ` is the
-/// largest step size, and `ε₆₄` is the machine epsilon of `f64`.
+/// The default [`PolyakVariant::Sps`] uses `f* = 0`, `ε = 0` and `γₘₐₓ = 1`. [`Self::with_minimum_value`] sets the
+/// target minimum `f*`, [`Self::with_epsilon`] sets the denominator offset `ε` and [`Self::with_maximum_learning_rate`]
+/// caps the step size at `γₘₐₓ`. If the denominator is at most `ε₆₄`, the machine epsilon of `f64`, the step size is
+/// zero.
 ///
-/// The defaults are `f* = 0`, `ε = 0`, and `γₘₐₓ = 1` with [`PolyakVariant::Sps`]. [`Self::with_minimum_value`],
-/// [`Self::with_epsilon`], and [`Self::with_maximum_learning_rate`] set `f*`, `ε`, and `γₘₐₓ`. Passing
-/// [`PolyakVariant::SpsPlus`] to [`Self::with_variant`] clamps the gap `f(θₜ₋₁) − f*` from below at zero. The squared
-/// norm includes the scaling, so when the denominator exceeds `ε₆₄` the update for [`PolyakVariant::Sps`] is
-/// `−min((f(θₜ₋₁) − f*) / (sₜ² · ‖gₜ‖² + ε), γₘₐₓ) · sₜ · gₜ`.
+/// When the objective falls below `f*`, the default rule can give a negative step size. Pass [`PolyakVariant::SpsPlus`]
+/// to [`Self::with_variant`] to clamp the gap to zero in that case.
 ///
-/// It is the chain of [`ScaleBySchedule::learning_rate`] with the scaling schedule and [`ScaleByPolyak`].
+/// Changing the schedule affects the denominator as well as the direction. When the denominator exceeds `ε₆₄`, the full
+/// update for [`PolyakVariant::Sps`] is `−min((f(θₜ₋₁) − f*) / (sₜ² · ‖gₜ‖² + ε), γₘₐₓ) · sₜ · gₜ`.
 ///
 /// # References
 ///
@@ -462,10 +478,10 @@ impl<P: Parameter, S> PolyakSgdState<P, S> {
 ///     Interpolation](https://arxiv.org/abs/1906.05661).
 #[derive(Clone, Debug)]
 pub struct PolyakSgd<Sc: Schedule> {
-    /// Transformation that scales the gradients by the negated scaling.
+    /// Forms the descent direction before computing its squared norm.
     learning_rate: ScaleBySchedule<Sc>,
 
-    /// Transformation that scales the updates by the Polyak step size.
+    /// Scales the descent direction by the Polyak step size.
     polyak: ScaleByPolyak,
 }
 
@@ -476,7 +492,7 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
         Self { learning_rate: ScaleBySchedule::learning_rate(scaling), polyak: ScaleByPolyak::new() }
     }
 
-    /// Returns this optimizer with `maximum_learning_rate` as its largest step size.
+    /// Caps the Polyak step size at `maximum_learning_rate` after accounting for the gradient scale.
     ///
     /// # Errors
     ///
@@ -486,7 +502,7 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `minimum_value` as the minimum of the objective.
+    /// Sets the target minimum subtracted from the current objective value.
     ///
     /// # Errors
     ///
@@ -496,7 +512,7 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added to the squared global norm.
+    /// Adds `epsilon` to the squared global norm of the scaled gradients in the denominator.
     ///
     /// # Errors
     ///
@@ -506,20 +522,21 @@ impl<Sc: Schedule> PolyakSgd<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `variant` as the variant of its step size.
+    /// Selects how to handle an objective below the target minimum. [`PolyakVariant::SpsPlus`] clamps a negative gap to
+    /// zero.
     #[inline]
     pub fn with_variant(mut self, variant: PolyakVariant) -> Self {
         self.polyak = self.polyak.with_variant(variant);
         self
     }
 
-    /// Returns the [`ScaleByPolyak`] transformation of this optimizer.
+    /// Returns the [`ScaleByPolyak`] settings for computing the step size.
     #[inline]
     pub fn polyak(&self) -> &ScaleByPolyak {
         &self.polyak
     }
 
-    /// Returns the scaling [`Schedule`] of this optimizer.
+    /// Returns the [`Schedule`] applied to gradients before computing the Polyak step size.
     #[inline]
     pub fn scaling(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -769,7 +786,7 @@ mod tests {
         assert_eq!(updates, vec![vec![-0.5 * noisy_gradient]]);
         assert_eq!(state.noise().count(), state.learning_rate().count());
 
-        // With no noise this reduces to ordinary SGD.
+        // Zero variance gives the same updates as ordinary SGD.
         let optimizer = NoisySgd::new(0.5, AddNoise::new(0.0, 0.55, 3).unwrap());
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0]]), vec![vec![-1.0], vec![-0.5]]);
     }
@@ -795,7 +812,8 @@ mod tests {
 
     #[test]
     fn test_optimistic_gradient_descent_update() {
-        // The optimistic steps `1` and `-1.5` of the transformation tests are scaled by `-0.5`.
+        // The first difference vanishes, giving `0.5 · 2 = 1`. The next direction is `0.5 · 1 + 2 · (1 - 2) = -1.5`.
+        // The learning rate multiplies both by `-0.5`.
         let optimizer = OptimisticGradientDescent::new(0.5f64).with_alpha(0.5).unwrap().with_beta(2.0).unwrap();
         let (updates, state) = vector_updates_with_state(&optimizer, &[0.0], &[&[2.0], &[1.0]]);
         assert_eq!(updates, vec![vec![-0.5], vec![0.75]]);

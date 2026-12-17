@@ -1,5 +1,8 @@
-//! Limited memory BFGS preconditioning, which multiplies the updates by an approximation of the inverse Hessian that is
-//! built from the differences of the last parameters and updates.
+//! Precondition gradients with limited-memory BFGS.
+//!
+//! [`ScaleByLbfgs`] estimates how the inverse Hessian acts on an incoming gradient from recent changes in parameters
+//! and gradients. It leaves the sign and the step size to subsequent transformations. For a complete minimizer with a
+//! learning rate schedule and a line search, use [`Lbfgs`](crate::Lbfgs).
 
 use std::iter::once;
 
@@ -16,99 +19,111 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ScaleByLbfgs`]. It stores the previous parameters and updates and a history of their differences,
-    /// each with the structure `S` of the parameters. Each history leaf has the shape of its parameter with a leading
-    /// dimension whose extent is the memory size. Differences are ordered from oldest to newest. The leaves use the
-    /// statistic data type of each parameter. The weights use `f64` when any parameter is `f64` and `f32` otherwise.
+    /// History used by [`ScaleByLbfgs`] to precondition the next update.
+    ///
+    /// The previous parameters, incoming updates, and their differences have the same structure `S`. For a parameter of
+    /// shape `[d₁, …, dₙ]`, each difference history has shape `[m, d₁, …, dₙ]`, where `m` is the memory size. Entries
+    /// run from oldest to newest. Unused entries start at zero.
+    ///
+    /// Each parameter determines the precision of its history, including the incoming updates. An `F64` parameter uses
+    /// `F64`, and all other parameters use `F32`. The shared weights use `F64` if any parameter uses `F64` and `F32`
+    /// otherwise.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ScaleByLbfgsState<P, S> with family ScaleByLbfgsStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates, stored as a rank-0 `I32` array.
         count: P,
 
-        /// Parameters of the last update, which are zero before the first update.
+        /// Parameters supplied to the last update, or zeros before the first update.
         parameters: S,
 
-        /// Updates (i.e., gradients) of the last update, which are zero before the first update.
+        /// Incoming updates before preconditioning, or zeros before the first update.
         updates: S,
 
-        /// Last differences of consecutive parameters, with a leading history dimension per leaf.
+        /// Differences between successive parameters, stacked along a leading history dimension.
         parameter_difference_memory: S,
 
-        /// Last differences of consecutive updates, with a leading history dimension per leaf.
+        /// Differences between successive incoming updates, stacked along a leading history dimension.
         update_difference_memory: S,
 
-        /// Vector of the weights `ρ = 1 / ⟨δu, δw⟩` of the differences in the memories, which are zero for differences
-        /// that are orthogonal or not yet recorded.
+        /// One weight `ρ = 1 / ⟨δu, δw⟩` per pair of differences. Unused pairs and pairs with zero inner product have
+        /// weight zero.
         weight_memory: P,
     }
 }
 
 impl<P: Parameter, S> ScaleByLbfgsState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `I32` array. The count saturates at `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the parameters of the last update.
+    /// Returns the parameters supplied to the last update, or zeros before the first update.
     #[inline]
     pub fn parameters(&self) -> &S {
         &self.parameters
     }
 
-    /// Returns the updates of the last update.
+    /// Returns the last incoming updates before preconditioning, or zeros before the first update.
     #[inline]
     pub fn updates(&self) -> &S {
         &self.updates
     }
 
-    /// Returns the last differences of consecutive parameters, with a leading history dimension per leaf.
+    /// Returns the parameter differences from oldest to newest along the leading dimension of each leaf.
     #[inline]
     pub fn parameter_difference_memory(&self) -> &S {
         &self.parameter_difference_memory
     }
 
-    /// Returns the last differences of consecutive updates, with a leading history dimension per leaf.
+    /// Returns the differences of incoming updates from oldest to newest along the leading dimension of each leaf.
     #[inline]
     pub fn update_difference_memory(&self) -> &S {
         &self.update_difference_memory
     }
 
-    /// Returns the vector of the weights of the differences in the memories.
+    /// Returns the weights in history order. Each weight applies to all leaves of the corresponding pair of
+    /// differences.
     #[inline]
     pub fn weight_memory(&self) -> &P {
         &self.weight_memory
     }
 }
 
-/// Transformation that multiplies the updates by a limited memory BFGS approximation `Pₖ` of the inverse Hessian. Given
-/// parameters `wₖ` and updates (i.e., gradients) `uₖ` at step `k`, it records the differences `δwₖ = wₖ - wₖ₋₁` and
-/// `δuₖ = uₖ - uₖ₋₁` and their weight `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`, with zero weight when the inner product is zero. It
-/// computes `Pₖ uₖ` from the last `m` pairs of differences using the two-loop recursion in Algorithm 7.4 of [Nocedal
-/// and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5). The recursion starts from the scaled identity `γₖ I`,
-/// where `γ₀ = min(1, 1 / ‖u₀‖)` at the first update and `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²` thereafter. After the first update,
-/// a zero `δuₖ` gives `γₖ = 1`. Disabling scaling sets `γₖ = 1` at every step.
+/// Multiplies an incoming update `uₖ` by a limited-memory BFGS approximation `Pₖ` of the inverse Hessian. For
+/// minimization, supply gradients, then negate and scale the result `Pₖ uₖ` and usually run a line search.
+/// [`Lbfgs`](crate::Lbfgs) combines these steps.
 ///
-/// To minimize the objective, follow this transformation with a negative scaling and usually a line search (refer to
-/// [`Lbfgs`](crate::Lbfgs)). Each update drops the oldest pair of differences and appends the newest pair. The default
-/// memory size is `m = 10`, with the scaled initial preconditioner.
+/// At step `k`, the parameters `wₖ` and incoming updates `uₖ` give a new pair of differences `δwₖ = wₖ − wₖ₋₁` and `δuₖ
+/// = uₖ − uₖ₋₁`. The pair replaces the oldest one in [`ScaleByLbfgsState`]. Its weight is `ρₖ = 1 / ⟨δuₖ, δwₖ⟩`, with
+/// zero weight for a zero inner product. Negative inner products retain their sign. The first step has no previous
+/// inputs, so both differences are zero.
+///
+/// The two-loop recursion in Algorithm 7.4 of [Nocedal and Wright (2006)](https://doi.org/10.1007/978-0-387-40065-5)
+/// uses the last `m` pairs, with `m = 10` by default. Between the two passes, it applies the scaled identity `γₖ I`. On
+/// the first step, `γ₀ = 1 / max(1, ‖u₀‖)` limits the output norm to one. Later, `γₖ = ⟨δuₖ, δwₖ⟩ / ‖δuₖ‖²`, with `γₖ =
+/// 1` when `δuₖ` is zero. Disabling scaling sets `γₖ = 1` on every step.
+///
+/// Inner products and norms span all leaves. The recursion uses at least `F32` precision and returns each leaf in its
+/// incoming data type. This transformation needs no extra [`UpdateArguments`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByLbfgs {
-    /// Number `m` of past differences that are kept in memory.
+    /// Number of pairs of differences to retain.
     memory_size: usize,
 
-    /// Whether the initial approximation of the inverse Hessian is the scaled identity `γₖ I` rather than `I`.
+    /// Whether each recursion starts from the scaled identity `γₖ I`.
     scale_initial_preconditioner: bool,
 }
 
 impl ScaleByLbfgs {
-    /// Creates a new [`ScaleByLbfgs`] with the memory size `10` and the scaled initial preconditioner.
+    /// Creates a preconditioner that retains ten pairs of differences and scales the initial identity matrix.
     #[inline]
     pub fn new() -> Self {
         Self { memory_size: 10, scale_initial_preconditioner: true }
     }
 
-    /// Returns this transformation with `memory_size` as the number of past differences that it keeps in memory.
+    /// Sets the number of pairs of differences to retain. Increasing `memory_size` adds one history entry per parameter
+    /// and per incoming update for each additional pair.
     ///
     /// # Errors
     ///
@@ -123,28 +138,28 @@ impl ScaleByLbfgs {
         Ok(self)
     }
 
-    /// Returns this transformation with the scaled identity as its initial preconditioner when
-    /// `scale_initial_preconditioner` is `true` and the identity otherwise.
+    /// Chooses the matrix between the two passes of the recursion. The default (`true`) scales the identity using the
+    /// first update norm and then the most recent pair of differences. Pass `false` to use the identity on every step.
     #[inline]
     pub fn with_scale_initial_preconditioner(mut self, scale_initial_preconditioner: bool) -> Self {
         self.scale_initial_preconditioner = scale_initial_preconditioner;
         self
     }
 
-    /// Returns the number of past differences that this transformation keeps in memory.
+    /// Returns the number of pairs of differences retained in the history.
     #[inline]
     pub fn memory_size(&self) -> usize {
         self.memory_size
     }
 
-    /// Returns whether the initial preconditioner of this transformation is the scaled identity.
+    /// Returns whether the recursion scales its initial identity matrix.
     #[inline]
     pub fn scale_initial_preconditioner(&self) -> bool {
         self.scale_initial_preconditioner
     }
 
-    /// Returns `memory` (whose leading dimension has the memory size as its extent) with its oldest entry dropped and
-    /// `entry` (which has the shape of one entry) appended as its newest entry.
+    /// Drops the oldest entry along the leading dimension of `memory` and appends `entry` in the storage data type. The
+    /// leading extent stays equal to the configured memory size.
     fn push<P: OptimizerValue>(&self, memory: &P, entry: &P) -> Result<P, OptimizerError> {
         let entry = stacked(&convert_to(entry, memory.r#type().data_type())?)?;
         if self.memory_size == 1 {
@@ -218,7 +233,7 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             updates.push(convert_to(gradient, precision)?);
         }
 
-        // The first step has no differences. Each subsequent step appends a pair of differences to the history.
+        // The initial zeros are placeholders. Only take differences once the history contains actual inputs.
         let weight_type = weight_data_type(&updates);
         let started = state.count.compare(&state.count.fill_like(0i32)?, ComparisonDirection::GreaterThan)?;
         let mut parameter_differences = Vec::with_capacity(paths.len());
@@ -269,7 +284,8 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByLbfgs {
             one
         };
 
-        // The two-loop recursion visits the newest differences first and then retraces them in reverse order.
+        // Visit the newest pair first. Reversing the saved coefficients in the second pass pairs each one with its
+        // original differences, now in chronological order.
         let weights = convert_to(&weight_memory, weight_type)?;
         let mut preconditioned = updates.clone();
         let mut alphas = Vec::with_capacity(self.memory_size);
@@ -345,7 +361,8 @@ fn differences<P: OptimizerValue>(memory: &[P], index: usize) -> Result<Vec<P>, 
     memory.iter().map(|memory| entry(memory, index)).collect()
 }
 
-/// Returns `leaves + scale · directions` leaf by leaf, for the rank-0 `scale`.
+/// Returns `leaves + scale · directions`, converting the rank-0 `scale` and each direction to the corresponding leaf's
+/// data type.
 fn add_scaled<P: OptimizerValue>(leaves: &[P], scale: &P, directions: &[P]) -> Result<Vec<P>, OptimizerError> {
     leaves
         .iter()
@@ -358,8 +375,7 @@ fn add_scaled<P: OptimizerValue>(leaves: &[P], scale: &P, directions: &[P]) -> R
         .collect()
 }
 
-/// Returns the data type of the weights of the memories of `leaves`, which is `f64` when any leaf is `f64` and `f32`
-/// otherwise, as for the inner products that the weights are computed from.
+/// Chooses `F64` if any leaf uses `F64` and `F32` otherwise. One scalar weight multiplies the whole structure.
 fn weight_data_type<P: OptimizerValue>(leaves: &[P]) -> DataType {
     if leaves.iter().any(|leaf| leaf.r#type().data_type() == DataType::F64) { DataType::F64 } else { DataType::F32 }
 }
@@ -374,8 +390,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the `f32` elements of the parameters after every one of `steps` updates `w = w - P u` from the vector
-    /// `initial`, where `u` is the gradient of the separable quadratic `Σᵢ ½ aᵢ wᵢ²` with the curvatures `curvatures`.
+    /// Starts at `initial` and records the `f32` parameters after each step `w ← w − P u`. Here `u` is the gradient of
+    /// `Σᵢ ½ aᵢ wᵢ²` and `curvatures` supplies the coefficients `aᵢ`.
     fn quadratic_iterates(lbfgs: &ScaleByLbfgs, initial: &[f32], curvatures: &[f32], steps: usize) -> Vec<Vec<f32>> {
         let curvatures = Array::vector(curvatures.to_vec()).unwrap();
         let mut parameters = vec![Array::vector(initial.to_vec()).unwrap()];
@@ -411,7 +427,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_with_scale_initial_preconditioner() {
-        // Without scaling, the first update is the gradient itself: `w = 0.1 - 4 · 0.1 = -0.3`.
+        // With scaling disabled and an empty history, the first update is the gradient itself. This gives `w = 0.1 − 4
+        // · 0.1 = −0.3`.
         let lbfgs = ScaleByLbfgs::new().with_scale_initial_preconditioner(false);
         assert!(!lbfgs.scale_initial_preconditioner());
         assert_eq!(quadratic_iterates(&lbfgs, &[0.1], &[4.0], 1), vec![vec![0.1f32 - 4.0 * 0.1]]);
@@ -445,19 +462,19 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update() {
-        // On `f(w) = ½ · 4 · w²` from `w = 0.1`, the first update is `min(1, 1 / 0.4) · 0.4 = 0.4`, so `w = -0.3`. The
-        // second update uses the pair `δw = -0.4` and `δu = -1.6`, with `ρ = 1 / 0.64` and `γ = 0.64 / 2.56 = 1 / 4`,
-        // for which the two loop recursion returns the Newton step `u / 4 = w`, so `w = 0` exactly.
+        // For `f(w) = ½ · 4 · w²` at `w = 0.1`, the first update is `min(1, 1 / 0.4) · 0.4 = 0.4`, so `w = −0.3`. The
+        // pair `δw = −0.4` and `δu = −1.6` gives `ρ = 1 / 0.64` and `γ = 0.64 / 2.56 = 1 / 4`. The second update is the
+        // Newton step `u / 4 = w`, which takes `w` to zero in exact arithmetic.
         let lbfgs = ScaleByLbfgs::new();
         let iterates = quadratic_iterates(&lbfgs, &[0.1], &[4.0], 2);
         assert!((iterates[0][0] + 0.3).abs() < 1e-6);
         assert!(iterates[1][0].abs() < 1e-6);
 
-        // On `f(w) = ½ · (w₁² + 2 · w₂²)` from `w = (1, 1)`, the first update is `u / ‖u‖ = (1, 2) / √5`, so `w =
-        // (0.55279, 0.10557)`. The second update uses `δw = (-0.44721, -0.89443)`, `δu = (-0.44721, -1.78885)`, `ρ = 1
-        // / 1.8`, and `γ = 1.8 / 3.4`. The first loop gives `α = ρ · ⟨δw, u⟩ = -0.24225` and `v = γ · (u - α · δu) =
-        // (0.23530, -0.11766)`, and the second one gives `β = ρ · ⟨δu, v⟩ = 0.05847` and `v + (α - β) · δw = (0.36978,
-        // 0.15131)`, so `w = (0.18301, -0.04575)`, whatever the memory size is.
+        // For `f(w) = ½ · (w₁² + 2 · w₂²)` at `w = (1, 1)`, subtracting `u / ‖u‖ = (1, 2) / √5` gives `w ≈ (0.55279,
+        // 0.10557)`. The only pair so far has `δw ≈ (−0.44721, −0.89443)` and `δu ≈ (−0.44721, −1.78885)`, so `ρ = 1 /
+        // 1.8` and `γ = 1.8 / 3.4`. The first pass gives `α = ρ · ⟨δw, u⟩ ≈ −0.24226` and `v = γ · (u − α · δu) ≈
+        // (0.23529, −0.11765)`. The second gives `β = ρ · ⟨δu, v⟩ ≈ 0.05846` and `v + (α − β) · δw ≈ (0.36978,
+        // 0.15132)`. Both memory sizes therefore give `w ≈ (0.18301, −0.04575)`.
         for memory_size in [1, 5] {
             let lbfgs = ScaleByLbfgs::new().with_memory_size(memory_size).unwrap();
             let iterates = quadratic_iterates(&lbfgs, &[1.0, 1.0], &[1.0, 2.0], 2);
@@ -468,7 +485,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_mixed_precision_history() {
-        // The gradients of (x - 16,777,215)² fit in `f32`, but the two positions round to the same `f32` value.
+        // The gradients of `(x − 16,777,215)²` fit in `F32`. The two positions round to the same `F32` value, so
+        // narrowing them would erase the parameter difference.
         let optimizer = ScaleByLbfgs::new().with_memory_size(2).unwrap();
         let first = Array::scalar(16_777_217f64).unwrap();
         let second = Array::scalar(16_777_216f64).unwrap();
@@ -490,7 +508,8 @@ mod tests {
 
     #[test]
     fn test_scale_by_lbfgs_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3), optax.scale(-0.1))` on the quadratic.
+        // Optax 9ecde04b produced these updates with `optax.chain(optax.scale_by_lbfgs(memory_size=3),
+        // optax.scale(-0.1))` on the parity quadratic.
         const SCALE_BY_LBFGS: [[f32; 9]; 5] = [
             [
                 0.0061134645,
@@ -509,8 +528,8 @@ mod tests {
             [0.036424335, 0.141905, -0.07143996, -0.0, 0.10927295, 0.054276194, 0.21285756, -0.035207745, 0.017859958],
         ];
 
-        // Optax 9ecde04b: `optax.chain(optax.scale_by_lbfgs(memory_size=3, scale_init_precond=False),
-        // optax.scale(-0.1))`, on the parity quadratic.
+        // Optax 9ecde04b produced these updates with `optax.chain(optax.scale_by_lbfgs(memory_size=3,
+        // scale_init_precond=False), optax.scale(-0.1))` on the parity quadratic.
         const SCALE_BY_LBFGS_IDENTITY: [[f32; 9]; 5] = [
             [0.05, 0.4, -0.3, -0.0, 0.15, 0.112500004, 0.6, -0.125, 0.075],
             [

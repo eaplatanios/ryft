@@ -1,5 +1,13 @@
-//! Lookahead optimizer of [Zhang et al. (2019)](https://arxiv.org/abs/1907.08610), which takes steps with a fast
-//! optimizer and periodically moves a set of slow parameters towards the fast ones.
+//! Train with fast parameters and periodically synchronize them with slow parameters for evaluation.
+//!
+//! [`Lookahead`] implements the optimizer of [Zhang et al. (2019)](https://arxiv.org/abs/1907.08610). Start both sets
+//! at the same values with [`LookaheadParameters::synchronized`] and pass the pair to [`Lookahead::initialize`].
+//! Compute gradients only at [`LookaheadParameters::fast`]. Each call to [`Lookahead::update`] returns updates for both
+//! sets, so pass the entire pair to [`apply_updates`](crate::apply_updates).
+//!
+//! Between synchronizations, the slow parameters stay fixed while the fast optimizer takes steps. At synchronization
+//! the slow parameters move toward the proposed fast parameters and both sets start the next period from the same
+//! point. Use [`LookaheadParameters::slow`] for evaluation and inference.
 
 use std::marker::PhantomData;
 
@@ -16,10 +24,9 @@ use super::select_structure;
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// Pair of fast and slow parameters with the same structure `S`. Compute gradients at the fast parameters and use
-    /// the slow parameters for evaluation and inference. Their leaf paths start with `$.fast` and `$.slow`,
-    /// respectively. [`Lookahead`] returns updates as a pair with the same structure, which
-    /// [`apply_updates`](crate::apply_updates) applies to both sets of parameters.
+    /// Fast and slow parameters with the same structure `S` and paths rooted at `$.fast` and `$.slow`. Compute
+    /// gradients at the fast parameters and use the slow parameters for evaluation. [`Lookahead::update`] returns a
+    /// pair with this same structure so [`apply_updates`](crate::apply_updates) can update both sets together.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LookaheadParameters<P, S> with family LookaheadParametersFamily and marker leaf {
         /// Fast parameters, at which gradients are computed.
@@ -31,13 +38,14 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> LookaheadParameters<P, S> {
-    /// Creates a new [`LookaheadParameters`] with the fast parameters `fast` and the slow parameters `slow`.
+    /// Pairs the supplied `fast` and `slow` parameters. Use [`Self::synchronized`] to start both sets from the same
+    /// values.
     #[inline]
     pub fn new(fast: S, slow: S) -> Self {
         Self { fast, slow, leaf: PhantomData }
     }
 
-    /// Creates a new [`LookaheadParameters`] with both the fast and the slow parameters set to `parameters`.
+    /// Clones `parameters` so that the fast and slow parameters start from the same values.
     #[inline]
     pub fn synchronized(parameters: S) -> Self
     where
@@ -58,7 +66,7 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
         &self.slow
     }
 
-    /// Returns the fast and the slow parameters, in that order.
+    /// Consumes the pair and returns the fast and slow parameters, in that order.
     #[inline]
     pub fn into_parts(self) -> (S, S) {
         (self.fast, self.slow)
@@ -66,15 +74,14 @@ impl<P: Parameter, S> LookaheadParameters<P, S> {
 }
 
 parameterized_state! {
-    /// State of [`Lookahead`]. It holds the state `S` of the fast optimizer, whose leaf paths start with
-    /// `$.fast_state`, and the number of steps since the last synchronization.
+    /// Tracks the fast optimizer state `S` and the number of steps since [`Lookahead`] last synchronized the
+    /// parameters. Paths in `S` start with `$.fast_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LookaheadState<P, S> with family LookaheadStateFamily {
         /// State of the fast optimizer.
         fast_state: S,
 
-        /// Rank-0 `i32` array that holds the number of fast steps taken since the slow and the fast parameters were
-        /// last synchronized.
+        /// Number of fast steps since the last synchronization as a rank-0 `i32` array.
         steps_since_sync: P,
     }
 }
@@ -86,16 +93,21 @@ impl<P: Parameter, S> LookaheadState<P, S> {
         &self.fast_state
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of fast steps taken since the last synchronization.
+    /// Returns the number of fast steps since the last synchronization as a rank-0 `i32` array. Each synchronization
+    /// resets this count to zero.
     #[inline]
     pub fn steps_since_sync(&self) -> &P {
         &self.steps_since_sync
     }
 }
 
-/// Lookahead optimizer of [Zhang et al. (2019)](https://arxiv.org/abs/1907.08610). It takes `k` steps with a fast
-/// optimizer, moves the slow parameters part of the way towards the fast ones, and synchronizes the two sets. For the
-/// fast parameters `φ` and slow parameters `ψ` of a [`LookaheadParameters`] pair, its update is
+/// Synchronizes the fast and slow parameters in [`LookaheadParameters`] every `k` steps following [Zhang et al.
+/// (2019)](https://arxiv.org/abs/1907.08610).
+///
+/// At step `t ≥ 1`, the fast optimizer computes an update `vₜ` from the gradient at the fast parameters `φₜ₋₁`. On
+/// every `k`th step, the slow parameters `ψₜ₋₁` move toward the proposed fast parameters `φ̃ₜ` by a fraction `α`. The
+/// fast parameters then take the new slow values. [`Self::new`] sets the period `k` and slow step size `α`. The
+/// equations apply elementwise.
 ///
 /// ```text
 /// φ̃ₜ = φₜ₋₁ + vₜ
@@ -105,33 +117,29 @@ impl<P: Parameter, S> LookaheadState<P, S> {
 /// φₜ = φ̃ₜ                       otherwise
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one and `vₜ` is the update of the fast optimizer for the
-/// gradient at the fast parameters `φₜ₋₁`. [`Self::new`] takes the synchronization period `k` and slow step size `α`.
-/// All operations are elementwise. Apply the returned pair `(φₜ − φₜ₋₁, ψₜ − ψₜ₋₁)` unchanged with
-/// [`apply_updates`](crate::apply_updates) to keep the two sets of parameters synchronized. Each pair of updates uses
-/// `f64` if either parameter or the fast update uses `f64`, and `f32` otherwise. This keeps the differences from the
-/// common synchronization point in the same precision until the updates are applied.
+/// Apply the returned updates `(φₜ − φₜ₋₁, ψₜ − ψₜ₋₁)` together with [`apply_updates`](crate::apply_updates). Each pair
+/// of updates uses `f64` if either parameter or the fast update uses `f64` and `f32` otherwise. This keeps both
+/// differences from the common synchronization point in the same precision until you apply them.
 ///
-/// With [`Self::with_reset_state`] enabled, each synchronization reinitializes the fast optimizer at the synchronized
-/// parameters. This matters for optimizers that retain the initial parameter values in their state.
+/// By default the fast optimizer keeps its state across synchronizations. Enable [`Self::with_reset_state`] to restart
+/// it at the synchronized parameters, which matters for optimizers that store the initial parameters in their state.
 ///
-/// [`Optimizer`] requires gradients, parameters, and updates to share a structure. Lookahead takes gradients for the
-/// fast parameters alone and returns updates for both sets. It therefore provides its own [`Self::initialize`] and
-/// [`Self::update`] for [`LookaheadParameters`]. It can wrap a chain of optimizers but cannot itself be a link in a
-/// chain.
+/// [`Optimizer`] requires the gradients, parameters and updates to share one structure. Lookahead takes gradients for
+/// the fast parameters alone and returns updates for both sets, so it provides its own [`Self::initialize`] and
+/// [`Self::update`]. It can wrap a [`Chain`](crate::Chain) but cannot be a link in one.
 ///
 /// # References
 ///
 ///   - Zhang et al. (2019). [Lookahead Optimizer: k steps forward, 1 step back](https://arxiv.org/abs/1907.08610).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lookahead<O> {
-    /// Optimizer that takes the steps on the fast parameters.
+    /// Optimizer that proposes each fast update.
     fast_optimizer: O,
 
-    /// Number `k` of fast steps between two synchronizations, which is at most `i32::MAX`.
+    /// Synchronization period `k` in fast steps, bounded by `i32::MAX`.
     sync_period: usize,
 
-    /// Slow step size `α` by which the slow parameters move towards the fast ones.
+    /// Weight `α` of the fast proposal at synchronization.
     slow_step_size: f64,
 
     /// Whether the state of the fast optimizer is reinitialized at every synchronization.
@@ -139,9 +147,11 @@ pub struct Lookahead<O> {
 }
 
 impl<O> Lookahead<O> {
-    /// Creates a new [`Lookahead`] that takes steps with `fast_optimizer` and synchronizes the parameters every
-    /// `sync_period` fast steps with the slow step size `slow_step_size`, without resetting the state of the fast
-    /// optimizer.
+    /// Synchronizes the parameters every `sync_period` steps of `fast_optimizer`. The fast optimizer keeps its state
+    /// across synchronizations by default.
+    ///
+    /// A `slow_step_size` of zero returns both sets to the previous slow values. A value of one accepts the fast
+    /// proposal. Intermediate values interpolate, and finite values outside `[0, 1]` extrapolate.
     ///
     /// # Errors
     ///
@@ -157,15 +167,16 @@ impl<O> Lookahead<O> {
         Ok(Self { fast_optimizer, sync_period, slow_step_size, reset_state: false })
     }
 
-    /// Returns this optimizer with the state of the fast optimizer reinitialized at every synchronization when
-    /// `reset_state` is `true`.
+    /// Restarts the fast optimizer at the synchronized parameters when `reset_state` is `true`. The wrapper then
+    /// computes a fresh initial state on every step and selects it only at synchronization. With `false`, the fast
+    /// optimizer keeps its state across periods.
     #[inline]
     pub fn with_reset_state(mut self, reset_state: bool) -> Self {
         self.reset_state = reset_state;
         self
     }
 
-    /// Returns the optimizer that takes the steps on the fast parameters.
+    /// Returns the optimizer that proposes each fast update.
     #[inline]
     pub fn fast_optimizer(&self) -> &O {
         &self.fast_optimizer
@@ -177,7 +188,7 @@ impl<O> Lookahead<O> {
         self.sync_period
     }
 
-    /// Returns the slow step size by which the slow parameters move towards the fast ones.
+    /// Returns the weight of the fast proposal at synchronization.
     #[inline]
     pub fn slow_step_size(&self) -> f64 {
         self.slow_step_size
@@ -189,13 +200,12 @@ impl<O> Lookahead<O> {
         self.reset_state
     }
 
-    /// Creates the initial state of this optimizer for `parameters`, which initializes the fast optimizer for the fast
-    /// parameters.
+    /// Initializes the fast optimizer at the fast parameters and sets the count of steps since synchronization to zero.
     ///
     /// # Errors
     ///
-    /// Returns an [`OptimizerError`] when the fast optimizer cannot be initialized for the fast parameters or when the
-    /// parameters have no leaves.
+    /// Returns [`OptimizerError::StructureMismatch`] if the fast parameters have no leaves. Errors from initializing
+    /// the fast optimizer or creating the counter also propagate.
     pub fn initialize<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         parameters: &LookaheadParameters<P, S>,
@@ -209,20 +219,22 @@ impl<O> Lookahead<O> {
         })
     }
 
-    /// Transforms the `gradients` of the objective at the fast parameters into updates for the pair `parameters` and
-    /// returns them together with the next state.
+    /// Computes updates for both sets of parameters from the gradients at the fast parameters and returns the next
+    /// state. The slow update is zero between synchronizations. Use [`apply_updates`](crate::apply_updates) on the
+    /// whole pair before taking the next step.
     ///
     /// # Parameters
     ///
     ///   - `gradients`: Gradients at the fast parameters, with their structure.
     ///   - `state`: State returned by [`Self::initialize`] or by the previous update.
     ///   - `parameters`: Current pair of fast and slow parameters.
-    ///   - `arguments`: Optional arguments that the fast optimizer needs, which refer to the fast parameters.
+    ///   - `arguments`: Additional inputs for the fast optimizer, evaluated at the fast parameters.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::StructureMismatch`] when the structures of `gradients` and of the two sets of
-    /// parameters differ, and other [`OptimizerError`]s when the fast optimizer or the array operations fail.
+    /// Returns [`OptimizerError::StructureMismatch`] if the gradient paths differ from those of either set of
+    /// parameters. Errors from the fast optimizer, including reinitialization when enabled, and from array operations
+    /// also propagate.
     #[allow(clippy::type_complexity)]
     pub fn update<P: OptimizerValue, S: Parameterized<P>>(
         &self,
@@ -252,8 +264,8 @@ impl<O> Lookahead<O> {
         for ((update, fast), slow) in
             updates.into_parameters().zip(parameters.fast.parameters()).zip(parameters.slow.parameters())
         {
-            // Interpolate in common precision and round one target to parameter storage. Rounding the two deltas
-            // separately can move the parameters to opposite sides of a rounding tie.
+            // Compute both updates from one target rounded to the parameter storage types. Rounding the differences
+            // separately could put the parameters on opposite sides of a rounding tie.
             let fast_type = update_data_type(fast, &update)?;
             let slow_type = update_data_type(slow, &update)?;
             let precision =
@@ -263,13 +275,15 @@ impl<O> Lookahead<O> {
             let update = convert_to(&update, precision)?;
 
             let proposed = Add::add(&current_fast, &update)?;
+            // Select the endpoints directly so a non-finite value with zero weight cannot affect the result.
             let target = if self.slow_step_size == 0.0 {
                 current_slow.clone()
             } else if self.slow_step_size == 1.0 {
                 proposed
             } else {
-                // Scale both endpoints by at most one half before subtracting. This keeps the difference finite even
-                // for opposite extremes and exactly zero when the endpoints coincide.
+                // For interpolation, start at the nearer endpoint so the weight is at most one half. Scaling before
+                // subtraction keeps the difference finite even at opposite extremes and exactly zero for equal
+                // endpoints.
                 let (start, end, weight) = if self.slow_step_size <= 0.5 {
                     (&current_slow, &proposed, self.slow_step_size)
                 } else {
@@ -295,6 +309,7 @@ impl<O> Lookahead<O> {
         let fast_state = if let Some(reset_parameters) = reset_parameters {
             let current_state = fast_state.parameters().cloned().collect::<Vec<_>>();
             let parameters = S::from_parameters(parameters.fast.parameter_structure(), reset_parameters)?;
+            // Some optimizers retain their initial parameters. Reset them at the point the caller will reach.
             let initial_state = self.fast_optimizer.initialize(&parameters)?;
             select_structure("fast_state", &synchronize, initial_state, current_state)?
         } else {
@@ -367,7 +382,7 @@ mod tests {
 
     #[test]
     fn test_lookahead_with_reset_state() {
-        // The step count of the fast optimizer is reset to `0` at the synchronization after two steps.
+        // After two fast steps, synchronization resets the fast optimizer's own step count to `0`.
         let optimizer = Lookahead::new(ScaleBySchedule::new(1.0f64), 2, 0.5).unwrap().with_reset_state(true);
         assert!(optimizer.reset_state());
         let parameters = LookaheadParameters::synchronized(vec![Array::scalar(1.0f32).unwrap()]);
@@ -411,9 +426,9 @@ mod tests {
 
     #[test]
     fn test_lookahead_update() {
-        // The fast optimizer takes the steps `-1` from `θ_f = θₛ = 1`. After the first step, `θ_f = 0` and `θₛ = 1`.
-        // The second step synchronizes: the last difference is `0 - 1 - 1 = -2`, so `θₛ` moves by `0.5 · -2 = -1` to
-        // `0` and the fast update is `-1 - 0.5 · -2 = 0`, which leaves `θ_f = 0` at the new slow parameters.
+        // From `φ = ψ = 1`, the first fast update of `-1` gives `φ = 0` and leaves `ψ = 1`. The next fast proposal is
+        // `-1`. Halfway from `1` to `-1` is `0`, so synchronizing moves the slow parameters by `-1` and the fast
+        // parameters by `0`.
         let optimizer = Lookahead::new(Scale::new(-1.0).unwrap(), 2, 0.5).unwrap();
         let parameters = LookaheadParameters::synchronized(vec![Array::scalar(1.0f32).unwrap()]);
         let gradients = vec![Array::scalar(1.0f32).unwrap()];
@@ -435,7 +450,7 @@ mod tests {
         let parameters = apply_updates(parameters, updates).unwrap();
         assert_eq!(parameters, LookaheadParameters::synchronized(vec![Array::scalar(0.0f32).unwrap()]));
 
-        // Gradients must have the structure of the parameters.
+        // The gradients must match both sets of parameters.
         assert!(matches!(
             optimizer.update(Vec::new(), state, &parameters, &arguments),
             Err(OptimizerError::StructureMismatch { message })
@@ -481,7 +496,7 @@ mod tests {
 
     #[test]
     fn test_lookahead_update_slow_step_size() {
-        // A zero weight must ignore an infinite proposal. Otherwise interpolate from 8 toward the fast proposal 4.
+        // A zero weight must ignore an infinite proposal. The other cases start at `8` with a fast proposal of `4`.
         let parameters = LookaheadParameters::new(Array::scalar(2f32).unwrap(), Array::scalar(8f32).unwrap());
         for (weight, gradient, target) in [(0.0, f32::INFINITY, 8f32), (0.75, 2.0, 5.0), (1.0, 2.0, 4.0)] {
             let optimizer = Lookahead::new(Scale::new(1.0).unwrap(), 1, weight).unwrap();
@@ -510,7 +525,7 @@ mod tests {
 
     #[test]
     fn test_lookahead_update_arguments() {
-        // The fast optimizer receives the arguments and the fast parameters: `10 + 0.5 + 1 = 11.5`.
+        // The probe combines the supplied arguments with the fast parameter to give `10 + 0.5 + 1 = 11.5`.
         let optimizer = Lookahead::new(ArgumentProbe, 2, 0.5).unwrap();
         let parameters =
             LookaheadParameters::new(vec![Array::scalar(1.0f32).unwrap()], vec![Array::scalar(5.0f32).unwrap()]);

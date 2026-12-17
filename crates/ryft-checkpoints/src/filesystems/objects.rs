@@ -507,7 +507,7 @@ pub(crate) mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let filesystem = ObjectStoreFileSystem::new(store.clone()).unwrap();
         assert_eq!(filesystem.prefix(), "");
-        assert!(!filesystem.supports_atomic_rename());
+        assert!(!filesystem.supports_atomic_renames());
         assert!(Arc::ptr_eq(filesystem.store(), &store));
         assert_eq!(
             format!("{filesystem:?}"),

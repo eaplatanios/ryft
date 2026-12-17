@@ -3,60 +3,17 @@
     html_favicon_url = "https://raw.githubusercontent.com/eaplatanios/ryft/main/assets/logos/ryft-optimizers.svg"
 )]
 
-//! Composable gradient-based optimizers for [`Parameterized`] structures.
+//! Turn gradients into updates for a model and carry the optimizer's state from one training step to the next.
 //!
-//! [`Optimizer::initialize`] creates the state for a set of parameters. [`Optimizer::update`] takes gradients, the
-//! current state, and the parameters and returns updates and the next state. The caller adds the updates to the
-//! parameters with [`apply_updates`] and passes the new state to the next step.
-//!
-//! Both the updates and the state are parameter structures with array leaves. The same optimizer can work with host
-//! [`Array`](ryft_core::Array)s, differentiation and staging tracers, or values inside a compiled training step. The
-//! state crosses the compiled function boundary like any other input or output.
-//!
-//! # State
-//!
-//! Each optimizer defines a state type for the structure of its parameters. Per-leaf statistics such as the moments of
-//! [`ScaleByAdam`] mirror that structure. For example, the first moment of `$.weights` has the path
-//! `$.first_moments.weights`. These names keep checkpoints readable even when fields change order. A mismatch between
-//! the leaf paths of gradients and stored statistics gives [`OptimizerError::StructureMismatch`].
-//!
-//! Optimizers that create a step count use the first parameter leaf to determine its domain and placement. Initializing
-//! such an optimizer without any leaves returns [`OptimizerError::StructureMismatch`]. The same requirement applies to
-//! each subset selected by [`Masked`] or [`Partition`].
-//!
-//! # Building Optimizers
-//!
-//! Start with a named optimizer such as [`Sgd`], [`AdamW`], or [`Lbfgs`] in [`optimizers`]. To define a new update
-//! rule, combine the building blocks in [`transformations`] with [`Chain`]. For example, clip the gradients with
-//! [`ClipByGlobalNorm`], rescale them with [`ScaleByAdam`], and apply a learning rate with
-//! [`ScaleBySchedule::learning_rate`]. The [`schedules`] module provides functions of the step count that implement
-//! [`Schedule`]. Use [`JoinedSchedule`] to switch schedules at a given step.
-//!
-//! The [`combinators`] module also lets you choose which parameters an optimizer updates by path. The [`wrappers`]
-//! module changes when or how an optimizer runs. For example, [`MultiSteps`] accumulates gradients across several
-//! calls, [`ApplyIfFinite`] can skip updates with non-finite gradients, and [`InjectLearningRate`] stores the learning
-//! rate in the state.
-//!
-//! Some transformations need additional inputs. For example, [`ScaleByZoomLinesearch`] needs the objective value and
-//! gradients at the current parameters and a function to evaluate both at trial parameters. [`UpdateArguments`] carries
-//! these inputs through the chain. Combinators that select a subset of the leaves adapt the arguments to that subset.
-//!
-//! # Numerics
-//!
-//! Use real floating-point parameters and gradients with matching leaf shapes. Per-leaf moments and norms use `f32`
-//! arithmetic for gradients of type `f32` or narrower (e.g., `bf16`) and `f64` for `f64` gradients.
-//! [`ClipByGlobalNorm`] accumulates its global norm in `f64` if any gradient leaf is `f64`. Most transformations return
-//! updates in the data types of the gradients. [`KeepParametersNonnegative`] and [`Lookahead`] can return wider updates
-//! so that applying them preserves the constraint or synchronizes the parameters.
-//!
-//! Initialization determines the storage type of each statistic from the parameters and any explicit storage settings.
-//! Each update preserves those types so that a compiled step can take the previous state as input. Step counts are
-//! rank-0 `i32` arrays that saturate at `i32::MAX`.
+//! An [`Optimizer`] defines the update rule. You keep the parameters and the state, so you can reuse one optimizer for
+//! independent runs. Call [`Optimizer::initialize`] once per run. On each step, pass the gradients, state and current
+//! parameters to [`Optimizer::update`]. It returns signed changes to add with [`apply_updates`] and the state to pass
+//! to the next step.
 //!
 //! # Example
 //!
-//! The following example minimizes the sum of `(x - 3)²` over the elements `x` of a vector with [`AdamW`], without
-//! weight decay.
+//! Start with `[0, 1]` and minimize the sum of `(x − 3)²` over the elements `x` of the vector. Both elements should
+//! approach `3`. We disable weight decay in [`AdamW`] so it does not pull the parameters back toward zero.
 //!
 //! ```rust
 //! use ryft_core::{Array, FillLike, Mul, Reduce, ReductionKind, Sub, differentiate_at};
@@ -82,6 +39,57 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! The first gradient is `[-6, -4]`. Why do both elements increase by about `0.1`? On the first step, Adam divides each
+//! gradient by approximately its own magnitude. Multiplying by the negative learning rate then gives two positive
+//! updates of about the same size. On later steps, Adam draws on the running estimates of the gradients and their
+//! squares in `next_state`. Initializing the state inside the loop would discard that history.
+//!
+//! # State
+//!
+//! The vector above is a single leaf. A model can also be a [`Parameterized`] structure with many leaves. In either
+//! case the updates follow the same paths as the parameters. The state is a separate structure that can hold several
+//! statistics for each parameter as well as counters shared by the whole model.
+//!
+//! For example, if your parameters include a field at `$.weights`, [`AdamWState`] stores its first moment at
+//! `$.adam.first_moments.weights`. [`Parameterized::named_parameters`] gives you these paths for checkpointing. To
+//! resume a run, restore the parameters and optimizer state together. A change in the parameter paths can cause
+//! [`OptimizerError::StructureMismatch`] on the next update.
+//!
+//! The same rule works with host [arrays](ryft_core::Array) and with tracers for differentiation or staging. A compiled
+//! training step can take the state as an input and return its successor as an output. Optimizers that create a step
+//! count use the first parameter leaf to determine its domain and placement. They need at least one leaf, even when
+//! [`Masked`] or [`Partition`] selects only part of the model.
+//!
+//! # Building Optimizers
+//!
+//! To change the update rule, start with a [named optimizer](optimizers) such as [`Sgd`] or [`Lbfgs`], or combine
+//! [transformations](transformations) with [`Chain`]. For example, [`ClipByGlobalNorm`] can bound the gradients before
+//! [`ScaleByAdam`] updates its moments. Finish with [`ScaleBySchedule::learning_rate`] to turn the result into a
+//! descent step. You can pass a constant `f64` or a [`Schedule`] from [`schedules`]. [`JoinedSchedule`] switches
+//! between schedules at step boundaries.
+//!
+//! Use [`combinators`] to choose which leaves a rule sees and [`wrappers`] to control when it runs. For example,
+//! [`MultiSteps`] can accumulate several batches of gradients before advancing the inner optimizer. [`ApplyIfFinite`]
+//! can skip steps with non-finite gradients. [`InjectLearningRate`] makes the learning rate part of the state.
+//!
+//! The example passes empty [`UpdateArguments`] because AdamW needs only the gradients, parameters and state. A line
+//! search also needs information about the objective. For example, [`ScaleByZoomLinesearch`] uses the current value and
+//! gradients and a function that evaluates both at trial parameters.
+//!
+//! # Numerics
+//!
+//! Use real floating-point arrays with matching shapes for each parameter and its gradient. Moments and norms generally
+//! use `f32` arithmetic for `f32` and narrower types such as `bf16`, and `f64` for `f64` inputs. [`ClipByGlobalNorm`]
+//! accumulates the global norm in `f64` if any gradient leaf has that type.
+//!
+//! Most transformations return updates in the gradient data type. [`KeepParametersNonnegative`] and [`Lookahead`] can
+//! return wider updates to preserve a constraint or synchronize parameters. [`apply_updates`] adds each update in the
+//! common data type and rounds the sum back to the parameter data type.
+//!
+//! Initialization chooses the storage type of each statistic from the parameters and any explicit storage settings.
+//! Updates preserve those types so that the next call to a compiled step can accept the state. Step counts are rank-0
+//! `i32` arrays that saturate at `i32::MAX`.
 
 pub mod combinators;
 mod macros;
@@ -136,8 +144,8 @@ use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
 
-/// Represents errors raised while configuring optimizers or computing their updates. Errors of the array operations
-/// that compute the updates and of the parameter structures that carry them are wrapped transparently.
+/// Errors from configuring an optimizer, initializing its state or computing an update. Array operations and parameter
+/// traversal preserve the underlying [`ProgramError`] or [`ParameterError`].
 #[derive(Error, Clone, Debug, PartialEq)]
 pub enum OptimizerError {
     #[error(transparent)]
@@ -156,69 +164,68 @@ pub enum OptimizerError {
     MissingArgument { message: String },
 }
 
-/// Array operations used by the built-in optimizers. In addition to [`ArrayOperations`] over [`ArrayType`], the
-/// [`Domain`](ryft_core::Value::Domain) must be able to [`Fill`] a rank-0 `i32` array. This lets an optimizer create a
-/// step count even when none of the parameters has that shape or data type.
+/// An array value that the built-in optimizers can update.
 ///
-/// The blanket implementation covers all values with those capabilities, including host [`Array`](ryft_core::Array)s
-/// and tracers for staging and differentiation. Generic callers can use this bound directly.
+/// In addition to [`ArrayOperations`] on [`ArrayType`], the value's [domain](ryft_core::Value::Domain) must support
+/// [`Fill`] for `i32`. This lets the optimizer create a rank-0 step count even if every parameter is a floating-point
+/// matrix.
+///
+/// The blanket implementation covers host [arrays](ryft_core::Array) and tracers for staging and differentiation. Use
+/// this bound in generic code that needs the same operations.
 pub trait OptimizerValue: ArrayOperations<Type = ArrayType, Domain: Fill<i32, Self>> {}
 
 impl<P: ArrayOperations<Type = ArrayType>> OptimizerValue for P where P::Domain: Fill<i32, P> {}
 
-/// A pure gradient transformation. [`Self::initialize`] creates the initial state for a parameter structure.
-/// [`Self::update`] maps gradients, the current state, the parameters, and optional [`UpdateArguments`] to updates and
-/// the next state. The optimizer stores the update rule, so callers can reuse it with independent states for different
-/// parameter structures.
+/// A rule that maps gradients to updates and carries state between steps.
 ///
-/// The caller adds the updates to the parameters with [`apply_updates`]. For example, gradient descent returns the
-/// gradient multiplied by the negative learning rate.
+/// Call [`Self::initialize`] once for each set of parameters. Pass the resulting state to [`Self::update`], then use
+/// the state it returns for the next step. Keeping the state separate from the rule lets you reuse an optimizer across
+/// independent runs. To take a step, add the final updates with [`apply_updates`]. For example, plain gradient descent
+/// returns the gradient multiplied by the negative learning rate.
 ///
-/// # State Threading
+/// # State and Parameters
 ///
-/// The caller passes the state returned by each update to the next one. This [`Parameterized`] structure has the same
-/// leaf type as the parameters. It can cross a compiled function boundary, participate in differentiation, and be
-/// checkpointed by path through [`Parameterized::named_parameters`]. Optimizers express decisions that depend on array
-/// values with operations such as selection so that a compiled step need not read values back to the host.
+/// [`Self::State`] depends on the type `S` of the parameters. Both are [`Parameterized`] structures with leaves of type
+/// `P`. The gradients must match the parameters in leaf order, paths and shapes. Statistics stored in an `S` follow the
+/// same paths within their field of the state, but their shapes can differ. For example, [`ScaleByFactoredRms`] can
+/// keep separate statistics for the rows and columns of a matrix.
 ///
-/// # State Structure
-///
-/// [`Self::State`] is generic over the parameter structure `S`. Per-leaf statistics stored as values of type `S`
-/// inherit the paths of the parameters. Gradients, parameters, and corresponding per-leaf statistics must have the same
-/// leaf paths in the same order. Each gradient must also have the shape of its parameter. Statistics may have different
-/// shapes, as in [`ScaleByFactoredRms`].
+/// You can differentiate through an update, pass the state into and out of a compiled function or checkpoint its leaves
+/// by path with [`Parameterized::named_parameters`]. The built-in rules use array operations such as selection for
+/// decisions that depend on array values. This lets a compiled step make those decisions without reading the values
+/// back to the host.
 pub trait Optimizer<P: Parameter> {
-    /// State threaded between updates for the parameter structure `S`. It is a [`Parameterized`] structure so that it
-    /// can cross compiled function boundaries and be checkpointed by path. Stateless optimizers use the unit type `()`,
-    /// which has no leaves, and stateful ones store their per-leaf statistics as values of type `S`.
+    /// The [`Parameterized`] state to carry between updates for parameters of type `S`. Stateless transformations use
+    /// `()`, which has no leaves. Stateful transformations can store a step count, statistics for each leaf or both.
     type State<S: Parameterized<P>>: Parameterized<P>;
 
-    /// Creates the initial state for `parameters`. Most statistics start at a constant with the shape of each
-    /// parameter. Some optimizers retain the parameter values themselves. For example, [`Prodigy`] measures changes
-    /// from the initial parameters, and [`ScheduleFree`] initializes its iterates with them.
+    /// Creates the initial state for `parameters`. Most statistics start at a constant. Some rules also need the
+    /// initial parameter values. [`Prodigy`] measures how far the parameters move from their starting point, and
+    /// [`ScheduleFree`] starts both iterates there.
     ///
     /// # Errors
     ///
-    /// Returns an [`OptimizerError`] when the state cannot be created for `parameters` (e.g., when a stateful optimizer
-    /// needs at least one leaf to create its step count from), or when the array operations that create it fail.
+    /// Returns [`OptimizerError::StructureMismatch`] if the optimizer needs a leaf to create its step count and
+    /// `parameters` is empty. Initialization can also fail if the optimizer does not support the shape or data type of
+    /// a parameter, or if an array operation fails.
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError>;
 
-    /// Transforms `gradients` into updates with the same structure and returns them together with the next state.
+    /// Returns `(updates, next_state)`. The updates have the same structure as `parameters`. Pass them to the next
+    /// transformation in a [`Chain`] or add them to the parameters with [`apply_updates`].
     ///
     /// # Parameters
     ///
-    ///   - `gradients`: Gradients (or the updates of a previous transformation in a chain) whose structure matches that
-    ///     of `parameters`.
-    ///   - `state`: State returned by [`Self::initialize`] or by the previous update for the same structure.
-    ///   - `parameters`: Current parameters, which some transformations read (e.g., weight decay).
-    ///   - `arguments`: Optional arguments that some transformations need (e.g., the value of the objective), which
-    ///     [`UpdateArguments::new`] leaves empty.
+    ///   - `gradients`: Gradients at the current parameters or the updates from the preceding transformation.
+    ///   - `state`: State from [`Self::initialize`] or the previous step with the same optimizer and parameter paths.
+    ///   - `parameters`: Current parameter values. Rules such as weight decay read them directly.
+    ///   - `arguments`: Extra inputs required by the rule, such as the objective value. Pass [`UpdateArguments::new`]
+    ///     if the rule needs none.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::StructureMismatch`] when leaf paths or corresponding gradient and parameter shapes
-    /// differ, [`OptimizerError::MissingArgument`] when a required argument is missing, and
-    /// [`OptimizerError::InvalidConfiguration`] for unsupported inputs. Array operations can also fail.
+    /// Returns [`OptimizerError::StructureMismatch`] for mismatched paths or gradient and parameter shapes,
+    /// [`OptimizerError::MissingArgument`] for a missing input and [`OptimizerError::InvalidConfiguration`] for
+    /// unsupported inputs. Array operations and caller-supplied functions can also fail.
     fn update<S: Parameterized<P>>(
         &self,
         gradients: S,
@@ -228,63 +235,67 @@ pub trait Optimizer<P: Parameter> {
     ) -> Result<(S, Self::State<S>), OptimizerError>;
 }
 
-/// Optional inputs to [`Optimizer::update`]. All inputs are borrowed. A transformation can request the current
-/// objective value, the original gradients, or a function that evaluates the objective at trial parameters. Since the
-/// optimizer cannot differentiate a function for an arbitrary leaf type, callers can also supply a function that
-/// returns both the value and the gradients at a trial point.
+/// Extra inputs that [`Optimizer::update`] borrows for one step. Start with [`Self::new`] and supply the inputs your
+/// optimizer needs.
 ///
-/// Transformations check for required inputs with [`Self::validate_value`], [`Self::validate_gradients`],
-/// [`Self::validate_objective`], and [`Self::validate_value_and_gradient_function`]. These functions return
-/// [`OptimizerError::MissingArgument`] for absent inputs. [`Chain`] forwards the arguments to both optimizers, while
-/// [`Masked`] adapts them to the selected leaves.
+/// For example, a line search in a [`Chain`] receives a search direction from the preceding transformation. To measure
+/// the slope along that direction, it also needs the original gradients. Pass them with [`Self::with_gradients`] and
+/// the current objective value with [`Self::with_value`]. For trial points, [`ScaleByBacktrackingLinesearch`] needs
+/// [`Self::with_objective`], while [`ScaleByZoomLinesearch`] needs [`Self::with_value_and_gradient_function`] to check
+/// curvature. The caller supplies the derivatives because an optimizer cannot differentiate an arbitrary function over
+/// `P`.
+///
+/// A chain passes the same arguments to each transformation. [`Masked`] restricts gradients to the selected leaves and
+/// holds the other parameters fixed during trial evaluations.
+///
+/// If you implement a transformation, request required inputs with [`Self::validate_value`],
+/// [`Self::validate_gradients`], [`Self::validate_objective`] or [`Self::validate_value_and_gradient_function`]. These
+/// functions report [`OptimizerError::MissingArgument`] if the caller omitted an input.
 pub struct UpdateArguments<'o, P, S> {
-    /// Value of the objective at the current parameters, which is a rank-0 array.
+    /// Rank-0 objective value at the current parameters.
     value: Option<&'o P>,
 
-    /// Gradients of the objective at the current parameters, which may differ from the gradients that a transformation
-    /// receives (e.g., in a chain, where a transformation receives the updates of the previous one).
+    /// Original gradients, even if an earlier transformation has changed the direction of the step.
     gradients: Option<&'o S>,
 
-    /// Function that evaluates the objective at other parameters (e.g., for line searches) and returns a rank-0 array.
+    /// Evaluates the objective at trial parameters and returns a rank-0 array.
     objective: Option<&'o dyn Fn(&S) -> Result<P, OptimizerError>>,
 
-    /// Function that evaluates the objective and its gradients at other parameters (e.g., for line searches that check
-    /// the curvature condition) and returns a rank-0 array and gradients with the structure of the parameters.
+    /// Returns the rank-0 objective value and a gradient for each trial parameter.
     value_and_gradient_function: Option<&'o dyn Fn(&S) -> Result<(P, S), OptimizerError>>,
 }
 
 impl<'o, P, S> UpdateArguments<'o, P, S> {
-    /// Creates new [`UpdateArguments`] without any arguments, which is what optimizers that need no arguments are
-    /// updated with.
+    /// Creates an empty set of arguments. Use this for rules such as [`AdamW`] that need no extra inputs.
     #[inline]
     pub fn new() -> Self {
         Self { value: None, gradients: None, objective: None, value_and_gradient_function: None }
     }
 
-    /// Returns these arguments with `value` as the value of the objective at the current parameters.
+    /// Supplies the rank-0 floating-point objective value at the current parameters.
     #[inline]
     pub fn with_value(mut self, value: &'o P) -> Self {
         self.value = Some(value);
         self
     }
 
-    /// Returns these arguments with `gradients` as the gradients of the objective at the current parameters.
+    /// Supplies the gradients at the current parameters before any transformation in a [`Chain`] modifies them.
     #[inline]
     pub fn with_gradients(mut self, gradients: &'o S) -> Self {
         self.gradients = Some(gradients);
         self
     }
 
-    /// Returns these arguments with `objective` as the function that evaluates the objective at other parameters.
+    /// Supplies a function that evaluates the objective at trial parameters and returns a rank-0 floating-point array.
     #[inline]
     pub fn with_objective(mut self, objective: &'o dyn Fn(&S) -> Result<P, OptimizerError>) -> Self {
         self.objective = Some(objective);
         self
     }
 
-    /// Returns these arguments with `value_and_gradient_function` to evaluate the objective and its gradients at trial
-    /// parameters. The function returns a scalar value and a gradient for each parameter, as in
-    /// `differentiate_at(...).value_and_gradient(...)`.
+    /// Supplies a function that evaluates the objective and its gradients at trial parameters. Return a scalar value
+    /// and a gradient for each parameter, as in [`differentiate_at`](ryft_core::differentiate_at) followed by
+    /// `value_and_gradient`.
     #[inline]
     pub fn with_value_and_gradient_function(
         mut self,
@@ -294,31 +305,31 @@ impl<'o, P, S> UpdateArguments<'o, P, S> {
         self
     }
 
-    /// Returns the value of the objective at the current parameters, if it was provided.
+    /// Returns the current objective value, or `None` if the caller omitted it.
     #[inline]
     pub fn value(&self) -> Option<&'o P> {
         self.value
     }
 
-    /// Returns the gradients of the objective at the current parameters, if they were provided.
+    /// Returns the original gradients, or `None` if the caller omitted them.
     #[inline]
     pub fn gradients(&self) -> Option<&'o S> {
         self.gradients
     }
 
-    /// Returns the function that evaluates the objective at other parameters, if it was provided.
+    /// Returns the function for evaluating trial parameters, or `None` if the caller omitted it.
     #[inline]
     pub fn objective(&self) -> Option<&'o dyn Fn(&S) -> Result<P, OptimizerError>> {
         self.objective
     }
 
-    /// Returns the function that evaluates the objective and its gradients at other parameters, if it was provided.
+    /// Returns the function for evaluating the objective and gradients together, or `None` if the caller omitted it.
     #[inline]
     pub fn value_and_gradient_function(&self) -> Option<&'o dyn Fn(&S) -> Result<(P, S), OptimizerError>> {
         self.value_and_gradient_function
     }
 
-    /// Returns the value of the objective at the current parameters, which `optimizer` requires.
+    /// Checks that the current objective value is a floating-point scalar and returns a reference to it.
     ///
     /// # Errors
     ///
@@ -333,7 +344,7 @@ impl<'o, P, S> UpdateArguments<'o, P, S> {
         Ok(value)
     }
 
-    /// Returns the gradients of the objective at the current parameters, which `optimizer` requires.
+    /// Returns the original gradients. The optimizer must check their structure against the parameters.
     ///
     /// # Errors
     ///
@@ -342,7 +353,7 @@ impl<'o, P, S> UpdateArguments<'o, P, S> {
         self.gradients.ok_or_else(|| missing_argument(optimizer, "gradients"))
     }
 
-    /// Returns the function that evaluates the objective at other parameters, which `optimizer` requires.
+    /// Requires a function that evaluates the objective at trial parameters. Returns the function without calling it.
     ///
     /// # Errors
     ///
@@ -354,8 +365,8 @@ impl<'o, P, S> UpdateArguments<'o, P, S> {
         self.objective.ok_or_else(|| missing_argument(optimizer, "objective"))
     }
 
-    /// Returns the function that evaluates the objective and its gradients at other parameters, which `optimizer`
-    /// requires.
+    /// Requires a function that computes both the value and the gradients at trial parameters. Returns the function
+    /// without calling it.
     ///
     /// # Errors
     ///

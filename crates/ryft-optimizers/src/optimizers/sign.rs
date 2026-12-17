@@ -1,4 +1,11 @@
-//! Optimizers that follow the signs of the gradients or of their moments: sign SGD and Signum, Lion, and Rprop.
+//! Choose a descent direction from gradient signs, then decide how far to move.
+//!
+//! [`SignSgd`] takes a step of the scheduled size wherever the gradient is nonzero. With momentum it takes the sign of
+//! a moving average, so an isolated change of sign can leave the direction unchanged. [`Lion`] lets you control how
+//! much history shapes the current direction separately from how much carries over to the next step.
+//!
+//! [`Rprop`] adapts a separate step size for each element. It stores the first step and waits for the next gradient
+//! before applying it. A sign reversal cancels the pending step.
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
@@ -12,54 +19,55 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`SignSgd`] for the parameter structure `S`, which holds the state of its momentum (one element for
-    /// Signum and none for sign SGD) and the step count of its learning rate schedule.
+    /// [`SignSgd`] tracks the learning rate schedule and, for Signum, a moving average of the gradients.
+    ///
+    /// Keep the momentum setting consistent when restoring state. Switching between sign SGD and Signum changes which
+    /// leaves the optimizer expects in the state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SignSgdState<P, S> with family SignSgdStateFamily {
-        /// State of the [`Ema`] transformation of the momentum, which has one element with momentum and none without.
+        /// One [`Ema`] state for Signum or an empty vector for sign SGD.
         momentum: Vec<EmaState<P, S>>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> SignSgdState<P, S> {
-    /// Returns the state of the [`Ema`] transformation of the momentum, if the optimizer has momentum.
+    /// Returns the [`Ema`] state for Signum or [`None`] for sign SGD.
     #[inline]
     pub fn momentum(&self) -> Option<&EmaState<P, S>> {
         self.momentum.first()
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Sign SGD of [Bernstein et al. (2018)](https://arxiv.org/abs/1802.04434), which descends along the signs of the
-/// gradients. Without momentum its update is
+/// Sign SGD uses the sign of each gradient element to choose the direction of a step. The learning rate determines its
+/// magnitude, so two positive gradients of different sizes produce the same update.
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `ηₜ` the value of the learning rate [`Schedule`] at `t − 1`.
+/// [`ScaleBySign`] maps each real element to `−1`, `0`, or `1` and preserves NaNs. [`ScaleBySchedule::learning_rate`]
+/// multiplies the result by `−ηₜ` to give the update `uₜ` in `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// uₜ = −ηₜ · sign(gₜ)
 /// ```
 ///
-/// and with momentum (i.e., Signum) it is
+/// [`Self::with_momentum`] selects Signum. An [`Ema`] with decay `β` and no bias correction averages the gradients
+/// before taking their signs. The average starts at `m₀ = 0`. A zero gradient can still produce a nonzero update while
+/// the average retains a previous gradient.
 ///
 /// ```text
 /// mₜ = β · mₜ₋₁ + (1 − β) · gₜ
 /// uₜ = −ηₜ · sign(mₜ)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at `t
-/// − 1`. The momentum `mₜ` starts at zero and decays with the rate `β`. The function `sign` maps each real element to
-/// `−1`, `0`, or `1` and preserves NaNs. All operations are element-wise.
-///
-/// By default, the optimizer chains [`ScaleBySign`] and [`ScaleBySchedule::learning_rate`] without momentum.
-/// [`Self::with_momentum`] sets `β` (e.g., `0.9` for Signum) and prepends an [`Ema`] without bias correction.
-/// [`Self::with_accumulator_data_type`] only changes the data type in which `mₜ` is stored.
+/// [`Self::with_accumulator_data_type`] controls the storage precision of `mₜ`.
 ///
 /// # References
 ///
@@ -67,19 +75,18 @@ impl<P: Parameter, S> SignSgdState<P, S> {
 ///     Problems](https://arxiv.org/abs/1802.04434).
 #[derive(Clone, Debug)]
 pub struct SignSgd<Sc: Schedule> {
-    /// Decay of the momentum, or [`None`] without momentum.
+    /// Weight of the previous gradient average, or [`None`] for sign SGD.
     momentum: Option<f64>,
 
-    /// Data type in which the momentum is stored, or [`None`] for the statistic data type of each leaf.
+    /// Storage type for the moving average. [`None`] uses the default precision for each parameter leaf.
     accumulator_data_type: Option<DataType>,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> SignSgd<Sc> {
-    /// Creates a new [`SignSgd`] without momentum with the learning rate schedule `learning_rate` (e.g., an `f64` for a
-    /// constant learning rate).
+    /// Creates [`SignSgd`] without momentum. Pass a learning rate [`Schedule`] or an `f64` for a constant rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             momentum: None,
@@ -88,31 +95,34 @@ impl<Sc: Schedule> SignSgd<Sc> {
         }
     }
 
-    /// Returns this optimizer with the momentum decay `momentum`, which turns it into Signum.
+    /// Selects Signum. Each step retains a fraction `momentum` of the previous average and gives the current gradient
+    /// weight `1 − momentum`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `momentum` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `momentum` is not in `[0, 1)`.
     pub fn with_momentum(mut self, momentum: f64) -> Result<Self, OptimizerError> {
         validate_decay_rate("momentum", momentum)?;
         self.momentum = Some(momentum);
         Ok(self)
     }
 
-    /// Returns this optimizer with its momentum stored in `data_type` (refer to [`Ema::with_accumulator_data_type`]).
+    /// Stores the gradient average in `data_type` between steps. By default, `F64` parameters use `F64` storage and all
+    /// others use `F32`. This setting takes effect only when [`Self::with_momentum`] enables Signum. See
+    /// [`Ema::with_accumulator_data_type`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a floating-point data type.
     pub fn with_accumulator_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         validate_floating_point("accumulator_data_type", data_type)?;
         self.accumulator_data_type = Some(data_type);
         Ok(self)
     }
 
-    /// Returns the [`Ema`] transformation of the momentum of this optimizer, if it has momentum.
+    /// Returns the [`Ema`] configuration for Signum or [`None`] for sign SGD.
     pub fn momentum(&self) -> Option<Ema> {
-        // The configuration was validated by the builder functions, so the moving average can be built directly.
+        // Both builders validate their inputs, so the decay and storage type already satisfy the requirements of `Ema`.
         self.momentum.map(|momentum| {
             let ema = Ema::new(momentum).unwrap().with_debias(false);
             match self.accumulator_data_type {
@@ -122,7 +132,7 @@ impl<Sc: Schedule> SignSgd<Sc> {
         })
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -166,34 +176,40 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for SignSgd<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Lion`] for the parameter structure `S`, which holds the state of its [`ScaleByLion`] transformation
-    /// and the step count of its learning rate schedule. Weight decay is stateless.
+    /// [`Lion`] tracks momentum for each parameter element and a step count for the learning rate schedule. Weight
+    /// decay needs no additional state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LionState<P, S> with family LionStateFamily {
-        /// State of the [`ScaleByLion`] transformation of the optimizer.
+        /// Momentum and step count for [`ScaleByLion`].
         lion: ScaleByLionState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for the learning rate [`Schedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> LionState<P, S> {
-    /// Returns the state of the [`ScaleByLion`] transformation of the optimizer.
+    /// Returns the momentum and step count tracked by [`ScaleByLion`].
     #[inline]
     pub fn lion(&self) -> &ScaleByLionState<P, S> {
         &self.lion
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state. Its count selects the learning rate for the next step.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Lion optimizer of [Chen et al. (2023)](https://arxiv.org/abs/2302.06675), which descends along the sign of an
-/// interpolation between the gradient and its momentum. Its update is
+/// Lion combines the current gradient and the previous momentum twice. The first combination determines the direction
+/// of the current step. The second becomes the momentum for the next step. Both read the same previous value, so
+/// changing `β₁` changes the direction without changing what the optimizer remembers.
+///
+/// At step `t ≥ 1`, `gₜ` is the gradient at `θₜ₋₁` and `ηₜ` is the value of the learning rate [`Schedule`] at `t − 1`.
+/// [`ScaleByLion`] computes the direction `cₜ` and the new momentum `mₜ` element by element, starting with `m₀ = 0`.
+/// [`AddDecayedWeights`] adds decoupled weight decay at rate `λ`. [`ScaleBySchedule::learning_rate`] then scales both
+/// terms to give the update `uₜ` in `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// cₜ = sign(β₁ · mₜ₋₁ + (1 − β₁) · gₜ)
@@ -201,36 +217,30 @@ impl<P: Parameter, S> LionState<P, S> {
 /// uₜ = −ηₜ · (cₜ + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The momentum `mₜ` starts at zero and decays with the rate `β₂`,
-/// `β₁` is the interpolation coefficient of the update, which reads the momentum before it is updated, and `λ` is the
-/// rate of the decoupled weight decay. All operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ = 0.99`, and
-/// `λ = 1e-3`, with [`LionMode::Hard`]. [`Self::with_mode`] replaces the sign of the interpolation `x` with `tanh(κ ·
-/// x)` for the sharpness `κ` of [`LionMode::Smooth`], or with `x` itself where `|x| < 1` and `sign(x)` elsewhere for
-/// [`LionMode::Refined`]. [`Self::with_weight_decay_mask`] restricts the weight decay to the leaves that the mask
-/// selects, and [`Self::with_first_moment_data_type`] only changes the data type in which `mₜ` is stored.
+/// The defaults are `β₁ = 0.9`, `β₂ = 0.99`, `λ = 1e-3`, and [`LionMode::Hard`]. [`Self::with_weight_decay_mask`]
+/// selects which leaves decay. [`Self::with_first_moment_data_type`] sets the storage precision of `mₜ`.
 ///
-/// It is the chain of [`ScaleByLion`], [`AddDecayedWeights`], and [`ScaleBySchedule::learning_rate`].
+/// [`Self::with_mode`] changes how Lion maps the first combination `x` to `cₜ`. [`LionMode::Smooth`] uses `tanh(κ · x)`
+/// with sharpness `κ`. [`LionMode::Refined`] keeps `x` when `|x| < 1` and uses `sign(x)` elsewhere.
 ///
 /// # References
 ///
 ///   - Chen et al. (2023). [Symbolic Discovery of Optimization Algorithms](https://arxiv.org/abs/2302.06675).
 #[derive(Clone, Debug)]
 pub struct Lion<Sc: Schedule> {
-    /// Transformation that rescales the gradients.
+    /// Combines the current gradient with the previous momentum to choose a direction.
     lion: ScaleByLion,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients.
+    /// Adds weight decay after rescaling and before applying the learning rate.
     weight_decay: AddDecayedWeights,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the update by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Lion<Sc> {
-    /// Creates a new [`Lion`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Lion`] with the given learning rate [`Schedule`] and weight decay of `1e-3`. Pass an `f64` for a
+    /// constant learning rate.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             lion: ScaleByLion::new(),
@@ -239,61 +249,62 @@ impl<Sc: Schedule> Lion<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the interpolation rate between the gradient and its momentum (refer to
-    /// [`ScaleByLion::with_beta1`]).
+    /// Sets the weight of the previous momentum in the current direction. [`ScaleByLion::with_beta1`] gives the
+    /// gradient the remaining weight `1 − beta1`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta1` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta1` is not in `[0, 1)`.
     pub fn with_beta1(mut self, beta1: f64) -> Result<Self, OptimizerError> {
         self.lion = self.lion.with_beta1(beta1)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay rate of the momentum (refer to [`ScaleByLion::with_beta2`]).
+    /// Sets how much momentum carries over to the next step. [`ScaleByLion::with_beta2`] gives the current gradient
+    /// weight `1 − beta2`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta2` is not in `[0, 1)`.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `beta2` is not in `[0, 1)`.
     pub fn with_beta2(mut self, beta2: f64) -> Result<Self, OptimizerError> {
         self.lion = self.lion.with_beta2(beta2)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with its first moments stored in `data_type` (refer to
-    /// [`ScaleByLion::with_first_moment_data_type`]).
+    /// Stores the momentum in `data_type` between steps. [`ScaleByLion::with_first_moment_data_type`] leaves the
+    /// precision of the current calculation unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `data_type` is not a floating-point data type.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `data_type` is not a floating-point data type.
     pub fn with_first_moment_data_type(mut self, data_type: DataType) -> Result<Self, OptimizerError> {
         self.lion = self.lion.with_first_moment_data_type(data_type)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mode` as the function that maps the interpolation of the gradient and its momentum
-    /// to the update (refer to [`ScaleByLion::with_mode`]).
+    /// Selects how Lion converts the weighted combination of momentum and gradient into a direction. The default is
+    /// [`LionMode::Hard`]. See [`ScaleByLion::with_mode`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when the sharpness of [`LionMode::Smooth`] is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if the sharpness of [`LionMode::Smooth`] is not finite.
     pub fn with_mode(mut self, mode: LionMode) -> Result<Self, OptimizerError> {
         self.lion = self.lion.with_mode(mode)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the decoupled weight decay rate and keeps the current mask. The learning rate scales the decay term.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `weight_decay` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `weight_decay` is not finite.
     pub fn with_weight_decay(mut self, weight_decay: f64) -> Result<Self, OptimizerError> {
         self.weight_decay = self.weight_decay.with_rate(weight_decay)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Applies weight decay only to leaves whose [`ParameterPath`] satisfies `mask`. Other leaves still receive
+    /// gradient updates. See [`AddDecayedWeights::with_mask`].
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -302,19 +313,19 @@ impl<Sc: Schedule> Lion<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByLion`] transformation of this optimizer, which holds its rescaling hyperparameters.
+    /// Returns the [`ScaleByLion`] settings for momentum and direction.
     #[inline]
     pub fn lion(&self) -> &ScaleByLion {
         &self.lion
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, which holds its weight decay rate and mask.
+    /// Returns the [`AddDecayedWeights`] configuration, including the rate and mask.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`], which starts at step zero.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -346,26 +357,32 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lion<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Rprop`] for the parameter structure `S`, which holds the state of its [`ScaleByRprop`]
-    /// transformation.
+    /// The step sizes and pending signed steps that [`Rprop`] keeps for each parameter element.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct RpropState<P, S> with family RpropStateFamily {
-        /// State of the [`ScaleByRprop`] transformation of the optimizer.
+        /// Per-element state of [`ScaleByRprop`].
         rprop: ScaleByRpropState<P, S>,
     }
 }
 
 impl<P: Parameter, S> RpropState<P, S> {
-    /// Returns the state of the [`ScaleByRprop`] transformation of the optimizer.
+    /// Returns the step sizes and pending signed steps tracked by [`ScaleByRprop`].
     #[inline]
     pub fn rprop(&self) -> &ScaleByRpropState<P, S> {
         &self.rprop
     }
 }
 
-/// Resilient backpropagation (Rprop) of [Riedmiller and Braun (1993)](https://doi.org/10.1109/ICNN.1993.298623), based
-/// on the iRprop− variant of [Igel and Hüsken (2003)](https://doi.org/10.1016/S0925-2312(01)00700-7). It adapts a step
-/// size per element from the signs of consecutive gradients. Its update is
+/// Resilient backpropagation (Rprop) adapts the step size of each parameter element to changes in gradient sign. It
+/// uses the learning rate only to initialize the step sizes, so it takes a constant `η` in place of a [`Schedule`].
+///
+/// Ryft follows the iRprop− variant of Igel and Hüsken with a one-step delay. [`ScaleByRprop`] holds the signed step
+/// `dₜ` until the next gradient arrives. If that gradient points in the opposite direction, Rprop discards the pending
+/// step and clears the stored direction. Otherwise [`Scale`] negates the pending step to produce the update. The first
+/// update is zero because `d₀ = 0`.
+///
+/// At step `t ≥ 1`, `gₜ` is the gradient at `θₜ₋₁` and `uₜ` is the update in `θₜ = θₜ₋₁ + uₜ`. Each element starts with
+/// `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`.
 ///
 /// ```text
 /// pₜ = gₜ · dₜ₋₁
@@ -378,17 +395,9 @@ impl<P: Parameter, S> RpropState<P, S> {
 /// uₜ = −dₜ₋₁                         otherwise
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them. The initial step size is the constant learning rate `η` clipped to the configured
-/// bounds (i.e., `s₀ = clip(η, sₘᵢₙ, sₘₐₓ)`). A nonzero product `pₜ` scales each step size by the growth factor `η₊` or
-/// the shrinkage factor `η₋` and clips the result to the same bounds. A zero product keeps the previous step size. All
-/// operations are element-wise. The defaults are `η₋ = 0.5`, `η₊ = 1.2`, `sₘᵢₙ = 1e-6`, and `sₘₐₓ = 50`.
-///
-/// The stored step `dₜ` starts at zero and resets to zero where the gradient changes sign. This implementation applies
-/// the previous step `dₜ₋₁` where `pₜ ≥ 0`, so its updates lag those in the paper by one step and the first update is
-/// zero. The learning rate is fixed and cannot be a [`Schedule`].
-///
-/// It is the chain of [`ScaleByRprop`] and [`Scale`] with the factor `−1`.
+/// By default, matching signs grow the step size by `η₊ = 1.2` and opposite signs shrink it by `η₋ = 0.5`. Both changes
+/// respect the bounds `sₘᵢₙ = 1e-6` and `sₘₐₓ = 50`. A zero product leaves the size unchanged. In particular, a zero
+/// gradient still applies a pending step and stores zero for the next step.
 ///
 /// # References
 ///
@@ -398,48 +407,48 @@ impl<P: Parameter, S> RpropState<P, S> {
 ///     algorithms](https://doi.org/10.1016/S0925-2312(01)00700-7).
 #[derive(Clone, Debug)]
 pub struct Rprop {
-    /// Transformation that adapts the step sizes from the signs of consecutive gradients.
+    /// Adapts each step size and retains the signed step for the next gradient.
     rprop: ScaleByRprop,
 }
 
 impl Rprop {
-    /// Creates a new [`Rprop`] with the defaults of [`ScaleByRprop`]. The initial step size is `learning_rate` clipped
-    /// to the configured bounds.
+    /// Creates [`Rprop`] with the defaults of [`ScaleByRprop`]. Initialization clips `learning_rate` to the step size
+    /// bounds, so even zero gives a positive initial size with the default lower bound.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `learning_rate` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `learning_rate` is negative or not finite.
     pub fn new(learning_rate: f64) -> Result<Self, OptimizerError> {
         Ok(Self { rprop: ScaleByRprop::new(learning_rate)? })
     }
 
-    /// Returns this optimizer with `eta_minus` as the factor by which its step sizes shrink.
+    /// Sets the factor applied to a step size on a sign reversal. Use a value below one to shrink the step.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `eta_minus` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_minus` is not positive and finite.
     pub fn with_eta_minus(mut self, eta_minus: f64) -> Result<Self, OptimizerError> {
         self.rprop = self.rprop.with_eta_minus(eta_minus)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with `eta_plus` as the factor by which its step sizes grow.
+    /// Sets the factor applied to a step size when signs agree. Use a value above one to grow the step.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `eta_plus` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `eta_plus` is not positive and finite.
     pub fn with_eta_plus(mut self, eta_plus: f64) -> Result<Self, OptimizerError> {
         self.rprop = self.rprop.with_eta_plus(eta_plus)?;
         Ok(self)
     }
 
-    /// Returns this optimizer with all step sizes, including the initial one, clipped to `[minimum_step_size,
-    /// maximum_step_size]`.
+    /// Clips each step size, including the initial size, to the inclusive bounds set by
+    /// [`ScaleByRprop::with_step_size_bounds`].
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] under the conditions of
-    /// [`ScaleByRprop::with_step_size_bounds`].
+    /// Returns [`OptimizerError::InvalidConfiguration`] if either bound is negative or nonfinite, or if
+    /// `minimum_step_size` exceeds `maximum_step_size`.
     pub fn with_step_size_bounds(
         mut self,
         minimum_step_size: f64,
@@ -449,7 +458,7 @@ impl Rprop {
         Ok(self)
     }
 
-    /// Returns the [`ScaleByRprop`] transformation of this optimizer.
+    /// Returns the initial step size, factors, and bounds configured on [`ScaleByRprop`].
     #[inline]
     pub fn rprop(&self) -> &ScaleByRprop {
         &self.rprop
@@ -533,14 +542,14 @@ mod tests {
 
     #[test]
     fn test_sign_sgd_update() {
-        // Sign SGD scales the signs of the gradients by `-0.5`.
+        // The second gradient has a zero component, so sign SGD leaves that component unchanged.
         let gradients: [&[f32]; 2] = [&[2.0, -1.0], &[-3.0, 0.0]];
         assert_eq!(
             vector_updates(&SignSgd::new(0.5f64), &[0.0, 0.0], &gradients),
             vec![vec![-0.5, 0.5], vec![0.5, -0.0],],
         );
 
-        // Signum with the momentum `0.5` takes the signs of the averages `[1, -0.5]` and `[-1, -0.25]`.
+        // With decay `0.5`, the averages are `[1, -0.5]` and `[-1, -0.25]`. Signum still moves the second component.
         let optimizer = SignSgd::new(0.5f64).with_momentum(0.5).unwrap();
         let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &gradients);
         assert_eq!(updates, vec![vec![-0.5, 0.5], vec![0.5, 0.5]]);
@@ -641,8 +650,8 @@ mod tests {
 
     #[test]
     fn test_lion_update() {
-        // Without weight decay, the Lion updates `[1, -1]` and `[1, 0]` of the transformation tests are scaled by
-        // `-0.5`, and the weight decay `0.5` adds `0.5 · [2, 2]` before the learning rate.
+        // Lion scales the directions `[1, -1]` and `[1, 0]` by `-0.5`. Decay adds `0.5 · [2, 2]` before scaling, which
+        // cancels the second component of the first direction.
         let optimizer =
             Lion::new(0.5f64).with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_weight_decay(0.0).unwrap();
         let gradients: [&[f32]; 2] = [&[2.0, -0.5], &[-0.5, 0.25]];
@@ -756,7 +765,7 @@ mod tests {
 
     #[test]
     fn test_rprop_update() {
-        // The first emitted step negates the stored step, already clipped to the maximum at initialization.
+        // The first update is zero. The second applies the stored step, which initialization clipped to `0.1`.
         let optimizer = Rprop::new(1.0).unwrap().with_step_size_bounds(0.05, 0.1).unwrap();
         let gradients: [&[f32]; 2] = [&[1.0, -1.0], &[1.0, -1.0]];
         let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &gradients);

@@ -12,8 +12,9 @@
 //! example, the object store writer buffers up to 64 MiB and uploads larger files one part at a time. Finishing the
 //! writer publishes that one object.
 //!
-//! If [`FileSystem::supports_shared_writes`] returns `true`, separate processes can fill disjoint byte ranges of a new
-//! file. Each process must finish its own writer. Object stores require a single writer per object.
+//! If [`FileSystem::supports_shared_writes`] returns `true`, each process can open its own [`SeekableFileWriter`] with
+//! [`FileSystem::shared_writer`]. Assign each process a separate byte range and have it finish its own writer. Object
+//! stores require a single writer per object.
 //!
 //! After all writers finish, [`Context::save_checkpointables`](crate::Context::save_checkpointables) publishes the
 //! checkpoint. The default [`Atomicity`](crate::Atomicity) mode depends on [`FileSystem::supports_atomic_renames`].
@@ -117,256 +118,20 @@ pub trait FileSystem: Debug + Send + Sync {
     /// confirms that the file is complete.
     fn writer(&self, path: &Path) -> Result<Box<dyn FileWriter>, CheckpointError>;
 
-    /// Opens or creates a file without truncating it. Each writer has an independent cursor. Assign disjoint byte
-    /// ranges to the writers and finish all of them before publishing the file.
+    /// Opens or creates a file without truncating it. Each call returns a [`SeekableFileWriter`] with an independent
+    /// cursor, so one process can seek without changing where another process writes.
+    ///
+    /// Give each writer disjoint byte ranges and call [`FileWriter::finish`] on every writer before publishing the
+    /// checkpoint. Use [`Self::supports_shared_writes`] to check whether the file system supports this access pattern.
     ///
     /// # Errors
     ///
     /// Returns [`CheckpointError::Io`] if this file system does not support shared writes or opening the file fails.
-    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
         Err(CheckpointError::Io {
             path: path.display().to_string(),
             message: "the file system does not support shared writes".to_string(),
         })
-    }
-}
-
-/// Streams bytes to one file on a [`FileSystem`]. Call [`Self::finish`] after the last write, even if you have already
-/// flushed the writer. Dropping an unfinished writer can leave a partial local file or discard an unpublished upload.
-pub trait FileWriter: Send + Write {
-    /// Consumes the writer and completes the file. Local writers flush and synchronize the file. Object store writers
-    /// publish the buffered object or complete the multipart upload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::Io`] if completing the file fails or [`CheckpointError::Recovery`] if cleanup also
-    /// fails.
-    fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
-}
-
-/// A [`FileWriter`] with its own seek position. Seeking changes only this writer's cursor. Callers must keep writes
-/// from different cursors disjoint.
-pub trait SharedFileWriter: FileWriter + Seek {}
-
-impl<W: FileWriter + Seek> SharedFileWriter for W {}
-
-/// Pairs a file or directory path with the [`FileSystem`] that interprets it.
-///
-/// Clones share the same file system. Equality requires both equal paths and the same file system instance, even if two
-/// instances point at the same storage. Conversions from [`Path`], [`PathBuf`] and string slices all use the shared
-/// local instance.
-#[derive(Clone)]
-pub struct CheckpointPath {
-    /// File system that the path belongs to.
-    filesystem: Arc<dyn FileSystem>,
-
-    /// Path within the file system.
-    path: PathBuf,
-}
-
-impl CheckpointPath {
-    /// Pairs `path` with `filesystem` without checking whether the file or directory exists.
-    #[inline]
-    pub fn new<P: Into<PathBuf>>(filesystem: Arc<dyn FileSystem>, path: P) -> Self {
-        Self { filesystem, path: path.into() }
-    }
-
-    /// Pairs `path` with the same [`LocalFileSystem`] that local path conversions use.
-    #[inline]
-    pub fn local<P: Into<PathBuf>>(path: P) -> Self {
-        Self::new(LOCAL_FILE_SYSTEM.clone(), path)
-    }
-
-    /// Returns the path within the file system.
-    #[inline]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Returns the file system that the path belongs to.
-    #[inline]
-    pub fn filesystem(&self) -> &Arc<dyn FileSystem> {
-        &self.filesystem
-    }
-
-    /// Joins `name` to this path using [`Path::join`] and keeps the same file system. Use a relative name to address a
-    /// child. An absolute path replaces the base path.
-    #[inline]
-    pub fn join<P: AsRef<Path>>(&self, name: P) -> Self {
-        Self { filesystem: self.filesystem.clone(), path: self.path.join(name) }
-    }
-
-    /// Returns the final file or directory name. Returns [`None`] for a path without a final name or a name that is not
-    /// valid Unicode.
-    #[inline]
-    pub fn file_name(&self) -> Option<&str> {
-        self.path.file_name().and_then(|name| name.to_str())
-    }
-
-    /// Returns the parent on the same file system, or [`None`] if there is no parent. A single relative name has the
-    /// empty path as its parent.
-    #[inline]
-    pub fn parent(&self) -> Option<Self> {
-        self.path
-            .parent()
-            .map(|parent| Self { filesystem: self.filesystem.clone(), path: parent.to_path_buf() })
-    }
-
-    /// Checks whether a [file or directory exists](FileSystem::exists) at this path.
-    #[inline]
-    pub fn exists(&self) -> Result<bool, CheckpointError> {
-        self.filesystem.exists(&self.path)
-    }
-
-    /// Checks whether this path [identifies a directory](FileSystem::is_directory), including a prefix with descendants
-    /// on an object store.
-    #[inline]
-    pub fn is_directory(&self) -> Result<bool, CheckpointError> {
-        self.filesystem.is_directory(&self.path)
-    }
-
-    /// Returns the [sorted names](FileSystem::list) of this directory's immediate children. Pass a name to
-    /// [`Self::join`] to obtain the child's path.
-    #[inline]
-    pub fn list(&self) -> Result<Vec<String>, CheckpointError> {
-        self.filesystem.list(&self.path)
-    }
-
-    /// [Creates this directory](FileSystem::create_directory) and any missing ancestors. On an object store, a new
-    /// directory becomes visible once you write a file below it.
-    #[inline]
-    pub fn create_directory(&self) -> Result<(), CheckpointError> {
-        self.filesystem.create_directory(&self.path)
-    }
-
-    /// [Removes](FileSystem::remove) this file or the entire directory tree. To remove checkpoint markers before
-    /// deleting arrays, use [`CheckpointPath::remove_checkpoint`](crate::CheckpointPath::remove_checkpoint).
-    #[inline]
-    pub fn remove(&self) -> Result<(), CheckpointError> {
-        self.filesystem.remove(&self.path)
-    }
-
-    /// Moves this file or directory tree to an unused path `to` on the same file system instance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidArgument`] if the paths use different file system instances. Otherwise
-    /// propagates errors from [`FileSystem::rename`].
-    pub fn rename(&self, to: &CheckpointPath) -> Result<(), CheckpointError> {
-        if !Arc::ptr_eq(&self.filesystem, &to.filesystem) {
-            return Err(CheckpointError::InvalidArgument {
-                message: format!("cannot rename `{self}` to `{to}` on another file system"),
-            });
-        }
-        self.filesystem.rename(&self.path, &to.path)
-    }
-
-    /// [Reads the whole file](FileSystem::read) into memory.
-    #[inline]
-    pub fn read(&self) -> Result<Vec<u8>, CheckpointError> {
-        self.filesystem.read(&self.path)
-    }
-
-    /// Reads [exactly the requested bytes](FileSystem::read_range). The end of `range` is exclusive and may equal the
-    /// file size.
-    #[inline]
-    pub fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
-        self.filesystem.read_range(&self.path, range)
-    }
-
-    /// [Fills `buffer`](FileSystem::read_range_into) starting at byte `offset` of this file. An error can leave the
-    /// buffer partially filled.
-    #[inline]
-    pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
-        self.filesystem.read_range_into(&self.path, offset, buffer)
-    }
-
-    /// Returns the [current file size](FileSystem::size) in bytes.
-    #[inline]
-    pub fn size(&self) -> Result<u64, CheckpointError> {
-        self.filesystem.size(&self.path)
-    }
-
-    /// [Creates or replaces](FileSystem::write) this file with `bytes`. Create the parent directory first on a local
-    /// file system.
-    #[inline]
-    pub fn write(&self, bytes: &[u8]) -> Result<(), CheckpointError> {
-        self.filesystem.write(&self.path, bytes)
-    }
-
-    /// [Opens a writer](FileSystem::writer) to replace this file's contents. Call [`FileWriter::finish`] after the last
-    /// write.
-    #[inline]
-    pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
-        self.filesystem.writer(&self.path)
-    }
-
-    /// [Opens a writer](FileSystem::shared_writer) without truncating this file. Write only the ranges assigned to this
-    /// writer and finish every writer before publishing the file.
-    #[inline]
-    pub fn shared_writer(&self) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
-        self.filesystem.shared_writer(&self.path)
-    }
-}
-
-impl PartialEq for CheckpointPath {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.filesystem, &other.filesystem) && self.path == other.path
-    }
-}
-
-impl Eq for CheckpointPath {}
-
-impl Debug for CheckpointPath {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CheckpointPath")
-            .field("filesystem", &self.filesystem)
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl Display for CheckpointPath {
-    #[inline]
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.path.display())
-    }
-}
-
-impl From<&Path> for CheckpointPath {
-    #[inline]
-    fn from(path: &Path) -> Self {
-        Self::local(path)
-    }
-}
-
-impl From<PathBuf> for CheckpointPath {
-    #[inline]
-    fn from(path: PathBuf) -> Self {
-        Self::local(path)
-    }
-}
-
-impl From<&PathBuf> for CheckpointPath {
-    #[inline]
-    fn from(path: &PathBuf) -> Self {
-        Self::local(path.as_path())
-    }
-}
-
-impl From<&str> for CheckpointPath {
-    #[inline]
-    fn from(path: &str) -> Self {
-        Self::local(path)
-    }
-}
-
-impl From<&CheckpointPath> for CheckpointPath {
-    #[inline]
-    fn from(path: &CheckpointPath) -> Self {
-        path.clone()
     }
 }
 
@@ -443,6 +208,246 @@ impl Seek for FileReader {
         })?;
 
         Ok(self.position)
+    }
+}
+
+/// Streams bytes to one file on a [`FileSystem`]. Call [`Self::finish`] after the last write so you can handle errors
+/// before publishing the checkpoint. Even after [`Write::flush`], the object store writer keeps the final part buffered
+/// until you finish the upload. Dropping an unfinished writer can leave a partial local file or discard an upload.
+pub trait FileWriter: Send + Write {
+    /// Consumes the writer and completes its writes. Local writers flush and synchronize the file. Object store writers
+    /// publish the buffered object or complete the multipart upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::Io`] if completing the file fails or [`CheckpointError::Recovery`] if cleanup also
+    /// fails.
+    fn finish(self: Box<Self>) -> Result<(), CheckpointError>;
+}
+
+/// A [`FileWriter`] that implements [`Seek`], so you can choose the byte offset of the next write. The file system
+/// determines whether several writers can use the same file. See [`FileSystem::shared_writer`].
+pub trait SeekableFileWriter: FileWriter + Seek {}
+
+impl<W: FileWriter + Seek> SeekableFileWriter for W {}
+
+/// Pairs a file or directory path with the [`FileSystem`] that interprets it.
+///
+/// Clones share the same file system. Equality requires both equal paths and the same file system instance, even if two
+/// instances point at the same storage. Conversions from [`Path`], [`PathBuf`] and string slices all use the shared
+/// local instance.
+#[derive(Clone)]
+pub struct CheckpointPath {
+    /// File system that the path belongs to.
+    filesystem: Arc<dyn FileSystem>,
+
+    /// Path within the file system.
+    path: PathBuf,
+}
+
+impl CheckpointPath {
+    /// Pairs `path` with `filesystem` without checking whether the file or directory exists.
+    #[inline]
+    pub fn new<P: Into<PathBuf>>(filesystem: Arc<dyn FileSystem>, path: P) -> Self {
+        Self { filesystem, path: path.into() }
+    }
+
+    /// Pairs `path` with the same [`LocalFileSystem`] that local path conversions use.
+    #[inline]
+    pub fn local<P: Into<PathBuf>>(path: P) -> Self {
+        Self::new(LOCAL_FILE_SYSTEM.clone(), path)
+    }
+
+    /// Returns the file system that the path belongs to.
+    #[inline]
+    pub fn filesystem(&self) -> &Arc<dyn FileSystem> {
+        &self.filesystem
+    }
+
+    /// Returns the path within the file system.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the final file or directory name. Returns [`None`] for a path without a final name or a name that is not
+    /// valid Unicode.
+    #[inline]
+    pub fn file_name(&self) -> Option<&str> {
+        self.path.file_name().and_then(|name| name.to_str())
+    }
+
+    /// Returns the parent on the same file system, or [`None`] if there is no parent. A single relative name has the
+    /// empty path as its parent.
+    #[inline]
+    pub fn parent(&self) -> Option<Self> {
+        self.path
+            .parent()
+            .map(|parent| Self { filesystem: self.filesystem.clone(), path: parent.to_path_buf() })
+    }
+
+    /// Joins `name` to this path using [`Path::join`] and keeps the same file system. Use a relative name to address a
+    /// child. An absolute path replaces the base path.
+    #[inline]
+    pub fn join<P: AsRef<Path>>(&self, name: P) -> Self {
+        Self { filesystem: self.filesystem.clone(), path: self.path.join(name) }
+    }
+
+    /// Checks whether a [file or directory exists](FileSystem::exists) at this path.
+    #[inline]
+    pub fn exists(&self) -> Result<bool, CheckpointError> {
+        self.filesystem.exists(&self.path)
+    }
+
+    /// Checks whether this path [identifies a directory](FileSystem::is_directory), including a prefix with descendants
+    /// on an object store.
+    #[inline]
+    pub fn is_directory(&self) -> Result<bool, CheckpointError> {
+        self.filesystem.is_directory(&self.path)
+    }
+
+    /// Returns the [current file size](FileSystem::size) in bytes.
+    #[inline]
+    pub fn size(&self) -> Result<u64, CheckpointError> {
+        self.filesystem.size(&self.path)
+    }
+
+    /// Returns the [sorted names](FileSystem::list) of this directory's immediate children. Pass a name to
+    /// [`Self::join`] to obtain the child's path.
+    #[inline]
+    pub fn list(&self) -> Result<Vec<String>, CheckpointError> {
+        self.filesystem.list(&self.path)
+    }
+
+    /// [Reads the whole file](FileSystem::read) into memory.
+    #[inline]
+    pub fn read(&self) -> Result<Vec<u8>, CheckpointError> {
+        self.filesystem.read(&self.path)
+    }
+
+    /// Reads [exactly the requested bytes](FileSystem::read_range). The end of `range` is exclusive and may equal the
+    /// file size.
+    #[inline]
+    pub fn read_range(&self, range: Range<u64>) -> Result<Vec<u8>, CheckpointError> {
+        self.filesystem.read_range(&self.path, range)
+    }
+
+    /// [Fills `buffer`](FileSystem::read_range_into) starting at byte `offset` of this file. An error can leave the
+    /// buffer partially filled.
+    #[inline]
+    pub fn read_range_into(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CheckpointError> {
+        self.filesystem.read_range_into(&self.path, offset, buffer)
+    }
+
+    /// [Creates this directory](FileSystem::create_directory) and any missing ancestors. On an object store, a new
+    /// directory becomes visible once you write a file below it.
+    #[inline]
+    pub fn create_directory(&self) -> Result<(), CheckpointError> {
+        self.filesystem.create_directory(&self.path)
+    }
+
+    /// [Creates or replaces](FileSystem::write) this file with `bytes`. Create the parent directory first on a local
+    /// file system.
+    #[inline]
+    pub fn write(&self, bytes: &[u8]) -> Result<(), CheckpointError> {
+        self.filesystem.write(&self.path, bytes)
+    }
+
+    /// [Opens a writer](FileSystem::writer) to replace this file's contents. Call [`FileWriter::finish`] after the last
+    /// write.
+    #[inline]
+    pub fn writer(&self) -> Result<Box<dyn FileWriter>, CheckpointError> {
+        self.filesystem.writer(&self.path)
+    }
+
+    /// Opens a [`SeekableFileWriter`] without truncating this file. See [`FileSystem::shared_writer`] for how to divide
+    /// writes among processes.
+    #[inline]
+    pub fn shared_writer(&self) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
+        self.filesystem.shared_writer(&self.path)
+    }
+
+    /// Moves this file or directory tree to an unused path `to` on the same file system instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] if the paths use different file system instances. Otherwise
+    /// propagates errors from [`FileSystem::rename`].
+    pub fn rename(&self, to: &CheckpointPath) -> Result<(), CheckpointError> {
+        if !Arc::ptr_eq(&self.filesystem, &to.filesystem) {
+            return Err(CheckpointError::InvalidArgument {
+                message: format!("cannot rename `{self}` to `{to}` on another file system"),
+            });
+        }
+        self.filesystem.rename(&self.path, &to.path)
+    }
+
+    /// [Removes](FileSystem::remove) this file or the entire directory tree. To remove checkpoint markers before
+    /// deleting arrays, use [`CheckpointPath::remove_checkpoint`](crate::CheckpointPath::remove_checkpoint).
+    #[inline]
+    pub fn remove(&self) -> Result<(), CheckpointError> {
+        self.filesystem.remove(&self.path)
+    }
+}
+
+impl PartialEq for CheckpointPath {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.filesystem, &other.filesystem) && self.path == other.path
+    }
+}
+
+impl Eq for CheckpointPath {}
+
+impl Debug for CheckpointPath {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CheckpointPath")
+            .field("filesystem", &self.filesystem)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl Display for CheckpointPath {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.path.display())
+    }
+}
+
+impl From<&Path> for CheckpointPath {
+    #[inline]
+    fn from(path: &Path) -> Self {
+        Self::local(path)
+    }
+}
+
+impl From<PathBuf> for CheckpointPath {
+    #[inline]
+    fn from(path: PathBuf) -> Self {
+        Self::local(path)
+    }
+}
+
+impl From<&PathBuf> for CheckpointPath {
+    #[inline]
+    fn from(path: &PathBuf) -> Self {
+        Self::local(path.as_path())
+    }
+}
+
+impl From<&str> for CheckpointPath {
+    #[inline]
+    fn from(path: &str) -> Self {
+        Self::local(path)
+    }
+}
+
+impl From<&CheckpointPath> for CheckpointPath {
+    #[inline]
+    fn from(path: &CheckpointPath) -> Self {
+        path.clone()
     }
 }
 
@@ -585,57 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_path_new() {
-        let filesystem: Arc<dyn FileSystem> = Arc::new(LocalFileSystem);
-        let path = CheckpointPath::new(filesystem.clone(), "root/1");
-        assert_eq!(path.path(), Path::new("root/1"));
-        assert!(Arc::ptr_eq(path.filesystem(), &filesystem));
-
-        assert_ne!(path, CheckpointPath::local("root/1"));
-        assert_ne!(path, CheckpointPath::new(filesystem, "root/2"));
-        assert_eq!(CheckpointPath::from(&path), path);
-        assert_eq!(path.to_string(), "root/1");
-        assert_eq!(format!("{path:?}"), r#"CheckpointPath { filesystem: LocalFileSystem, path: "root/1" }"#);
-    }
-
-    #[test]
-    fn test_checkpoint_path_local() {
-        let path = CheckpointPath::local("root/1");
-        let buffer = PathBuf::from("root/1");
-        assert_eq!(CheckpointPath::from("root/1"), path);
-        assert_eq!(CheckpointPath::from(buffer.as_path()), path);
-        assert_eq!(CheckpointPath::from(&buffer), path);
-        assert_eq!(CheckpointPath::from(buffer), path);
-    }
-
-    #[test]
-    fn test_checkpoint_path_join() {
-        let root = CheckpointPath::new(Arc::new(LocalFileSystem), "root");
-        let path = root.join("1").join("item");
-        assert_eq!(path, CheckpointPath::new(root.filesystem().clone(), "root/1/item"));
-        assert_eq!(path.file_name(), Some("item"));
-        assert_eq!(path.parent(), Some(root.join("1")));
-
-        let parent = CheckpointPath::new(root.filesystem().clone(), "");
-        assert_eq!(root.parent(), Some(parent.clone()));
-        assert_eq!(parent.file_name(), None);
-        assert_eq!(parent.parent(), None);
-    }
-
-    #[test]
-    fn test_checkpoint_path_rename() {
-        // Even two local paths cannot be renamed across distinct file system instances.
-        let from = CheckpointPath::local("a");
-        let other = CheckpointPath::new(Arc::new(LocalFileSystem), "b");
-        assert_eq!(
-            from.rename(&other),
-            Err(CheckpointError::InvalidArgument {
-                message: "cannot rename `a` to `b` on another file system".to_string(),
-            }),
-        );
-    }
-
-    #[test]
     fn test_file_reader_open() {
         let directory = tempfile::tempdir().unwrap();
         let path = CheckpointPath::from(directory.path()).join("file");
@@ -700,5 +654,76 @@ mod tests {
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
         assert_eq!(reader.seek(SeekFrom::Current(1)).unwrap_err().kind(), ErrorKind::InvalidInput);
         assert_eq!(reader.stream_position().unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn test_checkpoint_path_new() {
+        let filesystem: Arc<dyn FileSystem> = Arc::new(LocalFileSystem);
+        let path = CheckpointPath::new(filesystem.clone(), "root/1");
+        assert!(Arc::ptr_eq(path.filesystem(), &filesystem));
+        assert_eq!(path.path(), Path::new("root/1"));
+
+        assert_ne!(path, CheckpointPath::local("root/1"));
+        assert_ne!(path, CheckpointPath::new(filesystem, "root/2"));
+        assert_eq!(CheckpointPath::from(&path), path);
+        assert_eq!(path.to_string(), "root/1");
+        assert_eq!(format!("{path:?}"), r#"CheckpointPath { filesystem: LocalFileSystem, path: "root/1" }"#);
+    }
+
+    #[test]
+    fn test_checkpoint_path_local() {
+        let path = CheckpointPath::local("root/1");
+        let buffer = PathBuf::from("root/1");
+        assert_eq!(CheckpointPath::from("root/1"), path);
+        assert_eq!(CheckpointPath::from(buffer.as_path()), path);
+        assert_eq!(CheckpointPath::from(&buffer), path);
+        assert_eq!(CheckpointPath::from(buffer), path);
+    }
+
+    #[test]
+    fn test_checkpoint_path_file_name() {
+        assert_eq!(CheckpointPath::local("root/1/item").file_name(), Some("item"));
+        assert_eq!(CheckpointPath::local("root/1/").file_name(), Some("1"));
+        assert_eq!(CheckpointPath::local("").file_name(), None);
+    }
+
+    #[test]
+    fn test_checkpoint_path_parent() {
+        let filesystem: Arc<dyn FileSystem> = Arc::new(LocalFileSystem);
+        let root = CheckpointPath::new(filesystem.clone(), "root");
+        let empty = CheckpointPath::new(filesystem.clone(), "");
+        assert_eq!(CheckpointPath::new(filesystem, "root/1").parent(), Some(root.clone()));
+        assert_eq!(root.parent(), Some(empty.clone()));
+        assert_eq!(empty.parent(), None);
+    }
+
+    #[test]
+    fn test_checkpoint_path_join() {
+        let root = CheckpointPath::new(Arc::new(LocalFileSystem), "root");
+        let path = root.join("1").join("item");
+        assert_eq!(path, CheckpointPath::new(root.filesystem().clone(), "root/1/item"));
+    }
+
+    #[test]
+    fn test_checkpoint_path_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = CheckpointPath::local(directory.path().join("file"));
+        path.write("λ".as_bytes()).unwrap();
+        assert_eq!(path.size(), Ok(2));
+        path.write(b"").unwrap();
+        assert_eq!(path.size(), Ok(0));
+    }
+
+    #[test]
+    fn test_checkpoint_path_rename() {
+        // Even two local paths cannot be renamed across distinct file system instances.
+        let from = CheckpointPath::local("a");
+        let other = CheckpointPath::new(Arc::new(LocalFileSystem), "b");
+        assert_eq!(
+            from.rename(&other),
+            Err(CheckpointError::InvalidArgument {
+                message: "cannot rename `a` to `b` on another file system".to_string(),
+            }),
+        );
     }
 }

@@ -1,10 +1,14 @@
-//! Optimizers that orthogonalize the momentum of matrix parameters.
+//! Update matrix parameters by orthogonalizing their momentum. Choose the optimizer according to which parameters you
+//! want it to handle.
 //!
-//!   - **Muon:** [`Muon`] uses Newton–Schulz iterations to orthogonalize the momentum of matrix leaves (refer to
-//!     [`ScaleByMuon`]) and updates all other leaves with [`AdamW`].
-//!   - **Dimuon:** [`Dimuon`] orthogonalizes the row and column conditioned momentum of LoRA factors (refer to
-//!     [`ScaleByDimuon`]) and adds global gradient clipping and a learning rate. It is an unofficial reconstruction of
-//!     the optimizer of Thinking Machines, whose formulation is unpublished.
+//! Give [`Muon`] a layer with a weight matrix and a bias vector. By default, [`ScaleByMuon`] uses Newton–Schulz
+//! iterations on the matrix momentum, while [`AdamW`] updates the bias. The optimizer puts both updates back into the
+//! original structure. You can change the selection to treat a parameter of rank 3 or higher as a batch of matrices.
+//!
+//! Use [`Dimuon`] for low-rank adaptation (LoRA) factors. It optionally clips the gradients together, uses
+//! [`ScaleByDimuon`] to condition each matrix by its row and column energies before and after orthogonalization, then
+//! applies the learning rate. Route vectors and scalars to another optimizer. Dimuon here is an unofficial
+//! reconstruction of the unpublished Thinking Machines algorithm.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -23,46 +27,65 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Muon`] for the parameter structure `S`, whose fields hold one element when the optimizer has leaves
-    /// of the corresponding kind and none otherwise. The states of the parts of the optimizer hold their statistics for
-    /// the [`SelectedLeaves`] of their leaves, so their leaf paths name the parameters by their paths (e.g.,
-    /// `$.muon[0].first_moments[$.weights]`).
+    /// State for the groups of parameters that [`Muon`] updates. Each non-empty group has one entry in its state
+    /// vectors. An empty group has none, so a model with only matrices stores no [`AdamW`] state.
+    ///
+    /// Both groups keep their statistics in [`SelectedLeaves`] keyed by the original paths in `S`. For example, the
+    /// momentum of `$.weights` has the path `$.muon[0].first_moments[$.weights]`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MuonState<P, S> with family MuonStateFamily and marker leaf {
-        /// State of the [`ScaleByMuon`] transformation of the matrix leaves.
+        /// Momentum, step count and coefficients for the matrices handled by [`ScaleByMuon`].
         muon: Vec<ScaleByMuonState<P, SelectedLeaves<P>>>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate to the matrix leaves.
+        /// Step count for the matrix learning rate applied by [`ScaleBySchedule`].
         learning_rate: Vec<ScaleByScheduleState<P>>,
 
-        /// State of the [`AdamW`] optimizer of the other leaves.
+        /// Moments and schedule state for the leaves handled by [`AdamW`].
         adam: Vec<AdamWState<P, SelectedLeaves<P>>>,
     }
 }
 
 impl<P: Parameter, S> MuonState<P, S> {
-    /// Returns the state of the [`ScaleByMuon`] transformation of the matrix leaves, if there are any.
+    /// Returns the [`ScaleByMuon`] state, or [`None`] if there are no matrix leaves.
     #[inline]
     pub fn muon(&self) -> Option<&ScaleByMuonState<P, SelectedLeaves<P>>> {
         self.muon.first()
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate to the matrix leaves,
-    /// if there are any.
+    /// Returns the [`ScaleBySchedule`] state for the matrices, or [`None`] if only [`AdamW`] runs.
     #[inline]
     pub fn learning_rate(&self) -> Option<&ScaleByScheduleState<P>> {
         self.learning_rate.first()
     }
 
-    /// Returns the state of the [`AdamW`] optimizer of the other leaves, if there are any.
+    /// Returns the [`AdamW`] state, or [`None`] if all leaves use Muon.
     #[inline]
     pub fn adam(&self) -> Option<&AdamWState<P, SelectedLeaves<P>>> {
         self.adam.first()
     }
 }
 
-/// Muon optimizer of [Jordan et al. (2024)](https://kellerjordan.github.io/posts/muon/). It updates matrix leaves with
-/// their orthogonalized momentum and all other leaves with [`AdamW`]. For each matrix leaf it computes
+/// Updates matrices with the orthogonalized momentum of [Jordan et al.
+/// (2024)](https://kellerjordan.github.io/posts/muon/) and all remaining parameters with [`AdamW`].
+///
+/// # Choosing the Matrix Leaves
+///
+/// By default, [`ScaleByMuon`] handles every rank-2 leaf. To select matrices by path, supply a [dimension numbers
+/// function](ScaleByMuon::with_dimension_numbers) through [`Self::with_muon`]. Returning [`MuonDimensionNumbers`]
+/// selects a leaf and defines its rows, columns and batch axes. Returning [`None`] sends even a rank-2 leaf to AdamW. A
+/// selected leaf needs a static shape and at least two dimensions.
+///
+/// Keep the selection stable across steps. [`MuonState`] holds separate statistics for each group. Both weight decay
+/// masks see the original parameter paths, which must be unique even across groups. Distinct map keys with the same
+/// [`Debug`] output can cause [`ParameterError::DuplicateParameterPaths`]. Muon handles this split itself because its
+/// default choice depends on rank and [`Partition`](crate::Partition) selects by path. Both groups receive empty
+/// [`UpdateArguments`] because neither needs additional inputs.
+///
+/// # Matrix Update
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The default matrix transformation starts with zero momentum
+/// `μ₀`, updates its moving average `μₜ` and forms the Nesterov estimate `μ̂ₜ`. It normalizes each matrix by its
+/// Frobenius norm plus `ε` before the Newton–Schulz iterations.
 ///
 /// ```text
 /// μₜ = β · μₜ₋₁ + (1 − β) · gₜ
@@ -72,39 +95,33 @@ impl<P: Parameter, S> MuonState<P, S> {
 /// Xₖ = a · Xₖ₋₁ + (b · Aₖ + c · Aₖ²) · Xₖ₋₁   for k = 1, …, n
 /// ```
 ///
-/// followed by
+/// Muon scales the result by `s`, adds decoupled weight decay at rate `λ` with [`AddDecayedWeights`] and applies the
+/// negative learning rate with [`ScaleBySchedule::learning_rate`]. The resulting update is
 ///
 /// ```text
 /// uₜ = −ηₜ · (s · Xₙ + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The momentum `μₜ` starts at zero and decays with the rate `β`,
-/// and `μ̂ₜ` is its Nesterov estimate. Every matrix of `μ̂ₜ`, whose rows and columns are given by
-/// [`MuonDimensionNumbers`], is transposed first when it has more rows than columns (and transposed back at the end),
-/// `‖·‖` is its Frobenius norm, `ε` keeps the division finite, and the `n` Newton–Schulz iterations with the
-/// coefficients `(a, b, c)` drive its singular values towards one, so `Xₙ` approximates the orthogonal factor of `μ̂ₜ`.
-/// The products in `Aₖ` and `Xₖ` are matrix products, and all other operations are element-wise. The shape scaling is
-/// `s = √max(1, fan out / fan in)` for the extents of the columns (i.e., the fan out) and of the rows (i.e., the fan
-/// in) of the matrix, and `λ` is the rate of the decoupled weight decay. The matrix leaves are the rank-2 leaves or,
-/// with a dimension numbers function of [`ScaleByMuon`], the leaves for which that function returns dimension numbers.
-/// All other leaves are updated with [`AdamW`], whose default is Nesterov momentum with `β₁ = 0.9`, `β₂ = 0.999`, the
-/// `ε` of Muon, `ε̄ = 0`, no weight decay, and the learning rate of Muon. The defaults of the matrix leaves are those
-/// of [`ScaleByMuon`] (e.g., `β = 0.95` and `n = 5`) and `λ = 0`. [`Self::with_consistent_root_mean_square`] replaces
-/// the shape scaling with `s = ϱ · √max(fan in, fan out)` for the target root mean square `ϱ` of Liu et al. (2025), and
-/// [`Self::with_weight_decay`] and [`Self::with_weight_decay_mask`] set `λ` and the matrix leaves that decay.
+/// Add `uₜ` to the parameters to obtain `θₜ = θₜ₋₁ + uₜ`. The learning rate `ηₜ` comes from the [`Schedule`] at the
+/// number of completed updates, `t − 1`.
 ///
-/// [`Self::with_epsilon`], [`Self::with_nesterov`], and [`Self::with_first_moment_data_type`] configure both Muon and
-/// AdamW. [`Self::with_adam`] replaces the AdamW optimizer (e.g., to change its decay rates, weight decay, or learning
-/// rate). Muon selects leaves itself because the default selection depends on their ranks, while
-/// [`Partition`](crate::Partition) selects leaves by path. Neither part requires [`UpdateArguments`], so Muon passes
-/// empty arguments to both. The weight decay masks of both parts see the original parameter paths. Distinct leaves with
-/// the same path (e.g., map keys with identical [`Debug`] output) are rejected with
-/// [`ParameterError::DuplicateParameterPaths`].
+/// The products in `Aₖ` and `Xₖ` are matrix products. The remaining operations are element-wise. The iterations use
+/// coefficients `(a, b, c)` to move singular values toward one, so `Xₙ` approximates the orthogonal factor of `μ̂ₜ`. A
+/// tall matrix is transposed before the iterations and transposed back afterward. Shape scaling always uses the
+/// original row count (fan in) and column count (fan out).
 ///
-/// The matrix leaves are updated with the chain of [`ScaleByMuon`], the shape scaling, [`AddDecayedWeights`], and
-/// [`ScaleBySchedule::learning_rate`].
+/// The default width transfer scaling is `s = √max(1, fan out / fan in)`. To target a consistent root mean square `ϱ`
+/// as in Liu et al. (2025), use [`Self::with_consistent_root_mean_square`]. This sets `s = ϱ · √max(fan in, fan out)`.
+/// [`Self::with_weight_decay`] sets `λ` and [`Self::with_weight_decay_mask`] selects which matrices decay.
+///
+/// # Defaults and Shared Settings
+///
+/// The matrix group uses the defaults of [`ScaleByMuon`], including `β = 0.95`, `n = 5` and `ε = 1e-8`. AdamW uses
+/// Nesterov momentum with `β₁ = 0.9`, `β₂ = 0.999`, the same `ε` and `ε̄ = 0`. Both groups start with the supplied
+/// learning rate and no weight decay.
+///
+/// [`Self::with_epsilon`], [`Self::with_nesterov`] and [`Self::with_first_moment_data_type`] change both groups. To
+/// give AdamW its own learning rate, decay rates or weight decay, replace it with [`Self::with_adam`].
 ///
 /// # References
 ///
@@ -114,25 +131,25 @@ impl<P: Parameter, S> MuonState<P, S> {
 ///   - Liu et al. (2025). [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982).
 #[derive(Clone)]
 pub struct Muon<Sc: Schedule + Clone = f64> {
-    /// Transformation that orthogonalizes the momentum of the matrix leaves.
+    /// Orthogonalizes momentum and determines which leaves count as matrices.
     muon: ScaleByMuon,
 
-    /// Root mean square to which the shape scaling normalizes the updates, or [`None`] for the width transfer scaling.
+    /// Target root mean square for matrix updates, or [`None`] for width transfer scaling.
     consistent_root_mean_square: Option<f64>,
 
-    /// Weight decay of the matrix leaves.
+    /// Decoupled weight decay applied after scaling each matrix direction.
     weight_decay: AddDecayedWeights,
 
-    /// Learning rate schedule of the matrix leaves.
+    /// Learning rate schedule for the matrix group.
     learning_rate: ScaleBySchedule<Sc>,
 
-    /// Optimizer of the leaves that are not matrices.
+    /// Updates all leaves outside the matrix group.
     adam: AdamW<Sc>,
 }
 
 impl<Sc: Schedule + Clone> Muon<Sc> {
-    /// Creates a new [`Muon`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates a [`Muon`] optimizer with `learning_rate` for both groups. Pass an `f64` for a constant rate. Both
+    /// groups use Nesterov momentum and start without weight decay.
     pub fn new(learning_rate: Sc) -> Self {
         let adam = AdamW::new(learning_rate.clone())
             .with_epsilon(1e-8)
@@ -149,23 +166,22 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         }
     }
 
-    /// Returns this optimizer with `muon` as the transformation of its matrix leaves (e.g., to change its coefficients,
-    /// its momentum, or its dimension numbers), whose dimension numbers function also selects the matrix leaves.
+    /// Replaces the matrix transformation with `muon`, including its momentum settings, coefficients and rule for
+    /// selecting matrix leaves. The separate matrix schedule and weight decay stay in place.
     #[inline]
     pub fn with_muon(mut self, muon: ScaleByMuon) -> Self {
         self.muon = muon;
         self
     }
 
-    /// Returns this optimizer with `adam` as the optimizer of the leaves that are not matrices. Its weight decay mask
-    /// sees the paths of those leaves in the original parameters.
+    /// Uses `adam` for every leaf outside the matrix group. Its weight decay mask sees each leaf's original path.
     #[inline]
     pub fn with_adam(mut self, adam: AdamW<Sc>) -> Self {
         self.adam = adam;
         self
     }
 
-    /// Returns this optimizer with `epsilon` as the `ε` of both its Muon and its AdamW parts.
+    /// Sets `ε` in both groups. Muon uses it during preconditioning and AdamW adds it outside the square root.
     ///
     /// # Errors
     ///
@@ -176,7 +192,7 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum in both its Muon and its AdamW parts when `nesterov` is `true`.
+    /// Enables Nesterov momentum for both groups when `nesterov` is `true` and disables it for both otherwise.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.muon = self.muon.with_nesterov(nesterov);
@@ -184,7 +200,7 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self
     }
 
-    /// Returns this optimizer with the first moments of both its Muon and its AdamW parts stored in `data_type`.
+    /// Stores first moments in `data_type` for both groups. The second moments of AdamW keep their own data type.
     ///
     /// # Errors
     ///
@@ -195,8 +211,8 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `consistent_root_mean_square` as the root mean square to which its shape scaling
-    /// normalizes the updates of the matrix leaves, or with the width transfer scaling when it is [`None`].
+    /// Sets the matrix scaling factor to `ϱ · √max(rows, columns)` for `Some(ϱ)`, where `ϱ` is the target root mean
+    /// square. Pass [`None`] for the default width transfer factor `√max(1, columns / rows)`.
     ///
     /// # Errors
     ///
@@ -212,8 +228,8 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of the weight decay of its matrix leaves, keeping its
-    /// mask.
+    /// Sets the decoupled weight decay rate for matrix leaves. The current mask and the decay settings of AdamW stay in
+    /// place.
     ///
     /// # Errors
     ///
@@ -223,8 +239,8 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the matrix leaves that decay by their
-    /// [`ParameterPath`]s in the parameters (refer to [`AddDecayedWeights::with_mask`]).
+    /// Applies weight decay to a matrix leaf only when `mask` accepts its original [`ParameterPath`]. See
+    /// [`AddDecayedWeights::with_mask`] for how the predicate works.
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -233,38 +249,38 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByMuon`] transformation of the matrix leaves of this optimizer.
+    /// Returns the [`ScaleByMuon`] transformation that selects and updates the matrix leaves.
     #[inline]
     pub fn muon(&self) -> &ScaleByMuon {
         &self.muon
     }
 
-    /// Returns the [`AdamW`] optimizer of the leaves of this optimizer that are not matrices.
+    /// Returns the [`AdamW`] optimizer that updates the other leaves.
     #[inline]
     pub fn adam(&self) -> &AdamW<Sc> {
         &self.adam
     }
 
-    /// Returns the root mean square to which the shape scaling normalizes the updates of the matrix leaves, if any.
+    /// Returns the target root mean square, or [`None`] for width transfer scaling.
     #[inline]
     pub fn consistent_root_mean_square(&self) -> Option<f64> {
         self.consistent_root_mean_square
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of the matrix leaves of this optimizer.
+    /// Returns the [`AddDecayedWeights`] transformation for the matrix group.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the learning rate [`Schedule`] of the matrix leaves of this optimizer.
+    /// Returns the learning rate [`Schedule`] for the matrix group.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
     }
 
-    /// Partitions `parameters` once, reporting each matrix selection to `on_matrix` so its dimension numbers can be
-    /// reused for the update.
+    /// Splits `parameters` into matrix and AdamW groups. Calling `on_matrix` for each selected leaf lets the update
+    /// reuse its dimension numbers without calling a user predicate twice.
     fn partition<P: OptimizerValue, S: Parameterized<P>>(
         &self,
         parameters: &S,
@@ -289,7 +305,8 @@ impl<Sc: Schedule + Clone> Muon<Sc> {
         Ok((matrices, others))
     }
 
-    /// Evaluates `decay` on the original paths and translates the results into paths in `leaves`.
+    /// Evaluates `decay` on the original paths, then translates the selected paths into keys in `leaves` so the nested
+    /// optimizer can apply the mask.
     fn selected_mask<P: Parameter>(
         decay: &AddDecayedWeights,
         leaves: &SelectedLeaves<P>,
@@ -342,7 +359,8 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
         let _ = arguments;
         let paths = validate_parameters(&gradients, parameters)?;
 
-        // Keep the original order for reconstruction and reuse the parameter selections for the gradients.
+        // Use the same selection for each gradient and its parameter. Keep the original paths in order so we can
+        // rebuild the structure after updating both groups.
         let mut dimension_numbers = HashMap::new();
         let (matrix_parameters, other_parameters) = self.partition(parameters, |path, numbers| {
             dimension_numbers.insert(ParameterPath::root().key(path.clone()), numbers);
@@ -436,37 +454,55 @@ impl<P: OptimizerValue, Sc: Schedule + Clone> Optimizer<P> for Muon<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Dimuon`] for the parameter structure `S`, which holds the state of its [`ScaleByDimuon`]
-    /// transformation and the step count of its learning rate schedule. The global gradient clipping is stateless.
+    /// Carries the [`ScaleByDimuon`] momentum for the leaves of `S` and the learning rate step count between [`Dimuon`]
+    /// updates. Global gradient clipping needs no state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct DimuonState<P, S> with family DimuonStateFamily {
-        /// State of the [`ScaleByDimuon`] transformation of the optimizer.
+        /// Momentum for each matrix handled by [`ScaleByDimuon`].
         dimuon: ScaleByDimuonState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count used by [`ScaleBySchedule`] to evaluate the learning rate.
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> DimuonState<P, S> {
-    /// Returns the state of the [`ScaleByDimuon`] transformation of the optimizer.
+    /// Returns the [`ScaleByDimuon`] state containing the momentum for each leaf.
     #[inline]
     pub fn dimuon(&self) -> &ScaleByDimuonState<P, S> {
         &self.dimuon
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state that counts completed updates.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// Dimuon optimizer, which Thinking Machines built for LoRA fine tuning and serves through its Tinker API, and which
-/// updates every LoRA factor with its orthogonalized momentum after conditioning the rows and the columns of that
-/// momentum by their energies. Its official formulation is unpublished, so this is the unofficial reconstruction of
-/// [anpaure/dimuon](https://github.com/anpaure/dimuon), which may differ from the optimizer that the Tinker API serves.
-/// For every matrix `W` of shape `m × n` of a leaf, its update is
+/// Updates low-rank adaptation (LoRA) factors using the row and column energies of their previous momentum to condition
+/// the next update.
+///
+/// Thinking Machines offers Dimuon through the Tinker API. Its official formulation is unpublished. Ryft implements the
+/// unofficial [anpaure/dimuon](https://github.com/anpaure/dimuon) reconstruction, which may differ from the optimizer
+/// that Tinker serves.
+///
+/// # Choosing Parameters and Clipping Gradients
+///
+/// Each leaf must have a static shape of rank at least 2. The last two dimensions give the rows and columns of each
+/// matrix. All leading dimensions form a batch. Use [`Partition`](crate::Partition) to send other leaves, including
+/// scalars and vectors, to another optimizer.
+///
+/// With [`Self::with_gradient_clipping_norm`], [`ClipByGlobalNorm`] computes one scale `cₜ` across all the gradients
+/// that reach Dimuon. For example, if you select only LoRA factors, their gradients alone contribute to the norm.
+/// Clipping changes what enters the momentum, so it can affect later steps even if normalization cancels the scale on
+/// the first step. [`ScaleByDimuon`] then computes a direction for each matrix independently and
+/// [`ScaleBySchedule::learning_rate`] applies the negative learning rate.
+///
+/// # Update for One Matrix
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `κ` the maximum global gradient norm. Without clipping, `cₜ
+/// = 1`. For a matrix `W` of shape `m × n`, the update is
 ///
 /// ```text
 /// cₜ  = min(1, κ / ‖gₜ‖)
@@ -480,29 +516,27 @@ impl<P: Parameter, S> DimuonState<P, S> {
 /// uₜ  = −ηₜ · √r · (r / 32)^p · Dₜ / ‖Dₜ‖
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one, which is typically 10 to 100 times the learning rate of AdamW.
-/// `cₜ` is the global gradient clipping scale for the maximum norm `κ` and the global norm `‖gₜ‖` of the gradients of
-/// all leaves, or `1` without clipping. The row energies `eʳ` and the column energies `eᶜ` are those of the previous
-/// momentum `Mₜ₋₁`, which starts at zero, so the diagonal conditioners `L` and `R` are the identity on the first step
-/// (and whenever `max eʳ` or `max eᶜ` is zero). `δ` is the relative damping of the energies, `β₁` is the decay of the
-/// momentum, `r = min(m, n)` is the rank of the matrix, `p` is the exponent of its rank scaling relative to the
-/// reference rank `32`, and `‖Dₜ‖` is the Frobenius norm. The update is zero when `L · Mₜ · R` is zero. `polar` is five
-/// Polar Express iterations, which drive the singular values of a matrix towards one (refer to [`ScaleByDimuon`]). The
-/// products of `L`, `R`, `Mₜ`, and `Pₜ` are matrix products, and all other operations are element-wise. The defaults
-/// are `β₁ = 0.9`, `δ = 1e-4`, `p = 0.175`, and no clipping (i.e., `cₜ = 1`), which are the defaults of the Tinker API
-/// (whose `grad_clip_norm = 0` disables clipping). [`Self::with_beta1`], [`Self::with_damping`], and
-/// [`Self::with_rank_scaling_exponent`] set `β₁`, `δ`, and `p` (refer to [`ScaleByDimuon`]), and
-/// [`Self::with_gradient_clipping_norm`] sets `κ`. There is no second moment, no bias correction, and no weight decay.
+/// Add `uₜ` to obtain `θₜ = θₜ₋₁ + uₜ`. The learning rate `ηₜ` comes from the [`Schedule`] at `t − 1` completed
+/// updates. Typical Dimuon rates are 10 to 100 times the AdamW rate.
 ///
-/// It is the chain of [`ClipByGlobalNorm`] (only with a clipping norm), [`ScaleByDimuon`], and
-/// [`ScaleBySchedule::learning_rate`]. [`ClipByGlobalNorm`] rescales the gradients by `cₜ` before they enter the
-/// momentum, which is where the reconstruction applies its clipping scale, and its global norm covers the leaves that
-/// this optimizer receives (e.g., only the LoRA factors when other leaves are routed elsewhere with
-/// [`Partition`](crate::Partition)). Leaves of rank at least 3 are batches of matrices over their leading dimensions,
-/// and leaves of rank 0 or 1 are rejected. Statistics are computed in `f32` (or `f64` for `f64` gradients) rather than
-/// in the `bf16` momentum and `fp16` polar iterations of the reconstruction.
+/// Row energies `eʳ` and column energies `eᶜ` come from the previous momentum `Mₜ₋₁`. Since `M₀ = 0`, the diagonal
+/// conditioners `L` and `R` are the identity on the first step. They also reduce to the identity whenever the
+/// corresponding maximum energy is zero. Dimuon applies them to the new momentum `Mₜ`, approximates the polar factor
+/// with five Polar Express iterations that move singular values toward one, then applies the same conditioners again.
+/// Products involving `L`, `R`, `Mₜ` and `Pₜ` are matrix products. Other operations are element-wise.
+///
+/// `‖Dₜ‖` is the Frobenius norm. A zero conditioned matrix `L · Mₜ · R` gives a zero update. For a nonzero direction,
+/// `r = min(m, n)` is the smaller matrix dimension and `p` controls how the update norm scales relative to the
+/// reference rank 32. There is no second moment, bias correction or weight decay.
+///
+/// # Defaults and Precision
+///
+/// The defaults match the Tinker settings. [`Self::with_beta1`] controls momentum decay `β₁ = 0.9`,
+/// [`Self::with_damping`] sets relative energy damping `δ = 1e-4` and [`Self::with_rank_scaling_exponent`] sets `p =
+/// 0.175`. Clipping starts disabled, equivalent to `grad_clip_norm = 0` in Tinker.
+///
+/// The reconstruction stores momentum in `BF16` and runs polar iterations in `F16`. Ryft computes statistics in `F32`,
+/// or `F64` for `F64` gradients. See [`ScaleByDimuon`] for the precision of the stored state.
 ///
 /// # References
 ///
@@ -517,19 +551,19 @@ impl<P: Parameter, S> DimuonState<P, S> {
 ///     to the Muon Algorithm](https://arxiv.org/abs/2505.16932).
 #[derive(Clone, Debug)]
 pub struct Dimuon<Sc: Schedule = f64> {
-    /// Transformation that clips the global norm of the gradients, or [`None`] without clipping.
+    /// Optional global clipping applied before updating momentum.
     clipping: Option<ClipByGlobalNorm>,
 
-    /// Transformation that orthogonalizes the conditioned momentum of the leaves.
+    /// Conditions and orthogonalizes the momentum of each matrix.
     dimuon: ScaleByDimuon,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Multiplies the normalized directions by the negative learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Dimuon<Sc> {
-    /// Creates a new [`Dimuon`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates a [`Dimuon`] optimizer with `learning_rate` and the defaults of [`ScaleByDimuon`]. Pass an `f64` for a
+    /// constant rate. Gradient clipping starts disabled.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             clipping: None,
@@ -538,7 +572,7 @@ impl<Sc: Schedule> Dimuon<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay `β₁` of its momentum.
+    /// Sets the momentum decay `β₁`. A larger `beta1` gives more weight to earlier gradients.
     ///
     /// # Errors
     ///
@@ -548,7 +582,8 @@ impl<Sc: Schedule> Dimuon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `damping` as the relative damping `δ` of its row and column energies.
+    /// Sets the relative damping `δ` added to the normalized row and column energies. Zero damping can produce NaNs
+    /// when some rows or columns have zero energy and others do not.
     ///
     /// # Errors
     ///
@@ -558,8 +593,8 @@ impl<Sc: Schedule> Dimuon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `exponent` as the exponent `p` of the rank scaling `(r / 32)^p` of its updates, or
-    /// without that factor when `exponent` is [`None`] (refer to [`ScaleByDimuon::with_rank_scaling_exponent`]).
+    /// Sets `p` in the factor `(r / 32)^p` for the smaller matrix dimension `r`. Passing [`None`] removes that factor
+    /// but keeps the `√r` scaling. See [`ScaleByDimuon::with_rank_scaling_exponent`].
     ///
     /// # Errors
     ///
@@ -569,31 +604,30 @@ impl<Sc: Schedule> Dimuon<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with its gradients rescaled so that their global norm is at most `maximum_norm` before
-    /// they enter the momentum, or without clipping when `maximum_norm` is [`None`] (which is what the nonpositive
-    /// `grad_clip_norm` of the Tinker API selects).
+    /// Limits the global gradient norm to `maximum_norm` before updating momentum. Pass [`None`] to disable clipping,
+    /// as a nonpositive `grad_clip_norm` does in the Tinker API. In Ryft, `Some(0.0)` is invalid.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_norm` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied norm is nonpositive or nonfinite.
     pub fn with_gradient_clipping_norm(mut self, maximum_norm: Option<f64>) -> Result<Self, OptimizerError> {
         self.clipping = maximum_norm.map(ClipByGlobalNorm::new).transpose()?;
         Ok(self)
     }
 
-    /// Returns the [`ClipByGlobalNorm`] transformation of this optimizer, if it clips its gradients.
+    /// Returns the [`ClipByGlobalNorm`] transformation, or [`None`] when clipping is disabled.
     #[inline]
     pub fn clipping(&self) -> Option<&ClipByGlobalNorm> {
         self.clipping.as_ref()
     }
 
-    /// Returns the [`ScaleByDimuon`] transformation of this optimizer.
+    /// Returns the [`ScaleByDimuon`] transformation that computes each matrix direction.
     #[inline]
     pub fn dimuon(&self) -> &ScaleByDimuon {
         &self.dimuon
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the [`Schedule`] that supplies the learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -617,7 +651,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Dimuon<Sc> {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // The clipping comes first, so that the clipping scale multiplies the gradients that enter the momentum.
+        // Clip before accumulating momentum. Clipping the final direction instead would change the stored first
+        // moments.
         let DimuonState { dimuon, learning_rate } = state;
         let gradients = match &self.clipping {
             Some(clipping) => clipping.update(gradients, (), parameters, arguments)?.0,
@@ -736,7 +771,7 @@ mod tests {
 
     #[test]
     fn test_muon_initialize() {
-        // The rank-2 leaf is updated with Muon and the scalar one with AdamW.
+        // Only the matrix has a Muon moment. AdamW keeps both moments for the scalar bias.
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(1.0f32).unwrap()),
             ("weights", Array::matrix(2, 2, vec![1.0f32; 4]).unwrap()),
@@ -756,7 +791,7 @@ mod tests {
             ],
         );
 
-        // Without matrix leaves, there is no Muon state.
+        // With only scalars, the state needs the AdamW schedule alone.
         let state = Muon::new(0.02).initialize(&vec![Array::scalar(1.0f32).unwrap()]).unwrap();
         assert!(state.muon().is_none() && state.learning_rate().is_none() && state.adam().is_some());
     }
@@ -776,10 +811,9 @@ mod tests {
 
     #[test]
     fn test_muon_update() {
-        // The matrix leaf `diag(3, 4)` of shape `[2, 2]` (with the shape scaling `1`) gets `-η · (O + λ · θ)` with its
-        // orthogonalization `O` (refer to `test_scale_by_muon_update`), the weight decay `λ = 0.1`, and the parameter
-        // `θ = I`, and the scalar leaf gets the AdamW update of its gradient `2` with Nesterov momentum, which is `-η ·
-        // (0.9 · 0.1 / (1 - 0.9²) + 1)` at the first step.
+        // The square gradient `diag(3, 4)` has shape scale `1`. Its orthogonalization `O` from
+        // `test_scale_by_muon_update` gives `−η · (O + λ · θ)` with `λ = 0.1` and `θ = I`. The scalar gradient `2` goes
+        // through AdamW with Nesterov momentum, so its first update is `−η · (0.9 · 0.1 / (1 − 0.9²) + 1)`.
         let optimizer = Muon::new(0.5).with_weight_decay(0.1).unwrap();
         let parameters = BTreeMap::from([
             ("bias", Array::scalar(0.0f32).unwrap()),
@@ -798,8 +832,8 @@ mod tests {
         assert_close(&updates["bias"], &[-0.5 * (0.9 * 0.1 / (1.0 - 0.81) + 1.0)]);
         assert_eq!(state.muon().unwrap().count(), &Array::scalar(1i32).unwrap());
 
-        // With a consistent root mean square `0.2`, the shape scaling of a `[2, 3]` leaf is `0.2 · √3`, and without it,
-        // the width transfer scaling of a `[2, 3]` leaf is `√(3 / 2)`.
+        // For a `[2, 3]` leaf, width transfer scales by `√(3 / 2)`. A target root mean square of `0.2` changes the
+        // factor to `0.2 · √3`.
         let parameters = vec![Array::matrix(2, 3, vec![0.0f32; 6]).unwrap()];
         let gradients = vec![Array::matrix(2, 3, vec![1.0f32, 2.0, 2.0, 2.0, 4.0, 4.0]).unwrap()];
         let scale = iterate(1.0, &standard()) / 45f64.sqrt();
@@ -872,8 +906,8 @@ mod tests {
 
     #[test]
     fn test_muon_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.contrib.muon(0.1)`. The `weights` matrix goes through the Newton–Schulz iterations and
-        // the `bias` vector through Adam with Nesterov momentum.
+        // Optax revision `9ecde04b` generated these values with `optax.contrib.muon(0.1)`. The `weights` matrix goes
+        // through Newton–Schulz iterations and the `bias` vector through Adam with Nesterov momentum.
         const DEFAULT: [[f32; 9]; 4] = [
             [
                 -0.14736742,
@@ -923,7 +957,8 @@ mod tests {
 
         assert_parity(&parity_updates(&Muon::new(0.1)), &DEFAULT);
 
-        // Optax 9ecde04b: `optax.contrib.muon(0.1, weight_decay=0.01, nesterov=False, consistent_rms=0.2)`.
+        // The second trajectory uses Optax revision `9ecde04b` with `optax.contrib.muon(0.1, weight_decay=0.01,
+        // nesterov=False, consistent_rms=0.2)`.
         const VARIANT: [[f32; 9]; 4] = [
             [
                 -0.09999933,
@@ -1050,9 +1085,9 @@ mod tests {
 
     #[test]
     fn test_dimuon_update() {
-        // `dimuon_reference.py`: `Dimuon` with the learning rate `0.02`, `β₁ = 0.8`, and the clipping norm `1`, on the
-        // three reference leaves together, so that the global norm covers all of them. The clipping is active in all
-        // steps but the third, whose gradients are scaled by `0.05`.
+        // The NumPy script `dimuon_reference.py` runs Dimuon with learning rate `0.02`, `β₁ = 0.8` and a clipping norm
+        // of `1` across all three reference leaves. Only step three avoids clipping because its gradients are scaled by
+        // `0.05`.
         const DIMUON_UPDATES: [[[f32; 12]; 3]; 4] = [
             [
                 [
@@ -1249,9 +1284,9 @@ mod tests {
 
     #[test]
     fn test_dimuon_update_clipping() {
-        // The gradient `diag(3, 4)` has the global norm `5`, so the clipping norm `1` scales it by `1 / 5` before it
-        // enters the momentum `0.1 · g`, while the gradient `diag(0.3, 0.4)` of norm `0.5` enters unchanged. The first
-        // update is the same in all cases, because the normalization removes the scale of the momentum.
+        // Clipping at `1` scales `diag(3, 4)` by `1 / 5` and leaves `diag(0.3, 0.4)` of norm `0.5` unchanged. Check the
+        // first moments `0.1 · g` as well as the updates. Normalization removes the overall scale on step one, so all
+        // three updates agree even though the moments differ.
         let parameters = vec![Array::matrix(2, 2, vec![0.0f32; 4]).unwrap()];
         let clipped = Dimuon::new(0.1).with_gradient_clipping_norm(Some(1.0)).unwrap();
         let unclipped = Dimuon::new(0.1);

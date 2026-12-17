@@ -1,9 +1,12 @@
-//! Learning rates stored in the optimizer state.
+//! Change the learning rate between updates without rebuilding the optimizer or losing its state.
 //!
-//! [`InjectLearningRate`] applies a learning rate to the updates of an unscaled transformation (e.g.,
-//! [`ScaleByAdam`](crate::ScaleByAdam)). The transformation takes its other hyperparameters as host values at
-//! construction, so only the learning rate can be changed in the state without rebuilding it. Unless a schedule
-//! supplies the rate, callers can change it between steps with [`InjectLearningRateState::with_learning_rate`].
+//! Wrap an unscaled transformation such as [`ScaleByAdam`](crate::ScaleByAdam) in [`InjectLearningRate`]. The wrapper
+//! multiplies each update by the negative learning rate, so the inner transformation should supply a direction without
+//! applying a learning rate of its own.
+//!
+//! Use [`InjectLearningRateState::with_learning_rate`] to set the rate for the next step. If you supply a [`Schedule`]
+//! instead, the schedule sets the rate on every step and the state records the value used. The other hyperparameters of
+//! the transformation stay fixed at the host values you supplied at construction.
 
 use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
@@ -16,15 +19,15 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`InjectLearningRate`]. It holds the step count, the learning rate, and the state `S` of the wrapped
-    /// optimizer, whose leaf paths start with `$.inner_state`.
+    /// The step count and learning rate of [`InjectLearningRate`] alongside the inner optimizer state `S`. Paths in `S`
+    /// start with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct InjectLearningRateState<P, S> with family InjectLearningRateStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Number of completed updates as a rank-0 `i32` array.
         count: P,
 
-        /// Rank-0 array that holds the learning rate of the last update (or of the first update before any update was
-        /// applied), which is the next learning rate unless the learning rate follows a schedule.
+        /// Rank-0 learning rate, initially the value at step zero. Each scheduled update replaces it with the rate used
+        /// for that step.
         learning_rate: P,
 
         /// State of the wrapped optimizer.
@@ -33,22 +36,25 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> InjectLearningRateState<P, S> {
-    /// Returns this state with `learning_rate` as its learning rate, which [`InjectLearningRate`] applies at the next
-    /// update unless its learning rate follows a schedule. `learning_rate` must be a rank-0 floating-point array (e.g.,
-    /// `Array::scalar(0.01f32)`). The optimizer validates its rank and data type when it uses it.
+    /// Returns the state with a new `learning_rate`, preserving the step count and inner state. [`InjectLearningRate`]
+    /// uses this rate from the next update onward unless a schedule overrides it.
+    ///
+    /// Supply a rank-0 floating-point array such as `Array::scalar(0.01f32)`. The optimizer checks the rank and data
+    /// type when it uses the rate.
     #[inline]
     pub fn with_learning_rate(mut self, learning_rate: P) -> Self {
         self.learning_rate = learning_rate;
         self
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the rank-0 array that holds the learning rate of the last update.
+    /// Returns the stored rank-0 learning rate. For a schedule, this is the rate used on the last update or the initial
+    /// rate before the first update.
     #[inline]
     pub fn learning_rate(&self) -> &P {
         &self.learning_rate
@@ -61,29 +67,29 @@ impl<P: Parameter, S> InjectLearningRateState<P, S> {
     }
 }
 
-/// Optimizer that multiplies the updates of its wrapped optimizer by the negated learning rate `-η`. For example,
-/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)` applies the scaling step of [`Adam`](crate::Adam) to the updates
-/// of [`ScaleByAdam`](crate::ScaleByAdam).
+/// Multiplies each inner update by `-η`, where `η` is the learning rate. For example,
+/// `InjectLearningRate::new(ScaleByAdam::new(), 0.1)` adds the learning rate scaling of [`Adam`](crate::Adam) to
+/// [`ScaleByAdam`](crate::ScaleByAdam). The result keeps the data type of each inner update.
 ///
-/// [`Self::new`] initializes the learning rate to a constant and reads it from the state at every update. Callers can
-/// change it between updates with [`InjectLearningRateState::with_learning_rate`]. [`Self::scheduled`] instead
-/// evaluates a [`Schedule`] at the step count before every update and records the result in the state, overwriting any
-/// changes made between updates. Both constructors initialize the rate as a rank-0 `f32` array.
+/// Both constructors initialize the rate as a rank-0 `f32` array. With [`Self::new`], each update reads the rate from
+/// the state, so you can change it with [`InjectLearningRateState::with_learning_rate`]. With [`Self::scheduled`], each
+/// update evaluates a [`Schedule`] at the number of completed steps and replaces the stored rate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InjectLearningRate<O, Sc: Schedule = f64> {
     /// Optimizer whose updates are scaled by the negated learning rate.
     inner: O,
 
-    /// Initial learning rate of an injected learning rate, or the learning rate schedule of a scheduled one.
+    /// Initial rate for manual adjustments or the schedule that supplies the rate at each step.
     learning_rate: Sc,
 
-    /// Whether the learning rate follows [`Self::learning_rate`] at every step rather than being read from the state.
+    /// Whether to recompute the rate from the schedule on each step.
     scheduled: bool,
 }
 
 impl<O> InjectLearningRate<O> {
-    /// Creates a new [`InjectLearningRate`] that scales the updates of `inner` by the negated learning rate that is
-    /// stored in the state, which is initialized to `learning_rate`.
+    /// Creates an optimizer that multiplies each update from `inner` by the negative of the stored rate. The rate
+    /// starts at `learning_rate` and stays there until you change it with
+    /// [`InjectLearningRateState::with_learning_rate`].
     ///
     /// # Errors
     ///
@@ -95,27 +101,28 @@ impl<O> InjectLearningRate<O> {
 }
 
 impl<O, Sc: Schedule> InjectLearningRate<O, Sc> {
-    /// Creates a new [`InjectLearningRate`] that scales the updates of `inner` by the negated value of the learning
-    /// rate schedule `learning_rate` at the step count before every update, and that records that value in the state.
+    /// Creates an optimizer that evaluates the `learning_rate` schedule at the number of completed updates, starting at
+    /// zero. Each step multiplies the updates from `inner` by the negative of that rate and stores the rate in the
+    /// state, overriding any manual change.
     #[inline]
     pub fn scheduled(inner: O, learning_rate: Sc) -> Self {
         Self { inner, learning_rate, scheduled: true }
     }
 
-    /// Returns the optimizer whose updates this optimizer scales.
+    /// Returns the optimizer that produces the unscaled updates.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns the initial learning rate of an injected learning rate, or the learning rate schedule of a scheduled
-    /// one.
+    /// Returns the initial learning rate or the configured schedule. For the rate stored in the state, use
+    /// [`InjectLearningRateState::learning_rate`].
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         &self.learning_rate
     }
 
-    /// Returns whether the learning rate of this optimizer follows a schedule rather than being read from the state.
+    /// Returns whether a schedule supplies the rate at every step.
     #[inline]
     pub fn is_scheduled(&self) -> bool {
         self.scheduled
@@ -232,8 +239,8 @@ mod tests {
 
     #[test]
     fn test_inject_learning_rate_scheduled() {
-        // The schedule goes from `1` to `0.5` over two steps, so the updates of the gradient `2` are `-2`, `-1.5`, and
-        // `-1`, and changes to the learning rate in the state are ignored.
+        // The rate falls from `1` to `0.5` over two steps. A gradient of `2` should give updates of `-2`, `-1.5` and
+        // `-1` even if we change the rate in the state.
         let schedule = LinearSchedule::new(1.0, 0.5, 2).unwrap();
         let optimizer = InjectLearningRate::scheduled(Scale::new(1.0).unwrap(), schedule.clone());
         assert_eq!(optimizer.learning_rate(), &schedule);

@@ -1,5 +1,11 @@
-//! [`Lamb`], [`Lars`], and [`Fromage`] adapt each update to the norm of its parameter. They apply a
-//! [`ScaleByTrustRatio`] transformation to each leaf independently.
+//! Scale each update relative to the size of its parameter.
+//!
+//! [`ScaleByTrustRatio`] compares the norms of a parameter and a proposed change. Each leaf has its own ratio. For
+//! example, a layer with separate weights and biases gets two ratios, even when both leaves use the same learning rate.
+//!
+//! [`Lamb`] computes the ratio after Adam rescaling. [`Lars`] computes it before accumulating momentum. Both include
+//! weight decay in the direction whose norm they measure. [`Fromage`] works directly with the gradient and shrinks the
+//! parameter as part of each update. It uses a constant learning rate and keeps no state.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -16,34 +22,37 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Lamb`] for the parameter structure `S`, which holds the state of its Adam moment estimates and the
-    /// step count of its learning rate schedule. Weight decay and the trust ratio are stateless.
+    /// Adam moments and step counts for [`Lamb`] on parameter structure `S`. Weight decay and the trust ratio need no
+    /// state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LambState<P, S> with family LambStateFamily {
-        /// State of the [`ScaleByAdam`] transformation of the optimizer.
+        /// Moments and bias correction count for [`ScaleByAdam`].
         adam: ScaleByAdamState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for [`ScaleBySchedule`].
         learning_rate: ScaleByScheduleState<P>,
     }
 }
 
 impl<P: Parameter, S> LambState<P, S> {
-    /// Returns the state of the [`ScaleByAdam`] transformation of the optimizer.
+    /// Returns the moments and step count tracked by [`ScaleByAdam`].
     #[inline]
     pub fn adam(&self) -> &ScaleByAdamState<P, S> {
         &self.adam
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 }
 
-/// LAMB optimizer of [You et al. (2020)](https://arxiv.org/abs/1904.00962). It rescales the Adam update of each leaf by
-/// the ratio of the parameter norm to the update norm. The resulting update is given by
+/// LAMB rescales each Adam update to match the norm of its parameter before applying the learning rate, following
+/// [You et al. (2020)](https://arxiv.org/abs/1904.00962).
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. The norms `‖·‖` cover one leaf each. The remaining operations
+/// act element by element. Add the returned update `uₜ` to obtain `θₜ = θₜ₋₁ + uₜ`.
 ///
 /// ```text
 /// mₜ = β₁ · mₜ₋₁ + (1 − β₁) · gₜ
@@ -56,18 +65,17 @@ impl<P: Parameter, S> LambState<P, S> {
 /// uₜ = −ηₜ · rₜ · aₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The moments `mₜ` and `vₜ` start at zero and decay with the rates
-/// `β₁` and `β₂`, `m̂ₜ` and `v̂ₜ` are their bias corrected estimates, `ε` and `ε̄` are added outside and inside the
-/// square root for numerical stability, `λ` is the weight decay rate, and `rₜ` is the trust ratio of the leaf, whose
-/// norms `‖·‖` are taken over that leaf. The other operations are element-wise. The defaults are `β₁ = 0.9`, `β₂ =
-/// 0.999`, `ε = 1e-6`, `ε̄ = 0`, and `λ = 0`. [`Self::with_adam`] replaces the Adam rescaling (e.g., to change its
-/// decay rates or to use Nesterov momentum), and [`Self::with_weight_decay_mask`] restricts the weight decay to the
-/// leaves that the mask selects.
+/// [`ScaleByAdam`] starts both moments at zero and corrects for that initial bias to obtain `m̂ₜ` and `v̂ₜ`. The
+/// default decay rates are `β₁ = 0.9` and `β₂ = 0.999`. The stabilizers default to `ε = 1e-6` outside the square root
+/// and `ε̄ = 0` inside it. Use [`Self::with_adam`] to change these settings or enable Nesterov momentum.
 ///
-/// It chains [`ScaleByAdam`] and [`AddDecayedWeights`] with the default [`ScaleByTrustRatio`] and the learning rate
-/// transformation [`ScaleBySchedule::learning_rate`].
+/// [`AddDecayedWeights`] adds the decay term after the moment calculation. Its rate `λ` defaults to zero.
+/// [`Self::with_weight_decay_mask`] limits decay to selected leaves. Because the trust ratio uses the resulting
+/// direction `aₜ`, weight decay affects the norm without entering the Adam moments.
+///
+/// [`ScaleByTrustRatio`] uses `rₜ = 1` when either norm is zero. Otherwise, the direction after rescaling has the same
+/// norm as the parameter. [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1` and
+/// applies `−ηₜ` last.
 ///
 /// # References
 ///
@@ -76,22 +84,22 @@ impl<P: Parameter, S> LambState<P, S> {
 ///   - Kingma and Ba (2015). [Adam: A Method for Stochastic Optimization](https://arxiv.org/abs/1412.6980).
 #[derive(Clone, Debug)]
 pub struct Lamb<Sc: Schedule> {
-    /// Transformation that rescales the gradients by their moment estimates.
+    /// Estimates gradient moments and forms the Adam direction.
     adam: ScaleByAdam,
 
-    /// Transformation that adds the decayed weights to the rescaled gradients.
+    /// Adds weight decay before the trust ratio calculation.
     weight_decay: AddDecayedWeights,
 
-    /// Transformation that scales the update of every leaf by its trust ratio.
+    /// Rescales each direction relative to its parameter norm.
     trust_ratio: ScaleByTrustRatio,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Applies the negative learning rate after the trust ratio.
     learning_rate: ScaleBySchedule<Sc>,
 }
 
 impl<Sc: Schedule> Lamb<Sc> {
-    /// Creates a new [`Lamb`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Lamb`] with zero weight decay and an Adam denominator offset of `1e-6`. Pass an `f64` for a constant
+    /// learning rate or a [`Schedule`] that varies it by step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             adam: ScaleByAdam::new().with_epsilon(1e-6).unwrap(),
@@ -101,14 +109,15 @@ impl<Sc: Schedule> Lamb<Sc> {
         }
     }
 
-    /// Returns this optimizer with `adam` as its Adam rescaling (e.g., to change its decay rates or its `ε`).
+    /// Replaces the entire [`ScaleByAdam`] configuration, including the decay rates and both stabilizers.
     #[inline]
     pub fn with_adam(mut self, adam: ScaleByAdam) -> Self {
         self.adam = adam;
         self
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its decoupled weight decay, keeping its mask.
+    /// Sets the weight decay rate without changing the mask. Decay contributes to the trust ratio but stays out of the
+    /// Adam moments.
     ///
     /// # Errors
     ///
@@ -118,8 +127,8 @@ impl<Sc: Schedule> Lamb<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Selects which leaves decay by [`ParameterPath`], as in [`AddDecayedWeights::with_mask`]. All leaves still use
+    /// the trust ratio.
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -128,19 +137,19 @@ impl<Sc: Schedule> Lamb<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByAdam`] transformation of this optimizer.
+    /// Returns the [`ScaleByAdam`] settings used to form the direction before weight decay.
     #[inline]
     pub fn adam(&self) -> &ScaleByAdam {
         &self.adam
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer.
+    /// Returns the [`AddDecayedWeights`] rate and mask applied before the trust ratio.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`] applied after the trust ratio.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -173,34 +182,36 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lamb<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Lars`] for the parameter structure `S`, which holds the step count of its learning rate schedule and
-    /// the state of its momentum. Weight decay and the trust ratio are stateless.
+    /// Step count and momentum for [`Lars`] on parameter structure `S`. Weight decay and the trust ratio need no state.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LarsState<P, S> with family LarsStateFamily {
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count for [`ScaleBySchedule`].
         learning_rate: ScaleByScheduleState<P>,
 
-        /// State of the [`Trace`] transformation of the momentum.
+        /// The [`Trace`] of directions after applying the trust ratio and learning rate.
         momentum: TraceState<P, S>,
     }
 }
 
 impl<P: Parameter, S> LarsState<P, S> {
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the [`ScaleBySchedule`] state used to select the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 
-    /// Returns the state of the [`Trace`] transformation of the momentum.
+    /// Returns the [`Trace`] state, which includes the learning rate used at each previous step.
     #[inline]
     pub fn momentum(&self) -> &TraceState<P, S> {
         &self.momentum
     }
 }
 
-/// LARS optimizer of [You et al. (2017)](https://arxiv.org/abs/1708.03888). It scales the gradient of each leaf by a
-/// trust ratio before applying momentum. The resulting update is given by
+/// LARS scales each gradient by a trust ratio before accumulating momentum, following
+/// [You et al. (2017)](https://arxiv.org/abs/1708.03888).
+///
+/// At step `t ≥ 1`, supply the gradient `gₜ` at `θₜ₋₁` and add the returned update `uₜ` to get `θₜ = θₜ₋₁ + uₜ`. The
+/// norms `‖·‖` cover one parameter leaf each. The remaining operations act element by element.
 ///
 /// ```text
 /// dₜ = gₜ + λ · θₜ₋₁
@@ -210,20 +221,18 @@ impl<P: Parameter, S> LarsState<P, S> {
 /// uₜ = mₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, and `uₜ`
-/// is the update added to them (i.e., `θₜ = θₜ₋₁ + uₜ`). The learning rate `ηₜ` is the value of the [`Schedule`] at
-/// step `t − 1`. Weight decay with rate `λ` applies before computing the trust ratio `rₜ`. The norms `‖·‖` are taken
-/// over the leaf, `c` is the trust coefficient, and `ε` is added to the denominator. The momentum `mₜ` starts at zero
-/// and decays with rate `μ`. The other operations are element-wise. The defaults are `λ = 0`, `c = 1e-3`, `ε = 0`, and
-/// `μ = 0.9`, without Nesterov momentum.
+/// [`AddDecayedWeights`] adds weight decay at rate `λ`, which defaults to zero. [`ScaleByTrustRatio`] compares the norm
+/// of that direction with the parameter norm. The trust coefficient `c` defaults to `1e-3`, the denominator offset `ε`
+/// defaults to zero and a zero norm gives `rₜ = 1`.
 ///
-/// [`Self::with_weight_decay_mask`] restricts weight decay to the leaves that its mask selects.
-/// [`Self::with_trust_ratio_mask`] selects the leaves that use the trust ratio (i.e., `rₜ = 1` for all other leaves).
-/// Because the trust ratio is stateless, the optimizer can decide whether to apply it directly from each leaf's
-/// [`ParameterPath`]. [`Self::with_nesterov`] replaces the update with `uₜ = −ηₜ · rₜ · dₜ + μ · mₜ`.
+/// [`Self::with_weight_decay_mask`] and [`Self::with_trust_ratio_mask`] select leaves independently by
+/// [`ParameterPath`]. For example, you can exclude a bias from the trust ratio while still applying decay. An excluded
+/// leaf uses `rₜ = 1`.
 ///
-/// It is the chain of [`AddDecayedWeights`], [`ScaleByTrustRatio`] on the leaves that the trust ratio mask selects,
-/// [`ScaleBySchedule::learning_rate`], and [`Trace`], so the learning rate is applied before the momentum.
+/// [`ScaleBySchedule::learning_rate`] evaluates the learning rate [`Schedule`] at `t − 1`. [`Trace`] accumulates the
+/// scaled direction, starting at zero with momentum decay `μ = 0.9` by default. Changing the learning rate therefore
+/// affects only the new contribution to the trace. Enable [`Self::with_nesterov`] to use `uₜ = −ηₜ · rₜ · dₜ + μ · mₜ`
+/// instead of the trace itself.
 ///
 /// # References
 ///
@@ -231,26 +240,25 @@ impl<P: Parameter, S> LarsState<P, S> {
 ///     Networks](https://arxiv.org/abs/1708.03888).
 #[derive(Clone)]
 pub struct Lars<Sc: Schedule> {
-    /// Transformation that adds the decayed weights to the gradients.
+    /// Adds weight decay before the trust ratio calculation.
     weight_decay: AddDecayedWeights,
 
-    /// Transformation that scales the update of every selected leaf by its trust ratio.
+    /// Rescales selected directions relative to their parameter norms.
     trust_ratio: ScaleByTrustRatio,
 
-    /// Predicate that selects the leaves whose updates are scaled by their trust ratio by their paths, or [`None`] if
-    /// all leaves are.
+    /// Selects leaves by path for trust ratio scaling. [`None`] selects every leaf.
     trust_ratio_mask: Option<Arc<dyn Fn(&ParameterPath) -> bool + Send + Sync>>,
 
-    /// Transformation that scales the updates by the negated learning rate.
+    /// Applies the negative learning rate before momentum.
     learning_rate: ScaleBySchedule<Sc>,
 
-    /// Transformation that accumulates the momentum of the scaled updates.
+    /// Accumulates the scaled directions across steps.
     momentum: Trace,
 }
 
 impl<Sc: Schedule> Lars<Sc> {
-    /// Creates a new [`Lars`] with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate) and default values for all other hyperparameters.
+    /// Creates [`Lars`] with a trust coefficient of `1e-3`, momentum decay `0.9` and no weight decay. Pass an `f64` for
+    /// a constant learning rate or a [`Schedule`] that varies it by step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             weight_decay: AddDecayedWeights::new(0.0).unwrap(),
@@ -261,7 +269,7 @@ impl<Sc: Schedule> Lars<Sc> {
         }
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its weight decay, keeping its mask.
+    /// Sets the weight decay rate and preserves the mask. The decay term contributes to the trust ratio.
     ///
     /// # Errors
     ///
@@ -271,8 +279,8 @@ impl<Sc: Schedule> Lars<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Selects the leaves that decay by [`ParameterPath`], as in [`AddDecayedWeights::with_mask`]. This does not change
+    /// the trust ratio mask.
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -281,7 +289,7 @@ impl<Sc: Schedule> Lars<Sc> {
         self
     }
 
-    /// Returns this optimizer with `trust_coefficient` as the coefficient of its trust ratio.
+    /// Sets the factor `c` multiplying the parameter norm in the trust ratio.
     ///
     /// # Errors
     ///
@@ -291,7 +299,7 @@ impl<Sc: Schedule> Lars<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added to the norms of the updates in its trust ratio.
+    /// Adds `epsilon` to the norm in the denominator of the trust ratio. A zero norm still gives a ratio of one.
     ///
     /// # Errors
     ///
@@ -301,8 +309,8 @@ impl<Sc: Schedule> Lars<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves whose updates are scaled by their
-    /// trust ratio by their [`ParameterPath`]s, as returned by [`Parameterized::named_parameters`] for the parameters.
+    /// Applies the trust ratio only to leaves whose [`ParameterPath`] passes `mask`. Paths come from
+    /// [`Parameterized::named_parameters`]. Excluded leaves still use the learning rate and momentum.
     #[inline]
     pub fn with_trust_ratio_mask<Mask>(mut self, mask: Mask) -> Self
     where
@@ -312,7 +320,7 @@ impl<Sc: Schedule> Lars<Sc> {
         self
     }
 
-    /// Returns this optimizer with the momentum decay `momentum`, keeping its Nesterov setting.
+    /// Sets the momentum decay and preserves the Nesterov setting.
     ///
     /// # Errors
     ///
@@ -322,39 +330,38 @@ impl<Sc: Schedule> Lars<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with Nesterov momentum when `nesterov` is `true`.
+    /// Uses the Nesterov update when `true`. Otherwise the update is the momentum trace itself.
     #[inline]
     pub fn with_nesterov(mut self, nesterov: bool) -> Self {
         self.momentum = self.momentum.with_nesterov(nesterov);
         self
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer.
+    /// Returns the [`AddDecayedWeights`] rate and mask applied before the trust ratio.
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns the [`ScaleByTrustRatio`] transformation of this optimizer.
+    /// Returns the [`ScaleByTrustRatio`] settings used for selected leaves.
     #[inline]
     pub fn trust_ratio(&self) -> &ScaleByTrustRatio {
         &self.trust_ratio
     }
 
-    /// Returns whether this optimizer scales the update of the leaf at `path` by its trust ratio, which is the case for
-    /// every leaf when it has no trust ratio mask.
+    /// Returns whether `path` passes the trust ratio mask. Without a mask, every path passes.
     #[inline]
     pub fn scales_by_trust_ratio(&self, path: &ParameterPath) -> bool {
         self.trust_ratio_mask.as_ref().is_none_or(|mask| mask(path))
     }
 
-    /// Returns the [`Trace`] transformation of the momentum of this optimizer.
+    /// Returns the [`Trace`] that accumulates the scaled directions.
     #[inline]
     pub fn momentum(&self) -> &Trace {
         &self.momentum
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the learning rate [`Schedule`] applied before momentum.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
@@ -363,7 +370,7 @@ impl<Sc: Schedule> Lars<Sc> {
 
 impl<Sc: Schedule + Debug> Debug for Lars<Sc> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Masks are opaque functions, so only their presence is rendered.
+        // The mask is an opaque function, so report only whether it is present.
         formatter
             .debug_struct("Lars")
             .field("weight_decay", &self.weight_decay)
@@ -393,8 +400,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let (updates, ()) = self.weight_decay.update(gradients, (), parameters, arguments)?;
 
-        // Weight decay has validated the leaf paths. The trust ratio has no state, so we can skip excluded leaves
-        // without building a separate parameter structure for the selected ones.
+        // Weight decay already validated the leaf paths. The trust ratio has no state to partition, so excluded leaves
+        // can pass through without building a separate parameter structure.
         let structure = updates.parameter_structure();
         let updates = updates
             .into_parameters()
@@ -418,25 +425,26 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Lars<Sc> {
     }
 }
 
-/// Fromage optimizer of [Bernstein et al. (2020)](https://arxiv.org/abs/2002.03432). It takes steps relative to the
-/// norm of each leaf and shrinks the leaf to limit growth in its norm. The resulting update is given by
+/// Fromage scales each gradient relative to the parameter norm and shrinks the parameter to limit growth, following
+/// [Bernstein et al. (2020)](https://arxiv.org/abs/2002.03432).
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁` and `η` the constant learning rate. [`ScaleByTrustRatio`]
+/// computes the norms over one leaf at a time. The remaining operations act element by element.
 ///
 /// ```text
 /// rₜ = max(‖θₜ₋₁‖, δ) / max(‖gₜ‖, δ)
 /// uₜ = −η / √(1 + η²) · rₜ · gₜ + (1 / √(1 + η²) − 1) · θₜ₋₁
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update added to them, and `η` is the constant learning rate. The norms `‖·‖` are taken over the leaf and clamped
-/// from below at the minimum norm `δ`. If either clamped norm is zero, which can happen only when `δ = 0`, the trust
-/// ratio `rₜ` is `1`. The other operations are element-wise. The update gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`.
-/// The default is `δ = 1e-6`, which [`Self::with_minimum_norm`] changes.
+/// [`Self::with_minimum_norm`] sets the lower bound `δ` for both norms. The default is `1e-6`. If you set `δ = 0` and
+/// either norm is zero, the trust ratio `rₜ` is one.
 ///
-/// This optimizer is stateless and accepts only a constant learning rate. A schedule would also require varying the
-/// factor `1 / √(1 + η²)` and the weight decay at each step.
+/// [`Scale`] multiplies the rescaled gradient by `−η / √(1 + η²)`. [`AddDecayedWeights`] then adds the parameter term
+/// with rate `1 / √(1 + η²) − 1`. Adding `uₜ` to the parameters gives `θₜ = (θₜ₋₁ − η · rₜ · gₜ) / √(1 + η²)`. Even
+/// with a zero gradient, a nonzero learning rate can shrink the parameter.
 ///
-/// It is the chain of [`ScaleByTrustRatio`] (with the minimum norm `δ`), [`Scale`] by `−η / √(1 + η²)`, and
-/// [`AddDecayedWeights`] with the rate `1 / √(1 + η²) − 1`.
+/// Fromage keeps no state and accepts only a constant learning rate. A schedule would need to change both the factor
+/// `1 / √(1 + η²)` and the weight decay at each step.
 ///
 /// # References
 ///
@@ -447,12 +455,12 @@ pub struct Fromage {
     /// Constant learning rate `η`.
     learning_rate: f64,
 
-    /// Transformation that scales the update of every leaf by its trust ratio.
+    /// Compares the gradient and parameter norms after applying the lower bound.
     trust_ratio: ScaleByTrustRatio,
 }
 
 impl Fromage {
-    /// Creates a new [`Fromage`] with the constant learning rate `learning_rate` and the default minimum norm.
+    /// Creates [`Fromage`] with a constant learning rate and a minimum norm of `1e-6`.
     ///
     /// # Errors
     ///
@@ -462,7 +470,7 @@ impl Fromage {
         Ok(Self { learning_rate, trust_ratio: ScaleByTrustRatio::new().with_minimum_norm(1e-6)? })
     }
 
-    /// Returns this optimizer with `minimum_norm` as the norm at which its trust ratio clamps the norms from below.
+    /// Sets a lower bound for both norms in the trust ratio. Use zero to disable clamping.
     ///
     /// # Errors
     ///
@@ -472,13 +480,13 @@ impl Fromage {
         Ok(self)
     }
 
-    /// Returns the constant learning rate `η` of this optimizer.
+    /// Returns the constant learning rate `η` used for both scaling and shrinkage.
     #[inline]
     pub fn learning_rate(&self) -> f64 {
         self.learning_rate
     }
 
-    /// Returns the [`ScaleByTrustRatio`] transformation of this optimizer.
+    /// Returns the [`ScaleByTrustRatio`] settings, including the minimum norm.
     #[inline]
     pub fn trust_ratio(&self) -> &ScaleByTrustRatio {
         &self.trust_ratio
@@ -500,7 +508,7 @@ impl<P: OptimizerValue> Optimizer<P> for Fromage {
         parameters: &S,
         arguments: &UpdateArguments<'_, P, S>,
     ) -> Result<(S, Self::State<S>), OptimizerError> {
-        // Compute the two coefficients on the host without overflowing the square of a finite learning rate.
+        // Compute both coefficients on the host with `hypot` because squaring a large finite rate can overflow.
         let denominator = self.learning_rate.hypot(1.0);
         let scale = -self.learning_rate / denominator;
         let decay = denominator.recip() - 1.0;
@@ -561,8 +569,8 @@ mod tests {
 
     #[test]
     fn test_lamb_update() {
-        // The Adam updates `u₁ = [1, 1]` and `u₂ = [a, a]` with `a = (1 / 0.75) / √2` are scaled by the trust ratio
-        // `‖[3, 4]‖ / ‖u‖` and by `-0.5`.
+        // The Adam directions `u₁ = [1, 1]` and `u₂ = [a, a]` with `a = (1 / 0.75) / √2` have different norms.
+        // Multiplying each by `‖[3, 4]‖ / ‖u‖` gives both norm five before the final factor `-0.5`.
         let adam = ScaleByAdam::new().with_beta1(0.5).unwrap().with_beta2(0.5).unwrap().with_epsilon(0.0).unwrap();
         let optimizer = Lamb::new(0.5f64).with_adam(adam.clone());
         assert_eq!(optimizer.adam(), &adam);
@@ -758,7 +766,7 @@ mod tests {
         assert_eq!(state.momentum().trace()[0].elements::<f32>().unwrap(), updates[1]);
         assert_eq!(state.learning_rate().count().elements::<i32>().unwrap(), [2]);
 
-        // A trust ratio mask that excludes the leaf keeps its gradient.
+        // Excluding the leaf skips only the trust ratio. The schedule and momentum still apply.
         let optimizer = optimizer.with_trust_ratio_mask(|_| false);
         assert!(!optimizer.scales_by_trust_ratio(&ParameterPath::root()));
         assert_eq!(
@@ -903,8 +911,8 @@ mod tests {
 
     #[test]
     fn test_fromage_update() {
-        // With `η = 1`, `μ = 1 / √2`. The gradient `[0, 2]` of the parameter `[3, 4]` is scaled by the trust ratio to
-        // `[0, 5]`, then by `-μ`, and `(μ - 1) · [3, 4]` is added.
+        // At `η = 1`, let `μ = 1 / √2`. The trust ratio rescales `[0, 2]` to match the norm of `[3, 4]`, giving
+        // `[0, 5]`. Fromage then multiplies by `-μ` and adds `(μ - 1) · [3, 4]`.
         let factor = 1.0 / 2.0f64.sqrt();
         let (scale, decay) = ((-factor) as f32, (factor - 1.0) as f32);
         let expected = vec![scale * 0.0 + decay * 3.0, scale * 5.0 + decay * 4.0];

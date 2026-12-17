@@ -1,8 +1,13 @@
-//! Wrappers that apply another optimizer only when a condition holds.
+//! Choose when to keep an optimizer's updates and advance its state.
 //!
-//! [`ApplyIfFinite`] skips consecutive updates with non-finite gradients up to a configurable limit.
-//! [`ConditionallyTransform`] and [`ConditionallyMask`] apply another optimizer only at the steps that a
-//! [`StepCondition`] selects, passing the updates through unchanged or replacing them with zeros at all other steps.
+//! For occasional gradient overflow, [`ApplyIfFinite`] returns zeros for a limited number of consecutive steps with
+//! non-finite gradients. To choose steps by number, supply a [`StepCondition`]. When it is false, [`ConditionallyMask`]
+//! returns zeros and [`ConditionallyTransform`] passes the incoming values through. The next transformation in a chain
+//! sees those values, so place the mask last if you want the parameters to stay fixed.
+//!
+//! All three wrappers preserve the inner state on skipped steps. They still compute the inner update and use array
+//! operations to select the result inside a compiled step. The inner optimizer therefore still needs its
+//! [`UpdateArguments`] and can return an error.
 
 use ryft_core::{ComparisonDirection, DataType, Parameter, Parameterized, ReductionKind};
 
@@ -17,20 +22,18 @@ use super::select_structure;
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`ApplyIfFinite`]. It records whether the last gradients were finite, counts consecutive and total
-    /// updates with non-finite gradients, and holds the state `S` of the wrapped optimizer. The paths of the leaves of
-    /// `S` start with `$.inner_state`.
+    /// Tracks consecutive and total steps with non-finite gradients for [`ApplyIfFinite`]. Both counts include steps
+    /// beyond the skip limit and saturate at `i32::MAX`. Paths in the inner optimizer state `S` start with
+    /// `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ApplyIfFiniteState<P, S> with family ApplyIfFiniteStateFamily {
-        /// Rank-0 `i32` array that counts consecutive updates with non-finite gradients up to and including the last
-        /// update.
+        /// Number of consecutive steps with non-finite gradients as a rank-0 `i32` array.
         not_finite_count: P,
 
-        /// Rank-0 boolean array that holds whether the gradients of the last update were finite, which is `true` before
-        /// the first update.
+        /// Rank-0 Boolean indicating whether all gradient elements were finite on the last step. Initially `true`.
         last_finite: P,
 
-        /// Rank-0 `i32` array that counts all updates with non-finite gradients.
+        /// Total number of steps with non-finite gradients as a rank-0 `i32` array.
         total_not_finite_count: P,
 
         /// State of the wrapped optimizer.
@@ -39,20 +42,22 @@ parameterized_state! {
 }
 
 impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of consecutive updates whose gradients were not finite, up
-    /// to and including the last one.
+    /// Returns the number of consecutive steps with non-finite gradients as a rank-0 `i32` array. A step with finite
+    /// gradients resets this count to zero.
     #[inline]
     pub fn not_finite_count(&self) -> &P {
         &self.not_finite_count
     }
 
-    /// Returns the rank-0 boolean array that holds whether the gradients of the last update were finite.
+    /// Returns a rank-0 Boolean indicating whether all gradient elements were finite on the last step. The initial
+    /// value is `true`.
     #[inline]
     pub fn last_finite(&self) -> &P {
         &self.last_finite
     }
 
-    /// Returns the rank-0 `i32` array that holds the total number of updates whose gradients were not finite.
+    /// Returns the total number of steps with non-finite gradients as a rank-0 `i32` array. Each step counts at most
+    /// once, regardless of how many elements were non-finite.
     #[inline]
     pub fn total_not_finite_count(&self) -> &P {
         &self.total_not_finite_count
@@ -65,33 +70,32 @@ impl<P: Parameter, S> ApplyIfFiniteState<P, S> {
     }
 }
 
-/// Optimizer that skips up to [`Self::maximum_consecutive_errors()`] consecutive updates whose gradients contain a NaN
-/// or an infinity. A skipped step returns zero updates and preserves the state of the wrapped optimizer. Once the limit
-/// is exceeded, the wrapper applies the inner optimizer even to non-finite gradients. A step with finite gradients
-/// always applies the inner optimizer and resets the consecutive count. [`ApplyIfFiniteState`] also tracks the total
-/// number of steps with non-finite gradients.
+/// Skips up to [`Self::maximum_consecutive_errors`] consecutive steps with a NaN or infinity anywhere in the gradients.
+/// A skipped step returns zeros and preserves the inner optimizer state. This lets mixed precision training tolerate an
+/// occasional overflow.
 ///
-/// The inner update is computed on every step. Array operations select which results to keep, so this decision can be
-/// staged inside compiled training steps. In mixed precision training this lets the optimizer skip an occasional
-/// overflowing gradient without corrupting its state.
+/// With a limit of two, a third consecutive non-finite step returns the inner updates and advances the inner state, as
+/// do any further non-finite steps. A step with finite gradients always returns the inner updates and resets the
+/// consecutive count. [`ApplyIfFiniteState`] also tracks the total number of steps with non-finite gradients.
+///
+/// The inner optimizer still computes an update on every step. Array operations select which result to keep so the
+/// decision can run inside a compiled training step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplyIfFinite<O> {
-    /// Optimizer that is applied when all gradients are finite.
+    /// Optimizer whose updates the wrapper keeps on finite steps and after the skip limit.
     inner: O,
 
-    /// Number of consecutive updates whose gradients are not finite that are skipped before the inner optimizer is
-    /// applied regardless, which is at most `i32::MAX`.
+    /// Maximum number of consecutive steps to skip, bounded by `i32::MAX`.
     maximum_consecutive_errors: usize,
 }
 
 impl<O> ApplyIfFinite<O> {
-    /// Creates a new [`ApplyIfFinite`] that applies `inner` when all gradients are finite, or when more than
-    /// `maximum_consecutive_errors` consecutive updates (including the current one) had gradients that were not finite.
+    /// Skips the first `maximum_consecutive_errors` steps in each run of non-finite gradients. A limit of zero keeps
+    /// every inner update. A limit of `i32::MAX` skips every non-finite step because the count saturates at that value.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_consecutive_errors` is greater than `i32::MAX`,
-    /// which the counts of the state cannot exceed.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `maximum_consecutive_errors` exceeds `i32::MAX`.
     pub fn new(inner: O, maximum_consecutive_errors: usize) -> Result<Self, OptimizerError> {
         if i32::try_from(maximum_consecutive_errors).is_err() {
             return Err(OptimizerError::InvalidConfiguration {
@@ -104,14 +108,13 @@ impl<O> ApplyIfFinite<O> {
         Ok(Self { inner, maximum_consecutive_errors })
     }
 
-    /// Returns the optimizer that this optimizer applies when all gradients are finite.
+    /// Returns the optimizer that computes the candidate updates.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns the number of consecutive updates whose gradients are not finite that this optimizer skips before it
-    /// applies its inner optimizer regardless.
+    /// Returns the maximum number of consecutive steps to skip when gradients are non-finite.
     #[inline]
     pub fn maximum_consecutive_errors(&self) -> usize {
         self.maximum_consecutive_errors
@@ -122,7 +125,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     type State<S: Parameterized<P>> = ApplyIfFiniteState<P, O::State<S>>;
 
     fn initialize<S: Parameterized<P>>(&self, parameters: &S) -> Result<Self::State<S>, OptimizerError> {
-        // The initial count is zero, so comparing it with itself creates the initial rank-0 boolean `true`.
+        // Comparing the initial count with itself creates a rank-0 Boolean `true` on the same device.
         let not_finite_count = initial_count("ApplyIfFinite", parameters)?;
         let last_finite = not_finite_count.compare(&not_finite_count, ComparisonDirection::Equal)?;
         Ok(ApplyIfFiniteState {
@@ -142,7 +145,7 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     ) -> Result<(S, Self::State<S>), OptimizerError> {
         let ApplyIfFiniteState { not_finite_count, last_finite, total_not_finite_count, inner_state } = state;
 
-        // A comparison with infinity also rejects NaNs.
+        // The strict bound on the absolute value excludes both infinities and NaNs.
         let mut finite = last_finite.fill_like(true)?;
         for gradient in gradients.parameters() {
             let gradient = convert_to(gradient, statistic_data_type(gradient.r#type().data_type()))?;
@@ -175,21 +178,22 @@ impl<P: OptimizerValue, O: Optimizer<P>> Optimizer<P> for ApplyIfFinite<O> {
     }
 }
 
-/// Condition on the step count that determines when [`ConditionallyTransform`] and [`ConditionallyMask`] apply the
-/// wrapped optimizer. A condition computes a boolean with array operations so it can run inside a compiled step without
-/// reading the count back to the host. Implement this trait on a type (e.g., a unit struct) so the same condition can
-/// accept any leaf type `P` in [`Self::evaluate`].
+/// Selects the steps on which [`ConditionallyTransform`] and [`ConditionallyMask`] keep the inner updates and advance
+/// the inner state.
+///
+/// Implement [`Self::evaluate`] on a type such as a unit struct so the same condition works for any array type `P`. Use
+/// array operations to test the count without reading it back to the host inside a compiled step.
 pub trait StepCondition {
-    /// Returns whether the wrapped optimizer is applied at `step`, as a rank-0 boolean array.
+    /// Returns a rank-0 Boolean indicating whether to keep the inner updates at `step`. The wrappers reject any other
+    /// rank or data type with [`OptimizerError::InvalidConfiguration`].
     ///
     /// # Parameters
     ///
-    ///   - `step`: Rank-0 `i32` array that holds the number of updates applied so far, which is `0` for the first
-    ///     update.
+    ///   - `step`: Rank-0 `i32` count of previous calls, including skipped steps. The first call sees zero.
     ///
     /// # Errors
     ///
-    /// Returns an [`OptimizerError`] when one of the array operations that compute the condition fails.
+    /// Returns an [`OptimizerError`] if an array operation used to evaluate the condition fails.
     fn evaluate<P: OptimizerValue>(&self, step: &P) -> Result<P, OptimizerError>;
 }
 
@@ -200,14 +204,14 @@ impl<C: StepCondition> StepCondition for &C {
 }
 
 parameterized_state! {
-    /// State of [`ConditionallyTransform`]. It holds the state `S` of the wrapped optimizer, whose leaf paths start
-    /// with `$.inner_state`, and the step count.
+    /// Tracks the step count for [`ConditionallyTransform`] alongside the inner optimizer state `S`. Paths in `S` start
+    /// with `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ConditionallyTransformState<P, S> with family ConditionallyTransformStateFamily {
-        /// State of the wrapped optimizer, which is updated only at the steps at which the condition holds.
+        /// Inner state after the last step selected by the condition.
         inner_state: S,
 
-        /// Rank-0 `i32` array that holds the number of updates applied so far, whether or not the condition held.
+        /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
         step: P,
     }
 }
@@ -219,42 +223,45 @@ impl<P: Parameter, S> ConditionallyTransformState<P, S> {
         &self.inner_state
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed steps as a rank-0 `i32` array. Skipped steps count toward the next condition
+    /// check.
     #[inline]
     pub fn step(&self) -> &P {
         &self.step
     }
 }
 
-/// Optimizer that applies the wrapped optimizer when a [`StepCondition`] holds. On other steps it passes the incoming
-/// updates through unchanged and keeps the previous state of the wrapped optimizer. The condition receives only the
-/// step count, which advances on every step.
+/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. Otherwise, the wrapper
+/// passes the incoming values through and preserves the previous inner state. Use [`ConditionallyMask`] to return zeros
+/// instead. The step count starts at zero and advances on every call.
 ///
-/// The inner update is computed on every step. Array operations select between the incoming and transformed updates in
-/// their [common data type](DataType::promoted), so the condition can be staged inside compiled training steps.
+/// The inner optimizer computes an update even when the condition is false. Array operations select between the
+/// incoming and transformed values in their [common data type](DataType::promoted), so both paths have the same output
+/// type in a compiled step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionallyTransform<O, C> {
-    /// Optimizer that is applied at the steps at which the condition holds.
+    /// Optimizer that computes the candidate updates.
     inner: O,
 
-    /// Condition on the step count under which the wrapped optimizer is applied.
+    /// Condition that selects which updates to keep.
     condition: C,
 }
 
 impl<O, C: StepCondition> ConditionallyTransform<O, C> {
-    /// Creates a new [`ConditionallyTransform`] that applies `inner` at the steps at which `condition` holds.
+    /// Uses the updates from `inner` on steps selected by `condition` and passes the incoming values through on all
+    /// other steps.
     #[inline]
     pub fn new(inner: O, condition: C) -> Self {
         Self { inner, condition }
     }
 
-    /// Returns the optimizer that this optimizer applies at the steps at which its condition holds.
+    /// Returns the optimizer that computes the candidate updates.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns the condition on the step count under which this optimizer applies its wrapped optimizer.
+    /// Returns the condition evaluated at the start of each step.
     #[inline]
     pub fn condition(&self) -> &C {
         &self.condition
@@ -294,20 +301,21 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
 }
 
 parameterized_state! {
-    /// State of [`ConditionallyMask`]. It holds the step count and the state `S` of the wrapped optimizer, whose leaf
-    /// paths start with `$.inner_state`.
+    /// Tracks the step count for [`ConditionallyMask`] alongside the inner optimizer state `S`. Paths in `S` start with
+    /// `$.inner_state`.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ConditionallyMaskState<P, S> with family ConditionallyMaskStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates applied so far, whether or not the condition held.
+        /// Number of completed steps, including skipped steps, as a rank-0 `i32` array.
         step: P,
 
-        /// State of the wrapped optimizer, which is updated only at the steps at which the condition holds.
+        /// Inner state after the last step selected by the condition.
         inner_state: S,
     }
 }
 
 impl<P: Parameter, S> ConditionallyMaskState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed steps as a rank-0 `i32` array. Skipped steps count toward the next condition
+    /// check.
     #[inline]
     pub fn step(&self) -> &P {
         &self.step
@@ -320,32 +328,35 @@ impl<P: Parameter, S> ConditionallyMaskState<P, S> {
     }
 }
 
-/// Optimizer that applies the wrapped optimizer when a [`StepCondition`] holds. On other steps it returns zero updates
-/// and keeps the previous state of the wrapped optimizer. [`ConditionallyTransform`] passes the incoming updates
-/// through unchanged on those steps.
+/// Keeps the inner updates and advances the inner state when the [`StepCondition`] is true. Otherwise, the wrapper
+/// returns zeros and preserves the previous inner state. Use [`ConditionallyTransform`] to pass the incoming values
+/// through instead. The step count starts at zero and advances on every call.
+///
+/// The inner optimizer computes an update even when the condition is false. Each zero has the same shape and data type
+/// as the corresponding inner update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionallyMask<O, C> {
-    /// Optimizer that is applied at the steps at which the condition holds.
+    /// Optimizer that computes the candidate updates.
     inner: O,
 
-    /// Condition on the step count under which the wrapped optimizer is applied.
+    /// Condition that selects which updates to keep.
     condition: C,
 }
 
 impl<O, C: StepCondition> ConditionallyMask<O, C> {
-    /// Creates a new [`ConditionallyMask`] that applies `inner` at the steps at which `condition` holds.
+    /// Uses the updates from `inner` on steps selected by `condition` and returns zeros on all other steps.
     #[inline]
     pub fn new(inner: O, condition: C) -> Self {
         Self { inner, condition }
     }
 
-    /// Returns the optimizer that this optimizer applies at the steps at which its condition holds.
+    /// Returns the optimizer that computes the candidate updates.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns the condition on the step count under which this optimizer applies its wrapped optimizer.
+    /// Returns the condition evaluated at the start of each step.
     #[inline]
     pub fn condition(&self) -> &C {
         &self.condition
@@ -380,7 +391,7 @@ impl<P: OptimizerValue, O: Optimizer<P>, C: StepCondition> Optimizer<P> for Cond
     }
 }
 
-/// Replaces `updates` with zeros of the same data types when the rank-0 boolean `condition` is false.
+/// Replaces `updates` with zeros of the same data types when the rank-0 Boolean `condition` is false.
 fn mask_updates<P: OptimizerValue, S: Parameterized<P>>(condition: &P, updates: &mut S) -> Result<(), OptimizerError> {
     for update in updates.parameters_mut() {
         *update = condition.select(update, &update.fill_like(0f64)?)?;
@@ -388,7 +399,7 @@ fn mask_updates<P: OptimizerValue, S: Parameterized<P>>(condition: &P, updates: 
     Ok(())
 }
 
-/// Returns the value of `condition` at `step`, after validating that it is a rank-0 boolean array.
+/// Evaluates `condition` at `step` and checks that the result is a rank-0 Boolean array.
 fn evaluate_condition<P: OptimizerValue, C: StepCondition>(condition: &C, step: &P) -> Result<P, OptimizerError> {
     let value = condition.evaluate(step)?;
     let r#type = value.r#type();
@@ -462,7 +473,7 @@ mod tests {
 
     #[test]
     fn test_apply_if_finite_update() {
-        // Finite gradients are delegated to the inner optimizer, which advances its step count.
+        // A step with finite gradients advances the inner step count.
         let optimizer = ApplyIfFinite::new(ScaleBySchedule::learning_rate(0.5f64), 5).unwrap();
         let parameters = (Array::vector(vec![1.0f32, 2.0]).unwrap(), Array::scalar(bf16::from_f32(3.0)).unwrap());
         let arguments = UpdateArguments::new();
@@ -499,8 +510,8 @@ mod tests {
 
     #[test]
     fn test_apply_if_finite_update_mixed_precision() {
-        /// Test optimizer whose state is the last gradients in their own data types, so that its state changes its data
-        /// types when the gradients and the parameters have different data types. Its updates are the gradients.
+        /// Stores and returns the latest gradients in their own data types. Using a different precision for the
+        /// parameters makes a change in state precision visible.
         struct LastGradients;
 
         impl<P: OptimizerValue> Optimizer<P> for LastGradients {
@@ -533,7 +544,7 @@ mod tests {
 
     #[test]
     fn test_apply_if_finite_update_maximum_consecutive_errors() {
-        // With at most one consecutive error, the first update with a NaN is skipped and the second one is applied.
+        // A limit of one skips the first NaN and lets the second through.
         let optimizer = ApplyIfFinite::new(ScaleBySchedule::new(1.0f64), 1).unwrap();
         let parameters = vec![Array::scalar(1.0f32).unwrap()];
         let arguments = UpdateArguments::new();
@@ -598,7 +609,7 @@ mod tests {
             ],
         ];
 
-        // The values of `notfinite_count`, `last_finite`, and `total_notfinite` of the Optax state after every step.
+        // Compare `notfinite_count`, `last_finite` and `total_notfinite` against the Optax state after each step.
         const COUNTS: [(i32, bool, i32); 4] = [(0, true, 0), (1, false, 1), (0, true, 1), (0, true, 1)];
 
         let optimizer = ApplyIfFinite::new(Adam::new(0.1), 2).unwrap();
@@ -642,8 +653,8 @@ mod tests {
 
     #[test]
     fn test_conditionally_transform_update() {
-        // With `μ = 0.5`, the gradients `2`, `1`, and `1` give the traces `2` (step `0`), `2` (step `1`, which passes
-        // the gradient `1` through and keeps the trace), and `1 + 0.5 · 2 = 2` (step `2`).
+        // Step `0` sets the trace to `2`. Step `1` passes the gradient `1` through without changing the trace, so step
+        // `2` gives `1 + 0.5 · 2 = 2`.
         let optimizer = ConditionallyTransform::new(Trace::new(0.5).unwrap(), EvenStep);
         assert_eq!(
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[1.0], &[1.0]]),
@@ -661,7 +672,7 @@ mod tests {
 
     #[test]
     fn test_conditionally_transform_update_invalid_condition() {
-        /// Invalid [`StepCondition`] that returns the step count itself rather than a boolean.
+        /// Invalid [`StepCondition`] that returns the integer step count instead of a Boolean.
         struct StepCount;
 
         impl StepCondition for StepCount {
@@ -753,7 +764,7 @@ mod tests {
         let (update, state) = optimizer.update(Array::scalar(2f32).unwrap(), state, &parameter, &arguments).unwrap();
         assert_eq!(update, Array::scalar(2f32).unwrap());
 
-        // The masked step advances the condition but leaves the trace at 2. The next trace is 3 + 0.5 × 2.
+        // The masked step advances the count but leaves the trace at `2`. The next trace is `3 + 0.5 · 2`.
         let (update, state) = optimizer.update(Array::scalar(7f32).unwrap(), state, &parameter, &arguments).unwrap();
         assert_eq!(update, Array::scalar(0f32).unwrap());
         assert_eq!(state.step(), &Array::scalar(2i32).unwrap());

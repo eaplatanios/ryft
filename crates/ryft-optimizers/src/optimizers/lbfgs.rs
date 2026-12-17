@@ -1,5 +1,8 @@
-//! Limited memory BFGS optimizer, which preconditions the gradients with an approximation of the inverse Hessian and
-//! chooses its step sizes with a line search.
+//! Minimize a scalar objective with limited-memory BFGS.
+//!
+//! [`Lbfgs`] uses recent changes in the parameters and gradients to estimate a direction, then chooses how far to move
+//! along it. The default line search needs the current objective value, its gradients, and a function that evaluates
+//! both at trial parameters. Use [`Lbfgs::without_linesearch`] to control the step with a learning rate schedule alone.
 
 use ryft_core::{Parameter, Parameterized};
 
@@ -12,45 +15,59 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Lbfgs`] for the parameter structure `S`, which holds the state of its L-BFGS preconditioning, the
-    /// step count of its learning rate schedule, and the state `I` of its line search, which has one element when the
-    /// optimizer has a line search and none otherwise.
+    /// History, schedule count, and optional line search state for [`Lbfgs`]. The preconditioner tracks parameters and
+    /// gradients with structure `S`. A configured line search contributes one state of type `I`.
+    ///
+    /// Initialize a new state if you enable or disable the line search. [`Optimizer::update`] returns
+    /// [`OptimizerError::StructureMismatch`] if the presence of line search state disagrees with the configuration.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct LbfgsState<P, S, I> with family LbfgsStateFamily {
-        /// State of the [`ScaleByLbfgs`] transformation of the optimizer.
+        /// Parameter and gradient history used by [`ScaleByLbfgs`].
         lbfgs: ScaleByLbfgsState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation that applies the learning rate.
+        /// Step count used by [`ScaleBySchedule`], even for a constant learning rate.
         learning_rate: ScaleByScheduleState<P>,
 
-        /// State of the line search, if the optimizer has one.
+        /// One entry for the configured line search, or an empty vector when the optimizer skips the search.
         linesearch: Vec<I>,
     }
 }
 
 impl<P: Parameter, S, I> LbfgsState<P, S, I> {
-    /// Returns the state of the [`ScaleByLbfgs`] transformation of the optimizer.
+    /// Returns the parameter and gradient history used to precondition the next gradient.
     #[inline]
     pub fn lbfgs(&self) -> &ScaleByLbfgsState<P, S> {
         &self.lbfgs
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation that applies the learning rate.
+    /// Returns the schedule state. Its count is the index of the next learning rate.
     #[inline]
     pub fn learning_rate(&self) -> &ScaleByScheduleState<P> {
         &self.learning_rate
     }
 
-    /// Returns the state of the line search, or [`None`] when the optimizer has no line search.
+    /// Returns the state of the configured line search, or [`None`] when the schedule alone controls the step.
     #[inline]
     pub fn linesearch(&self) -> Option<&I> {
         self.linesearch.first()
     }
 }
 
-/// L-BFGS optimizer of [Liu and Nocedal (1989)](https://doi.org/10.1007/BF01589116). It preconditions the gradients
-/// with a limited memory approximation of the inverse Hessian and optionally chooses its step sizes with a line search.
-/// Its update is
+/// Minimizes a scalar objective with the L-BFGS algorithm of [Liu and Nocedal
+/// (1989)](https://doi.org/10.1007/BF01589116). Each step uses a short history of parameter and gradient differences to
+/// approximate the action of the inverse Hessian without storing a dense matrix.
+///
+/// Pass the current gradients to [`Optimizer::update`]. For the default [`ScaleByZoomLinesearch`], also supply the
+/// current value and gradients and a function that evaluates both at trial parameters in [`UpdateArguments`]. The
+/// search needs the original gradients to measure the slope along the preconditioned direction. Add the returned
+/// updates to the parameters with [`apply_updates`](crate::apply_updates).
+///
+/// # Update Rule
+///
+/// Let `t ≥ 1` count updates, `θₜ₋₁` be the current parameters, and `gₜ` be the gradient there. [`ScaleByLbfgs`]
+/// computes the preconditioned gradient `p` using the two-loop recursion of Nocedal and Wright (2006, Algorithm 7.4).
+/// The loops visit up to `M` stored pairs, first from newest to oldest and then in reverse. Inner products and norms
+/// include all parameter leaves.
 ///
 /// ```text
 /// sₜ = θₜ₋₁ − θₜ₋₂
@@ -64,24 +81,21 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 /// uₜ = −αₜ · ηₜ · p
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The differences `sₜ` of the parameters and `yₜ` of the gradients
-/// are recorded for the last `M` updates (i.e., the memory size) with the weights `ρₜ` (which are zero where `⟨yₜ, sₜ⟩
-/// = 0`), the inner products `⟨·, ·⟩` and norms `‖·‖` are taken over all leaves, and the two loop recursion of Nocedal
-/// and Wright (2006, Algorithm 7.4) computes the product `p` of the approximation of the inverse Hessian and `gₜ`,
-/// starting from the scaled identity `γₜ · I`. The differences are zero at the first update, where `γ₁ = min(1, 1 /
-/// ‖g₁‖)`, and `γₜ = 1` when `‖yₜ‖ = 0`. The step size `αₜ` is chosen by the line search along `−ηₜ · p`, or is `1`
-/// without one. The defaults are `ηₜ = 1`, `M = 10` with the scaled initial preconditioner, and the zoom line search
-/// with at most `20` steps and [`InitialGuessStrategy::One`]. [`Self::with_learning_rate`] sets the learning rate
-/// schedule, [`Self::with_memory_size`] sets `M`, [`Self::with_scale_initial_preconditioner`] with `false` uses `γₜ =
-/// 1`, and [`Self::with_linesearch`] replaces the line search (e.g., with
-/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch)). [`Self::without_linesearch`] removes it.
+/// On the first step, both differences are zero and `γ₁ = 1 / max(1, ‖g₁‖)`. Later, `γₜ = 1` if `‖yₜ‖ = 0`. A pair with
+/// `⟨yₜ, sₜ⟩ = 0` has weight zero. Use [`Self::with_memory_size`] to change `M` from `10` or
+/// [`Self::with_scale_initial_preconditioner`] to use `γₜ = 1` throughout.
 ///
-/// The optimizer chains [`ScaleByLbfgs`], [`ScaleBySchedule::learning_rate`], and the optional line search. The
-/// schedule keeps a step count in the state even at the default constant learning rate of `1`, which simply negates the
-/// direction. The required [`UpdateArguments`] depend on the line search. For example, [`ScaleByZoomLinesearch`] needs
-/// the value and gradients at the current parameters and a function that evaluates both at trial parameters.
+/// [`ScaleBySchedule::learning_rate`] negates and scales `p`. The [`Schedule`] gives `ηₜ` at index `t − 1`, starting at
+/// `1` for the default constant rate. The line search chooses `αₜ` along `−ηₜ · p`. The resulting update gives `θₜ =
+/// θₜ₋₁ + uₜ`. The schedule and history advance once per update, even if the search returns a zero step.
+///
+/// # Choosing a Step Size
+///
+/// The default zoom search starts each update at `αₜ = 1` ([`InitialGuessStrategy::One`]) and evaluates up to `20`
+/// distinct trials. [`Self::with_learning_rate`] changes the direction before the search. To evaluate only objective
+/// values at trial points, use [`Self::with_linesearch`] with
+/// [`ScaleByBacktrackingLinesearch`](crate::ScaleByBacktrackingLinesearch). [`Self::without_linesearch`] fixes `αₜ = 1`
+/// and removes the need for objective evaluations in the optimizer.
 ///
 /// # References
 ///
@@ -90,18 +104,19 @@ impl<P: Parameter, S, I> LbfgsState<P, S, I> {
 ///   - Nocedal and Wright (2006). [Numerical Optimization](https://doi.org/10.1007/978-0-387-40065-5), second edition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lbfgs<Sc: Schedule = f64, L = ScaleByZoomLinesearch> {
-    /// Transformation that preconditions the gradients.
+    /// Preconditions the current gradient using recent parameter and gradient differences.
     lbfgs: ScaleByLbfgs,
 
-    /// Transformation that scales the preconditioned gradients by the negated learning rate.
+    /// Multiplies the preconditioned gradient by the negative scheduled learning rate.
     learning_rate: ScaleBySchedule<Sc>,
 
-    /// Line search that scales the descent direction, if any.
+    /// Optional search along the scaled direction.
     linesearch: Option<L>,
 }
 
 impl Lbfgs {
-    /// Creates a new [`Lbfgs`] with default values for all hyperparameters.
+    /// Creates an optimizer with a memory of ten pairs, a scaled initial preconditioner, and a constant learning rate
+    /// of `1`. The zoom search starts at `1` and evaluates the objective and gradients `20` times per update.
     pub fn new() -> Self {
         Self {
             lbfgs: ScaleByLbfgs::new(),
@@ -120,8 +135,8 @@ impl Default for Lbfgs {
 }
 
 impl<Sc: Schedule, L> Lbfgs<Sc, L> {
-    /// Returns this optimizer with the learning rate schedule `learning_rate` (e.g., an `f64` for a constant learning
-    /// rate).
+    /// Sets the [`Schedule`] that scales the direction before the line search. Pass an `f64` for a constant rate. The
+    /// default is `1`.
     #[inline]
     pub fn with_learning_rate<T: Schedule>(self, learning_rate: T) -> Lbfgs<T, L> {
         Lbfgs {
@@ -131,7 +146,7 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
         }
     }
 
-    /// Returns this optimizer with `memory_size` as the number of past differences that it keeps in memory.
+    /// Keeps the most recent `memory_size` pairs of parameter and gradient differences. The default is `10`.
     ///
     /// # Errors
     ///
@@ -141,40 +156,44 @@ impl<Sc: Schedule, L> Lbfgs<Sc, L> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the scaled identity as its initial preconditioner when
-    /// `scale_initial_preconditioner` is `true` and the identity otherwise.
+    /// Chooses the starting matrix for each two-loop recursion. The default (`true`) scales the identity using the
+    /// gradient norm on the first step and curvature information thereafter. Pass `false` to use the identity
+    /// throughout.
     #[inline]
     pub fn with_scale_initial_preconditioner(mut self, scale_initial_preconditioner: bool) -> Self {
         self.lbfgs = self.lbfgs.with_scale_initial_preconditioner(scale_initial_preconditioner);
         self
     }
 
-    /// Returns this optimizer with `linesearch` as its line search, or without a line search when it is [`None`].
+    /// Replaces the search along the scaled direction. The new search determines which [`UpdateArguments`] the
+    /// optimizer needs. Pass [`None`] to disable the search or use [`Self::without_linesearch`] to keep the same
+    /// optimizer type.
     #[inline]
     pub fn with_linesearch<T>(self, linesearch: Option<T>) -> Lbfgs<Sc, T> {
         Lbfgs { lbfgs: self.lbfgs, learning_rate: self.learning_rate, linesearch }
     }
 
-    /// Returns this optimizer without a line search. Its schedule alone determines the learning rate.
+    /// Disables the line search. The optimizer returns the preconditioned gradient multiplied by the negative scheduled
+    /// learning rate and accepts empty [`UpdateArguments`].
     #[inline]
     pub fn without_linesearch(mut self) -> Self {
         self.linesearch = None;
         self
     }
 
-    /// Returns the [`ScaleByLbfgs`] transformation of this optimizer.
+    /// Returns the [`ScaleByLbfgs`] configuration used to precondition gradients.
     #[inline]
     pub fn lbfgs(&self) -> &ScaleByLbfgs {
         &self.lbfgs
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the [`Schedule`] that scales the direction before any line search.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         self.learning_rate.schedule()
     }
 
-    /// Returns the line search of this optimizer, if any.
+    /// Returns the configured line search, or [`None`] when the schedule alone controls the step.
     #[inline]
     pub fn linesearch(&self) -> Option<&L> {
         self.linesearch.as_ref()
@@ -231,8 +250,8 @@ mod tests {
 
     use super::*;
 
-    /// Returns the parameters after `steps` updates of `optimizer` from `(1, 1)` on the quadratic `f(x) = ½ · (x₁² + 2
-    /// · x₂²)`, whose minimizer is `(0, 0)`, together with the values of `f` before every update.
+    /// Runs `steps` updates from `(1, 1)` on `f(x) = ½ · (x₁² + 2 · x₂²)`, whose minimizer is `(0, 0)`. Returns the
+    /// final parameters and the objective value before each update.
     fn minimize<O: Optimizer<Array>>(optimizer: &O, steps: usize) -> (Vec<f32>, Vec<f32>) {
         let curvatures = Array::vector(vec![1.0f32, 2.0]).unwrap();
         let objective = |parameters: &Vec<Array>| -> Result<(Array, Vec<Array>), OptimizerError> {
@@ -329,17 +348,17 @@ mod tests {
 
     #[test]
     fn test_lbfgs_update() {
-        // Without a line search, the first update is `-(1, 2) / √5` (refer to `ScaleByLbfgs`).
+        // The first gradient is `(1, 2)`. With no search, the scaled identity gives the update `−(1, 2) / √5`.
         let (parameters, _) = minimize(&Lbfgs::new().without_linesearch(), 1);
         assert!((parameters[0] - (1.0 - 1.0 / 5f32.sqrt())).abs() < 1e-6);
         assert!((parameters[1] - (1.0 - 2.0 / 5f32.sqrt())).abs() < 1e-6);
 
-        // With the zoom line search, the objective decreases at every step and reaches the minimizer `(0, 0)`.
+        // Zoom should approach `(0, 0)` without increasing this quadratic at any step.
         let (parameters, values) = minimize(&Lbfgs::new(), 8);
         assert!(values.windows(2).all(|pair| pair[1] <= pair[0]), "{values:?}");
         assert!(parameters.iter().all(|parameter| parameter.abs() < 1e-4), "{parameters:?}");
 
-        // So does it with the backtracking line search.
+        // Backtracking should also approach the minimizer using only objective values at trial points.
         let optimizer = Lbfgs::new().with_linesearch(Some(ScaleByBacktrackingLinesearch::new(20)));
         let (parameters, values) = minimize(&optimizer, 20);
         assert!(values.windows(2).all(|pair| pair[1] <= pair[0]), "{values:?}");
@@ -370,7 +389,7 @@ mod tests {
 
     #[test]
     fn test_lbfgs_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.lbfgs()`, on the parity quadratic.
+        // Optax 9ecde04b produced these updates with `optax.lbfgs()` on the parity quadratic.
         const LBFGS: [[f32; 9]; 4] = [
             [0.061134644, 0.48907715, -0.36680788, -0.0, 0.18340394, 0.13755295, 0.73361576, -0.1528366, 0.09170197],
             [0.3051175, 1.5755347, -0.5325965, -0.0, 0.9153525, 0.56481665, 2.3633013, -0.35713497, 0.13314913],
@@ -398,7 +417,8 @@ mod tests {
             ],
         ];
 
-        // Optax 9ecde04b: `optax.lbfgs(learning_rate=0.1, linesearch=None)`, on the parity quadratic.
+        // Optax 9ecde04b produced these updates with `optax.lbfgs(learning_rate=0.1, linesearch=None)` on the parity
+        // quadratic.
         const LBFGS_WITHOUT_LINESEARCH: [[f32; 9]; 5] = [
             [
                 0.0061134645,

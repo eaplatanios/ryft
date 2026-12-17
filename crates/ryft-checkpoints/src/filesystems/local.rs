@@ -18,7 +18,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::CheckpointError;
-use crate::filesystems::{FileSystem, FileWriter, SharedFileWriter, buffer_range, read_buffer, validate_range};
+use crate::filesystems::{FileSystem, FileWriter, SeekableFileWriter, buffer_range, read_buffer, validate_range};
 
 // TODO(eaplatanios): Review this module.
 
@@ -130,7 +130,7 @@ impl FileSystem for LocalFileSystem {
         Ok(Box::new(LocalFileWriter { path: path.display().to_string(), writer: BufWriter::new(file) }))
     }
 
-    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+    fn shared_writer(&self, path: &Path) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
         let file = File::options()
             .write(true)
             .create(true)

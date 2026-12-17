@@ -1,4 +1,5 @@
-//! Transformations that add terms to the updates, such as the decoupled weight decay of AdamW.
+//! Use [`AddDecayedWeights`] to apply weight decay to all parameters or to selected leaves. Its position in a
+//! [`Chain`](crate::Chain) determines whether the decay term contributes to the optimizer’s running statistics.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -12,22 +13,25 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Stateless transformation that adds a multiple of each parameter to its update (i.e., `update + rate · parameter`).
-/// Applied after adaptive rescaling and before the learning rate, it implements the decoupled weight decay of
-/// [Loshchilov and Hutter (2019)](https://arxiv.org/abs/1711.05101) used by [`AdamW`](crate::AdamW). An optional mask
-/// selects the leaves that decay by their [`ParameterPath`]s (e.g., to exclude biases and normalization scales). Other
-/// leaves keep their updates. A zero rate leaves all updates unchanged, even for non-finite parameters.
+/// Adds `rate · θ` to the incoming update `u` for each selected parameter `θ`. By default all leaves decay. Use
+/// [`Self::with_mask`] to exclude leaves such as biases or normalization scales. A zero rate leaves every update
+/// unchanged, even when a parameter is infinite or NaN.
+///
+/// For decoupled weight decay, place this transformation after adaptive rescaling and before multiplying by the
+/// negative learning rate `−η`. The new parameter is `(1 − η · rate) · θ − η · u`, and the decay term stays out of the
+/// moment estimates. [`AdamW`](crate::AdamW) uses this ordering from [Loshchilov and Hutter
+/// (2019)](https://arxiv.org/abs/1711.05101).
 #[derive(Clone)]
 pub struct AddDecayedWeights {
-    /// Multiple of the parameters that is added to the updates.
+    /// Coefficient of the parameter in the decay term.
     rate: f64,
 
-    /// Predicate that selects the leaves that decay by their paths, or [`None`] if all leaves decay.
+    /// Selects leaves by path. [`None`] selects every leaf.
     mask: Option<Arc<dyn Fn(&ParameterPath) -> bool + Send + Sync>>,
 }
 
 impl AddDecayedWeights {
-    /// Creates a new [`AddDecayedWeights`] that adds `rate` times the parameters of all leaves to their updates.
+    /// Applies `update + rate · parameter` to every leaf. A negative `rate` reverses the decay.
     ///
     /// # Errors
     ///
@@ -36,8 +40,7 @@ impl AddDecayedWeights {
         Self { rate: 0.0, mask: None }.with_rate(rate)
     }
 
-    /// Returns this transformation with `rate` as the multiple of the parameters that it adds to the updates, keeping
-    /// its mask. [`AdamW`](crate::AdamW) uses it to change its weight decay rate after setting a mask.
+    /// Changes the decay rate without replacing the mask already set on [`AdamW`](crate::AdamW).
     ///
     /// # Errors
     ///
@@ -48,27 +51,26 @@ impl AddDecayedWeights {
         Ok(self)
     }
 
-    /// Returns this transformation with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s, as returned by [`Parameterized::named_parameters`] for the parameters.
+    /// Applies decay only to leaves for which `mask` returns `true`. Each [`ParameterPath`] comes from
+    /// [`Parameterized::named_parameters`]. Unselected leaves keep their incoming updates.
     #[inline]
     pub fn with_mask<Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync>(mut self, mask: Mask) -> Self {
         self.mask = Some(Arc::new(mask));
         self
     }
 
-    /// Returns the multiple of the parameters that this transformation adds to the updates.
+    /// Returns the coefficient that multiplies each selected parameter.
     #[inline]
     pub fn rate(&self) -> f64 {
         self.rate
     }
 
-    /// Returns whether a transformation that groups the parameters must translate a path predicate.
+    /// Returns whether an optimizer that groups parameters needs to translate paths for a mask.
     pub(crate) fn has_mask(&self) -> bool {
         self.mask.is_some()
     }
 
-    /// Returns whether this transformation decays the leaf at `path`, which is the case for every leaf when it has no
-    /// mask.
+    /// Returns whether the mask selects `path`, regardless of the decay rate. Without a mask, every path is selected.
     #[inline]
     pub fn decays(&self, path: &ParameterPath) -> bool {
         self.mask.as_ref().is_none_or(|mask| mask(path))
@@ -77,7 +79,7 @@ impl AddDecayedWeights {
 
 impl Debug for AddDecayedWeights {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Masks are opaque functions, so only their presence is rendered.
+        // The predicate cannot be formatted, but its presence distinguishes a masked transformation.
         formatter
             .debug_struct("AddDecayedWeights")
             .field("rate", &self.rate)
@@ -172,12 +174,12 @@ mod tests {
         let arguments = UpdateArguments::new();
         assert_eq!(decay.update(updates.clone(), (), &parameters, &arguments), Ok((expected, ())));
 
-        // A zero rate keeps the updates even for parameters that are not finite.
+        // Zero decay must also preserve finite updates to non-finite parameters.
         let infinite = (Array::vector(vec![f32::INFINITY, 2.0]).unwrap(), Array::scalar(bf16::from_f32(4.0)).unwrap());
         let zero = AddDecayedWeights::new(0.0).unwrap();
         assert_eq!(zero.update(updates.clone(), (), &infinite, &arguments), Ok((updates.clone(), ())));
 
-        // Changing the rate must preserve the mask.
+        // A new rate must still respect the original mask.
         let decay = zero.with_mask(|path| path.to_string() != "$.1").with_rate(0.5).unwrap();
         let expected = (Array::vector(vec![1.0f32, 1.5]).unwrap(), Array::scalar(bf16::from_f32(0.25)).unwrap());
         assert_eq!(decay.update(updates, (), &parameters, &arguments), Ok((expected, ())));

@@ -1,8 +1,12 @@
-//! Wrappers that accumulate gradients or updates over several steps.
+//! Combine several batches into one parameter update.
 //!
-//! [`MultiSteps`] accumulates gradients over several mini-steps and applies another optimizer to their average (or sum)
-//! once per gradient step, optionally rejecting mini-steps whose gradients an [`UpdateSkipCriterion`] flags.
-//! [`ApplyEvery`] accumulates the updates and emits their sum every few steps.
+//! Use [`MultiSteps`] to give the inner optimizer the mean or sum of the gradients from `k` batches. Each batch is a
+//! mini-step. The optimizer state advances once per group of `k` accepted mini-steps, called a gradient step. An
+//! optional [`UpdateSkipCriterion`] can exclude a batch without losing the gradients already accumulated.
+//!
+//! Use [`ApplyEvery`] at the end of a [`Chain`](crate::Chain) to add up the updates instead. Earlier transformations
+//! advance on every batch. For example, with momentum and `k = 2`, `ApplyEvery` sums two updates computed with
+//! different momentum values. `MultiSteps` advances momentum once using both gradients together.
 
 use ryft_core::{Add, ComparisonDirection, DataType, Div, Not, Parameter, Parameterized, ReductionKind, Sub};
 
@@ -18,95 +22,100 @@ use super::select_structure;
 
 // TODO(eaplatanios): Review this module.
 
-/// Criterion for rejecting a mini-step in [`MultiSteps`]. Rejected gradients do not contribute to the accumulated
-/// gradients or advance either step count.
+/// Decides whether [`MultiSteps`] should exclude the current mini-step. Rejected gradients leave the accumulated
+/// gradients and both step counts unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdateSkipCriterion {
-    /// Rejects gradients that contain a NaN or an infinity. [`MultiStepsState::not_finite_count`] records the number of
-    /// elements that were not finite.
+    /// Rejects a mini-step if any gradient element is NaN or infinite. [`MultiStepsState::not_finite_count`] records
+    /// how many elements were non-finite.
     NotFinite,
 
-    /// Rejects gradients whose squared global norm is greater than or equal to `maximum_squared_norm` or is NaN.
-    /// [`MultiStepsState::squared_norm`] records the norm squared.
+    /// Rejects a mini-step if the squared global norm of its gradients is NaN or at least `maximum_squared_norm`.
+    /// [`MultiStepsState::squared_norm`] records the squared norm.
     LargeUpdates {
-        /// Squared global norm from which gradients are rejected.
+        /// Exclusive upper bound on the squared global norm.
         maximum_squared_norm: f64,
     },
 }
 
 parameterized_state! {
-    /// State of [`MultiSteps`]. It holds the mini-step and gradient step counts, the state `I` of the wrapped
-    /// optimizer, the accumulated gradients with the structure `S` of the parameters, and the last decision of the
-    /// [`UpdateSkipCriterion`]. The paths of the wrapped optimizer's state start with `$.inner_state`. Each field that
-    /// records the decision has one element when the criterion supplies that statistic and none otherwise.
+    /// Tracks the current accumulation window and the number of gradient steps completed by [`MultiSteps`]. The
+    /// accumulated gradients have the same structure `S` as the parameters. Paths in the inner optimizer state `I`
+    /// start with `$.inner_state`.
+    ///
+    /// The fields for the [`UpdateSkipCriterion`] each contain one array if the criterion supplies that statistic and
+    /// are empty otherwise. They describe the most recent mini-step, even if it was rejected. Before the first
+    /// mini-step they describe zero gradients.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct MultiStepsState<P, S, I> with family MultiStepsStateFamily {
-        /// Rank-0 `i32` array that holds the number of mini-steps accumulated since the last gradient step.
+        /// Number of accepted mini-steps in the current window as a rank-0 `i32` array.
         mini_step: P,
 
-        /// Rank-0 `i32` array that holds the number of gradient steps (i.e., updates of the wrapped optimizer) so far.
+        /// Number of completed gradient steps as a rank-0 `i32` array.
         gradient_step: P,
 
-        /// State of the wrapped optimizer, which is updated once per gradient step.
+        /// Inner optimizer state after the last completed gradient step.
         inner_state: I,
 
-        /// Gradients accumulated since the last gradient step, with the structure of the parameters.
+        /// Running mean or sum of the accepted gradients in the current window.
         accumulated_gradients: S,
 
-        /// Rank-0 boolean array that holds whether the last mini-step was rejected, when there is a skip criterion.
+        /// Rank-0 Boolean indicating whether the criterion rejected the last mini-step.
         should_skip: Vec<P>,
 
-        /// Rank-0 `i32` array that holds the number of elements of the last gradients that were not finite, when the
-        /// skip criterion is [`UpdateSkipCriterion::NotFinite`].
+        /// Number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array for
+        /// [`UpdateSkipCriterion::NotFinite`].
         not_finite_count: Vec<P>,
 
-        /// Rank-0 array that holds the squared global norm of the last gradients, when the skip criterion is
+        /// Squared global gradient norm on the last mini-step as a rank-0 array for
         /// [`UpdateSkipCriterion::LargeUpdates`].
         squared_norm: Vec<P>,
     }
 }
 
 impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
-    /// Returns the rank-0 `i32` array that holds the number of mini-steps accumulated since the last gradient step.
+    /// Returns the number of accepted mini-steps in the current window as a rank-0 `i32` array. Completing a gradient
+    /// step resets this count to zero.
     #[inline]
     pub fn mini_step(&self) -> &P {
         &self.mini_step
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of gradient steps so far.
+    /// Returns the number of completed gradient steps as a rank-0 `i32` array.
     #[inline]
     pub fn gradient_step(&self) -> &P {
         &self.gradient_step
     }
 
-    /// Returns the state of the wrapped optimizer.
+    /// Returns the inner optimizer state, which advances only when a gradient step completes.
     #[inline]
     pub fn inner_state(&self) -> &I {
         &self.inner_state
     }
 
-    /// Returns the gradients accumulated since the last gradient step, with the structure of the parameters.
+    /// Returns the running mean or sum of accepted gradients in the current window. Each array resets to zero when the
+    /// window closes.
     #[inline]
     pub fn accumulated_gradients(&self) -> &S {
         &self.accumulated_gradients
     }
 
-    /// Returns the rank-0 boolean array that holds whether the last mini-step was rejected, or [`None`] when there is
-    /// no skip criterion.
+    /// Returns a rank-0 Boolean indicating whether the last mini-step was rejected, or [`None`] if no skip criterion is
+    /// configured.
     #[inline]
     pub fn should_skip(&self) -> Option<&P> {
         self.should_skip.first()
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of elements of the last gradients that were not finite, or
-    /// [`None`] when the skip criterion is not [`UpdateSkipCriterion::NotFinite`].
+    /// Returns the number of non-finite gradient elements on the last mini-step as a rank-0 `i32` array. Only
+    /// [`UpdateSkipCriterion::NotFinite`] records this count. Otherwise the result is [`None`].
     #[inline]
     pub fn not_finite_count(&self) -> Option<&P> {
         self.not_finite_count.first()
     }
 
-    /// Returns the rank-0 array that holds the squared global norm of the last gradients, or [`None`] when the skip
-    /// criterion is not [`UpdateSkipCriterion::LargeUpdates`].
+    /// Returns the squared global gradient norm on the last mini-step as a rank-0 array. Only
+    /// [`UpdateSkipCriterion::LargeUpdates`] records this norm. Otherwise the result is [`None`].
     #[inline]
     pub fn squared_norm(&self) -> Option<&P> {
         self.squared_norm.first()
@@ -114,12 +123,12 @@ impl<P: Parameter, S, I> MultiStepsState<P, S, I> {
 }
 
 impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
-    /// Returns a rank-0 boolean array that holds whether the last mini-step applied the wrapped optimizer. The result
-    /// is false before the first update, while accumulating gradients, and after a rejected mini-step.
+    /// Returns a rank-0 Boolean indicating whether the last mini-step completed a gradient step. The result is false
+    /// before the first update, while accumulating gradients and after a rejection, even just after a completed window.
     ///
     /// # Errors
     ///
-    /// Returns an [`OptimizerError`] when one of the array operations that compute the result fails.
+    /// Returns an [`OptimizerError`] if an array operation on the counts or skip decision fails.
     pub fn has_updated(&self) -> Result<P, OptimizerError> {
         let zero = self.mini_step.fill_like(0i32)?;
         let at_boundary = self.mini_step.compare(&zero, ComparisonDirection::Equal)?;
@@ -131,43 +140,44 @@ impl<P: OptimizerValue, S, I> MultiStepsState<P, S, I> {
     }
 }
 
-/// Optimizer that accumulates gradients over `k` mini-steps and applies the wrapped optimizer to their mean or sum once
-/// per gradient step. [`Self::new`] sets a fixed window of exactly `k` mini-steps. [`Self::with_every_k_schedule`] lets
-/// the effective batch size change during training.
+/// Combines `k` accepted mini-steps into one gradient step. [`Self::new`] fixes the window length at `k`. Use
+/// [`Self::with_every_k_schedule`] to change the effective batch size during training.
 ///
-/// Given the gradients `g` of the current mini-step and `n` mini-steps already accumulated, the running mean `a`
-/// becomes `a + (g - a) / (n + 1)`. With averaging disabled, the running sum becomes `a + g`. On the `k`-th accepted
-/// mini-step the wrapper returns the updates computed from `a` and resets the accumulated gradients. On earlier
-/// mini-steps it returns zero updates and keeps the state of the wrapped optimizer.
+/// After `n` accepted mini-steps, a new gradient `g` changes the running mean `a` to `a + (g − a) / (n + 1)`. With
+/// averaging disabled, the running sum becomes `a + g`. By default, each accumulator uses the [statistic data
+/// type](crate#numerics) of its parameter. The inner optimizer receives the new mean or sum in the data type of `g`.
 ///
-/// When an [`UpdateSkipCriterion`] rejects a mini-step, the wrapper returns zero updates and keeps both counts, the
-/// accumulated gradients, and the state of the wrapped optimizer. The inner update is computed on every mini-step.
-/// Array operations select which results to keep, so the decisions can be staged inside compiled training steps. By
-/// default each accumulator uses the [statistic data type](crate#numerics) of its parameter.
+/// On the `k`th accepted mini-step, the wrapper returns the inner updates, advances the inner state and resets the
+/// accumulators. All other mini-steps return zeros and keep the previous inner state. If an [`UpdateSkipCriterion`]
+/// rejects a mini-step, both counts and the accumulated gradients also stay unchanged.
+///
+/// The inner optimizer computes a candidate update on every mini-step, including rejected ones. Array operations select
+/// which results to keep inside a compiled training step. Supply any [`UpdateArguments`] the inner optimizer requires
+/// on every call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiSteps<O, Sc: Schedule = f64> {
-    /// Optimizer that is applied to the accumulated gradients once per gradient step.
+    /// Optimizer whose state advances once per completed window.
     inner: O,
 
-    /// [`Schedule`] of the number of mini-steps per gradient step, which is evaluated at the gradient step.
+    /// Window length as a function of the number of completed gradient steps.
     every_k_schedule: Sc,
 
     /// Exact length of a fixed window. Evaluating its constant schedule would round integers above `2²⁴` to `f32`.
     fixed_every_k: Option<i32>,
 
-    /// Whether the accumulated gradients are averaged rather than summed.
+    /// Whether to accumulate a running mean instead of a sum.
     gradient_mean: bool,
 
-    /// Criterion under which the gradients of a mini-step are rejected, or [`None`] if none are rejected.
+    /// Rule for rejecting a mini-step, or [`None`] to accept all gradients.
     skip_criterion: Option<UpdateSkipCriterion>,
 
-    /// Data type in which the accumulated gradients are stored, or [`None`] for the statistic data type of each leaf.
+    /// Accumulator storage type, or [`None`] to use each parameter's statistic data type.
     accumulator_data_type: Option<DataType>,
 }
 
 impl<O> MultiSteps<O> {
-    /// Creates a new [`MultiSteps`] that applies `inner` to the average of the gradients of every `every_k` consecutive
-    /// mini-steps, without a skip criterion.
+    /// Creates an optimizer that averages gradients over windows of `every_k` mini-steps. By default, it accepts every
+    /// mini-step and advances the state of `inner` once per window.
     ///
     /// # Errors
     ///
@@ -190,8 +200,8 @@ impl<O> MultiSteps<O> {
 }
 
 impl<O, Sc: Schedule> MultiSteps<O, Sc> {
-    /// Returns this optimizer with a window length given by `schedule` at the number of completed gradient steps. The
-    /// length is rounded toward zero. Values outside `[1, i32::MAX]`, including NaN, select a single mini-step.
+    /// Sets the window length from `schedule` at the number of completed gradient steps. The result is rounded toward
+    /// zero. A length outside `[1, i32::MAX]` after rounding, including NaN, selects a single mini-step.
     #[inline]
     pub fn with_every_k_schedule<T: Schedule>(self, schedule: T) -> MultiSteps<O, T> {
         MultiSteps {
@@ -204,16 +214,14 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
         }
     }
 
-    /// Returns this optimizer with the accumulated gradients averaged when `gradient_mean` is `true` and summed when it
-    /// is `false`.
+    /// Uses the mean of the accepted gradients when `gradient_mean` is `true` and their sum when it is `false`.
     #[inline]
     pub fn with_gradient_mean(mut self, gradient_mean: bool) -> Self {
         self.gradient_mean = gradient_mean;
         self
     }
 
-    /// Returns this optimizer with `skip_criterion` as the criterion under which it rejects the gradients of a
-    /// mini-step, or without one when it is [`None`].
+    /// Rejects mini-steps according to `skip_criterion`. Pass [`None`] to accept every mini-step.
     ///
     /// # Errors
     ///
@@ -227,7 +235,8 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with the accumulated gradients stored in `data_type`.
+    /// Stores the accumulated gradients in `data_type`. The skip criterion still tests each incoming gradient before
+    /// accumulation.
     ///
     /// # Errors
     ///
@@ -238,39 +247,39 @@ impl<O, Sc: Schedule> MultiSteps<O, Sc> {
         Ok(self)
     }
 
-    /// Returns the optimizer that this optimizer applies once per gradient step.
+    /// Returns the optimizer that receives the accumulated gradients.
     #[inline]
     pub fn inner(&self) -> &O {
         &self.inner
     }
 
-    /// Returns the [`Schedule`] of the number of mini-steps per gradient step of this optimizer.
+    /// Returns the [`Schedule`] for the number of accepted mini-steps per gradient step. A fixed window has a constant
+    /// schedule.
     #[inline]
     pub fn every_k_schedule(&self) -> &Sc {
         &self.every_k_schedule
     }
 
-    /// Returns whether this optimizer averages the accumulated gradients rather than summing them.
+    /// Returns `true` for a running mean and `false` for a running sum.
     #[inline]
     pub fn gradient_mean(&self) -> bool {
         self.gradient_mean
     }
 
-    /// Returns the criterion under which this optimizer rejects the gradients of a mini-step, if any.
+    /// Returns the rule for rejecting a mini-step, or [`None`] if every mini-step counts.
     #[inline]
     pub fn skip_criterion(&self) -> Option<&UpdateSkipCriterion> {
         self.skip_criterion.as_ref()
     }
 
-    /// Returns the data type in which this optimizer stores the accumulated gradients, or [`None`] if it stores them in
-    /// the statistic data type of each leaf.
+    /// Returns the accumulator storage type, or [`None`] if each parameter determines its own statistic data type.
     #[inline]
     pub fn accumulator_data_type(&self) -> Option<DataType> {
         self.accumulator_data_type
     }
 
-    /// Returns whether the skip criterion of this optimizer rejects `gradients`, as a rank-0 boolean array, together
-    /// with the count of non-finite elements or the squared norm. Each absent statistic is an empty vector.
+    /// Returns the rejection decision as a rank-0 Boolean, the count of non-finite elements and the squared global
+    /// norm. Each statistic the criterion omits has an empty vector in the state.
     #[allow(clippy::type_complexity)]
     fn evaluate_skip_criterion<P: OptimizerValue, S: Parameterized<P>>(
         &self,
@@ -320,8 +329,8 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
         let mini_step = initial_count("MultiSteps", parameters)?;
         let accumulated_gradients = filled_statistics(parameters, 0.0, self.accumulator_data_type)?;
 
-        // Record the decision on zero gradients in the statistic precision of the parameters, even when the accumulator
-        // uses a different storage type.
+        // Initialize the skip statistics with zero gradients. The parameters determine the precision of the stored
+        // squared norm even when the accumulator uses a different data type.
         let (should_skip, not_finite_count, squared_norm) = if self.accumulator_data_type.is_some()
             && matches!(self.skip_criterion, Some(UpdateSkipCriterion::LargeUpdates { .. }))
         {
@@ -385,8 +394,8 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
             None => at_boundary,
         };
 
-        // Give the inner optimizer the candidate mean or sum. Select zeros explicitly so a non-finite window cannot
-        // contaminate either the next window or a held update.
+        // The inner optimizer needs the candidate mean or sum even on a rejected mini-step. Select zeros explicitly
+        // because multiplying by zero would let NaNs or infinities reach the next window or a skipped update.
         let structure = gradients.parameter_structure();
         let mut accumulated = Vec::with_capacity(paths.len());
         let mut inner_gradients = Vec::with_capacity(paths.len());
@@ -442,45 +451,46 @@ impl<P: OptimizerValue, O: Optimizer<P>, Sc: Schedule> Optimizer<P> for MultiSte
 }
 
 parameterized_state! {
-    /// State of [`ApplyEvery`]. It holds the step count modulo the number of steps per emission and the running sum of
-    /// the updates with the structure `S` of the parameters. The sum includes the most recent update and starts over on
-    /// the step after an emission.
+    /// Tracks the update count and running sum for [`ApplyEvery`]. When the count returns to zero, the sum still
+    /// contains the update just emitted. The next call starts a fresh sum with the same structure `S` as the
+    /// parameters.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ApplyEveryState<P, S> with family ApplyEveryStateFamily {
-        /// Rank-0 `i32` array that holds the number of updates since the last emission.
+        /// Number of updates since the last emission as a rank-0 `i32` array.
         count: P,
 
-        /// Running sum of updates in the current group, with the structure of the parameters.
+        /// Sum of the updates in the current window, including the latest update.
         accumulated_updates: S,
     }
 }
 
 impl<P: Parameter, S> ApplyEveryState<P, S> {
-    /// Returns the rank-0 `i32` array that holds the number of updates since the last emission.
+    /// Returns the number of updates since the last emission as a rank-0 `i32` array.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the running sum of updates in the current group, including the sum just emitted when the count has
-    /// returned to zero.
+    /// Returns the sum so far. When the count resets to zero, the sum stays available until the next update.
     #[inline]
     pub fn accumulated_updates(&self) -> &S {
         &self.accumulated_updates
     }
 }
 
-/// Transformation that accumulates updates and emits their sum every `k` steps, returning zero updates at all other
-/// steps. Earlier transformations in a chain still advance their states on every step. Use [`MultiSteps`] to advance an
-/// optimizer only once per group of gradients.
+/// Returns the sum of each group of `k` updates and zeros on intervening steps. Earlier transformations in a
+/// [`Chain`](crate::Chain) advance on every step. Use [`MultiSteps`] to advance the inner state only once per group.
+///
+/// The running sum uses each parameter's [statistic data type](crate#numerics) for storage. The output has the data
+/// type of the incoming update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApplyEvery {
-    /// Number of steps per emission.
+    /// Number of updates to sum before returning the result.
     every_k: usize,
 }
 
 impl ApplyEvery {
-    /// Creates a new [`ApplyEvery`] that emits the sum of the updates of every `every_k` consecutive steps.
+    /// Groups updates into windows of `every_k` steps and returns their sum on the last step of each window.
     ///
     /// # Errors
     ///
@@ -494,7 +504,7 @@ impl ApplyEvery {
         Ok(Self { every_k })
     }
 
-    /// Returns the number of steps per emission of this transformation.
+    /// Returns the number of updates in each window.
     #[inline]
     pub fn every_k(&self) -> usize {
         self.every_k
@@ -620,8 +630,8 @@ mod tests {
 
     #[test]
     fn test_multi_steps_with_every_k_schedule() {
-        // The schedule is `1` at gradient step `0` and `2` afterwards, so the first gradient step takes one mini-step
-        // and the second one takes two, with the learning rate `0.5`: `-0.5 · 2` and then `-0.5 · (2 + 4) / 2`.
+        // The first window takes one mini-step and the second takes two. With a learning rate of `0.5`, the updates at
+        // the window boundaries are `-0.5 · 2` and `-0.5 · (2 + 4) / 2`.
         let schedule = LinearSchedule::new(1.0, 2.0, 1).unwrap();
         let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 1)
             .unwrap()
@@ -646,7 +656,7 @@ mod tests {
 
     #[test]
     fn test_multi_steps_with_gradient_mean() {
-        // Summed gradients: `-0.5 · (2 + 4)`.
+        // Summing the two gradients gives `-0.5 · (2 + 4)`.
         let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 2).unwrap().with_gradient_mean(false);
         assert!(!optimizer.gradient_mean());
         assert_eq!(vector_updates(&optimizer, &[0.0], &[&[2.0], &[4.0]]), vec![vec![0.0], vec![-3.0]]);
@@ -700,9 +710,8 @@ mod tests {
 
     #[test]
     fn test_multi_steps_update() {
-        // With `k = 2` and the learning rate `0.5`, the mini-steps with the gradients `2` and `4` accumulate the
-        // averages `0 + (2 - 0) / 1 = 2` and `2 + (4 - 2) / 2 = 3`, so the updates are `0` and `-0.5 · 3`. The
-        // accumulator is then reset, so the third mini-step starts over with the average `1`.
+        // The first window averages `2` and `4`. The running mean goes from `2` to `2 + (4 − 2) / 2 = 3`, giving
+        // updates of `0` and `-0.5 · 3`. The next window starts with a fresh mean of `1`.
         let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 2).unwrap();
         assert_eq!(
             vector_updates(&optimizer, &[0.0], &[&[2.0], &[4.0], &[1.0], &[3.0]]),
@@ -738,7 +747,7 @@ mod tests {
 
     #[test]
     fn test_multi_steps_update_skip_not_finite() {
-        // The mini-step with a NaN is rejected, so the accumulation continues with the next one: `(2 + 4) / 2 = 3`.
+        // The rejected NaN leaves `2` in the accumulator, so the next accepted gradient gives `(2 + 4) / 2 = 3`.
         let optimizer = MultiSteps::new(ScaleBySchedule::learning_rate(0.5f64), 2)
             .unwrap()
             .with_skip_criterion(Some(UpdateSkipCriterion::NotFinite))

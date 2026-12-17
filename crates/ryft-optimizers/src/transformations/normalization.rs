@@ -1,9 +1,10 @@
-//! Stateless transformations that rescale updates by norms or center gradients.
+//! Rescale updates or center their elements without keeping running statistics. In a [`Chain`](crate::Chain), apply
+//! normalization before the learning rate so the rate still controls the step size.
 //!
-//! [`ScaleByTrustRatio`] scales every leaf by the ratio of the norms of its parameter and its update.
-//! [`ScaleByParameterBlockNorm`] and [`ScaleByParameterBlockRms`] scale each leaf by the norm or root mean square of
-//! its parameter. [`NormalizeByUpdateNorm`] divides all updates by their global norm, and [`Centralize`] subtracts the
-//! mean over all axes but the first from every leaf of rank-2 or higher.
+//! Use [`NormalizeByUpdateNorm`] for one scale across the whole update, or [`ScaleByTrustRatio`] to match each leaf to
+//! the size of its parameter. [`ScaleByParameterBlockNorm`] and [`ScaleByParameterBlockRms`] also use the parameter
+//! size but retain differences in the magnitudes of incoming updates. To remove the mean within each row of a gradient
+//! matrix, use [`Centralize`].
 
 use ryft_core::{Add, DataType, Div, Mul, Parameterized, ReductionKind};
 
@@ -14,83 +15,88 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Layer-wise adaptation from [You et al. (2020)](https://arxiv.org/abs/1904.00962), used in [`Lamb`](crate::Lamb).
-/// This transformation scales each update leaf by the ratio of its parameter norm to its update norm.
+/// Scales each update leaf relative to its parameter, as in the layer-wise adaptation of [You et al.
+/// (2020)](https://arxiv.org/abs/1904.00962) used by [`Lamb`](crate::Lamb). With the defaults, an update of norm `2`
+/// for a parameter of norm `5` grows by a factor of `2.5`.
 ///
-/// For an update `u` and its parameter `θ`, the transformation clamps both norms `‖u‖` and `‖θ‖` from below at a
-/// minimum norm. If either clamped norm is zero, it returns `u` unchanged. Otherwise, it returns `u · c · ‖θ‖ / (‖u‖ +
-/// ε)` with trust coefficient `c`. The defaults are a minimum norm of `0`, `c = 1`, and `ε = 0`.
+/// For an update `u` and parameter `θ`, first clamp both L2 norms `‖u‖` and `‖θ‖` from below at the minimum norm. If
+/// either clamped norm is zero, `u` passes through unchanged. Otherwise the result is `u · c · ‖θ‖ / (‖u‖ + ε)`, where
+/// `c` is the trust coefficient and `ε` stabilizes the denominator. The minimum norm and `ε` default to `0`, and `c`
+/// defaults to `1`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByTrustRatio {
-    /// Smallest norm, at which the norms of the parameters and updates are clamped from below.
+    /// Lower bound on both norms in the trust ratio.
     minimum_norm: f64,
 
-    /// Trust coefficient `c` that multiplies the ratio of the norms.
+    /// Coefficient `c` that multiplies the ratio of the two norms.
     trust_coefficient: f64,
 
-    /// Term `ε` that is added to the norms of the updates.
+    /// Term `ε` added to the update norm in the denominator.
     epsilon: f64,
 }
 
 impl ScaleByTrustRatio {
-    /// Creates a new [`ScaleByTrustRatio`] with the default hyperparameters.
+    /// Creates a [`ScaleByTrustRatio`] that matches each nonzero update norm to its parameter norm. An update to a zero
+    /// parameter passes through unchanged.
     #[inline]
     pub fn new() -> Self {
         Self { minimum_norm: 0.0, trust_coefficient: 1.0, epsilon: 0.0 }
     }
 
-    /// Returns this transformation with `minimum_norm` as the norm at which it clamps the norms from below.
+    /// Treats both parameter and update norms below `minimum_norm` as `minimum_norm`. A positive minimum lets the ratio
+    /// scale updates even when a parameter is zero.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_norm` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_norm` is negative or non-finite.
     pub fn with_minimum_norm(mut self, minimum_norm: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("minimum_norm", minimum_norm)?;
         self.minimum_norm = minimum_norm;
         Ok(self)
     }
 
-    /// Returns this transformation with `trust_coefficient` as the coefficient that multiplies the ratio of the norms.
+    /// Multiplies the ratio of parameter norm to update norm by `trust_coefficient`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `trust_coefficient` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `trust_coefficient` is negative or non-finite.
     pub fn with_trust_coefficient(mut self, trust_coefficient: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("trust_coefficient", trust_coefficient)?;
         self.trust_coefficient = trust_coefficient;
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the norms of the updates.
+    /// Adds `epsilon` to the clamped update norm in the denominator. A positive value reduces the amplification of
+    /// small updates.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or non-finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("epsilon", epsilon)?;
         self.epsilon = epsilon;
         Ok(self)
     }
 
-    /// Returns the norm at which this transformation clamps the norms from below.
+    /// Returns the lower bound on the parameter and update norms.
     #[inline]
     pub fn minimum_norm(&self) -> f64 {
         self.minimum_norm
     }
 
-    /// Returns the trust coefficient `c` of this transformation.
+    /// Returns the multiplier applied to the ratio of the two norms.
     #[inline]
     pub fn trust_coefficient(&self) -> f64 {
         self.trust_coefficient
     }
 
-    /// Returns the term `ε` that this transformation adds to the norms of the updates.
+    /// Returns the term added to the update norm in the denominator.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns `update` scaled by the trust ratio for `parameter`, computed in the statistic data type of `update`.
+    /// Applies the trust ratio for `parameter` in the data type used to accumulate statistics for `update`.
     pub(crate) fn scale_leaf<P: OptimizerValue>(&self, update: &P, parameter: &P) -> Result<P, OptimizerError> {
         let parameter = convert_to(parameter, update.r#type().data_type())?;
         let parameter_norm = clamped_norm(&parameter, ReductionKind::Sum, self.minimum_norm)?;
@@ -135,33 +141,33 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByTrustRatio {
     }
 }
 
-/// Transformation that scales each update leaf by the norm of its parameter, clamped from below at a minimum scale. The
-/// default minimum scale is `1e-3`.
+/// Multiplies each update leaf by `max(‖θ‖, minimum_scale)`, where `‖θ‖` is the L2 norm of the corresponding parameter.
+/// The default minimum of `1e-3` lets a zero parameter receive a nonzero update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByParameterBlockNorm {
-    /// Smallest scale, at which the norms of the parameters are clamped from below.
+    /// Lower bound on the multiplier for each leaf.
     minimum_scale: f64,
 }
 
 impl ScaleByParameterBlockNorm {
-    /// Creates a new [`ScaleByParameterBlockNorm`] with the default minimum scale.
+    /// Creates a [`ScaleByParameterBlockNorm`] with a minimum multiplier of `1e-3`.
     #[inline]
     pub fn new() -> Self {
         Self { minimum_scale: 1e-3 }
     }
 
-    /// Returns this transformation with `minimum_scale` as the scale at which it clamps the norms from below.
+    /// Uses `minimum_scale` as the multiplier when the parameter norm falls below it.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is negative or non-finite.
     pub fn with_minimum_scale(mut self, minimum_scale: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("minimum_scale", minimum_scale)?;
         self.minimum_scale = minimum_scale;
         Ok(self)
     }
 
-    /// Returns the scale at which this transformation clamps the norms of the parameters from below.
+    /// Returns the minimum multiplier for each update leaf.
     #[inline]
     pub fn minimum_scale(&self) -> f64 {
         self.minimum_scale
@@ -198,33 +204,34 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParameterBlockNorm {
     }
 }
 
-/// Transformation that scales each update leaf by the root mean square of its parameter, clamped from below at `1e-3`
-/// by default. This gives [`Adafactor`](crate::Adafactor) its relative step size.
+/// Multiplies each update leaf by `max(rms(θ), minimum_scale)`, where `rms(θ)` is the root mean square of the
+/// corresponding parameter. The minimum defaults to `1e-3`. [`Adafactor`](crate::Adafactor) uses this multiplier to
+/// make its step size relative to the typical magnitude of a parameter element.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleByParameterBlockRms {
-    /// Smallest scale, at which the root mean squares of the parameters are clamped from below.
+    /// Lower bound on the multiplier for each leaf.
     minimum_scale: f64,
 }
 
 impl ScaleByParameterBlockRms {
-    /// Creates a new [`ScaleByParameterBlockRms`] with the default minimum scale.
+    /// Creates a [`ScaleByParameterBlockRms`] with a minimum multiplier of `1e-3`.
     #[inline]
     pub fn new() -> Self {
         Self { minimum_scale: 1e-3 }
     }
 
-    /// Returns this transformation with `minimum_scale` as the lower bound on the root mean squares.
+    /// Uses `minimum_scale` as the multiplier when the root mean square of a parameter falls below it.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `minimum_scale` is negative or non-finite.
     pub fn with_minimum_scale(mut self, minimum_scale: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("minimum_scale", minimum_scale)?;
         self.minimum_scale = minimum_scale;
         Ok(self)
     }
 
-    /// Returns the scale at which this transformation clamps the root mean squares of the parameters from below.
+    /// Returns the minimum multiplier for each update leaf.
     #[inline]
     pub fn minimum_scale(&self) -> f64 {
         self.minimum_scale
@@ -261,54 +268,61 @@ impl<P: OptimizerValue> Optimizer<P> for ScaleByParameterBlockRms {
     }
 }
 
-/// Transformation that divides all updates by their global norm. For updates `g` with global norm `‖g‖`, a scale factor
-/// `s`, and a stabilizing term `ε`, it returns `g / ((‖g‖ + ε) / s)`. The sum of squares accumulates in `f32`, or in
-/// `f64` when any leaf is `f64`. The defaults are `s = 1` and `ε = 1e-6`. A zero update stays zero even when `ε = 0`.
+/// Divides all leaves by a common denominator based on the global L2 norm `‖g‖` of the update `g`. The result is `g /
+/// ((‖g‖ + ε) / s)`, with scale factor `s = 1` and stabilizing term `ε = 1e-6` by default.
+///
+/// With `ε = 0`, every nonzero update has norm `s`, even if the input norm was smaller. To shrink only large updates,
+/// use [`ClipByGlobalNorm`](crate::ClipByGlobalNorm). Zero updates stay zero even when `ε = 0`, and structures without
+/// leaves pass through unchanged.
+///
+/// The sum of squares accumulates in `f64` if any update leaf uses `f64` and in `f32` otherwise. Each output leaf keeps
+/// its original data type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizeByUpdateNorm {
-    /// Factor `s` by which the normalized updates are scaled.
+    /// Multiplier `s` applied after normalization.
     scale_factor: f64,
 
-    /// Term `ε` that is added to the global norm.
+    /// Term `ε` added to the global norm before division.
     epsilon: f64,
 }
 
 impl NormalizeByUpdateNorm {
-    /// Creates a new [`NormalizeByUpdateNorm`] with the default hyperparameters.
+    /// Creates a [`NormalizeByUpdateNorm`] that divides each leaf by the global norm plus `1e-6`.
     #[inline]
     pub fn new() -> Self {
         Self { scale_factor: 1.0, epsilon: 1e-6 }
     }
 
-    /// Returns this transformation with `scale_factor` as the factor by which it scales the normalized updates.
+    /// Multiplies the normalized update by `scale_factor`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `scale_factor` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `scale_factor` is nonpositive or non-finite.
     pub fn with_scale_factor(mut self, scale_factor: f64) -> Result<Self, OptimizerError> {
         validate_positive("scale_factor", scale_factor)?;
         self.scale_factor = scale_factor;
         Ok(self)
     }
 
-    /// Returns this transformation with `epsilon` as the term that is added to the global norm.
+    /// Adds `epsilon` to the global norm before division. A positive value limits how much normalization can amplify a
+    /// small update.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or non-finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("epsilon", epsilon)?;
         self.epsilon = epsilon;
         Ok(self)
     }
 
-    /// Returns the factor `s` by which this transformation scales the normalized updates.
+    /// Returns the multiplier applied after normalization.
     #[inline]
     pub fn scale_factor(&self) -> f64 {
         self.scale_factor
     }
 
-    /// Returns the term `ε` that this transformation adds to the global norm.
+    /// Returns the term added to the global norm before division.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
@@ -367,13 +381,16 @@ impl<P: OptimizerValue> Optimizer<P> for NormalizeByUpdateNorm {
     }
 }
 
-/// Gradient centralization of [Yong et al. (2020)](https://arxiv.org/abs/2004.01461). For each leaf of rank-2 or
-/// higher, it subtracts the mean over all axes except the first. Scalars and vectors pass through unchanged.
+/// Subtracts the mean over all axes except the first from each update leaf of rank-2 or higher. For a matrix, each row
+/// loses its own mean. Scalars and vectors pass through unchanged.
+///
+/// Place this transformation first to centralize the gradients as in [Yong et al.
+/// (2020)](https://arxiv.org/abs/2004.01461).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Centralize;
 
 impl Centralize {
-    /// Creates a new [`Centralize`].
+    /// Creates a [`Centralize`] transformation with no state or tunable parameters.
     #[inline]
     pub fn new() -> Self {
         Self
@@ -410,9 +427,9 @@ impl<P: OptimizerValue> Optimizer<P> for Centralize {
     }
 }
 
-/// Returns the updates that `function` computes for every leaf of `gradients` and its parameter in `parameters`, after
-/// validating that they have the same structure. Each gradient is converted to its statistic data type before
-/// `function` is called and the result is converted back. Only transformations that use parameters convert them.
+/// Validates the paths and shapes of the updates and parameters, then calls `function` on each pair of leaves. Each
+/// update uses `f64` for the computation if it already has that type and `f32` otherwise. Convert the result back to
+/// the original data type. Only transformations that use the parameter need to convert it.
 pub(super) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
     gradients: S,
     parameters: &S,
@@ -434,14 +451,14 @@ pub(super) fn map_with_parameters<P: OptimizerValue, S: Parameterized<P>>(
     Ok(S::from_parameters(structure, updates)?)
 }
 
-/// Returns the rank-0 squared global norm of `leaves`, or [`None`] when there are no leaves. The sum of squares
-/// accumulates in `f32`, or in `f64` when any leaf is `f64`.
+/// Returns the squared global L2 norm as a rank-0 array, or [`None`] for an empty slice. The sum of squares accumulates
+/// in `f64` if any leaf uses `f64` and in `f32` otherwise.
 pub(crate) fn global_squared_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Option<P>, OptimizerError> {
     sum_of_squares(leaves, None)
 }
 
-/// Returns the common scale and the global norm of `leaves` divided by that scale. Keeping them separate lets a caller
-/// normalize finite updates even when their norm would overflow. A structure without leaves has no norm.
+/// Returns a common scale and the L2 norm of the leaves after division by that scale, or [`None`] for an empty slice.
+/// Keeping the factors separate lets callers normalize finite updates even when their norm would overflow.
 pub(super) fn scaled_global_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Option<(P, P)>, OptimizerError> {
     let mut maximum: Option<P> = None;
     for leaf in leaves {
@@ -459,7 +476,8 @@ pub(super) fn scaled_global_norm<P: OptimizerValue>(leaves: &[P]) -> Result<Opti
     Ok(Some((scale, safe_sqrt(&squared_norm)?)))
 }
 
-/// Sums the squares of all elements of `leaves`, dividing each leaf by `scale` before squaring when provided.
+/// Sums the squares of all elements across leaves, or returns [`None`] for an empty slice. If `scale` is present,
+/// divide each element by it before squaring.
 fn sum_of_squares<P: OptimizerValue>(leaves: &[P], scale: Option<&P>) -> Result<Option<P>, OptimizerError> {
     let statistic_type = if let Some(scale) = scale {
         scale.r#type().data_type()
@@ -484,7 +502,7 @@ fn sum_of_squares<P: OptimizerValue>(leaves: &[P], scale: Option<&P>) -> Result<
     Ok(squared_norm)
 }
 
-/// Returns the norm or root mean square of `value` clamped from below at `minimum`.
+/// Returns the L2 norm or root mean square of the entire leaf, with `minimum` as a lower bound.
 fn clamped_norm<P: OptimizerValue>(value: &P, kind: ReductionKind, minimum: f64) -> Result<P, OptimizerError> {
     let norm = reduced_norm(value, &all_axes(value), kind)?;
     if minimum == 0.0 {
@@ -494,7 +512,8 @@ fn clamped_norm<P: OptimizerValue>(value: &P, kind: ReductionKind, minimum: f64)
     Ok(norm.less_than_or_equal(&minimum)?.select(&minimum, &norm)?)
 }
 
-/// Returns the norm or root mean square along `axes`, using the sum or mean of the scaled squares, respectively.
+/// Reduces `axes` to an L2 norm for [`ReductionKind::Sum`] or a root mean square for [`ReductionKind::Mean`]. Scaling
+/// each group by its largest magnitude before squaring avoids overflow and underflow in the intermediate squares.
 pub(super) fn reduced_norm<P: OptimizerValue>(
     value: &P,
     axes: &[usize],
@@ -668,7 +687,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_parameter_block_norm_update() {
-        // The parameter `[3, 4]` has the norm `5`, and a zero parameter is clamped at the minimum scale `1e-3`.
+        // The parameter `[3, 4]` has norm `5`. A zero parameter uses the minimum scale of `1e-3`.
         let scale = ScaleByParameterBlockNorm::new();
         assert_eq!(vector_updates(&scale, &[3.0, 4.0], &[&[1.0, 2.0]]), vec![vec![5.0, 10.0]]);
         assert_eq!(vector_updates(&scale, &[0.0, 0.0], &[&[1.0, 2.0]]), vec![vec![1e-3f32, 2.0 * 1e-3f32]]);
@@ -893,7 +912,7 @@ mod tests {
 
     #[test]
     fn test_centralize_update() {
-        // The rows of the matrix have the means `1.5` and `4`, and the vector is returned unchanged.
+        // Each matrix row loses its own mean (`1.5` or `4`). The vector passes through unchanged.
         let gradients =
             (Array::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 5.0]).unwrap(), Array::vector(vec![1.0f32, 3.0]).unwrap());
         assert_eq!(

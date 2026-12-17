@@ -189,7 +189,7 @@ pub use arrays::{ArrayCheckpoint, ArrayDescriptor, ArraySpecification};
 pub use codecs::{CodecError, Nvfp4OuterScale, Nvfp4ScaleSelection};
 pub use contexts::{Context, ParameterizedOptions};
 pub use errors::CheckpointError;
-pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SharedFileWriter};
+pub use filesystems::{CheckpointPath, FileReader, FileSystem, FileWriter, LocalFileSystem, SeekableFileWriter};
 pub use formats::{ArrayFormat, ShardWriter};
 pub use handlers::{
     CheckpointableHandler, CheckpointableLoader, CheckpointableSaver, HostArrayHandler, JsonHandler, ParameterHandler,
@@ -348,7 +348,7 @@ mod tests {
             LocalFileSystem.writer(path)
         }
 
-        fn shared_writer(&self, path: &Path) -> Result<Box<dyn SharedFileWriter>, CheckpointError> {
+        fn shared_writer(&self, path: &Path) -> Result<Box<dyn SeekableFileWriter>, CheckpointError> {
             LocalFileSystem.shared_writer(path)
         }
     }

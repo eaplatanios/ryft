@@ -202,9 +202,9 @@ impl CheckpointPath {
         Self::new(self.filesystem().clone(), path)
     }
 
-    /// Checks only the last path component for [`TEMPORARY_DIRECTORY_SUFFIX`]. A file inside a temporary directory can
-    /// have an ordinary name.
-    pub fn is_temporary_path(&self) -> bool {
+    /// Returns `true` if the last path component ends in [`TEMPORARY_DIRECTORY_SUFFIX`]. This checks the name alone.
+    /// [`Self::temporary_paths`] also finds unfinished steps written directly to their final directories.
+    pub fn has_temporary_suffix(&self) -> bool {
         self.file_name().is_some_and(|name| name.ends_with(TEMPORARY_DIRECTORY_SUFFIX))
     }
 
@@ -224,6 +224,35 @@ impl CheckpointPath {
             Err(CheckpointError::UnfinalizedCheckpoint { .. }) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// Lists directories under this root that may remain after an interrupted save or deletion, sorted by name.
+    ///
+    /// The list includes every directory with the [`Atomicity::Rename`] temporary suffix, regardless of the configured
+    /// prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step awaiting
+    /// its [`Atomicity::CommitFile`] marker. An active save can appear in either group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix or [`CheckpointError::Io`] if listing the
+    /// root or inspecting an entry fails.
+    pub fn temporary_paths(&self, step_name_format: &StepNameFormat) -> Result<Vec<Self>, CheckpointError> {
+        step_name_format.validate()?;
+        let mut paths = Vec::new();
+        for name in self.list()? {
+            let path = self.join(&name);
+            let leftover = if path.has_temporary_suffix() {
+                path.is_directory()?
+            } else {
+                step_name_format.parse_name(&name).is_some()
+                    && path.is_directory()?
+                    && !path.is_checkpoint_finalized()?
+            };
+            if leftover {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
     }
 
     /// Removes this checkpoint, including any data left by an interrupted deletion. If the path itself is a symbolic
@@ -252,35 +281,6 @@ impl CheckpointPath {
 
         // File systems without real directories have nothing left to remove when the markers were the only files.
         if self.exists()? { self.remove() } else { Ok(()) }
-    }
-
-    /// Lists directories under this root that may remain after an interrupted save or deletion, sorted by name.
-    ///
-    /// The list includes every directory with the [`Atomicity::Rename`] temporary suffix, regardless of the configured
-    /// prefix. It also includes unfinalized directories whose names match `step_name_format`, such as a step awaiting
-    /// its [`Atomicity::CommitFile`] marker. An active save can appear in either group.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CheckpointError::InvalidArgument`] for an invalid prefix or [`CheckpointError::Io`] if listing the
-    /// root or inspecting an entry fails.
-    pub fn temporary_paths(&self, step_name_format: &StepNameFormat) -> Result<Vec<Self>, CheckpointError> {
-        step_name_format.validate()?;
-        let mut paths = Vec::new();
-        for name in self.list()? {
-            let path = self.join(&name);
-            let leftover = if path.is_temporary_path() {
-                path.is_directory()?
-            } else {
-                step_name_format.parse_name(&name).is_some()
-                    && path.is_directory()?
-                    && !path.is_checkpoint_finalized()?
-            };
-            if leftover {
-                paths.push(path);
-            }
-        }
-        Ok(paths)
     }
 
     /// Removes every directory that [`Self::temporary_paths`] finds under this root. Wait for writers to stop first. An
@@ -350,7 +350,7 @@ pub(crate) fn read_step_metadata(path: &CheckpointPath) -> Result<StepMetadata, 
 /// unfinished save, but propagate storage errors so a failed read cannot trigger cleanup of a published step.
 fn validate_finalization(path: &CheckpointPath) -> Result<Option<StepMetadata>, CheckpointError> {
     let unfinalized = || CheckpointError::UnfinalizedCheckpoint { path: path.to_string() };
-    if path.is_temporary_path() || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
+    if path.has_temporary_suffix() || !path.is_directory()? || !path.join(STEP_METADATA_FILE_NAME).exists()? {
         return Err(unfinalized());
     }
     if path.join(COMMIT_SUCCESS_FILE).exists()? {
@@ -491,10 +491,10 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_path_is_temporary_path() {
-        assert!(CheckpointPath::local("root/7.ryft-checkpoint-tmp").is_temporary_path());
-        assert!(!CheckpointPath::local("root/7").is_temporary_path());
-        assert!(!CheckpointPath::local("root/7.ryft-checkpoint-tmp/item").is_temporary_path());
+    fn test_checkpoint_path_has_temporary_suffix() {
+        assert!(CheckpointPath::local("root/7.ryft-checkpoint-tmp").has_temporary_suffix());
+        assert!(!CheckpointPath::local("root/7").has_temporary_suffix());
+        assert!(!CheckpointPath::local("root/7.ryft-checkpoint-tmp/item").has_temporary_suffix());
     }
 
     #[test]
@@ -523,6 +523,24 @@ mod tests {
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(true));
         root.join("7").join(STEP_METADATA_FILE_NAME).remove().unwrap();
         assert_eq!(root.join("7").is_checkpoint_finalized(), Ok(false));
+    }
+
+    #[test]
+    fn test_checkpoint_path_temporary_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = CheckpointPath::from(directory.path());
+        let format = StepNameFormat::new().with_prefix("step");
+        create_checkpoint(&root, "step_1", true, false);
+        let renaming = create_checkpoint(&root, "1.ryft-checkpoint-tmp", true, false);
+        let uncommitted = create_checkpoint(&root, "step_2", false, false);
+        let empty = root.join("step_10");
+        empty.create_directory().unwrap();
+        root.join("4.ryft-checkpoint-tmp").write(b"").unwrap();
+        create_checkpoint(&root, "3", false, false);
+
+        // Temporary suffixes apply to every prefix. Unpublished steps follow the format and sort by name.
+        assert!(!uncommitted.has_temporary_suffix());
+        assert_eq!(root.temporary_paths(&format), Ok(vec![renaming, empty, uncommitted]));
     }
 
     #[test]
@@ -564,23 +582,6 @@ mod tests {
         assert_eq!(root.join("latest/").remove_checkpoint(), Ok(()));
         assert_eq!(root.list(), Ok(vec!["1".to_string()]));
         assert_eq!(target.is_checkpoint_finalized(), Ok(true));
-    }
-
-    #[test]
-    fn test_checkpoint_path_temporary_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = CheckpointPath::from(directory.path());
-        let format = StepNameFormat::new().with_prefix("step");
-        create_checkpoint(&root, "step_1", true, false);
-        let renaming = create_checkpoint(&root, "1.ryft-checkpoint-tmp", true, false);
-        let uncommitted = create_checkpoint(&root, "step_2", false, false);
-        let empty = root.join("step_10");
-        empty.create_directory().unwrap();
-        root.join("4.ryft-checkpoint-tmp").write(b"").unwrap();
-        create_checkpoint(&root, "3", false, false);
-
-        // Temporary suffixes apply to every prefix. Unpublished steps follow the format and sort by name.
-        assert_eq!(root.temporary_paths(&format), Ok(vec![renaming, empty, uncommitted]));
     }
 
     #[test]

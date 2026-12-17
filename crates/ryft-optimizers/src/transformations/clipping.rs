@@ -1,8 +1,9 @@
-//! Transformations that bound the magnitude of the updates.
+//! Limit the size of an update without keeping any state. In a [`Chain`](crate::Chain), clip before momentum to keep a
+//! large gradient out of the running trace, or clip last to bound the step applied to the parameters.
 //!
-//! [`ClipByGlobalNorm`] bounds the global norm of all updates, [`Clip`] bounds every element, and [`ClipByBlockRms`]
-//! bounds the root mean square of each leaf. [`AdaptiveGradientClip`] bounds each unit norm relative to that of its
-//! parameter. All of these transformations are stateless.
+//! Use [`ClipByGlobalNorm`] to preserve the direction of the whole update. [`ClipByBlockRms`] rescales each leaf
+//! independently, while [`Clip`] can change individual elements. [`AdaptiveGradientClip`] uses the parameters to set a
+//! separate limit for each unit, such as an output channel.
 
 use ryft_core::{Div, Mul, Parameterized, ReductionKind};
 
@@ -14,28 +15,32 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Stateless transformation that bounds the global norm of the updates by a positive maximum `c`. The global norm `‖g‖`
-/// is the square root of the sum of the squares of all elements of all leaves. The sum accumulates in `f32`, or in
-/// `f64` when any leaf is `f64`. If `‖g‖ < c`, the updates pass through unchanged, including when the norm is zero.
-/// Otherwise, `(g / ‖g‖) · c` preserves their direction and gives them norm `c`.
+/// Bounds the L2 norm of the entire update by `c`. A single large leaf can therefore shrink every other leaf.
+///
+/// The global norm `‖g‖` is the square root of the sum of squared elements across all leaves of the update `g`. If `‖g‖
+/// < c`, the update passes through unchanged. Otherwise the result is `(g / ‖g‖) · c`. A structure without leaves
+/// passes through unchanged.
+///
+/// The sum accumulates in `f64` if any update leaf uses `f64` and in `f32` otherwise. Each output leaf keeps its
+/// original data type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByGlobalNorm {
-    /// Maximum global norm of the updates, which is always positive and finite.
+    /// Positive, finite bound on the global norm.
     maximum_norm: f64,
 }
 
 impl ClipByGlobalNorm {
-    /// Creates a new [`ClipByGlobalNorm`] that bounds the global norm of the updates by `maximum_norm`.
+    /// Limits the L2 norm across all update leaves to `maximum_norm`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_norm` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_norm` is nonpositive or non-finite.
     pub fn new(maximum_norm: f64) -> Result<Self, OptimizerError> {
         validate_positive("maximum_norm", maximum_norm)?;
         Ok(Self { maximum_norm })
     }
 
-    /// Returns the maximum global norm of the updates of this transformation.
+    /// Returns the upper bound on the global L2 norm.
     #[inline]
     pub fn maximum_norm(&self) -> f64 {
         self.maximum_norm
@@ -99,25 +104,26 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByGlobalNorm {
     }
 }
 
-/// Transformation that clips each element of the updates to `[-δ, δ]` for a maximum magnitude `δ`.
+/// Clamps every update element to `[-δ, δ]`. A large element has no effect on its neighbors, so clipping can change the
+/// direction of the update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
-    /// Maximum magnitude `δ` of every element of the updates.
+    /// Maximum absolute value `δ` of each element.
     maximum_delta: f64,
 }
 
 impl Clip {
-    /// Creates a new [`Clip`] that clips every element of the updates to `[-maximum_delta, maximum_delta]`.
+    /// Clamps each update element to `[-maximum_delta, maximum_delta]`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_delta` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `maximum_delta` is negative or non-finite.
     pub fn new(maximum_delta: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("maximum_delta", maximum_delta)?;
         Ok(Self { maximum_delta })
     }
 
-    /// Returns the maximum magnitude of every element of the updates of this transformation.
+    /// Returns the maximum absolute value of an update element.
     #[inline]
     pub fn maximum_delta(&self) -> f64 {
         self.maximum_delta
@@ -147,26 +153,26 @@ impl<P: OptimizerValue> Optimizer<P> for Clip {
     }
 }
 
-/// Transformation that bounds the root mean square of each update leaf by a threshold `τ`. For a leaf `u` with root
-/// mean square `rms(u)`, it returns `u / max(1, rms(u) / τ)`, so only leaves above the threshold are rescaled.
+/// Limits the root mean square of each update leaf independently. For a leaf `u` and threshold `τ`, the result is `u /
+/// max(1, rms(u) / τ)`. Only leaves above the threshold shrink, and each keeps its direction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipByBlockRms {
-    /// Largest root mean square `τ` of every leaf.
+    /// Upper bound `τ` on the root mean square of each leaf.
     threshold: f64,
 }
 
 impl ClipByBlockRms {
-    /// Creates a new [`ClipByBlockRms`] that bounds the root mean square of every leaf by `threshold`.
+    /// Limits the root mean square of each update leaf to `threshold`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is nonpositive or non-finite.
     pub fn new(threshold: f64) -> Result<Self, OptimizerError> {
         validate_positive("threshold", threshold)?;
         Ok(Self { threshold })
     }
 
-    /// Returns the largest root mean square of every leaf of the updates of this transformation.
+    /// Returns the upper bound on the root mean square of each leaf.
     #[inline]
     pub fn threshold(&self) -> f64 {
         self.threshold
@@ -201,79 +207,81 @@ impl<P: OptimizerValue> Optimizer<P> for ClipByBlockRms {
     }
 }
 
-/// Adaptive gradient clipping of [Brock et al. (2021)](https://arxiv.org/abs/2102.06171). This transformation limits
-/// the norm of each unit of an update relative to the norm of the corresponding unit of the parameter.
+/// Clips each unit of an update relative to the size of the corresponding parameter unit, following [Brock et al.
+/// (2021)](https://arxiv.org/abs/2102.06171). For example, each column of a dense weight matrix can have its own limit.
 ///
-/// The unit norms of a leaf are the norms over the reduction axes, broadcast back to the shape of the leaf. By default,
-/// a leaf with at most one axis of extent other than `1` uses all axes. Among the remaining leaves, rank-2 and rank-3
-/// leaves (e.g., linear layers) use the first axis, rank-4 leaves (e.g., convolution kernels) use the first three axes,
-/// and rank-5 leaves use the first four axes. [`Self::with_axes`] overrides these defaults and is required for higher
-/// ranks with more than one axis of extent other than `1`.
+/// For an update unit `g` and its parameter unit `θ`, the maximum L2 norm is `m = λ · max(‖θ‖, ε)`. The floor `ε`
+/// defaults to `1e-3`, so even a zero parameter can receive an update. If `‖g‖ < m`, the unit passes through unchanged.
+/// Otherwise the result is `g · (m / max(‖g‖, 1e-6))`.
 ///
-/// For the unit norms `‖g‖` of an update `g` and `‖θ‖` of its parameter, the clipping ratio `λ` sets the maximum norm
-/// `m = λ · max(‖θ‖, ε)`. The transformation returns `g` where `‖g‖ < m` and `g · (m / max(‖g‖, 1e-6))` elsewhere. The
-/// default `ε` is `1e-3`.
+/// The reduction axes determine which elements form a unit. A leaf with at most one dimension of extent other than `1`
+/// forms a single unit. For other rank-2 and rank-3 leaves, the norm reduces axis `0`. For rank-4 and rank-5
+/// convolution kernels, it reduces all axes except the last, giving one norm per output channel.
+///
+/// Use [`Self::with_axes`] to override the defaults. Without explicit axes, [`Optimizer::update`] returns
+/// [`OptimizerError::InvalidConfiguration`] for ranks above 5 with more than one non-unit extent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdaptiveGradientClip {
-    /// Largest ratio `λ` of the unit norms of the updates to those of the parameters.
+    /// Clipping ratio `λ` applied to the parameter norm after flooring it at `ε`.
     clipping: f64,
 
-    /// Smallest unit norm `ε` of the parameters.
+    /// Lower bound `ε` on each parameter norm when computing the clipping limit.
     epsilon: f64,
 
-    /// Axes over which the unit norms are computed, or [`None`] for the axes that depend on the rank of each leaf.
+    /// Reduction axes shared by all leaves, or [`None`] to infer them from each shape.
     axes: Option<Vec<usize>>,
 }
 
 impl AdaptiveGradientClip {
-    /// Creates a new [`AdaptiveGradientClip`] with the clipping ratio `clipping` and the default `ε` and axes.
+    /// Sets the clipping ratio to `clipping` and the parameter norm floor to `1e-3`. Each shape determines its own
+    /// reduction axes.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `clipping` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `clipping` is negative or non-finite.
     pub fn new(clipping: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("clipping", clipping)?;
         Ok(Self { clipping, epsilon: 1e-3, axes: None })
     }
 
-    /// Returns this transformation with `epsilon` as the smallest unit norm of the parameters.
+    /// Treats parameter norms below `epsilon` as `epsilon` when setting the clipping limit.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] when `epsilon` is negative or non-finite.
     pub fn with_epsilon(mut self, epsilon: f64) -> Result<Self, OptimizerError> {
         validate_non_negative("epsilon", epsilon)?;
         self.epsilon = epsilon;
         Ok(self)
     }
 
-    /// Returns this transformation with `axes` as the axes over which the unit norms of every leaf are computed.
+    /// Uses the same reduction axes for every leaf. For matrices, `vec![0]` clips each column independently and
+    /// `vec![1]` clips each row independently. The axes must be valid for every leaf when the update runs.
     #[inline]
     pub fn with_axes(mut self, axes: Vec<usize>) -> Self {
         self.axes = Some(axes);
         self
     }
 
-    /// Returns the largest ratio of the unit norms of the updates to those of the parameters of this transformation.
+    /// Returns the ratio that multiplies the floored parameter norm to set the clipping limit.
     #[inline]
     pub fn clipping(&self) -> f64 {
         self.clipping
     }
 
-    /// Returns the smallest unit norm of the parameters of this transformation.
+    /// Returns the lower bound on the parameter norm used to set the clipping limit.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the axes over which this transformation computes unit norms, or [`None`] if they depend on the rank of
-    /// each leaf.
+    /// Returns the explicit reduction axes, or [`None`] to infer the axes from each shape.
     #[inline]
     pub fn axes(&self) -> Option<&[usize]> {
         self.axes.as_deref()
     }
 
-    /// Returns the unit norms of `value` broadcast to its shape.
+    /// Computes the L2 norm of each unit and broadcasts it back to the shape of `value`.
     fn unit_norms<P: OptimizerValue>(&self, value: &P) -> Result<P, OptimizerError> {
         let r#type = value.r#type();
         let rank = r#type.rank();
@@ -507,8 +515,8 @@ mod tests {
 
     #[test]
     fn test_clip_by_block_rms_update() {
-        // The root mean square of `[3, 4]` is `√12.5`, so with the threshold `1` the leaf is divided by `√12.5`, while
-        // with the threshold `10` it is divided by `max(1, √12.5 / 10) = 1`.
+        // The root mean square of `[3, 4]` is `√12.5`. A threshold of `1` divides the leaf by `√12.5`, while `10`
+        // leaves it unchanged.
         let gradients: [&[f32]; 1] = [&[3.0, 4.0]];
         assert_eq!(
             vector_updates(&ClipByBlockRms::new(1.0).unwrap(), &[0.0, 0.0], &gradients),
@@ -571,7 +579,7 @@ mod tests {
 
     #[test]
     fn test_adaptive_gradient_clip_with_axes() {
-        // Reduce rows instead of columns. Only the first row has a nonzero parameter norm.
+        // Reducing axis `1` gives one norm per row. Only the first row has a nonzero parameter norm.
         let clip = AdaptiveGradientClip::new(0.5).unwrap().with_epsilon(0.0).unwrap().with_axes(vec![1]);
         assert_eq!((clip.epsilon(), clip.axes()), (0.0, Some(&[1usize][..])));
 
@@ -596,8 +604,9 @@ mod tests {
 
     #[test]
     fn test_adaptive_gradient_clip_update_default_axes() {
-        // Ranks 2 and 3 reduce the first axis. Convolution kernels reduce every axis except the output channel.
-        // In each layout the second column has norm 1 even though its first parameter is zero. It clips to norm 0.5.
+        // Ranks 2 and 3 reduce the first axis. Convolution kernels reduce every axis except the output channel. In each
+        // layout the second unit has parameter norm `1` despite its first element being zero, so its update clips to
+        // norm `0.5`.
         let clip = AdaptiveGradientClip::new(0.5).unwrap();
         for shape in [vec![2, 2], vec![2, 2, 1], vec![1, 1, 2, 2], vec![1, 1, 1, 2, 2]] {
             let r#type = ArrayType::new_static(DataType::F32, shape);

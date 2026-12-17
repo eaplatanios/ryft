@@ -1,4 +1,13 @@
-//! [`Adafactor`] and [`Sm3`] reduce memory use by keeping second moment statistics per axis.
+//! Reduce the memory needed to track squared gradients for large arrays.
+//!
+//! For a matrix with `m` rows and `n` columns, both [`Adafactor`] and [`Sm3`] can store `m + n` second moment estimates
+//! in place of `m · n`. They differ in how they use those estimates. Adafactor combines row and column means for large
+//! matrices and keeps full estimates for smaller leaves. SM3 tracks maxima along every axis and uses the smallest
+//! estimate covering each element.
+//!
+//! Choose Adafactor if you need a learning rate schedule or have scalar parameters. SM3 takes a constant learning rate
+//! and requires every leaf to have at least one dimension. SM3 also keeps a full momentum array for each leaf.
+//! Adafactor allocates that extra state only when you enable momentum.
 
 use ryft_core::{DataType, Parameter, ParameterPath, Parameterized};
 
@@ -14,46 +23,51 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Adafactor`] for the parameter structure `S`, which holds the state of its factored rescaling, the
-    /// step count of its learning rate schedule (one element with a learning rate and none without), and the state of
-    /// its momentum (one element with momentum and none without).
+    /// Second moments and step count for [`Adafactor`] on parameters of structure `S`. Enabling a learning rate
+    /// schedule or momentum adds state for that choice. Keep those settings consistent when restoring a checkpoint.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct AdafactorState<P, S> with family AdafactorStateFamily {
-        /// State of the [`ScaleByFactoredRms`] transformation of the optimizer.
+        /// Step count and per-leaf second moments for [`ScaleByFactoredRms`].
         factored_rms: ScaleByFactoredRmsState<P, S>,
 
-        /// State of the [`ScaleBySchedule`] transformation of the learning rate, which has one element with a learning
-        /// rate and none without.
+        /// One [`ScaleBySchedule`] state when a learning rate is set, otherwise empty.
         learning_rate: Vec<ScaleByScheduleState<P>>,
 
-        /// State of the [`Ema`] transformation of the momentum, which has one element with momentum and none without.
+        /// One [`Ema`] state when momentum is enabled, otherwise empty.
         momentum: Vec<EmaState<P, S>>,
     }
 }
 
 impl<P: Parameter, S> AdafactorState<P, S> {
-    /// Returns the state of the [`ScaleByFactoredRms`] transformation of the optimizer.
+    /// Returns the step count and second moments used by [`ScaleByFactoredRms`].
     #[inline]
     pub fn factored_rms(&self) -> &ScaleByFactoredRmsState<P, S> {
         &self.factored_rms
     }
 
-    /// Returns the state of the [`ScaleBySchedule`] transformation of the learning rate, if the optimizer has one.
+    /// Returns the [`ScaleBySchedule`] state, or [`None`] when no learning rate is set.
     #[inline]
     pub fn learning_rate(&self) -> Option<&ScaleByScheduleState<P>> {
         self.learning_rate.first()
     }
 
-    /// Returns the state of the [`Ema`] transformation of the momentum, if the optimizer has momentum.
+    /// Returns the [`Ema`] state, or [`None`] when momentum is disabled.
     #[inline]
     pub fn momentum(&self) -> Option<&EmaState<P, S>> {
         self.momentum.first()
     }
 }
 
-/// Adafactor optimizer of [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235). It saves memory by estimating
-/// the second moments of the gradients from moving averages of row and column means. For a factored leaf, written as a
-/// matrix `g` with rows `i` and columns `j`, its statistics are
+/// Adafactor estimates the second moment of each gradient from moving averages of row and column means, following
+/// [Shazeer and Stern (2018)](https://arxiv.org/abs/1804.04235).
+///
+/// At step `t ≥ 1`, let `gₜ` be the gradient at `θₜ₋₁`. With factoring enabled, [`ScaleByFactoredRms`] needs a static
+/// shape for leaves of rank 2 or higher. It factors a leaf when its second largest extent reaches the minimum, which
+/// defaults to 128. Write the gradient of a factored leaf as a matrix `g` with `i` indexing the second largest axis and
+/// `j` the largest. Each combination of the remaining indices has its own statistics.
+///
+/// The row estimates `r` and column estimates `c` start at zero. Adafactor adds `ε` to the squared gradients and uses
+/// the updated estimates to rescale each element.
 ///
 /// ```text
 /// β̂ₜ  = 1 − max(t − o, 1)^(−d)
@@ -62,7 +76,14 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// aᵢⱼ = gᵢⱼ / √(rᵢ · cⱼ / meanₖ(rₖ))
 /// ```
 ///
-/// and its update is
+/// Other leaves keep a full second moment, starting at zero. The same decay gives
+/// `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)` and `aₜ = gₜ / √vₜ`. The offset `o` delays the increase in `β̂ₜ` by `o`
+/// steps. It stays at zero through step `o + 1` and then approaches one at a rate determined by `d`. The defaults are
+/// `d = 0.8`, `o = 0` and `ε = 1e-30`. To change these settings or the factoring threshold, use
+/// [`Self::with_factored_rms`].
+///
+/// The remaining steps turn `aₜ` into the update `uₜ` that you add to the parameters, so `θₜ = θₜ₋₁ + uₜ`. Here `rms`
+/// is the root mean square over one leaf.
 ///
 /// ```text
 /// âₜ = aₜ / max(1, rms(aₜ) / τ)
@@ -71,36 +92,22 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 /// uₜ = −(mₜ + λ · θₜ₋₁)
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one.
+/// [`ClipByBlockRms`] limits each rescaled leaf to `τ = 1` by default. Pass [`None`] to
+/// [`Self::with_clipping_threshold`] to skip clipping, giving `âₜ = aₜ`.
 ///
-/// With factoring enabled, a leaf of rank 2 or higher is factored when its second largest extent is at least the
-/// minimum extent to factor, in which case `j` indexes its largest axis, `i` indexes its second largest axis, any other
-/// axes keep separate statistics, and the row statistics `r` and the column statistics `c` start at zero. Every other
-/// leaf keeps full statistics `vₜ = β̂ₜ · vₜ₋₁ + (1 − β̂ₜ) · (gₜ² + ε)`, which start at zero, and is rescaled as `aₜ =
-/// gₜ / √vₜ`. The offset `o` delays the decay schedule by `o` updates, during which `β̂ₜ = 0`. The decay then grows
-/// towards one at rate `d`. The squared gradients include `ε`. Here `rms` is the root mean square of a leaf, `τ` is the
-/// clipping threshold, `mₜ` is the optional momentum that starts at zero and decays at rate `β₁`, and `λ` is the weight
-/// decay rate.
+/// By default `ηₜ = 1`. Set a learning rate with [`Self::with_learning_rate`] to use your own [`Schedule`] in place of
+/// the relative step size schedule in the paper. [`ScaleBySchedule::new`] evaluates it at `t − 1` and applies the rate
+/// without negating it. [`ScaleByParameterBlockRms`] then applies the parameter scale from the paper, with a floor of
+/// `10⁻³`. Pass `false` to [`Self::with_multiply_by_parameter_scale`] to omit this factor.
 ///
-/// The defaults are `d = 0.8`, `o = 0`, a minimum extent to factor of `128`, `ε = 1e-30`, and `τ = 1`, with the
-/// parameter scale `max(rms(θₜ₋₁), 10⁻³)`, without a learning rate (i.e., `ηₜ = 1`), without momentum (i.e., `mₜ =
-/// bₜ`), and without weight decay (i.e., `λ = 0`). [`Self::with_factored_rms`] changes the statistics,
-/// [`Self::with_clipping_threshold`] with [`None`] disables the clipping (i.e., `âₜ = aₜ`),
-/// [`Self::with_learning_rate`] sets the learning rate schedule, which is not negated,
-/// [`Self::with_multiply_by_parameter_scale`] with `false` removes the parameter scale, [`Self::with_momentum`] sets
-/// `β₁`, and [`Self::with_momentum_data_type`] selects the storage data type for the momentum (`f32` by default).
-/// [`Self::with_weight_decay`] and [`Self::with_weight_decay_mask`] set `λ` and the leaves that decay.
+/// Without momentum, `mₜ = bₜ`. [`Self::with_momentum`] enables an [`Ema`] of the scaled updates with decay `β₁`,
+/// starting at zero and without bias correction. [`Self::with_momentum_data_type`] controls its storage type, which
+/// defaults to `F32`.
 ///
-/// The learning rate scales the update before weight decay, so it does not scale the decay term. The optimizer uses the
-/// parameter scale of Shazeer and Stern (2018) and lets the learning rate schedule specify the step size in place of
-/// their relative step size schedule.
-///
-/// It is the chain of [`ScaleByFactoredRms`], [`ClipByBlockRms`] (unless the clipping is disabled),
-/// [`ScaleBySchedule::new`] with the learning rate (only when one is set), [`ScaleByParameterBlockRms`] (unless the
-/// parameter scale is disabled), [`Ema`] without debiasing (only with momentum), [`AddDecayedWeights`] (only with a
-/// weight decay), and [`Scale`] by `−1`.
+/// Weight decay is off by default, so `λ = 0`. [`Self::with_weight_decay`] sets `λ` and
+/// [`Self::with_weight_decay_mask`] selects the leaves that decay. [`AddDecayedWeights`] runs after momentum, so the
+/// learning rate does not multiply the decay term and the momentum does not accumulate it. Finally, [`Scale`]
+/// multiplies the sum by `−1`.
 ///
 /// # References
 ///
@@ -108,30 +115,31 @@ impl<P: Parameter, S> AdafactorState<P, S> {
 ///     Cost](https://arxiv.org/abs/1804.04235).
 #[derive(Clone, Debug)]
 pub struct Adafactor<Sc: Schedule = f64> {
-    /// Transformation that rescales the gradients by their factored second moments.
+    /// Estimates second moments and rescales the gradients.
     factored_rms: ScaleByFactoredRms,
 
-    /// Transformation that clips the root mean square of every leaf, or [`None`] without clipping.
+    /// Optional limit on the root mean square of each rescaled leaf.
     clipping: Option<ClipByBlockRms>,
 
-    /// Transformation that scales the updates by the learning rate, or [`None`] without a learning rate.
+    /// Optional schedule applied before parameter scaling and momentum.
     learning_rate: Option<ScaleBySchedule<Sc>>,
 
-    /// Whether the updates are scaled by the root mean squares of the parameters.
+    /// Whether to multiply each update by the corresponding parameter scale.
     multiply_by_parameter_scale: bool,
 
-    /// Decay of the momentum, or [`None`] without momentum.
+    /// Momentum decay, or [`None`] to skip averaging.
     momentum: Option<f64>,
 
-    /// Data type in which the momentum is stored.
+    /// Storage type of the momentum arrays.
     momentum_data_type: DataType,
 
-    /// Transformation that adds the decayed weights to the updates, or [`None`] without weight decay.
+    /// Optional weight decay and the mask that selects which parameters decay.
     weight_decay: OptionalWeightDecay,
 }
 
 impl Adafactor<f64> {
-    /// Creates a new [`Adafactor`] without a learning rate and with default values for all other hyperparameters.
+    /// Creates [`Adafactor`] with clipping and parameter scaling enabled. The learning rate factor is one, and momentum
+    /// and weight decay are disabled.
     pub fn new() -> Self {
         Self {
             factored_rms: ScaleByFactoredRms::new(),
@@ -152,8 +160,7 @@ impl Default for Adafactor<f64> {
 }
 
 impl<Sc: Schedule> Adafactor<Sc> {
-    /// Returns this optimizer with the learning rate schedule `learning_rate`, which scales the updates before the
-    /// parameter scale.
+    /// Sets the learning rate applied after clipping and before parameter scaling. Pass an `f64` for a constant rate.
     pub fn with_learning_rate<Learning: Schedule>(self, learning_rate: Learning) -> Adafactor<Learning> {
         Adafactor {
             factored_rms: self.factored_rms,
@@ -166,34 +173,32 @@ impl<Sc: Schedule> Adafactor<Sc> {
         }
     }
 
-    /// Returns this optimizer with `factored_rms` as its factored rescaling (e.g., to change its minimum extent to
-    /// factor, its decay rate and offset, or its `ε`).
+    /// Replaces [`ScaleByFactoredRms`] to change when a leaf is factored, the decay rate or offset, or `ε`.
     #[inline]
     pub fn with_factored_rms(mut self, factored_rms: ScaleByFactoredRms) -> Self {
         self.factored_rms = factored_rms;
         self
     }
 
-    /// Returns this optimizer with the root mean square of every leaf clipped to `threshold`, or without clipping when
-    /// `threshold` is [`None`].
+    /// Limits the root mean square of each rescaled leaf to `threshold`. Pass [`None`] to disable clipping.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `threshold` is not positive and finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied threshold is nonpositive or nonfinite.
     pub fn with_clipping_threshold(mut self, threshold: Option<f64>) -> Result<Self, OptimizerError> {
         self.clipping = threshold.map(ClipByBlockRms::new).transpose()?;
         Ok(self)
     }
 
-    /// Returns this optimizer with the updates scaled by the root mean squares of the parameters when
-    /// `multiply_by_parameter_scale` is `true`.
+    /// Controls whether each update is multiplied by the root mean square of its parameter, with a minimum scale of
+    /// `10⁻³`. Pass `false` to remove this factor.
     #[inline]
     pub fn with_multiply_by_parameter_scale(mut self, multiply_by_parameter_scale: bool) -> Self {
         self.multiply_by_parameter_scale = multiply_by_parameter_scale;
         self
     }
 
-    /// Returns this optimizer with the momentum decay `momentum`.
+    /// Enables momentum with decay `momentum`. The moving average includes the learning rate and parameter scale.
     ///
     /// # Errors
     ///
@@ -204,7 +209,7 @@ impl<Sc: Schedule> Adafactor<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with its momentum stored in `data_type`.
+    /// Sets the storage type of the momentum arrays. This setting takes effect when you enable momentum.
     ///
     /// # Errors
     ///
@@ -215,7 +220,7 @@ impl<Sc: Schedule> Adafactor<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate of its weight decay, keeping its mask.
+    /// Sets the weight decay rate without changing which leaves decay.
     ///
     /// # Errors
     ///
@@ -225,9 +230,8 @@ impl<Sc: Schedule> Adafactor<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]). It applies once a weight decay is set, whether
-    /// before or after this mask.
+    /// Selects the leaves that decay by [`ParameterPath`], as in [`AddDecayedWeights::with_mask`]. You can set the mask
+    /// before or after [`Self::with_weight_decay`]. A mask alone does not enable decay.
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -236,33 +240,33 @@ impl<Sc: Schedule> Adafactor<Sc> {
         self
     }
 
-    /// Returns the [`ScaleByFactoredRms`] transformation of this optimizer.
+    /// Returns the [`ScaleByFactoredRms`] settings for estimating second moments.
     #[inline]
     pub fn factored_rms(&self) -> &ScaleByFactoredRms {
         &self.factored_rms
     }
 
-    /// Returns the [`ClipByBlockRms`] transformation of this optimizer, if it clips its updates.
+    /// Returns the [`ClipByBlockRms`] transformation, or [`None`] when clipping is disabled.
     #[inline]
     pub fn clipping(&self) -> Option<&ClipByBlockRms> {
         self.clipping.as_ref()
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer, if it has one.
+    /// Returns the learning rate [`Schedule`], or [`None`] for an implicit factor of one.
     #[inline]
     pub fn learning_rate(&self) -> Option<&Sc> {
         self.learning_rate.as_ref().map(ScaleBySchedule::schedule)
     }
 
-    /// Returns whether this optimizer scales its updates by the root mean squares of the parameters.
+    /// Returns whether the optimizer multiplies each update by its parameter scale.
     #[inline]
     pub fn multiply_by_parameter_scale(&self) -> bool {
         self.multiply_by_parameter_scale
     }
 
-    /// Returns the [`Ema`] transformation of the momentum of this optimizer, if it has momentum.
+    /// Returns the [`Ema`] configured for momentum, or [`None`] when momentum is disabled.
     pub fn momentum(&self) -> Option<Ema> {
-        // The configuration was validated by the builder functions, so the moving average can be built directly.
+        // The builders already checked both the decay and the storage type.
         self.momentum.map(|momentum| {
             Ema::new(momentum)
                 .unwrap()
@@ -272,7 +276,7 @@ impl<Sc: Schedule> Adafactor<Sc> {
         })
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer, if it decays its weights.
+    /// Returns [`AddDecayedWeights`] if a decay rate has been set.
     #[inline]
     pub fn weight_decay(&self) -> Option<&AddDecayedWeights> {
         self.weight_decay.transformation()
@@ -334,7 +338,7 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
             _ => return Err(mismatch()),
         };
 
-        // Weight decay is independent of the learning rate and momentum.
+        // Adding decay here keeps it out of the moving average and independent of the learning rate.
         let updates = self.weight_decay.apply(updates, parameters, arguments)?;
         let (updates, ()) = Scale::new(-1.0)?.update(updates, (), parameters, arguments)?;
         Ok((updates, AdafactorState { factored_rms, learning_rate, momentum }))
@@ -342,24 +346,29 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Adafactor<Sc> {
 }
 
 parameterized_state! {
-    /// State of [`Sm3`] for the parameter structure `S`, which holds the state of its [`ScaleBySm3`] transformation.
+    /// State of [`Sm3`] for parameter structure `S`. The constant learning rate needs no step count.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Sm3State<P, S> with family Sm3StateFamily {
-        /// State of the [`ScaleBySm3`] transformation of the optimizer.
+        /// Per-axis accumulators and per-element momentum for [`ScaleBySm3`].
         sm3: ScaleBySm3State<P, S>,
     }
 }
 
 impl<P: Parameter, S> Sm3State<P, S> {
-    /// Returns the state of the [`ScaleBySm3`] transformation of the optimizer.
+    /// Returns the accumulators and momentum tracked by [`ScaleBySm3`].
     #[inline]
     pub fn sm3(&self) -> &ScaleBySm3State<P, S> {
         &self.sm3
     }
 }
 
-/// SM3 optimizer of [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). It saves memory by keeping one second
-/// moment accumulator per index of each axis of a leaf. For a matrix `g` with rows `i` and columns `j`, its update is
+/// SM3 estimates each squared gradient using one accumulator per index along each axis, following
+/// [Anil et al. (2019)](https://arxiv.org/abs/1901.11150). Each parameter needs a static shape and rank 1 or higher.
+/// Initialization returns [`OptimizerError::StructureMismatch`] for a scalar.
+///
+/// At step `t ≥ 1`, let `g` be the gradient `gₜ` at `θₜ₋₁`. For a matrix, row `i` and column `j` each supply an
+/// estimate. SM3 uses the smaller one, incorporates the new squared gradient, then stores the largest estimate in each
+/// row and column for the next step.
 ///
 /// ```text
 /// νᵢⱼ = κ · gᵢⱼ² + β₂ · min(rᵢ, cⱼ)
@@ -371,17 +380,13 @@ impl<P: Parameter, S> Sm3State<P, S> {
 /// uₜ  = −η · mₜ
 /// ```
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` (written `g`) is the gradient at the parameters
-/// `θₜ₋₁`, `uₜ` is the update that is added to them, and `η` is the constant learning rate. The row accumulators `rᵢ`
-/// and the column accumulators `cⱼ` start at zero, `νᵢⱼ` is the second moment estimate, `β₂` is its decay with `κ = 1 −
-/// β₂` (or `κ = 1` when `β₂ = 1`), `ε` is added for numerical stability, and the momentum `mₜ` starts at zero and
-/// decays with the rate `β₁`.
+/// The row and column accumulators `rᵢ` and `cⱼ` start at zero. For higher ranks, [`ScaleBySm3`] takes the minimum over
+/// all axes and updates each axis with the maximum of `ν` over the others. A vector stores `ν` directly. In general
+/// `κ = 1 − β₂`, except that `κ = 1` when `β₂ = 1`. This optimizer uses `β₂ = 1`, so each step adds the full squared
+/// gradient.
 ///
-/// For higher ranks, the estimate uses the minimum over all axes, and each axis tracks the maximum of `ν` over the
-/// other axes. A vector stores `ν` directly. Rank-0 leaves are rejected. The defaults are `β₁ = 0.9`, `β₂ = 1`, and `ε
-/// = 1e-8`.
-///
-/// This optimizer chains [`ScaleBySm3`] and [`Scale`] with the negated constant learning rate.
+/// The stabilizer `ε` defaults to `1e-8`. Momentum `mₜ` starts at zero and uses decay `β₁ = 0.9` by default. [`Scale`]
+/// multiplies the momentum by the negative of the constant learning rate `η`. Add the resulting `uₜ` to the parameters.
 ///
 /// # References
 ///
@@ -391,12 +396,12 @@ pub struct Sm3 {
     /// Constant learning rate.
     learning_rate: f64,
 
-    /// Transformation that rescales the gradients by their per-axis accumulators.
+    /// Per-axis second moment estimates and momentum settings.
     sm3: ScaleBySm3,
 }
 
 impl Sm3 {
-    /// Creates a new [`Sm3`] with the constant learning rate `learning_rate` and the default hyperparameters.
+    /// Creates [`Sm3`] with a constant learning rate, momentum decay `0.9` and `ε = 1e-8`.
     ///
     /// # Errors
     ///
@@ -406,7 +411,7 @@ impl Sm3 {
         Ok(Self { learning_rate, sm3: ScaleBySm3::new() })
     }
 
-    /// Returns this optimizer with the momentum decay `momentum` (i.e., the `β₁` of [`ScaleBySm3`]).
+    /// Sets the momentum decay `β₁` in [`ScaleBySm3`]. Use zero to take the current rescaled gradient directly.
     ///
     /// # Errors
     ///
@@ -416,7 +421,7 @@ impl Sm3 {
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term that is added inside the square root.
+    /// Sets `ε`, the stabilizer added to the second moment inside the square root.
     ///
     /// # Errors
     ///
@@ -426,13 +431,13 @@ impl Sm3 {
         Ok(self)
     }
 
-    /// Returns the constant learning rate of this optimizer.
+    /// Returns the constant learning rate before negation.
     #[inline]
     pub fn learning_rate(&self) -> f64 {
         self.learning_rate
     }
 
-    /// Returns the [`ScaleBySm3`] transformation of this optimizer.
+    /// Returns the [`ScaleBySm3`] settings for second moments and momentum.
     #[inline]
     pub fn sm3(&self) -> &ScaleBySm3 {
         &self.sm3
@@ -546,9 +551,9 @@ mod tests {
 
     #[test]
     fn test_adafactor_update() {
-        // The vector parameter `[3]` is not factored. The gradient `2` gives the rescaled update `2 · 4^(-1/2) = 1`,
-        // whose root mean square is not clipped, and which the parameter scale `3` and the sign flip turn into `-3`.
-        // The gradient `1` gives `u = 1 · v^(-1/2)` with `v = β · 4 + (1 - β) · 1` and `β = 1 - 2^(-0.8)`.
+        // The vector `[3]` keeps a full second moment. The first gradient gives `2 · 4^(-1/2) = 1`, exactly the
+        // clipping threshold. Parameter scaling and negation give `-3`. The next gradient gives `1 · v^(-1/2)` before
+        // scaling, with `v = β · 4 + (1 - β) · 1` and `β = 1 - 2^(-0.8)`.
         let decay = 1.0f32 - 2.0f32.powf(-0.8);
         let second = (decay * 4.0 + (1.0 - decay)).sqrt().recip();
         let (updates, state) = vector_updates_with_state(&Adafactor::new(), &[3.0], &[&[2.0], &[1.0]]);
@@ -574,8 +579,8 @@ mod tests {
 
     #[test]
     fn test_adafactor_update_with_weight_decay_mask() {
-        // The learning rate scales both updates to one quarter of each parameter. Only the second leaf decays, adding
-        // half of its value after the learning rate has been applied.
+        // The rate scales both updates to a quarter of the parameter value. Only the second leaf decays, so its final
+        // update includes another `-0.5 · 4` regardless of the order in which we set the mask and decay rate.
         let parameters = (Array::scalar(2.0f32).unwrap(), Array::scalar(4.0f32).unwrap());
         let gradients = (Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap());
         let optimizer = Adafactor::new().with_learning_rate(0.25);
@@ -765,7 +770,7 @@ mod tests {
 
     #[test]
     fn test_sm3_update() {
-        // The SM3 momenta of the transformation tests are scaled by `-0.5`.
+        // The state keeps the SM3 momentum before multiplication by `-0.5`.
         let optimizer = Sm3::new(0.5).unwrap().with_momentum(0.5).unwrap().with_epsilon(0.0).unwrap();
         let second = [5.0f32.sqrt().recip() * 1.0, 9.0f32.sqrt().recip() * 3.0];
         let (updates, state) = vector_updates_with_state(&optimizer, &[0.0, 0.0], &[&[2.0, 0.0], &[1.0, 3.0]]);

@@ -1,22 +1,23 @@
-//! Wrappers that change when or how another optimizer is applied.
+//! Wrap an [`Optimizer`](crate::Optimizer) to control which updates reach the parameters and when its state advances.
 //!
-//!   - **Conditions:** [`ApplyIfFinite`] in [`conditionality`] skips a bounded number of consecutive updates with
-//!     non-finite gradients. [`ConditionallyTransform`] and [`ConditionallyMask`] apply another optimizer only at the
-//!     steps that a [`StepCondition`] selects.
-//!   - **Accumulation:** [`MultiSteps`] in [`accumulation`] accumulates gradients over several mini-steps before it
-//!     applies another optimizer to their average, and [`ApplyEvery`] accumulates the updates and emits their sum every
-//!     few steps.
-//!   - **Lookahead:** [`Lookahead`] in [`lookahead`] takes steps with a fast optimizer and periodically moves a set of
-//!     slow parameters towards the fast ones, over the pair of parameters of [`LookaheadParameters`].
-//!   - **Schedule-free optimization:** [`ScheduleFree`] in [`schedule_free`] wraps a base optimizer, and
-//!     [`ScheduleFreeSgd`] and [`ScheduleFreeAdamW`] are its SGD and AdamW variants.
-//!     [`ScheduleFreeState::evaluation_parameters`] returns the parameters at which to evaluate the model.
-//!   - **Injected hyperparameters:** [`InjectLearningRate`] in [`injection`] applies a learning rate that is stored in
-//!     the state, where it can be read and changed between steps.
+//! For example, to train on four batches per update, wrap the optimizer in [`MultiSteps`]. Its momentum then advances
+//! once for the four batches together. Placing [`ApplyEvery`] after the optimizer in a chain advances momentum on every
+//! batch and adds up the four resulting updates. See [`accumulation`] for how to reject a batch with an
+//! [`UpdateSkipCriterion`].
 //!
-//! Every data dependent decision is made with array operations (i.e., both outcomes are computed and one is selected),
-//! so wrappers are staged rather than evaluated on the host inside compiled training steps. Wrappers pass their
-//! [`UpdateArguments`](crate::UpdateArguments) to the optimizer that they wrap.
+//! The wrappers in [`conditionality`] can keep the previous optimizer state when a gradient is non-finite
+//! ([`ApplyIfFinite`]) or a [`StepCondition`] is false. Choose [`ConditionallyMask`] to return zeros on those steps or
+//! [`ConditionallyTransform`] to pass the input through.
+//!
+//! These decisions use array operations so they can run inside a compiled training step. Even when the wrapper discards
+//! a result, the inner optimizer still computes an update and can return an error. Supply any
+//! [`UpdateArguments`](crate::UpdateArguments) it needs on every call.
+//!
+//! Other wrappers change what you carry between steps. [`InjectLearningRate`] in [`injection`] lets you change the
+//! learning rate in the state. [`Lookahead`] in [`lookahead`] trains the fast parameters in [`LookaheadParameters`] and
+//! periodically synchronizes them with the slow parameters. With [`ScheduleFree`], including [`ScheduleFreeSgd`] and
+//! [`ScheduleFreeAdamW`] in [`schedule_free`], train on the parameters you update and use
+//! [`ScheduleFreeState::evaluation_parameters`] to recover their average for evaluation.
 
 pub mod accumulation;
 pub mod conditionality;
@@ -39,8 +40,9 @@ use crate::{OptimizerError, OptimizerValue, convert_to, validate_leaf_count};
 
 // TODO(eaplatanios): Review this module.
 
-/// Selects the new state `selected` if the rank-0 boolean `condition` holds and the previous state `otherwise` if it
-/// does not. Both outcomes preserve the previous data types. A leaf count mismatch identifies the state by `name`.
+/// Selects `selected` when the rank-0 Boolean `condition` is true and the previous values in `otherwise` when it is
+/// false. Converts each candidate to the previous data type so the state keeps its precision across steps. If the leaf
+/// counts differ, the error identifies the state by `name`.
 fn select_structure<P: OptimizerValue, S: Parameterized<P>>(
     name: &str,
     condition: &P,
@@ -60,8 +62,9 @@ mod tests {
 
     use crate::{Optimizer, UpdateArguments};
 
-    /// Returns the update from a wrapped [`crate::tests::ArgumentProbe`]. The supplied gradient `10`, objective value
-    /// `0.5`, and objective evaluated at the parameter `1` sum to `11.5` before the wrapper transforms it.
+    /// Returns the update from a wrapped [`crate::tests::ArgumentProbe`]. Before the wrapper transforms the result, the
+    /// probe sums the supplied gradient `10`, the objective value `0.5` and the objective evaluated at the parameter
+    /// `1` to get `11.5`.
     pub(super) fn argument_probe_update(optimizer: &impl Optimizer<Array>) -> Array {
         let parameter = Array::scalar(1f32).unwrap();
         let value = Array::scalar(0.5f32).unwrap();

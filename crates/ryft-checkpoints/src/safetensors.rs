@@ -34,7 +34,7 @@ use crate::filesystems::read_buffer;
 use crate::formats::{read_array_range, validate_shard_write};
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileReader,
-    MultiprocessingOptions, ShardWriter, SharedFileWriter,
+    MultiprocessingOptions, SeekableFileWriter, ShardWriter,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -487,7 +487,7 @@ struct SafetensorsShardWriter {
     path: CheckpointPath,
 
     /// Writer with its own cursor.
-    writer: Box<dyn SharedFileWriter>,
+    writer: Box<dyn SeekableFileWriter>,
 
     /// File offset of the data section. The primary knows it when it writes the header. Peers cache it on their first
     /// write.

@@ -109,7 +109,7 @@ use crate::formats::{validate_shard_write, write_chunks};
 use crate::metadata::read_json;
 use crate::{
     ArrayCheckpoint, ArrayDescriptor, ArrayFormat, ArraySpecification, CheckpointError, CheckpointPath, FileWriter,
-    MultiprocessingOptions, ShardWriter, SharedFileWriter,
+    MultiprocessingOptions, SeekableFileWriter, ShardWriter,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -626,7 +626,7 @@ impl ShardWriter for ZarrShardWriter {
 /// Tracks how a process can write to one open chunk and what it must finish before moving on.
 enum ZarrChunkWriter {
     /// A file that several processes can seek into and fill at disjoint offsets.
-    Shared(Box<dyn SharedFileWriter>),
+    Shared(Box<dyn SeekableFileWriter>),
 
     /// An object that one process must stream in full, in order.
     Sequential {

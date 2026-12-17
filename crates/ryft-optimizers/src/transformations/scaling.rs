@@ -1,5 +1,7 @@
-//! Transformations that multiply the updates by a constant or by the value of a schedule, or that replace them with
-//! zeros.
+//! Choose the sign and size of the step at the end of a [`Chain`](crate::Chain).
+//! [`apply_updates`](crate::apply_updates) adds the step to the parameters, so gradient descent needs a negative
+//! multiplier. Use [`Scale`] for a fixed multiplier or [`ScaleBySchedule::learning_rate`] to negate a learning rate
+//! that changes with the step count. To suppress updates entirely, use [`SetToZero`].
 
 use ryft_core::{Mul, Neg, Parameter, Parameterized};
 
@@ -10,16 +12,16 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Stateless transformation that multiplies the updates by a constant factor. Use `-η` to apply a constant learning
-/// rate `η`, because the caller adds updates to the parameters.
+/// Multiplies every update by the same constant without keeping state. For gradient descent with a fixed learning rate
+/// `η`, use a factor of `−η`. Each output leaf keeps its input data type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scale {
-    /// Factor by which the updates are multiplied.
+    /// Signed multiplier for every update element.
     factor: f64,
 }
 
 impl Scale {
-    /// Creates a new [`Scale`] that multiplies the updates by `factor`.
+    /// Creates a [`Scale`] that multiplies every leaf by `factor`.
     ///
     /// # Errors
     ///
@@ -29,7 +31,7 @@ impl Scale {
         Ok(Self { factor })
     }
 
-    /// Returns the factor by which this transformation multiplies the updates.
+    /// Returns the signed multiplier applied to every update.
     #[inline]
     pub fn factor(&self) -> f64 {
         self.factor
@@ -67,9 +69,10 @@ impl<P: OptimizerValue> Optimizer<P> for Scale {
     }
 }
 
-/// Stateless transformation that replaces the updates with zeros of the same shapes and data types. Applying it to a
-/// subset of the leaves with [`Masked`](crate::Masked) freezes the parameters of that subset (refer to
-/// [`Freeze`](crate::Freeze)).
+/// Replaces every update with zeros of the same shape and data type, including where the input is NaN or infinite.
+///
+/// Use [`Masked`](crate::Masked) to zero selected leaves, or use [`Freeze`](crate::Freeze) directly. Place this
+/// transformation after any stage that can add an update, such as weight decay, so the selected parameters stay fixed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SetToZero;
 
@@ -100,55 +103,59 @@ impl<P: OptimizerValue> Optimizer<P> for SetToZero {
     }
 }
 
-/// State of [`ScaleBySchedule`], which holds the number of updates applied so far.
+/// Records the step at which [`ScaleBySchedule`] will evaluate the schedule next.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ScaleByScheduleState<P: Parameter> {
-    /// Rank-0 `i32` array that holds the number of updates applied so far.
+    /// Index of the next step as a rank-0 `i32` array.
     count: P,
 }
 
 impl<P: Parameter> ScaleByScheduleState<P> {
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the number of completed updates as a rank-0 `i32` array. The count starts at zero and saturates at
+    /// `i32::MAX`.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 }
 
-/// Transformation that multiplies the updates by the value of a [`Schedule`]. It evaluates the schedule at the number
-/// of updates already applied (i.e., at step `0` for the first update). [`Self::learning_rate`] negates that value to
-/// turn rescaled gradients into descent updates.
+/// Multiplies every update leaf by the same scheduled scalar. [`Self::new`] uses the value as supplied, while
+/// [`Self::learning_rate`] negates it for descent. Both preserve the data type of each leaf.
+///
+/// [`Optimizer::update`] evaluates the [`Schedule`] before incrementing the count, so the first step uses `0`. The
+/// schedule must return a rank-0 floating-point array or the update returns [`OptimizerError::InvalidConfiguration`].
+/// [`Optimizer::initialize`] returns [`OptimizerError::StructureMismatch`] if there is no parameter leaf from which to
+/// create the counter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScaleBySchedule<Sc: Schedule> {
-    /// [`Schedule`] whose values multiply the updates.
+    /// Source of the multiplier for each step.
     schedule: Sc,
 
-    /// Whether the updates are multiplied by the negated values of the schedule.
+    /// Whether to negate the scheduled value before multiplying.
     negated: bool,
 }
 
 impl<Sc: Schedule> ScaleBySchedule<Sc> {
-    /// Creates a new [`ScaleBySchedule`] that multiplies the updates by the values of `schedule`.
+    /// Uses the value of `schedule` directly. A positive value preserves the direction of the incoming update.
     #[inline]
     pub fn new(schedule: Sc) -> Self {
         Self { schedule, negated: false }
     }
 
-    /// Creates a new [`ScaleBySchedule`] that multiplies the updates by the negated values of the learning rate
-    /// schedule `learning_rate`, because updates are added to the parameters.
+    /// Negates each value of `learning_rate` so adding the scaled gradient to the parameter takes a descent step.
     #[inline]
     pub fn learning_rate(learning_rate: Sc) -> Self {
         Self { schedule: learning_rate, negated: true }
     }
 
-    /// Returns the [`Schedule`] whose values multiply the updates of this transformation.
+    /// Returns the original [`Schedule`] before any sign change.
     #[inline]
     pub fn schedule(&self) -> &Sc {
         &self.schedule
     }
 
-    /// Returns whether this transformation multiplies the updates by the negated values of its schedule.
+    /// Returns whether each scheduled value is negated before scaling the updates.
     #[inline]
     pub fn negated(&self) -> bool {
         self.negated
@@ -276,7 +283,7 @@ mod tests {
 
     #[test]
     fn test_scale_by_schedule_update() {
-        // The schedule is evaluated at the step count before the update, which starts at `0`.
+        // The first update uses step `0` because the count advances after evaluation.
         let schedule = LinearSchedule::new(1.0, 0.5, 2).unwrap();
         let gradients = vec![Array::vector(vec![2.0f32, -4.0]).unwrap()];
         let arguments = UpdateArguments::new();
@@ -288,7 +295,7 @@ mod tests {
         assert_eq!(updates, vec![Array::vector(vec![1.5f32, -3.0]).unwrap()]);
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
 
-        // Learning rates are negated.
+        // A positive learning rate reverses the incoming direction.
         let scale = ScaleBySchedule::learning_rate(schedule);
         let state = scale.initialize(&gradients).unwrap();
         let (updates, _) = scale.update(gradients.clone(), state, &gradients, &arguments).unwrap();

@@ -1,4 +1,8 @@
-//! Reduction of the scale of the updates when the objective stops improving.
+//! Reduce the size of updates when a scalar objective stops improving.
+//!
+//! Place [`ReduceOnPlateau`] after an optimizer with [`Chain`](crate::Chain). Supply one objective value per call
+//! through [`UpdateArguments::with_value`]. The transformation can average several values before checking for
+//! improvement while still returning an update on every call.
 
 use ryft_core::{Add, ComparisonDirection, Div, Mul, Not, Parameter, Parameterized, Sub};
 
@@ -9,122 +13,140 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// State of [`ReduceOnPlateau`]. It tracks the scale, objective values, and counters for the current accumulation,
-/// plateau, and cooldown. Its rank-0 floating-point arrays use the statistic data type of the first parameter.
+/// State of [`ReduceOnPlateau`] between calls. It records the current scale, the best qualifying mean, and progress
+/// through the current group of values, plateau, and cooldown.
+///
+/// All fields are rank-0 arrays. Counters use `i32`. The scale and objective statistics use `f64` when the first
+/// parameter uses `f64` and `f32` otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameterized)]
 #[ryft(crate = "ryft_core")]
 pub struct ReduceOnPlateauState<P: Parameter> {
-    /// Rank-0 array that holds the scale of the updates.
+    /// Multiplier applied to all incoming updates, initially `1`.
     scale: P,
 
-    /// Rank-0 array that holds the best average value of the objective so far.
+    /// Last mean that met the improvement threshold, initially positive infinity.
     best_value: P,
 
-    /// Rank-0 `i32` array that holds the number of consecutive accumulations without an improvement.
+    /// Number of consecutive groups without improvement since the last reset.
     plateau_count: P,
 
-    /// Rank-0 `i32` array that holds the number of accumulations left in the current cooldown.
+    /// Number of complete groups still to exclude from the plateau count.
     cooldown_count: P,
 
-    /// Rank-0 `i32` array that holds the number of values accumulated since the last accumulation was complete.
+    /// Number of values already included in the current group.
     count: P,
 
-    /// Rank-0 array that holds the mean of the objective values in the current accumulation.
+    /// Running mean for the current group, or zero between groups.
     average_value: P,
 }
 
 impl<P: Parameter> ReduceOnPlateauState<P> {
-    /// Returns the rank-0 array that holds the scale of the updates.
+    /// Returns the current multiplier for all updates. It starts at `1` and decreases on a plateau.
     #[inline]
     pub fn scale(&self) -> &P {
         &self.scale
     }
 
-    /// Returns the rank-0 array that holds the best average value of the objective so far.
+    /// Returns the last mean that cleared the improvement threshold, or positive infinity until the first finite mean.
     #[inline]
     pub fn best_value(&self) -> &P {
         &self.best_value
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of consecutive accumulations without an improvement.
+    /// Returns the number of consecutive groups without improvement. This resets on improvement or reduction and stays
+    /// at zero during cooldown.
     #[inline]
     pub fn plateau_count(&self) -> &P {
         &self.plateau_count
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of accumulations left in the current cooldown.
+    /// Returns the number of groups remaining in the cooldown. A value of zero allows the next group to count toward a
+    /// plateau.
     #[inline]
     pub fn cooldown_count(&self) -> &P {
         &self.cooldown_count
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of values accumulated since the last complete accumulation.
+    /// Returns the number of values in the unfinished group. Completing a group resets this count to zero.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 
-    /// Returns the rank-0 array that holds the average of the values accumulated since the last complete accumulation.
+    /// Returns the running mean of the unfinished group, or zero if [`Self::count`] is zero.
     #[inline]
     pub fn average_value(&self) -> &P {
         &self.average_value
     }
 }
 
-/// Transformation that reduces the scale of the updates when the objective stops improving. At the end of each
-/// accumulation `k` of `A` updates, it computes
+/// Scales incoming updates by a common factor that decreases when a scalar objective stops improving. Use
+/// [`Chain`](crate::Chain) to put this transformation after an optimizer. Supply the value to minimize through
+/// [`UpdateArguments::with_value`] on every call.
+///
+/// The transformation averages consecutive, nonoverlapping groups of `A` values. Only a complete group can change the
+/// scale. A reduction applies immediately to the update that completes the group. For example, with `A = 2` and
+/// patience `P = 1`, the values `[4, 2, 3, 5]` give means `3` and `4`. The fourth update is the first to use the
+/// reduced scale.
+///
+/// # Detecting a Plateau
+///
+/// Let `v̄ₖ` be the mean of group `k`, `bₖ` the best qualifying mean, and `pₖ` the count of consecutive groups without
+/// improvement. The first finite mean replaces the initial `b₀ = +∞`. Thereafter a finite mean must satisfy the strict
+/// inequality below. The relative tolerance `δ` uses the magnitude of the previous best, so an unchanged negative value
+/// counts toward a plateau. A non-finite mean counts as a failure to improve, even before the first finite mean.
 ///
 /// ```text
-/// v̄ₖ = mean of the values f of the A updates of accumulation k
-/// bₖ = v̄ₖ                    if v̄ₖ < bₖ₋₁ − δ · |bₖ₋₁| − ε
+/// v̄ₖ = mean of the A objective values in group k
+/// improvement requires v̄ₖ < bₖ₋₁ − δ · |bₖ₋₁| − ε     once bₖ₋₁ is finite
+/// bₖ = v̄ₖ                    on improvement
 /// bₖ = bₖ₋₁                  otherwise
-/// pₖ = 0                     if v̄ₖ < bₖ₋₁ − δ · |bₖ₋₁| − ε
-/// pₖ = pₖ₋₁ + 1              otherwise
-/// σₖ = max(ρ · σₖ₋₁, σₘᵢₙ)   if pₖ = P
+/// p  = 0                     on improvement or during cooldown
+/// p  = pₖ₋₁ + 1              otherwise
+/// σₖ = max(ρ · σₖ₋₁, σₘᵢₙ)   if p = P
 /// σₖ = σₖ₋₁                  otherwise
+/// pₖ = 0                     if p = P
+/// pₖ = p                     otherwise
 /// ```
 ///
-/// and it returns the updates `σₖ · gₜ` from the last update of accumulation `k` until the next accumulation completes.
-/// Here `gₜ` are the incoming updates (e.g., those of a preceding optimizer), the values `f` are read from the `value`
-/// [`UpdateArguments`], `v̄ₖ` is their average, `bₖ` is the best average so far, which starts at infinity, `δ` and `ε`
-/// are the relative and absolute tolerances of an improvement, `pₖ` counts the accumulations without an improvement,
-/// `P` is the patience, `σₖ` is the scale, which starts at `1`, `ρ` is the factor by which it is reduced, and `σₘᵢₙ` is
-/// the minimum scale. A reduction resets `pₖ` to zero and starts a cooldown of `C` accumulations, during which `pₖ = 0`
-/// and `σₖ = σₖ₋₁` (while `bₖ` is still updated). The scaling is element-wise. The defaults are `ρ = 0.1`, `P = 10`, `δ
-/// = 1e-4`, `ε = 0`, `C = 0`, `A = 1`, and `σₘᵢₙ = 0`.
+/// The scale starts at `σ₀ = 1`. Reaching patience `P` multiplies it by `ρ`, subject to the floor `σₘᵢₙ`, and starts a
+/// cooldown of `C` groups. During cooldown, improvements still update the best mean. Counting resumes with the first
+/// group after cooldown.
 ///
-/// The first finite average establishes the baseline. A non-finite average never counts as an improvement. The relative
-/// tolerance uses the magnitude of the best average so an unchanged negative objective counts as a plateau.
+/// Each call returns `σₖ · gₜ`, where `gₜ` is the incoming update and `k` counts groups completed through this call.
+/// Each leaf keeps its incoming data type. Array operations compute and select the outcomes so the decisions can run
+/// inside a compiled training step.
 ///
-/// The decisions are made with array operations (i.e., both outcomes are computed and selected), so they are staged
-/// inside compiled training steps. This transformation is not a chain, and it is typically placed after an optimizer
-/// with [`Chain`](crate::Chain) to scale its updates.
+/// The defaults are `ρ = 0.1`, `P = 10`, relative tolerance `δ = 1e-4`, absolute tolerance `ε = 0`, `C = 0`, `A = 1`,
+/// and `σₘᵢₙ = 0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReduceOnPlateau {
-    /// Factor by which the scale is reduced on a plateau.
+    /// Multiplier for the current scale when patience runs out.
     factor: f64,
 
-    /// Number of consecutive accumulations without an improvement after which the scale is reduced.
+    /// Consecutive groups without improvement required to trigger a reduction.
     patience: usize,
 
-    /// Relative tolerance `δ` of an improvement.
+    /// Relative tolerance applied to the magnitude of the best mean.
     relative_tolerance: f64,
 
-    /// Absolute tolerance `ε` of an improvement.
+    /// Absolute tolerance added to the relative margin.
     absolute_tolerance: f64,
 
-    /// Number of accumulations after a reduction during which no plateau is counted.
+    /// Groups excluded from the plateau count after a reduction.
     cooldown: usize,
 
-    /// Number of values that are averaged before they are compared with the best average.
+    /// Number of consecutive objective values per group.
     accumulation_size: usize,
 
-    /// Minimum scale.
+    /// Lower bound on the multiplier applied to updates.
     minimum_scale: f64,
 }
 
 impl ReduceOnPlateau {
-    /// Creates a new [`ReduceOnPlateau`] with default values for all hyperparameters.
+    /// Creates a transformation that checks each value and multiplies the scale by `0.1` after ten consecutive values
+    /// without improvement. The default relative tolerance is `1e-4`. The absolute tolerance, cooldown, and minimum
+    /// scale start at zero.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -138,7 +160,8 @@ impl ReduceOnPlateau {
         }
     }
 
-    /// Returns this transformation with `factor` as the factor by which it reduces the scale.
+    /// Multiplies the current scale by `factor` at each reduction, subject to [`Self::minimum_scale`]. For example,
+    /// `0.5` halves the scale until it reaches the minimum.
     ///
     /// # Errors
     ///
@@ -153,8 +176,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with `patience` as the number of consecutive accumulations without an improvement
-    /// after which it reduces the scale.
+    /// Triggers a reduction after `patience` consecutive groups without improvement. A group counts only when all its
+    /// values have arrived and the cooldown has ended.
     ///
     /// # Errors
     ///
@@ -170,8 +193,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with the relative tolerance `relative_tolerance` and the absolute tolerance
-    /// `absolute_tolerance` of an improvement, which are set together because at least one of them must be positive.
+    /// Sets the threshold for replacing the best mean `b`. The new mean must be strictly below `b − relative_tolerance
+    /// · |b| − absolute_tolerance`. Set the tolerances together because at least one must be positive.
     ///
     /// # Errors
     ///
@@ -205,8 +228,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with `cooldown` as the number of accumulations after a reduction during which it
-    /// counts no plateau.
+    /// Excludes the next `cooldown` groups from the plateau count after each reduction. Improvements during these
+    /// groups still replace the best mean. A cooldown of zero resumes counting immediately.
     ///
     /// # Errors
     ///
@@ -217,8 +240,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with `accumulation_size` as the number of values that it averages before it compares
-    /// them with the best average.
+    /// Averages `accumulation_size` consecutive objective values per comparison. A larger group changes how often
+    /// patience and cooldown advance. The transformation still scales and returns each incoming update.
     ///
     /// # Errors
     ///
@@ -234,7 +257,8 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns this transformation with `minimum_scale` as the scale below which it does not reduce the scale.
+    /// Sets the smallest multiplier that can apply to incoming updates. A minimum of `1` keeps the updates at their
+    /// original scale.
     ///
     /// # Errors
     ///
@@ -249,44 +273,43 @@ impl ReduceOnPlateau {
         Ok(self)
     }
 
-    /// Returns the factor by which this transformation reduces the scale.
+    /// Returns the multiplier applied to the current scale on each reduction.
     #[inline]
     pub fn factor(&self) -> f64 {
         self.factor
     }
 
-    /// Returns the number of consecutive accumulations without an improvement after which this transformation reduces
-    /// the scale.
+    /// Returns the number of consecutive groups without improvement that trigger a reduction.
     #[inline]
     pub fn patience(&self) -> usize {
         self.patience
     }
 
-    /// Returns the relative tolerance `δ` of an improvement.
+    /// Returns the fraction of the magnitude of the best mean used in the improvement threshold.
     #[inline]
     pub fn relative_tolerance(&self) -> f64 {
         self.relative_tolerance
     }
 
-    /// Returns the absolute tolerance `ε` of an improvement.
+    /// Returns the absolute margin added to the relative margin in the improvement threshold.
     #[inline]
     pub fn absolute_tolerance(&self) -> f64 {
         self.absolute_tolerance
     }
 
-    /// Returns the number of accumulations after a reduction during which this transformation counts no plateau.
+    /// Returns the number of groups excluded from the plateau count after a reduction.
     #[inline]
     pub fn cooldown(&self) -> usize {
         self.cooldown
     }
 
-    /// Returns the number of values that this transformation averages before it compares them with the best average.
+    /// Returns the number of objective values averaged for each comparison.
     #[inline]
     pub fn accumulation_size(&self) -> usize {
         self.accumulation_size
     }
 
-    /// Returns the scale below which this transformation does not reduce the scale.
+    /// Returns the lower bound on the multiplier applied to incoming updates.
     #[inline]
     pub fn minimum_scale(&self) -> f64 {
         self.minimum_scale
@@ -337,7 +360,8 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
         )?;
         let complete = count.compare(&count.fill_like(self.accumulation_size as i32)?, ComparisonDirection::Equal)?;
 
-        // Keep the initial infinity out of the relative tolerance calculation, including when the tolerance is zero.
+        // The first finite mean always sets the baseline. Substitute zero in the unused threshold calculation to avoid
+        // evaluating `0 · ∞` when the relative tolerance is zero.
         let infinity = state.best_value.fill_like(f64::INFINITY)?;
         let initial = state.best_value.compare(&infinity, ComparisonDirection::Equal)?;
         let baseline = initial.select(&state.best_value.fill_like(0f64)?, &state.best_value)?;
@@ -386,8 +410,7 @@ impl<P: OptimizerValue> Optimizer<P> for ReduceOnPlateau {
     }
 }
 
-/// Validates that the count hyperparameter `name` has a `value` of at most `i32::MAX`, which the counts of the state
-/// cannot exceed.
+/// Checks that `value` fits in the `i32` counter for the configuration option `name`.
 fn validate_count(name: &str, value: usize) -> Result<(), OptimizerError> {
     if i32::try_from(value).is_err() {
         return Err(OptimizerError::InvalidConfiguration {
@@ -409,7 +432,7 @@ mod tests {
 
     use super::*;
 
-    /// Returns the updates for a constant gradient of `2` and the final state after consuming the objective `values`.
+    /// Feeds in `values` with a constant gradient of `2` and returns the scaled updates and final state.
     fn scales(optimizer: &ReduceOnPlateau, values: &[f32]) -> (Vec<f32>, ReduceOnPlateauState<Array>) {
         let parameters = vec![Array::scalar(0.0f32).unwrap()];
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -425,9 +448,9 @@ mod tests {
         (updates, state)
     }
 
-    /// Returns the updates of `optimizer` for the parity gradients (refer to [`parity_updates`](
-    /// crate::tests::parity_updates)) with the objective values `values`, and the scale, the best value, the plateau
-    /// count, the cooldown count, and the average value of the state after every step, as `f32`s.
+    /// Uses the gradients from [`parity_updates`](crate::tests::parity_updates) with the supplied objective values.
+    /// Each step records the updates and a row of `f32` values for the scale, best mean, plateau count, cooldown count,
+    /// and running mean.
     fn reduce_on_plateau_parity_updates(
         optimizer: &ReduceOnPlateau,
         values: [f32; 4],
@@ -565,10 +588,9 @@ mod tests {
 
     #[test]
     fn test_reduce_on_plateau_update() {
-        // With the patience `2` and the factor `0.5`, the value `1` improves on the infinite best value, the next two
-        // values `1` do not improve on it (`1 < 0.9999 · 1` is false), so the scale halves at the third value. The
-        // cooldown `1` then skips the plateau count of the fourth value, and the fifth and sixth values count again, so
-        // the scale halves once more at the sixth value. The updates are the gradient `2` times the scale.
+        // The first `1` sets the baseline. The next two values miss the strict threshold `0.9999`, so patience runs out
+        // and the scale halves on update three. Cooldown excludes update four. Updates five and six count again, so the
+        // scale halves on update six. The constant gradient of `2` makes each update twice the scale.
         let optimizer =
             ReduceOnPlateau::new().with_factor(0.5).unwrap().with_patience(2).unwrap().with_cooldown(1).unwrap();
         let (updates, state) = scales(&optimizer, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
@@ -576,7 +598,7 @@ mod tests {
         assert_eq!(state.best_value(), &Array::scalar(1.0f32).unwrap());
         assert_eq!(state.cooldown_count(), &Array::scalar(1i32).unwrap());
 
-        // An improving value resets the plateau count, and the minimum scale bounds the reduction.
+        // An improvement resets the plateau count. The floor of `0.75` keeps later updates at `2 · 0.75 = 1.5`.
         let optimizer = ReduceOnPlateau::new()
             .with_factor(0.5)
             .unwrap()
@@ -596,7 +618,8 @@ mod tests {
         assert_eq!(updates, vec![2.0, 1.0, 1.0]);
         assert_eq!(state.best_value(), &Array::scalar(-2f32).unwrap());
 
-        // The first finite observation sets the baseline even at a relative tolerance of one.
+        // Negative infinity counts toward a plateau. The first finite value sets the baseline at `−1`. A relative
+        // tolerance of one requires a mean strictly below `−2`, so only `−2.5` improves on that baseline.
         let optimizer = optimizer.with_tolerances(1.0, 0.0).unwrap();
         let (updates, state) = scales(&optimizer, &[f32::NEG_INFINITY, -1.0, -2.0, -2.5]);
         assert_eq!(updates, vec![1.0, 1.0, 0.5, 0.5]);
@@ -605,9 +628,8 @@ mod tests {
 
     #[test]
     fn test_reduce_on_plateau_update_accumulation() {
-        // With the accumulation size `2`, the values are compared in pairs: the average `(4 + 2) / 2 = 3` improves on
-        // the infinite best value, and the average `(3 + 5) / 2 = 4` does not, so with the patience `1` the scale
-        // halves after the fourth value.
+        // The first pair sets the baseline at `(4 + 2) / 2 = 3`. The second mean `(3 + 5) / 2 = 4` fails to improve, so
+        // a patience of one halves the scale on the fourth update.
         let optimizer = ReduceOnPlateau::new()
             .with_factor(0.5)
             .unwrap()
@@ -639,9 +661,9 @@ mod tests {
 
     #[test]
     fn test_reduce_on_plateau_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=1e-4, atol=0.0)` with the
-        // values `[1.0, 1.0, 0.5, 0.6]`. Each row holds the scale, the best value, the plateau count, the cooldown
-        // count, and the average value of the state after a step.
+        // Optax 9ecde04b produced these updates with `optax.contrib.reduce_on_plateau(factor=0.5, patience=1,
+        // rtol=1e-4, atol=0.0)` and values `[1.0, 1.0, 0.5, 0.6]`. Each state row gives the scale, best mean, plateau
+        // count, cooldown count, and running mean after that step.
         const DEFAULT: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
             [-0.025, 0.125, 0.05, 0.1, 0.15, -0.2, 0.05, -0.1, 0.175],
@@ -666,9 +688,9 @@ mod tests {
         assert_parity(&updates, &DEFAULT);
         assert_parity(&states, &DEFAULT_STATES);
 
-        // Optax 9ecde04b: `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=0.0, atol=0.1, cooldown=1,
-        // accumulation_size=2, min_scale=0.6)` with the values `[1.0, 1.0, 1.0, 0.98]`. The average of the last two
-        // values is not better than the best one by `0.1`, so the scale drops to the minimum scale.
+        // Optax 9ecde04b used `optax.contrib.reduce_on_plateau(factor=0.5, patience=1, rtol=0.0, atol=0.1, cooldown=1,
+        // accumulation_size=2, min_scale=0.6)` with values `[1.0, 1.0, 1.0, 0.98]`. The final mean of `0.99` misses the
+        // threshold of `0.9`, so the fourth update uses the minimum scale of `0.6`.
         const VARIANT: [[f32; 9]; 4] = [
             [0.1, -0.2, 0.3, 0.4, -0.1, 0.2, -0.3, 0.5, -0.6],
             [-0.05, 0.25, 0.1, 0.2, 0.3, -0.4, 0.1, -0.2, 0.35],

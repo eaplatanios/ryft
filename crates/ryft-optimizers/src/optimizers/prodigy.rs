@@ -1,5 +1,12 @@
-//! Prodigy optimizer of [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101), which is Adam with a
-//! learning rate that is estimated from the distance between the parameters and their initial values.
+//! Adapt the step size of Adam as the parameters move away from their initial values.
+//!
+//! [`Prodigy`] uses gradients and the displacement from the starting parameters to estimate the distance to a solution,
+//! following [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101). All leaves share one estimate. The
+//! learning rate you supply multiplies that estimate. Pass `1.0` to [`Prodigy::new`] for a constant multiplier of one
+//! or provide a [`Schedule`] for warmup or decay.
+//!
+//! Initialize once at the starting parameters. Keep [`ProdigyState`] with your parameters when saving a checkpoint.
+//! Reinitializing at a later step would change the reference point for every subsequent distance estimate.
 
 use ryft_core::{Add, Div, Mul, Neg, Parameter, ParameterPath, Parameterized, ReductionKind, Sub};
 
@@ -15,80 +22,89 @@ use crate::{
 // TODO(eaplatanios): Review this module.
 
 parameterized_state! {
-    /// State of [`Prodigy`]. The moment estimates, decaying gradient sums, and initial parameters share the parameter
-    /// structure `S`. The learning rate estimate and its weighted numerator are rank-0 arrays in the statistic data
-    /// type of the first parameter. The step count tracks the number of updates.
+    /// State of [`Prodigy`] for parameters of structure `S`.
+    ///
+    /// Each leaf keeps the initial parameter, two moments and a decaying gradient sum. Their storage type is `F64` for
+    /// an `F64` parameter and `F32` otherwise. The rank-0 learning rate estimate and its weighted numerator use the
+    /// statistic type of the first parameter. Initialization therefore needs at least one leaf.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct ProdigyState<P, S> with family ProdigyStateFamily {
-        /// Exponential moving averages of the scaled gradients.
+        /// First moments `mₜ` of the scaled gradients `dₜ₋₁ · gₜ`.
         first_moments: S,
 
-        /// Exponential moving averages of the squared scaled gradients.
+        /// Second moments `vₜ` of the same scaled gradients.
         second_moments: S,
 
-        /// Decaying sums of the scaled gradients.
+        /// Decaying sums `sₜ` whose absolute values form the denominator of the distance estimate.
         gradient_sum: S,
 
-        /// Parameter values at initialization.
+        /// Starting parameters `θ₀` used to measure displacement on every step.
         initial_parameters: S,
 
-        /// Rank-0 array that holds the learning rate estimate.
+        /// Rank-0 distance estimate `dₜ` shared by all leaves.
         learning_rate_estimate: P,
 
-        /// Rank-0 array that holds the weighted numerator of the learning rate estimate.
+        /// Rank-0 weighted sum `ρₜ` of inner products between gradients and displacement.
         weighted_numerator: P,
 
-        /// Rank-0 `i32` array that holds the number of updates applied so far.
+        /// Rank-0 `I32` count of completed updates.
         count: P,
     }
 }
 
 impl<P: Parameter, S> ProdigyState<P, S> {
-    /// Returns the exponential moving averages of the scaled gradients.
+    /// Returns the moving averages `mₜ` of the gradients scaled by the previous distance estimate.
     #[inline]
     pub fn first_moments(&self) -> &S {
         &self.first_moments
     }
 
-    /// Returns the exponential moving averages of the squared scaled gradients.
+    /// Returns the moving averages `vₜ` of the squares of the scaled gradients.
     #[inline]
     pub fn second_moments(&self) -> &S {
         &self.second_moments
     }
 
-    /// Returns the decaying sums of the scaled gradients.
+    /// Returns the decaying sums `sₜ`. Their absolute values sum to the denominator of the distance estimate.
     #[inline]
     pub fn gradient_sum(&self) -> &S {
         &self.gradient_sum
     }
 
-    /// Returns the parameters at initialization.
+    /// Returns the starting parameters `θ₀` in the storage types of their statistics.
     #[inline]
     pub fn initial_parameters(&self) -> &S {
         &self.initial_parameters
     }
 
-    /// Returns the rank-0 array that holds the estimate of the learning rate.
+    /// Returns the shared rank-0 estimate `dₜ` before the next schedule multiplier and bias correction.
     #[inline]
     pub fn learning_rate_estimate(&self) -> &P {
         &self.learning_rate_estimate
     }
 
-    /// Returns the rank-0 array that holds the weighted numerator of the estimate.
+    /// Returns the rank-0 numerator `ρₜ` before multiplication by the estimate coefficient `κ`.
     #[inline]
     pub fn weighted_numerator(&self) -> &P {
         &self.weighted_numerator
     }
 
-    /// Returns the rank-0 `i32` array that holds the number of updates applied so far.
+    /// Returns the rank-0 `I32` count used to evaluate the schedule for the next update.
     #[inline]
     pub fn count(&self) -> &P {
         &self.count
     }
 }
 
-/// Prodigy optimizer of [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101). It scales the step size of
-/// Adam by an estimate of the distance from the initial parameters to the solution. Its update is
+/// Prodigy scales each Adam step by an estimate of the distance from the initial parameters to a solution, following
+/// [Mishchenko and Defazio (2023)](https://arxiv.org/abs/2306.06101).
+///
+/// At step `t ≥ 1`, supply the gradient `gₜ` at the current parameters `θₜ₋₁`. The learning rate [`Schedule`] supplies
+/// a multiplier `ηₜ` at count `t − 1`. Prodigy combines it with the previous estimate `dₜ₋₁` and the Adam bias
+/// correction to get the step size `γₜ`. Add the returned update to obtain `θₜ = θₜ₋₁ + uₜ`.
+///
+/// The following equations use the default warmup behavior. Only the inner product and the sum of absolute values
+/// combine information across leaves. The remaining operations act element by element or on scalars.
 ///
 /// ```text
 /// γₜ = dₜ₋₁ · ηₜ · √(1 − β₂ᵗ) / (1 − β₁ᵗ)
@@ -100,23 +116,22 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 /// uₜ = −γₜ · (mₜ / (√vₜ + dₜ · ε) + λ · θₜ₋₁)
 /// ```
 ///
-/// When `‖sₜ‖₁ = 0` (e.g., at the start of a learning rate warmup), the estimate stays at `dₜ₋₁`.
+/// The moments `mₜ` and `vₜ` track the scaled gradients `dₜ₋₁ · gₜ`. Both start at zero. Their decay rates default to
+/// `β₁ = 0.9` and `β₂ = 0.999`. A schedule value of zero still advances the count and updates both moments.
 ///
-/// Here `t ≥ 1` counts the updates including the current one, `gₜ` is the gradient at the parameters `θₜ₋₁`, `uₜ` is
-/// the update that is added to them (i.e., `θₜ = θₜ₋₁ + uₜ`), and `ηₜ` is the learning rate [`Schedule`] evaluated at
-/// the `t − 1` updates applied before the current one. The distance estimate `dₜ` starts at `d₀` and never decreases,
-/// `γₜ` is the step size with the bias correction of Adam, the moments `mₜ` and `vₜ` of the scaled gradients `dₜ₋₁ ·
-/// gₜ` start at zero and decay with the rates `β₁` and `β₂`, the sums `sₜ` and `ρₜ` start at zero and decay with the
-/// rate `β₃`, `θ₀` are the initial parameters, `⟨·, ·⟩` is the inner product over all leaves, `‖sₜ‖₁` is the sum of the
-/// absolute values of `sₜ` over all leaves, `κ` is the coefficient of the estimate, `ε` is scaled by the new estimate
-/// `dₜ`, and `λ` is the rate of the decoupled weight decay. The other operations are element-wise. The defaults are `ηₜ
-/// = 1` for the learning rate `1.0`, `β₁ = 0.9`, `β₂ = 0.999`, `β₃ = √β₂`, `ε = 1e-8`, `d₀ = 1e-6`, `κ = 1`, and `λ =
-/// 0`, without the safeguarded warmup. [`Self::with_safeguard_warmup`] replaces `γₜ` with `dₜ₋₁` in the update of `sₜ`,
-/// which avoids overestimates of `dₜ` during a warmup of the learning rate, and [`Self::with_weight_decay_mask`]
-/// restricts the weight decay to the leaves that the mask selects.
+/// The sums `sₜ` and `ρₜ` also start at zero and share a decay rate `β₃`, which defaults to `√β₂`. The numerator uses
+/// the inner product of the gradient and the displacement `θ₀ − θₜ₋₁` from the starting parameters. The denominator
+/// `‖sₜ‖₁` sums the absolute values of `sₜ` across every leaf. Because all leaves contribute to one estimate, Prodigy
+/// computes the moments and estimate in a single transformation.
 ///
-/// It is a single transformation rather than a chain, because the estimate couples all leaves, and it applies its
-/// weight decay with [`AddDecayedWeights`].
+/// The estimate starts at `d₀ = 1e-6` by default and never decreases. The coefficient `κ` defaults to one. When
+/// `‖sₜ‖₁ = 0`, the previous estimate carries over. To reduce the risk of overestimating the distance during warmup,
+/// enable [`Self::with_safeguard_warmup`]. This replaces `γₜ` with `dₜ₋₁` only in the equation for `sₜ`, so gradients
+/// can contribute to the denominator even when the schedule starts at zero.
+///
+/// The new estimate `dₜ` scales the stabilizer `ε`, which defaults to `1e-8`. [`AddDecayedWeights`] adds decoupled
+/// weight decay after normalization and before multiplication by `−γₜ`. The decay rate `λ` defaults to zero. Use
+/// [`Self::with_weight_decay_mask`] to restrict decay to selected leaves.
 ///
 /// # References
 ///
@@ -124,7 +139,7 @@ impl<P: Parameter, S> ProdigyState<P, S> {
 ///     Learner](https://arxiv.org/abs/2306.06101).
 #[derive(Clone, Debug)]
 pub struct Prodigy<Sc: Schedule = f64> {
-    /// Learning rate schedule `η`.
+    /// Schedule of multipliers `ηₜ` for the shared estimate.
     learning_rate: Sc,
 
     /// Decay `β₁` of the first moments.
@@ -133,29 +148,28 @@ pub struct Prodigy<Sc: Schedule = f64> {
     /// Decay `β₂` of the second moments.
     beta2: f64,
 
-    /// Decay `β₃` of the sums of the estimate, or [`None`] for `√β₂`.
+    /// Decay of the gradient sum and weighted numerator, or [`None`] to use `√β₂`.
     beta3: Option<f64>,
 
-    /// Term `ε` that is added to the root of the second moments, scaled by the estimate.
+    /// Stabilizer `ε` multiplied by the new estimate before addition to `√vₜ`.
     epsilon: f64,
 
     /// Initial learning rate estimate `d₀`.
     initial_learning_rate_estimate: f64,
 
-    /// Coefficient `κ` of the learning rate estimate.
+    /// Multiplier `κ` on the proposed distance estimate.
     learning_rate_estimate_coefficient: f64,
 
-    /// Weight decay that is added to the rescaled gradients.
+    /// Decoupled weight decay applied after moment normalization.
     weight_decay: AddDecayedWeights,
 
-    /// Whether the sums of the scaled gradients use the estimate rather than the step size, which avoids overestimates
-    /// during a warmup of the learning rate.
+    /// Whether to use `dₜ₋₁` in place of `γₜ` when accumulating gradients for the denominator.
     safeguard_warmup: bool,
 }
 
 impl<Sc: Schedule> Prodigy<Sc> {
-    /// Creates a new [`Prodigy`] with the learning rate schedule `learning_rate` (e.g., `1.0` for a constant multiplier
-    /// of one) and default values for all other hyperparameters.
+    /// Creates [`Prodigy`] with a learning rate multiplier and the default initial estimate `1e-6`. Pass `1.0` for
+    /// `ηₜ = 1` at every step.
     pub fn new(learning_rate: Sc) -> Self {
         Self {
             learning_rate,
@@ -170,7 +184,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         }
     }
 
-    /// Returns this optimizer with `beta1` as the decay `β₁` of its first moments.
+    /// Sets the decay `β₁` of the first moments. This also changes the bias correction.
     ///
     /// # Errors
     ///
@@ -181,7 +195,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta2` as the decay `β₂` of its second moments.
+    /// Sets the decay `β₂` of the second moments. This also changes `β₃` unless you set it explicitly.
     ///
     /// # Errors
     ///
@@ -192,12 +206,12 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `beta3` as the decay `β₃` of the sums of its estimate, or with `√β₂` when it is
-    /// [`None`].
+    /// Sets the decay `β₃` for the gradient sums and weighted numerator. Pass [`None`] to use `√β₂` again, including
+    /// after later changes to `β₂`.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `beta3` is not finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if a supplied `beta3` is not finite.
     pub fn with_beta3(mut self, beta3: Option<f64>) -> Result<Self, OptimizerError> {
         if let Some(beta3) = beta3 {
             validate_finite("beta3", beta3)?;
@@ -206,7 +220,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `epsilon` as the term `ε` that it adds to the root of the second moments.
+    /// Sets the stabilizer `ε`. The denominator of the normalized update is `√vₜ + dₜ · ε`.
     ///
     /// # Errors
     ///
@@ -217,12 +231,12 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `initial_learning_rate_estimate` as its initial estimate `d₀`.
+    /// Sets the starting estimate `d₀`. It also supplies the lower bound for every later estimate.
     ///
     /// # Errors
     ///
-    /// Returns [`OptimizerError::InvalidConfiguration`] when `initial_learning_rate_estimate` is not positive and
-    /// finite.
+    /// Returns [`OptimizerError::InvalidConfiguration`] if `initial_learning_rate_estimate` is nonpositive or
+    /// nonfinite.
     pub fn with_initial_learning_rate_estimate(
         mut self,
         initial_learning_rate_estimate: f64,
@@ -232,7 +246,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `learning_rate_estimate_coefficient` as the coefficient `κ` of its estimate.
+    /// Sets the multiplier `κ` applied to the proposed estimate before comparing it with the previous estimate.
     ///
     /// # Errors
     ///
@@ -246,7 +260,7 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `weight_decay` as the rate `λ` of its weight decay, keeping its mask.
+    /// Sets the weight decay rate `λ` without changing which leaves decay.
     ///
     /// # Errors
     ///
@@ -256,8 +270,8 @@ impl<Sc: Schedule> Prodigy<Sc> {
         Ok(self)
     }
 
-    /// Returns this optimizer with `mask` as the predicate that selects the leaves that decay by their
-    /// [`ParameterPath`]s (refer to [`AddDecayedWeights::with_mask`]).
+    /// Selects the leaves that decay by [`ParameterPath`], as in [`AddDecayedWeights::with_mask`]. Every leaf still
+    /// contributes to the shared estimate.
     pub fn with_weight_decay_mask<Mask>(mut self, mask: Mask) -> Self
     where
         Mask: 'static + Fn(&ParameterPath) -> bool + Send + Sync,
@@ -266,62 +280,64 @@ impl<Sc: Schedule> Prodigy<Sc> {
         self
     }
 
-    /// Returns this optimizer with the safeguarded warmup when `safeguard_warmup` is `true`.
+    /// When enabled, accumulates gradients for the denominator using the previous estimate instead of the step size.
+    /// This keeps the denominator responsive during warmup even when the scheduled multiplier is zero. The setting
+    /// applies on every step.
     #[inline]
     pub fn with_safeguard_warmup(mut self, safeguard_warmup: bool) -> Self {
         self.safeguard_warmup = safeguard_warmup;
         self
     }
 
-    /// Returns the learning rate [`Schedule`] of this optimizer.
+    /// Returns the [`Schedule`] that multiplies the distance estimate.
     #[inline]
     pub fn learning_rate(&self) -> &Sc {
         &self.learning_rate
     }
 
-    /// Returns the decay `β₁` of the first moments of this optimizer.
+    /// Returns the decay `β₁` of the first moments.
     #[inline]
     pub fn beta1(&self) -> f64 {
         self.beta1
     }
 
-    /// Returns the decay `β₂` of the second moments of this optimizer.
+    /// Returns the decay `β₂` of the second moments.
     #[inline]
     pub fn beta2(&self) -> f64 {
         self.beta2
     }
 
-    /// Returns the decay `β₃` of the sums of the estimate of this optimizer.
+    /// Returns the decay `β₃` of the gradient sums and numerator, using `√β₂` if no override is set.
     #[inline]
     pub fn beta3(&self) -> f64 {
         self.beta3.unwrap_or_else(|| self.beta2.sqrt())
     }
 
-    /// Returns the term `ε` that this optimizer adds to the root of the second moments.
+    /// Returns `ε` before multiplication by the new distance estimate.
     #[inline]
     pub fn epsilon(&self) -> f64 {
         self.epsilon
     }
 
-    /// Returns the initial estimate `d₀` of the learning rate of this optimizer.
+    /// Returns the configured initial estimate `d₀`. The running value is in [`ProdigyState::learning_rate_estimate`].
     #[inline]
     pub fn initial_learning_rate_estimate(&self) -> f64 {
         self.initial_learning_rate_estimate
     }
 
-    /// Returns the coefficient `κ` of the estimate of this optimizer.
+    /// Returns the multiplier `κ` on the proposed estimate.
     #[inline]
     pub fn learning_rate_estimate_coefficient(&self) -> f64 {
         self.learning_rate_estimate_coefficient
     }
 
-    /// Returns the [`AddDecayedWeights`] transformation of this optimizer.
+    /// Returns the rate and mask configured for [`AddDecayedWeights`].
     #[inline]
     pub fn weight_decay(&self) -> &AddDecayedWeights {
         &self.weight_decay
     }
 
-    /// Returns whether this optimizer uses the safeguarded warmup.
+    /// Returns whether the gradient sums use the warmup safeguard.
     #[inline]
     pub fn safeguard_warmup(&self) -> bool {
         self.safeguard_warmup
@@ -444,8 +460,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
                 Some(denominator) => Add::add(&denominator, &leaf_denominator)?,
             });
 
-            // The state keeps the data types of the statistics that it replaces, as `initialize` created them from the
-            // parameters, while the update is computed from the statistics in the data types of the gradients.
+            // The current update uses the statistic type of each gradient. Store separate copies in the types chosen
+            // from the parameters at initialization so that mixed precision does not change the state layout.
             stored_first_moments.push(convert_to(&first_moment, first_moment_type)?);
             stored_second_moments.push(convert_to(&second_moment, second_moment_type)?);
             next_first_moments.push(first_moment);
@@ -458,8 +474,8 @@ impl<P: OptimizerValue, Sc: Schedule> Optimizer<P> for Prodigy<Sc> {
             &Mul::mul(&Mul::mul(&Div::div(&estimate, &initial_estimate)?, &step_size)?, &accumulated_numerator)?,
         )?;
 
-        // A zero accumulated gradient carries no information about the distance. Guard the division itself because both
-        // branches of the selection are evaluated, including when differentiating through the update.
+        // A zero gradient sum gives no distance estimate. Guard the division itself because both branches run even when
+        // we keep the old estimate. This also keeps the inactive branch finite during differentiation.
         let denominator = denominator.unwrap();
         let zero = denominator.equal(&denominator.fill_like(0f64)?)?;
         let estimated = Div::div(
@@ -516,13 +532,13 @@ mod tests {
 
     use super::*;
 
-    /// Returns the single `f32` element of the rank-0 or single element `value`.
+    /// Reads the first `F32` element from a scalar or single-element array.
     fn element(value: &Array) -> f32 {
         value.elements::<f32>().unwrap()[0]
     }
 
-    /// Returns the updates of four steps of `optimizer` on the quadratic of
-    /// [`parity_quadratic`](crate::tests::parity_quadratic) and the learning rate estimate after every step.
+    /// Runs four steps on [`parity_quadratic`](crate::tests::parity_quadratic) and records each update and its new
+    /// learning rate estimate.
     fn prodigy_parity_updates<Sc: Schedule>(optimizer: &Prodigy<Sc>) -> (Vec<Vec<f32>>, Vec<f32>) {
         let mut parameters = parity_parameters(&PARITY_PARAMETERS);
         let mut state = optimizer.initialize(&parameters).unwrap();
@@ -638,9 +654,9 @@ mod tests {
 
     #[test]
     fn test_prodigy_update() {
-        // From `θ₀ = 0` with the gradient `1`, `η = 1`, and `d = 1e-6`, the first step has `b = √0.001 / 0.1` and the
-        // step size `dη = 3.16228e-7`, the moments `m = 1e-7` and `v = 1e-15`, the sum `s = dη`, and the numerator `0`
-        // (because `θ = θ₀`), so `d` stays `1e-6` and the update is `-dη · m / (√v + 1e-14) = -1e-6`.
+        // At `θ₀ = 0`, a gradient of `1` with `η = 1` and `d = 1e-6` gives `b = √0.001 / 0.1` and a corrected step size
+        // `dη = 3.16228e-7`. The moments are `m = 1e-7` and `v = 1e-15`, and `s = dη`. The numerator is zero because
+        // `θ = θ₀`, so `d` stays at `1e-6` and the update is `-dη · m / (√v + 1e-14) = -1e-6`.
         let optimizer = Prodigy::new(1.0);
         let arguments = UpdateArguments::new();
         let initial = vec![Array::scalar(0.0f32).unwrap()];
@@ -654,10 +670,11 @@ mod tests {
         assert_eq!(state.learning_rate_estimate(), &Array::scalar(1e-6f32).unwrap());
         assert!((element(&state.gradient_sum()[0]) - 3.16228e-7).abs() < 1e-11);
 
-        // At `θ = -10`, the second step has `b = √0.001999 / 0.19` and `dη = 2.35317e-7`, the numerator `r = dη · 1 ·
-        // 10 = 2.35317e-6` and the sum `Σ|s| = 0.9995 · 3.16228e-7 + 2.35317e-7 = 5.51387e-7`, so the estimate grows to
-        // `d = 4.26774`. With `m = 1.9e-7` and `v = 1.999e-15`, the update is `-dη · m / (√v + 4.26774e-8) =
-        // -5.1163e-7`.
+        // Move to `θ = -10` to force the estimate to grow. The second step uses `b = √0.001999 / 0.19` and
+        // `dη = 2.35317e-7`. The numerator `r = dη · 1 · 10 = 2.35317e-6` and denominator
+        // `Σ|s| = 0.9995 · 3.16228e-7 + 2.35317e-7 = 5.51387e-7` give `d = 4.26774`. With `m = 1.9e-7` and
+        // `v = 1.999e-15`, the update uses the old step size and the new stabilizer, giving
+        // `-dη · m / (√v + 4.26774e-8) = -5.1163e-7`.
         let parameters = vec![Array::scalar(-10.0f32).unwrap()];
         let (updates, state) = optimizer.update(gradients, state, &parameters, &arguments).unwrap();
         assert!((element(state.weighted_numerator()) - 2.35317e-6).abs() < 1e-10);
@@ -666,7 +683,7 @@ mod tests {
         assert_eq!(state.count(), &Array::scalar(2i32).unwrap());
         assert_eq!(state.initial_parameters(), &initial);
 
-        // `f64` parameters with `f32` gradients keep the `f64` statistics that `initialize` creates.
+        // With `F64` parameters and `F32` gradients, the stored statistics must stay in `F64`.
         let (initial_data_types, updated_data_types) = state_data_types(&optimizer);
         assert_eq!(updated_data_types, initial_data_types);
     }
@@ -717,9 +734,9 @@ mod tests {
 
     #[test]
     fn test_prodigy_update_reference_trajectory() {
-        // Optax 9ecde04b: `optax.contrib.prodigy(1.0, estim_lr0=0.1)` on the gradients of the parity quadratic, which
-        // stay correlated with the distance travelled, so the learning rate estimate grows at the fourth step (it does
-        // not grow over the four parity gradients).
+        // Optax 9ecde04b: `optax.contrib.prodigy(1.0, estim_lr0=0.1)` on the parity quadratic. These gradients stay
+        // correlated with the displacement, so the estimate grows on step four. The four fixed parity gradients leave
+        // the estimate unchanged.
         const DEFAULT: [[f32; 9]; 4] = [
             [0.09999927, 0.09999933, -0.09999932, -0.0, 0.099999316, 0.09999931, 0.09999932, -0.09999931, 0.09999929],
             [0.09881156, 0.099832505, -0.09958677, -0.0, 0.099759914, 0.09937341, 0.09989628, -0.09881158, 0.09574808],
