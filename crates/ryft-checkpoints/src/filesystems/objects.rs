@@ -246,7 +246,7 @@ impl ObjectStoreFileSystem {
 
     /// Runs `future` to completion. If the caller already has a Tokio runtime, a scoped thread drives our runtime so
     /// the two runtimes never nest on one thread.
-    fn block_on<F: Send + Future<Output: Send>>(&self, future: F) -> F::Output {
+    fn block_on<T: Send>(&self, future: impl Future<Output = T> + Send) -> T {
         let runtime = self.runtime.as_ref().unwrap();
         if Handle::try_current().is_ok() {
             std::thread::scope(|scope| {

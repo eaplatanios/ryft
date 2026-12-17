@@ -39,9 +39,9 @@ use crate::{
 /// Converts one parameter to and from a host [`Array`].
 ///
 /// Use [`HostArrayHandler`] for host arrays. For a custom parameter, describe its stored type with
-/// [`Self::r#type`](Self::type), then implement [`Self::serialize`] and [`Self::deserialize`] for whole arrays. If the
-/// parameter spans several devices, override [`Self::save_shards`] and [`Self::load_parameter`] to transfer the pieces
-/// each process holds or needs.
+/// [`Self::r#type`](ParameterHandler#tymethod.type), then implement [`Self::serialize`] and [`Self::deserialize`] for
+/// whole arrays. If the parameter spans several devices, override [`Self::save_shards`] and [`Self::load_parameter`] to
+/// transfer the pieces each process holds or needs.
 pub trait ParameterHandler {
     /// Type of parameter that this handler converts.
     type Parameter: Parameter;
@@ -54,8 +54,9 @@ pub trait ParameterHandler {
     /// Returns a [`CheckpointError`] if `parameter` cannot be stored as a host array.
     fn r#type(&self, path: &ParameterPath, parameter: &Self::Parameter) -> Result<ArrayType, CheckpointError>;
 
-    /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](Self::type). Borrow an existing
-    /// host array when possible. A handler that copies a device array to the host can return an owned array.
+    /// Returns `parameter` as a host array of the type reported by [`Self::r#type`](ParameterHandler#tymethod.type).
+    /// Borrow an existing host array when possible. A handler that copies a device array to the host can return an
+    /// owned array.
     ///
     /// # Errors
     ///

@@ -1,7 +1,7 @@
 //! Coordinate processes writing one checkpoint to shared storage.
 //!
-//! Every process calls [`Context::save_checkpointables`](crate::Context::save_checkpointables) for the same steps, with
-//! the same destination and checkpointables in the same order. Give each process its own index in
+//! Every process calls [`Context::save_checkpointables`](crate::Context::save_checkpointables) for the same steps,
+//! with the same destination and checkpointables in the same order. Give each process its own index in
 //! [`MultiprocessingOptions`] and configure the same primary process and [`ProcessBarrier`] in each
 //! [`Context`](crate::Context). The primary prepares the directory and publishes the checkpoint once all writers
 //! finish.
@@ -18,10 +18,10 @@
 //!   | `write_complete`    | The primary writes step metadata and publishes by rename or commit file.       |
 //!   | `commit_complete`   | Peers return. The primary runs each handler's finalization hook.               |
 //!
-//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's role. For a
-//! [replicated value](crate::StatefulHandler::Replicated), only the primary writes. For
-//! [per-process state](crate::StatefulHandler::PerProcess), each process writes to its own subdirectory. Use the
-//! same process count and assign each process the same data shard when restoring that state.
+//! [`CheckpointableSaver::save`](crate::CheckpointableSaver::save) receives the calling process's
+//! role. For a [replicated value](crate::StatefulHandler::Replicated), only the primary writes.
+//! For [per-process state](crate::StatefulHandler::PerProcess), each process writes to its own subdirectory.
+//! Use the same process count and assign each process the same data shard when restoring that state.
 //!
 //! Peers can return before [`CheckpointableHandler::finalize`](crate::CheckpointableHandler::finalize) finishes,
 //! so they may never see an error from a hook.
@@ -57,12 +57,10 @@ use std::time::{Duration, Instant};
 
 use crate::CheckpointError;
 
-// TODO(eaplatanios): Review this module.
-
 /// Synchronizes all writers at one phase of a shared save.
 ///
-/// Implement this trait with the distributed runtime's barrier or a coordination service's key-value store. Each reuse
-/// of a key starts another round, so an arrival in an earlier round must never release a later one.
+/// Implement this trait with the distributed runtime's barrier or a coordination service's key-value store.
+/// Each reuse of a key starts another round, so an arrival in an earlier round must never release a later one.
 pub trait ProcessBarrier: Debug + Send + Sync {
     /// Waits until every participant reaches the same `key` in this round. `None` leaves the timeout to the
     /// implementation.
@@ -139,9 +137,10 @@ impl ProcessBarrier for LocalProcessBarrier {
                 rounds = self.condition.wait(rounds).expect("the process barrier lock was poisoned");
                 continue;
             };
+
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                // Withdraw only this arrival. Otherwise a later caller could complete the round without this
+                // Withdraw only this arrival. Otherwise, a later caller could complete the round without this
                 // participant.
                 let arrived = round.arrived;
                 round.arrived -= 1;
@@ -158,8 +157,8 @@ impl ProcessBarrier for LocalProcessBarrier {
 
 /// Identifies this process and controls how it coordinates a save with its peers.
 ///
-/// The default is one process acting as its own primary, with no barrier. To share a checkpoint, give every process a
-/// distinct index and supply a [barrier](Self::with_barrier). For separate checkpoints on local disks, set
+/// The default is one process acting as its own primary, with no barrier. To share a checkpoint, give every process
+/// a distinct index and supply a [barrier](Self::with_barrier). For separate checkpoints on local disks, set
 /// [`Self::with_primary_process`] to `None` so each process publishes its own checkpoint.
 #[derive(Clone)]
 pub struct MultiprocessingOptions {
@@ -187,6 +186,7 @@ impl MultiprocessingOptions {
     /// # Errors
     ///
     /// Returns [`CheckpointError::InvalidArgument`] if `process_index >= process_count`, including a count of zero.
+    #[inline]
     pub fn new(process_index: usize, process_count: usize) -> Result<Self, CheckpointError> {
         validate_process_index(process_index, process_count)?;
         Ok(Self { process_index, process_count, primary_process: Some(0), barrier: None, barrier_timeout: None })
@@ -205,8 +205,8 @@ impl MultiprocessingOptions {
         {
             return Err(CheckpointError::InvalidArgument {
                 message: format!(
-                    "primary process {primary_process} is not smaller than the process count {}",
-                    self.process_count,
+                    "primary process {} is not smaller than the process count {}",
+                    primary_process, self.process_count,
                 ),
             });
         }
@@ -287,6 +287,7 @@ impl MultiprocessingOptions {
 }
 
 impl Default for MultiprocessingOptions {
+    #[inline]
     fn default() -> Self {
         Self { process_index: 0, process_count: 1, primary_process: Some(0), barrier: None, barrier_timeout: None }
     }
