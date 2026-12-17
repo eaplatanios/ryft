@@ -12,14 +12,11 @@
 //! Keep the response while you work. Call [`AsyncResponse::result`] when you need the outcome. A timed wait lets you
 //! check back later. Dropping the response waits for the worker and discards the outcome.
 
-use std::any::Any;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use crate::CheckpointError;
-
-// TODO(eaplatanios): Review this module.
 
 /// Owns the thread running a background operation until [`Self::result`] collects its result.
 ///
@@ -54,6 +51,7 @@ impl<T: 'static + Send> AsyncResponse<T> {
                 // Drop joins the worker before freeing the receiver, so the send must succeed even if nobody calls
                 // `result`. The channel has room for this one signal to keep drop from deadlocking.
                 sender.send(()).unwrap();
+
                 result
             })
             .map_err(|error| CheckpointError::Io { path: path.to_string(), message: error.to_string() })?;
@@ -65,14 +63,14 @@ impl<T> AsyncResponse<T> {
     /// Waits for the worker and returns its result once.
     ///
     /// Use `None` to wait until the worker exits. With `Some(duration)`, the limit applies to waiting for the
-    /// completion signal. If that wait expires, the worker continues and you can call `result` again. Once the signal
+    /// completion signal. If that wait expires, the worker continues, and you can call `result` again. Once the signal
     /// arrives, this function joins the thread without a further timeout.
     ///
     /// # Errors
     ///
-    /// Returns [`CheckpointError::Timeout`] if the wait expires. Joining the worker returns the operation's error or
-    /// [`CheckpointError::Panic`] if the worker panicked. Joining consumes the result even on failure. Further calls
-    /// return [`CheckpointError::InvalidArgument`].
+    /// Returns [`CheckpointError::Timeout`] if the wait expires. If the worker returns an error, this method passes it
+    /// through unchanged. If the worker panics, this method returns [`CheckpointError::WorkerPanicked`]. Joining the
+    /// worker consumes the result even on failure. Further calls return [`CheckpointError::InvalidArgument`].
     pub fn result(&mut self, timeout: Option<Duration>) -> Result<T, CheckpointError> {
         if self.thread.is_none() {
             return Err(CheckpointError::InvalidArgument {
@@ -89,11 +87,7 @@ impl<T> AsyncResponse<T> {
         }
 
         // A panic disconnects the channel before the signal. Join on disconnection too so the panic message survives.
-        self.thread
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|payload| CheckpointError::Panic { message: panic_message(payload) })?
+        self.thread.take().unwrap().join().map_err(CheckpointError::from_worker_panic).flatten()
     }
 }
 
@@ -104,15 +98,6 @@ impl<T> Drop for AsyncResponse<T> {
             thread.join().ok();
         }
     }
-}
-
-/// Extracts a string panic message. Other payloads produce `"unknown panic payload"`.
-pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(ToString::to_string)
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
 #[cfg(test)]
@@ -144,7 +129,7 @@ mod tests {
         let mut panicking = AsyncResponse::<i32>::spawn("test", "path", || panic!("broken")).unwrap();
         assert_eq!(
             panicking.result(Some(Duration::from_secs(10))),
-            Err(CheckpointError::Panic { message: "broken".to_string() }),
+            Err(CheckpointError::WorkerPanicked { message: "broken".to_string() }),
         );
         assert_eq!(panicking.result(None), consumed);
     }
@@ -168,12 +153,5 @@ mod tests {
             }),
         );
         assert_eq!(response.result(Some(Duration::from_secs(10))), Ok("done"));
-    }
-
-    #[test]
-    fn test_panic_message() {
-        assert_eq!(panic_message(Box::new("borrowed")), "borrowed");
-        assert_eq!(panic_message(Box::new("owned".to_string())), "owned");
-        assert_eq!(panic_message(Box::new(42)), "unknown panic payload");
     }
 }

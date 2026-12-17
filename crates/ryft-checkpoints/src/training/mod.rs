@@ -56,7 +56,6 @@ use crate::loading::state_metadata;
 use crate::metadata::{read_json, write_json};
 use crate::paths::read_step_metadata;
 use crate::saving::timestamp_nanoseconds;
-use crate::synchronization::panic_message;
 use crate::{
     AsyncResponse, CheckpointError, CheckpointPath, CheckpointableLoader, Checkpointables, Context, HostArrayHandler,
     ParameterHandler, ParameterizedMetadata, STATE_CHECKPOINTABLE_NAME, SaveOptions, StepMetadata, StepNameFormat,
@@ -716,18 +715,14 @@ impl<H> Checkpointer<H> {
     ///
     /// # Errors
     ///
-    /// Reports the worker's error once, or [`CheckpointError::Panic`] if the thread panicked.
-    /// [`CheckpointError::Recovery`] reports both errors if reloading also fails.
+    /// Reports the worker's error once, or [`CheckpointError::WorkerPanicked`] if the worker panicked. If reloading
+    /// also fails, [`CheckpointError::Recovery`] reports both errors.
     pub fn wait(&mut self) -> Result<(), CheckpointError> {
         let Some(pending) = self.pending.take() else {
             return Ok(());
         };
 
-        match pending
-            .thread
-            .join()
-            .unwrap_or_else(|payload| Err(CheckpointError::Panic { message: panic_message(payload) }))
-        {
+        match pending.thread.join().map_err(CheckpointError::from_worker_panic).flatten() {
             Ok(checkpoints) => {
                 self.checkpoints = checkpoints;
                 Ok(())
@@ -744,7 +739,7 @@ impl<H> Checkpointer<H> {
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`Self::wait`], including [`CheckpointError::Panic`] if the worker panicked and
+    /// Propagates errors from [`Self::wait`], including [`CheckpointError::WorkerPanicked`] if the worker panicked and
     /// [`CheckpointError::Recovery`] if reloading also failed.
     pub fn check_for_errors(&mut self) -> Result<(), CheckpointError> {
         if self.pending.as_ref().is_some_and(|pending| pending.thread.is_finished()) { self.wait() } else { Ok(()) }
@@ -1763,7 +1758,10 @@ mod tests {
         assert_eq!(checkpointer.save_async(1, number(1), SaveOptions::new()), Ok(true));
 
         // The policy runs after publication. Joining reports its panic once and recovers the committed entry.
-        assert_eq!(checkpointer.wait(), Err(CheckpointError::Panic { message: "cannot rank step 1".to_string() }));
+        assert_eq!(
+            checkpointer.wait(),
+            Err(CheckpointError::WorkerPanicked { message: "cannot rank step 1".to_string() }),
+        );
         assert_eq!(checkpointer.wait(), Ok(()));
         assert!(checkpointer.latest().unwrap().commit_timestamp_nanoseconds().is_some());
         assert_eq!(checkpointer.load(None, number_type()), Ok(number(1)));
@@ -1869,7 +1867,7 @@ mod tests {
         let mut response = checkpointer.load_async(None, number_type()).unwrap();
         assert_eq!(
             response.result(Some(Duration::from_secs(10))),
-            Err(CheckpointError::Panic { message: "invalid mapping".to_string() }),
+            Err(CheckpointError::WorkerPanicked { message: "invalid mapping".to_string() }),
         );
 
         // Unwinding must release the reader so deletion can proceed.

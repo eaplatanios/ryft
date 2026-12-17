@@ -3,6 +3,7 @@
 //! Inspect [`CheckpointError`] to distinguish a missing named value from an unfinished checkpoint, a request that does
 //! not match the stored arrays, or a failure in storage or synchronization.
 
+use std::any::Any;
 use std::path::Path;
 
 use ryft_core::{ParameterError, ProgramError};
@@ -62,8 +63,8 @@ pub enum CheckpointError {
     #[error("missing checkpoint: {message}")]
     MissingCheckpoint { message: String },
 
-    #[error("background checkpoint operation panicked: {message}")]
-    Panic { message: String },
+    #[error("checkpoint worker panicked: {message}")]
+    WorkerPanicked { message: String },
 
     #[error("checkpoint operation timed out: {message}")]
     Timeout { message: String },
@@ -90,6 +91,16 @@ impl CheckpointError {
         Self::Io { path: path.display().to_string(), message: error.to_string() }
     }
 
+    /// Converts a worker's panic payload to [`Self::WorkerPanicked`]. The message comes from the `String` or `&str`
+    /// payload. For other payloads, the message is `"unknown panic payload"`.
+    pub(crate) fn from_worker_panic(payload: Box<dyn Any + Send>) -> Self {
+        let message = match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => payload.downcast_ref::<&str>().copied().unwrap_or("unknown panic payload").to_string(),
+        };
+        Self::WorkerPanicked { message }
+    }
+
     /// Keeps the original error if recovery succeeded. Otherwise pairs it with the second error in [`Self::Recovery`].
     pub(crate) fn with_recovery(self, recovery: Result<(), Self>) -> Self {
         match recovery {
@@ -114,6 +125,21 @@ mod tests {
         assert_eq!(
             error,
             CheckpointError::Io { path: "weights.safetensors".to_string(), message: "read failed".to_string() },
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_error_from_worker_panic() {
+        let error = CheckpointError::from_worker_panic(Box::new("borrowed"));
+        assert_eq!(error, CheckpointError::WorkerPanicked { message: "borrowed".to_string() });
+        assert_eq!(error.to_string(), "checkpoint worker panicked: borrowed");
+        assert_eq!(
+            CheckpointError::from_worker_panic(Box::new("owned".to_string())),
+            CheckpointError::WorkerPanicked { message: "owned".to_string() },
+        );
+        assert_eq!(
+            CheckpointError::from_worker_panic(Box::new(42)),
+            CheckpointError::WorkerPanicked { message: "unknown panic payload".to_string() },
         );
     }
 
